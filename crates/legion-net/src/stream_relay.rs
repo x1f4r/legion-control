@@ -32,7 +32,7 @@ use crate::stream::{
     check_pairing_not_revoked, gone, machine_or, read_next_header, record_for_target, reply_error,
     unsupported, validate_op_enabled,
 };
-use crate::stream_tunnel::{authorise_tunnel_principal, validate_tunnel_fields};
+use crate::stream_tunnel::{authorise_tunnel_relay, validate_tunnel_fields};
 
 /// Maximum time to wait for a downstream node's opening `{"protocol": 1}` greeting line.
 const DOWNSTREAM_GREETING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -262,12 +262,14 @@ fn authorise_relay(
     host: &Host,
     config: &ConfigStore,
     pinned: Option<&str>,
+    door: Door,
     pairing_id: Option<&str>,
     as_principal: Option<&str>,
     inner_op: &Op,
+    hops: u32,
 ) -> Result<String, (Option<String>, ErrorBody)> {
     if matches!(inner_op, Op::Tunnel) {
-        return authorise_tunnel_principal(host, config, pinned, pairing_id, as_principal);
+        return authorise_tunnel_relay(host, config, pinned, door, pairing_id, as_principal, hops);
     }
     if let Some(pid) = pairing_id
         && let Err(error) = check_pairing_not_revoked(config, pid)
@@ -391,6 +393,20 @@ impl RelayAuthCheck {
                     .map_err(|err| machine_or(err, &self.host_name))?;
             }
             RelayAuthTarget::Tunnel => {
+                if self.pairing_id.is_none() {
+                    let caller = self
+                        .pinned
+                        .as_deref()
+                        .unwrap_or_else(|| policy.default_principal());
+                    let (_, caller_role) = policy.role_of(caller);
+                    if !caller_role.delegate {
+                        return Err(ErrorBody::new(
+                            ErrorCode::Denied,
+                            format!("{caller} may no longer delegate an open stream tunnel."),
+                        )
+                        .with_machine(&self.host_name));
+                    }
+                }
                 let (role_name, _) = policy.role_of(&principal);
                 if role_name == NOBODY {
                     return Err(ErrorBody::new(
@@ -666,10 +682,18 @@ pub(crate) enum RuntimeChoice {
 
 impl RuntimeChoice {
     pub(crate) fn acquire(options: &StreamServeOptions, host: &Host) -> Result<Self, ErrorBody> {
+        // Bidirectional relays and tunnels run synchronous `output.write_all` on the caller thread
+        // inside `block_on` while `writer_task` runs on the Tokio runtime; borrowing a
+        // `current_thread` runtime would let a blocked stdout stall the opposite direction.
         if let Some(handle) = options
             .runtime
             .clone()
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
+            .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            .or_else(|| {
+                tokio::runtime::Handle::try_current()
+                    .ok()
+                    .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            })
         {
             return Ok(RuntimeChoice::Borrowed(handle));
         }
@@ -791,9 +815,11 @@ pub(crate) fn serve_relay_remote_spawned<R: Read + Send + 'static, W: Write>(
         host,
         &config,
         pinned,
+        door,
         options.pairing_id.as_deref(),
         as_principal.as_deref(),
         &inner_op,
+        hops,
     ) {
         Ok(principal) => principal,
         Err((principal, error)) => {
@@ -2142,9 +2168,11 @@ async fn relay_keep_open_gets<W: Write>(
                         host,
                         config,
                         pinned,
+                        door,
                         options.pairing_id.as_deref(),
                         hdr.as_principal.as_deref(),
                         &inner_op,
+                        next_hops.saturating_sub(1),
                     ) {
                         Ok(p) => p,
                         Err((principal, error)) => {
@@ -3005,6 +3033,38 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
     output: &mut BufWriter<W>,
 ) -> Result<(), ErrorBody> {
     let audit_tool = "stream.tunnel";
+    // On the first-hop relay (live paired device session), cap concurrent open tunnels per pairing
+    // using the existing `state/device-sessions/` registry before opening downstream SSH.
+    let _tunnel_slot = if let Some(pid) = options.pairing_id.as_deref() {
+        let slot_device = device.unwrap_or(pid);
+        match legion_tools::device::sessions::acquire_tunnel_slot(
+            host.paths(),
+            slot_device,
+            pid,
+            &principal,
+            legion_tools::device::sessions::MAX_CONCURRENT_TUNNELS_PER_PAIRING,
+        ) {
+            Ok(slot) => Some(slot),
+            Err(error) => {
+                let error = machine_or(error, host.name());
+                let _ = reply_error(output, &error);
+                record_for_target(
+                    host,
+                    target,
+                    Some(principal),
+                    door,
+                    device,
+                    audit_tool,
+                    recorded,
+                    started,
+                    &Err(error.clone()),
+                );
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let opened = match open_and_greet_downstream(
         fleet,
         config,

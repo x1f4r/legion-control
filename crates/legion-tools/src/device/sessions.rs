@@ -12,20 +12,36 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jiff::Timestamp;
 use legion_core::Paths;
 use legion_core::proto::{ErrorBody, ErrorCode};
 use legion_os::atomic::{WriteOptions, write_atomic};
+use legion_os::lock::{FileLock, LockMode};
 use legion_os::procid::{self, ProcessId};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::task::JoinSet;
 
 use super::store::{ensure_private_dir, format_rfc3339};
 
 /// Subdirectory under `state/` storing active paired-device session records.
 const SESSIONS_DIR_NAME: &str = "device-sessions";
+
+/// Lock file inside `state/device-sessions/` serialising concurrent tunnel slot acquisition.
+const TUNNEL_SLOT_LOCK_FILE: &str = ".tunnel-slot.lock";
+
+/// Maximum time waiting to acquire the tunnel slot lock before failing with `busy`.
+const TUNNEL_SLOT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum concurrent relayed `op: "tunnel"` sessions one paired device may hold open on a
+/// first-hop relay at the same time.
+pub const MAX_CONCURRENT_TUNNELS_PER_PAIRING: usize = 4;
+
+/// Monotonic sequence counter disambiguating multiple tunnel slot files from one process.
+static TUNNEL_SLOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default grace period between graceful termination and forceful kill when revoking a device.
 pub const DEFAULT_TERMINATE_GRACE: Duration = Duration::from_secs(2);
@@ -44,6 +60,9 @@ pub enum SessionRecordKind {
     /// this device (retained while `sshd` lives so idle `ControlMaster` connections are also ended
     /// on `device.remove`).
     SshConnection,
+    /// An active relayed `op: "tunnel"` slot held by a paired device on the first-hop relay
+    /// (counted against [`MAX_CONCURRENT_TUNNELS_PER_PAIRING`] and deleted when the tunnel ends).
+    Tunnel,
 }
 
 /// Identifies a paired device whose live sessions should be terminated.
@@ -250,6 +269,147 @@ impl Drop for DeviceSessionGuard {
     }
 }
 
+/// RAII guard holding one concurrent relayed-tunnel slot for a paired device under
+/// `state/device-sessions/` and releasing it when the tunnel ends.
+pub struct TunnelSessionGuard {
+    path: PathBuf,
+}
+
+impl TunnelSessionGuard {
+    /// Path of the tunnel slot record file managed by this guard.
+    #[cfg(test)]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TunnelSessionGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Atomically sweeps stale tunnel records and acquires one concurrent relayed-tunnel slot for
+/// `pairing_id` (capped at `max_tunnels`) under `state/device-sessions/`.
+///
+/// Returns `ErrorCode::Busy` with `details.reason = "tunnel_limit"` when `pairing_id` already has
+/// `max_tunnels` live tunnel sessions open on this node.
+pub fn acquire_tunnel_slot(
+    paths: &Paths,
+    device: &str,
+    pairing_id: &str,
+    principal: &str,
+    max_tunnels: usize,
+) -> Result<TunnelSessionGuard, ErrorBody> {
+    let expected_exe = std::env::current_exe().ok();
+    acquire_tunnel_slot_with_exe(
+        paths,
+        device,
+        pairing_id,
+        principal,
+        max_tunnels,
+        expected_exe.as_deref(),
+    )
+}
+
+fn acquire_tunnel_slot_with_exe(
+    paths: &Paths,
+    device: &str,
+    pairing_id: &str,
+    principal: &str,
+    max_tunnels: usize,
+    expected_exe: Option<&Path>,
+) -> Result<TunnelSessionGuard, ErrorBody> {
+    validate_device_label(device)?;
+    validate_device_label(pairing_id)?;
+    let dir = sessions_dir(paths);
+    ensure_private_dir(&dir)?;
+
+    let lock_path = dir.join(TUNNEL_SLOT_LOCK_FILE);
+    let _lock = FileLock::acquire_private_timeout(
+        &lock_path,
+        LockMode::Exclusive,
+        TUNNEL_SLOT_LOCK_TIMEOUT,
+    )
+    .map_err(|error| {
+        ErrorBody::new(
+            ErrorCode::Busy,
+            format!("Could not coordinate open tunnel slots for {device}: {error}."),
+        )
+        .with_hint("Retry opening the sealed session shortly.")
+    })?;
+
+    let current_boot = procid::boot_id().map_err(|error| {
+        ErrorBody::new(
+            ErrorCode::Internal,
+            format!("Cannot determine boot identity for tunnel slot tracking: {error}."),
+        )
+    })?;
+    let identity = procid::current().map_err(|error| {
+        ErrorBody::new(
+            ErrorCode::Internal,
+            format!("Cannot determine current process identity for tunnel slot tracking: {error}."),
+        )
+    })?;
+
+    let mut active = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            match is_live_session_file(&path, Some(&current_boot), expected_exe) {
+                Some(record) => {
+                    if record.kind == SessionRecordKind::Tunnel
+                        && record.pairing_id.as_deref() == Some(pairing_id)
+                    {
+                        active += 1;
+                    }
+                }
+                None => {
+                    let _ = remove_ignoring_not_found(&path);
+                }
+            }
+        }
+    }
+
+    if active >= max_tunnels {
+        return Err(ErrorBody::new(
+            ErrorCode::Busy,
+            format!(
+                "Device {device} already has {active} open sealed tunnels (limit {max_tunnels})."
+            ),
+        )
+        .with_hint("Close an existing sealed session before opening another tunnel.")
+        .with_details(json!({
+            "reason": "tunnel_limit",
+            "limit": max_tunnels,
+            "active": active,
+        })));
+    }
+
+    let now = Timestamp::now();
+    let started = Timestamp::from_second(now.as_second())
+        .map(format_rfc3339)
+        .unwrap_or_else(|_| format_rfc3339(now));
+    let record = DeviceSessionRecord {
+        device: device.to_owned(),
+        pairing_id: Some(pairing_id.to_owned()),
+        principal: principal.to_owned(),
+        pid: identity.pid,
+        start_time: identity.start_time,
+        boot_id: current_boot,
+        started,
+        kind: SessionRecordKind::Tunnel,
+        parent_sshd: procid::sshd_session_ancestor(),
+    };
+    let seq = TUNNEL_SLOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = tunnel_slot_file_path(&dir, device, pairing_id, identity, seq);
+    write_session_record(&path, &record)?;
+    Ok(TunnelSessionGuard { path })
+}
+
 fn write_session_record(path: &Path, record: &DeviceSessionRecord) -> Result<(), ErrorBody> {
     let mut bytes = serde_json::to_vec(record).map_err(|error| {
         ErrorBody::new(
@@ -301,7 +461,7 @@ fn sweep_stale_sessions_with_exe(paths: &Paths, expected_exe: Option<&Path>) -> 
 }
 
 struct CollectedTargets {
-    gates: Vec<(PathBuf, ProcessId, Option<ProcessId>)>,
+    gates: BTreeMap<(u32, u64), (ProcessId, Vec<PathBuf>, Option<ProcessId>)>,
     sshds: BTreeMap<(u32, u64), (ProcessId, Vec<PathBuf>)>,
 }
 
@@ -357,12 +517,12 @@ async fn terminate_device_sessions_with_exe(
     })
     .await
     .unwrap_or(CollectedTargets {
-        gates: Vec::new(),
+        gates: BTreeMap::new(),
         sshds: BTreeMap::new(),
     });
 
     let mut set: JoinSet<TerminationResult> = JoinSet::new();
-    for (path, identity, parent_sshd) in collected.gates {
+    for (_, (identity, paths_to_remove, parent_sshd)) in collected.gates {
         let exe_for_gate = expected_exe.map(Path::to_path_buf);
         set.spawn(async move {
             let Some(ref expected) = exe_for_gate else {
@@ -384,7 +544,9 @@ async fn terminate_device_sessions_with_exe(
             let outcome = procid::kill_process(&identity, false, grace).await;
             let gone = matches!(outcome, Ok(true)) || !procid::is_alive(&identity);
             if gone {
-                let _ = remove_ignoring_not_found(&path);
+                for path in paths_to_remove {
+                    let _ = remove_ignoring_not_found(&path);
+                }
             }
             TerminationResult::Gate {
                 ended: gone,
@@ -458,12 +620,13 @@ fn collect_live_and_sweep(
         Ok(entries) => entries,
         Err(_) => {
             return CollectedTargets {
-                gates: Vec::new(),
+                gates: BTreeMap::new(),
                 sshds: BTreeMap::new(),
             };
         }
     };
-    let mut gates = Vec::new();
+    let mut gates: BTreeMap<(u32, u64), (ProcessId, Vec<PathBuf>, Option<ProcessId>)> =
+        BTreeMap::new();
     let mut sshds: BTreeMap<(u32, u64), (ProcessId, Vec<PathBuf>)> = BTreeMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -476,7 +639,7 @@ fn collect_live_and_sweep(
                     continue;
                 }
                 match record.kind {
-                    SessionRecordKind::Gate => {
+                    SessionRecordKind::Gate | SessionRecordKind::Tunnel => {
                         let gate_id = record.process_id();
                         if let Some(sshd_id) = record.parent_sshd
                             && procid::verify_same_account_sshd(&sshd_id)
@@ -485,7 +648,13 @@ fn collect_live_and_sweep(
                                 .entry((sshd_id.pid, sshd_id.start_time))
                                 .or_insert_with(|| (sshd_id, Vec::new()));
                         }
-                        gates.push((path, gate_id, record.parent_sshd));
+                        let slot = gates
+                            .entry((gate_id.pid, gate_id.start_time))
+                            .or_insert_with(|| (gate_id, Vec::new(), record.parent_sshd));
+                        slot.1.push(path);
+                        if slot.2.is_none() {
+                            slot.2 = record.parent_sshd;
+                        }
                     }
                     SessionRecordKind::SshConnection => {
                         let sshd_id = record.process_id();
@@ -519,7 +688,7 @@ fn is_live_session_file(
     }
     let identity = record.process_id();
     match record.kind {
-        SessionRecordKind::Gate => {
+        SessionRecordKind::Gate | SessionRecordKind::Tunnel => {
             let expected = expected_exe?;
             if !procid::verify_same_executable(&identity, expected) {
                 return None;
@@ -580,6 +749,19 @@ fn connection_file_path(
             sshd_id.pid, sshd_id.start_time
         )),
     }
+}
+
+fn tunnel_slot_file_path(
+    dir: &Path,
+    device: &str,
+    pairing_id: &str,
+    identity: ProcessId,
+    seq: u64,
+) -> PathBuf {
+    dir.join(format!(
+        "tunnel-{device}-{pairing_id}-{}-{}-{seq}.json",
+        identity.pid, identity.start_time
+    ))
 }
 
 #[cfg(test)]
@@ -918,5 +1100,90 @@ mod tests {
             guard.path().to_path_buf()
         };
         assert!(!recorded_path.exists());
+    }
+
+    #[test]
+    fn tunnel_slots_enforce_per_pairing_cap_and_sweep_stale_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().join("legion"));
+        let sess_dir = sessions_dir(&paths);
+        let pairing_a = "aa".repeat(16);
+        let pairing_b = "bb".repeat(16);
+
+        // Stale tunnel record from a dead/prior-boot process must be swept and must not consume a slot.
+        let stale_path = write_record(
+            &sess_dir,
+            &format!("tunnel-handset-{pairing_a}-999999-1-0.json"),
+            &DeviceSessionRecord {
+                device: "handset".to_owned(),
+                pairing_id: Some(pairing_a.clone()),
+                principal: "device:handset".to_owned(),
+                pid: 999_999,
+                start_time: 1,
+                boot_id: "00000000-0000-0000-0000-000000000000".to_owned(),
+                started: "2026-11-24T12:00:00Z".to_owned(),
+                kind: SessionRecordKind::Tunnel,
+                parent_sshd: None,
+            },
+        );
+
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONCURRENT_TUNNELS_PER_PAIRING {
+            guards.push(
+                acquire_tunnel_slot(
+                    &paths,
+                    "handset",
+                    &pairing_a,
+                    "device:handset",
+                    MAX_CONCURRENT_TUNNELS_PER_PAIRING,
+                )
+                .unwrap(),
+            );
+        }
+        assert!(!stale_path.exists(), "stale tunnel record must be swept");
+
+        // 5th concurrent tunnel for pairing_a must be refused with Busy + tunnel_limit.
+        let err = acquire_tunnel_slot(
+            &paths,
+            "handset",
+            &pairing_a,
+            "device:handset",
+            MAX_CONCURRENT_TUNNELS_PER_PAIRING,
+        )
+        .err()
+        .expect("5th tunnel for same pairing must be refused");
+        assert_eq!(err.code, ErrorCode::Busy);
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("tunnel_limit"))
+        );
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("limit")),
+            Some(&json!(MAX_CONCURRENT_TUNNELS_PER_PAIRING))
+        );
+
+        // A different pairing has its own independent 4-tunnel allowance.
+        let other_guard = acquire_tunnel_slot(
+            &paths,
+            "tablet",
+            &pairing_b,
+            "device:tablet",
+            MAX_CONCURRENT_TUNNELS_PER_PAIRING,
+        )
+        .unwrap();
+        assert!(other_guard.path().exists());
+
+        // Dropping one slot for pairing_a immediately lets the next tunnel succeed.
+        let dropped_path = guards.pop().unwrap().path().to_path_buf();
+        assert!(!dropped_path.exists());
+        let replacement = acquire_tunnel_slot(
+            &paths,
+            "handset",
+            &pairing_a,
+            "device:handset",
+            MAX_CONCURRENT_TUNNELS_PER_PAIRING,
+        )
+        .unwrap();
+        assert!(replacement.path().exists());
     }
 }

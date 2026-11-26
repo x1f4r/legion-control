@@ -858,18 +858,29 @@ pub fn serve_with_options<R: Read + Send + 'static, W: Write>(
                 op: inner_op,
             };
             if matches!(local_header.op, Op::Tunnel) {
-                return crate::stream_tunnel::serve_tunnel(
+                let error = ErrorBody::new(
+                    ErrorCode::Denied,
+                    format!(
+                        "Cannot relay a stream tunnel to {} itself; connect to {} directly over SSH instead.",
+                        host.name(),
+                        host.name()
+                    ),
+                )
+                .with_hint("Use a relayed stream tunnel only when reaching another fleet machine.")
+                .with_details(json!({ "reason": "tunnel_self" }))
+                .with_machine(host.name());
+                let _ = reply_error(&mut output, &error);
+                record(
                     host,
-                    pinned,
+                    pinned.map(str::to_owned),
                     door,
                     device,
-                    &options,
-                    local_header.as_principal,
+                    "stream.tunnel",
                     recorded,
                     started,
-                    reader,
-                    output,
+                    &Err(error.clone()),
                 );
+                return Err(error);
             }
             if matches!(
                 local_header.op,

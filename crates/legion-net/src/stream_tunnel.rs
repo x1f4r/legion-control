@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use legion_core::config::{ConfigStore, NodeFile};
@@ -31,11 +31,14 @@ use crate::stream_relay::{
     relay_shutdown_error,
 };
 
-/// Timeout for connecting to the node's own loopback `127.0.0.1:<port>` SSH server.
+/// Machine-readable reason returned in `details.reason` when this node cannot reach its own `sshd`.
+pub(crate) const REASON_OWN_SSHD_UNREACHABLE: &str = "own_sshd_unreachable";
+
+/// Timeout for connecting to the node's own loopback (`127.0.0.1` / `[::1]`) SSH server.
 const SELF_LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-/// Timeout per fallback address when `sshd` is not listening on `127.0.0.1`.
+/// Timeout per fallback address when `sshd` is not listening on loopback.
 const SELF_ADDR_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Maximum fallback socket addresses attempted after `127.0.0.1` fails.
+/// Maximum fallback socket addresses attempted after loopback fails.
 const MAX_SELF_FALLBACK_ADDRS: usize = 16;
 /// Grace period waiting for the tunnel writer task to finish after the read side ends.
 const TUNNEL_WRITER_JOIN_GRACE: Duration = Duration::from_millis(200);
@@ -66,27 +69,78 @@ pub(crate) fn validate_tunnel_fields(fields: &Map<String, Value>) -> Result<(), 
     ))
 }
 
-/// Checks whether a principal may open or relay a `tunnel`: pairing must not be revoked and the
-/// resolved principal's role must not be `nobody`.
-pub(crate) fn authorise_tunnel_principal(
+/// Checks whether a caller may open a top-level `op: "tunnel"` on this target node.
+///
+/// Only a delegating relay (never an HTTP door, never a paired device directly, and never a bare
+/// non-delegated call without `as`) carrying a non-`nobody` principal in `as` may open one.
+pub(crate) fn authorise_tunnel_target(
     host: &Host,
     config: &ConfigStore,
     pinned: Option<&str>,
+    door: Door,
     pairing_id: Option<&str>,
     as_principal: Option<&str>,
 ) -> Result<String, (Option<String>, ErrorBody)> {
-    if let Some(pid) = pairing_id
-        && let Err(error) = check_pairing_not_revoked(config, pid)
-    {
-        return Err((pinned.map(str::to_owned), machine_or(error, host.name())));
+    if door == Door::Http {
+        return Err((
+            pinned.map(str::to_owned),
+            ErrorBody::new(
+                ErrorCode::Denied,
+                "HTTP tokens cannot open a stream tunnel.",
+            )
+            .with_hint("Sealed sessions are opened over SSH by a paired device through a relay.")
+            .with_details(json!({ "reason": "tunnel_requires_pairing" }))
+            .with_machine(host.name()),
+        ));
+    }
+    if pairing_id.is_some() {
+        return Err((
+            pinned.map(str::to_owned),
+            ErrorBody::new(
+                ErrorCode::Denied,
+                "Paired devices cannot open a direct stream tunnel on this machine.",
+            )
+            .with_hint(
+                "Connect to this machine over SSH directly, or send op:\"relay\" with op:\"tunnel\" targeting another fleet machine.",
+            )
+            .with_details(json!({ "reason": "tunnel_requires_relay" }))
+            .with_machine(host.name()),
+        ));
     }
     let policy = config
         .get::<Policy>()
         .map_err(|error| (pinned.map(str::to_owned), machine_or(error, host.name())))?;
-    let principal = policy.resolve(as_principal, pinned).map_err(|error| {
-        let caller = pinned.map_or_else(|| policy.default_principal().to_owned(), str::to_owned);
-        (Some(caller), machine_or(error, host.name()))
-    })?;
+    let caller = pinned.unwrap_or_else(|| policy.default_principal());
+    let (_, caller_role) = policy.role_of(caller);
+    if !caller_role.delegate {
+        return Err((
+            Some(caller.to_owned()),
+            ErrorBody::new(
+                ErrorCode::Denied,
+                format!(
+                    "{caller} may not open a direct stream tunnel; only a delegating relay may open one on behalf of a device."
+                ),
+            )
+            .with_hint("Direct tunnel streams are reserved for fleet relays forwarding a paired device's sealed session.")
+            .with_details(json!({ "reason": "tunnel_requires_delegate" }))
+            .with_machine(host.name()),
+        ));
+    }
+    if as_principal.is_none() {
+        return Err((
+            Some(caller.to_owned()),
+            ErrorBody::new(
+                ErrorCode::Denied,
+                "Opening a direct stream tunnel requires a delegated `as` principal from a relaying machine.",
+            )
+            .with_hint("Connect over SSH directly instead of opening a bare tunnel.")
+            .with_details(json!({ "reason": "tunnel_requires_relay" }))
+            .with_machine(host.name()),
+        ));
+    }
+    let principal = policy
+        .resolve(as_principal, pinned)
+        .map_err(|error| (Some(caller.to_owned()), machine_or(error, host.name())))?;
     let (role_name, _) = policy.role_of(&principal);
     if role_name == NOBODY {
         return Err((
@@ -100,6 +154,87 @@ pub(crate) fn authorise_tunnel_principal(
         ));
     }
     Ok(principal)
+}
+
+/// Checks whether a caller may open `op: "relay"` wrapping `op: "tunnel"` on this relay node.
+///
+/// - HTTP tokens are always refused.
+/// - First hop (`hops == 0`, or any call carrying `pairing_id`): requires a live device pairing
+///   (`legion gate --pairing`) whose resolved principal does not have the `nobody` role.
+/// - Chained intermediate hop (`hops > 0` without `pairing_id`): requires a delegating caller
+///   carrying a non-`nobody` principal in `as`.
+pub(crate) fn authorise_tunnel_relay(
+    host: &Host,
+    config: &ConfigStore,
+    pinned: Option<&str>,
+    door: Door,
+    pairing_id: Option<&str>,
+    as_principal: Option<&str>,
+    hops: u32,
+) -> Result<String, (Option<String>, ErrorBody)> {
+    if door == Door::Http {
+        return Err((
+            pinned.map(str::to_owned),
+            ErrorBody::new(
+                ErrorCode::Denied,
+                "HTTP tokens cannot open a relayed stream tunnel.",
+            )
+            .with_hint("Sealed sessions are opened over SSH by a paired device (`legion gate`).")
+            .with_details(json!({ "reason": "tunnel_requires_pairing" }))
+            .with_machine(host.name()),
+        ));
+    }
+    if let Some(pid) = pairing_id {
+        if let Err(error) = check_pairing_not_revoked(config, pid) {
+            return Err((pinned.map(str::to_owned), machine_or(error, host.name())));
+        }
+        let policy = config
+            .get::<Policy>()
+            .map_err(|error| (pinned.map(str::to_owned), machine_or(error, host.name())))?;
+        let principal = policy.resolve(as_principal, pinned).map_err(|error| {
+            let caller =
+                pinned.map_or_else(|| policy.default_principal().to_owned(), str::to_owned);
+            (Some(caller), machine_or(error, host.name()))
+        })?;
+        let (role_name, _) = policy.role_of(&principal);
+        if role_name == NOBODY {
+            return Err((
+                Some(principal.clone()),
+                ErrorBody::new(
+                    ErrorCode::Denied,
+                    format!("{principal} has the {NOBODY} role and may not open a stream tunnel."),
+                )
+                .with_hint(
+                    "Assign a role other than nobody in policy.toml to allow sealed sessions.",
+                )
+                .with_machine(host.name()),
+            ));
+        }
+        return Ok(principal);
+    }
+
+    if hops == 0 {
+        let policy = config.get::<Policy>().ok();
+        let caller = pinned
+            .map(str::to_owned)
+            .or_else(|| policy.map(|p| p.default_principal().to_owned()));
+        return Err((
+            caller,
+            ErrorBody::new(
+                ErrorCode::Denied,
+                "Opening a relayed stream tunnel requires a live paired device session.",
+            )
+            .with_hint(
+                "Only paired devices entering via `legion gate --pairing` may start a sealed tunnel.",
+            )
+            .with_details(json!({ "reason": "tunnel_requires_pairing" }))
+            .with_machine(host.name()),
+        ));
+    }
+
+    // Chained intermediate hop (`hops > 0`, no pairing_id): same rule as target — delegating
+    // upstream relay carrying a non-`nobody` device principal in `as`.
+    authorise_tunnel_target(host, config, pinned, door, None, as_principal)
 }
 
 /// Serves a local `op: "tunnel"` operation: connects to this node's own `sshd`, writes
@@ -119,10 +254,11 @@ pub(crate) fn serve_tunnel<R: Read + Send + 'static, W: Write>(
     mut output: BufWriter<W>,
 ) -> Result<(), ErrorBody> {
     let config = ConfigStore::new(host.paths().config_dir());
-    let principal = match authorise_tunnel_principal(
+    let principal = match authorise_tunnel_target(
         host,
         &config,
         pinned,
+        door,
         options.pairing_id.as_deref(),
         as_principal.as_deref(),
     ) {
@@ -283,7 +419,7 @@ pub(crate) fn serve_tunnel<R: Read + Send + 'static, W: Write>(
                     }
                 }
             }
-            if clean_eof && !writer_stop.is_cancelled() && !writer_revoke.is_cancelled() {
+            if clean_eof || writer_stop.is_cancelled() || writer_revoke.is_cancelled() {
                 let _ = tcp_write.shutdown().await;
             }
             drop(tcp_write);
@@ -367,33 +503,61 @@ pub(crate) fn serve_tunnel<R: Read + Send + 'static, W: Write>(
     outcome
 }
 
+/// Returns `true` only when `ip` is a specific address currently assigned to a local network
+/// interface on this machine (verified by binding an ephemeral TCP port on `(ip, 0)` without
+/// transmitting any packets), rejecting unspecified (`0.0.0.0`, `::`) and multicast addresses.
+pub(crate) fn is_local_assigned_ip(ip: IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    std::net::TcpListener::bind(SocketAddr::new(ip, 0)).is_ok()
+}
+
 async fn connect_self_sshd(
     host: &Host,
     config: &ConfigStore,
     options: &StreamServeOptions,
     auth_check: &RelayAuthCheck,
 ) -> Result<TcpStream, ErrorBody> {
+    connect_self_sshd_with(host, config, options, auth_check, is_local_assigned_ip).await
+}
+
+async fn connect_self_sshd_with<F>(
+    host: &Host,
+    config: &ConfigStore,
+    options: &StreamServeOptions,
+    auth_check: &RelayAuthCheck,
+    is_local_ip: F,
+) -> Result<TcpStream, ErrorBody>
+where
+    F: Fn(IpAddr) -> bool,
+{
     let node_file = config
         .get::<NodeFile>()
         .map_err(|err| machine_or(err, host.name()))?;
     let port = legion_tools::device::self_ssh_port(&node_file)
         .map_err(|err| machine_or(err, host.name()))?;
 
-    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let loopback_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let loopback_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
     let mut errors: Vec<String> = Vec::new();
+    let mut tried = HashSet::new();
 
-    match connect_one_self_addr(
-        loopback,
-        SELF_LOOPBACK_CONNECT_TIMEOUT,
-        host,
-        options,
-        auth_check,
-    )
-    .await
-    {
-        Ok(tcp) => return Ok(tcp),
-        Err(SelfConnectErr::Terminal(err)) => return Err(err),
-        Err(SelfConnectErr::Failed(msg)) => errors.push(format!("{loopback}: {msg}")),
+    for loopback in [loopback_v4, loopback_v6] {
+        tried.insert(loopback);
+        match connect_one_self_addr(
+            loopback,
+            SELF_LOOPBACK_CONNECT_TIMEOUT,
+            host,
+            options,
+            auth_check,
+        )
+        .await
+        {
+            Ok(tcp) => return Ok(tcp),
+            Err(SelfConnectErr::Terminal(err)) => return Err(err),
+            Err(SelfConnectErr::Failed(msg)) => errors.push(format!("{loopback}: {msg}")),
+        }
     }
 
     let resolve_cancel = CancellationToken::new();
@@ -424,9 +588,6 @@ async fn connect_self_sshd(
         res = legion_tools::device::resolve_self_ssh_hosts(&node_file, resolve_cancel.clone()) => res,
     };
 
-    let mut tried = HashSet::new();
-    tried.insert(loopback);
-
     if let Ok(hosts) = advertised {
         let mut fallback_addrs = Vec::new();
         for name in hosts {
@@ -454,11 +615,16 @@ async fn connect_self_sshd(
             match looked_up {
                 Ok(Ok(iter)) => {
                     for addr in iter {
-                        if tried.insert(addr) {
-                            fallback_addrs.push(addr);
-                            if fallback_addrs.len() >= MAX_SELF_FALLBACK_ADDRS {
-                                break;
-                            }
+                        if !tried.insert(addr) {
+                            continue;
+                        }
+                        if !is_local_ip(addr.ip()) {
+                            errors.push(format!("{addr}: skipped (not a local address)"));
+                            continue;
+                        }
+                        fallback_addrs.push(addr);
+                        if fallback_addrs.len() >= MAX_SELF_FALLBACK_ADDRS {
+                            break;
                         }
                     }
                 }
@@ -492,6 +658,7 @@ async fn connect_self_sshd(
     .with_hint(
         "Check that sshd is running on this machine and matches `[devices] port` / `[devices] hosts` in node.toml.",
     )
+    .with_details(json!({ "reason": REASON_OWN_SSHD_UNREACHABLE }))
     .with_machine(host.name()))
 }
 
@@ -641,11 +808,11 @@ mod tests {
         let mut out = Vec::new();
         let req = format!(
             "{}\n",
-            json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "host": "127.0.0.1"})
+            json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal", "host": "127.0.0.1"})
         );
         let err = serve_with_options(
             &host,
-            Some("minimal"),
+            None,
             Door::Stream,
             None,
             StreamServeOptions::default(),
@@ -664,50 +831,151 @@ mod tests {
         assert!(caps.iter().any(|c| c == CAP_STREAM_RELAY_TUNNEL));
         assert_eq!(lines[1]["error"]["code"], json!("invalid_args"));
 
-        // 2. Principal with role `nobody` is denied.
+        // 2. Non-delegating caller (`minimal` / `meta_only`) cannot open direct `op: "tunnel"`.
         let mut out = Vec::new();
-        let req = format!("{}\n", json!({"protocol": STREAM_PROTOCOL, "op": "tunnel"}));
-        let err = serve_with_options(
-            &host,
-            Some("blocked"),
-            Door::Stream,
-            None,
-            StreamServeOptions::default(),
-            Cursor::new(req.clone().into_bytes()),
-            &mut out,
-        )
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Denied);
-
-        // 3. Revoked/absent pairing id is denied even for an allowed principal.
-        let pairing_id = "0123456789abcdef0123456789abcdef";
-        fs::write(host.paths().config_file("devices.toml"), "version = 1\n").unwrap();
-        let mut out = Vec::new();
+        let req = format!(
+            "{}\n",
+            json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
+        );
         let err = serve_with_options(
             &host,
             Some("minimal"),
             Door::Stream,
-            Some("old"),
-            StreamServeOptions {
-                pairing_id: Some(pairing_id.to_owned()),
-                ..StreamServeOptions::default()
-            },
+            None,
+            StreamServeOptions::default(),
             Cursor::new(req.into_bytes()),
             &mut out,
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::Denied);
-        let _ = fs::remove_file(host.paths().config_file("devices.toml"));
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("tunnel_requires_delegate"))
+        );
 
-        // 4. Non-`nobody` role with NO `fs.*` permissions succeeds and preserves bytes pipelined
-        //    right after the header line inside the same read buffer.
-        let mut pipelined =
-            format!("{}\n", json!({"protocol": STREAM_PROTOCOL, "op": "tunnel"})).into_bytes();
+        // 3. Paired device cannot open direct `op: "tunnel"` (even if pairing is valid).
+        let pairing_id = "0123456789abcdef0123456789abcdef";
+        let mut out = Vec::new();
+        let req = format!("{}\n", json!({"protocol": STREAM_PROTOCOL, "op": "tunnel"}));
+        let err = serve_with_options(
+            &host,
+            Some("minimal"),
+            Door::Ssh,
+            Some("handset"),
+            StreamServeOptions {
+                pairing_id: Some(pairing_id.to_owned()),
+                ..StreamServeOptions::default()
+            },
+            Cursor::new(req.clone().into_bytes()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Denied);
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("tunnel_requires_relay"))
+        );
+
+        // 4. HTTP door is always denied (even for delegating owner with `as`).
+        let mut out = Vec::new();
+        let req_as_minimal = format!(
+            "{}\n",
+            json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
+        );
+        let err = serve_with_options(
+            &host,
+            None,
+            Door::Http,
+            None,
+            StreamServeOptions::default(),
+            Cursor::new(req_as_minimal.into_bytes()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Denied);
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("tunnel_requires_pairing"))
+        );
+
+        // 5. Bare `op: "tunnel"` without `as` (plain owner shell) is denied.
+        let mut out = Vec::new();
+        let err = serve_with_options(
+            &host,
+            None,
+            Door::Stream,
+            None,
+            StreamServeOptions::default(),
+            Cursor::new(req.into_bytes()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Denied);
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("tunnel_requires_relay"))
+        );
+
+        // 6. Delegating caller carrying a `nobody` principal in `as` is denied.
+        let mut out = Vec::new();
+        let req_blocked = format!(
+            "{}\n",
+            json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "blocked"})
+        );
+        let err = serve_with_options(
+            &host,
+            None,
+            Door::Stream,
+            None,
+            StreamServeOptions::default(),
+            Cursor::new(req_blocked.into_bytes()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Denied);
+
+        // 7. `op: "relay"` targeting self (`on == host.name()`) with `op: "tunnel"` is refused.
+        let mut out = Vec::new();
+        let req_self = format!(
+            "{}\n",
+            json!({
+                "protocol": STREAM_PROTOCOL,
+                "op": "relay",
+                "on": "studio",
+                "request": {"protocol": STREAM_PROTOCOL, "op": "tunnel"}
+            })
+        );
+        let err = serve_with_options(
+            &host,
+            Some("minimal"),
+            Door::Ssh,
+            Some("handset"),
+            StreamServeOptions {
+                pairing_id: Some(pairing_id.to_owned()),
+                ..StreamServeOptions::default()
+            },
+            Cursor::new(req_self.into_bytes()),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Denied);
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("tunnel_self"))
+        );
+
+        // 8. Delegating caller (`owner`) with non-`nobody` `as` principal (having NO `fs.*`
+        //    permissions) succeeds and preserves bytes pipelined right after the header line.
+        let mut pipelined = format!(
+            "{}\n",
+            json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
+        )
+        .into_bytes();
         pipelined.extend_from_slice(b"SSH-2.0-pipelined-bytes\r\n");
         let mut out = Vec::new();
         serve_with_options(
             &host,
-            Some("minimal"),
+            None,
             Door::Stream,
             None,
             StreamServeOptions::default(),
@@ -731,15 +999,189 @@ mod tests {
     }
 
     #[test]
-    fn serve_tunnel_falls_back_to_advertised_host_and_reports_unreachable() {
+    fn serve_tunnel_falls_back_to_local_advertised_host_ipv6_and_never_dials_non_local() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. `is_local_assigned_ip` rejects unspecified, multicast, and RFC 5737 non-local IPs,
+        //    while accepting local loopback.
+        assert!(is_local_assigned_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_local_assigned_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert!(!is_local_assigned_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(!is_local_assigned_ip(IpAddr::V4(Ipv4Addr::new(
+            224, 0, 0, 1
+        ))));
+        assert!(!is_local_assigned_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 2, 1
+        ))));
+
+        // 2. Real listener on a non-127.0.0.1 address must NEVER be dialled when the local-IP
+        //    check says it is not a locally assigned interface address.
         let dir = tempfile::tempdir().unwrap();
-        // Bind strictly on 127.0.0.2 (if available on this OS) so 127.0.0.1:<port> fails and
-        // `connect_self_sshd` must fall back to `[devices] hosts`.
+        if let Ok(listener) = TcpListener::bind(("127.0.0.2", 0)) {
+            let port = listener.local_addr().unwrap().port();
+            if StdTcpStream::connect(("127.0.0.1", port)).is_err()
+                && StdTcpStream::connect(("::1", port)).is_err()
+            {
+                listener.set_nonblocking(true).unwrap();
+                let accepted = Arc::new(AtomicUsize::new(0));
+                let stop = Arc::new(AtomicBool::new(false));
+                let accepted_bg = Arc::clone(&accepted);
+                let stop_bg = Arc::clone(&stop);
+                let accept_thread = thread::spawn(move || {
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((_conn, _)) => {
+                                accepted_bg.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+                let host = make_host(dir.path(), "studio", port, &["127.0.0.2"]);
+                let config = ConfigStore::new(host.paths().config_dir());
+                let options = StreamServeOptions::default();
+                let auth_check = RelayAuthCheck::new(
+                    &host,
+                    None,
+                    Some("minimal"),
+                    &options,
+                    RelayAuthTarget::Tunnel,
+                );
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let err = rt
+                    .block_on(connect_self_sshd_with(
+                        &host,
+                        &config,
+                        &options,
+                        &auth_check,
+                        |ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    ))
+                    .unwrap_err();
+                stop.store(true, Ordering::Relaxed);
+                accept_thread.join().unwrap();
+                assert_eq!(err.code, ErrorCode::Unreachable);
+                assert_eq!(
+                    err.details.as_ref().and_then(|d| d.get("reason")),
+                    Some(&json!(REASON_OWN_SSHD_UNREACHABLE))
+                );
+                assert!(
+                    err.message.contains("not a local address"),
+                    "expected skipped non-local reason in message: {err}"
+                );
+                assert_eq!(
+                    accepted.load(Ordering::SeqCst),
+                    0,
+                    "non-local resolved address must never be dialled"
+                );
+            }
+        }
+
+        // 3. Configured RFC 5737 non-local IP in `[devices] hosts` is skipped without dialling
+        //    and returns `unreachable` with `details.reason == "own_sshd_unreachable"`.
+        {
+            let unused = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let unused_port = unused.local_addr().unwrap().port();
+            drop(unused);
+            let non_local_dir = tempfile::tempdir().unwrap();
+            let host = make_host(non_local_dir.path(), "studio", unused_port, &["192.0.2.1"]);
+            let started = Instant::now();
+            let mut out = Vec::new();
+            let err = serve_with_options(
+                &host,
+                None,
+                Door::Stream,
+                None,
+                StreamServeOptions::default(),
+                Cursor::new(
+                    format!(
+                        "{}\n",
+                        json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
+                    )
+                    .into_bytes(),
+                ),
+                &mut out,
+            )
+            .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "non-local IP must be rejected locally without waiting on network connect timeout (took {:?})",
+                started.elapsed()
+            );
+            assert_eq!(err.code, ErrorCode::Unreachable);
+            assert_eq!(
+                err.details.as_ref().and_then(|d| d.get("reason")),
+                Some(&json!(REASON_OWN_SSHD_UNREACHABLE))
+            );
+            assert!(err.message.contains("not a local address"), "{err}");
+        }
+
+        // 4. IPv6 loopback `[::1]` works when `sshd` listens only on `[::1]`.
+        if let Ok(v6_listener) = TcpListener::bind(("::1", 0)) {
+            let v6_port = v6_listener.local_addr().unwrap().port();
+            if StdTcpStream::connect(("127.0.0.1", v6_port)).is_err() {
+                let echo_thread = thread::spawn(move || {
+                    if let Ok((mut conn, _)) = v6_listener.accept() {
+                        let mut buf = [0u8; 256];
+                        if let Ok(n) = conn.read(&mut buf)
+                            && n > 0
+                        {
+                            let _ = conn.write_all(&buf[..n]);
+                        }
+                    }
+                });
+                let v6_dir = tempfile::tempdir().unwrap();
+                let host = make_host(v6_dir.path(), "studio", v6_port, &[]);
+                let mut req = format!(
+                    "{}\n",
+                    json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
+                )
+                .into_bytes();
+                req.extend_from_slice(b"via-ipv6-loopback");
+                let mut out = Vec::new();
+                serve_with_options(
+                    &host,
+                    None,
+                    Door::Stream,
+                    None,
+                    StreamServeOptions::default(),
+                    Cursor::new(req),
+                    &mut out,
+                )
+                .unwrap();
+                let mut reader = BufReader::new(Cursor::new(out));
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap(),
+                    json!({"tunnel": true})
+                );
+                let mut echoed = Vec::new();
+                reader.read_to_end(&mut echoed).unwrap();
+                assert_eq!(echoed, b"via-ipv6-loopback");
+                echo_thread.join().unwrap();
+            }
+        }
+
+        // 5. Local `ListenAddress` (`127.0.0.2`) still works when `127.0.0.1` and `[::1]` fail,
+        //    and closing it returns `unreachable` with `details.reason == "own_sshd_unreachable"`.
         let Ok(listener) = TcpListener::bind(("127.0.0.2", 0)) else {
             return;
         };
         let port = listener.local_addr().unwrap().port();
-        if StdTcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if StdTcpStream::connect(("127.0.0.1", port)).is_ok()
+            || StdTcpStream::connect(("::1", port)).is_ok()
+        {
             return;
         }
         let echo_thread = thread::spawn(move || {
@@ -754,13 +1196,16 @@ mod tests {
         });
 
         let host = make_host(dir.path(), "studio", port, &["127.0.0.2"]);
-        let mut req =
-            format!("{}\n", json!({"protocol": STREAM_PROTOCOL, "op": "tunnel"})).into_bytes();
+        let mut req = format!(
+            "{}\n",
+            json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
+        )
+        .into_bytes();
         req.extend_from_slice(b"via-fallback");
         let mut out = Vec::new();
         serve_with_options(
             &host,
-            Some("minimal"),
+            None,
             Door::Stream,
             None,
             StreamServeOptions::default(),
@@ -782,27 +1227,38 @@ mod tests {
         assert_eq!(echoed, b"via-fallback");
         echo_thread.join().unwrap();
 
-        // With the listener now closed on both 127.0.0.1 and 127.0.0.2, tunnel returns `unreachable`.
         let mut out = Vec::new();
         let err = serve_with_options(
             &host,
-            Some("minimal"),
+            None,
             Door::Stream,
             None,
             StreamServeOptions::default(),
             Cursor::new(
-                format!("{}\n", json!({"protocol": STREAM_PROTOCOL, "op": "tunnel"})).into_bytes(),
+                format!(
+                    "{}\n",
+                    json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
+                )
+                .into_bytes(),
             ),
             &mut out,
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::Unreachable);
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!(REASON_OWN_SSHD_UNREACHABLE))
+        );
         let lines: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(lines[1]["error"]["code"], json!("unreachable"));
+        assert_eq!(
+            lines[1]["error"]["details"]["reason"],
+            json!(REASON_OWN_SSHD_UNREACHABLE)
+        );
     }
 
     #[test]
@@ -818,7 +1274,7 @@ mod tests {
         let serve_thread = thread::spawn(move || {
             serve_with_options(
                 &host_bg,
-                Some("minimal"),
+                None,
                 Door::Stream,
                 None,
                 StreamServeOptions {
@@ -837,7 +1293,7 @@ mod tests {
         writeln!(
             client_w,
             "{}",
-            json!({"protocol": STREAM_PROTOCOL, "op": "tunnel"})
+            json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
         )
         .unwrap();
         client_w.flush().unwrap();
