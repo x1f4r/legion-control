@@ -38,7 +38,9 @@ sudo apt-get install ./legion_<ver>-1_amd64.deb
 
 The package installs `/usr/bin/legion`, the manual page (`man legion`), and an optional systemd user
 unit at `/usr/lib/systemd/user/legion-serve.service` (disabled by default; enable it with
-`systemctl --user enable --now legion-serve.service`). `apt-get` pulls in `openssh-client` by
+`systemctl --user enable --now legion-serve.service`, and also run
+`sudo loginctl enable-linger "$USER"` on a headless machine if you want it to start at boot before
+you log in). `apt-get` pulls in `openssh-client` by
 default via `Recommends`. Package-managed installations refuse `meta.update` and `fleet.install` so
 `apt` remains the single owner of `/usr/bin/legion`; upgrade by installing the newer `.deb` with
 `sudo apt-get install ./legion_<ver>-1_amd64.deb`. To remove, disable the user unit first if you
@@ -82,7 +84,10 @@ sudo pacman -U target/packages/legion-app-*-x86_64.pkg.tar.zst
 ```
 
 `openssh` is an optional dependency of `legion` — install it with `sudo pacman -S openssh` if it is
-not already present so Legion can reach remote machines. If you prefer not to build `legion-app`
+not already present so Legion can reach remote machines. As on Debian and Ubuntu, the packaged
+`legion-serve.service` user unit is disabled by default; enable it with
+`systemctl --user enable --now legion-serve.service` (plus `sudo loginctl enable-linger "$USER"` to
+start it at boot before any login). If you prefer not to build `legion-app`
 from source, the Linux `.AppImage` also runs on Arch once `webkit2gtk-4.1` and `gtk3` are
 installed. To remove `legion`, disable the user unit first if you enabled it
 (`systemctl --user disable --now legion-serve.service`), then run `sudo pacman -R legion` (your
@@ -251,6 +256,8 @@ Files inside the configuration directory (all strict TOML — unknown keys are r
   `[serve]`, and `[devices]`. Machine-local; never synced.
 - `fleet.toml` — other machines this node can reach.
 - `policy.toml` — principals, roles, allow/deny rules, and path confinement.
+- `devices.toml` — paired devices, their keys and roles, and permanent removal tombstones.
+- `favorites.toml` — saved folders and files shown across controllers.
 - `projects.toml` — named projects, their per-machine directories, and tasks.
 - `tokens.toml` — BLAKE3 hashes of bearer tokens for `legion serve`. Machine-local; never synced.
 - `tools.d/*.toml` — user-defined extension tools.
@@ -264,6 +271,7 @@ Files inside the state directory:
   and `config.write`.
 - `dist/<version>/<target>/` — verified release binaries cached by `meta.update` and
   `fleet.install`.
+- `updates/<channel>/<sequence>/` — signed fleet update sets stored by `update.publish`.
 
 A missing configuration file means its empty default. A file that fails to parse fails the call
 that needed it, naming the file and line number, rather than falling back to a default that might

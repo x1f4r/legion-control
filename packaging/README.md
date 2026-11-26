@@ -26,6 +26,14 @@ in the background:
 systemctl --user enable --now legion-serve.service
 ```
 
+Without systemd user lingering, the user unit runs only while your account has an active login
+session (starting again after a reboot once you log in). On a headless machine where `legion serve`
+should start at boot before any login, also enable lingering once:
+
+```sh
+sudo loginctl enable-linger "$USER"
+```
+
 ## Debian and Ubuntu (`.deb`)
 
 ### Build
