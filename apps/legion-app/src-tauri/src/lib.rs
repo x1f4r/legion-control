@@ -986,6 +986,12 @@ mod tests {
             "Linux bundle.longDescription should be set so DEBIAN/control does not emit (none)"
         );
 
+        assert_eq!(
+            conf.pointer("/bundle/category").and_then(|v| v.as_str()),
+            Some("Utility"),
+            "Linux bundle.category should be Utility so legion-app.desktop does not emit an empty Categories= line"
+        );
+
         let template_rel = conf
             .pointer("/bundle/linux/deb/desktopTemplate")
             .and_then(|v| v.as_str())

@@ -484,6 +484,7 @@ jobs:
           rm -rf "$UNPACKED"
           dpkg-deb -x "$DEB" "$UNPACKED"
           grep -qx 'Name=Legion' "$UNPACKED/usr/share/applications/legion-app.desktop"
+          grep -qx 'Categories=Utility;' "$UNPACKED/usr/share/applications/legion-app.desktop"
       - name: Launch Linux release and debug apps under Xvfb, verify ready marker and content media decoding
         run: |
           set -euo pipefail
