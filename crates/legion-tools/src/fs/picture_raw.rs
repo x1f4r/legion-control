@@ -522,14 +522,18 @@ impl<R: Read + Seek> Walker<'_, R> {
         Ok(Some((entries, next)))
     }
 
-    /// Reads the first SHORT or LONG value of `entry`.
+    /// Reads the first BYTE, SHORT or LONG value of `entry`.
     fn first_value(&mut self, view: TiffView, entry: &Entry) -> io::Result<Option<u32>> {
         Ok(self
             .values(view, entry, 1)?
             .and_then(|v| v.first().copied()))
     }
 
-    /// Reads up to `max` SHORT, LONG or IFD values of `entry`, inline or at its offset.
+    /// Reads up to `max` BYTE, SHORT, LONG or IFD values of `entry`, inline or at its offset.
+    ///
+    /// The specification types fields like BitsPerSample as SHORT, but the `tiff` crate accepts
+    /// any unsigned integer type, so the locator does too: a field it skipped would leave the
+    /// memory estimate on a default the decoder does not use.
     fn values(
         &mut self,
         view: TiffView,
@@ -537,6 +541,7 @@ impl<R: Read + Seek> Walker<'_, R> {
         max: usize,
     ) -> io::Result<Option<Vec<u32>>> {
         let unit = match entry.typ {
+            1 => 1usize,
             3 => 2usize,
             4 | 13 => 4usize,
             _ => return Ok(None),
@@ -559,10 +564,10 @@ impl<R: Read + Seek> Walker<'_, R> {
         };
         let mut out = Vec::with_capacity(count);
         for chunk in bytes.chunks_exact(unit).take(count) {
-            let v = if unit == 2 {
-                view.endian.u16(chunk).map(u32::from)
-            } else {
-                view.endian.u32(chunk)
+            let v = match unit {
+                1 => chunk.first().copied().map(u32::from),
+                2 => view.endian.u16(chunk).map(u32::from),
+                _ => view.endian.u32(chunk),
             };
             if let Some(v) = v {
                 out.push(v);
@@ -1238,6 +1243,23 @@ mod tests {
             None
         );
         assert_eq!(with(&[tiles[0], tiles[1]]), None);
+    }
+
+    #[test]
+    fn reads_byte_typed_bits_and_samples_like_the_decoder() {
+        // BitsPerSample as BYTE[3] = 16, 16, 16 inline, SamplesPerPixel as BYTE 3.
+        let main = main_of(&[
+            SIZE_64X48[0],
+            SIZE_64X48[1],
+            (
+                TAG_BITS_PER_SAMPLE,
+                1,
+                3,
+                u32::from_le_bytes([16, 16, 16, 0]),
+            ),
+            (TAG_SAMPLES_PER_PIXEL, 1, 1, 3),
+        ]);
+        assert_eq!((main.bits_per_sample, main.samples_per_pixel), (16, 3));
     }
 
     #[test]
