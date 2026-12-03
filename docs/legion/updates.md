@@ -373,5 +373,5 @@ node accept and serve preview sets:
   (`chmod +x`). For a Debian/Ubuntu package install instead, run
   `sudo apt-get install ./legion-app_<ver>+<seq>_amd64.deb` (later updates download and verify the
   new `.deb` and show the install command). Install the node binary with
-  `install -m 755 legion-linux-x86_64 /home/me/.local/bin/legion` and restart the `legion` user
-  service if running.
+  `install -m 755 legion-linux-x86_64 /home/me/.local/bin/legion` and restart `legion serve` (for
+  example `systemctl --user restart legion-serve.service`) if it is running.
