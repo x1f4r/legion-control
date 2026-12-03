@@ -258,6 +258,7 @@ pub(crate) fn parse_relay_inner(
     Ok((inner_op, sanitized))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn authorise_relay(
     host: &Host,
     config: &ConfigStore,

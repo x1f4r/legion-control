@@ -460,8 +460,12 @@ fn sweep_stale_sessions_with_exe(paths: &Paths, expected_exe: Option<&Path>) -> 
     removed
 }
 
+/// A gate or tunnel process, the record files naming it, and the `sshd` connection it runs under
+/// when its records say.
+type GateRecords = (ProcessId, Vec<PathBuf>, Option<ProcessId>);
+
 struct CollectedTargets {
-    gates: BTreeMap<(u32, u64), (ProcessId, Vec<PathBuf>, Option<ProcessId>)>,
+    gates: BTreeMap<(u32, u64), GateRecords>,
     sshds: BTreeMap<(u32, u64), (ProcessId, Vec<PathBuf>)>,
 }
 
@@ -625,8 +629,7 @@ fn collect_live_and_sweep(
             };
         }
     };
-    let mut gates: BTreeMap<(u32, u64), (ProcessId, Vec<PathBuf>, Option<ProcessId>)> =
-        BTreeMap::new();
+    let mut gates: BTreeMap<(u32, u64), GateRecords> = BTreeMap::new();
     let mut sshds: BTreeMap<(u32, u64), (ProcessId, Vec<PathBuf>)> = BTreeMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
