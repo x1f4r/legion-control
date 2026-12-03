@@ -2052,12 +2052,14 @@ fn bridge_nonblocking_channel(
         }
         mark_eof(&mut eof_marked);
         rx_done.cancel();
-        if !remote_closed {
-            // Wait for `sshd` to send `SSH_MSG_CHANNEL_CLOSE` after `tx_task` sends `EOF`:
-            // `russh` automatically replies with `CHANNEL_CLOSE` via `close_from_peer` and
-            // delivers `ChannelMsg::Close` here as soon as OpenSSH has freed its `MaxSessions`
-            // slot. Only force a local `close()` if a misbehaving remote ignores stdin EOF.
-            let closed_cleanly = tokio::time::timeout(Duration::from_secs(2), async {
+        // Wait for `sshd` to send `SSH_MSG_CHANNEL_CLOSE` after `tx_task` sends `EOF`: `russh`
+        // replies with its own `CHANNEL_CLOSE` and delivers `ChannelMsg::Close` here as soon as
+        // OpenSSH has freed its `MaxSessions` slot. A remote that ignores EOF never closes, so
+        // after the grace period the send task closes the channel itself. Exactly one of the two
+        // tokens fires: the send task stops at whichever it sees first, and seeing "closed by the
+        // remote" first would skip the close it still owes.
+        let closed_cleanly = remote_closed
+            || tokio::time::timeout(Duration::from_secs(2), async {
                 while let Some(msg) = read_half.wait().await {
                     if matches!(msg, ChannelMsg::Close) {
                         return true;
@@ -2067,11 +2069,11 @@ fn bridge_nonblocking_channel(
             })
             .await
             .unwrap_or(false);
-            if !closed_cleanly {
-                rx_force_close.cancel();
-            }
+        if closed_cleanly {
+            rx_remote_closed.cancel();
+        } else {
+            rx_force_close.cancel();
         }
-        rx_remote_closed.cancel();
     });
 
     let tx_cancel = channel_cancel.clone();
@@ -2087,20 +2089,20 @@ fn bridge_nonblocking_channel(
             if !stdin_open {
                 tokio::select! {
                     biased;
-                    () = tx_remote_closed.cancelled() => break,
                     () = tx_force_close.cancelled() => {
                         let _ = tokio::time::timeout(Duration::from_secs(1), write_half.close()).await;
                         break;
                     }
+                    () = tx_remote_closed.cancelled() => break,
                 }
             }
             tokio::select! {
                 biased;
-                () = tx_remote_closed.cancelled() => break,
                 () = tx_force_close.cancelled() => {
                     let _ = tokio::time::timeout(Duration::from_secs(1), write_half.close()).await;
                     break;
                 }
+                () = tx_remote_closed.cancelled() => break,
                 () = tx_cancel.cancelled() => {
                     let _ = tokio::time::timeout(Duration::from_secs(1), write_half.eof()).await;
                     stdin_open = false;
@@ -2119,11 +2121,11 @@ fn bridge_nonblocking_channel(
                         // closed while the remote's send window is full (e.g. peer stopped reading).
                         let send_res = tokio::select! {
                             biased;
-                            () = tx_remote_closed.cancelled() => break,
                             () = tx_force_close.cancelled() => {
                                 let _ = tokio::time::timeout(Duration::from_secs(1), write_half.close()).await;
                                 break;
                             }
+                            () = tx_remote_closed.cancelled() => break,
                             () = tx_cancel.cancelled() => {
                                 let _ = tokio::time::timeout(Duration::from_secs(1), write_half.eof()).await;
                                 stdin_open = false;

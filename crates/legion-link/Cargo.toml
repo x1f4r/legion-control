@@ -58,5 +58,10 @@ name = "sealed_sessions"
 path = "tests/sealed_sessions.rs"
 required-features = ["ssh"]
 
+[[test]]
+name = "ssh_bridge"
+path = "tests/ssh_bridge.rs"
+required-features = ["ssh"]
+
 [lints]
 workspace = true
