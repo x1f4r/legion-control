@@ -16,7 +16,8 @@
 //!    at once with calls answered mid-transfer (one hop and two), six downloads with three uploads,
 //!    and a relay that stops reading, which must close only that tunnel.
 //! 6. A target that cannot reach its own sshd, before and after the ratchet.
-//! 7. A content stream opened before the ratchet reopening sealed once it engages.
+//! 7. A content stream opened before the ratchet continuing sealed once it engages, whether it
+//!    had parked or was still being read.
 //! 8. Fleet-wide calls keeping ratcheted machines out of a relay's unsealed fan-out.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
