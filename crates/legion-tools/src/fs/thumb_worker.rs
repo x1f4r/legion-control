@@ -871,7 +871,7 @@ fn open_inherited_stdin_regular_file(label_path: &Path) -> Result<(File, u64), E
         ErrorBody::new(
             ErrorCode::Failed,
             format!(
-                "Audio worker could not access inherited file handle for {}: {err}.",
+                "The decode worker could not access the file handle it was given for {}: {err}.",
                 label_path.display()
             ),
         )
@@ -880,7 +880,7 @@ fn open_inherited_stdin_regular_file(label_path: &Path) -> Result<(File, u64), E
         ErrorBody::new(
             ErrorCode::Failed,
             format!(
-                "Audio worker could not inspect inherited handle for {}: {err}.",
+                "The decode worker could not inspect the file handle it was given for {}: {err}.",
                 label_path.display()
             ),
         )
@@ -898,7 +898,7 @@ fn open_inherited_stdin_regular_file(label_path: &Path) -> Result<(File, u64), E
         ErrorBody::new(
             ErrorCode::Failed,
             format!(
-                "Audio worker could not seek {}: {err}.",
+                "The decode worker could not seek {}: {err}.",
                 label_path.display()
             ),
         )
