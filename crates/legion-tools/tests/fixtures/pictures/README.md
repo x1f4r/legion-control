@@ -49,3 +49,7 @@ mutating the fixtures above, and contain no picture content of their own.
 | `planar-tiled-rgb8.tif` | A spec-valid planar (PlanarConfiguration 2) tiled RGB TIFF that trips an assertion in `tiff` 0.11.3. |
 | `tiff-fuzz-panic-1.tif`, `tiff-fuzz-worker-crash-1.tif`, `tiff-fuzz-worker-crash-2.tif`, `tiff-fuzz-mem-1.tif` to `tiff-fuzz-mem-4.tif` | Mutated planar tiled TIFFs that tripped the same assertion or asked `tiff` for 256 MiB. |
 | `heic-sps-bit-depth-overflow.heic`, `heic-fuzz-panic-1.heic`, `heic-fuzz-panic-2.heic` | HEVC parameter sets whose bit depth fields overflow inside `heic-rs` 0.1.5 (a panic in debug builds only). |
+| `tiff-float-predictor-wide-tile.tif` | A 1x1 floating-point picture in tiles 20,000,000 pixels wide, for which `tiff` allocated a 320 MiB row. |
+| `tiff-strip-offsets-prealloc.tif` | A 16x16 picture that lists 8,000,000 strips, which `tiff` reserved memory for before reading any. |
+| `tiff-fuzz-mem-5.tif` | A Photometric field with 1,441,793 values, which `tiff` read in full. |
+| `tiff-jpeg-compression.tif` | JPEG-in-TIFF whose one strip is a 16384x16384 JPEG; `tiff` decodes it with no size limit. |

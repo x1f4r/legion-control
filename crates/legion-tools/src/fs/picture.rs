@@ -613,12 +613,15 @@ fn source_too_large(label: &Path, file_len: u64, limit: u64) -> ErrorBody {
 /// The error for an IFD0 layout refused before decoding. It is not terminal, so a raw file's
 /// embedded preview is still tried.
 fn layout_refused(label: &Path, refusal: TiffRefusal) -> ErrorBody {
-    ErrorBody::new(
-        ErrorCode::Unsupported,
-        format!("{}: the picture {}.", label.display(), refusal.describe()),
-    )
-    .with_hint("Open or download the original picture instead.")
-    .with_details(json!({ "reason": "unsupported_feature", "format": "TIFF" }))
+    let message = format!("{}: the picture {}.", label.display(), refusal.describe());
+    if refusal.is_unsupported_feature() {
+        return ErrorBody::new(ErrorCode::Unsupported, message)
+            .with_hint("Open or download the original picture instead.")
+            .with_details(json!({ "reason": "unsupported_feature", "format": "TIFF" }));
+    }
+    ErrorBody::new(ErrorCode::Failed, message)
+        .with_hint("The file may be corrupted or built to waste memory; open or download the original instead.")
+        .with_details(json!({ "reason": "malformed", "format": "TIFF" }))
 }
 
 fn no_preview(label: &Path) -> ErrorBody {

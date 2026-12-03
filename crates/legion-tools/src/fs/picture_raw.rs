@@ -67,10 +67,31 @@ const TAG_STRIP_OFFSETS: u16 = 0x0111;
 const TAG_ORIENTATION: u16 = 0x0112;
 const TAG_SAMPLES_PER_PIXEL: u16 = 0x0115;
 const TAG_STRIP_BYTE_COUNTS: u16 = 0x0117;
+const TAG_ROWS_PER_STRIP: u16 = 0x0116;
 const TAG_PLANAR_CONFIGURATION: u16 = 0x011C;
 const TAG_TILE_WIDTH: u16 = 0x0142;
 const TAG_TILE_LENGTH: u16 = 0x0143;
 const TAG_TILE_OFFSETS: u16 = 0x0144;
+const TAG_TILE_BYTE_COUNTS: u16 = 0x0145;
+/// Fields the TIFF decoder reads in full while opening IFD0 that hold one value, or one per
+/// sample: NewSubfileType, ImageWidth, ImageLength, BitsPerSample, Compression, Photometric,
+/// FillOrder, Orientation, SamplesPerPixel, RowsPerStrip, PlanarConfiguration, Predictor,
+/// TileWidth, TileLength, ExtraSamples, SampleFormat, YCbCrSubSampling.
+const DECODER_SHORT_FIELDS: [u16; 17] = [
+    0x00FE, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x010A, 0x0112, 0x0115, 0x0116, 0x011C, 0x013D,
+    0x0142, 0x0143, 0x0152, 0x0153, 0x0212,
+];
+/// Most values any field in [`DECODER_SHORT_FIELDS`] may hold: at most five samples, with room
+/// for writers that pad.
+const MAX_SHORT_FIELD_VALUES: u32 = 16;
+/// Compression schemes IFD0 may use: none, LZW, Deflate (both codes) and PackBits. JPEG-in-TIFF
+/// (6 and 7) is excluded because the inner JPEG decoder is not given the picture's limits.
+const DECODABLE_COMPRESSIONS: [u32; 5] = [1, 5, 8, 32946, 32773];
+/// Most samples per pixel a picture uses (CMYK with alpha).
+const MAX_SAMPLES_PER_PIXEL: u32 = 5;
+/// Tiles may exceed the picture (they are padded to multiples of 16), but never by more than
+/// this much: one padded tile is decoded whole, so its size, not the picture's, sets the cost.
+const MAX_TILE_SIDE_BEYOND_PICTURE: u32 = 1024;
 const TAG_SUB_IFDS: u16 = 0x014A;
 const TAG_JPEG_IF_OFFSET: u16 = 0x0201;
 const TAG_JPEG_IF_LENGTH: u16 = 0x0202;
@@ -139,37 +160,137 @@ pub(crate) struct TiffMainImage {
     pub(crate) compression: Option<u32>,
     /// PlanarConfiguration: 1 (or absent) stores samples together, 2 stores each in its own plane.
     pub(crate) planar_configuration: Option<u32>,
-    /// True when IFD0 is stored in tiles (TileWidth, TileLength or TileOffsets is present).
+    /// True when IFD0 is stored in tiles: TileOffsets or TileByteCounts is present, which is
+    /// what makes the TIFF decoder read tiles instead of strips.
     pub(crate) tiled: bool,
+    pub(crate) tile_width: Option<u32>,
+    pub(crate) tile_length: Option<u32>,
+    pub(crate) rows_per_strip: Option<u32>,
+    /// How many strip (or tile) offsets and byte counts IFD0 lists, when it lists them.
+    pub(crate) chunk_offsets: Option<u32>,
+    pub(crate) chunk_byte_counts: Option<u32>,
+    /// The field among [`DECODER_SHORT_FIELDS`] with the most values, and that count.
+    pub(crate) longest_short_field: (u16, u32),
 }
 
 /// Why IFD0's picture is not handed to the TIFF decoder at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TiffRefusal {
+    /// A compression scheme outside [`DECODABLE_COMPRESSIONS`].
+    Compression(u32),
     /// Planar tiles, which `tiff` 0.11.3 asserts on even when the file is valid.
     PlanarTiles,
+    /// More samples per pixel than any picture format uses.
+    TooManySamples(u32),
+    /// Tiles missing a side, or far larger than the picture.
+    TileSize { width: u32, length: u32 },
+    /// More strip or tile entries than the picture's size implies.
+    ChunkCount { listed: u32, expected: u64 },
+    /// A field the decoder reads in full that holds far more values than it can need.
+    FieldCount { tag: u16, values: u32 },
 }
 
 impl TiffRefusal {
-    /// One sentence for an error message, completing "The picture ...".
+    /// One phrase for an error message, completing "The picture ...".
     pub(crate) fn describe(self) -> String {
         match self {
+            TiffRefusal::Compression(scheme) => {
+                format!("uses compression scheme {scheme}, which this node does not decode")
+            }
             TiffRefusal::PlanarTiles => {
                 "stores each colour in its own plane of tiles, which this node does not decode"
                     .to_owned()
             }
+            TiffRefusal::TooManySamples(n) => {
+                format!("has {n} samples per pixel; pictures this node decodes have at most 5")
+            }
+            TiffRefusal::TileSize { width, length } => {
+                format!("declares {width}x{length} tiles, which do not fit the picture's size")
+            }
+            TiffRefusal::ChunkCount { listed, expected } => {
+                format!("lists {listed} strips or tiles where its size implies {expected}")
+            }
+            TiffRefusal::FieldCount { tag, values } => {
+                format!("gives field {tag} {values} values, far more than a picture needs")
+            }
         }
+    }
+
+    /// True when the file may be valid but uses something this node does not decode; false when
+    /// its structure contradicts itself.
+    pub(crate) fn is_unsupported_feature(self) -> bool {
+        matches!(
+            self,
+            TiffRefusal::Compression(_) | TiffRefusal::PlanarTiles | TiffRefusal::TooManySamples(_)
+        )
     }
 }
 
 impl TiffMainImage {
     /// Checks what IFD0 declares before any decoder sees it, so a layout the decoder handles
-    /// badly is refused with a reason rather than decoded.
+    /// badly, or a structure that would make it allocate or work far beyond the picture's size,
+    /// is refused with a reason rather than decoded.
     pub(crate) fn layout_refusal(&self) -> Option<TiffRefusal> {
+        let compression = self.compression.unwrap_or(1);
+        if !DECODABLE_COMPRESSIONS.contains(&compression) {
+            return Some(TiffRefusal::Compression(compression));
+        }
         if self.planar_configuration == Some(2) && self.tiled {
             return Some(TiffRefusal::PlanarTiles);
         }
+        if self.samples_per_pixel > MAX_SAMPLES_PER_PIXEL {
+            return Some(TiffRefusal::TooManySamples(self.samples_per_pixel));
+        }
+        let (tag, values) = self.longest_short_field;
+        if values > MAX_SHORT_FIELD_VALUES {
+            return Some(TiffRefusal::FieldCount { tag, values });
+        }
+        let expected = match self.chunks_per_plane() {
+            Ok(n) => n,
+            Err(refusal) => return Some(refusal),
+        };
+        let planes = if self.planar_configuration == Some(2) {
+            u64::from(self.samples_per_pixel.max(1))
+        } else {
+            1
+        };
+        let expected = expected.saturating_mul(planes);
+        for listed in [self.chunk_offsets, self.chunk_byte_counts]
+            .into_iter()
+            .flatten()
+        {
+            if u64::from(listed) > expected {
+                return Some(TiffRefusal::ChunkCount { listed, expected });
+            }
+        }
         None
+    }
+
+    /// Strips or tiles one plane of the picture needs, or the refusal for tiles that make no
+    /// sense for its size.
+    fn chunks_per_plane(&self) -> Result<u64, TiffRefusal> {
+        let (width, height) = (u64::from(self.width), u64::from(self.height));
+        if self.tiled {
+            let (tw, tl) = (self.tile_width.unwrap_or(0), self.tile_length.unwrap_or(0));
+            let fits = |tile: u32, side: u32| {
+                tile > 0 && tile <= side.next_multiple_of(16).max(MAX_TILE_SIDE_BEYOND_PICTURE)
+            };
+            if !fits(tw, self.width) || !fits(tl, self.height) {
+                return Err(TiffRefusal::TileSize {
+                    width: tw,
+                    length: tl,
+                });
+            }
+            return Ok(width
+                .div_ceil(u64::from(tw))
+                .saturating_mul(height.div_ceil(u64::from(tl))));
+        }
+        let rows = self
+            .rows_per_strip
+            .filter(|r| *r > 0)
+            .map_or(height, u64::from)
+            .clamp(1, height.max(1));
+        Ok(height.div_ceil(rows))
     }
 }
 
@@ -353,9 +474,13 @@ struct IfdFields {
     strip_offsets: Option<Entry>,
     strip_byte_counts: Option<Entry>,
     planar_configuration: Option<u32>,
+    rows_per_strip: Option<u32>,
     tile_width: Option<u32>,
     tile_length: Option<u32>,
     tile_offsets: Option<Entry>,
+    tile_byte_counts: Option<Entry>,
+    /// The field among [`DECODER_SHORT_FIELDS`] with the most values, and that count.
+    longest_short_field: (u16, u32),
     sub_ifds: Option<Entry>,
     exif_ifd: Option<u32>,
     maker_note: Option<Entry>,
@@ -595,9 +720,11 @@ impl<R: Read + Seek> Walker<'_, R> {
                 TAG_PLANAR_CONFIGURATION => {
                     f.planar_configuration = self.first_value(view, entry)?;
                 }
+                TAG_ROWS_PER_STRIP => f.rows_per_strip = self.first_value(view, entry)?,
                 TAG_TILE_WIDTH => f.tile_width = self.first_value(view, entry)?,
                 TAG_TILE_LENGTH => f.tile_length = self.first_value(view, entry)?,
                 TAG_TILE_OFFSETS => f.tile_offsets = Some(*entry),
+                TAG_TILE_BYTE_COUNTS => f.tile_byte_counts = Some(*entry),
                 TAG_SUB_IFDS => f.sub_ifds = Some(*entry),
                 TAG_EXIF_IFD => f.exif_ifd = self.first_value(view, entry)?,
                 TAG_MAKER_NOTE => f.maker_note = Some(*entry),
@@ -606,6 +733,9 @@ impl<R: Read + Seek> Walker<'_, R> {
                 TAG_DNG_VERSION => f.dng_version = true,
                 TAG_CFA_PATTERN => f.cfa_pattern = true,
                 _ => {}
+            }
+            if DECODER_SHORT_FIELDS.contains(&entry.tag) && entry.count > f.longest_short_field.1 {
+                f.longest_short_field = (entry.tag, entry.count);
             }
             // Vendor tags reuse small numbers, so their meaning depends on the IFD; record them
             // all and let `act_on_fields` read only the ones that belong to the IFD's role.
@@ -690,6 +820,14 @@ impl<R: Read + Seek> Walker<'_, R> {
                 .and_then(|o| u8::try_from(o).ok())
                 .and_then(Orientation::from_exif);
             if let (Some(width), Some(height)) = (f.width, f.height) {
+                // The decoder reads tiles when the tile offsets or byte counts are present, and
+                // strips otherwise.
+                let tiled = f.tile_offsets.is_some() || f.tile_byte_counts.is_some();
+                let chunks = if tiled {
+                    (f.tile_offsets, f.tile_byte_counts)
+                } else {
+                    (f.strip_offsets, f.strip_byte_counts)
+                };
                 self.out.main_image = Some(TiffMainImage {
                     width,
                     height,
@@ -698,9 +836,13 @@ impl<R: Read + Seek> Walker<'_, R> {
                     photometric: f.photometric,
                     compression: f.compression,
                     planar_configuration: f.planar_configuration,
-                    tiled: f.tile_width.is_some()
-                        || f.tile_length.is_some()
-                        || f.tile_offsets.is_some(),
+                    tiled,
+                    tile_width: f.tile_width,
+                    tile_length: f.tile_length,
+                    rows_per_strip: f.rows_per_strip,
+                    chunk_offsets: chunks.0.map(|e| e.count),
+                    chunk_byte_counts: chunks.1.map(|e| e.count),
+                    longest_short_field: f.longest_short_field,
                 });
             }
         }
@@ -1219,30 +1361,218 @@ mod tests {
     const SIZE_64X48: [(u16, u16, u32, u32); 2] =
         [(TAG_IMAGE_WIDTH, 4, 1, 64), (TAG_IMAGE_LENGTH, 4, 1, 48)];
 
+    /// What the layout check says about a 64x48 IFD0 with `extra` fields.
+    fn refusal_of(extra: &[(u16, u16, u32, u32)]) -> Option<TiffRefusal> {
+        let mut entries = SIZE_64X48.to_vec();
+        entries.extend_from_slice(extra);
+        main_of(&entries).layout_refusal()
+    }
+
+    /// TileWidth, TileLength, and `count` tile offsets and byte counts.
+    fn tiles(width: u32, length: u32, count: u32) -> [(u16, u16, u32, u32); 4] {
+        [
+            (TAG_TILE_WIDTH, 4, 1, width),
+            (TAG_TILE_LENGTH, 4, 1, length),
+            (TAG_TILE_OFFSETS, 4, count, 8),
+            (TAG_TILE_BYTE_COUNTS, 4, count, 8),
+        ]
+    }
+
+    /// `count` strip offsets and byte counts.
+    fn strips(count: u32) -> [(u16, u16, u32, u32); 2] {
+        [
+            (TAG_STRIP_OFFSETS, 4, count, 8),
+            (TAG_STRIP_BYTE_COUNTS, 4, count, 8),
+        ]
+    }
+
     #[test]
     fn refuses_planar_tiles_but_not_planar_strips_or_chunky_tiles() {
-        let with = |extra: &[(u16, u16, u32, u32)]| {
-            let mut entries = SIZE_64X48.to_vec();
-            entries.extend_from_slice(extra);
-            main_of(&entries).layout_refusal()
-        };
         let planar = (TAG_PLANAR_CONFIGURATION, 3, 1, 2);
-        let tiles = [(TAG_TILE_WIDTH, 3, 1, 16), (TAG_TILE_LENGTH, 3, 1, 16)];
+        let [tw, tl, to, tb] = tiles(16, 16, 12);
         assert_eq!(
-            with(&[planar, tiles[0], tiles[1]]),
+            refusal_of(&[planar, tw, tl, to, tb]),
             Some(TiffRefusal::PlanarTiles)
         );
-        // TileOffsets alone makes the decoder read tiles too.
+        // Either tile list alone makes the decoder take the tile path.
+        assert_eq!(refusal_of(&[planar, to]), Some(TiffRefusal::PlanarTiles));
+        assert_eq!(refusal_of(&[planar, tb]), Some(TiffRefusal::PlanarTiles));
+        // Tile sizes next to strip lists are ignored by the decoder, which reads strips.
+        let [so, sb] = strips(1);
+        assert_eq!(refusal_of(&[planar, tw, tl, so, sb]), None);
         assert_eq!(
-            with(&[planar, (TAG_TILE_OFFSETS, 4, 1, 8)]),
-            Some(TiffRefusal::PlanarTiles)
-        );
-        assert_eq!(with(&[planar, (TAG_STRIP_OFFSETS, 4, 1, 8)]), None);
-        assert_eq!(
-            with(&[(TAG_PLANAR_CONFIGURATION, 3, 1, 1), tiles[0], tiles[1]]),
+            refusal_of(&[(TAG_PLANAR_CONFIGURATION, 3, 1, 1), tw, tl, to, tb]),
             None
         );
-        assert_eq!(with(&[tiles[0], tiles[1]]), None);
+        assert_eq!(refusal_of(&[tw, tl, to, tb]), None);
+    }
+
+    #[test]
+    fn decodes_only_compression_schemes_the_decoder_is_trusted_with() {
+        assert_eq!(refusal_of(&[]), None, "no Compression field means none");
+        for scheme in [1, 5, 8, 32946, 32773] {
+            assert_eq!(
+                refusal_of(&[(TAG_COMPRESSION, 3, 1, scheme)]),
+                None,
+                "{scheme}"
+            );
+        }
+        // JPEG (old and new), CCITT, JPEG 2000, lossy DNG and unknown schemes.
+        for scheme in [6, 7, 2, 4, 34712, 34892, 99, 65535] {
+            let refusal = refusal_of(&[(TAG_COMPRESSION, 3, 1, scheme)]);
+            assert_eq!(refusal, Some(TiffRefusal::Compression(scheme)));
+            assert!(refusal.unwrap().is_unsupported_feature());
+        }
+    }
+
+    #[test]
+    fn refuses_more_than_five_samples_per_pixel() {
+        assert_eq!(refusal_of(&[(TAG_SAMPLES_PER_PIXEL, 3, 1, 5)]), None);
+        for samples in [6, 10_000, 65535] {
+            assert_eq!(
+                refusal_of(&[(TAG_SAMPLES_PER_PIXEL, 3, 1, samples)]),
+                Some(TiffRefusal::TooManySamples(samples))
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_decoder_fields_with_far_more_values_than_a_picture_needs() {
+        let extra_samples = 0x0152;
+        assert_eq!(refusal_of(&[(extra_samples, 3, 2, 8)]), None);
+        assert_eq!(refusal_of(&[(extra_samples, 3, 16, 8)]), None);
+        assert_eq!(
+            refusal_of(&[(extra_samples, 3, 9997, 8)]),
+            Some(TiffRefusal::FieldCount {
+                tag: extra_samples,
+                values: 9997
+            })
+        );
+        // The longest field is the one named, whatever the order.
+        assert_eq!(
+            refusal_of(&[
+                (TAG_PHOTOMETRIC, 3, 1_441_793, 8),
+                (extra_samples, 3, 40, 8)
+            ]),
+            Some(TiffRefusal::FieldCount {
+                tag: TAG_PHOTOMETRIC,
+                values: 1_441_793
+            })
+        );
+        // Fields the decoder does not read up front may be as long as they like.
+        assert_eq!(refusal_of(&[(0x02BC, 1, 1 << 20, 8)]), None);
+        let malformed = TiffRefusal::FieldCount { tag: 1, values: 2 };
+        assert!(!malformed.is_unsupported_feature());
+    }
+
+    #[test]
+    fn refuses_tiles_missing_a_side_or_far_beyond_the_picture() {
+        // Padding a 64x48 picture out to one 1024x1024 tile is the most allowed.
+        assert_eq!(refusal_of(&tiles(64, 48, 1)), None);
+        assert_eq!(refusal_of(&tiles(1024, 1024, 1)), None);
+        for (width, length) in [
+            (1025, 16),
+            (16, 1025),
+            (65535, 16),
+            (20_000_000, 1),
+            (0, 16),
+            (16, 0),
+        ] {
+            assert_eq!(
+                refusal_of(&tiles(width, length, 1)),
+                Some(TiffRefusal::TileSize { width, length }),
+                "{width}x{length}"
+            );
+        }
+        // Without TileWidth the decoder cannot read tiles either.
+        let [_, tl, to, tb] = tiles(16, 16, 12);
+        assert_eq!(
+            refusal_of(&[tl, to, tb]),
+            Some(TiffRefusal::TileSize {
+                width: 0,
+                length: 16
+            })
+        );
+        // A big picture may use tiles bigger than 1024 as long as they stay within it.
+        let main = main_of(&[
+            (TAG_IMAGE_WIDTH, 4, 1, 8000),
+            (TAG_IMAGE_LENGTH, 4, 1, 6000),
+            (TAG_TILE_WIDTH, 4, 1, 4000),
+            (TAG_TILE_LENGTH, 4, 1, 3008),
+            (TAG_TILE_OFFSETS, 4, 4, 8),
+        ]);
+        assert_eq!(main.layout_refusal(), None);
+        let malformed = TiffRefusal::TileSize {
+            width: 0,
+            length: 0,
+        };
+        assert!(!malformed.is_unsupported_feature());
+    }
+
+    #[test]
+    fn refuses_more_strips_or_tiles_than_the_size_implies() {
+        let rows = |n: u32| (TAG_ROWS_PER_STRIP, 4, 1, n);
+        // One strip when RowsPerStrip is missing, zero, or larger than the picture.
+        for extra in [vec![], vec![rows(0)], vec![rows(48)], vec![rows(u32::MAX)]] {
+            let mut fields = extra.clone();
+            fields.extend(strips(1));
+            assert_eq!(refusal_of(&fields), None, "{extra:?}");
+            fields.extend(strips(2));
+            assert_eq!(
+                refusal_of(&fields),
+                Some(TiffRefusal::ChunkCount {
+                    listed: 2,
+                    expected: 1
+                }),
+                "{extra:?}"
+            );
+        }
+        // 48 rows in strips of 5 is ten strips; fewer is the decoder's to reject.
+        let [so, sb] = strips(10);
+        assert_eq!(refusal_of(&[rows(5), so, sb]), None);
+        assert_eq!(refusal_of(&[rows(5), so]), None);
+        assert_eq!(refusal_of(&[rows(5), (TAG_STRIP_OFFSETS, 4, 3, 8)]), None);
+        assert_eq!(
+            refusal_of(&[rows(5), (TAG_STRIP_OFFSETS, 4, 8_000_000, 8)]),
+            Some(TiffRefusal::ChunkCount {
+                listed: 8_000_000,
+                expected: 10
+            })
+        );
+        assert_eq!(
+            refusal_of(&[rows(5), so, (TAG_STRIP_BYTE_COUNTS, 4, 11, 8)]),
+            Some(TiffRefusal::ChunkCount {
+                listed: 11,
+                expected: 10
+            })
+        );
+        // Separate planes multiply the count: three planes of one strip each.
+        let planar = (TAG_PLANAR_CONFIGURATION, 3, 1, 2);
+        let rgb = (TAG_SAMPLES_PER_PIXEL, 3, 1, 3);
+        let [so, sb] = strips(3);
+        assert_eq!(refusal_of(&[planar, rgb, so, sb]), None);
+        let [so, sb] = strips(4);
+        assert_eq!(
+            refusal_of(&[planar, rgb, so, sb]),
+            Some(TiffRefusal::ChunkCount {
+                listed: 4,
+                expected: 3
+            })
+        );
+        // 64x48 in 16x16 tiles is 4 by 3 tiles.
+        assert_eq!(refusal_of(&tiles(16, 16, 12)), None);
+        assert_eq!(
+            refusal_of(&tiles(16, 16, 13)),
+            Some(TiffRefusal::ChunkCount {
+                listed: 13,
+                expected: 12
+            })
+        );
+        let malformed = TiffRefusal::ChunkCount {
+            listed: 2,
+            expected: 1,
+        };
+        assert!(!malformed.is_unsupported_feature());
     }
 
     #[test]

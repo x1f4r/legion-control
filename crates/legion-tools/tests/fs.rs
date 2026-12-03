@@ -3572,6 +3572,95 @@ async fn thumb_refuses_planar_tiled_tiffs_before_decoding() {
 }
 
 #[tokio::test]
+async fn thumb_refuses_tiff_layouts_that_cannot_be_a_sane_picture() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
+    // Each made `tiff` allocate hundreds of MiB, or decode gigabytes, for a tiny picture.
+    let refused: [(&str, Vec<u8>, &str, &str, &str); 6] = [
+        (
+            "tile-padding.tif",
+            pf::tiff_tile_padding_bomb(),
+            "failed",
+            "malformed",
+            "declares 65535x16 tiles",
+        ),
+        (
+            "float-predictor.tif",
+            fixture("tiff-float-predictor-wide-tile.tif"),
+            "failed",
+            "malformed",
+            "declares 20000000x1 tiles",
+        ),
+        (
+            "strip-offsets.tif",
+            fixture("tiff-strip-offsets-prealloc.tif"),
+            "failed",
+            "malformed",
+            "lists 8000000 strips or tiles where its size implies 1",
+        ),
+        (
+            "photometric.tif",
+            fixture("tiff-fuzz-mem-5.tif"),
+            "failed",
+            "malformed",
+            "gives field 262 1441793 values",
+        ),
+        (
+            "samples.tif",
+            pf::tiff_ten_thousand_samples(),
+            "unsupported",
+            "unsupported_feature",
+            "has 10000 samples per pixel",
+        ),
+        // Not given to `tiff`, whose inner JPEG decoder knows no limits; its one strip is then
+        // tried as an embedded JPEG preview, whose frame size is checked first.
+        (
+            "jpeg.tif",
+            fixture("tiff-jpeg-compression.tif"),
+            "failed",
+            "too_large",
+            "16384x16384",
+        ),
+    ];
+    // Pictures the same rules must let through: tiles overhanging a 100x100 picture, and
+    // planar strips.
+    let accepted = [
+        ("tiles.tif", pf::tiff_tiled_rgb8(100, 100, 256)),
+        ("planar-strips.tif", pf::tiff_planar_strips_rgb8(128, 96)),
+        ("jpeg-strip.tif", pf::tiff_jpeg_strip(128, 96)),
+    ];
+    let mut paths = Vec::new();
+    for (name, bytes) in refused
+        .iter()
+        .map(|(name, bytes, ..)| (name, bytes))
+        .chain(accepted.iter().map(|(name, bytes)| (name, bytes)))
+    {
+        let path = f.work.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(f.p(&path));
+    }
+    let res = f
+        .call("fs.thumb", json!({"paths": paths, "size": 128}))
+        .await
+        .unwrap();
+    let results = res["results"].as_array().unwrap();
+    for ((name, _, code, reason, says), item) in refused.iter().zip(results) {
+        let error = &item["error"];
+        assert_eq!(error["code"], json!(code), "{name}: {item}");
+        assert_eq!(error["details"]["reason"], json!(reason), "{name}: {item}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(says), "{name}: {message}");
+        assert!(!leaks_decoder_internals(message), "{name}: {message}");
+    }
+    for ((name, _), item) in accepted.iter().zip(&results[refused.len()..]) {
+        let quads = pf::quadrants_of(&thumb_pixels(item));
+        assert!(pf::quadrants_match(quads, pf::UPRIGHT), "{name}: {quads:?}");
+    }
+}
+
+#[tokio::test]
 async fn thumb_handles_hostile_images_without_panicking_or_exhausting_memory() {
     let f = Fixture::new();
 

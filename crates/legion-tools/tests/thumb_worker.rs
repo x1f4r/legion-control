@@ -94,6 +94,7 @@ fn main() -> ExitCode {
         test_container_pictures_through_real_worker().await;
         test_decoder_panics_end_in_a_cached_clean_error().await;
         test_cap_is_lowered_only_before_the_last_decode().await;
+        test_tiff_layout_bombs_end_before_the_decoder_allocates().await;
     });
 
     ExitCode::SUCCESS
@@ -4908,5 +4909,47 @@ async fn test_cap_is_lowered_only_before_the_last_decode() {
     for (i, (name, _)) in cases.iter().enumerate() {
         let item = &res["results"][i];
         assert!(item.get("ok").is_some(), "{name}: {item}");
+    }
+}
+
+/// TIFF layouts that made `tiff` allocate hundreds of MiB, or decode gigabytes of tile padding,
+/// for a tiny picture are refused from the worker's own IFD parse: under the 112 MiB cap the
+/// server gives a first attempt, each ends in an error frame, never at the allocator cap.
+async fn test_tiff_layout_bombs_end_before_the_decoder_allocates() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
+    let cases = [
+        ("tile-padding", pf::tiff_tile_padding_bomb(), "malformed"),
+        (
+            "float-predictor",
+            fixture("tiff-float-predictor-wide-tile.tif"),
+            "malformed",
+        ),
+        (
+            "strip-offsets",
+            fixture("tiff-strip-offsets-prealloc.tif"),
+            "malformed",
+        ),
+        ("photometric", fixture("tiff-fuzz-mem-5.tif"), "malformed"),
+        (
+            "samples",
+            pf::tiff_ten_thousand_samples(),
+            "unsupported_feature",
+        ),
+        ("jpeg", fixture("tiff-jpeg-compression.tif"), "too_large"),
+    ];
+    for (name, bytes, reason) in cases {
+        let path = dir.path().join(format!("{name}.tif"));
+        fs::write(&path, bytes).unwrap();
+        let started = Instant::now();
+        let reply = run_picture_worker_cli("tiff", &path, 112 * 1024 * 1024, true).await;
+        assert_eq!(reply.exit, Some(0), "{name}: stderr {}", reply.stderr);
+        assert_eq!(reply.status, Some(1), "{name}: {:?}", reply.error);
+        let error = reply.error.unwrap();
+        assert_eq!(error["details"]["reason"], json!(reason), "{name}: {error}");
+        assert!(reply.stderr.is_empty(), "{name}: stderr {}", reply.stderr);
+        println!("  {name}: refused in {:?}", started.elapsed());
     }
 }

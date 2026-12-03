@@ -335,6 +335,146 @@ pub fn dng_broken_preview_over_plain_picture() -> Vec<u8> {
     w.bytes
 }
 
+/// An uncompressed 8-bit RGB TIFF of a quadrant picture stored in `tile` x `tile` tiles, padded
+/// with black where the tiles overhang the picture as the format allows.
+pub fn tiff_tiled_rgb8(width: u32, height: u32, tile: u32) -> Vec<u8> {
+    let img = quadrant_image(width, height);
+    let mut w = TiffWriter::new(42);
+    let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+    for ty in 0..height.div_ceil(tile) {
+        for tx in 0..width.div_ceil(tile) {
+            let mut data = Vec::with_capacity((tile * tile * 3) as usize);
+            for y in ty * tile..(ty + 1) * tile {
+                for x in tx * tile..(tx + 1) * tile {
+                    let px = if x < width && y < height {
+                        img.get_pixel(x, y).0
+                    } else {
+                        [0; 3]
+                    };
+                    data.extend_from_slice(&px);
+                }
+            }
+            offsets.push(w.blob(&data));
+            counts.push(u32::try_from(data.len()).unwrap());
+        }
+    }
+    let n = u32::try_from(offsets.len()).unwrap();
+    // One LONG is stored in the entry itself rather than pointed at.
+    let (offsets_at, counts_at) = if n == 1 {
+        (offsets[0], counts[0])
+    } else {
+        (w.longs(&offsets), w.longs(&counts))
+    };
+    let bps = w.shorts(&[8, 8, 8]);
+    let ifd0 = w.ifd(
+        &[
+            (0x0100, LONG, 1, width),
+            (0x0101, LONG, 1, height),
+            (0x0102, SHORT, 3, bps),
+            (0x0103, SHORT, 1, 1),
+            (0x0106, SHORT, 1, 2),
+            (0x0115, SHORT, 1, 3),
+            (0x0142, LONG, 1, tile),
+            (0x0143, LONG, 1, tile),
+            (0x0144, LONG, n, offsets_at),
+            (0x0145, LONG, n, counts_at),
+        ],
+        0,
+    );
+    w.set_first_ifd(ifd0);
+    w.bytes
+}
+
+/// An uncompressed 8-bit RGB TIFF of a quadrant picture with each colour in its own strip
+/// (PlanarConfiguration 2), which the decoder handles and the layout check must let through.
+pub fn tiff_planar_strips_rgb8(width: u32, height: u32) -> Vec<u8> {
+    let img = quadrant_image(width, height);
+    let mut w = TiffWriter::new(42);
+    let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+    for channel in 0..3 {
+        let plane: Vec<u8> = img.pixels().map(|p| p.0[channel]).collect();
+        offsets.push(w.blob(&plane));
+        counts.push(u32::try_from(plane.len()).unwrap());
+    }
+    let offsets_at = w.longs(&offsets);
+    let counts_at = w.longs(&counts);
+    let bps = w.shorts(&[8, 8, 8]);
+    let ifd0 = w.ifd(
+        &[
+            (0x0100, LONG, 1, width),
+            (0x0101, LONG, 1, height),
+            (0x0102, SHORT, 3, bps),
+            (0x0103, SHORT, 1, 1),
+            (0x0106, SHORT, 1, 2),
+            (0x0111, LONG, 3, offsets_at),
+            (0x0115, SHORT, 1, 3),
+            (0x0116, LONG, 1, height),
+            (0x0117, LONG, 3, counts_at),
+            (0x011C, SHORT, 1, 2),
+        ],
+        0,
+    );
+    w.set_first_ifd(ifd0);
+    w.bytes
+}
+
+/// A 1x65535 RGB TIFF in tiles 65535 pixels wide and 16 rows tall, all 4096 of them pointing at
+/// one PackBits run of zeros: an 80 KiB file whose picture is 192 KiB but whose padded tiles
+/// decode to 12 GiB.
+pub fn tiff_tile_padding_bomb() -> Vec<u8> {
+    let (side, rows) = (65535u32, 16u32);
+    let tile = packbits_zero_rows(side as usize * 3, rows as usize);
+    let mut w = TiffWriter::new(42);
+    let tile_at = w.blob(&tile);
+    let n = side.div_ceil(rows);
+    let offsets = w.longs(&vec![tile_at; n as usize]);
+    let counts = w.longs(&vec![u32::try_from(tile.len()).unwrap(); n as usize]);
+    let bps = w.shorts(&[8, 8, 8]);
+    let ifd0 = w.ifd(
+        &[
+            (0x0100, LONG, 1, 1),
+            (0x0101, LONG, 1, side),
+            (0x0102, SHORT, 3, bps),
+            (0x0103, SHORT, 1, 32773),
+            (0x0106, SHORT, 1, 2),
+            (0x0115, SHORT, 1, 3),
+            (0x0142, LONG, 1, side),
+            (0x0143, LONG, 1, rows),
+            (0x0144, LONG, n, offsets),
+            (0x0145, LONG, n, counts),
+        ],
+        0,
+    );
+    w.set_first_ifd(ifd0);
+    w.bytes
+}
+
+/// A 10000x1 RGB TIFF with 10000 samples per pixel (9997 of them extra), which the decoder
+/// would read as one 100 MB row of a picture it treats as 40 KB.
+pub fn tiff_ten_thousand_samples() -> Vec<u8> {
+    let samples = 10_000u16;
+    let mut w = TiffWriter::new(42);
+    let strip = w.blob(&[0u8; 64]);
+    let extra = w.shorts(&vec![1; usize::from(samples - 3)]);
+    let ifd0 = w.ifd(
+        &[
+            (0x0100, LONG, 1, 10_000),
+            (0x0101, LONG, 1, 1),
+            (0x0102, SHORT, 1, 8),
+            (0x0103, SHORT, 1, 1),
+            (0x0106, SHORT, 1, 2),
+            (0x0111, LONG, 1, strip),
+            (0x0115, SHORT, 1, u32::from(samples)),
+            (0x0116, LONG, 1, 1),
+            (0x0117, LONG, 1, 64),
+            (0x0152, SHORT, u32::from(samples - 3), extra),
+        ],
+        0,
+    );
+    w.set_first_ifd(ifd0);
+    w.bytes
+}
+
 /// The lossless-JPEG (SOF3) header that Canon and others use for raw sensor strips; decoders for
 /// previews must refuse it.
 pub fn lossless_jpeg_strip(width: u16, height: u16) -> Vec<u8> {
@@ -381,6 +521,15 @@ fn jpeg_strip_ifd(w: &mut TiffWriter, jpeg: &[u8], width: u32, height: u32) -> u
         ],
         0,
     )
+}
+
+/// A plain JPEG-in-TIFF (compression 7) of a quadrant picture in one strip, as scanners write.
+pub fn tiff_jpeg_strip(width: u32, height: u32) -> Vec<u8> {
+    let jpeg = quadrant_jpeg(width, height);
+    let mut w = TiffWriter::new(42);
+    let ifd0 = jpeg_strip_ifd(&mut w, &jpeg, width, height);
+    w.set_first_ifd(ifd0);
+    w.bytes
 }
 
 /// DNG: a small uncompressed RGB thumbnail in IFD0, raw CFA data and a JPEG preview in SubIFDs.
