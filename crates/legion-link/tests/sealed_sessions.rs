@@ -2229,11 +2229,38 @@ async fn real_sealed_upload_and_download_at_once_through_two_hops() {
     link.close().await;
 }
 
+/// What a pre-ratchet relayed content stream is doing while its machine's ratchet engages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamDuringRatchet {
+    /// Idle past the park timeout, so its channel is released and the next read reopens it.
+    Parked,
+    /// Read slowly the whole time, so it never parks and must switch at its next window.
+    Live,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_sealed_pre_ratchet_content_stream_reopens_sealed_after_ratchet() {
-    let Some(legion_bin) = real_legion_bin_with_sshd(
+    run_pre_ratchet_content_reopen(
         "sealed_sessions::real_sealed_pre_ratchet_content_stream_reopens_sealed_after_ratchet",
-    ) else {
+        StreamDuringRatchet::Parked,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_sealed_live_pre_ratchet_content_stream_switches_to_sealed_at_next_window() {
+    run_pre_ratchet_content_reopen(
+        "sealed_sessions::real_sealed_live_pre_ratchet_content_stream_switches_to_sealed_at_next_window",
+        StreamDuringRatchet::Live,
+    )
+    .await;
+}
+
+/// Opens a content stream to studio over tower's legacy relay, makes studio ratchet while the
+/// stream is `during`, then reads the rest: every later window must come over the sealed session
+/// (a `stream.get` on studio with door `ssh`) and none over a new unsealed relay on tower.
+async fn run_pre_ratchet_content_reopen(test_name: &str, during: StreamDuringRatchet) {
+    let Some(legion_bin) = real_legion_bin_with_sshd(test_name) else {
         return;
     };
 
@@ -2265,7 +2292,8 @@ async fn real_sealed_pre_ratchet_content_stream_reopens_sealed_after_ratchet() {
     )
     .unwrap();
 
-    const FILE_SIZE: usize = 1024 * 1024;
+    // Large enough that many windows remain after the ratchet, whatever was read ahead.
+    const FILE_SIZE: usize = 8 * 1024 * 1024;
     let media = pattern(FILE_SIZE, 33);
     seed_bulk_file(&legion_bin, &studio, "files/media.bin", &media);
 
@@ -2301,12 +2329,36 @@ async fn real_sealed_pre_ratchet_content_stream_reopens_sealed_after_ratchet() {
         !link.config().node("studio").unwrap().sealed,
         "legacy relay open must not engage ratchet yet"
     );
-
-    // Read the first 64 KiB, then wait past DEFAULT_IDLE_PARK_TIMEOUT (2s) so the legacy channel
-    // parks and releases its SSH slot.
     let mut got = vec![0u8; 64 * 1024];
     stream.read_exact(&mut got).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(2600)).await;
+
+    // The rest is read by a task that either waits (parked) or keeps reading 4 KiB every 50 ms
+    // (live, well inside the 2 s park timeout) until the ratchet has engaged.
+    let ratcheted = tokio_util::sync::CancellationToken::new();
+    let tail_task = {
+        let ratcheted = ratcheted.clone();
+        tokio::spawn(async move {
+            let mut tail = Vec::new();
+            if during == StreamDuringRatchet::Live {
+                let mut buf = vec![0u8; 4096];
+                while !ratcheted.is_cancelled() {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "the stream ended before the ratchet engaged");
+                    tail.extend_from_slice(&buf[..n]);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            } else {
+                ratcheted.cancelled().await;
+            }
+            stream.read_to_end(&mut tail).await.unwrap();
+            tail
+        })
+    };
+    if during == StreamDuringRatchet::Parked {
+        // Wait past DEFAULT_IDLE_PARK_TIMEOUT (2 s) so the legacy channel parks and releases its
+        // SSH slot.
+        tokio::time::sleep(Duration::from_millis(2600)).await;
+    }
 
     // 2. Upgrade studio behind tower to new_bin and complete one sealed RPC so studio ratchets.
     fs::write(
@@ -2324,17 +2376,20 @@ async fn real_sealed_pre_ratchet_content_stream_reopens_sealed_after_ratchet() {
     assert_eq!(sealed_who.value["door"], json!("ssh"));
     assert!(link.config().node("studio").unwrap().sealed);
 
-    // Record tower's legacy `stream.get` audit count BEFORE resuming the parked ContentStream.
+    // Record tower's legacy `stream.get` audit count BEFORE the stream goes on.
     let tower_legacy_gets_before = audit_entries(&tower)
         .iter()
         .filter(|e| e["tool"] == json!("stream.get") && e["target"] == json!("studio"))
         .count();
 
-    // 3. Resume reading the remaining bytes from the SAME ContentStream: reopening after park MUST
-    //    go transparently through the sealed session (door == "ssh" on studio) and NEVER open a
-    //    new unsealed `op: "relay"` `stream.get` on tower!
-    let mut tail = Vec::new();
-    stream.read_to_end(&mut tail).await.unwrap();
+    // 3. Read the remaining bytes from the SAME ContentStream: it MUST continue transparently
+    //    through the sealed session (door == "ssh" on studio) and NEVER open a new unsealed
+    //    `op: "relay"` `stream.get` on tower.
+    ratcheted.cancel();
+    let tail = tokio::time::timeout(Duration::from_secs(60), tail_task)
+        .await
+        .expect("the rest of the stream must arrive within 60 s")
+        .unwrap();
     got.extend_from_slice(&tail);
     assert!(
         got == media,
@@ -2344,13 +2399,17 @@ async fn real_sealed_pre_ratchet_content_stream_reopens_sealed_after_ratchet() {
     link.close().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
+    // A live legacy stream writes its own coalesced audit entry on tower when the switch closes
+    // it; a parked one already wrote it when it parked. Neither may add a new relayed stream.
+    let legacy_entry_still_open = usize::from(during == StreamDuringRatchet::Live);
     let tower_legacy_gets_after = audit_entries(&tower)
         .iter()
         .filter(|e| e["tool"] == json!("stream.get") && e["target"] == json!("studio"))
         .count();
-    assert_eq!(
-        tower_legacy_gets_after, tower_legacy_gets_before,
-        "reopened ContentStream must not send new unsealed legacy `stream.get` calls through tower"
+    assert!(
+        tower_legacy_gets_after <= tower_legacy_gets_before + legacy_entry_still_open,
+        "the stream must not send new unsealed legacy `stream.get` calls through tower \
+         ({tower_legacy_gets_before} before, {tower_legacy_gets_after} after)"
     );
     let studio_sealed_gets = audit_entries(&studio)
         .iter()
@@ -2358,7 +2417,7 @@ async fn real_sealed_pre_ratchet_content_stream_reopens_sealed_after_ratchet() {
         .count();
     assert!(
         studio_sealed_gets >= 1,
-        "studio audit must record the reopened stream.get over door=ssh (sealed)"
+        "studio audit must record the rest of the stream as a stream.get over door=ssh (sealed)"
     );
 }
 
