@@ -784,6 +784,44 @@ fn bmff_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// An ISO full box: version, no flags, then `body`.
+fn full_box(kind: &[u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
+    let mut b = vec![version, 0, 0, 0];
+    b.extend_from_slice(body);
+    bmff_box(kind, &b)
+}
+
+/// A HEIF file whose `meta` box names a still-picture handler and item 1 as primary, then holds
+/// `children`. There is no picture: the file only exercises the catalogue.
+pub fn heic_catalogue(children: &[Vec<u8>]) -> Vec<u8> {
+    let mut hdlr = vec![0u8; 4];
+    hdlr.extend_from_slice(b"pict");
+    hdlr.extend_from_slice(&[0u8; 13]);
+    let mut meta = full_box(b"hdlr", 0, &hdlr);
+    meta.extend(full_box(b"pitm", 0, &1u16.to_be_bytes()));
+    meta.extend(children.concat());
+    let mut file = bmff_box(b"ftyp", b"heic\0\0\0\0mif1heic");
+    file.extend(full_box(b"meta", 0, &meta));
+    file
+}
+
+/// A HEIF catalogue whose `ipma` lists `entries` distinct items with no properties: 3 bytes each
+/// up to 65535 entries, 5 after. `heic-rs` merges the entries by a linear search per entry.
+pub fn heic_ipma_entries(entries: u32) -> Vec<u8> {
+    let wide = entries > 65535;
+    let mut body = entries.to_be_bytes().to_vec();
+    for id in 1..=entries {
+        if wide {
+            body.extend_from_slice(&id.to_be_bytes());
+        } else {
+            body.extend_from_slice(&u16::try_from(id).unwrap().to_be_bytes());
+        }
+        body.push(0);
+    }
+    let ipma = full_box(b"ipma", u8::from(wide), &body);
+    heic_catalogue(&[bmff_box(b"iprp", &ipma)])
+}
+
 fn uuid_box(uuid: &[u8; 16], body: &[u8]) -> Vec<u8> {
     let mut inner = uuid.to_vec();
     inner.extend_from_slice(body);

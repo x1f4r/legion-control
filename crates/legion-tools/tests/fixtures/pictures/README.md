@@ -53,3 +53,5 @@ mutating the fixtures above, and contain no picture content of their own.
 | `tiff-strip-offsets-prealloc.tif` | A 16x16 picture that lists 8,000,000 strips, which `tiff` reserved memory for before reading any. |
 | `tiff-fuzz-mem-5.tif` | A Photometric field with 1,441,793 values, which `tiff` read in full. |
 | `tiff-jpeg-compression.tif` | JPEG-in-TIFF whose one strip is a 16384x16384 JPEG; `tiff` decodes it with no size limit. |
+| `heic-iloc-zero-width.heic` | Item locations whose extents take no bytes, 65535 per item, for which `heic-rs` reserved 120 MiB. |
+| `heic-ispe-sps-mismatch.heic` | A 16x16 `ispe` over HEVC parameter sets that code a 16384x16384 frame. |

@@ -95,6 +95,7 @@ fn main() -> ExitCode {
         test_decoder_panics_end_in_a_cached_clean_error().await;
         test_cap_is_lowered_only_before_the_last_decode().await;
         test_tiff_layout_bombs_end_before_the_decoder_allocates().await;
+        test_heif_catalogue_bombs_end_before_heic_rs_parses_them().await;
     });
 
     ExitCode::SUCCESS
@@ -4951,5 +4952,40 @@ async fn test_tiff_layout_bombs_end_before_the_decoder_allocates() {
         assert_eq!(error["details"]["reason"], json!(reason), "{name}: {error}");
         assert!(reply.stderr.is_empty(), "{name}: stderr {}", reply.stderr);
         println!("  {name}: refused in {:?}", started.elapsed());
+    }
+}
+
+/// HEIF files that cost `heic-rs` far more than their size (zero-width extents, quadratic
+/// property associations, parameter sets that code a far larger frame than the container
+/// declares) are refused from the worker's own checks: under the 112 MiB cap of a first attempt,
+/// each ends in an error frame within a second, never at the allocator cap.
+async fn test_heif_catalogue_bombs_end_before_heic_rs_parses_them() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
+    let cases = [
+        ("iloc", fixture("heic-iloc-zero-width.heic")),
+        ("ipma-large", pf::heic_ipma_entries(150_000)),
+        ("ipma", pf::heic_ipma_entries(50_000)),
+        ("sps", fixture("heic-ispe-sps-mismatch.heic")),
+    ];
+    for (name, bytes) in cases {
+        let path = dir.path().join(format!("{name}.heic"));
+        fs::write(&path, bytes).unwrap();
+        let started = Instant::now();
+        let reply = run_picture_worker_cli("heif", &path, 112 * 1024 * 1024, true).await;
+        let elapsed = started.elapsed();
+        assert_eq!(reply.exit, Some(0), "{name}: stderr {}", reply.stderr);
+        assert_eq!(reply.status, Some(1), "{name}: {:?}", reply.error);
+        let error = reply.error.unwrap();
+        assert_eq!(
+            error["details"]["reason"],
+            json!("malformed"),
+            "{name}: {error}"
+        );
+        assert!(reply.stderr.is_empty(), "{name}: stderr {}", reply.stderr);
+        assert!(elapsed < Duration::from_secs(1), "{name}: {elapsed:?}");
+        println!("  {name}: refused in {elapsed:?}");
     }
 }

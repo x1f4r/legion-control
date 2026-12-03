@@ -35,6 +35,7 @@ use image::{DynamicImage, GrayImage, ImageBuffer, RgbImage, RgbaImage};
 use legion_core::proto::{ErrorBody, ErrorCode};
 use serde_json::json;
 
+use super::heif_guard::{self, HeifRefusal};
 use super::thumb::ThumbFit;
 use super::thumb_probe::MAX_IMAGE_DECODE_BYTES;
 
@@ -123,12 +124,16 @@ pub(crate) fn covers_target(width: u32, height: u32, size: u32, fit: ThumbFit) -
 }
 
 /// Reads the file's structure and decides which item to decode and how much memory it needs.
+///
+/// The structure is checked against [`heif_guard`]'s limits before `heic-rs` parses it, and the
+/// item chosen is checked against what its HEVC parameter sets make the decoder allocate.
 pub(crate) fn plan_heif(
     path: &Path,
     bytes: &[u8],
     size: u32,
     fit: ThumbFit,
 ) -> Result<HeifPlan, ErrorBody> {
+    heif_guard::check_structure(bytes).map_err(|refusal| structure_refused(path, refusal))?;
     let info = heic_rs::probe(bytes).map_err(|err| heif_error(path, &err))?;
     let ctx = Context::open(bytes).map_err(|err| heif_error(path, &err))?;
     let primary = ctx.meta.primary;
@@ -165,31 +170,14 @@ pub(crate) fn plan_heif(
     );
 
     let thumbs = thumbnail_items(&ctx, primary);
-    let primary_area = output_pixels;
-    let pick_thumb = |t: &ThumbItem| HeifPlan {
-        source: HeifSource::Thumbnail { item: t.item },
-        width: t.shown_width,
-        height: t.shown_height,
-        estimated_peak_bytes: estimate_peak(
-            source_bytes,
-            padded(u64::from(t.width)).saturating_mul(padded(u64::from(t.height))),
-            u64::from(t.width).saturating_mul(u64::from(t.height)),
-            t.chroma,
-            false,
-            PixelLayout::Rgb8,
-            true,
-        ),
-        orientation: Orientation::NoTransforms,
-        has_alpha: false,
-    };
-
-    if let Some(t) = thumbs.iter().find(|t| {
-        covers_target(t.width, t.height, size, fit)
-            && u64::from(t.width) * u64::from(t.height) < primary_area
-    }) {
-        return Ok(pick_thumb(t));
+    if let Some(t) = thumbs
+        .iter()
+        .find(|t| covers_target(t.width, t.height, size, fit) && t.pixels() < output_pixels)
+    {
+        return Ok(thumbnail_plan(source_bytes, t));
     }
     if primary_estimate <= MAX_IMAGE_DECODE_BYTES {
+        check_primary_frames(path, &ctx, primary, &info, coded_pixels)?;
         return Ok(HeifPlan {
             source: HeifSource::Primary {
                 transform_at_full_size: has_crop,
@@ -206,9 +194,91 @@ pub(crate) fn plan_heif(
         });
     }
     if let Some(t) = thumbs.last() {
-        return Ok(pick_thumb(t));
+        return Ok(thumbnail_plan(source_bytes, t));
     }
     Err(too_large_heif(path, &info, primary_estimate))
+}
+
+/// The plan for decoding thumbnail `t` of a file of `source_bytes`.
+fn thumbnail_plan(source_bytes: u64, t: &ThumbItem) -> HeifPlan {
+    HeifPlan {
+        source: HeifSource::Thumbnail { item: t.item },
+        width: t.shown_width,
+        height: t.shown_height,
+        estimated_peak_bytes: estimate_peak(
+            source_bytes,
+            padded(u64::from(t.width)).saturating_mul(padded(u64::from(t.height))),
+            t.pixels(),
+            t.chroma,
+            false,
+            PixelLayout::Rgb8,
+            true,
+        ),
+        orientation: Orientation::NoTransforms,
+        has_alpha: false,
+    }
+}
+
+/// Refuses the primary picture when its HEVC parameter sets code larger frames than the plan
+/// paid for.
+///
+/// The plan sizes every colour frame (a grid tile, or the whole picture) from the container's
+/// `ispe`, padded to whole coding tree blocks, and the alpha frames together as one more plane of
+/// `coded_pixels`. The parameter sets are a separate statement and size the decoder's buffers.
+fn check_primary_frames(
+    path: &Path,
+    ctx: &Context<'_>,
+    primary: u32,
+    info: &heic_rs::ImageInfo,
+    coded_pixels: u64,
+) -> Result<(), ErrorBody> {
+    let whole = (info.coded_width, info.coded_height);
+    let frame = info.grid.map_or(whole, |g| (g.tile_width, g.tile_height));
+    check_frames(path, ctx, &decoded_items(ctx, primary), frame, coded_pixels)?;
+    if info.has_alpha
+        && let Ok(Some(alpha)) = ctx.alpha_item(primary)
+    {
+        check_frames(path, ctx, &decoded_items(ctx, alpha), whole, coded_pixels)?;
+    }
+    Ok(())
+}
+
+/// The items the decoder codes to produce `item`: its grid tiles, or the item itself.
+fn decoded_items(ctx: &Context<'_>, item: u32) -> Vec<u32> {
+    match ctx.grid(item) {
+        Ok(Some((_, tiles))) => tiles,
+        _ => vec![item],
+    }
+}
+
+/// Refuses `items` when one codes a frame larger than `frame` (padded to whole coding tree
+/// blocks) or all of them together more than `budget` pixels. An item whose parameter sets
+/// cannot be read is left for the decoder to refuse.
+fn check_frames(
+    path: &Path,
+    ctx: &Context<'_>,
+    items: &[u32],
+    frame: (u32, u32),
+    budget: u64,
+) -> Result<(), ErrorBody> {
+    let (max_w, max_h) = (padded(u64::from(frame.0)), padded(u64::from(frame.1)));
+    let mut total = 0u64;
+    for &item in items {
+        let Some((w, h)) = item_coded_size(ctx, item) else {
+            continue;
+        };
+        total = total.saturating_add(u64::from(w) * u64::from(h));
+        if u64::from(w) > max_w || u64::from(h) > max_h || total > budget {
+            return Err(coded_size_refused(path, (w, h), frame));
+        }
+    }
+    Ok(())
+}
+
+/// The coded size `item`'s parameter sets make the decoder allocate.
+fn item_coded_size(ctx: &Context<'_>, item: u32) -> Option<(u32, u32)> {
+    let props = ctx.props(item).ok()?;
+    heif_guard::coded_size(&props.hvcc.as_ref()?.parameter_sets())
 }
 
 /// Decodes the item `plan` chose. The returned picture still needs `plan.orientation`.
@@ -251,7 +321,7 @@ pub(crate) fn decode_heif(
 }
 
 /// A `thmb`-linked HEVC item and its sizes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ThumbItem {
     item: u32,
     width: u32,
@@ -261,7 +331,17 @@ struct ThumbItem {
     chroma: ChromaFormat,
 }
 
+impl ThumbItem {
+    /// Coded pixels.
+    fn pixels(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+}
+
 /// Lists the primary picture's single-picture HEVC thumbnails, smallest first.
+///
+/// A thumbnail whose parameter sets code a larger picture than its `ispe` (padded to whole
+/// coding tree blocks) declares, or that cannot be read that far, is treated as absent.
 fn thumbnail_items(ctx: &Context<'_>, primary: u32) -> Vec<ThumbItem> {
     let mut out = Vec::new();
     for item in sources(&ctx.meta.refs, primary, RefKind::Thmb) {
@@ -279,6 +359,12 @@ fn thumbnail_items(ctx: &Context<'_>, primary: u32) -> Vec<ThumbItem> {
         };
         let pixels = u64::from(width) * u64::from(height);
         if width == 0 || height == 0 || pixels > MAX_THUMBNAIL_PIXELS {
+            continue;
+        }
+        let codes_more = |(w, h): (u32, u32)| {
+            u64::from(w) > padded(u64::from(width)) || u64::from(h) > padded(u64::from(height))
+        };
+        if item_coded_size(ctx, item).is_none_or(codes_more) {
             continue;
         }
         let Some(chroma) = props
@@ -319,23 +405,8 @@ fn decode_thumbnail_item(
         .hvcc
         .as_ref()
         .ok_or_else(|| heif_error(path, &heic_rs::Error::MissingBox("hvcC")))?;
+    // [`thumbnail_items`] already held the parameter sets' coded size to the item's `ispe`.
     let params = hvcc.parameter_sets();
-    // The parameter sets, not the container, size the decoder's buffers: check them first so a
-    // small `ispe` cannot hide a huge coded picture.
-    let coded = heic_rs::hevc::probe(&params).map_err(|err| heif_error(path, &err))?;
-    let coded_pixels = u64::from(coded.width) * u64::from(coded.height);
-    if coded_pixels == 0 || coded_pixels > MAX_THUMBNAIL_PIXELS {
-        return Err(ErrorBody::new(
-            ErrorCode::Failed,
-            format!(
-                "The thumbnail inside {} declares {}x{} coded pixels, more than a thumbnail may have.",
-                path.display(),
-                coded.width,
-                coded.height
-            ),
-        )
-        .with_hint("The file may be corrupted; open or download the original instead."));
-    }
     let data = ctx.item_data(item).map_err(|err| heif_error(path, &err))?;
     let nals = hvcc
         .split_nals(&data)
@@ -496,6 +567,35 @@ fn heif_error(path: &Path, err: &heic_rs::Error) -> ErrorBody {
     }
 }
 
+/// The refusal for a file over [`heif_guard`]'s structural limits.
+fn structure_refused(path: &Path, refusal: HeifRefusal) -> ErrorBody {
+    malformed_heif(format!(
+        "{}: the picture {}.",
+        path.display(),
+        refusal.describe()
+    ))
+}
+
+/// The refusal for parameter sets that code a larger frame than the container declares.
+fn coded_size_refused(path: &Path, coded: (u32, u32), declared: (u32, u32)) -> ErrorBody {
+    malformed_heif(format!(
+        "{}: the picture codes {}x{} frames where its container declares {}x{}.",
+        path.display(),
+        coded.0,
+        coded.1,
+        declared.0,
+        declared.1
+    ))
+}
+
+fn malformed_heif(message: String) -> ErrorBody {
+    ErrorBody::new(ErrorCode::Failed, message)
+        .with_hint(
+            "The file may be corrupted or built to waste memory; open or download the original instead.",
+        )
+        .with_details(json!({ "reason": "malformed", "format": "HEIF" }))
+}
+
 fn too_large_heif(path: &Path, info: &heic_rs::ImageInfo, estimate: u64) -> ErrorBody {
     let est_mib = estimate / (1024 * 1024);
     let limit_mib = MAX_IMAGE_DECODE_BYTES / (1024 * 1024);
@@ -651,6 +751,31 @@ mod tests {
         assert_eq!((plan.width, plan.height), (256, 192));
         let img = decode_heif(path, GRID_THUMB, &plan).unwrap();
         assert_eq!((img.width(), img.height()), (256, 192));
+    }
+
+    #[test]
+    fn the_sps_reader_agrees_with_real_encoder_output() {
+        let ten_bit: &[u8] =
+            include_bytes!("../../tests/fixtures/pictures/quadrants-10bit-444.heic");
+        let alpha: &[u8] = include_bytes!("../../tests/fixtures/pictures/alpha.heic");
+        for (file, frame) in [
+            (GRID_THUMB, (128, 128)),
+            (alpha, (128, 96)),
+            (ten_bit, (128, 96)),
+        ] {
+            let ctx = Context::open(file).unwrap();
+            let primary = ctx.meta.primary;
+            for item in decoded_items(&ctx, primary) {
+                assert_eq!(item_coded_size(&ctx, item), Some(frame));
+            }
+            if let Some(alpha) = ctx.alpha_item(primary).unwrap() {
+                assert_eq!(item_coded_size(&ctx, alpha), Some(frame));
+            }
+            for t in thumbnail_items(&ctx, primary) {
+                let coded = item_coded_size(&ctx, t.item).unwrap();
+                assert!(coded.0 >= t.width && coded.1 >= t.height, "{coded:?} {t:?}");
+            }
+        }
     }
 
     #[test]

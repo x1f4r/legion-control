@@ -3661,6 +3661,68 @@ async fn thumb_refuses_tiff_layouts_that_cannot_be_a_sane_picture() {
 }
 
 #[tokio::test]
+async fn thumb_refuses_heif_structures_that_cost_far_more_than_their_size() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
+    let cases: [(&str, Vec<u8>, &str); 4] = [
+        // 579 bytes whose extents take no space asked `heic-rs` for 120 MiB.
+        (
+            "iloc.heic",
+            fixture("heic-iloc-zero-width.heic"),
+            "splits an item into 65535 pieces that take no space",
+        ),
+        // 150,000 association entries: 750 KB that took 2.8 s to parse in a release build.
+        (
+            "ipma-large.heic",
+            pf::heic_ipma_entries(150_000),
+            "750083-byte item catalogue; this node reads at most 262144 bytes",
+        ),
+        // 50,000 entries fit a small catalogue but are still quadratic.
+        (
+            "ipma.heic",
+            pf::heic_ipma_entries(50_000),
+            "lists 50000 property associations",
+        ),
+        // A 16x16 `ispe` over parameter sets that code 16384x16384.
+        (
+            "sps.heic",
+            fixture("heic-ispe-sps-mismatch.heic"),
+            "codes 16384x16384 frames where its container declares 16x16",
+        ),
+    ];
+    let mut paths = Vec::new();
+    for (name, bytes, _) in &cases {
+        let path = f.work.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(f.p(&path));
+    }
+    let started = std::time::Instant::now();
+    let res = f
+        .call("fs.thumb", json!({"paths": paths, "size": 128}))
+        .await
+        .unwrap();
+    for ((name, _, says), item) in cases.iter().zip(res["results"].as_array().unwrap()) {
+        let error = &item["error"];
+        assert_eq!(error["code"], json!("failed"), "{name}: {item}");
+        assert_eq!(
+            error["details"]["reason"],
+            json!("malformed"),
+            "{name}: {item}"
+        );
+        assert_eq!(error["details"]["format"], json!("HEIF"), "{name}: {item}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(says), "{name}: {message}");
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn thumb_handles_hostile_images_without_panicking_or_exhausting_memory() {
     let f = Fixture::new();
 
