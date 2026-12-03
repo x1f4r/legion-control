@@ -3472,37 +3472,9 @@ async fn thumb_contains_decoder_panics_and_remembers_the_file() {
     use picture_fixtures as pf;
 
     let f = Fixture::new();
-    // `tiff` 0.11.3 asserts on this spec-valid planar tiled RGB picture in every build.
-    let planar = f.work.join("planar.tif");
-    std::fs::write(&planar, pf::fixture("hostile/planar-tiled-rgb8.tif")).unwrap();
-    let first = f
-        .call("fs.thumb", json!({"paths": [f.p(&planar)], "size": 128}))
-        .await
-        .unwrap();
-    let item = &first["results"][0];
-    assert_eq!(item["error"]["code"], json!("failed"), "{item}");
-    assert_eq!(
-        item["error"]["details"]["reason"],
-        json!("undecodable"),
-        "{item}"
-    );
-    assert!(!leaks_decoder_internals(&item.to_string()), "{item}");
-    let cache = Paths::under(f.dir.path())
-        .with_home(&f.home)
-        .thumb_cache_dir();
-    let entries = std::fs::read_dir(&cache)
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".thumb"))
-        .count();
-    assert_eq!(entries, 1, "an undecodable file is remembered as bad");
-    let second = f
-        .call("fs.thumb", json!({"paths": [f.p(&planar)], "size": 128}))
-        .await
-        .unwrap();
-    assert_eq!(second["results"][0], first["results"][0]);
-
-    // `heic-rs` 0.1.5 overflows reading this sequence parameter set; only debug builds panic.
+    // `heic-rs` 0.1.5 overflows reading these sequence parameter sets; debug builds panic, release
+    // builds wrap and refuse the value.
+    let mut paths = Vec::new();
     for name in [
         "heic-sps-bit-depth-overflow.heic",
         "heic-fuzz-panic-1.heic",
@@ -3510,22 +3482,91 @@ async fn thumb_contains_decoder_panics_and_remembers_the_file() {
     ] {
         let path = f.work.join(name);
         std::fs::write(&path, pf::fixture(&format!("hostile/{name}"))).unwrap();
-        let res = f
-            .call("fs.thumb", json!({"paths": [f.p(&path)], "size": 128}))
-            .await
-            .unwrap();
-        let item = &res["results"][0];
-        assert_eq!(item["error"]["code"], json!("failed"), "{name}: {item}");
+        paths.push(f.p(&path));
+    }
+    let first = f
+        .call("fs.thumb", json!({"paths": paths, "size": 128}))
+        .await
+        .unwrap();
+    for (i, item) in first["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            item["error"]["code"],
+            json!("failed"),
+            "{}: {item}",
+            paths[i]
+        );
         if cfg!(debug_assertions) {
             assert_eq!(
                 item["error"]["details"]["reason"],
                 json!("undecodable"),
-                "{name}: {item}"
+                "{}: {item}",
+                paths[i]
             );
         }
+        assert!(!leaks_decoder_internals(&item.to_string()), "{item}");
+    }
+    if cfg!(debug_assertions) {
+        let cache = Paths::under(f.dir.path())
+            .with_home(&f.home)
+            .thumb_cache_dir();
+        let entries = std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".thumb"))
+            .count();
+        assert_eq!(entries, 3, "undecodable files are remembered as bad");
+        let second = f
+            .call("fs.thumb", json!({"paths": paths, "size": 128}))
+            .await
+            .unwrap();
+        assert_eq!(second["results"], first["results"]);
+    }
+}
+
+#[tokio::test]
+async fn thumb_refuses_planar_tiled_tiffs_before_decoding() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    // `tiff` 0.11.3 asserts on planar tiles in every build: a spec-valid file, and fuzzed ones.
+    let mut paths = Vec::new();
+    for name in [
+        "planar-tiled-rgb8.tif",
+        "tiff-fuzz-panic-1.tif",
+        "tiff-fuzz-worker-crash-1.tif",
+        "tiff-fuzz-worker-crash-2.tif",
+        "tiff-fuzz-mem-1.tif",
+        "tiff-fuzz-mem-2.tif",
+        "tiff-fuzz-mem-3.tif",
+        "tiff-fuzz-mem-4.tif",
+    ] {
+        let path = f.work.join(name);
+        std::fs::write(&path, pf::fixture(&format!("hostile/{name}"))).unwrap();
+        paths.push(f.p(&path));
+    }
+    let res = f
+        .call("fs.thumb", json!({"paths": paths, "size": 128}))
+        .await
+        .unwrap();
+    for (i, item) in res["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            item["error"]["code"],
+            json!("unsupported"),
+            "{}: {item}",
+            paths[i]
+        );
+        assert_eq!(
+            item["error"]["details"]["reason"],
+            json!("unsupported_feature"),
+            "{}: {item}",
+            paths[i]
+        );
         assert!(
-            !leaks_decoder_internals(&item.to_string()),
-            "{name}: {item}"
+            item["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("own plane of tiles"),
+            "{item}"
         );
     }
 }

@@ -32,8 +32,8 @@ use serde_json::json;
 
 use super::picture_heif::{covers_target, decode_heif, is_heif_prefix, plan_heif};
 use super::picture_raw::{
-    MAX_PREVIEW_BYTES, PreviewRange, RawLayout, RawPreviews, TiffMainImage, jpeg_frame,
-    locate_raw_previews, sniff_raw_layout,
+    MAX_PREVIEW_BYTES, PreviewRange, RawLayout, RawPreviews, TiffMainImage, TiffRefusal,
+    jpeg_frame, locate_raw_previews, sniff_raw_layout,
 };
 use super::thumb::{
     ThumbFit, decode_and_render_image_checked, render_decoded_image, select_decode_source,
@@ -419,6 +419,9 @@ fn render_tiff_main(
         .main_image
         .filter(|m| is_plain_picture(*m))
         .ok_or_else(|| no_preview(req.label))?;
+    if let Some(refusal) = main.layout_refusal() {
+        return Err(layout_refused(req.label, refusal));
+    }
     if file_len > MAX_WHOLE_SOURCE_BYTES {
         return Err(source_too_large(
             req.label,
@@ -556,6 +559,17 @@ fn source_too_large(label: &Path, file_len: u64, limit: u64) -> ErrorBody {
     .with_details(json!({ "reason": "too_large", "limit_bytes": limit }))
 }
 
+/// The error for an IFD0 layout refused before decoding. It is not terminal, so a raw file's
+/// embedded preview is still tried.
+fn layout_refused(label: &Path, refusal: TiffRefusal) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Unsupported,
+        format!("{}: the picture {}.", label.display(), refusal.describe()),
+    )
+    .with_hint("Open or download the original picture instead.")
+    .with_details(json!({ "reason": "unsupported_feature", "format": "TIFF" }))
+}
+
 fn no_preview(label: &Path) -> ErrorBody {
     ErrorBody::new(
         ErrorCode::Failed,
@@ -617,6 +631,7 @@ mod tests {
             bits_per_sample: 16,
             photometric: Some(2),
             compression: Some(5),
+            ..TiffMainImage::default()
         };
         assert_eq!(tiff_output_bytes_per_pixel(main), 6);
         let est = tiff_estimate(main, 10 * 1024 * 1024);

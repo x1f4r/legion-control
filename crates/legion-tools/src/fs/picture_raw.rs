@@ -67,6 +67,10 @@ const TAG_STRIP_OFFSETS: u16 = 0x0111;
 const TAG_ORIENTATION: u16 = 0x0112;
 const TAG_SAMPLES_PER_PIXEL: u16 = 0x0115;
 const TAG_STRIP_BYTE_COUNTS: u16 = 0x0117;
+const TAG_PLANAR_CONFIGURATION: u16 = 0x011C;
+const TAG_TILE_WIDTH: u16 = 0x0142;
+const TAG_TILE_LENGTH: u16 = 0x0143;
+const TAG_TILE_OFFSETS: u16 = 0x0144;
 const TAG_SUB_IFDS: u16 = 0x014A;
 const TAG_JPEG_IF_OFFSET: u16 = 0x0201;
 const TAG_JPEG_IF_LENGTH: u16 = 0x0202;
@@ -133,6 +137,40 @@ pub(crate) struct TiffMainImage {
     pub(crate) bits_per_sample: u32,
     pub(crate) photometric: Option<u32>,
     pub(crate) compression: Option<u32>,
+    /// PlanarConfiguration: 1 (or absent) stores samples together, 2 stores each in its own plane.
+    pub(crate) planar_configuration: Option<u32>,
+    /// True when IFD0 is stored in tiles (TileWidth, TileLength or TileOffsets is present).
+    pub(crate) tiled: bool,
+}
+
+/// Why IFD0's picture is not handed to the TIFF decoder at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TiffRefusal {
+    /// Planar tiles, which `tiff` 0.11.3 asserts on even when the file is valid.
+    PlanarTiles,
+}
+
+impl TiffRefusal {
+    /// One sentence for an error message, completing "The picture ...".
+    pub(crate) fn describe(self) -> String {
+        match self {
+            TiffRefusal::PlanarTiles => {
+                "stores each colour in its own plane of tiles, which this node does not decode"
+                    .to_owned()
+            }
+        }
+    }
+}
+
+impl TiffMainImage {
+    /// Checks what IFD0 declares before any decoder sees it, so a layout the decoder handles
+    /// badly is refused with a reason rather than decoded.
+    pub(crate) fn layout_refusal(&self) -> Option<TiffRefusal> {
+        if self.planar_configuration == Some(2) && self.tiled {
+            return Some(TiffRefusal::PlanarTiles);
+        }
+        None
+    }
 }
 
 /// What the locator found in one file.
@@ -314,6 +352,10 @@ struct IfdFields {
     jpeg_if_length: Option<u32>,
     strip_offsets: Option<Entry>,
     strip_byte_counts: Option<Entry>,
+    planar_configuration: Option<u32>,
+    tile_width: Option<u32>,
+    tile_length: Option<u32>,
+    tile_offsets: Option<Entry>,
     sub_ifds: Option<Entry>,
     exif_ifd: Option<u32>,
     maker_note: Option<Entry>,
@@ -545,6 +587,12 @@ impl<R: Read + Seek> Walker<'_, R> {
                 TAG_JPEG_IF_LENGTH => f.jpeg_if_length = self.first_value(view, entry)?,
                 TAG_STRIP_OFFSETS => f.strip_offsets = Some(*entry),
                 TAG_STRIP_BYTE_COUNTS => f.strip_byte_counts = Some(*entry),
+                TAG_PLANAR_CONFIGURATION => {
+                    f.planar_configuration = self.first_value(view, entry)?;
+                }
+                TAG_TILE_WIDTH => f.tile_width = self.first_value(view, entry)?,
+                TAG_TILE_LENGTH => f.tile_length = self.first_value(view, entry)?,
+                TAG_TILE_OFFSETS => f.tile_offsets = Some(*entry),
                 TAG_SUB_IFDS => f.sub_ifds = Some(*entry),
                 TAG_EXIF_IFD => f.exif_ifd = self.first_value(view, entry)?,
                 TAG_MAKER_NOTE => f.maker_note = Some(*entry),
@@ -644,6 +692,10 @@ impl<R: Read + Seek> Walker<'_, R> {
                     bits_per_sample: f.bits_per_sample.unwrap_or(1),
                     photometric: f.photometric,
                     compression: f.compression,
+                    planar_configuration: f.planar_configuration,
+                    tiled: f.tile_width.is_some()
+                        || f.tile_length.is_some()
+                        || f.tile_offsets.is_some(),
                 });
             }
         }
@@ -1148,6 +1200,44 @@ mod tests {
     fn locate(bytes: &[u8]) -> RawPreviews {
         let layout = sniff_raw_layout(bytes).expect("known layout");
         locate_raw_previews(&mut Cursor::new(bytes), bytes.len() as u64, layout).unwrap()
+    }
+
+    /// IFD0's picture as the locator reads it from a single IFD with `entries`.
+    fn main_of(entries: &[(u16, u16, u32, u32)]) -> TiffMainImage {
+        let mut t = TiffBuilder::new(42);
+        t.ifd(entries);
+        locate(&t.bytes)
+            .main_image
+            .expect("IFD0 declares a picture")
+    }
+
+    const SIZE_64X48: [(u16, u16, u32, u32); 2] =
+        [(TAG_IMAGE_WIDTH, 4, 1, 64), (TAG_IMAGE_LENGTH, 4, 1, 48)];
+
+    #[test]
+    fn refuses_planar_tiles_but_not_planar_strips_or_chunky_tiles() {
+        let with = |extra: &[(u16, u16, u32, u32)]| {
+            let mut entries = SIZE_64X48.to_vec();
+            entries.extend_from_slice(extra);
+            main_of(&entries).layout_refusal()
+        };
+        let planar = (TAG_PLANAR_CONFIGURATION, 3, 1, 2);
+        let tiles = [(TAG_TILE_WIDTH, 3, 1, 16), (TAG_TILE_LENGTH, 3, 1, 16)];
+        assert_eq!(
+            with(&[planar, tiles[0], tiles[1]]),
+            Some(TiffRefusal::PlanarTiles)
+        );
+        // TileOffsets alone makes the decoder read tiles too.
+        assert_eq!(
+            with(&[planar, (TAG_TILE_OFFSETS, 4, 1, 8)]),
+            Some(TiffRefusal::PlanarTiles)
+        );
+        assert_eq!(with(&[planar, (TAG_STRIP_OFFSETS, 4, 1, 8)]), None);
+        assert_eq!(
+            with(&[(TAG_PLANAR_CONFIGURATION, 3, 1, 1), tiles[0], tiles[1]]),
+            None
+        );
+        assert_eq!(with(&[tiles[0], tiles[1]]), None);
     }
 
     #[test]

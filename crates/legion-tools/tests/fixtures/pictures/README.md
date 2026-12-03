@@ -47,4 +47,5 @@ mutating the fixtures above, and contain no picture content of their own.
 | File | What it exercises |
 | --- | --- |
 | `planar-tiled-rgb8.tif` | A spec-valid planar (PlanarConfiguration 2) tiled RGB TIFF that trips an assertion in `tiff` 0.11.3. |
+| `tiff-fuzz-panic-1.tif`, `tiff-fuzz-worker-crash-1.tif`, `tiff-fuzz-worker-crash-2.tif`, `tiff-fuzz-mem-1.tif` to `tiff-fuzz-mem-4.tif` | Mutated planar tiled TIFFs that tripped the same assertion or asked `tiff` for 256 MiB. |
 | `heic-sps-bit-depth-overflow.heic`, `heic-fuzz-panic-1.heic`, `heic-fuzz-panic-2.heic` | HEVC parameter sets whose bit depth fields overflow inside `heic-rs` 0.1.5 (a panic in debug builds only). |

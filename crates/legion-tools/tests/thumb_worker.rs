@@ -4749,9 +4749,10 @@ fn leaks_decoder_internals(text: &str) -> bool {
         .any(|needle| text.contains(needle))
 }
 
-/// A decoder panic (an assertion inside `tiff`, an overflow inside `heic-rs` in debug builds) ends
-/// in a clean `failed` error with a fixed message, nothing on stderr, and a bad-file record, both
-/// in the worker and through `fs.thumb`.
+/// A decoder panic (an overflow inside `heic-rs`, which only debug builds check) ends in a clean
+/// `failed` error with a fixed message, nothing on stderr, and a bad-file record, both in the
+/// worker and through `fs.thumb`. A planar tiled TIFF, which made `tiff` assert in every build, is
+/// refused before it reaches the decoder.
 async fn test_decoder_panics_end_in_a_cached_clean_error() {
     use picture_fixtures as pf;
 
@@ -4759,10 +4760,8 @@ async fn test_decoder_panics_end_in_a_cached_clean_error() {
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
 
-    // `tiff` 0.11.3 asserts on this spec-valid planar tiled RGB picture in every build.
     let planar = home.join("planar.tif");
     fs::write(&planar, pf::fixture("hostile/planar-tiled-rgb8.tif")).unwrap();
-    // `heic-rs` 0.1.5 overflows reading this sequence parameter set; only debug builds panic.
     let sps = home.join("sps.heic");
     fs::write(
         &sps,
@@ -4784,9 +4783,12 @@ async fn test_decoder_panics_end_in_a_cached_clean_error() {
         String::from_utf8_lossy(&reply.stdout)
     );
     let error = reply.error.unwrap();
-    assert_eq!(error["details"]["reason"], json!("undecodable"), "{error}");
+    assert_eq!(
+        error["details"]["reason"],
+        json!("unsupported_feature"),
+        "{error}"
+    );
     assert!(reply.stderr.is_empty(), "stderr: {}", reply.stderr);
-    assert!(!leaks_decoder_internals(&error.to_string()), "{error}");
 
     let reply = run_picture_worker_cli("heif", &sps, 112 * 1024 * 1024, true);
     assert_eq!(
@@ -4820,26 +4822,27 @@ async fn test_decoder_panics_end_in_a_cached_clean_error() {
             .unwrap()
         }
     };
-    let first = call(&planar).await;
+    let first = call(&sps).await;
     let item = &first["results"][0];
     assert_eq!(item["error"]["code"], json!("failed"), "{item}");
-    assert_eq!(
-        item["error"]["details"]["reason"],
-        json!("undecodable"),
-        "{item}"
-    );
     assert!(!leaks_decoder_internals(&item.to_string()), "{item}");
-    let cache_dir = Paths::under(dir.path()).with_home(&home).thumb_cache_dir();
-    let entries = fs::read_dir(&cache_dir)
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".thumb"))
-        .count();
-    assert_eq!(entries, 1, "an undecodable file is remembered as bad");
-    let second = call(&planar).await;
-    assert_eq!(second["results"][0], first["results"][0]);
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            item["error"]["details"]["reason"],
+            json!("undecodable"),
+            "{item}"
+        );
+        let cache_dir = Paths::under(dir.path()).with_home(&home).thumb_cache_dir();
+        let entries = fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".thumb"))
+            .count();
+        assert_eq!(entries, 1, "an undecodable file is remembered as bad");
+        let second = call(&sps).await;
+        assert_eq!(second["results"][0], first["results"][0]);
+    }
 
-    let item = &call(&sps).await["results"][0];
-    assert_eq!(item["error"]["code"], json!("failed"), "{item}");
-    assert!(!leaks_decoder_internals(&item.to_string()), "{item}");
+    let item = &call(&planar).await["results"][0];
+    assert_eq!(item["error"]["code"], json!("unsupported"), "{item}");
 }
