@@ -68,5 +68,10 @@ name = "fan_out_answers"
 path = "tests/fan_out_answers.rs"
 required-features = ["ssh"]
 
+[[test]]
+name = "content_reopen"
+path = "tests/content_reopen.rs"
+required-features = ["ssh"]
+
 [lints]
 workspace = true

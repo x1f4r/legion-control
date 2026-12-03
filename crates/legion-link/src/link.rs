@@ -3913,6 +3913,7 @@ impl Link {
             link: self.clone(),
             mode: reopen_mode,
             window_policy: opener.window_policy(),
+            moved_to_machine: AtomicBool::new(false),
         });
 
         let cap_session = live.clone();
@@ -3986,6 +3987,7 @@ impl Link {
                 route_policy,
             },
             window_policy: opener.window_policy(),
+            moved_to_machine: AtomicBool::new(false),
         });
 
         let cap_session = live.clone();
@@ -4062,6 +4064,7 @@ impl Link {
                 route_policy,
             },
             window_policy: opener.window_policy(),
+            moved_to_machine: AtomicBool::new(false),
         });
 
         handshake_get_relayed(
@@ -4984,6 +4987,11 @@ struct LinkStreamOpener {
     link: Link,
     mode: StreamReopenMode,
     window_policy: Option<crate::content::WindowPolicy>,
+    /// Set once a [`StreamReopenMode::RelayedOrSealed`] stream has moved to its machine's own
+    /// route. From then on its windows ask the machine directly, so every later reopen must go
+    /// to that machine too, even if it has meanwhile been forgotten and is no longer ratcheted:
+    /// reopening on the relay would send a direct read there and return the relay's own file.
+    moved_to_machine: AtomicBool,
 }
 
 impl crate::content::StreamOpener for LinkStreamOpener {
@@ -4993,7 +5001,9 @@ impl crate::content::StreamOpener for LinkStreamOpener {
 
     fn should_upgrade_from_relay(&self) -> bool {
         match &self.mode {
-            StreamReopenMode::RelayedOrSealed { machine, .. } => self.link.is_node_sealed(machine),
+            StreamReopenMode::RelayedOrSealed { machine, .. } => {
+                self.moved_to_machine.load(Ordering::Acquire) || self.link.is_node_sealed(machine)
+            }
             StreamReopenMode::DirectPeer(_) | StreamReopenMode::RoutedMachine { .. } => false,
         }
     }
@@ -5035,7 +5045,10 @@ impl crate::content::StreamOpener for LinkStreamOpener {
                     machine,
                     route_policy,
                 } => {
-                    if self.link.is_node_sealed(machine) {
+                    if self.moved_to_machine.load(Ordering::Acquire)
+                        || self.link.is_node_sealed(machine)
+                    {
+                        self.moved_to_machine.store(true, Ordering::Release);
                         let (raw, flight) = self
                             .link
                             .open_stream_for_routed_machine(machine, route_policy, cancel)
