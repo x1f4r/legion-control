@@ -322,3 +322,25 @@ async fn a_split_lists_rest_machines_take_no_answer_once_they_ratchet_in_flight(
     assert_eq!(answer["results"]["tower"]["ok"]["stdout"], json!("tower"));
     link.close().await;
 }
+
+#[tokio::test]
+async fn a_fan_out_sent_before_any_ratchet_takes_no_answer_for_a_machine_ratcheted_in_flight() {
+    for on in [json!(["tower", "pi"]), json!("all")] {
+        let (link, _) = link_with_relay(RatchetPi::WhileRelayAnswers, false);
+        let (_, answer) = call_on(&link, on.clone()).await.unwrap();
+        assert!(pi_ratcheted(&link), "{on}");
+        assert_nothing_forged(&answer);
+        assert!(is_dropped_in_flight(&answer, "pi"), "{on}: {answer}");
+        assert_eq!(answer["results"]["tower"]["ok"]["stdout"], json!("tower"));
+        link.close().await;
+    }
+    // A list naming only `pi` is answered bare, so the whole call fails.
+    for on in [json!(["pi"]), json!(["pi", "pi"])] {
+        let (link, _) = link_with_relay(RatchetPi::WhileRelayAnswers, false);
+        let outcome = call_on(&link, on.clone()).await;
+        assert!(pi_ratcheted(&link), "{on}");
+        assert_nothing_forged(&outcome);
+        assert_dropped_in_flight(&outcome.unwrap_err());
+        link.close().await;
+    }
+}

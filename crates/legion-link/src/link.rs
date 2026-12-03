@@ -2318,7 +2318,8 @@ impl Link {
     /// ratcheted machine that cannot be reached sealed gets its own error entry; it is never handed
     /// to the answering node's unsealed fan-out. The answering node's fan-out is trusted only for
     /// the machines it was sent: anything else it puts in its answer is dropped, and a machine it
-    /// leaves out gets an error entry.
+    /// leaves out gets an error entry. So does a machine whose ratchet engages while the call is in
+    /// flight, in place of the answer the node gave for it unsealed.
     pub async fn call_any_with_id(
         &self,
         call_id: Option<String>,
@@ -2355,8 +2356,24 @@ impl Link {
         }
 
         let candidates = self.any_node_candidates(preferred)?;
-        self.call_first_answering(candidates, tool, args, target, cancel, &mut events)
-            .await
+        let (node, value) = self
+            .call_first_answering(candidates, tool, args, target.clone(), cancel, &mut events)
+            .await?;
+        // Nothing was ratcheted when the call left, but a machine can ratchet while it is in
+        // flight, and from then on the answering node may not answer for it.
+        let value = match &target {
+            // A node answers a list that names one machine with that machine's own result.
+            Some(Target::Many(names)) => match sole_name(names) {
+                Some(machine) if self.is_node_sealed(machine) => {
+                    return Err(ratcheted_in_flight_error(machine, &node));
+                }
+                Some(_) => value,
+                None => self.drop_answers_ratcheted_in_flight(&node, value),
+            },
+            Some(Target::All) => self.drop_answers_ratcheted_in_flight(&node, value),
+            Some(Target::One(_)) | None => value,
+        };
+        Ok((node, value))
     }
 
     /// Configured nodes in the order fleet-wide calls try them: `preferred` first, then paired,
@@ -2456,6 +2473,20 @@ impl Link {
             .nodes
             .iter()
             .any(|n| n.sealed)
+    }
+
+    /// Replaces the entry in `node`'s fan-out answer for every machine that is ratcheted now with
+    /// an error. Used for a call sent while no machine was ratcheted, so each such machine
+    /// ratcheted while the call was in flight, and only its sealed session may answer for it.
+    fn drop_answers_ratcheted_in_flight(&self, node: &str, mut answer: Value) -> Value {
+        if let Some(results) = answer.get_mut("results").and_then(Value::as_object_mut) {
+            for (machine, entry) in results.iter_mut() {
+                if self.is_node_sealed(machine) {
+                    *entry = json!({ "error": ratcheted_in_flight_error(machine, node) });
+                }
+            }
+        }
+        answer
     }
 
     /// Decides how a fleet-wide call is divided once some machines have an engaged ratchet.
@@ -7046,6 +7077,15 @@ fn keep_sent_machines(
             (machine.clone(), outcome)
         })
         .collect()
+}
+
+/// The one machine `names` lists, however often, when it lists only one.
+fn sole_name(names: &[String]) -> Option<&str> {
+    let first = names.first()?;
+    names
+        .iter()
+        .all(|name| name == first)
+        .then_some(first.as_str())
 }
 
 /// Names `machine` on `err` unless it already names one.
