@@ -334,6 +334,47 @@ EOF
   exit 1
 }
 
+# Print a directory with repeated slashes collapsed and a trailing slash dropped, as
+# `meta.doctor` compares them, so `/home/me//.local/bin/` and `/home/me/.local/bin` are one place.
+normalize_dir() {
+  dir="$1"
+  while :; do
+    case "$dir" in
+      *//*) dir="${dir%%//*}/${dir#*//}" ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "$dir" in
+      / | '') break ;;
+      */) dir="${dir%/}" ;;
+      *) break ;;
+    esac
+  done
+  printf '%s' "$dir"
+}
+
+# Whether the colon-separated list $1 names directory $2: the same text after normalize_dir, or,
+# when both exist, the same physical directory (doctor canonicalizes symlinks the same way).
+path_list_has() {
+  want="$(normalize_dir "$2")"
+  want_physical="$(CDPATH='' cd -P -- "$2" 2>/dev/null && pwd -P)" || want_physical=''
+  rest="$1:"
+  while [ -n "$rest" ]; do
+    entry="${rest%%:*}"
+    rest="${rest#*:}"
+    [ -n "$entry" ] || continue
+    if [ "$(normalize_dir "$entry")" = "$want" ]; then
+      return 0
+    fi
+    if [ -n "$want_physical" ] && [ -d "$entry" ] \
+      && [ "$(CDPATH='' cd -P -- "$entry" 2>/dev/null && pwd -P)" = "$want_physical" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Run "$@" with stdout into PROBE_FILE, killing it after LOGIN_PROBE_TIMEOUT seconds. stdin is
 # /dev/null so a profile cannot read the rest of a piped installer. A login profile can prompt
 # on /dev/tty (ssh-add, gpg, keychain), `exec tmux`, or wait on the network, and the install has
@@ -397,10 +438,7 @@ login_path_has() {
   esac
   login_path="${login_output#*"$LOGIN_PATH_MARKER"}"
   login_path="${login_path%%"$LOGIN_PATH_MARKER"*}"
-  case ":$login_path:" in
-    *":$1:"*) return 0 ;;
-    *) return 1 ;;
-  esac
+  path_list_has "$login_path" "$1"
 }
 
 main() {
@@ -511,20 +549,17 @@ main() {
     || die "Installed $DEST, but running it with --version failed."
   printf 'Installed %s to %s\n' "$INSTALLED_VERSION" "$DEST"
 
-  case ":${PATH:-}:" in
-    *":${INSTALL_DIR}:"*) ;;
-    *)
-      if login_path_has "$INSTALL_DIR"; then
-        printf '\nNote: %s is not on this shell'"'"'s PATH yet, but your login profile adds it,\n' "$INSTALL_DIR"
-        printf 'so legion runs by name after you log in again. For this shell only:\n'
-        printf '  export PATH="$HOME/.local/bin:$PATH"\n'
-      else
-        printf '\nNote: %s is not on your PATH.\n' "$INSTALL_DIR"
-        printf 'Add it to your shell profile so legion can be run by name:\n'
-        printf '  export PATH="$HOME/.local/bin:$PATH"\n'
-      fi
-      ;;
-  esac
+  if ! path_list_has "${PATH:-}" "$INSTALL_DIR"; then
+    if login_path_has "$INSTALL_DIR"; then
+      printf '\nNote: %s is not on this shell'"'"'s PATH yet, but your login profile adds it,\n' "$INSTALL_DIR"
+      printf 'so legion runs by name after you log in again. For this shell only:\n'
+      printf '  export PATH="$HOME/.local/bin:$PATH"\n'
+    else
+      printf '\nNote: %s is not on your PATH.\n' "$INSTALL_DIR"
+      printf 'Add it to your shell profile so legion can be run by name:\n'
+      printf '  export PATH="$HOME/.local/bin:$PATH"\n'
+    fi
+  fi
 }
 
 main "$@"

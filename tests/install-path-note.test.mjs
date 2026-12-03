@@ -223,6 +223,30 @@ for (const [label, shell] of [
   });
 }
 
+test('a login profile that adds ~/.local/bin/ with a trailing or doubled slash counts', { skip }, () => {
+  for (const entry of ['$HOME/.local/bin/', '$HOME//.local//bin']) {
+    const { out } = install({ profile: `PATH="${entry}:$PATH"` });
+    assert.match(out, ADDS_IT, entry);
+  }
+});
+
+test('with HOME ending in a slash the installer still sees ~/.local/bin on PATH', { skip }, () => {
+  const { out, calls } = install({ homeSuffix: '/', pathHas: ({ bin }) => bin });
+  assert.doesNotMatch(out, /Note:/);
+  assert.deepEqual(calls, []);
+});
+
+test('a PATH entry that links to ~/.local/bin counts as having it, as doctor sees it', { skip }, () => {
+  const { out } = install({
+    pathHas: ({ root, bin }) => {
+      const link = path.join(root, 'bin-link');
+      fs.symlinkSync(bin, link);
+      return link;
+    },
+  });
+  assert.doesNotMatch(out, /Note:/);
+});
+
 test('the installer gives up on a login shell that hangs and shows the standard note', { skip }, () => {
   strays.length = 0;
   const { out, err, elapsed } = install({ profile: hangs });
