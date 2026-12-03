@@ -16,6 +16,7 @@
 //!    and a relay that stops reading, which must close only that tunnel.
 //! 6. A target that cannot reach its own sshd, before and after the ratchet.
 //! 7. A content stream opened before the ratchet reopening sealed once it engages.
+//! 8. Fleet-wide calls keeping ratcheted machines out of a relay's unsealed fan-out.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -2467,6 +2468,212 @@ async fn real_sealed_own_sshd_unreachable_pre_ratchet_falls_back_post_ratchet_fa
         Some(&json!(REASON_OWN_SSHD_UNREACHABLE)),
         "{post_err}"
     );
+
+    link.close().await;
+}
+
+/// Rewrites `node`'s `node.toml` so it advertises `port` as its own sshd, which lets a test make
+/// a target unable to reach its own sshd (and so unable to open a sealed tunnel) while it stays
+/// reachable through its relay.
+fn advertise_own_sshd_port(node: &NodeDirs, name: &str, port: u16) {
+    fs::write(
+        node.legion_home.join("config/node.toml"),
+        format!(
+            "name = {name:?}\n\n[devices]\nhosts = [\"127.0.0.1\"]\nport = {port}\nuser = {:?}\nauthorized_keys = {}\nhost_keys = [{}]\n",
+            node.sshd.user,
+            toml_literal(&node.auth_keys),
+            toml_literal(&node.sshd.host_key_pub),
+        ),
+    )
+    .unwrap();
+}
+
+fn whoami_calls(node: &NodeDirs) -> usize {
+    audit_entries(node)
+        .iter()
+        .filter(|e| e["tool"] == json!("meta.whoami"))
+        .count()
+}
+
+/// A fleet-wide call once some machines have an engaged ratchet: `tower` relays `studio` and `nas`
+/// (both ratcheted), `pi` (learned but never sealed) and `laptop` (unreachable). Ratcheted machines
+/// must be answered over their own sealed sessions, `nas`, which cannot open one, must get its own
+/// error entry without ever being relayed unsealed, the rest must go through `tower`'s fan-out as
+/// before, and everything must merge into the usual `results` shape, for `all` and for a list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_sealed_fan_out_splits_ratcheted_machines_from_the_relay() {
+    let Some(legion_bin) = real_legion_bin_with_sshd(
+        "sealed_sessions::real_sealed_fan_out_splits_ratcheted_machines_from_the_relay",
+    ) else {
+        return;
+    };
+    let root = strict_tempdir();
+    let root = root.path();
+    let tower = NodeDirs::new(root, "tower", "tower", "127.0.0.1", true).expect("tower sshd");
+    let studio = NodeDirs::new(root, "studio", "studio", "127.0.0.1", true).expect("studio sshd");
+    let pi = NodeDirs::new(root, "pi", "pi", "127.0.0.1", true).expect("pi sshd");
+    let nas = NodeDirs::new(root, "nas", "nas", "127.0.0.1", true).expect("nas sshd");
+    wire_real_ssh_hop(root, &tower, "studio", &studio, &legion_bin);
+    wire_real_ssh_hop(root, &tower, "nas", &nas, &legion_bin);
+    let pi_exec = root.join("pi-exec.sh");
+    write_node_wrapper(&pi_exec, &legion_bin, &pi);
+    fs::write(
+        tower.legion_home.join("config/fleet.toml"),
+        format!(
+            "[machines.tower]\nssh = \"127.0.0.1\"\n\n[machines.studio]\nssh = \"studio\"\n\n[machines.nas]\nssh = \"nas\"\n\n[machines.pi]\ncommand = [{}, \"rpc\"]\n\n[machines.laptop]\ncommand = [{}, \"rpc\"]\n",
+            toml_literal(&pi_exec),
+            toml_literal(&root.join("laptop-is-gone")),
+        ),
+    )
+    .unwrap();
+    for (node, name) in [(&studio, "studio"), (&nas, "nas"), (&pi, "pi")] {
+        fs::write(
+            node.legion_home.join("config/fleet.toml"),
+            format!("[machines.{name}]\nssh = \"127.0.0.1\"\n"),
+        )
+        .unwrap();
+    }
+    let invite_out = run_legion(
+        &legion_bin,
+        &tower,
+        &[
+            "device.invite",
+            "name=handset",
+            "role=owner",
+            "allow_owner=true",
+        ],
+    );
+    let link = Link::with_options(LinkConfig::default(), loopback_options());
+    link.pair(invite_out["invite"].as_str().unwrap(), "handset")
+        .await
+        .unwrap();
+    link.learn().await.unwrap();
+    for machine in ["studio", "nas", "pi"] {
+        break_direct_port(&link, machine);
+    }
+
+    // Engage the ratchet on studio and nas only; pi stays learned but unsealed.
+    for machine in ["studio", "nas"] {
+        let who = link
+            .call_machine(machine, "meta.whoami", json!({}), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(who.value["door"], json!("ssh"), "{machine}: {who:?}");
+        assert!(link.config().node(machine).unwrap().sealed, "{machine}");
+    }
+    assert!(!link.config().node("pi").unwrap().sealed);
+    link.close().await;
+
+    // nas can no longer reach its own sshd, but tower can still reach nas over ssh, so an
+    // unsealed fan-out through tower would answer for it.
+    advertise_own_sshd_port(&nas, "nas", unused_loopback_port());
+    let nas_whoami_before = whoami_calls(&nas);
+
+    let mut events = Vec::new();
+    let (answering, all) = tokio::time::timeout(
+        Duration::from_secs(60),
+        link.call_any_with_id(
+            None,
+            Some("tower"),
+            "exec.run",
+            json!({"argv": ["echo", "fan-out"]}),
+            Some(json!("all")),
+            |event| events.push(event),
+        ),
+    )
+    .await
+    .expect("the split fan-out must finish within 60 s")
+    .unwrap();
+    assert_eq!(answering, "tower");
+    let results = all["results"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{all}"));
+    let mut names: Vec<&str> = results.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["laptop", "nas", "pi", "studio", "tower"], "{all}");
+    for machine in ["tower", "studio", "pi"] {
+        assert_eq!(
+            results[machine]["ok"]["exit_code"],
+            json!(0),
+            "{machine}: {all}"
+        );
+    }
+    // Every machine's output arrives as an event. A session stamps its events with its own
+    // machine, so studio's come from its sealed session and the fan-out's from tower.
+    let stdout_from = |machine: &str| {
+        events
+            .iter()
+            .filter(|e| {
+                e["machine"] == json!(machine)
+                    && e["kind"] == json!("stdout")
+                    && e["data"].as_str().is_some_and(|d| d.contains("fan-out"))
+            })
+            .count()
+    };
+    assert_eq!(stdout_from("studio"), 1, "{events:?}");
+    assert_eq!(stdout_from("tower"), 2, "tower's own and pi's: {events:?}");
+    let nas_err = &results["nas"]["error"];
+    assert_eq!(nas_err["code"], json!("unreachable"), "{all}");
+    assert_eq!(
+        nas_err["details"]["reason"],
+        json!(REASON_OWN_SSHD_UNREACHABLE),
+        "{all}"
+    );
+    assert_eq!(nas_err["machine"], json!("nas"), "{all}");
+    assert!(results["laptop"]["error"].is_object(), "{all}");
+    assert_eq!(
+        whoami_calls(&nas),
+        nas_whoami_before,
+        "nas must not be reached through tower's unsealed fan-out"
+    );
+
+    // Who answered which machine: studio over its sealed session, pi through tower's fan-out.
+    let (_, who) = link
+        .call_any_with_id(
+            None,
+            Some("tower"),
+            "meta.whoami",
+            json!({}),
+            Some(json!(["studio", "pi", "nas"])),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    let results = who["results"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{who}"));
+    assert_eq!(results.len(), 3, "{who}");
+    assert_eq!(results["studio"]["ok"]["node"], json!("studio"), "{who}");
+    assert_eq!(results["studio"]["ok"]["door"], json!("ssh"), "{who}");
+    assert_eq!(results["pi"]["ok"]["node"], json!("pi"), "{who}");
+    assert_eq!(results["pi"]["ok"]["door"], json!("rpc"), "{who}");
+    assert_eq!(
+        results["nas"]["error"]["code"],
+        json!("unreachable"),
+        "{who}"
+    );
+    assert_eq!(
+        results["nas"]["error"]["details"]["reason"],
+        json!(REASON_OWN_SSHD_UNREACHABLE),
+        "nas's own refusal must survive the later relay candidates' plain failures: {who}"
+    );
+    assert!(!link.config().node("pi").unwrap().sealed);
+    assert_eq!(whoami_calls(&nas), nas_whoami_before);
+
+    // A one-machine list keeps today's shape: the bare result, not a fan-out.
+    let (_, single) = link
+        .call_any_with_id(
+            None,
+            Some("tower"),
+            "meta.whoami",
+            json!({}),
+            Some(json!(["studio"])),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(single["node"], json!("studio"), "{single}");
+    assert_eq!(single["door"], json!("ssh"), "{single}");
 
     link.close().await;
 }

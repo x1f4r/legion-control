@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use legion_proto::{CallParams, ErrorBody, ErrorCode, Event, EventSink, Target};
+use legion_proto::{
+    CallParams, ErrorBody, ErrorCode, Event, EventSink, FanOut, MachineOutcome, Target,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -2292,6 +2294,13 @@ impl Link {
     /// Intended for fleet-wide queries (`on: "all"`, `on: ["a", "b"]`) and door-level discovery
     /// calls (`fleet.list`, `fleet.ping`, `meta.whoami`, `meta.version`). Returns the name of the
     /// answering node and the tool's JSON result.
+    ///
+    /// Once any machine's sealed ratchet is engaged, a fleet-wide query no longer lets the
+    /// answering node fan out to every machine: ratcheted machines are called one by one over
+    /// their own sealed routes, concurrently, the rest go out as one fan-out as before, and the
+    /// answers are merged into the usual `{"results": {machine: {"ok"|"error": ...}}}` shape. A
+    /// ratcheted machine that cannot be reached sealed gets its own error entry; it is never handed
+    /// to the answering node's unsealed fan-out.
     pub async fn call_any_with_id(
         &self,
         call_id: Option<String>,
@@ -2306,6 +2315,25 @@ impl Link {
         let target = parse_optional_target(on)?;
         let (cancel, _active_guard) = self.register_call_id(call_id)?;
 
+        if let Some(fan_out @ (Target::All | Target::Many(_))) = &target
+            && self.has_sealed_nodes()
+            && let Some(split) = self
+                .plan_sealed_split(preferred, fan_out, cancel.clone())
+                .await?
+        {
+            return self
+                .call_split(preferred, split, tool, args, cancel, &mut events)
+                .await;
+        }
+
+        let candidates = self.any_node_candidates(preferred)?;
+        self.call_first_answering(candidates, tool, args, target, cancel, &mut events)
+            .await
+    }
+
+    /// Configured nodes in the order fleet-wide calls try them: `preferred` first, then paired,
+    /// then learned nodes, with learned nodes in unsynced backoff moved to the end.
+    fn any_node_candidates(&self, preferred: Option<&str>) -> Result<Vec<String>, ErrorBody> {
         let all_candidates = self.ordered_candidates(preferred);
         if all_candidates.is_empty() {
             return Err(
@@ -2313,8 +2341,6 @@ impl Link {
                     .with_hint("Pair with at least one machine first."),
             );
         }
-
-        // Prefer nodes not currently in unsynced backoff, keeping backed-off nodes as a final pass.
         let mut primary = Vec::new();
         let mut deferred = Vec::new();
         for c in all_candidates {
@@ -2325,11 +2351,24 @@ impl Link {
             }
         }
         primary.extend(deferred);
+        Ok(primary)
+    }
 
+    /// Sends one call with `target` to the first of `candidates` that answers, failing over only
+    /// while attempts provably never sent the request. Returns the answering node and its result.
+    async fn call_first_answering(
+        &self,
+        candidates: Vec<String>,
+        tool: &str,
+        args: Value,
+        target: Option<Target>,
+        cancel: CancellationToken,
+        events: &mut impl FnMut(Value),
+    ) -> Result<(String, Value), ErrorBody> {
         let mut last_err: Option<ErrorBody> = None;
         let mut auth_err: Option<ErrorBody> = None;
 
-        for candidate in primary {
+        for candidate in candidates {
             match self
                 .call_with_cancel(
                     &candidate,
@@ -2337,7 +2376,7 @@ impl Link {
                     args.clone(),
                     target.clone(),
                     cancel.clone(),
-                    &mut events,
+                    events,
                 )
                 .await
             {
@@ -2378,6 +2417,278 @@ impl Link {
                 "Could not reach any configured node.",
             )
         }))
+    }
+
+    /// Whether any configured node has an engaged sealed ratchet.
+    fn has_sealed_nodes(&self) -> bool {
+        self.inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .nodes
+            .iter()
+            .any(|n| n.sealed)
+    }
+
+    /// Decides how a fleet-wide call is divided once some machines have an engaged ratchet, or
+    /// returns `None` when it can go out unchanged.
+    ///
+    /// A list is split locally. For `all` the machines are only known to the node that would fan
+    /// out, so this asks the first answering node which machines `all` covers there (itself plus
+    /// its `fleet.toml`, read with `fleet.list`); the rest then goes to that same node as an
+    /// explicit list, so no other node's `all` can reach a ratcheted machine unsealed.
+    async fn plan_sealed_split(
+        &self,
+        preferred: Option<&str>,
+        target: &Target,
+        cancel: CancellationToken,
+    ) -> Result<Option<SealSplit>, ErrorBody> {
+        let (machines, rest_via) = match target {
+            Target::One(_) => return Ok(None),
+            Target::Many(names) => {
+                let mut seen = HashSet::new();
+                let unique: Vec<String> = names
+                    .iter()
+                    .filter(|name| seen.insert(name.as_str()))
+                    .cloned()
+                    .collect();
+                if !unique.iter().any(|name| self.is_node_sealed(name)) {
+                    return Ok(None);
+                }
+                (unique, None)
+            }
+            Target::All => {
+                let (via, machines) = self.machines_all_covers(preferred, cancel).await?;
+                (machines, Some(via))
+            }
+        };
+        let single = matches!(target, Target::Many(_)) && machines.len() == 1;
+        let (sealed, rest) = machines
+            .into_iter()
+            .partition(|name| self.is_node_sealed(name));
+        Ok(Some(SealSplit {
+            sealed,
+            rest,
+            rest_via,
+            single,
+        }))
+    }
+
+    /// Asks the first answering node which machines `on: "all"` covers there and returns that
+    /// node's configured name with the list: the node itself first, then its `fleet.toml` machines.
+    async fn machines_all_covers(
+        &self,
+        preferred: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<(String, Vec<String>), ErrorBody> {
+        let candidates = self.any_node_candidates(preferred)?;
+        let (via, listed) = self
+            .call_first_answering(
+                candidates,
+                "fleet.list",
+                json!({}),
+                None,
+                cancel.clone(),
+                &mut |_| {},
+            )
+            .await
+            .map_err(|mut err| {
+                err.message = format!(
+                    "Could not list the machines `on: \"all\"` covers, so ratcheted machines could not be kept off the unsealed fan-out: {}",
+                    err.message
+                );
+                err.with_hint("Name the machines in `on` instead of \"all\".")
+            })?;
+        let here = self
+            .get_or_open(&via, cancel)
+            .await?
+            .session
+            .info()
+            .hello
+            .node
+            .clone();
+        let mut machines = vec![here.clone()];
+        for name in listed
+            .get("machines")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get("name").and_then(Value::as_str))
+        {
+            if name != here && !machines.iter().any(|known| known == name) {
+                machines.push(name.to_owned());
+            }
+        }
+        Ok((via, machines))
+    }
+
+    /// Runs a split fleet-wide call: each ratcheted machine over its own sealed route and the rest
+    /// as one fan-out, all at once, forwarding every event as it arrives. Each session stamps its
+    /// events with its own machine name, so a ratcheted machine's events carry that machine and
+    /// the fan-out's carry the node that ran it, as they always have. Returns the node that
+    /// carried the rest (else `preferred`) and the merged result.
+    async fn call_split(
+        &self,
+        preferred: Option<&str>,
+        split: SealSplit,
+        tool: &str,
+        args: Value,
+        cancel: CancellationToken,
+        events: &mut impl FnMut(Value),
+    ) -> Result<(String, Value), ErrorBody> {
+        let fallback_answering = preferred
+            .map(str::to_owned)
+            .or_else(|| self.ordered_candidates(None).into_iter().next())
+            .unwrap_or_default();
+
+        if split.single
+            && let [machine] = split.sealed.as_slice()
+        {
+            let routed = self
+                .call_machine_routed(machine, tool, args, cancel, events)
+                .await?;
+            return Ok((fallback_answering, routed.value));
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let mut sealed_calls = JoinSet::new();
+        let mut sealed_names = HashMap::new();
+        for machine in split.sealed {
+            let link = self.clone();
+            let tool = tool.to_owned();
+            let args = args.clone();
+            let cancel = cancel.clone();
+            let tx = tx.clone();
+            let name = machine.clone();
+            let handle = sealed_calls.spawn(async move {
+                link.call_machine_routed(&machine, &tool, args, cancel, |event| {
+                    let _ = tx.send(event);
+                })
+                .await
+            });
+            sealed_names.insert(handle.id(), name);
+        }
+
+        let rest = split.rest;
+        let only_rest = (rest.len() == 1).then(|| rest[0].clone());
+        let rest_tx = tx;
+        let rest_call = async {
+            if rest.is_empty() {
+                return None;
+            }
+            let candidates = match &split.rest_via {
+                Some(via) => vec![via.clone()],
+                None => match self.any_node_candidates(preferred) {
+                    Ok(candidates) => candidates,
+                    Err(err) => return Some(Err(err)),
+                },
+            };
+            let mut forward = |event: Value| {
+                let _ = rest_tx.send(event);
+            };
+            Some(
+                self.call_first_answering(
+                    candidates,
+                    tool,
+                    args.clone(),
+                    Some(Target::Many(rest.clone())),
+                    cancel.clone(),
+                    &mut forward,
+                )
+                .await,
+            )
+        };
+        let all_calls = async {
+            let rest_outcome = rest_call.await;
+            let mut sealed_outcomes = Vec::new();
+            while let Some(joined) = sealed_calls.join_next_with_id().await {
+                sealed_outcomes.push(match joined {
+                    Ok((id, outcome)) => (sealed_names.remove(&id).unwrap_or_default(), outcome),
+                    Err(join_err) => (
+                        sealed_names.remove(&join_err.id()).unwrap_or_default(),
+                        Err(ErrorBody::new(
+                            ErrorCode::Internal,
+                            "The sealed call to this machine stopped before it finished.",
+                        )),
+                    ),
+                });
+            }
+            (rest_outcome, sealed_outcomes)
+        };
+        let (rest_outcome, sealed_outcomes) = {
+            tokio::pin!(all_calls);
+            loop {
+                tokio::select! {
+                    biased;
+                    done = &mut all_calls => break done,
+                    Some(event) = rx.recv() => events(event),
+                }
+            }
+        };
+        while let Ok(event) = rx.try_recv() {
+            events(event);
+        }
+
+        let mut results = BTreeMap::new();
+        let mut answering = None;
+        let mut rest_call_err = None;
+        match rest_outcome {
+            None => {}
+            Some(Ok((node, value))) => {
+                if let Some(machine) = only_rest {
+                    results.insert(machine, MachineOutcome::Ok(value));
+                } else {
+                    match serde_json::from_value::<FanOut>(value) {
+                        Ok(fan_out) => results.extend(fan_out.results),
+                        Err(_) => {
+                            let err = ErrorBody::new(
+                                ErrorCode::Internal,
+                                format!("{node} answered the fan-out without per-machine results."),
+                            );
+                            for machine in rest {
+                                results.insert(
+                                    machine.clone(),
+                                    MachineOutcome::Error(err.clone().with_machine(machine)),
+                                );
+                            }
+                        }
+                    }
+                }
+                answering = Some(node);
+            }
+            Some(Err(err)) => {
+                for machine in rest {
+                    let entry = with_machine_if_missing(err.clone(), &machine);
+                    results.insert(machine, MachineOutcome::Error(entry));
+                }
+                rest_call_err = Some(err);
+            }
+        }
+        let mut any_sealed_ok = false;
+        for (machine, outcome) in sealed_outcomes {
+            let outcome = match outcome {
+                Ok(routed) => {
+                    any_sealed_ok = true;
+                    MachineOutcome::Ok(routed.value)
+                }
+                Err(err) => MachineOutcome::Error(with_machine_if_missing(err, &machine)),
+            };
+            results.insert(machine, outcome);
+        }
+        // Nothing answered at all: fail the call as a whole, the way an unsplit call does when
+        // the answering node cannot be reached.
+        if let Some(err) = rest_call_err
+            && !any_sealed_ok
+        {
+            return Err(err);
+        }
+        let merged = serde_json::to_value(FanOut { results }).map_err(|err| {
+            ErrorBody::new(
+                ErrorCode::Internal,
+                format!("Could not encode the merged fan-out: {err}"),
+            )
+        })?;
+        Ok((answering.unwrap_or(fallback_answering), merged))
     }
 
     /// Lists tools through the first answering configured node, delegating single-machine `on`
@@ -2525,12 +2836,26 @@ impl Link {
         machine: &str,
         tool: &str,
         arguments: Value,
-        mut events: impl FnMut(Value),
+        events: impl FnMut(Value),
     ) -> Result<RoutedValue, ErrorBody> {
         self.ensure_reaper();
         let args = validate_call_args(arguments, machine)?;
         let (cancel, _active_guard) = self.register_call_id(call_id)?;
+        self.call_machine_routed(machine, tool, args, cancel, events)
+            .await
+    }
 
+    /// Routes one call to `machine`: its local pipe, a cached sealed session, direct, then through
+    /// relays (sealed where eligible, unsealed only while the ratchet is not engaged), under the
+    /// caller's `cancel` token.
+    async fn call_machine_routed(
+        &self,
+        machine: &str,
+        tool: &str,
+        args: Value,
+        cancel: CancellationToken,
+        mut events: impl FnMut(Value),
+    ) -> Result<RoutedValue, ErrorBody> {
         let (entry, has_device_key) = {
             let cfg = self
                 .inner
@@ -6537,6 +6862,27 @@ fn classify_open_error(node: &str, mut err: ErrorBody) -> ErrorBody {
     .with_hint("Pair this device again with a fresh invite from `legion pair` on the node.")
     .with_machine(machine)
     .with_details(details)
+}
+
+/// How a fleet-wide call is divided once some of its machines have an engaged sealed ratchet.
+struct SealSplit {
+    /// Ratcheted machines, each called over its own sealed route.
+    sealed: Vec<String>,
+    /// Every other machine, sent together as one fan-out like before.
+    rest: Vec<String>,
+    /// For `on: "all"`, the node that listed the machines; only it may carry the rest.
+    rest_via: Option<String>,
+    /// The caller named exactly one machine, so its answer is returned bare, not as a fan-out.
+    single: bool,
+}
+
+/// Names `machine` on `err` unless it already names one.
+fn with_machine_if_missing(err: ErrorBody, machine: &str) -> ErrorBody {
+    if err.machine.is_some() {
+        err
+    } else {
+        err.with_machine(machine)
+    }
 }
 
 fn event_to_value(event: &Event) -> Value {
