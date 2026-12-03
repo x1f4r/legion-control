@@ -222,7 +222,9 @@ cargo tauri build --bundles deb,appimage
 Bundles land in `apps/legion-app/src-tauri/target/release/bundle/`. The AppImage's static runtime
 mounts it with the `fusermount3` or `fusermount` program (`fuse3` or `fuse2` package), not with
 `libfuse2`; on systems without either (such as CI runners or server images), set
-`APPIMAGE_EXTRACT_AND_RUN=1` or pass `--appimage-extract-and-run`. Verify a built `.deb` and `.AppImage` across clean
+`APPIMAGE_EXTRACT_AND_RUN=1` or pass `--appimage-extract-and-run`. It does not bundle the graphics
+and font libraries (Mesa's EGL, GL and GBM, libdrm, X11 and xcb, Wayland, fontconfig, FreeType,
+HarfBuzz, FriBidi, Expat), so a server image needs those installed before it starts. Verify a built `.deb` and `.AppImage` across clean
 containers with `bash scripts/legion-app-distro-test.sh debian:12 <deb> <AppImage>`. On Arch Linux,
 build a native `pacman` package with `packaging/arch/legion-app/PKGBUILD` (or
 `bash packaging/arch/build-local.sh app target/packages`).
