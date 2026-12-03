@@ -267,3 +267,27 @@ async fn an_answer_the_relay_gives_after_the_ratchet_engaged_is_dropped() {
     assert_eq!(counts.relay_calls.load(Ordering::SeqCst), 1);
     link.close().await;
 }
+
+async fn call_on(link: &Link, on: Value) -> Result<(String, Value), ErrorBody> {
+    link.call_any_with_id(
+        None,
+        Some("tower"),
+        "exec.run",
+        json!({ "argv": ["id"] }),
+        Some(on),
+        |_| {},
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_one_machine_list_takes_the_machines_own_route_when_some_machine_is_ratcheted() {
+    let (link, counts) = link_with_relay(RatchetPi::WhileRelayAnswers, true);
+    let outcome = call_on(&link, json!(["pi"])).await;
+    assert!(pi_ratcheted(&link));
+    assert_nothing_forged(&outcome);
+    assert_dropped_in_flight(&outcome.unwrap_err());
+    // `pi` was tried directly first, as `on: "pi"` would be.
+    assert_eq!(counts.direct_attempts.load(Ordering::SeqCst), 1);
+    link.close().await;
+}

@@ -2586,26 +2586,20 @@ impl Link {
             .or_else(|| self.ordered_candidates(None).into_iter().next())
             .unwrap_or_default();
 
-        if split.single {
-            if let [machine] = split.sealed.as_slice() {
-                let routed = self
-                    .call_machine_routed(machine, tool, args, cancel, events)
-                    .await?;
-                return Ok((fallback_answering, routed.value));
-            }
-            // One machine that is not ratcheted: a node answers a one-machine list with that
-            // machine's own result, not a fan-out, so there is nothing to cut down.
-            let candidates = self.any_node_candidates(preferred)?;
-            return self
-                .call_first_answering(
-                    candidates,
-                    tool,
-                    args,
-                    Some(Target::Many(split.rest)),
-                    cancel,
-                    events,
-                )
-                .await;
+        // A one-machine list is answered with that machine's own result, as `on: "<machine>"` is,
+        // so it takes the machine's own route too, ratcheted or not: that route keeps a machine
+        // whose ratchet engages while the call is in flight off the unsealed relay.
+        if split.single
+            && let Some(machine) = split.sealed.iter().chain(&split.rest).next()
+        {
+            let routed = self
+                .call_machine_routed(machine, tool, args, cancel, events)
+                .await?;
+            let answering = match routed.route {
+                Route::Direct => machine.clone(),
+                Route::Relay { via } => via,
+            };
+            return Ok((answering, routed.value));
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
