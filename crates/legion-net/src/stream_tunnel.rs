@@ -801,6 +801,41 @@ mod tests {
     }
 
     #[test]
+    fn relayed_tunnel_admission_refuses_http_tokens_and_removed_pairings() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = make_host(dir.path(), "tower", 22, &["127.0.0.1"]);
+        let pairing = "0123456789abcdef0123456789abcdef";
+        fs::write(
+            host.paths().config_file("devices.toml"),
+            format!(
+                "version = 1\n\n[removed.{pairing}]\nname = \"phone\"\nprincipal = \"owner\"\n\
+                 removed_at = \"2026-11-24T10:00:00Z\"\nremoved_on = \"tower\"\n"
+            ),
+        )
+        .unwrap();
+        let config = ConfigStore::new(host.paths().config_dir());
+
+        // An HTTP token never opens a relayed tunnel, whatever pairing it names.
+        let (_, err) =
+            authorise_tunnel_relay(&host, &config, None, Door::Http, Some(pairing), None, 0)
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Denied, "{err:?}");
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!("tunnel_requires_pairing")),
+            "{err:?}"
+        );
+
+        // Nor does a removed pairing over SSH, even while its old session is still open.
+        let (_, err) =
+            authorise_tunnel_relay(&host, &config, None, Door::Stream, Some(pairing), None, 0)
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Denied, "{err:?}");
+        assert!(err.message.contains("removed"), "{err:?}");
+        assert!(err.hint.is_some(), "{err:?}");
+    }
+
+    #[test]
     fn serve_tunnel_checks_auth_extra_fields_and_preserves_pipelined_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let (port, echo_thread) = spawn_echo_server("127.0.0.1");
