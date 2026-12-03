@@ -364,6 +364,9 @@ function App() {
   const activeTransferJobsRef = useRef(new Map());
   const seenTransferJobsRef = useRef(new Map());
   const [activeTransferJobCount, setActiveTransferJobCount] = useState(0);
+  // Bumped each time this interface starts a background transfer job, so an open Activity list
+  // loads again and picks up a job that registered after its own last load.
+  const [transferStartSeq, setTransferStartSeq] = useState(0);
 
   const [settings, setSettings] = useState(() => {
     const loaded = readSettings(safeLocalStorage());
@@ -540,8 +543,10 @@ function App() {
     const clean = Array.isArray(jobs) ? jobs.filter((j) => j && j.id) : [];
     if (clean.length === 0) return;
     let added = false;
+    let started = false;
     for (const job of clean) {
       const key = `${job.machine || ''}:${job.id}`;
+      if (!activeTransferJobsRef.current.has(key)) started = true;
       activeTransferJobsRef.current.set(key, {
         ...job,
         toastSeq,
@@ -554,6 +559,9 @@ function App() {
     }
     if (added) {
       setActiveTransferJobCount(activeTransferJobsRef.current.size);
+    }
+    if (started) {
+      setTransferStartSeq((n) => n + 1);
     }
   }, []);
 
@@ -3261,6 +3269,7 @@ function App() {
                               deviceNoun=${deviceNoun}
                               deviceTransfers=${deviceTransfers}
                               onObserveTransferJobs=${observeTransferJobs}
+                              transferStartSeq=${transferStartSeq}
                               onRegisterRefresh=${registerScreenRefresh}
                               onOpenTransfer=${handleOpenDeviceTransfer}
                               onRefreshFleet=${() => refreshFleet(nodeInfo)}

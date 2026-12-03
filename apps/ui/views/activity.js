@@ -557,6 +557,7 @@ export function ActivityView({
   deviceNoun = 'phone',
   deviceTransfers = [],
   onObserveTransferJobs = null,
+  transferStartSeq = 0,
   onRegisterRefresh = null,
   onOpenTransfer,
   onRefreshFleet,
@@ -628,6 +629,8 @@ export function ActivityView({
     setJobsByMachine((prev) => (prev === null ? {} : prev));
   }
 
+  // Load again when this interface starts a transfer: a job that registers after the last load
+  // would otherwise stay missing, because live polling only runs while a transfer is listed.
   useEffect(() => {
     load(targetNames);
     return () => {
@@ -636,7 +639,7 @@ export function ActivityView({
         abortRef.current = null;
       }
     };
-  }, [targetKey, localNode, route.jobId]);
+  }, [targetKey, localNode, route.jobId, transferStartSeq]);
 
   const jobs = useMemo(() => {
     if (jobsByMachine === null) return null;
