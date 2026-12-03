@@ -795,7 +795,9 @@ that `would_refuse` is absent:
   1. Configure `[[busy.probes]]` (or `busy = "none"`) and, if suspending/rebooting over headless
      SSH without an active polkit session, set `[power] sudo = true` with narrow `NOPASSWD` sudoers
      rules for `systemctl suspend`, `systemctl reboot`, `systemctl poweroff`, and (if overriding
-     inhibitors) `systemctl -i ...`.
+     inhibitors) `systemctl -i ...`. legion asks logind first either way, so polkit has to be
+     installed: without it (as on a minimal Arch install) logind answers `Access denied` and
+     restart, sleep and shutdown all fail.
   2. Check `legion power.sleep dry_run=true` both when idle and while a desktop app holds a logind
      inhibitor so you see how `would_refuse` reports it.
   3. Run one supervised `power.sleep` and confirm it suspends, runs `[power] before_sleep`, resumes,
