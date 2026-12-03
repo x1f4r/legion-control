@@ -119,8 +119,9 @@ graphics and font libraries a desktop install already has, and needs `fuse3` (or
 (`systemctl --user disable --now legion-serve.service`), then run `sudo pacman -R legion` (your
 configuration under `~/.config/legion` and state under `~/.local/state/legion` are kept). As with
 `.deb`, package-managed installations refuse `meta.update` and `fleet.install` and direct you to
-`pacman`, and an enabled user unit needs `systemctl --user restart legion-serve.service` after an
-upgrade to run the new binary. See `packaging/README.md` for full build and packaging details.
+`pacman`, and an enabled user unit needs
+`systemctl --user daemon-reload && systemctl --user restart legion-serve.service` after an upgrade
+to run the new binary. See `packaging/README.md` for full build and packaging details.
 
 ### Linux and macOS (installer script)
 
