@@ -12,6 +12,7 @@ bottom-left, white bottom-right, so a test can tell whether orientation was appl
 | `quadrants-grid-thumb.heic` | 256x192 primary picture as a 2x2 grid of 128x128 tiles, with a 128x96 thumbnail item. |
 | `quadrants-10bit-444.heic` | 10-bit 4:4:4 coding. |
 | `alpha.heic` | Alpha plane (red and translucent blue on transparent). |
+| `alpha-thumb.heic` | The same picture with a 64x48 thumbnail item, which must not replace the transparent picture. |
 
 How they were made (ImageMagick 7, libheif 1.23.6 `heif-enc` with its x265 encoder):
 
@@ -32,6 +33,7 @@ heif-enc -q 70 -b 10 -p chroma=444 quad16.png -o quadrants-10bit-444.heic
 magick -size 128x96 xc:none -fill '#e01010' -draw "rectangle 0,0 63,47" \
   -fill '#1010e0cc' -draw "rectangle 64,48 127,95" alpha.png
 heif-enc -q 70 alpha.png -o alpha.heic
+heif-enc -q 70 -t 64 alpha.png -o alpha-thumb.heic
 ```
 
 The encoders' licenses do not extend to their output. TIFF and camera raw fixtures are built in

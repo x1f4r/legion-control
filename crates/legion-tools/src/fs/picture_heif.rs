@@ -169,34 +169,86 @@ pub(crate) fn plan_heif(
         has_crop,
     );
 
-    let thumbs = thumbnail_items(&ctx, primary);
-    if let Some(t) = thumbs
-        .iter()
-        .find(|t| covers_target(t.width, t.height, size, fit) && t.pixels() < output_pixels)
+    let thumbs = affordable_thumbnails(thumbnail_items(&ctx, primary), source_bytes);
+    let primary_facts = PrimaryFacts {
+        pixels: output_pixels,
+        fits: primary_estimate <= MAX_IMAGE_DECODE_BYTES,
+        has_alpha: info.has_alpha,
+    };
+    match choose_source(&thumbs, primary_facts, size, fit) {
+        Choice::Thumbnail(t) => Ok(thumbnail_plan(source_bytes, t)),
+        Choice::Primary => {
+            check_primary_frames(path, &ctx, primary, &info, coded_pixels)?;
+            Ok(HeifPlan {
+                source: HeifSource::Primary {
+                    transform_at_full_size: has_crop,
+                },
+                width: info.width,
+                height: info.height,
+                estimated_peak_bytes: primary_estimate,
+                orientation: if has_crop {
+                    Orientation::NoTransforms
+                } else {
+                    orientation_of(&shown_transforms(&props.transforms))
+                },
+                has_alpha: info.has_alpha,
+            })
+        }
+        Choice::TooLarge => Err(too_large_heif(path, &info, primary_estimate)),
+    }
+}
+
+/// What [`choose_source`] needs to know about the primary picture.
+#[derive(Clone, Copy, Debug)]
+struct PrimaryFacts {
+    /// Coded pixels, to compare with a thumbnail's.
+    pixels: u64,
+    /// True when decoding it stays within the per-image decode cap.
+    fits: bool,
+    has_alpha: bool,
+}
+
+/// The item [`choose_source`] picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice<'a> {
+    Thumbnail(&'a ThumbItem),
+    Primary,
+    TooLarge,
+}
+
+/// Picks what to decode among `thumbs` (those within the decode cap, smallest first) and the
+/// primary picture.
+///
+/// The smallest thumbnail that covers the requested size, as shown after its own crop and
+/// rotation, wins over a larger primary picture; then the primary picture when it fits the cap;
+/// then the largest thumbnail. Thumbnails are decoded without alpha, so a transparent primary
+/// picture that fits is always preferred.
+fn choose_source<'a>(
+    thumbs: &'a [ThumbItem],
+    primary: PrimaryFacts,
+    size: u32,
+    fit: ThumbFit,
+) -> Choice<'a> {
+    let keep_transparency = primary.has_alpha && primary.fits;
+    if !keep_transparency
+        && let Some(t) = thumbs.iter().find(|t| {
+            covers_target(t.shown_width, t.shown_height, size, fit) && t.pixels() < primary.pixels
+        })
     {
-        return Ok(thumbnail_plan(source_bytes, t));
+        return Choice::Thumbnail(t);
     }
-    if primary_estimate <= MAX_IMAGE_DECODE_BYTES {
-        check_primary_frames(path, &ctx, primary, &info, coded_pixels)?;
-        return Ok(HeifPlan {
-            source: HeifSource::Primary {
-                transform_at_full_size: has_crop,
-            },
-            width: info.width,
-            height: info.height,
-            estimated_peak_bytes: primary_estimate,
-            orientation: if has_crop {
-                Orientation::NoTransforms
-            } else {
-                orientation_of(&shown_transforms(&props.transforms))
-            },
-            has_alpha: info.has_alpha,
-        });
+    if primary.fits {
+        return Choice::Primary;
     }
-    if let Some(t) = thumbs.last() {
-        return Ok(thumbnail_plan(source_bytes, t));
-    }
-    Err(too_large_heif(path, &info, primary_estimate))
+    thumbs.last().map_or(Choice::TooLarge, Choice::Thumbnail)
+}
+
+/// Keeps the thumbnails whose decode, in a file of `source_bytes`, stays within the per-image
+/// decode cap.
+fn affordable_thumbnails(mut thumbs: Vec<ThumbItem>, source_bytes: u64) -> Vec<ThumbItem> {
+    thumbs
+        .retain(|t| thumbnail_plan(source_bytes, t).estimated_peak_bytes <= MAX_IMAGE_DECODE_BYTES);
+    thumbs
 }
 
 /// The plan for decoding thumbnail `t` of a file of `source_bytes`.
@@ -751,6 +803,99 @@ mod tests {
         assert_eq!((plan.width, plan.height), (256, 192));
         let img = decode_heif(path, GRID_THUMB, &plan).unwrap();
         assert_eq!((img.width(), img.height()), (256, 192));
+    }
+
+    const ALPHA_THUMB: &[u8] = include_bytes!("../../tests/fixtures/pictures/alpha-thumb.heic");
+
+    #[test]
+    fn a_transparent_picture_is_decoded_rather_than_its_opaque_thumbnail() {
+        let path = Path::new("/home/me/alpha.heic");
+        // The 64x48 thumbnail covers both requests, but is decoded without alpha.
+        for (size, fit) in [(48, ThumbFit::Cover), (64, ThumbFit::Contain)] {
+            let plan = plan_heif(path, ALPHA_THUMB, size, fit).unwrap();
+            assert_eq!(
+                plan.source,
+                HeifSource::Primary {
+                    transform_at_full_size: false
+                },
+                "{size} {fit:?}"
+            );
+            assert!(plan.has_alpha);
+            let img = decode_heif(path, ALPHA_THUMB, &plan).unwrap();
+            assert!(img.color().has_alpha());
+        }
+    }
+
+    fn thumb(width: u32, height: u32, shown: (u32, u32)) -> ThumbItem {
+        ThumbItem {
+            item: width,
+            width,
+            height,
+            shown_width: shown.0,
+            shown_height: shown.1,
+            chroma: ChromaFormat::Yuv420,
+        }
+    }
+
+    const BIG_OPAQUE: PrimaryFacts = PrimaryFacts {
+        pixels: 4000 * 3000,
+        fits: true,
+        has_alpha: false,
+    };
+
+    #[test]
+    fn thumbnails_cover_the_target_by_their_shown_size() {
+        let contain = |thumbs, primary| choose_source(thumbs, primary, 128, ThumbFit::Contain);
+        // Cropped by `clap` to 100x75, a 320x240 thumbnail no longer covers 128.
+        let cropped = [thumb(320, 240, (100, 75))];
+        assert_eq!(contain(&cropped, BIG_OPAQUE), Choice::Primary);
+        let whole = [thumb(320, 240, (320, 240))];
+        assert_eq!(contain(&whole, BIG_OPAQUE), Choice::Thumbnail(&whole[0]));
+        // The smallest covering thumbnail wins, and none that is not smaller than the picture.
+        let two = [thumb(160, 120, (160, 120)), thumb(320, 240, (320, 240))];
+        assert_eq!(contain(&two, BIG_OPAQUE), Choice::Thumbnail(&two[0]));
+        let small = PrimaryFacts {
+            pixels: 320 * 240,
+            ..BIG_OPAQUE
+        };
+        assert_eq!(contain(&whole, small), Choice::Primary);
+    }
+
+    #[test]
+    fn transparency_wins_unless_the_picture_is_too_large() {
+        let thumbs = [thumb(160, 120, (160, 120)), thumb(320, 240, (320, 240))];
+        let alpha = PrimaryFacts {
+            has_alpha: true,
+            ..BIG_OPAQUE
+        };
+        let pick = |primary, size| choose_source(&thumbs, primary, size, ThumbFit::Contain);
+        assert_eq!(pick(alpha, 128), Choice::Primary);
+        // Too large to decode: a covering thumbnail, else the largest, else nothing.
+        let huge = PrimaryFacts {
+            fits: false,
+            ..alpha
+        };
+        assert_eq!(pick(huge, 128), Choice::Thumbnail(&thumbs[0]));
+        assert_eq!(pick(huge, 1024), Choice::Thumbnail(&thumbs[1]));
+        assert_eq!(
+            choose_source(&[], huge, 128, ThumbFit::Contain),
+            Choice::TooLarge
+        );
+    }
+
+    #[test]
+    fn thumbnails_over_the_decode_cap_are_not_considered() {
+        let big = ThumbItem {
+            chroma: ChromaFormat::Yuv444,
+            ..thumb(4096, 4096, (4096, 4096))
+        };
+        let small = thumb(320, 240, (320, 240));
+        let estimate = thumbnail_plan(0, &big).estimated_peak_bytes;
+        assert!(estimate < MAX_IMAGE_DECODE_BYTES);
+        assert_eq!(affordable_thumbnails(vec![small, big], 0), vec![small, big]);
+        // The file is part of the estimate: in a large enough file the same thumbnail is over.
+        let source = MAX_IMAGE_DECODE_BYTES - estimate + 1;
+        assert_eq!(affordable_thumbnails(vec![small, big], source), vec![small]);
     }
 
     #[test]
