@@ -46,8 +46,8 @@ function fakeShell(dir, name, { profile = '', calls }) {
 // `shell` names the fake login shell on SHELL (null leaves SHELL unset, '' sets it empty), and
 // `profile` is that shell's login startup; `dotProfile` becomes ~/.profile, which only a real
 // `/bin/sh -l` reads. `pathHas` puts a directory on the installer's own PATH, `homeSuffix` is
-// appended to HOME, `pathPrefix` goes in front of PATH, and `wrap` runs the installer inside
-// another command (to give it a terminal).
+// appended to HOME, `pathPrefix` goes in front of PATH, `wrap` runs the installer inside another
+// command (to give it a terminal), and `collect` names files under the root to read back.
 function install({
   shell = 'bash',
   profile = '',
@@ -57,6 +57,7 @@ function install({
   pathPrefix,
   wrap,
   setup,
+  collect = [],
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-install-path-'));
   try {
@@ -86,7 +87,7 @@ function install({
       env.SHELL = shellPath;
     }
     const command = ['sh', installer, '--from', fake];
-    const [file, ...args] = wrap ? wrap(command) : command;
+    const [file, ...args] = wrap ? wrap(command, env) : command;
     const started = Date.now();
     const result = spawnSync(file, args, {
       encoding: 'utf8',
@@ -95,14 +96,23 @@ function install({
       timeout: 4 * PROBE_BOUND_MS,
     });
     const elapsed = Date.now() - started;
+    stray(root);
     assert.equal(result.error, undefined, `${result.error}`);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Installed legion 0\.0\.0 \(test\)/);
+    const collected = Object.fromEntries(
+      collect.map((name) => {
+        const file = path.join(root, name);
+        return [name, fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : undefined];
+      }),
+    );
     return {
-      out: result.stdout,
+      // A terminal (see `wrap`) ends lines with \r\n.
+      out: result.stdout.replaceAll('\r\n', '\n'),
+      err: result.stderr,
       elapsed,
       calls: fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean),
-      read: (name) => fs.readFileSync(path.join(root, name), 'utf8').trim(),
+      collected,
     };
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -110,6 +120,43 @@ function install({
 }
 
 const addsBin = 'PATH="$HOME/.local/bin:$PATH"';
+
+// A profile that never finishes (a prompt nobody answers, `exec tmux`, a dead network mount). It
+// leaves a child behind, as such profiles do, and notes the child's pid.
+const hangs = ({ root }) => `sleep 120 &\necho $! > ${sh(path.join(root, 'child'))}\nwait`;
+
+// Whether pid is running. A killed child whose parent has not reaped it yet is a zombie, not
+// running, which Linux shows in /proc.
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (process.platform === 'linux') {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 2)[0] !== 'Z';
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The pid a hanging profile left behind, if it is still running; the test kills it either way.
+function stray(root) {
+  const file = path.join(root, 'child');
+  if (!fs.existsSync(file)) {
+    return;
+  }
+  const pid = Number(fs.readFileSync(file, 'utf8').trim());
+  if (pid > 0 && alive(pid)) {
+    strays.push(pid);
+    process.kill(pid, 'SIGKILL');
+  }
+}
+const strays = [];
 
 test('the installer says a login profile already adds ~/.local/bin instead of asking for an edit', { skip }, () => {
   const { out, calls } = install({ profile: addsBin });
@@ -139,3 +186,61 @@ for (const shell of ['zsh', 'dash', 'fish']) {
     assert.match(lacks.out, STANDARD_NOTE);
   });
 }
+
+test('the installer gives up on a login shell that hangs and shows the standard note', { skip }, () => {
+  strays.length = 0;
+  const { out, err, elapsed } = install({ profile: hangs });
+  assert.ok(elapsed < PROBE_BOUND_MS, `took ${elapsed} ms`);
+  assert.equal(err, '', 'killing the probe printed to stderr');
+  assert.match(out, STANDARD_NOTE);
+  assert.doesNotMatch(out, ADDS_IT);
+});
+
+test('without setsid the installer still gives up on a login shell that hangs', { skip }, () => {
+  const { out, err, elapsed } = install({
+    profile: hangs,
+    // A setsid that refuses, as BusyBox's does `-w`; macOS has none at all.
+    pathPrefix: ({ root }) => {
+      const tools = path.join(root, 'tools');
+      fs.mkdirSync(tools);
+      fs.writeFileSync(path.join(tools, 'setsid'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      return tools;
+    },
+  });
+  assert.ok(elapsed < PROBE_BOUND_MS, `took ${elapsed} ms`);
+  assert.equal(err, '', 'killing the probe printed to stderr');
+  assert.match(out, STANDARD_NOTE);
+});
+
+const canDetach =
+  process.platform === 'linux' &&
+  spawnSync('sh', ['-c', 'setsid -w true && command -v script'], { stdio: 'ignore' }).status === 0;
+
+test(
+  'with setsid the login shell has no terminal to prompt on, and what it started is stopped with it',
+  { skip: skip || (!canDetach && 'needs util-linux setsid and script') },
+  () => {
+    strays.length = 0;
+    const { out, elapsed, collected } = install({
+      // Opens the terminal the way ssh-add or gpg would, then hangs.
+      profile: (context) =>
+        `if (: </dev/tty) 2>/dev/null; then echo tty; else echo none; fi > ${sh(path.join(context.root, 'tty'))}\n` +
+        hangs(context),
+      // util-linux script gives the installer a terminal of its own. It runs the command with
+      // $SHELL, so that is a real shell until the installer starts.
+      wrap: (command, env) => [
+        'env',
+        'SHELL=/bin/sh',
+        'script',
+        '-qec',
+        `SHELL=${sh(env.SHELL)} ${command.map(sh).join(' ')}`,
+        '/dev/null',
+      ],
+      collect: ['tty'],
+    });
+    assert.equal(collected.tty, 'none');
+    assert.ok(elapsed < PROBE_BOUND_MS, `took ${elapsed} ms`);
+    assert.match(out, STANDARD_NOTE);
+    assert.deepEqual(strays, [], 'the child the profile started outlived the probe');
+  },
+);
