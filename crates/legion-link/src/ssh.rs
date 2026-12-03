@@ -103,10 +103,13 @@ const DEFAULT_TUNNEL_SEND_STALL_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long a tunnel may wait for the relay to accept one chunk before it is closed as stalled.
 ///
-/// While an upload waits for outer window space the inner session's loop is blocked in its
-/// write, so its own keepalives cannot notice a relay or target that stopped reading. The limit
-/// gives such a tunnel the same budget the keepalives give a silent connection: the interval
-/// times one more than the number of unanswered probes allowed (60 s with the defaults).
+/// A peer that stops reading is noticed by the inner session's own keepalives, which keep running
+/// while a write waits, and an upload into such a peer usually stops on its inner channel window
+/// before the outer window fills at all. The limit covers what the inner session cannot: once
+/// the outer window is full, the bridge's send side waits on the relay, and if the inner session
+/// has meanwhile given up, nothing else would ever release that channel and its stream slot. It
+/// uses the same budget the keepalives give a silent connection: the interval times one more
+/// than the number of unanswered probes allowed (60 s with the defaults).
 fn tunnel_send_stall_limit(timeouts: SshTimeouts) -> Duration {
     match timeouts.keepalive_interval {
         Some(interval) if !interval.is_zero() => {
