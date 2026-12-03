@@ -2602,7 +2602,8 @@ impl Link {
     /// events with its own machine name, so a ratcheted machine's events carry that machine and
     /// the fan-out's carry the node that ran it, as they always have. The fan-out's answer is
     /// taken only for the machines sent to it (see [`keep_sent_machines`]). Returns the node that
-    /// carried the rest (else `preferred`) and the merged result.
+    /// carried the rest (else `preferred`) and the merged result, which holds an entry for every
+    /// machine even when none of them answered.
     async fn call_split(
         &self,
         preferred: Option<&str>,
@@ -2714,7 +2715,6 @@ impl Link {
 
         let mut results = BTreeMap::new();
         let mut answering = None;
-        let mut rest_call_err = None;
         match rest_outcome {
             None => {}
             Some(Ok((node, value))) => {
@@ -2756,27 +2756,17 @@ impl Link {
                     let entry = with_machine_if_missing(err.clone(), &machine);
                     results.insert(machine, MachineOutcome::Error(entry));
                 }
-                rest_call_err = Some(err);
             }
         }
-        let mut any_sealed_ok = false;
         for (machine, outcome) in sealed_outcomes {
             let outcome = match outcome {
-                Ok(routed) => {
-                    any_sealed_ok = true;
-                    MachineOutcome::Ok(routed.value)
-                }
+                Ok(routed) => MachineOutcome::Ok(routed.value),
                 Err(err) => MachineOutcome::Error(with_machine_if_missing(err, &machine)),
             };
             results.insert(machine, outcome);
         }
-        // Nothing answered at all: fail the call as a whole, the way an unsplit call does when
-        // the answering node cannot be reached.
-        if let Some(err) = rest_call_err
-            && !any_sealed_ok
-        {
-            return Err(err);
-        }
+        // Even when nothing answered, every machine keeps its own entry: a ratcheted machine's
+        // refusal says something different from the rest's, and the caller asked for several.
         let merged = serde_json::to_value(FanOut { results }).map_err(|err| {
             ErrorBody::new(
                 ErrorCode::Internal,

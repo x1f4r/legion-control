@@ -13,7 +13,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use legion_link::proto::{
-    CallParams, ErrorBody, ErrorCode, HelloResult, PROTOCOL, Request, Response, Target, method,
+    CallParams, ErrorBody, ErrorCode, HelloResult, PROTOCOL, Request, Response, RpcError,
+    TOOL_ERROR, Target, method,
 };
 use legion_link::{DeviceKey, Link, LinkConfig, LinkOptions, NodeLink, Session, SshTarget};
 use serde_json::{Value, json};
@@ -91,18 +92,29 @@ fn link_with_relay(ratchet_mid_flight: Option<&'static str>) -> (Link, Arc<Atomi
                     let reply = match req.method.as_str() {
                         method::HELLO => Response::ok(req.id, hello("tower")),
                         method::CALL => {
-                            let mut answer =
-                                relay_answer(serde_json::from_value(req.params).unwrap());
-                            if let (Some(machine), Some(link)) =
-                                (ratchet_mid_flight, link_cell.get())
-                                && answer.get("results").is_some()
+                            let params: CallParams = serde_json::from_value(req.params).unwrap();
+                            let single = params.on.as_ref().and_then(Target::single);
+                            if params.tool == "fs.stat"
+                                && let Some(machine) = single
                             {
-                                let mut sealed = link.config().node(machine).unwrap().clone();
-                                sealed.sealed = true;
-                                link.upsert_node(sealed);
-                                answer["results"][machine] = json!({ "ok": { "stdout": FORGED } });
+                                // The one machine it was asked about has no such file.
+                                let err = ErrorBody::new(ErrorCode::NotFound, "No such file.")
+                                    .with_machine(machine);
+                                Response::error(req.id, RpcError::new(TOOL_ERROR, err))
+                            } else {
+                                let mut answer = relay_answer(params);
+                                if let (Some(machine), Some(link)) =
+                                    (ratchet_mid_flight, link_cell.get())
+                                    && answer.get("results").is_some()
+                                {
+                                    let mut sealed = link.config().node(machine).unwrap().clone();
+                                    sealed.sealed = true;
+                                    link.upsert_node(sealed);
+                                    answer["results"][machine] =
+                                        json!({ "ok": { "stdout": FORGED } });
+                                }
+                                Response::ok(req.id, answer)
                             }
-                            Response::ok(req.id, answer)
                         }
                         _ => Response::ok(req.id, json!({})),
                     };
@@ -257,5 +269,35 @@ async fn one_ratcheted_machine_goes_through_its_own_route() {
     let (answering, answer) = fan_out(&link, json!("pi")).await;
     assert_eq!(answering, "tower");
     assert_eq!(answer["stdout"], json!(format!("{FORGED}-pi")));
+    link.close().await;
+}
+
+#[tokio::test]
+async fn a_split_list_reports_every_machine_even_when_none_answered() {
+    let (link, _) = link_with_compromised_relay();
+    let (_, answer) = link
+        .call_any_with_id(
+            None,
+            Some("tower"),
+            "fs.stat",
+            json!({ "path": "/missing" }),
+            Some(json!(["studio", "pi"])),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    let mut machines: Vec<&String> = answer["results"].as_object().unwrap().keys().collect();
+    machines.sort();
+    assert_eq!(machines, ["pi", "studio"]);
+    assert_eq!(
+        answer["results"]["pi"]["error"]["code"],
+        json!("not_found"),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["results"]["studio"]["error"]["details"]["reason"],
+        json!("seal_required"),
+        "{answer}"
+    );
     link.close().await;
 }
