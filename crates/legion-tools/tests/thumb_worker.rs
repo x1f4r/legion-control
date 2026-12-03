@@ -93,6 +93,7 @@ fn main() -> ExitCode {
         test_property_hostile_bounds_through_real_worker().await;
         test_container_pictures_through_real_worker().await;
         test_decoder_panics_end_in_a_cached_clean_error().await;
+        test_cap_is_lowered_only_before_the_last_decode().await;
     });
 
     ExitCode::SUCCESS
@@ -4845,4 +4846,64 @@ async fn test_decoder_panics_end_in_a_cached_clean_error() {
 
     let item = &call(&planar).await["results"][0];
     assert_eq!(item["error"]["code"], json!("unsupported"), "{item}");
+}
+
+/// The worker lowers its heap cap to a decode's prediction only right before the last decode it
+/// can run. Lowering it earlier left a fallback, or a second check of the same picture, under a
+/// cap sized for something else, and valid files died at the allocator cap and were remembered
+/// as bad.
+async fn test_cap_is_lowered_only_before_the_last_decode() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        // IFD0 fails, then its 4000x3000 preview is decoded.
+        (
+            "unknown-compression.tif",
+            pf::tiff_broken_ifd0_with_large_preview(99),
+        ),
+        (
+            "short-strip.tif",
+            pf::tiff_broken_ifd0_with_large_preview(1),
+        ),
+        // The same bytes as a raw: preview first, no IFD0 fallback (it is not decodable).
+        (
+            "unknown-compression.dng",
+            pf::tiff_broken_ifd0_with_large_preview(99),
+        ),
+        // The decoder reads 6 bytes per pixel where IFD0's first reading suggested fewer.
+        (
+            "byte-fields.tif",
+            pf::tiff_rgb16_byte_typed_fields(2400, 1600),
+        ),
+        // The preview fails, then the 2000x1500 16-bit IFD0 picture is decoded.
+        (
+            "broken-preview.dng",
+            pf::dng_broken_preview_over_plain_picture(),
+        ),
+    ];
+    let mut paths = Vec::new();
+    for (name, bytes) in &cases {
+        let path = home.join(name);
+        fs::write(&path, bytes).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let res = node
+        .call(Call::new(
+            Door::Cli,
+            "fs.thumb",
+            json!({"paths": paths, "size": 256}),
+        ))
+        .await
+        .unwrap();
+    for (i, (name, _)) in cases.iter().enumerate() {
+        let item = &res["results"][i];
+        assert!(item.get("ok").is_some(), "{name}: {item}");
+    }
 }

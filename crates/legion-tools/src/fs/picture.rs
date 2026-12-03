@@ -36,7 +36,8 @@ use super::picture_raw::{
     jpeg_frame, locate_raw_previews, sniff_raw_layout,
 };
 use super::thumb::{
-    ThumbFit, decode_and_render_image_checked, render_decoded_image, select_decode_source,
+    ThumbFit, decode_and_render_image_checked, render_decoded_image, render_from_decoder,
+    select_decode_source,
 };
 use super::thumb_cache::CachedThumb;
 use super::thumb_probe::{
@@ -162,22 +163,59 @@ pub(crate) struct CapPolicy {
     pub(crate) allow_needs_cap: bool,
 }
 
+/// What the armed heap cap says about one planned decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admission {
+    /// Go ahead. `needed` is the cap the decode is predicted to need when the armed one covers
+    /// it, for [`CapPolicy::commit`].
+    Decode { needed: Option<u64> },
+    /// The decode needs a larger cap than this launch armed; reply with it.
+    NeedsCap(u64),
+}
+
+/// Whether a decode is the last one this attempt can run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fallback {
+    /// Another rendering is tried if this one fails, so the armed cap must stay as it is.
+    Remains,
+    /// Nothing is tried after this decode.
+    None,
+}
+
 impl CapPolicy {
-    /// Checks a decode's predicted peak against the armed cap. Returns the larger cap to ask for,
-    /// or tightens the armed cap to the prediction so a lying file is stopped as tightly as a
-    /// standalone picture would be.
-    fn admit(self, estimated_peak_bytes: u64, size: u32) -> Option<u64> {
-        let cap = self.heap_cap?;
+    /// Checks a decode's predicted peak against the armed cap without changing the cap.
+    ///
+    /// On a relaunch (`allow_needs_cap` false) a decode that predicts more than the armed cap
+    /// still runs under it: the cap was sized from what the first launch asked for, and stops the
+    /// decode if the larger prediction was right.
+    fn check(self, estimated_peak_bytes: u64, size: u32) -> Admission {
+        let Some(cap) = self.heap_cap else {
+            return Admission::Decode { needed: None };
+        };
         let needed = heap_cap_from_estimate(
             estimated_peak_bytes.saturating_add(target_output_overhead_bytes(size)),
         );
-        if needed > cap {
-            return self.allow_needs_cap.then_some(needed);
+        if needed > cap && self.allow_needs_cap {
+            return Admission::NeedsCap(needed);
         }
-        if let Ok(tight) = usize::try_from(needed) {
+        Admission::Decode {
+            needed: (needed <= cap).then_some(needed),
+        }
+    }
+
+    /// Lowers the armed cap to `needed` immediately before the last decode an attempt can run,
+    /// so a lying file is stopped as tightly as a standalone picture would be.
+    ///
+    /// The cap can only go down. Lowering it for a decode that may fail and hand over to another
+    /// rendering would leave that rendering under a cap sized for something else, so while a
+    /// fallback remains the armed cap is kept.
+    fn commit(self, needed: Option<u64>, fallback: Fallback) {
+        if fallback == Fallback::Remains || self.heap_cap.is_none() {
+            return;
+        }
+        if let Some(tight) = needed.and_then(|n| usize::try_from(n).ok()) {
             capped_alloc::tighten_memory_cap(tight);
         }
-        None
     }
 }
 
@@ -219,22 +257,32 @@ pub(crate) fn render_container_picture(
     let decode_main_first =
         container == PictureContainer::Tiff && !found.has_raw_markers && !raw_named;
     if decode_main_first {
-        match render_tiff_main(file, file_len, &found, req, abort) {
+        let fallback = if found.previews.is_empty() {
+            Fallback::None
+        } else {
+            Fallback::Remains
+        };
+        match render_tiff_main(file, file_len, &found, req, fallback, abort) {
             Ok(done) => return Ok(done),
-            Err(err) if found.previews.is_empty() || is_terminal(&err) => return Err(err),
+            Err(err) if fallback == Fallback::None || is_terminal(&err) => return Err(err),
             Err(_) => {}
         }
     }
-    match render_best_preview(file, &found, req, abort) {
+    // A DNG or TIFF-based raw whose previews all fail may still hold an ordinary IFD0 picture.
+    let main_after_previews = container == PictureContainer::Tiff
+        && !decode_main_first
+        && found
+            .main_image
+            .is_some_and(|m| is_plain_picture(m) && m.layout_refusal().is_none());
+    let fallback = if main_after_previews {
+        Fallback::Remains
+    } else {
+        Fallback::None
+    };
+    match render_best_preview(file, &found, req, fallback, abort) {
         Ok(done) => Ok(done),
-        Err(err)
-            if container == PictureContainer::Tiff
-                && !decode_main_first
-                && !is_terminal(&err)
-                && found.main_image.is_some_and(is_plain_picture) =>
-        {
-            // A DNG or TIFF-based raw whose only rendering is an uncompressed IFD0 picture.
-            render_tiff_main(file, file_len, &found, req, abort).or(Err(err))
+        Err(err) if main_after_previews && !is_terminal(&err) => {
+            render_tiff_main(file, file_len, &found, req, Fallback::None, abort).or(Err(err))
         }
         Err(err) => Err(err),
     }
@@ -254,10 +302,12 @@ fn render_heif(
 ) -> Result<PictureRender, ErrorBody> {
     let bytes = read_whole(file, file_len, req.label)?;
     let plan = plan_heif(req.label, &bytes, req.size, req.fit)?;
-    if let Some(needed) = req.policy.admit(plan.estimated_peak_bytes, req.size) {
-        return Ok(PictureRender::NeedsCap(needed));
-    }
+    let needed = match req.policy.check(plan.estimated_peak_bytes, req.size) {
+        Admission::NeedsCap(needed) => return Ok(PictureRender::NeedsCap(needed)),
+        Admission::Decode { needed } => needed,
+    };
     check_abort(req.label, abort)?;
+    req.policy.commit(needed, Fallback::None);
     let img = decode_heif(req.label, &bytes, &plan)?;
     drop(bytes);
     render_decoded_image(req.label, img, plan.orientation, req.size, req.fit, abort)
@@ -335,6 +385,7 @@ fn render_best_preview(
     file: &mut File,
     found: &RawPreviews,
     req: PictureRequest<'_>,
+    fallback: Fallback,
     abort: &AtomicBool,
 ) -> Result<PictureRender, ErrorBody> {
     let pick = choose_preview(file, found, req.size, req.fit)
@@ -353,9 +404,10 @@ fn render_best_preview(
             return Err(super::thumb_probe::too_large_error(req.label, &profile));
         }
     };
-    if let Some(needed) = req.policy.admit(choice.estimated_peak_bytes, req.size) {
-        return Ok(PictureRender::NeedsCap(needed));
-    }
+    let needed = match req.policy.check(choice.estimated_peak_bytes, req.size) {
+        Admission::NeedsCap(needed) => return Ok(PictureRender::NeedsCap(needed)),
+        Admission::Decode { needed } => needed,
+    };
     check_abort(req.label, abort)?;
     let bytes = read_range(file, choice.range.offset, choice.range.len)
         .map_err(|err| super::map_io_error("read", req.label, err))?
@@ -364,6 +416,7 @@ fn render_best_preview(
     // The container's orientation describes the previews as stored; previews in containers
     // without one (RAF) carry their own EXIF orientation.
     let orientation = found.orientation.or(jpeg_orientation);
+    req.policy.commit(needed, fallback);
     decode_and_render_image_checked(
         req.label,
         decode_bytes,
@@ -398,21 +451,28 @@ fn tiff_output_bytes_per_pixel(main: TiffMainImage) -> u64 {
     samples * bytes_per_sample
 }
 
-/// Predicted peak for decoding IFD0: the file, the decoder's own buffer and the picture it copies
-/// into, plus fixed decoder state.
-fn tiff_estimate(main: TiffMainImage, file_len: u64) -> u64 {
+/// Predicted peak for decoding IFD0 into `bytes_per_pixel`: the file, the decoder's own buffer
+/// and the picture it copies into, plus fixed decoder state.
+fn tiff_estimate(main: TiffMainImage, bytes_per_pixel: u64, file_len: u64) -> u64 {
     let pixels = u64::from(main.width).saturating_mul(u64::from(main.height));
-    let output = pixels.saturating_mul(tiff_output_bytes_per_pixel(main));
+    let output = pixels.saturating_mul(bytes_per_pixel);
     file_len
         .saturating_add(output.saturating_mul(2))
         .saturating_add(TIFF_FIXED_OVERHEAD_BYTES)
 }
 
+/// Decodes IFD0 of a plain TIFF (or the ordinary picture of a TIFF-based raw).
+///
+/// IFD0 is parsed once, by the decoder that then decodes it. The cap is checked first against
+/// the locator's estimate, then against the decoder's own pixel format when that is wider (a
+/// file may write BitsPerSample in a type the locator reads differently), and lowered only after
+/// both, right before the decode, when no other rendering remains.
 fn render_tiff_main(
     file: &mut File,
     file_len: u64,
     found: &RawPreviews,
     req: PictureRequest<'_>,
+    fallback: Fallback,
     abort: &AtomicBool,
 ) -> Result<PictureRender, ErrorBody> {
     let main = found
@@ -429,20 +489,20 @@ fn render_tiff_main(
             MAX_WHOLE_SOURCE_BYTES,
         ));
     }
-    let estimate = tiff_estimate(main, file_len);
     let profile = ImageProfile {
         format: ImageFormat::Tiff,
         subtype: ImageSubtype::Tiff,
         width: main.width,
         height: main.height,
-        estimated_peak_bytes: estimate,
+        estimated_peak_bytes: tiff_estimate(main, tiff_output_bytes_per_pixel(main), file_len),
     };
     if !profile.fits_cap() {
         return Err(super::thumb_probe::too_large_error(req.label, &profile));
     }
-    if let Some(needed) = req.policy.admit(estimate, req.size) {
-        return Ok(PictureRender::NeedsCap(needed));
-    }
+    let mut needed = match req.policy.check(profile.estimated_peak_bytes, req.size) {
+        Admission::NeedsCap(needed) => return Ok(PictureRender::NeedsCap(needed)),
+        Admission::Decode { needed } => needed,
+    };
     check_abort(req.label, abort)?;
     let bytes = read_whole(file, file_len, req.label)?;
 
@@ -458,8 +518,6 @@ fn render_tiff_main(
         .with_hint("The TIFF may use a compression or colour layout this node cannot decode.")
     })?;
     let (w, h) = decoder.dimensions();
-    let decoded_bpp = u64::from(decoder.color_type().bytes_per_pixel());
-    drop(decoder);
     if (w, h) != (main.width, main.height) {
         return Err(ErrorBody::new(
             ErrorCode::Failed,
@@ -471,30 +529,23 @@ fn render_tiff_main(
             ),
         ));
     }
+    let decoded_bpp = u64::from(decoder.color_type().bytes_per_pixel());
     if decoded_bpp > tiff_output_bytes_per_pixel(main) {
-        let refined = file_len
-            .saturating_add(
-                u64::from(w)
-                    .saturating_mul(u64::from(h))
-                    .saturating_mul(decoded_bpp)
-                    .saturating_mul(2),
-            )
-            .saturating_add(TIFF_FIXED_OVERHEAD_BYTES);
-        let refined_profile = ImageProfile {
-            estimated_peak_bytes: refined,
+        let refined = ImageProfile {
+            estimated_peak_bytes: tiff_estimate(main, decoded_bpp, file_len),
             ..profile
         };
-        if !refined_profile.fits_cap() {
-            return Err(super::thumb_probe::too_large_error(
-                req.label,
-                &refined_profile,
-            ));
+        if !refined.fits_cap() {
+            return Err(super::thumb_probe::too_large_error(req.label, &refined));
         }
-        if let Some(needed) = req.policy.admit(refined, req.size) {
-            return Ok(PictureRender::NeedsCap(needed));
-        }
+        needed = match req.policy.check(refined.estimated_peak_bytes, req.size) {
+            Admission::NeedsCap(needed) => return Ok(PictureRender::NeedsCap(needed)),
+            Admission::Decode { needed } => needed,
+        };
     }
-    decode_and_render_image_checked(req.label, bytes, profile, None, req.size, req.fit, abort)
+    check_abort(req.label, abort)?;
+    req.policy.commit(needed, fallback);
+    render_from_decoder(req.label, decoder, None, req.size, req.fit, abort)
         .map(PictureRender::Thumb)
 }
 
@@ -634,7 +685,7 @@ mod tests {
             ..TiffMainImage::default()
         };
         assert_eq!(tiff_output_bytes_per_pixel(main), 6);
-        let est = tiff_estimate(main, 10 * 1024 * 1024);
+        let est = tiff_estimate(main, tiff_output_bytes_per_pixel(main), 10 * 1024 * 1024);
         assert_eq!(
             est,
             10 * 1024 * 1024 + 2 * 12_000_000 * 6 + TIFF_FIXED_OVERHEAD_BYTES
@@ -650,6 +701,40 @@ mod tests {
             photometric: Some(32803),
             ..main
         }));
+    }
+
+    #[test]
+    fn cap_check_asks_only_on_the_first_launch_and_never_changes_the_cap() {
+        let mib = 1024 * 1024;
+        let first = CapPolicy {
+            heap_cap: Some(112 * mib),
+            allow_needs_cap: true,
+        };
+        let small = 10 * mib;
+        let large = 200 * mib;
+        let Admission::Decode { needed: Some(n) } = first.check(small, 256) else {
+            panic!("a small decode fits the armed cap");
+        };
+        assert!(n < 112 * mib);
+        assert!(matches!(first.check(large, 256), Admission::NeedsCap(n) if n > 112 * mib));
+        // A relaunch never asks again and never lowers the cap for a decode it cannot cover.
+        let relaunch = CapPolicy {
+            allow_needs_cap: false,
+            ..first
+        };
+        assert_eq!(
+            relaunch.check(large, 256),
+            Admission::Decode { needed: None }
+        );
+        // In-process decoding has no cap to check.
+        let uncapped = CapPolicy {
+            heap_cap: None,
+            allow_needs_cap: false,
+        };
+        assert_eq!(
+            uncapped.check(large, 256),
+            Admission::Decode { needed: None }
+        );
     }
 
     #[test]

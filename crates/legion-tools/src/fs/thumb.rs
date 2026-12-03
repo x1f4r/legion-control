@@ -2485,7 +2485,7 @@ pub(crate) fn decode_and_render_image_checked(
     let mut reader = ImageReader::with_format(Cursor::new(bytes), profile.format);
     reader.limits(image_limits());
 
-    let mut decoder = reader.into_decoder().map_err(|err| {
+    let decoder = reader.into_decoder().map_err(|err| {
         ErrorBody::new(
             ErrorCode::Failed,
             format!("Cannot decode {}: {err}.", path.display()),
@@ -2506,6 +2506,19 @@ pub(crate) fn decode_and_render_image_checked(
         ));
     }
 
+    render_from_decoder(path, decoder, override_orientation, target_size, fit, abort)
+}
+
+/// Decodes the picture `decoder` was opened on and renders its thumbnail. The caller has already
+/// checked the decoder's dimensions against the size it admitted.
+pub(crate) fn render_from_decoder(
+    path: &Path,
+    mut decoder: impl ImageDecoder,
+    override_orientation: Option<Orientation>,
+    target_size: u32,
+    fit: ThumbFit,
+    abort: &AtomicBool,
+) -> Result<CachedThumb, ErrorBody> {
     let orientation = override_orientation
         .unwrap_or_else(|| decoder.orientation().unwrap_or(Orientation::NoTransforms));
     let img = DynamicImage::from_decoder(decoder).map_err(|err| {

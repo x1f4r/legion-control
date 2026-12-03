@@ -226,6 +226,115 @@ pub fn tiff_rgb16(width: u32, height: u32) -> Vec<u8> {
     out.into_inner()
 }
 
+/// `rows` rows of `row_bytes` zero bytes, PackBits-compressed one row at a time as TIFF requires.
+pub fn packbits_zero_rows(row_bytes: usize, rows: usize) -> Vec<u8> {
+    let mut row = Vec::new();
+    let mut left = row_bytes;
+    while left > 0 {
+        let run = left.min(128);
+        // A run of `run` copies of the next byte is written as 1 - run.
+        row.push((1 - i16::try_from(run).unwrap()) as i8 as u8);
+        row.push(0);
+        left -= run;
+    }
+    row.repeat(rows)
+}
+
+/// A black 16-bit RGB TIFF in one PackBits strip whose BitsPerSample and SamplesPerPixel are
+/// written as BYTE values, which the `tiff` crate accepts.
+pub fn tiff_rgb16_byte_typed_fields(width: u32, height: u32) -> Vec<u8> {
+    let strip = packbits_zero_rows(width as usize * 6, height as usize);
+    let mut w = TiffWriter::new(42);
+    let at = w.blob(&strip);
+    let ifd0 = w.ifd(
+        &[
+            (0x0100, LONG, 1, width),
+            (0x0101, LONG, 1, height),
+            (0x0102, BYTE, 3, u32::from_le_bytes([16, 16, 16, 0])),
+            (0x0103, SHORT, 1, 32773),
+            (0x0106, SHORT, 1, 2),
+            (0x0111, LONG, 1, at),
+            (0x0115, BYTE, 1, 3),
+            (0x0116, LONG, 1, height),
+            (0x0117, LONG, 1, u32::try_from(strip.len()).unwrap()),
+        ],
+        0,
+    );
+    w.set_first_ifd(ifd0);
+    w.bytes
+}
+
+/// A TIFF whose 128x96 IFD0 cannot be decoded, followed by IFD1 holding a 4000x3000 JPEG preview
+/// (about 45 MiB to decode). `ifd0_compression` 99 is a scheme no decoder knows; with 1, the
+/// strip is simply far too short for the picture.
+pub fn tiff_broken_ifd0_with_large_preview(ifd0_compression: u16) -> Vec<u8> {
+    let jpeg = quadrant_jpeg(4000, 3000);
+    let mut w = TiffWriter::new(42);
+    let jpeg_at = w.blob(&jpeg);
+    let ifd1 = w.ifd(
+        &[
+            (0x0201, LONG, 1, jpeg_at),
+            (0x0202, LONG, 1, u32::try_from(jpeg.len()).unwrap()),
+        ],
+        0,
+    );
+    let strip = w.blob(&[0u8; 64]);
+    let bps = w.shorts(&[8, 8, 8]);
+    let ifd0 = w.ifd(
+        &[
+            (0x0100, LONG, 1, 128),
+            (0x0101, LONG, 1, 96),
+            (0x0102, SHORT, 3, bps),
+            (0x0103, SHORT, 1, u32::from(ifd0_compression)),
+            (0x0106, SHORT, 1, 2),
+            (0x0111, LONG, 1, strip),
+            (0x0115, SHORT, 1, 3),
+            (0x0116, LONG, 1, 96),
+            (0x0117, LONG, 1, 64),
+        ],
+        ifd1,
+    );
+    w.set_first_ifd(ifd0);
+    w.bytes
+}
+
+/// A DNG-like TIFF (to be named `.dng`) whose only preview is a 160x120 JPEG with no scan data
+/// the decoder accepts, over a black 2000x1500 16-bit RGB IFD0 picture in PackBits. The preview
+/// is tried first and fails; the IFD0 picture needs far more than the preview did.
+pub fn dng_broken_preview_over_plain_picture() -> Vec<u8> {
+    let (width, height) = (2000u32, 1500u32);
+    let mut preview = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+    preview.extend_from_slice(&120u16.to_be_bytes());
+    preview.extend_from_slice(&160u16.to_be_bytes());
+    preview.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    preview.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02]);
+    preview.resize(600, 0x55);
+    preview.extend_from_slice(&[0xFF, 0xD9]);
+    let strip = packbits_zero_rows(width as usize * 6, height as usize);
+    let mut w = TiffWriter::new(42);
+    let preview_at = w.blob(&preview);
+    let strip_at = w.blob(&strip);
+    let bps = w.shorts(&[16, 16, 16]);
+    let ifd0 = w.ifd(
+        &[
+            (0x0100, LONG, 1, width),
+            (0x0101, LONG, 1, height),
+            (0x0102, SHORT, 3, bps),
+            (0x0103, SHORT, 1, 32773),
+            (0x0106, SHORT, 1, 2),
+            (0x0111, LONG, 1, strip_at),
+            (0x0115, SHORT, 1, 3),
+            (0x0116, LONG, 1, height),
+            (0x0117, LONG, 1, u32::try_from(strip.len()).unwrap()),
+            (0x0201, LONG, 1, preview_at),
+            (0x0202, LONG, 1, u32::try_from(preview.len()).unwrap()),
+        ],
+        0,
+    );
+    w.set_first_ifd(ifd0);
+    w.bytes
+}
+
 /// The lossless-JPEG (SOF3) header that Canon and others use for raw sensor strips; decoders for
 /// previews must refuse it.
 pub fn lossless_jpeg_strip(width: u16, height: u16) -> Vec<u8> {
