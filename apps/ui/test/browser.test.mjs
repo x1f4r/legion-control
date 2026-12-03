@@ -22,6 +22,7 @@ import {
   waitForLayoutSettled,
   waitForMediaReady,
 } from './browser-helpers.mjs';
+import { pictureContainerSet } from './picture-containers.mjs';
 import './files-browser.mjs';
 import './live-refresh-browser.mjs';
 import './long-names-browser.mjs';
@@ -2521,6 +2522,103 @@ browserTest(
       const searchRow = page.locator('.list a.row', { hasText: 'ocean-wave.png' }).first();
       await searchRow.waitFor();
       await waitForLoadedThumb(searchRow, 'search hit ocean-wave.png', tracker);
+
+      assert.deepEqual(consoleErrors, [], `Unexpected console/CSP errors: ${consoleErrors.join('\n')}`);
+      assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('\n')}`);
+
+      await ctx.close();
+    } finally {
+      await browser.close();
+      await server.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+browserTest(
+  'real legion serve shows TIFF, HEIC and camera raw pictures in the grid, viewer, and search hits',
+  { timeout: 120_000 },
+  async (_t, tracker) => {
+    assert.ok(fs.existsSync(LEGION_BIN), `Release binary not found at ${LEGION_BIN}`);
+    const root = makeWorkRoot();
+    const fleet = setupFleet(root);
+
+    const photosDir = path.join(fleet.towerUser, 'photos');
+    fs.mkdirSync(photosDir, { recursive: true });
+    const pictures = pictureContainerSet();
+    for (const [name, bytes] of pictures) {
+      fs.writeFileSync(path.join(photosDir, name), bytes);
+    }
+
+    const server = await startServer(fleet.towerHome, fleet.towerUser);
+    tracker.setServerStderr(server.getStderr);
+    const browser = await launchBrowser();
+
+    const consoleErrors = [];
+    const pageErrors = [];
+
+    try {
+      const ctx = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        colorScheme: 'dark',
+      });
+      const page = tracker.attach(await ctx.newPage(), {
+        label: 'picture-formats',
+        collectConsole: consoleErrors,
+        collectPage: pageErrors,
+      });
+
+      tracker.setStep('open photos folder');
+      await page.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, { waitUntil: 'domcontentloaded' });
+      await page.getByText('2 are on').waitFor();
+      await page.locator('nav.nav a', { hasText: 'Files' }).click();
+      await page.locator('header.top h1', { hasText: 'Files' }).waitFor();
+      await page.locator('a.row[href="#/files/tower/~"]').click();
+      await page.locator('header.top h1', { hasText: 'Home' }).waitFor();
+      await page.locator('.list a.row', { hasText: 'photos' }).click();
+      await page.locator('header.top h1', { hasText: 'photos' }).waitFor();
+
+      // Every format comes back from the node as a real thumbnail, never the generic icon.
+      for (const [name] of pictures) {
+        tracker.setStep(`grid thumbnail ${name}`);
+        const cell = page.locator(`.grid a.cell[aria-label="${name}"]`);
+        await cell.waitFor();
+        await waitForLoadedThumb(cell, `grid ${name}`, tracker);
+      }
+
+      // The viewer shows the machine's preview: the raw file's embedded JPEG rather than its 32px
+      // thumbnail, and the HEIC turned upright (its 128x96 picture carries a quarter turn).
+      for (const [name, width, height] of [
+        ['camera.dng', 128, 96],
+        ['phone.heic', 96, 128],
+      ]) {
+        tracker.setStep(`viewer preview ${name}`);
+        await page.locator(`.grid a.cell[aria-label="${name}"]`).click();
+        const viewerImg = page.locator('.viewer img.viewer-img[src]');
+        const info = await waitForImageLoaded(viewerImg, `viewer ${name}`, { tracker });
+        assert.ok(info.src.startsWith('data:image/'), `viewer ${name}: expected machine preview, got ${info.src.slice(0, 40)}`);
+        assert.deepEqual([info.width, info.height], [width, height], `viewer ${name}: preview size`);
+        await page.locator('.viewer-top button[aria-label="Close"]').click();
+        await page.locator('.viewer').waitFor({ state: 'hidden' });
+      }
+
+      // A search hit for a HEIC file fetches its own thumbnail.
+      tracker.setStep('search hit phone.heic');
+      await page.evaluate(() => {
+        for (const k of Object.keys(localStorage)) {
+          if (k.startsWith('legion.thumb.')) localStorage.removeItem(k);
+        }
+      });
+      await page.goto(`${server.url}/#/files`, { waitUntil: 'domcontentloaded' });
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.locator('header.top h1', { hasText: 'Files' }).waitFor();
+      const searchInput = page.locator('.dock input[aria-label="Search all machines"]');
+      await searchInput.waitFor();
+      await searchInput.fill('phone');
+      await page.locator('header.top h1', { hasText: 'Search' }).waitFor();
+      const searchRow = page.locator('.list a.row', { hasText: 'phone.heic' }).first();
+      await searchRow.waitFor();
+      await waitForLoadedThumb(searchRow, 'search hit phone.heic', tracker);
 
       assert.deepEqual(consoleErrors, [], `Unexpected console/CSP errors: ${consoleErrors.join('\n')}`);
       assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('\n')}`);
