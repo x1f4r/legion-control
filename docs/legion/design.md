@@ -138,21 +138,30 @@ audited with door `stream`. A `tunnel` grants no access on its own, as everythin
 is authenticated by the target's `sshd` against the caller's own key and forced command; the rules
 below decide only who may open one and where it may lead:
 
-- **Who may open one.** A tunnel is always wrapped in `relay`. The first relay accepts it only from
-  a live, unrevoked device pairing (`legion gate --pairing`) whose principal is not `nobody`; HTTP
-  tokens, unpaired shells and a `relay` that names the relay itself are refused with `denied`
-  (`details.reason` `tunnel_requires_pairing` or `tunnel_self`). The target, and any further relay
-  on a chained route, accepts it only from a delegating caller that carries the device's principal
-  in `as` (`tunnel_requires_delegate`, `tunnel_requires_relay`); a bare `tunnel` from a paired
-  device is refused with `tunnel_requires_relay`.
+- **Who may open one.** A tunnel is always wrapped in `relay`, and which rule applies follows from
+  how the session reached the machine, never from the request's own fields such as `hops`. A
+  session through `legion gate` is always a first hop at a relay: it needs a live, unrevoked
+  device pairing (`--pairing`) whose principal is not `nobody`, so a hand-written restricted key
+  without one cannot relay a tunnel at any hop count. Any other SSH session is taken as a relay
+  forwarding a device: it must delegate and carry the device's principal in `as`
+  (`tunnel_requires_delegate`, `tunnel_requires_relay`). The target applies that rule to every
+  login but a paired device's own, so a fleet machine that logs in through a restricted key pinned
+  to `owner` can still end a chain. HTTP tokens, a relayed
+  tunnel request carrying no `as` from a session that is not a paired device, and a `relay` that
+  names the relay itself are refused with `denied` (`details.reason` `tunnel_requires_pairing` or
+  `tunnel_self`); a bare `tunnel` from a paired device is refused with `tunnel_requires_relay`.
+  The owner's own OpenSSH login looks the same as a fleet relay here (see `security.md`, TM-5.1).
 - **How many.** Each pairing holds at most 4 open tunnels on its first relay, counted in that
   relay's device-session registry; a fifth is refused with `busy` (`details.reason =
   "tunnel_limit"`) until one closes.
 - **Where it leads.** The target dials its own `sshd` on its advertised port at `127.0.0.1`, then
-  `::1`, then at the addresses its advertised hosts resolve to, but only those assigned to this
-  machine (an address counts only if a socket can be bound to it here), so neither a caller nor a
-  name that resolves elsewhere can point it at another machine. When nothing answers it refuses
-  with `unreachable` and `details.reason = "own_sshd_unreachable"`.
+  `::1`, then at the addresses its advertised hosts resolve to, but only those this machine's
+  network interfaces hold, read from the operating system's interface table (`getifaddrs`,
+  `GetAdaptersAddresses`). An IPv4-mapped IPv6 address is read as the IPv4 address it carries;
+  loopback addresses count across a listed loopback network (`127.0.0.1/8`), so `ListenAddress
+  127.0.0.2` works; unspecified, multicast, broadcast and IPv4-compatible IPv6 addresses never
+  count. Neither a caller nor a name that resolves elsewhere can point it at another machine. When
+  nothing answers it refuses with `unreachable` and `details.reason = "own_sshd_unreachable"`.
 
 Using distinct `relay` and `tunnel` operations and greeting capabilities (`stream.relay`,
 `stream.tunnel`, `stream.relay.tunnel`) ensures older nodes fail cleanly with `unsupported` rather
@@ -163,11 +172,16 @@ legacy `relay` path on the same relay when the relay or target answers `unsuppor
 `own_sshd_unreachable`. Once one completes, the app persists that per-node ratchet in its own state
 and never reaches the node through unsealed `relay` again: it tries other relays, then fails. A
 content stream opened through `relay` before the ratchet reopens through the sealed session on its
-next window. A call to several machines (`on: "all"` or a list) is split once any of them is
-ratcheted: each ratcheted machine is called over its own sealed session, concurrently, and only the
-rest goes to the answering node as one fan-out (for `all`, the machines that node's `fleet.list`
-names, plus itself). The answers merge into the usual `{"results": {machine: {"ok"|"error": …}}}`,
-and a ratcheted machine that cannot be sealed gets its own error entry.
+next window, and from then on stays with that machine: if the machine is forgotten, its next window
+fails with `not_found` rather than going back to the relay. A call to one machine always goes
+through that machine's own route. A call to several machines (`on: "all"` or a list) is split once
+any machine is ratcheted: each ratcheted machine is called over its own sealed session,
+concurrently, and only the rest goes to the answering node as one fan-out (for `all`, the machines
+that node's `fleet.list` names, plus itself, and every ratcheted machine whether that list names it
+or not). The answering node's reply is cut down to exactly the machines sent to it: an answer for
+any other machine is dropped, and a machine it leaves out gets an error entry. The answers merge
+into the usual `{"results": {machine: {"ok"|"error": …}}}`, and a ratcheted machine that cannot be
+sealed gets its own error entry.
 
 Hashes are BLAKE3, written `blake3:<hex>`.
 
