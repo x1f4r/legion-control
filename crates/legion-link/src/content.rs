@@ -320,6 +320,11 @@ pub enum StreamOpenError {
     Failed(ErrorBody),
 }
 
+/// A reopened stream and whether it now connects straight to the target machine, as returned by
+/// [`StreamOpener::open_stream_for_reopen`].
+pub type ReopenedStreamFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(RawStream, bool), StreamOpenError>> + Send + 'a>>;
+
 /// Factory exposed by a [`TransportHandle`](crate::TransportHandle) to open independent
 /// `legion stream` channels over the same underlying connection or local binary.
 pub trait StreamOpener: Send + Sync + 'static {
@@ -346,6 +351,23 @@ pub trait StreamOpener: Send + Sync + 'static {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>> {
         self.open_stream(cancel)
+    }
+
+    /// Like [`Self::open_stream`], returning `(stream, direct_target)` where `direct_target` is
+    /// `true` when the reopened stream connects directly to the target machine (for example after
+    /// a pre-ratchet relayed stream upgrades to a sealed session) so the caller sends direct
+    /// `op: "get"` headers instead of `op: "relay"`.
+    fn open_stream_for_reopen(&self, cancel: CancellationToken) -> ReopenedStreamFuture<'_> {
+        Box::pin(async move {
+            let raw = self.open_stream(cancel).await?;
+            Ok((raw, false))
+        })
+    }
+
+    /// Returns `true` when a previously legacy-relayed stream should stop pipelining unsealed
+    /// windows on its old relay channel and reopen via [`Self::open_stream_for_reopen`].
+    fn should_upgrade_from_relay(&self) -> bool {
+        false
     }
 }
 
@@ -545,7 +567,7 @@ struct ChunkContinuation {
     expected_file_id: Option<u64>,
 }
 
-type NextChunkFuture = Pin<Box<dyn Future<Output = Result<ActiveChunk, io::Error>> + Send>>;
+type NextChunkFuture = Pin<Box<dyn Future<Output = Result<(ActiveChunk, bool), io::Error>> + Send>>;
 
 #[derive(Clone, Copy, Debug)]
 struct PendingWindow {
@@ -557,6 +579,7 @@ struct ReopenedKeepOpen {
     opened: OpenedChannel,
     validated: ValidatedGet,
     cursor_offset: u64,
+    upgraded_to_direct: bool,
 }
 
 type ReopenFuture = Pin<Box<dyn Future<Output = Result<ReopenedKeepOpen, io::Error>> + Send>>;
@@ -984,6 +1007,11 @@ impl KeepOpenState {
             || self.next_request_offset >= self.logical_end
             || !self.has_writer()
             || self.activity.is_parked()
+            || (self.relay_via.is_some()
+                && self
+                    .opener
+                    .as_ref()
+                    .is_some_and(|o| o.should_upgrade_from_relay()))
         {
             return;
         }
@@ -1202,6 +1230,10 @@ fn poll_keep_open(
                         state.options.idle_park_timeout,
                     );
                     state.activity.touch_ms();
+                    if reopened.upgraded_to_direct {
+                        state.relay_via = None;
+                        state.as_principal = None;
+                    }
                     state.next_request_offset = reopened
                         .cursor_offset
                         .saturating_add(reopened.validated.length);
@@ -1523,7 +1555,15 @@ fn poll_keep_open(
                             continue;
                         }
                         if state.in_flight.is_none() {
-                            if state.activity.is_parked() || !state.has_writer() {
+                            let upgrade_from_relay = state.relay_via.is_some()
+                                && state
+                                    .opener
+                                    .as_ref()
+                                    .is_some_and(|o| o.should_upgrade_from_relay());
+                            if state.activity.is_parked()
+                                || !state.has_writer()
+                                || upgrade_from_relay
+                            {
                                 let fallback = io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
                                     "content stream channel closed before next window",
@@ -1958,8 +1998,12 @@ fn poll_per_chunk(
                     *total_remaining = 0;
                     return Poll::Ready(Err(err));
                 }
-                Poll::Ready(Ok(chunk)) => {
+                Poll::Ready(Ok((chunk, upgraded_to_direct))) => {
                     *next_chunk = None;
+                    if upgraded_to_direct && let Some(cont) = continuation.as_mut() {
+                        cont.relay_via = None;
+                        cont.as_principal = None;
+                    }
                     let active_cancel = chunk.chunk_cancel.clone();
                     let master = cancel.clone();
                     tokio::spawn(async move {
@@ -2399,9 +2443,9 @@ async fn reopen_keep_open_channel(
 ) -> Result<ReopenedKeepOpen, io::Error> {
     let deadline = Instant::now() + timeout;
     let mut backoff = CHANNEL_REFUSED_INITIAL_BACKOFF;
-    let raw = loop {
-        match opener.open_stream(cancel.clone()).await {
-            Ok(raw) => break raw,
+    let (raw, upgraded_to_direct) = loop {
+        match opener.open_stream_for_reopen(cancel.clone()).await {
+            Ok(pair) => break pair,
             Err(StreamOpenError::ChannelRefused(body)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -2433,7 +2477,18 @@ async fn reopen_keep_open_channel(
         }
     };
 
-    let start = if let Some(ref via) = relay_via {
+    let effective_relay_via = if upgraded_to_direct {
+        None
+    } else {
+        relay_via.as_deref()
+    };
+    let effective_as_principal = if upgraded_to_direct {
+        None
+    } else {
+        as_principal.as_deref()
+    };
+
+    let start = if let Some(via) = effective_relay_via {
         let greeted = greet_raw_stream(raw, via, STREAM_BUF_BYTES, timeout, &cancel)
             .await
             .map_err(|err| io::Error::other(err.message))?;
@@ -2451,11 +2506,11 @@ async fn reopen_keep_open_channel(
     let (opened, validated) = open_one_chunk(
         start,
         &machine,
-        relay_via.as_deref(),
+        effective_relay_via,
         &path,
         cursor_offset,
         Some(length),
-        as_principal.as_deref(),
+        effective_as_principal,
         true,
         timeout,
         max_busy_lines,
@@ -2489,6 +2544,7 @@ async fn reopen_keep_open_channel(
         opened,
         validated,
         cursor_offset,
+        upgraded_to_direct,
     })
 }
 
@@ -2506,12 +2562,12 @@ async fn open_continuation_chunk(
     expected_mtime: ContentTime,
     expected_file_id: Option<u64>,
     cancel: CancellationToken,
-) -> Result<ActiveChunk, io::Error> {
+) -> Result<(ActiveChunk, bool), io::Error> {
     let deadline = Instant::now() + timeout;
     let mut backoff = CHANNEL_REFUSED_INITIAL_BACKOFF;
-    let raw = loop {
-        match opener.open_stream(cancel.clone()).await {
-            Ok(raw) => break raw,
+    let (raw, upgraded_to_direct) = loop {
+        match opener.open_stream_for_reopen(cancel.clone()).await {
+            Ok(pair) => break pair,
             Err(StreamOpenError::ChannelRefused(body)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -2535,7 +2591,17 @@ async fn open_continuation_chunk(
             }
         }
     };
-    let start = if let Some(ref via) = relay_via {
+    let effective_relay_via = if upgraded_to_direct {
+        None
+    } else {
+        relay_via.as_deref()
+    };
+    let effective_as_principal = if upgraded_to_direct {
+        None
+    } else {
+        as_principal.as_deref()
+    };
+    let start = if let Some(via) = effective_relay_via {
         let greeted = greet_raw_stream(raw, via, STREAM_BUF_BYTES, timeout, &cancel)
             .await
             .map_err(|err| io::Error::other(err.message))?;
@@ -2552,11 +2618,11 @@ async fn open_continuation_chunk(
     let (opened, validated) = open_one_chunk(
         start,
         &machine,
-        relay_via.as_deref(),
+        effective_relay_via,
         &path,
         offset,
         Some(length),
-        as_principal.as_deref(),
+        effective_as_principal,
         false,
         timeout,
         DEFAULT_MAX_BUSY_LINES,
@@ -2575,7 +2641,10 @@ async fn open_continuation_chunk(
             "file changed on remote node while streaming",
         ));
     }
-    Ok(ActiveChunk::from_opened(opened, validated.length))
+    Ok((
+        ActiveChunk::from_opened(opened, validated.length),
+        upgraded_to_direct,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

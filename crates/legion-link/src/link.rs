@@ -3322,6 +3322,7 @@ impl Link {
                     path,
                     offset,
                     length,
+                    route_policy.clone(),
                     cancel.clone(),
                     park_pool.clone(),
                 )
@@ -3654,6 +3655,7 @@ impl Link {
         path: &str,
         offset: u64,
         length: Option<u64>,
+        route_policy: ContentRoutePolicy,
         cancel: CancellationToken,
         park_pool: Option<Arc<ParkedStreamPool>>,
     ) -> Result<ContentStream, ErrorBody> {
@@ -3681,7 +3683,11 @@ impl Link {
 
         let reopener: Arc<dyn crate::content::StreamOpener> = Arc::new(LinkStreamOpener {
             link: self.clone(),
-            mode: StreamReopenMode::DirectPeer(relay.to_owned()),
+            mode: StreamReopenMode::RelayedOrSealed {
+                relay: relay.to_owned(),
+                machine: machine.to_owned(),
+                route_policy,
+            },
             window_policy: opener.window_policy(),
         });
 
@@ -4558,6 +4564,15 @@ impl Link {
             .with_machine(machine)
         })))
     }
+
+    fn is_node_sealed(&self, machine: &str) -> bool {
+        self.inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .node(machine)
+            .is_some_and(|n| n.sealed)
+    }
 }
 
 enum StreamOpenOrHandshakeError {
@@ -4568,6 +4583,14 @@ enum StreamOpenOrHandshakeError {
 enum StreamReopenMode {
     DirectPeer(String),
     RoutedMachine {
+        machine: String,
+        route_policy: ContentRoutePolicy,
+    },
+    /// Stream initially opened over a legacy unsealed relay before `machine` had ratcheted.
+    /// Once `machine` becomes `sealed == true`, reopens transparently switch to `RoutedMachine`
+    /// (direct or sealed tunnel) instead of sending unsealed windows through `relay`.
+    RelayedOrSealed {
+        relay: String,
         machine: String,
         route_policy: ContentRoutePolicy,
     },
@@ -4595,30 +4618,66 @@ impl crate::content::StreamOpener for LinkStreamOpener {
         self.window_policy
     }
 
+    fn should_upgrade_from_relay(&self) -> bool {
+        match &self.mode {
+            StreamReopenMode::RelayedOrSealed { machine, .. } => self.link.is_node_sealed(machine),
+            StreamReopenMode::DirectPeer(_) | StreamReopenMode::RoutedMachine { .. } => false,
+        }
+    }
+
     fn open_stream(
         &self,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<crate::content::RawStream, StreamOpenError>> + Send + '_>>
     {
         Box::pin(async move {
-            let (mut raw, flight) = match &self.mode {
+            let (raw, _) = self.open_stream_for_reopen(cancel).await?;
+            Ok(raw)
+        })
+    }
+
+    fn open_stream_for_reopen(
+        &self,
+        cancel: CancellationToken,
+    ) -> crate::content::ReopenedStreamFuture<'_> {
+        Box::pin(async move {
+            let (mut raw, flight, upgraded_to_direct) = match &self.mode {
                 StreamReopenMode::DirectPeer(peer) => {
                     let (raw, _, _, flight) =
                         self.link.open_stream_with_recovery(peer, cancel).await?;
-                    (raw, flight)
+                    (raw, flight, false)
                 }
                 StreamReopenMode::RoutedMachine {
                     machine,
                     route_policy,
                 } => {
-                    self.link
+                    let (raw, flight) = self
+                        .link
                         .open_stream_for_routed_machine(machine, route_policy, cancel)
-                        .await?
+                        .await?;
+                    (raw, flight, false)
+                }
+                StreamReopenMode::RelayedOrSealed {
+                    relay,
+                    machine,
+                    route_policy,
+                } => {
+                    if self.link.is_node_sealed(machine) {
+                        let (raw, flight) = self
+                            .link
+                            .open_stream_for_routed_machine(machine, route_policy, cancel)
+                            .await?;
+                        (raw, flight, true)
+                    } else {
+                        let (raw, _, _, flight) =
+                            self.link.open_stream_with_recovery(relay, cancel).await?;
+                        (raw, flight, false)
+                    }
                 }
             };
             let prev_guard = raw.guard.take();
             raw.guard = Some(Box::new((prev_guard, flight)));
-            Ok(raw)
+            Ok((raw, upgraded_to_direct))
         })
     }
 }

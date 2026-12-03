@@ -15,6 +15,7 @@
 //!    at once with calls answered mid-transfer (one hop and two), six downloads with three uploads,
 //!    and a relay that stops reading, which must close only that tunnel.
 //! 6. A target that cannot reach its own sshd, before and after the ratchet.
+//! 7. A content stream opened before the ratchet reopening sealed once it engages.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -2218,6 +2219,139 @@ async fn real_sealed_upload_and_download_at_once_through_two_hops() {
     .await;
 
     link.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_sealed_pre_ratchet_content_stream_reopens_sealed_after_ratchet() {
+    let Some(legion_bin) = real_legion_bin_with_sshd(
+        "sealed_sessions::real_sealed_pre_ratchet_content_stream_reopens_sealed_after_ratchet",
+    ) else {
+        return;
+    };
+
+    let root = strict_tempdir();
+    let Some(tower) = NodeDirs::new(root.path(), "tower", "tower", "127.0.0.1", true) else {
+        return;
+    };
+    let Some(studio) = NodeDirs::new(root.path(), "studio", "studio", "127.0.0.1", true) else {
+        return;
+    };
+
+    let studio_old_exec = root.path().join("studio-old.sh");
+    let studio_new_exec = root.path().join("studio-new.sh");
+    write_old_cap_wrapper(&studio_old_exec, &legion_bin, &studio, "stream.tunnel");
+    write_node_wrapper(&studio_new_exec, &legion_bin, &studio);
+
+    // Start with studio behind tower acting as a pre-tunnel target.
+    fs::write(
+        tower.legion_home.join("config/fleet.toml"),
+        format!(
+            "[machines.tower]\nssh = \"127.0.0.1\"\n\n[machines.studio]\ncommand = [{}, \"rpc\"]\n",
+            toml_literal(&studio_old_exec),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        studio.legion_home.join("config/fleet.toml"),
+        "[machines.studio]\nssh = \"127.0.0.1\"\n",
+    )
+    .unwrap();
+
+    const FILE_SIZE: usize = 1024 * 1024;
+    let media = pattern(FILE_SIZE, 33);
+    seed_bulk_file(&legion_bin, &studio, "files/media.bin", &media);
+
+    let invite_out = run_legion(
+        &legion_bin,
+        &tower,
+        &[
+            "device.invite",
+            "name=handset",
+            "role=owner",
+            "allow_owner=true",
+        ],
+    );
+    let link = Link::with_options(
+        LinkConfig::default(),
+        LinkOptions {
+            allow_loopback_endpoints: true,
+            ..LinkOptions::default()
+        },
+    );
+    link.pair(invite_out["invite"].as_str().unwrap(), "handset")
+        .await
+        .unwrap();
+    link.learn().await.unwrap();
+    break_direct_port(&link, "studio");
+
+    // 1. Open ContentStream BEFORE studio ratchets (falls back to legacy unsealed relay on tower).
+    let mut stream = link
+        .open_content("studio", "~/files/media.bin", 0, None)
+        .await
+        .unwrap();
+    assert!(
+        !link.config().node("studio").unwrap().sealed,
+        "legacy relay open must not engage ratchet yet"
+    );
+
+    // Read the first 64 KiB, then wait past DEFAULT_IDLE_PARK_TIMEOUT (2s) so the legacy channel
+    // parks and releases its SSH slot.
+    let mut got = vec![0u8; 64 * 1024];
+    stream.read_exact(&mut got).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+
+    // 2. Upgrade studio behind tower to new_bin and complete one sealed RPC so studio ratchets.
+    fs::write(
+        tower.legion_home.join("config/fleet.toml"),
+        format!(
+            "[machines.tower]\nssh = \"127.0.0.1\"\n\n[machines.studio]\ncommand = [{}, \"rpc\"]\n",
+            toml_literal(&studio_new_exec),
+        ),
+    )
+    .unwrap();
+    let sealed_who = link
+        .call_machine("studio", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(sealed_who.value["door"], json!("ssh"));
+    assert!(link.config().node("studio").unwrap().sealed);
+
+    // Record tower's legacy `stream.get` audit count BEFORE resuming the parked ContentStream.
+    let tower_legacy_gets_before = audit_entries(&tower)
+        .iter()
+        .filter(|e| e["tool"] == json!("stream.get") && e["target"] == json!("studio"))
+        .count();
+
+    // 3. Resume reading the remaining bytes from the SAME ContentStream: reopening after park MUST
+    //    go transparently through the sealed session (door == "ssh" on studio) and NEVER open a
+    //    new unsealed `op: "relay"` `stream.get` on tower!
+    let mut tail = Vec::new();
+    stream.read_to_end(&mut tail).await.unwrap();
+    got.extend_from_slice(&tail);
+    assert!(
+        got == media,
+        "the reopened stream must deliver the file intact"
+    );
+
+    link.close().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let tower_legacy_gets_after = audit_entries(&tower)
+        .iter()
+        .filter(|e| e["tool"] == json!("stream.get") && e["target"] == json!("studio"))
+        .count();
+    assert_eq!(
+        tower_legacy_gets_after, tower_legacy_gets_before,
+        "reopened ContentStream must not send new unsealed legacy `stream.get` calls through tower"
+    );
+    let studio_sealed_gets = audit_entries(&studio)
+        .iter()
+        .filter(|e| e["tool"] == json!("stream.get") && e["door"] == json!("ssh"))
+        .count();
+    assert!(
+        studio_sealed_gets >= 1,
+        "studio audit must record the reopened stream.get over door=ssh (sealed)"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
