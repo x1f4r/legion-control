@@ -14,10 +14,17 @@
 # - every call carries -o Acquire::Retries=3, so apt retries single files itself;
 # - `apt-get update` that exits 0 but prints "Some index files failed to
 #   download" counts as a failure and is retried;
-# - a failed install refreshes the indexes before its next attempt;
-# - a 404 for a package file means the index is stale: the indexes are
-#   refreshed and the command tried once more without a pause, and a second
-#   404 against the fresh index fails at once.
+# - a failed install refreshes the indexes before its next attempt, with at
+#   most 2 tries and one pause as long as the first retry's (10 s by default);
+#   if the refresh still fails, the helper stops with its error and exit code;
+# - a 404 for a package file during an install means the index is stale: the
+#   indexes are refreshed and the install tried once more without a pause, and
+#   a second 404 against the fresh index fails at once;
+# - a 404 for a /by-hash/ index file is a mirror in mid-sync and is retried; any
+#   other 404 or a missing Release file fails at once.
+#
+# Worst case, the pauses add up to 130 s by default: 100 s between attempts
+# and up to 10 s in each of the three index refreshes of an apt install.
 # A mixed command such as `apt-get install ./legion.deb` is retried only when
 # its output shows a fetch error; a dpkg or dependency failure fails at once.
 set -eu
@@ -291,9 +298,10 @@ is_transient_failure() {
     -e '(^|[^[:alnum:]])(ssl|tls)[^[:alnum:]].*(reset|eof|timeout|connect|handshake|wrong version|unexpected)' \
     -e 'gnutls_handshake\(\) failed' \
     -e 'gnutls (recv|send) error' \
-    -e '(http(/[0-9.]+)?|status( code)?|got|returned( error)?|response code|server returned( error)?):?[[:space:]]*(429|500|502|503|504)([^0-9]|$)' \
-    -e '(^|[^0-9])(429|500|502|503|504)[[:space:]]*\(?(too many requests|internal server error|bad gateway|service unavailable|gateway timeout)' \
-    -e '(too many requests|bad gateway|service unavailable|gateway timeout)' \
+    -e 'failed to fetch [^[:space:]]*/by-hash/[^[:space:]]*[[:space:]]+404' \
+    -e '(http(/[0-9.]+)?|status( code)?|got|returned( an)?( error)?|response code|server returned( an)?( error)?):?[[:space:]]*\(?(429|500|502|503|504)([^0-9]|$)' \
+    -e '(^|[^0-9])(429|500|502|503|504)\)?[[:space:]]*\(?(too many requests|internal server error|bad gateway|service unavailable|server unavailable|gateway timeout)' \
+    -e '(too many requests|internal server error|bad gateway|service unavailable|server unavailable|gateway timeout)' \
     -e 'curl: \((6|7|18|28|35|52|55|56|92)\)' \
     "$1"
 }
@@ -305,8 +313,9 @@ is_permanent_refusal() {
     -e 'error: target not found:' \
     -e 'failed to find package' \
     -e 'no available formula' \
-    -e '(http(/[0-9.]+)?|status( code)?|got|returned( error)?|response code|server returned( error)?):?[[:space:]]*(401|403|404)([^0-9]|$)' \
-    -e '(^|[^0-9])(401|403|404)[[:space:]]+(unauthorized|forbidden|not found)' \
+    -e 'does not have a release file' \
+    -e '(http(/[0-9.]+)?|status( code)?|got|returned( an)?( error)?|response code|server returned( an)?( error)?):?[[:space:]]*\(?(401|403|404)([^0-9]|$)' \
+    -e '(^|[^0-9])(401|403|404)\)?[[:space:]]+\(?(unauthorized|forbidden|not found)' \
     "$1"
 }
 
@@ -341,13 +350,16 @@ is_retryable_fetch_error() {
   is_failed_download "$1"
 }
 
-# Refresh apt's indexes through this same helper, so the refresh gets the
-# retries any `apt-get update` gets and prints its log when it fails.
+# Refresh apt's indexes through this same helper: at most 2 attempts with one
+# pause as long as the first retry's, so the refresh treats a transient error
+# like any `apt-get update` does and prints its log when it fails, without
+# multiplying the retry budget.
 refresh_apt_indexes() {
+  refresh_pause="$(delay_for_retry 1)"
   if [ -n "$apt_sudo" ]; then
-    sh "$self" --quiet --attempts "$attempts" --delays "$delays_csv" -- "$apt_sudo" "$apt_bin" update -qq
+    sh "$self" --quiet --attempts 2 --delays "$refresh_pause" -- "$apt_sudo" "$apt_bin" update -qq
   else
-    sh "$self" --quiet --attempts "$attempts" --delays "$delays_csv" -- "$apt_bin" update -qq
+    sh "$self" --quiet --attempts 2 --delays "$refresh_pause" -- "$apt_bin" update -qq
   fi
 }
 
@@ -444,17 +456,19 @@ while true; do
   fi
 
   # A mirror sync or package rotation between apt-get update and apt-get install
-  # requires refreshing indexes before retrying the install.
-  # Only a clean refresh spends the single 404 retry; after a failed one the
-  # next 404 still counts as stale.
+  # requires refreshing indexes before retrying the install. If the refresh
+  # fails, the install would only meet the same stale index again: stop with
+  # the refresh's own error and exit code.
   if [ "$apt_subcmd" = "install" ]; then
     printf 'retry-fetch: refreshing apt package indexes before the next install attempt.\n' >&2
-    if refresh_apt_indexes; then
-      if [ "$apt_404" -eq 1 ]; then
-        apt_404_refreshed=1
-      fi
-    else
-      printf 'retry-fetch: refreshing the apt package indexes failed; the next install attempt uses the old ones.\n' >&2
+    refresh_rc=0
+    refresh_apt_indexes || refresh_rc=$?
+    if [ "$refresh_rc" -ne 0 ]; then
+      printf 'retry-fetch: refreshing the apt package indexes failed; not trying the install again.\n' >&2
+      exit "$refresh_rc"
+    fi
+    if [ "$apt_404" -eq 1 ]; then
+      apt_404_refreshed=1
     fi
   fi
 

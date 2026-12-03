@@ -550,47 +550,141 @@ echo ok`,
   },
 );
 
-test(
-  'retry-fetch.sh keeps the single 404 retry when refreshing the apt indexes fails',
-  { skip: process.platform === 'win32' },
-  (t) => {
-    const updates = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'retry-fetch-updates-')), 'n');
-    t.after(() => fs.rmSync(path.dirname(updates), { recursive: true, force: true }));
-    const { argsLog, fakeCmd } = makeShFixture(
-      t,
-      `case "$*" in
+// A fake apt-get whose `update` fails with a transient error for its first `failingUpdates`
+// calls and then succeeds, and whose install gets the stale-index 404 until an update succeeds.
+function makeRefreshFixture(t, failingUpdates, updateExit) {
+  const updates = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'retry-fetch-updates-')), 'n');
+  t.after(() => fs.rmSync(path.dirname(updates), { recursive: true, force: true }));
+  return makeShFixture(
+    t,
+    `case "$*" in
   *" update "*)
     n=0
     if [ -f "${updates}" ]; then n="$(cat "${updates}")"; fi
     n=$((n + 1))
     printf '%s\\n' "$n" > "${updates}"
-    # The first refresh fails on every one of its attempts.
-    if [ "$n" -le 4 ]; then
+    if [ "$n" -le ${failingUpdates} ]; then
       echo "W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/jammy/InRelease  Temporary failure resolving 'archive.ubuntu.com'" >&2
-      exit 100
+      exit ${updateExit}
     fi
     exit 0
     ;;
 esac
-if [ ! -f "${updates}" ] || [ "$(cat "${updates}")" -le 4 ]; then
+if [ ! -f "${updates}" ] || [ "$(cat "${updates}")" -le ${failingUpdates} ]; then
   ${STALE_INDEX_404}
 fi
 echo "Setting up libtiff5 ..."
 exit 0
 `,
-      { cmdName: 'apt-get' },
-    );
+    { cmdName: 'apt-get' },
+  );
+}
 
+const INSTALL_ARGS = '-o Acquire::Retries=3 install -y libtiff5';
+const UPDATE_ARGS = '-o Acquire::Retries=3 update -qq';
+
+test(
+  'retry-fetch.sh stops with the refresh error when refreshing the apt indexes fails twice',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const { argsLog, fakeCmd } = makeRefreshFixture(t, 99, 42);
+    const res = spawnSync('sh', [SH_SCRIPT, '--delays', '0,0,0', '--', fakeCmd, 'install', '-y', 'libtiff5'], {
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 42, res.stderr);
+    assert.match(res.stderr, /Temporary failure resolving/, 'the failed refresh prints its log');
+    assert.match(res.stderr, /refreshing the apt package indexes failed; not trying the install again/);
+    const loggedArgs = fs.readFileSync(argsLog, 'utf8').trim().split('\n');
+    assert.deepEqual(loggedArgs, [INSTALL_ARGS, UPDATE_ARGS, UPDATE_ARGS]);
+  },
+);
+
+test(
+  'retry-fetch.sh goes on after a refresh that succeeds on its second try',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const { argsLog, fakeCmd } = makeRefreshFixture(t, 1, 100);
     const res = spawnSync('sh', [SH_SCRIPT, '--delays', '0,0,0', '--', fakeCmd, 'install', '-y', 'libtiff5'], {
       encoding: 'utf8',
     });
     assert.equal(res.status, 0, res.stderr);
-    assert.match(res.stderr, /Temporary failure resolving/, 'the failed refresh prints its log');
-    assert.match(res.stderr, /refreshing the apt package indexes failed/);
     const loggedArgs = fs.readFileSync(argsLog, 'utf8').trim().split('\n');
-    const install = '-o Acquire::Retries=3 install -y libtiff5';
-    const update = '-o Acquire::Retries=3 update -qq';
-    assert.deepEqual(loggedArgs, [install, update, update, update, update, install, update, install]);
+    assert.deepEqual(loggedArgs, [INSTALL_ARGS, UPDATE_ARGS, UPDATE_ARGS, INSTALL_ARGS]);
+  },
+);
+
+test(
+  'retry-fetch.sh retries .NET wording for 5xx answers, also next to a refusal',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const cases = [
+      'echo "The remote server returned an error: (500) Internal Server Error." >&2; exit 1',
+      'echo "The remote server returned an error: (503) Server Unavailable." >&2; echo "The package was not found with the source(s) listed." >&2; exit 1',
+    ];
+    for (const failure of cases) {
+      const { counterFile, fakeCmd } = makeShFixture(
+        t,
+        `if [ "$count" -eq 1 ]; then ${failure}; fi
+echo ok`,
+      );
+      const res = spawnSync('sh', [SH_SCRIPT, '--delays', '0,0,0', '--', fakeCmd], { encoding: 'utf8' });
+      assert.equal(res.status, 0, `${failure}: ${res.stderr}`);
+      assert.equal(readCount(counterFile), 2, failure);
+    }
+  },
+);
+
+test(
+  'retry-fetch.sh fails at once on an HttpClient 404 and a missing Release file',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const cases = [
+      {
+        name: 'HttpClient 404',
+        body: `echo "Response status code does not indicate success: 404 (Not Found)." >&2
+echo "Failed to download file." >&2
+exit 1`,
+      },
+      {
+        name: 'missing Release file',
+        cmdName: 'apt-get',
+        args: ['update'],
+        body: `echo "Err:5 http://archive.example.net/ubuntu gone Release" >&2
+echo "  404  Not Found [IP: 192.0.2.30 80]" >&2
+echo "E: The repository 'http://archive.example.net/ubuntu gone Release' does not have a Release file." >&2
+exit 100`,
+      },
+    ];
+    for (const c of cases) {
+      const { counterFile, fakeCmd } = makeShFixture(t, c.body, c.cmdName ? { cmdName: c.cmdName } : undefined);
+      const res = spawnSync('sh', [SH_SCRIPT, '--delays', '0,0,0', '--', fakeCmd, ...(c.args ?? [])], {
+        encoding: 'utf8',
+      });
+      assert.notEqual(res.status, 0, c.name);
+      assert.equal(readCount(counterFile), 1, `${c.name}: should not retry`);
+      assert.match(res.stderr, /not retrying/, c.name);
+    }
+  },
+);
+
+test(
+  'retry-fetch.sh retries an apt-get update 404 on a by-hash index file (mirror mid-sync)',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const { counterFile, fakeCmd } = makeShFixture(
+      t,
+      `if [ "$count" -eq 1 ]; then
+  echo "E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/jammy-updates/main/binary-amd64/by-hash/SHA256/0123abcd  404  Not Found [IP: 192.0.2.40 80]" >&2
+  echo "E: Some index files failed to download. They have been ignored, or old ones used instead." >&2
+  exit 100
+fi
+exit 0
+`,
+      { cmdName: 'apt-get' },
+    );
+    const res = spawnSync('sh', [SH_SCRIPT, '--delays', '0,0,0', '--', fakeCmd, 'update', '-qq'], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readCount(counterFile), 2);
   },
 );
 
