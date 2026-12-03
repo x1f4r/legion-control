@@ -138,9 +138,10 @@ use super::thumb_probe::{
 };
 use super::thumb_worker::{
     AudioCoverWorkerOutcome, PictureWorkerOutcome, WorkerOutcome, compute_worker_limits,
-    dev_unsandboxed_reply_details, effective_decode_timeout, heap_cap_from_estimate,
-    is_sandbox_unavailable_error, minimal_system_env, run_audio_cover_worker, run_picture_worker,
-    run_thumb_worker, worker_baseline_rss_bytes, worker_enabled,
+    decode_timeout_error, dev_unsandboxed_reply_details, effective_decode_timeout,
+    heap_cap_from_estimate, is_sandbox_unavailable_error, minimal_system_env,
+    run_audio_cover_worker, run_picture_worker, run_thumb_worker, worker_baseline_rss_bytes,
+    worker_enabled,
 };
 use super::{
     cancelled_error, check_fs_path, check_regular_file, map_io_error, open_regular_file, platform,
@@ -1042,7 +1043,14 @@ async fn thumb_audio(
 
     if worker_enabled() {
         let mut requested_heap_cap = AUDIO_COVER_INITIAL_HEAP_CAP_BYTES;
+        let mut time = DecodeTimeBudget::new(decode_timeout);
         for attempt in 0..2u8 {
+            let Some(time_left) = time.left() else {
+                return Ok(ThumbOutcome::Error(decode_timeout_error(
+                    &resolved,
+                    decode_timeout,
+                )));
+            };
             let allow_needs_cap = attempt == 0;
             let budget = machine_in_flight_image_budget();
             let baseline = worker_baseline_rss_bytes();
@@ -1087,6 +1095,7 @@ async fn thumb_audio(
                 }
             };
 
+            let started = Instant::now();
             let worker_res = run_audio_cover_worker(
                 &resolved,
                 worker_file,
@@ -1097,10 +1106,11 @@ async fn thumb_audio(
                 allow_needs_cap,
                 rss_limit_bytes,
                 baseline_rss_bytes,
-                decode_timeout,
+                time_left,
                 cancel.clone(),
             )
             .await;
+            time.spend(started.elapsed());
             drop(permit);
 
             let worker_outcome = match worker_res {
@@ -1213,7 +1223,9 @@ async fn thumb_audio(
                     if cpu_busy {
                         timeout_backoff().record_timeout(&bad_key);
                     }
-                    return Ok(ThumbOutcome::Error(error));
+                    return Ok(ThumbOutcome::Error(
+                        time.timed_out(error, &resolved, attempt),
+                    ));
                 }
                 AudioCoverWorkerOutcome::MemoryLimitExceeded { error } => {
                     record_bad_thumb(cache, &resolved, file, open_stamp, bad_key, &error).await;
@@ -1824,7 +1836,14 @@ async fn thumb_container_picture(
 
     if worker_enabled() {
         let mut requested_heap_cap = PICTURE_INITIAL_HEAP_CAP_BYTES;
+        let mut time = DecodeTimeBudget::new(decode_timeout);
         for attempt in 0..2u8 {
+            let Some(time_left) = time.left() else {
+                return Ok(ThumbOutcome::Error(decode_timeout_error(
+                    &resolved,
+                    decode_timeout,
+                )));
+            };
             let (heap_cap_bytes, rss_limit_bytes, baseline_rss_bytes) = compute_worker_limits(
                 requested_heap_cap,
                 machine_in_flight_image_budget(),
@@ -1842,6 +1861,7 @@ async fn thumb_container_picture(
                 Ok(cloned) => cloned,
                 Err(err) => return Ok(ThumbOutcome::Error(map_io_error("read", &resolved, err))),
             };
+            let started = Instant::now();
             let worker_res = run_picture_worker(
                 &resolved,
                 worker_file,
@@ -1852,10 +1872,11 @@ async fn thumb_container_picture(
                 attempt == 0,
                 rss_limit_bytes,
                 baseline_rss_bytes,
-                decode_timeout,
+                time_left,
                 cancel.clone(),
             )
             .await;
+            time.spend(started.elapsed());
             drop(permit);
 
             let outcome = match worker_res {
@@ -1898,7 +1919,9 @@ async fn thumb_container_picture(
                     if cpu_busy {
                         timeout_backoff().record_timeout(&bad_key);
                     }
-                    return Ok(ThumbOutcome::Error(error));
+                    return Ok(ThumbOutcome::Error(
+                        time.timed_out(error, &resolved, attempt),
+                    ));
                 }
                 PictureWorkerOutcome::MemoryLimitExceeded { error } => {
                     record_bad_thumb(cache, &resolved, file, open_stamp, bad_key, &error).await;
@@ -3876,6 +3899,39 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or(text).trim()
 }
 
+/// One decode's time limit, shared by the first worker launch and a relaunch under a larger heap
+/// cap, so asking for more memory never buys more time.
+#[derive(Clone, Copy, Debug)]
+struct DecodeTimeBudget {
+    limit: Duration,
+    left: Duration,
+}
+
+impl DecodeTimeBudget {
+    fn new(limit: Duration) -> Self {
+        Self { limit, left: limit }
+    }
+
+    /// What the next launch may run for, or `None` once the limit is spent.
+    fn left(self) -> Option<Duration> {
+        (!self.left.is_zero()).then_some(self.left)
+    }
+
+    fn spend(&mut self, elapsed: Duration) {
+        self.left = self.left.saturating_sub(elapsed);
+    }
+
+    /// The timeout error to report: a relaunch ran on what the first launch left, so its own
+    /// error would name a shorter limit than the one the decode had.
+    fn timed_out(self, error: ErrorBody, path: &Path, attempt: u8) -> ErrorBody {
+        if attempt == 0 {
+            error
+        } else {
+            decode_timeout_error(path, self.limit)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4466,6 +4522,39 @@ mod tests {
         let out_gray = resize_for_thumb(&DynamicImage::ImageLuma8(gray), 150, ThumbFit::Contain);
         assert_eq!((out_gray.width(), out_gray.height()), (150, 75));
         assert_eq!(out_gray.to_luma8().get_pixel(10, 10).0, [177]);
+    }
+
+    #[test]
+    fn a_heap_cap_relaunch_runs_on_the_time_the_first_launch_left() {
+        let mut time = DecodeTimeBudget::new(Duration::from_secs(10));
+        assert_eq!(time.left(), Some(Duration::from_secs(10)));
+        time.spend(Duration::from_millis(7_500));
+        assert_eq!(time.left(), Some(Duration::from_millis(2_500)));
+        time.spend(Duration::from_secs(3));
+        assert_eq!(
+            time.left(),
+            None,
+            "a spent limit must not launch the worker again"
+        );
+    }
+
+    #[test]
+    fn a_relaunch_that_times_out_names_the_whole_limit() {
+        let path = Path::new("/home/me/big.png");
+        let mut time = DecodeTimeBudget::new(Duration::from_secs(10));
+        time.spend(Duration::from_secs(6));
+        let shorter = decode_timeout_error(path, Duration::from_secs(4));
+        assert_eq!(
+            time.timed_out(shorter.clone(), path, 0).message,
+            shorter.message
+        );
+        let reported = time.timed_out(shorter, path, 1);
+        assert_eq!(reported.code, ErrorCode::Timeout);
+        assert!(
+            reported.message.contains("10-second"),
+            "{}",
+            reported.message
+        );
     }
 
     fn crc32_ieee(bytes: &[u8]) -> u32 {

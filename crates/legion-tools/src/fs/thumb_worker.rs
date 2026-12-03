@@ -494,6 +494,19 @@ pub fn set_thumb_timeout_cpu_busy_for_test(forced: Option<bool>) {
     TEST_FORCE_TIMEOUT_CPU_BUSY.store(val, Ordering::Release);
 }
 
+/// The error for a worker decode that ran past its time limit of `limit`.
+pub(crate) fn decode_timeout_error(display_path: &Path, limit: Duration) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Timeout,
+        format!(
+            "Decoding a thumbnail for {} exceeded the {}-second time limit.",
+            display_path.display(),
+            limit.as_secs().max(1)
+        ),
+    )
+    .with_hint("The image may be malformed or too expensive to decode quickly.")
+}
+
 pub(crate) fn effective_decode_timeout(default: Duration) -> Duration {
     match TEST_DECODE_TIMEOUT_MS.load(Ordering::Acquire) {
         0 => default,
@@ -2025,17 +2038,8 @@ fn classify_worker_output(
                 .cpu_time
                 .is_some_and(|cpu| cpu.mul_f32(2.0) >= timeout),
         };
-        let err = ErrorBody::new(
-            ErrorCode::Timeout,
-            format!(
-                "Decoding a thumbnail for {} exceeded the {}-second time limit.",
-                display_path.display(),
-                timeout.as_secs().max(1)
-            ),
-        )
-        .with_hint("The image may be malformed or too expensive to decode quickly.");
         return Ok(WorkerOutcome::TimedOut {
-            error: err,
+            error: decode_timeout_error(display_path, timeout),
             cpu_busy,
         });
     }
