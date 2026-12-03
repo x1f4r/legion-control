@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use legion_core::config::{ConfigStore, NodeFile};
@@ -253,7 +254,7 @@ pub(crate) fn serve_tunnel<R: Read + Send + 'static, W: Write>(
     mut input: BufReader<R>,
     mut output: BufWriter<W>,
 ) -> Result<(), ErrorBody> {
-    let config = ConfigStore::new(host.paths().config_dir());
+    let config = Arc::new(ConfigStore::new(host.paths().config_dir()));
     let principal = match authorise_tunnel_target(
         host,
         &config,
@@ -299,6 +300,7 @@ pub(crate) fn serve_tunnel<R: Read + Send + 'static, W: Write>(
 
     let auth_check = RelayAuthCheck::new(
         host,
+        Arc::clone(&config),
         pinned,
         as_principal.as_deref(),
         options,
@@ -1043,10 +1045,11 @@ mod tests {
                 });
 
                 let host = make_host(dir.path(), "studio", port, &["127.0.0.2"]);
-                let config = ConfigStore::new(host.paths().config_dir());
+                let config = Arc::new(ConfigStore::new(host.paths().config_dir()));
                 let options = StreamServeOptions::default();
                 let auth_check = RelayAuthCheck::new(
                     &host,
+                    Arc::clone(&config),
                     None,
                     Some("minimal"),
                     &options,
