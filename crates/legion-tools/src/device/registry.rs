@@ -4774,7 +4774,7 @@ updated_on = \"pi\"
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path().join("legion"));
         std::fs::create_dir_all(paths.config_dir()).unwrap();
-        let pixel_id = sample_id(1);
+        let handset_id = sample_id(1);
         std::fs::write(
             paths.config_file("policy.toml"),
             format!(
@@ -4790,7 +4790,7 @@ allow = [\"effect:read\", \"effect:write\"]
 # Stale leftover owner entry owned by device:handset's pairing id must be downgraded when syncing an observer device!
 [principals.\"device:handset\"]
 role = \"owner\"
-device = \"{pixel_id}\"
+device = \"{handset_id}\"
 
 # Custom non-device principal must never be touched by device reconciliation.
 [principals.phone]
