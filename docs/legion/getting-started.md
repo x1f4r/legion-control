@@ -74,6 +74,21 @@ Three `PKGBUILD` files live in `packaging/arch/`:
   SHA-256 digest during `prepare()`)
 - `packaging/arch/legion-app/PKGBUILD` (`legion-app` — desktop app built from source)
 
+Building needs `base-devel` and a Rust toolchain. With `rustup`, run `rustup toolchain install`
+once inside the checkout to get the version pinned in `rust-toolchain.toml`:
+
+```sh
+sudo pacman -S --needed base-devel rustup
+rustup toolchain install
+```
+
+`makepkg -si` installs the remaining dependencies itself. `build-local.sh` runs `makepkg --nodeps`,
+so install the desktop app's dependencies first if you build `legion-app` with it:
+
+```sh
+sudo pacman -S --needed cairo dbus gdk-pixbuf2 glib2 gtk3 hicolor-icon-theme libsoup3 webkit2gtk-4.1
+```
+
 From a checkout:
 
 ```sh

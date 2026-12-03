@@ -101,7 +101,17 @@ For the prebuilt binary node variant or desktop app, run the same command inside
 
 ### Build from a local checkout (before a release tag exists)
 
-Run `packaging/arch/build-local.sh` as a non-root user on Arch:
+Run `packaging/arch/build-local.sh` as a non-root user on Arch. It runs `makepkg --nodeps`, so
+install what the build needs first: `base-devel`, a Rust toolchain (`rustup`, then
+`rustup toolchain install` inside the checkout), and for `app` the `depends` of
+`packaging/arch/legion-app/PKGBUILD`:
+
+```sh
+sudo pacman -S --needed base-devel rustup
+rustup toolchain install
+# Only for the desktop app package:
+sudo pacman -S --needed cairo dbus gdk-pixbuf2 glib2 gtk3 hicolor-icon-theme libsoup3 webkit2gtk-4.1
+```
 
 ```sh
 # Build the source node package from this working tree
