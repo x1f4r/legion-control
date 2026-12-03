@@ -88,13 +88,17 @@ pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec
     let ssh_path = find_program_on_env_path("ssh");
     checks.push(check_ssh_on_path(ssh_path.as_deref()));
 
+    let mut decoding_available = true;
     if crate::fs::worker_enabled() {
         let sandbox_report = crate::fs::probe_worker_sandbox(ctx.cancel_token().clone()).await;
-        checks.push(check_worker_sandbox(
-            &sandbox_report,
-            dev_unsandboxed_override_active(),
-        ));
+        let dev_override = dev_unsandboxed_override_active();
+        decoding_available = sandbox_report.available || dev_override;
+        checks.push(check_worker_sandbox(&sandbox_report, dev_override));
     }
+    checks.push(check_picture_previews(
+        decoding_available,
+        crate::fs::resolve_ffmpeg_path().as_deref(),
+    ));
 
     if let Some(pending) = crate::power::pending::pending(ctx.paths(), ctx.boot_id().as_deref()) {
         checks.push(check_pending_power(&pending));
@@ -253,6 +257,41 @@ pub fn check_worker_sandbox(report: &SandboxReport, dev_override: bool) -> Check
             "Run Legion on a kernel/OS that permits unprivileged sandboxing (Linux seccomp-BPF, macOS Seatbelt, or Windows AppContainer/Job Objects)."
                 .to_owned(),
         ),
+    }
+}
+
+/// Says which files `fs.thumb` can preview on this machine and which stay a generic icon, and
+/// why. Every picture decoder is built in, so only the decode sandbox and `ffmpeg` (for video
+/// posters) change the answer from one machine to the next.
+pub fn check_picture_previews(decoding_available: bool, ffmpeg: Option<&Path>) -> Check {
+    const NAME: &str = "picture previews";
+    const BUILT_IN: &str = "JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF, SRW and other TIFF-based raws) through the JPEG preview the camera embeds";
+    const ICON_ONLY: &str = "AVIF, JPEG XL, PSD and the less common image types, MRW and X3F raws, and raws without an embedded preview show an icon";
+    if !decoding_available {
+        return Check {
+            name: NAME.to_owned(),
+            ok: true,
+            warning: true,
+            detail: "Files show generic icons: fs.thumb decodes nothing while the decode worker sandbox is unavailable.".to_owned(),
+            hint: Some("Fix the decode worker sandbox check above to turn previews on.".to_owned()),
+        };
+    }
+    let (video, hint) = match ffmpeg {
+        Some(path) => (
+            format!("video posters use ffmpeg at {}", path.display()),
+            None,
+        ),
+        None => (
+            "videos show an icon because ffmpeg is not on PATH".to_owned(),
+            Some("Install ffmpeg and put it on PATH to show video posters.".to_owned()),
+        ),
+    };
+    Check {
+        name: NAME.to_owned(),
+        ok: true,
+        warning: false,
+        detail: format!("Previews {BUILT_IN}, with built-in decoders; {video}. {ICON_ONLY}."),
+        hint,
     }
 }
 
@@ -1372,6 +1411,32 @@ mod tests {
 
         let missing = check_ssh_on_path(None);
         assert!(missing.ok && missing.warning && missing.hint.is_some());
+    }
+
+    #[test]
+    fn picture_previews_check_names_formats_ffmpeg_and_the_sandbox() {
+        let full = check_picture_previews(true, Some(Path::new("/usr/bin/ffmpeg")));
+        assert!(full.ok && !full.warning && full.hint.is_none());
+        for format in [
+            "HEIC/HEIF",
+            "TIFF",
+            "DNG",
+            "CR3",
+            "RAF",
+            "/usr/bin/ffmpeg",
+            "AVIF",
+        ] {
+            assert!(full.detail.contains(format), "{format}: {}", full.detail);
+        }
+
+        let no_ffmpeg = check_picture_previews(true, None);
+        assert!(no_ffmpeg.ok && !no_ffmpeg.warning);
+        assert!(no_ffmpeg.detail.contains("ffmpeg is not on PATH"));
+        assert!(no_ffmpeg.hint.is_some_and(|h| h.contains("ffmpeg")));
+
+        let no_sandbox = check_picture_previews(false, Some(Path::new("/usr/bin/ffmpeg")));
+        assert!(no_sandbox.ok && no_sandbox.warning);
+        assert!(no_sandbox.detail.contains("generic icons"));
     }
 
     #[test]

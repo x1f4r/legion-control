@@ -22,6 +22,7 @@ mod thumb_worker;
 mod write;
 
 pub use tags::set_audio_tags_heap_cap_for_test;
+pub(crate) use thumb::resolve_ffmpeg_path;
 pub use thumb_worker::{
     THUMB_WORKER_MODE, enable_thumb_worker_self, enter_worker_sandbox_for_test,
     measured_worker_baseline_bytes_for_test, peak_worker_rss_for_test,

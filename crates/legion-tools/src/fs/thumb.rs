@@ -3139,7 +3139,8 @@ fn parse_mov_tkhd_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Resolves `ffmpeg`'s absolute path from the current `PATH` before clearing the child environment.
-fn resolve_ffmpeg_path() -> Option<PathBuf> {
+/// Finds `ffmpeg` on `PATH`, which video posters need.
+pub(crate) fn resolve_ffmpeg_path() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
     let names = ["ffmpeg.exe", "ffmpeg.cmd", "ffmpeg.bat", "ffmpeg"];
