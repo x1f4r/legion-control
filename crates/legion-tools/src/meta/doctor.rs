@@ -261,24 +261,20 @@ pub fn check_worker_sandbox(report: &SandboxReport, dev_override: bool) -> Check
 }
 
 /// Says which files `fs.thumb` can preview on this machine and which stay a generic icon, and
-/// why. Every picture decoder is built in, so only the decode sandbox and `ffmpeg` (for video
-/// posters) change the answer from one machine to the next.
+/// why. Every picture decoder is built in and runs in the sandboxed decode worker, so only that
+/// sandbox and `ffmpeg` change the answer from one machine to the next. Video posters never go
+/// through the decode worker: `ffmpeg` runs as its own process under its own sandbox, so the
+/// check says so rather than implying the worker's heap cap covers videos.
 pub fn check_picture_previews(decoding_available: bool, ffmpeg: Option<&Path>) -> Check {
     const NAME: &str = "picture previews";
     const BUILT_IN: &str = "JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF, SRW and other TIFF-based raws) through the JPEG preview the camera embeds";
     const ICON_ONLY: &str = "AVIF, JPEG XL, PSD and the less common image types, MRW and X3F raws, and raws without an embedded preview show an icon";
-    if !decoding_available {
-        return Check {
-            name: NAME.to_owned(),
-            ok: true,
-            warning: true,
-            detail: "Files show generic icons: fs.thumb decodes nothing while the decode worker sandbox is unavailable.".to_owned(),
-            hint: Some("Fix the decode worker sandbox check above to turn previews on.".to_owned()),
-        };
-    }
     let (video, hint) = match ffmpeg {
         Some(path) => (
-            format!("video posters use ffmpeg at {}", path.display()),
+            format!(
+                "video posters use ffmpeg at {}, which runs outside the decode worker in its own sandbox",
+                path.display()
+            ),
             None,
         ),
         None => (
@@ -286,6 +282,17 @@ pub fn check_picture_previews(decoding_available: bool, ffmpeg: Option<&Path>) -
             Some("Install ffmpeg and put it on PATH to show video posters.".to_owned()),
         ),
     };
+    if !decoding_available {
+        return Check {
+            name: NAME.to_owned(),
+            ok: true,
+            warning: true,
+            detail: format!(
+                "Pictures and audio covers show generic icons: fs.thumb decodes none while the decode worker sandbox is unavailable; {video}."
+            ),
+            hint: Some("Fix the decode worker sandbox check above to turn previews on.".to_owned()),
+        };
+    }
     Check {
         name: NAME.to_owned(),
         ok: true,
@@ -1434,9 +1441,21 @@ mod tests {
         assert!(no_ffmpeg.detail.contains("ffmpeg is not on PATH"));
         assert!(no_ffmpeg.hint.is_some_and(|h| h.contains("ffmpeg")));
 
+        assert!(
+            full.detail
+                .contains("ffmpeg at /usr/bin/ffmpeg, which runs outside the decode worker"),
+            "{}",
+            full.detail
+        );
+
         let no_sandbox = check_picture_previews(false, Some(Path::new("/usr/bin/ffmpeg")));
         assert!(no_sandbox.ok && no_sandbox.warning);
         assert!(no_sandbox.detail.contains("generic icons"));
+        assert!(
+            no_sandbox.detail.contains("outside the decode worker"),
+            "videos do not depend on the decode worker: {}",
+            no_sandbox.detail
+        );
     }
 
     #[test]
