@@ -403,6 +403,189 @@ exit 100
 );
 
 test(
+  'retry-fetch.sh fails at once on packaging failures that mention gnutls or a broken pipe',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const cases = [
+      {
+        name: 'dpkg-deb error in an install that pulls libgnutls30',
+        body: `echo "Get:1 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 libgnutls30 amd64 3.7.3-4ubuntu1.5 [962 kB]"
+echo "Unpacking libgnutls30:amd64 (3.7.3-4ubuntu1.5) ..." >&2
+echo "dpkg-deb: error: paste subprocess was killed by signal (Broken pipe)" >&2
+exit 100`,
+      },
+      {
+        name: 'unknown failure after setting up libgnutls30',
+        body: `echo "Setting up libgnutls30:amd64 (3.7.3-4ubuntu1.5) ..."
+echo "E: Problem executing scripts DPkg::Post-Invoke" >&2
+exit 100`,
+      },
+      {
+        name: 'local broken pipe from a decompressor',
+        body: `echo "xz: (stdout): write error: Broken pipe" >&2
+echo "E: extraction failed" >&2
+exit 2`,
+      },
+      {
+        name: 'apt conflicting dependencies',
+        body: `echo "Some packages could not be installed." >&2
+echo " legion : Conflicts: legion-old but 1.0 is to be installed" >&2
+echo "E: Error, pkgProblemResolver::Resolve generated breaks, this may be caused by held packages." >&2
+echo "E: Unable to satisfy dependencies. Reached two conflicting dependencies" >&2
+exit 100`,
+      },
+    ];
+    for (const c of cases) {
+      const { counterFile, fakeCmd } = makeShFixture(t, c.body);
+      const res = spawnSync('sh', [SH_SCRIPT, '--delays', '0,0,0', '--', fakeCmd], { encoding: 'utf8' });
+      assert.notEqual(res.status, 0, `${c.name}: should fail`);
+      assert.equal(readCount(counterFile), 1, `${c.name}: should not retry`);
+      assert.match(res.stderr, /not retrying/, `${c.name}`);
+    }
+  },
+);
+
+test(
+  'retry-fetch.sh still retries GnuTLS and broken-pipe transport errors',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const cases = [
+      'echo "GnuTLS recv error (-110): The TLS connection was non-properly terminated." >&2; exit 100',
+      'echo "curl: (55) Send failure: Broken pipe" >&2; exit 55',
+    ];
+    for (const failure of cases) {
+      const { counterFile, fakeCmd } = makeShFixture(
+        t,
+        `if [ "$count" -eq 1 ]; then ${failure}; fi
+echo ok`,
+      );
+      const res = spawnSync('sh', [SH_SCRIPT, '--delays', '0,0,0', '--', fakeCmd], { encoding: 'utf8' });
+      assert.equal(res.status, 0, `${failure}: ${res.stderr}`);
+      assert.equal(readCount(counterFile), 2, failure);
+    }
+  },
+);
+
+test(
+  'retry-fetch.sh fails at once on permanent 401, 403 and 404 answers',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const cases = [
+      {
+        name: 'cargo 404',
+        body: `echo "error: failed to download from \\\`https://static.crates.io/crates/nope/9.9.9/download\\\`" >&2
+echo "" >&2
+echo "Caused by:" >&2
+echo "  failed to get successful HTTP response from \\\`https://static.crates.io/crates/nope/9.9.9/download\\\` (192.0.2.20), got 404" >&2
+exit 101`,
+        expectedExit: 101,
+      },
+      {
+        name: 'rustup 404',
+        body: `echo "error: could not download file from 'https://static.rust-lang.org/dist/channel-rust-9.99.toml.sha256' to '/home/me/.rustup/tmp/x_file'" >&2
+echo "error: caused by: http request returned an unsuccessful status code: 404" >&2
+exit 1`,
+        expectedExit: 1,
+      },
+      {
+        name: 'apt 403',
+        cmdName: 'apt-get',
+        args: ['install', '-y', 'legion'],
+        body: `echo "Err:1 https://packages.example.net/apt stable/main amd64 legion amd64 0.1.0-1" >&2
+echo "  403  Forbidden [IP: 192.0.2.30 443]" >&2
+echo "E: Failed to fetch https://packages.example.net/apt/pool/main/l/legion/legion_0.1.0-1_amd64.deb  403  Forbidden [IP: 192.0.2.30 443]" >&2
+echo "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?" >&2
+exit 100`,
+        expectedExit: 100,
+      },
+      {
+        name: 'apt-get update 404 (no stale-index retry outside install)',
+        cmdName: 'apt-get',
+        args: ['update'],
+        body: `echo "E: Failed to fetch http://archive.example.net/ubuntu/dists/gone/InRelease  404  Not Found [IP: 192.0.2.30 80]" >&2
+exit 100`,
+        expectedExit: 100,
+      },
+    ];
+    for (const c of cases) {
+      const { counterFile, fakeCmd } = makeShFixture(t, c.body, c.cmdName ? { cmdName: c.cmdName } : undefined);
+      const res = spawnSync('sh', [SH_SCRIPT, '--delays', '0,0,0', '--', fakeCmd, ...(c.args ?? [])], {
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, c.expectedExit, `${c.name}: ${res.stderr}`);
+      assert.equal(readCount(counterFile), 1, `${c.name}: should not retry`);
+      assert.match(res.stderr, /not a transient fetch error; not retrying/, c.name);
+      assert.doesNotMatch(res.stderr, /stale/, c.name);
+    }
+  },
+);
+
+test(
+  'retry-fetch.sh retries a refusal when the same output shows a server or network error',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const cases = [
+      'echo "failed to get successful HTTP response from \\`https://index.crates.io/config.json\\`, got 503" >&2; exit 101',
+      `echo "E: Failed to fetch https://packages.example.net/apt/pool/x.deb  403  Forbidden" >&2; echo "E: Failed to fetch https://packages.example.net/apt/pool/y.deb  Connection timed out [IP: 192.0.2.30 443]" >&2; exit 100`,
+    ];
+    for (const failure of cases) {
+      const { counterFile, fakeCmd } = makeShFixture(
+        t,
+        `if [ "$count" -eq 1 ]; then ${failure}; fi
+echo ok`,
+      );
+      const res = spawnSync('sh', [SH_SCRIPT, '--delays', '0,0,0', '--', fakeCmd], { encoding: 'utf8' });
+      assert.equal(res.status, 0, `${failure}: ${res.stderr}`);
+      assert.equal(readCount(counterFile), 2, failure);
+    }
+  },
+);
+
+test(
+  'retry-fetch.sh keeps the single 404 retry when refreshing the apt indexes fails',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const updates = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'retry-fetch-updates-')), 'n');
+    t.after(() => fs.rmSync(path.dirname(updates), { recursive: true, force: true }));
+    const { argsLog, fakeCmd } = makeShFixture(
+      t,
+      `case "$*" in
+  *" update "*)
+    n=0
+    if [ -f "${updates}" ]; then n="$(cat "${updates}")"; fi
+    n=$((n + 1))
+    printf '%s\\n' "$n" > "${updates}"
+    # The first refresh fails on every one of its attempts.
+    if [ "$n" -le 4 ]; then
+      echo "W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/jammy/InRelease  Temporary failure resolving 'archive.ubuntu.com'" >&2
+      exit 100
+    fi
+    exit 0
+    ;;
+esac
+if [ ! -f "${updates}" ] || [ "$(cat "${updates}")" -le 4 ]; then
+  ${STALE_INDEX_404}
+fi
+echo "Setting up libtiff5 ..."
+exit 0
+`,
+      { cmdName: 'apt-get' },
+    );
+
+    const res = spawnSync('sh', [SH_SCRIPT, '--delays', '0,0,0', '--', fakeCmd, 'install', '-y', 'libtiff5'], {
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stderr, /Temporary failure resolving/, 'the failed refresh prints its log');
+    assert.match(res.stderr, /refreshing the apt package indexes failed/);
+    const loggedArgs = fs.readFileSync(argsLog, 'utf8').trim().split('\n');
+    const install = '-o Acquire::Retries=3 install -y libtiff5';
+    const update = '-o Acquire::Retries=3 update -qq';
+    assert.deepEqual(loggedArgs, [install, update, update, update, update, install, update, install]);
+  },
+);
+
+test(
   'retry-fetch.sh --quiet hides output on success and dumps it to stderr on failure',
   { skip: process.platform === 'win32' },
   (t) => {

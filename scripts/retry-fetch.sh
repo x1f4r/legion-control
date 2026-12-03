@@ -29,6 +29,8 @@ EOF
   exit 2
 }
 
+# This script's own path, for refreshing apt indexes through it.
+self="$0"
 attempts=4
 delays_csv="10,30,60"
 quiet=0
@@ -217,55 +219,45 @@ delay_for_retry() {
   printf '%s\n' "$last"
 }
 
-is_non_fetch_failure() {
-  file="$1"
+# The output is matched line by line, case-insensitively, in four classes
+# checked in this order:
+#
+# 1. A failure that is not about the network (dpkg, dependencies, compiler,
+#    lockfile): never retried, whatever else the output says.
+# 2. A network, DNS, TLS or server-side (429, 5xx, mirror sync) error: retried,
+#    even when the output also holds a refusal, since one may cause the other.
+# 3. A refusal from a server that answered (401, 403, 404, no such package):
+#    not retried. An apt install 404 is handled before this as a stale index.
+# 4. A download that failed without a reason from 2 or 3: retried.
+
+is_hard_failure() {
   grep -Eqi \
     -e 'dpkg: error processing' \
     -e 'sub-process /usr/bin/dpkg returned an error code' \
+    -e 'dpkg-deb: error:' \
     -e 'the following packages have unmet dependencies' \
     -e 'unable to correct problems, you have held broken packages' \
-    -e 'unable to locate package' \
-    -e 'has no installation candidate' \
+    -e 'conflicting dependencies' \
     -e 'could not satisfy dependencies' \
     -e 'exists in filesystem' \
     -e 'failed to commit transaction \(conflicting files\)' \
-    -e 'error: target not found:' \
     -e 'error: could not compile' \
     -e '^error\[E[0-9]+\]:' \
     -e 'npm (err!|error) code EUSAGE' \
     -e 'can only install packages when your package\.json and package-lock\.json' \
-    -e 'failed to find package' \
-    -e 'no available formula' \
     -e 'command line option .* is not understood' \
-    "$file"
+    "$1"
 }
 
-is_retryable_fetch_error() {
-  file="$1"
-  if is_non_fetch_failure "$file"; then
-    return 1
-  fi
+is_transient_failure() {
   grep -Eqi \
-    -e 'some index files failed to download' \
-    -e 'failed to fetch' \
-    -e 'unable to fetch some archives' \
     -e 'hash sum mismatch' \
     -e 'file has unexpected size' \
     -e 'mirror sync in progress' \
     -e 'writing more data than expected' \
     -e "clearsigned file isn't valid" \
     -e 'release file for .* is not valid yet' \
-    -e 'failed retrieving file' \
-    -e 'failed to synchronize' \
-    -e 'failed to retrieve some files' \
-    -e 'failed to download' \
-    -e 'download failed' \
-    -e 'error downloading' \
-    -e 'download of .* failed' \
-    -e 'could not download' \
-    -e 'error sending request' \
     -e 'spurious network error' \
-    -e 'fetch failed' \
     -e 'temporary failure resolving' \
     -e 'temporary failure in name resolution' \
     -e 'could not resolve' \
@@ -275,10 +267,7 @@ is_retryable_fetch_error() {
     -e 'dns error' \
     -e 'could not connect' \
     -e 'unable to connect' \
-    -e 'connection timed out' \
-    -e 'connect timed out' \
-    -e 'read timed out' \
-    -e 'operation timed out' \
+    -e 'could not handshake' \
     -e 'timed out' \
     -e 'connection reset' \
     -e 'connection refused' \
@@ -290,7 +279,7 @@ is_retryable_fetch_error() {
     -e 'premature close' \
     -e 'socket hang up' \
     -e 'empty reply from server' \
-    -e 'broken pipe' \
+    -e '(send failure|connection|socket)[^.]*broken pipe' \
     -e 'network is unreachable' \
     -e 'no route to host' \
     -e 'operation too slow' \
@@ -299,13 +288,67 @@ is_retryable_fetch_error() {
     -e 'undetermined error' \
     -e '(ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ESOCKETTIMEDOUT|ERR_SOCKET_TIMEOUT|EHOSTUNREACH|ENETUNREACH)' \
     -e '(sockettimeoutexception|connectexception|unknownhostexception|sslhandshakeexception|sslexception)' \
-    -e '(ssl|tls).*(reset|eof|timeout|timed out|connect|handshake|wrong version|unexpected)' \
-    -e 'gnutls' \
-    -e '(http(/[0-9.]+)?|status( code)?|returned error:?|response code:?|server returned)[[:space:]]*(429|500|502|503|504)([^0-9]|$)' \
+    -e '(^|[^[:alnum:]])(ssl|tls)[^[:alnum:]].*(reset|eof|timeout|connect|handshake|wrong version|unexpected)' \
+    -e 'gnutls_handshake\(\) failed' \
+    -e 'gnutls (recv|send) error' \
+    -e '(http(/[0-9.]+)?|status( code)?|got|returned( error)?|response code|server returned( error)?):?[[:space:]]*(429|500|502|503|504)([^0-9]|$)' \
     -e '(^|[^0-9])(429|500|502|503|504)[[:space:]]*\(?(too many requests|internal server error|bad gateway|service unavailable|gateway timeout)' \
     -e '(too many requests|bad gateway|service unavailable|gateway timeout)' \
     -e 'curl: \((6|7|18|28|35|52|55|56|92)\)' \
-    "$file"
+    "$1"
+}
+
+is_permanent_refusal() {
+  grep -Eqi \
+    -e 'unable to locate package' \
+    -e 'has no installation candidate' \
+    -e 'error: target not found:' \
+    -e 'failed to find package' \
+    -e 'no available formula' \
+    -e '(http(/[0-9.]+)?|status( code)?|got|returned( error)?|response code|server returned( error)?):?[[:space:]]*(401|403|404)([^0-9]|$)' \
+    -e '(^|[^0-9])(401|403|404)[[:space:]]+(unauthorized|forbidden|not found)' \
+    "$1"
+}
+
+is_failed_download() {
+  grep -Eqi \
+    -e 'some index files failed to download' \
+    -e 'failed to fetch' \
+    -e 'unable to fetch some archives' \
+    -e 'failed retrieving file' \
+    -e 'failed to synchronize' \
+    -e 'failed to retrieve some files' \
+    -e 'failed to download' \
+    -e 'download failed' \
+    -e 'error downloading' \
+    -e 'download of .* failed' \
+    -e 'could not download' \
+    -e 'error sending request' \
+    -e 'fetch failed' \
+    "$1"
+}
+
+is_retryable_fetch_error() {
+  if is_hard_failure "$1"; then
+    return 1
+  fi
+  if is_transient_failure "$1"; then
+    return 0
+  fi
+  if is_permanent_refusal "$1"; then
+    return 1
+  fi
+  is_failed_download "$1"
+}
+
+# Refresh apt's indexes through this same helper, so the refresh gets the
+# retries any `apt-get update` gets and prints its log when it fails.
+refresh_apt_indexes() {
+  if [ -n "$apt_sudo" ]; then
+    sh "$self" --quiet --attempts "$attempts" --delays "$delays_csv" -- "$apt_sudo" "$apt_bin" update -qq
+  else
+    sh "$self" --quiet --attempts "$attempts" --delays "$delays_csv" -- "$apt_bin" update -qq
+  fi
 }
 
 # Set once apt has been given a fresh index after a 404, so a second 404 stops.
@@ -350,7 +393,18 @@ while true; do
     exit 0
   fi
 
-  if [ "$stale_apt_index" -eq 0 ] && ! is_retryable_fetch_error "$tmp_log"; then
+  # apt install asking for a package file the mirror no longer has (HTTP 404)
+  # means the index is older than the archive: a security update replaced the
+  # file since `apt-get update` ran. A fresh index fixes that at once, so
+  # refresh and try exactly once more without a pause; a 404 against a fresh
+  # index is real.
+  apt_404=0
+  if [ "$apt_subcmd" = "install" ] && ! is_hard_failure "$tmp_log" \
+    && grep -Eqi 'failed to fetch .*[[:space:]]404[[:space:]]+not found' "$tmp_log"; then
+    apt_404=1
+  fi
+
+  if [ "$stale_apt_index" -eq 0 ] && [ "$apt_404" -eq 0 ] && ! is_retryable_fetch_error "$tmp_log"; then
     if [ "$quiet" -eq 1 ] && [ -s "$tmp_log" ]; then
       cat "$tmp_log" >&2
     fi
@@ -358,14 +412,8 @@ while true; do
     exit "$rc"
   fi
 
-  # apt asking for a package file the mirror no longer has (HTTP 404) means the
-  # index is older than the archive: a security update replaced the file since
-  # `apt-get update` ran. A fresh index fixes that at once, so refresh and try
-  # exactly once more without a pause; a 404 against a fresh index is real.
-  apt_404=0
-  if [ -n "$apt_bin" ] && grep -Eqi 'failed to fetch .*[[:space:]]404[[:space:]]+not found' "$tmp_log"; then
-    apt_404=1
-    if [ "$apt_404_refreshed" -eq 1 ]; then
+  if [ "$apt_404" -eq 1 ]; then
+    if [ "$apt_404_refreshed" -eq 1 ] && ! is_transient_failure "$tmp_log"; then
       if [ "$quiet" -eq 1 ] && [ -s "$tmp_log" ]; then
         cat "$tmp_log" >&2
       fi
@@ -383,8 +431,7 @@ while true; do
   fi
 
   delay="$(delay_for_retry "$attempt")"
-  if [ "$apt_404" -eq 1 ]; then
-    apt_404_refreshed=1
+  if [ "$apt_404" -eq 1 ] && [ "$apt_404_refreshed" -eq 0 ]; then
     delay=0
     printf 'retry-fetch: apt got 404 Not Found on attempt %s/%s, so its package indexes are stale; refreshing them and trying once more.\n' "$attempt" "$attempts" >&2
   elif [ "$stale_apt_index" -eq 1 ]; then
@@ -398,12 +445,16 @@ while true; do
 
   # A mirror sync or package rotation between apt-get update and apt-get install
   # requires refreshing indexes before retrying the install.
+  # Only a clean refresh spends the single 404 retry; after a failed one the
+  # next 404 still counts as stale.
   if [ "$apt_subcmd" = "install" ]; then
     printf 'retry-fetch: refreshing apt package indexes before the next install attempt.\n' >&2
-    if [ -n "$apt_sudo" ]; then
-      "$apt_sudo" "$apt_bin" -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
+    if refresh_apt_indexes; then
+      if [ "$apt_404" -eq 1 ]; then
+        apt_404_refreshed=1
+      fi
     else
-      "$apt_bin" -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
+      printf 'retry-fetch: refreshing the apt package indexes failed; the next install attempt uses the old ones.\n' >&2
     fi
   fi
 
