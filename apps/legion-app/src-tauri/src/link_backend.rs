@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use legion_link::proto::Target;
@@ -117,6 +117,56 @@ fn label_discovery_result(tool: &str, answering: &str, mut value: Value) -> Valu
 /// Returns `true` only in debug builds when the loopback test switch is explicitly enabled (either
 /// via `LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS=1` or an `allow-loopback-endpoints` marker file in the
 /// app data directory). Always returns `false` in release builds.
+/// Builds the live [`Link`] for `cfg` and has it persist its own config changes (the sealed
+/// ratchet) to `store` through `state`. Every [`Link`] the backend installs is built here, so none
+/// comes up without that hook.
+fn runtime_link(
+    store: &AppStore,
+    cfg: LinkConfig,
+    opener: Option<&legion_link::SessionOpener>,
+    state: Weak<Mutex<BackendState>>,
+) -> Link {
+    let options = LinkOptions {
+        allow_loopback_endpoints: allow_loopback_endpoints_for_store(store),
+        ..LinkOptions::default()
+    };
+    let link = match opener {
+        Some(custom) => Link::with_opener(cfg, options, Arc::clone(custom)),
+        None => Link::with_options(cfg, options),
+    };
+    let persist = store.clone();
+    link.set_on_config_change(Arc::new(move |live_cfg| {
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.store_error.is_some() {
+            return;
+        }
+        let mut updated = guard.data.clone();
+        let mut changed = false;
+        for node in &mut updated.link.nodes {
+            if !node.sealed
+                && live_cfg
+                    .node(&node.node)
+                    .is_some_and(|live_node| live_node.sealed)
+            {
+                node.sealed = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if persist.save(&updated).is_ok() {
+            guard.data = updated;
+        }
+    }));
+    link
+}
+
 fn allow_loopback_endpoints_for_store(store: &AppStore) -> bool {
     #[cfg(debug_assertions)]
     {
@@ -556,6 +606,8 @@ pub struct LinkBackend {
     in_flight_ops: Arc<AtomicUsize>,
     /// Tracker for currently active passive non-streaming background refresh calls.
     bg_refreshes: Arc<BackgroundRefreshTracker>,
+    /// Custom session opener (tests only); every [`Link`] this backend builds uses it.
+    opener: Option<legion_link::SessionOpener>,
 }
 
 struct BackendState {
@@ -737,69 +789,30 @@ impl LinkBackend {
                 resolve_active_node(&data, local_program.as_deref()),
             )
         };
-        let link_options = LinkOptions {
-            allow_loopback_endpoints: allow_loopback_endpoints_for_store(&store),
-            ..LinkOptions::default()
-        };
-        let link = match opener {
-            Some(custom) => Link::with_opener(link_cfg, link_options, custom),
-            None => Link::with_options(link_cfg, link_options),
-        };
-
-        let link_hook_handle = link.clone();
-        let mut state = BackendState {
-            data,
-            store_error,
-            local_program,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            attached_local_node: None,
-            active_node,
-            preferred_relay: None,
-            last_paired: None,
-            disagreements: Vec::new(),
-            learn_rejections: Vec::new(),
-            pairing_epochs: HashMap::new(),
-            fleet_pairing_epoch: 1,
-            learned_fleet_epochs: HashMap::new(),
-            next_pairing_epoch: 2,
-            link,
-        };
-        if state.store_error.is_none() {
-            state.sync_pairing_epochs();
-        }
-
-        let state_arc = Arc::new(Mutex::new(state));
-        let weak_state = Arc::downgrade(&state_arc);
-        let persist = store.clone();
-        link_hook_handle.set_on_config_change(Arc::new(move |live_cfg| {
-            let Some(state_arc) = weak_state.upgrade() else {
-                return;
+        let state_arc = Arc::new_cyclic(|weak_state| {
+            let link = runtime_link(&store, link_cfg, opener.as_ref(), weak_state.clone());
+            let mut state = BackendState {
+                data,
+                store_error,
+                local_program,
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                attached_local_node: None,
+                active_node,
+                preferred_relay: None,
+                last_paired: None,
+                disagreements: Vec::new(),
+                learn_rejections: Vec::new(),
+                pairing_epochs: HashMap::new(),
+                fleet_pairing_epoch: 1,
+                learned_fleet_epochs: HashMap::new(),
+                next_pairing_epoch: 2,
+                link,
             };
-            let mut guard = state_arc
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.store_error.is_some() {
-                return;
+            if state.store_error.is_none() {
+                state.sync_pairing_epochs();
             }
-            let mut updated = guard.data.clone();
-            let mut changed = false;
-            for node in &mut updated.link.nodes {
-                if !node.sealed
-                    && live_cfg
-                        .node(&node.node)
-                        .is_some_and(|live_node| live_node.sealed)
-                {
-                    node.sealed = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                return;
-            }
-            if persist.save(&updated).is_ok() {
-                guard.data = updated;
-            }
-        }));
+            Mutex::new(state)
+        });
 
         Self {
             store,
@@ -812,6 +825,7 @@ impl LinkBackend {
             pairing_nodes: Arc::new(Mutex::new(HashSet::new())),
             in_flight_ops: Arc::new(AtomicUsize::new(0)),
             bg_refreshes: Arc::new(BackgroundRefreshTracker::with_clock(drain_clock)),
+            opener,
         }
     }
 
@@ -1601,14 +1615,13 @@ impl Backend for LinkBackend {
                 let fresh = AppStoreData::default();
                 let runtime_cfg = build_runtime_config(&fresh.link, guard.local_program.as_deref());
                 let active = resolve_active_node(&fresh, guard.local_program.as_deref());
-                let link_options = LinkOptions {
-                    allow_loopback_endpoints: allow_loopback_endpoints_for_store(&self.store),
-                    ..LinkOptions::default()
-                };
-                let old = std::mem::replace(
-                    &mut guard.link,
-                    Link::with_options(runtime_cfg, link_options),
+                let link = runtime_link(
+                    &self.store,
+                    runtime_cfg,
+                    self.opener.as_ref(),
+                    Arc::downgrade(&self.state),
                 );
+                let old = std::mem::replace(&mut guard.link, link);
                 guard.data = fresh;
                 guard.store_error = None;
                 guard.active_node = active;
@@ -2779,6 +2792,55 @@ mod tests {
         let after = backend.state().await?;
         assert_eq!(after.needs, Some(Needs::Pairing));
         assert!(after.repair.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_ratchet_engaged_after_a_repair_survives_a_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use legion_link::testing::{SealedFleet, TargetAuth};
+
+        let fleet = SealedFleet::new("studio", &["tower"], TargetAuth::Accept)?;
+        let dir = tempfile::tempdir()?;
+        let store = AppStore::in_dir(dir.path());
+        std::fs::write(store.path(), b"{ damaged")?;
+        let backend = LinkBackend::with_opener(store.clone(), None, fleet.opener());
+        backend.repair_store().await?;
+
+        // Pair `tower` and learn `studio` through it on the repaired backend.
+        let key = DeviceKey::generate()?.to_openssh()?.to_string();
+        let tower = LinkNode::ssh("tower", fleet.ssh_target(), None);
+        let studio = LinkNode::learned("studio", fleet.ssh_target(), None, "tower");
+        let link = {
+            let mut guard = backend.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.data.link.device_key = Some(key.clone());
+            guard.data.link.upsert_node(tower.clone());
+            guard.data.link.upsert_node(studio.clone());
+            store.save(&guard.data)?;
+            guard.link.set_device_key(key)?;
+            guard.link.upsert_node(tower);
+            guard.link.upsert_node(studio);
+            guard.link.clone()
+        };
+
+        // `studio` answers only over a sealed session through `tower`, which engages the ratchet.
+        let answer = tokio::time::timeout(
+            Duration::from_secs(30),
+            link.call_machine("studio", "meta.whoami", serde_json::json!({}), |_| {}),
+        )
+        .await??;
+        assert_eq!(answer.value["node"], serde_json::json!("studio"));
+        assert!(link.config().node("studio").is_some_and(|n| n.sealed));
+        drop(link);
+        drop(backend);
+
+        assert!(
+            store.load()?.link.node("studio").is_some_and(|n| n.sealed),
+            "the ratchet engaged after a repair was not saved"
+        );
+        let restarted = LinkBackend::with_opener(store.clone(), None, fleet.opener());
+        let guard = restarted.state.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(guard.link.config().node("studio").is_some_and(|n| n.sealed));
         Ok(())
     }
 
