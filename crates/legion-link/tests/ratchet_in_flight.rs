@@ -236,3 +236,34 @@ async fn a_ratchet_engaged_during_the_direct_attempt_keeps_the_call_off_the_unse
     assert_eq!(counts.relay_calls.load(Ordering::SeqCst), 0);
     link.close().await;
 }
+
+fn assert_dropped_in_flight(err: &ErrorBody) {
+    assert_eq!(err.code, ErrorCode::Unsupported, "{err:?}");
+    assert_eq!(
+        err.details.as_ref().and_then(|d| d.get("cause")),
+        Some(&json!("ratcheted_in_flight")),
+        "{err:?}"
+    );
+    assert_eq!(err.machine.as_deref(), Some("pi"), "{err:?}");
+}
+
+#[tokio::test]
+async fn an_answer_the_relay_gives_after_the_ratchet_engaged_is_dropped() {
+    let (link, counts) = link_with_relay(RatchetPi::WhileRelayAnswers, false);
+    let outcome = link
+        .call_machine("pi", "exec.run", json!({ "argv": ["id"] }), |_| {})
+        .await;
+    assert!(pi_ratcheted(&link));
+    assert_nothing_forged(&outcome);
+    assert_dropped_in_flight(&outcome.unwrap_err());
+    assert_eq!(counts.relay_calls.load(Ordering::SeqCst), 1);
+    link.close().await;
+
+    let (link, counts) = link_with_relay(RatchetPi::WhileRelayAnswers, false);
+    let outcome = link.tools_machine("pi").await;
+    assert!(pi_ratcheted(&link));
+    assert_nothing_forged(&outcome);
+    assert_dropped_in_flight(&outcome.unwrap_err());
+    assert_eq!(counts.relay_calls.load(Ordering::SeqCst), 1);
+    link.close().await;
+}

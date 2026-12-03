@@ -2198,6 +2198,11 @@ impl Link {
                 .await
             {
                 Ok(value) => {
+                    // The ratchet engaged while the relay was answering: only the machine's
+                    // sealed session may answer for it now.
+                    if self.is_node_sealed(machine) {
+                        return Err(ratcheted_in_flight_error(machine, &relay));
+                    }
                     let status = if in_unsynced_backoff || learned_auth_err.is_some() {
                         MachineRouteStatus::NotSyncedYet {
                             introducer: entry_learned_from.clone(),
@@ -2218,6 +2223,9 @@ impl Link {
                         continue;
                     }
                     if !is_unsent(&err) {
+                        if self.is_node_sealed(machine) {
+                            return Err(ratcheted_in_flight_error(machine, &relay));
+                        }
                         if in_unsynced_backoff || learned_auth_err.is_some() {
                             self.record_route(
                                 machine,
@@ -3117,6 +3125,11 @@ impl Link {
                 .await
             {
                 Ok(value) => {
+                    // The ratchet engaged while the relay was answering: only the machine's
+                    // sealed session may answer for it now.
+                    if self.is_node_sealed(machine) {
+                        return Err(ratcheted_in_flight_error(machine, &relay));
+                    }
                     let status = if in_unsynced_backoff || learned_auth_err.is_some() {
                         MachineRouteStatus::NotSyncedYet {
                             introducer: entry_learned_from.clone(),
@@ -3137,6 +3150,9 @@ impl Link {
                         continue;
                     }
                     if !is_unsent(&err) {
+                        if self.is_node_sealed(machine) {
+                            return Err(ratcheted_in_flight_error(machine, &relay));
+                        }
                         if in_unsynced_backoff || learned_auth_err.is_some() {
                             self.record_route(
                                 machine,
@@ -3719,6 +3735,11 @@ impl Link {
                 .await
             {
                 Ok(stream) => {
+                    // The ratchet engaged while the relay was answering: only the machine's
+                    // sealed session may answer for it now.
+                    if self.is_node_sealed(machine) {
+                        return Err(ratcheted_in_flight_error(machine, &relay));
+                    }
                     let status = if in_unsynced_backoff || learned_auth_err.is_some() {
                         MachineRouteStatus::NotSyncedYet {
                             introducer: entry_learned_from.clone(),
@@ -3742,6 +3763,9 @@ impl Link {
                         continue;
                     }
                     if !is_unsent(&err) {
+                        if self.is_node_sealed(machine) {
+                            return Err(ratcheted_in_flight_error(machine, &relay));
+                        }
                         if in_unsynced_backoff || learned_auth_err.is_some() {
                             self.record_route(
                                 machine,
@@ -4344,6 +4368,11 @@ impl Link {
                 .await
             {
                 Ok(stream) => {
+                    // The ratchet engaged while the relay was answering: only the machine's
+                    // sealed session may answer for it now.
+                    if self.is_node_sealed(machine) {
+                        return Err(ratcheted_in_flight_error(machine, &relay));
+                    }
                     let status = if in_unsynced_backoff || learned_auth_err.is_some() {
                         MachineRouteStatus::NotSyncedYet {
                             introducer: entry_learned_from.clone(),
@@ -4367,6 +4396,9 @@ impl Link {
                         continue;
                     }
                     if !is_unsent(&err) {
+                        if self.is_node_sealed(machine) {
+                            return Err(ratcheted_in_flight_error(machine, &relay));
+                        }
                         if in_unsynced_backoff || learned_auth_err.is_some() {
                             self.record_route(
                                 machine,
@@ -6536,6 +6568,29 @@ fn seal_required_error(
         .with_machine(cause.machine.as_deref().unwrap_or(target))
         .with_details(details);
     attach_direct_error(err, direct_err)
+}
+
+/// The error for an unsealed answer `via` gave for `machine` after `machine`'s ratchet engaged,
+/// which happens when another call completes a sealed session to it while this one is in flight.
+/// The answer is dropped, since only the sealed session may answer for the machine from then on,
+/// but the request did reach the relay, so it may already have run.
+fn ratcheted_in_flight_error(machine: &str, via: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Unsupported,
+        format!(
+            "Dropped {via}'s unsealed answer for {machine}: {machine} completed a sealed session while this call was in flight, and only that session may answer for it now."
+        ),
+    )
+    .with_hint(format!(
+        "The request may already have run on {machine}. Check before sending it again; it will go through the sealed session."
+    ))
+    .with_machine(machine)
+    .with_details(json!({
+        "reason": crate::REASON_SEAL_REQUIRED,
+        "cause": "ratcheted_in_flight",
+        "target": machine,
+        "relay": via,
+    }))
 }
 
 fn relay_too_old_error(relay: &str, target: &str) -> ErrorBody {
@@ -12230,14 +12285,17 @@ mod tests {
 
     /// A `tower` relay that answers every unsealed relay call, tools listing and stream, counting
     /// each in `relay_calls`, while `studio` cannot be reached directly. `on_studio_direct` runs on
-    /// each direct attempt to `studio`, before that attempt fails.
+    /// each direct attempt to `studio`, before that attempt fails, and `on_relay_answer` each time
+    /// `tower` answers for another machine, before it answers.
     fn unsealed_tower_opener(
         relay_calls: Arc<AtomicUsize>,
         on_studio_direct: Arc<dyn Fn() + Send + Sync>,
+        on_relay_answer: Arc<dyn Fn() + Send + Sync>,
     ) -> SessionOpener {
         Arc::new(move |entry, _, cancel| {
             let calls = Arc::clone(&relay_calls);
             let on_studio_direct = Arc::clone(&on_studio_direct);
+            let on_answer = Arc::clone(&on_relay_answer);
             Box::pin(async move {
                 if entry.node == "studio" {
                     on_studio_direct();
@@ -12254,6 +12312,7 @@ mod tests {
                 let (server_r, mut server_w) = tokio::io::split(server);
                 let node_name = entry.node.clone();
                 let calls_rpc = Arc::clone(&calls);
+                let on_answer_rpc = Arc::clone(&on_answer);
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(server_r).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
@@ -12272,6 +12331,7 @@ mod tests {
                             ),
                             method::TOOLS | method::CALL => {
                                 calls_rpc.fetch_add(1, Ordering::SeqCst);
+                                on_answer_rpc();
                                 Response::ok(req.id, json!({"node": "studio", "tools": []}))
                             }
                             _ => Response::ok(req.id, json!({})),
@@ -12286,9 +12346,11 @@ mod tests {
 
                 struct CountingRelayHandle {
                     calls: Arc<AtomicUsize>,
+                    on_answer: Arc<dyn Fn() + Send + Sync>,
                 }
                 struct CountingRelayStreamOpener {
                     calls: Arc<AtomicUsize>,
+                    on_answer: Arc<dyn Fn() + Send + Sync>,
                 }
                 impl crate::content::StreamOpener for CountingRelayStreamOpener {
                     fn open_stream(
@@ -12306,8 +12368,10 @@ mod tests {
                         >,
                     > {
                         let calls = Arc::clone(&self.calls);
+                        let on_answer = Arc::clone(&self.on_answer);
                         Box::pin(async move {
                             calls.fetch_add(1, Ordering::SeqCst);
+                            on_answer();
                             let (c_r, mut s_w) = tokio::io::duplex(4096);
                             let (mut s_r, c_w) = tokio::io::duplex(4096);
                             tokio::spawn(async move {
@@ -12358,6 +12422,7 @@ mod tests {
                     fn stream_opener(&self) -> Option<Arc<dyn crate::content::StreamOpener>> {
                         Some(Arc::new(CountingRelayStreamOpener {
                             calls: Arc::clone(&self.calls),
+                            on_answer: Arc::clone(&self.on_answer),
                         }))
                     }
                 }
@@ -12365,7 +12430,7 @@ mod tests {
                 Session::open_transport(
                     client_r,
                     client_w,
-                    Box::new(CountingRelayHandle { calls }),
+                    Box::new(CountingRelayHandle { calls, on_answer }),
                     &entry.node,
                     None,
                     Duration::from_secs(5),
@@ -12397,7 +12462,8 @@ mod tests {
         use crate::put::{PutIfExists, PutRequest};
 
         let relay_calls = Arc::new(AtomicUsize::new(0));
-        let opener = unsealed_tower_opener(Arc::clone(&relay_calls), Arc::new(|| {}));
+        let opener =
+            unsealed_tower_opener(Arc::clone(&relay_calls), Arc::new(|| {}), Arc::new(|| {}));
 
         // No device key, so `seal_eligible == false` even though `studio.sealed == true` and the
         // paired relay `tower` is reachable.
@@ -12450,78 +12516,122 @@ mod tests {
         link.close().await;
     }
 
+    /// When the mock engages `studio`'s ratchet, as if another call had just completed a sealed
+    /// session to it.
+    #[derive(Clone, Copy)]
+    enum RatchetStudio {
+        /// During the failing direct attempt on `studio`.
+        OnDirectAttempt,
+        /// While `tower` answers for `studio` over the unsealed relay.
+        WhileRelayAnswers,
+    }
+
+    /// A link without a device key to the relay `tower` and to `studio`, not yet ratcheted, whose
+    /// ratchet engages `when`.
+    fn link_that_ratchets_studio(relay_calls: &Arc<AtomicUsize>, when: RatchetStudio) -> Link {
+        let cell: Arc<std::sync::OnceLock<Link>> = Arc::new(std::sync::OnceLock::new());
+        let ratchet: Arc<dyn Fn() + Send + Sync> = {
+            let cell = Arc::clone(&cell);
+            Arc::new(move || {
+                if let Some(link) = cell.get() {
+                    link.upsert_node(studio_entry(true));
+                }
+            })
+        };
+        let never: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let (on_direct, on_answer) = match when {
+            RatchetStudio::OnDirectAttempt => (ratchet, never),
+            RatchetStudio::WhileRelayAnswers => (never, ratchet),
+        };
+        let opener = unsealed_tower_opener(Arc::clone(relay_calls), on_direct, on_answer);
+        let mut cfg = LinkConfig {
+            device_key: None,
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::local("tower", "/usr/local/bin/legion"));
+        cfg.upsert_node(studio_entry(false));
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+        let _ = cell.set(link.clone());
+        link
+    }
+
+    /// Calls `studio`, lists its tools, reads from it and uploads to it, each on a fresh
+    /// [`link_that_ratchets_studio`], and returns how each route ended, by name.
+    async fn every_route_to_studio(
+        relay_calls: &Arc<AtomicUsize>,
+        when: RatchetStudio,
+    ) -> Vec<(&'static str, Result<(), ErrorBody>)> {
+        use crate::put::{PutIfExists, PutRequest};
+
+        let mut outcomes = Vec::new();
+        for route in ["call_machine", "tools_machine", "open_content", "open_put"] {
+            let link = link_that_ratchets_studio(relay_calls, when);
+            let outcome = match route {
+                "call_machine" => link
+                    .call_machine("studio", "meta.whoami", json!({}), |_| {})
+                    .await
+                    .map(drop),
+                "tools_machine" => link.tools_machine("studio").await.map(drop),
+                "open_content" => link
+                    .open_content("studio", "~/file.bin", 0, None)
+                    .await
+                    .map(drop),
+                _ => link
+                    .open_put(
+                        "studio",
+                        PutRequest {
+                            path: "~/file.bin".to_owned(),
+                            size: 4,
+                            hash: format!("blake3:{}", "0".repeat(64)),
+                            mode: None,
+                            mtime: None,
+                            if_exists: PutIfExists::Replace,
+                        },
+                    )
+                    .await
+                    .map(drop),
+            };
+            assert!(
+                link.config().node("studio").is_some_and(|n| n.sealed),
+                "{route}: studio never ratcheted"
+            );
+            link.close().await;
+            outcomes.push((route, outcome));
+        }
+        outcomes
+    }
+
     /// The ratchet can engage while a call is already past its entry checks, as when another call
     /// completes a sealed session to the same machine. Here `studio` ratchets during the failing
     /// direct attempt, so every route must read the ratchet again and keep off the unsealed relay.
     #[tokio::test]
     async fn a_ratchet_engaged_during_the_call_keeps_every_route_off_the_unsealed_relay() {
-        use crate::put::{PutIfExists, PutRequest};
-
-        fn ratcheting_link(relay_calls: &Arc<AtomicUsize>) -> Link {
-            let cell: Arc<std::sync::OnceLock<Link>> = Arc::new(std::sync::OnceLock::new());
-            let cell_bg = Arc::clone(&cell);
-            let opener = unsealed_tower_opener(
-                Arc::clone(relay_calls),
-                Arc::new(move || {
-                    if let Some(link) = cell_bg.get() {
-                        link.upsert_node(studio_entry(true));
-                    }
-                }),
-            );
-            let mut cfg = LinkConfig {
-                device_key: None,
-                ..LinkConfig::default()
-            };
-            cfg.upsert_node(NodeLink::local("tower", "/usr/local/bin/legion"));
-            cfg.upsert_node(studio_entry(false));
-            let link = Link::with_opener(cfg, LinkOptions::default(), opener);
-            let _ = cell.set(link.clone());
-            link
-        }
-        fn ratcheted(link: &Link) -> bool {
-            link.config().node("studio").is_some_and(|n| n.sealed)
-        }
-
         let relay_calls = Arc::new(AtomicUsize::new(0));
-
-        let link = ratcheting_link(&relay_calls);
-        let call = link
-            .call_machine("studio", "meta.whoami", json!({}), |_| {})
-            .await;
-        assert!(ratcheted(&link));
-        assert!(call.is_err(), "call_machine answered: {call:?}");
-        link.close().await;
-
-        let link = ratcheting_link(&relay_calls);
-        let tools = link.tools_machine("studio").await;
-        assert!(ratcheted(&link));
-        assert!(tools.is_err(), "tools_machine answered: {tools:?}");
-        link.close().await;
-
-        let link = ratcheting_link(&relay_calls);
-        let content = link.open_content("studio", "~/file.bin", 0, None).await;
-        assert!(ratcheted(&link));
-        assert!(content.is_err(), "open_content opened a stream");
-        link.close().await;
-
-        let link = ratcheting_link(&relay_calls);
-        let put = link
-            .open_put(
-                "studio",
-                PutRequest {
-                    path: "~/file.bin".to_owned(),
-                    size: 4,
-                    hash: format!("blake3:{}", "0".repeat(64)),
-                    mode: None,
-                    mtime: None,
-                    if_exists: PutIfExists::Replace,
-                },
-            )
-            .await;
-        assert!(ratcheted(&link));
-        assert!(put.is_err(), "open_put opened an upload");
-        link.close().await;
-
+        for (route, outcome) in
+            every_route_to_studio(&relay_calls, RatchetStudio::OnDirectAttempt).await
+        {
+            assert!(outcome.is_err(), "{route} answered: {outcome:?}");
+        }
         assert_eq!(relay_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Here `studio` ratchets while `tower` is answering for it unsealed, so the answer that comes
+    /// back must be dropped on every route.
+    #[tokio::test]
+    async fn an_unsealed_answer_given_after_the_ratchet_engaged_is_dropped_on_every_route() {
+        let relay_calls = Arc::new(AtomicUsize::new(0));
+        for (route, outcome) in
+            every_route_to_studio(&relay_calls, RatchetStudio::WhileRelayAnswers).await
+        {
+            let err = outcome.expect_err(route);
+            assert_eq!(err.code, ErrorCode::Unsupported, "{route}: {err:?}");
+            assert_eq!(
+                err.details.as_ref().and_then(|d| d.get("cause")),
+                Some(&json!("ratcheted_in_flight")),
+                "{route}: {err:?}"
+            );
+            assert_eq!(err.machine.as_deref(), Some("studio"), "{route}: {err:?}");
+        }
+        assert_eq!(relay_calls.load(Ordering::SeqCst), 4);
     }
 }
