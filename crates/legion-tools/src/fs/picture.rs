@@ -320,6 +320,8 @@ struct PreviewChoice {
     range: PreviewRange,
     width: u32,
     height: u32,
+    /// The JPEG's coding, as its header states it; named in a too-large refusal.
+    subtype: ImageSubtype,
     estimated_peak_bytes: u64,
 }
 
@@ -358,6 +360,7 @@ fn choose_preview(
             range: *range,
             width: frame.width,
             height: frame.height,
+            subtype,
             estimated_peak_bytes: estimate_peak_bytes(frame.width, frame.height, subtype, source),
         });
     }
@@ -396,7 +399,7 @@ fn render_best_preview(
         PreviewPick::TooLarge(choice) => {
             let profile = ImageProfile {
                 format: ImageFormat::Jpeg,
-                subtype: ImageSubtype::JpegProgressiveOther,
+                subtype: choice.subtype,
                 width: choice.width,
                 height: choice.height,
                 estimated_peak_bytes: choice.estimated_peak_bytes,

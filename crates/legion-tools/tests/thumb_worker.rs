@@ -3670,6 +3670,11 @@ async fn test_container_pictures_through_real_worker() {
         json!("too_large"),
         "{r_over}"
     );
+    assert_eq!(
+        r_over["error"]["details"]["format"],
+        json!("progressive JPEG (4:4:4)"),
+        "{r_over}"
+    );
     assert!(
         res["results"][2].get("ok").is_some(),
         "{}",

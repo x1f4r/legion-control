@@ -3723,6 +3723,25 @@ async fn thumb_refuses_heif_structures_that_cost_far_more_than_their_size() {
 }
 
 #[tokio::test]
+async fn thumb_names_the_real_kind_of_a_preview_too_large_to_decode() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    let path = f.work.join("over-cap.arw");
+    let preview = pf::progressive_444_header_jpeg(9000, 9000);
+    std::fs::write(&path, pf::arw_around(&preview)).unwrap();
+    let res = f
+        .call("fs.thumb", json!({"paths": [f.p(&path)], "size": 256}))
+        .await
+        .unwrap();
+    let error = &res["results"][0]["error"];
+    assert_eq!(error["details"]["reason"], json!("too_large"), "{error}");
+    let kind = "progressive JPEG (4:4:4)";
+    assert_eq!(error["details"]["format"], json!(kind), "{error}");
+    assert!(error["message"].as_str().unwrap().contains(kind), "{error}");
+}
+
+#[tokio::test]
 async fn thumb_handles_hostile_images_without_panicking_or_exhausting_memory() {
     let f = Fixture::new();
 
