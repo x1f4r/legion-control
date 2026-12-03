@@ -550,7 +550,11 @@ browserTest(
       await tracker.waitForLocator(page.locator('.viewer'), 'viewer closed after Send to', { state: 'detached' });
 
       await page.locator('nav.nav a', { hasText: 'Activity' }).click();
-      const transferRow = page.locator('main.main .list a.row', { hasText: /transfer-sample\.bin/ }).first();
+      // Scope to Activity rows: the Files row for the same file also sits in `main.main .list`
+      // until the route change renders, and must never satisfy this wait.
+      const transferRow = page
+        .locator('main.main .list a.row[href^="#/activity/"]', { hasText: /transfer-sample\.bin/ })
+        .first();
       await tracker.waitForLocator(transferRow, 'transfer row in Activity');
       const initialRowText = await transferRow.innerText();
       assert.ok(
