@@ -974,3 +974,106 @@ console.log('ok');
     assert.equal(readCount(counterFile), 2);
   },
 );
+
+test(
+  'retry-fetch.ps1 handles output with blank lines, on success and on a transient failure (with pwsh)',
+  { skip: !HAS_PWSH },
+  (t) => {
+    const ok = makeNodeFixture(
+      t,
+      `console.log('Chocolatey v2.3.0\\n\\nInstalling ffmpeg...\\nffmpeg installed.');
+process.exit(0);
+`,
+    );
+    const okRes = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, ok.scriptPath]);
+    assert.equal(okRes.status, 0, okRes.stdout + okRes.stderr);
+    assert.equal(readCount(ok.counterFile), 1);
+    assert.match(okRes.stdout, /ffmpeg installed\./);
+
+    const flaky = makeNodeFixture(
+      t,
+      `if (count < 2) {
+  console.log('Installing ffmpeg...\\n\\nThe remote server returned an error: (504) Gateway Timeout.');
+  process.exit(1);
+}
+console.log('ffmpeg installed.');
+`,
+    );
+    const flakyRes = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, flaky.scriptPath]);
+    assert.equal(flakyRes.status, 0, flakyRes.stdout + flakyRes.stderr);
+    assert.equal(readCount(flaky.counterFile), 2);
+  },
+);
+
+test(
+  'retry-fetch.ps1 retries .NET wording for 5xx answers and fails at once on an HttpClient 404 (with pwsh)',
+  { skip: !HAS_PWSH },
+  (t) => {
+    const transient = [
+      'The remote server returned an error: (500) Internal Server Error.',
+      'The remote server returned an error: (503) Server Unavailable.\nThe package was not found with the source(s) listed.',
+    ];
+    for (const text of transient) {
+      const { counterFile, scriptPath } = makeNodeFixture(
+        t,
+        `if (count < 2) {
+  console.error(${JSON.stringify(text)});
+  process.exit(1);
+}
+console.log('ok');
+`,
+      );
+      const res = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
+      assert.equal(res.status, 0, `${text}: ${res.stderr}`);
+      assert.equal(readCount(counterFile), 2, text);
+    }
+
+    const { counterFile, scriptPath } = makeNodeFixture(
+      t,
+      `console.error('Response status code does not indicate success: 404 (Not Found).');
+console.error('Failed to download file.');
+process.exit(1);
+`,
+    );
+    const res = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
+    assert.equal(res.status, 1, res.stderr);
+    assert.equal(readCount(counterFile), 1);
+    assert.match(res.stderr, /not retrying/);
+  },
+);
+
+test(
+  'retry-fetch.ps1 reads the inner exception of an error record (with pwsh)',
+  { skip: !HAS_PWSH },
+  () => {
+    const res = runPsScript(`
+$null = New-Module -Name FakeInstaller -ScriptBlock {
+  $script:calls = 0
+  function Install-Fake {
+    [CmdletBinding()] param()
+    $script:calls++
+    if ($script:calls -lt 2) {
+      $inner = [System.Net.WebException]::new("The remote name could not be resolved: 'packages.example.net'")
+      Write-Error -Exception ([System.InvalidOperationException]::new('Unable to install the package.', $inner))
+      return
+    }
+    "installed on call $script:calls"
+  }
+} | Import-Module
+& $RetryFetch -Attempts 3 -Delays 0 -ScriptBlock { Install-Fake }`);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(res.stdout, /installed on call 2/);
+    assert.match(res.stderr, /remote name could not be resolved/);
+  },
+);
+
+test(
+  'retry-fetch.ps1 keeps the exit code of a native program run by a function (with pwsh)',
+  { skip: !HAS_PWSH },
+  () => {
+    const res = runPsScript(`
+function Invoke-FakeInstall { & ${psQuote(process.execPath)} -e 'process.exit(7)' }
+& $RetryFetch -Attempts 3 -Delays 0 -- Invoke-FakeInstall`);
+    assert.equal(res.status, 7, res.stdout + res.stderr);
+  },
+);

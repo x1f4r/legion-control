@@ -13,9 +13,10 @@
     script's own parameters (PowerShell matches parameter prefixes). `pwsh -File` passes `--` on
     as text instead of ending the parameters, so call the script from a PowerShell session.
 
-    An attempt fails when it throws, when a native program or .ps1 script (also behind an
-    alias, or run inside -ScriptBlock) leaves a non-zero $LASTEXITCODE, or when any error record
-    other than a native program's stderr line reaches the output, even if nothing threw.
+    An attempt fails when it throws, when it leaves a non-zero $LASTEXITCODE (a native program,
+    a .ps1 script, or a function or -ScriptBlock that runs one; aliases are followed), or when
+    any error record other than a native program's stderr line reaches the output, even if
+    nothing threw. Error records are kept with their inner exceptions' messages.
     Warnings are kept with the output, so a package source that could not be reached counts.
 
     Defaults: 4 attempts in all (the first try and up to 3 retries), pausing 10, 30 and 60 s.
@@ -134,9 +135,9 @@ $TransientFailurePatterns = @(
     '(^|[^a-z0-9])(ssl|tls)[^a-z0-9][^\n]*(reset|eof|timeout|connect|handshake|wrong version|unexpected)',
     'gnutls_handshake\(\) failed',
     'gnutls (recv|send) error',
-    '(http(/[0-9.]+)?|status( code)?|got|returned( error)?|response code|server returned( error)?):?\s*\(?(429|500|502|503|504)([^0-9]|$)',
-    '(^|[^0-9])(429|500|502|503|504)\s*\(?(too many requests|internal server error|bad gateway|service unavailable|gateway timeout)',
-    '(too many requests|bad gateway|service unavailable|gateway timeout)',
+    '(http(/[0-9.]+)?|status( code)?|got|returned( an)?( error)?|response code|server returned( an)?( error)?):?\s*\(?(429|500|502|503|504)([^0-9]|$)',
+    '(^|[^0-9])(429|500|502|503|504)\)?\s*\(?(too many requests|internal server error|bad gateway|service unavailable|server unavailable|gateway timeout)',
+    '(too many requests|internal server error|bad gateway|service unavailable|server unavailable|gateway timeout)',
     'curl: \((6|7|18|28|35|52|55|56|92)\)',
     '0x800f0954|0x80072ee2|0x80072ee7|0x80072efd|0x80072efe|0x80072f78|0x802440'
 )
@@ -145,8 +146,8 @@ $PermanentRefusalPatterns = @(
     'the package was not found',
     'no match was found for the specified search criteria',
     'failed to find package',
-    '(http(/[0-9.]+)?|status( code)?|got|returned( error)?|response code|server returned( error)?):?\s*\(?(401|403|404)([^0-9]|$)',
-    '(^|[^0-9])(401|403|404)\)?\s+(unauthorized|forbidden|not found)'
+    '(http(/[0-9.]+)?|status( code)?|got|returned( an)?( error)?|response code|server returned( an)?( error)?):?\s*\(?(401|403|404)([^0-9]|$)',
+    '(^|[^0-9])(401|403|404)\)?\s+\(?(unauthorized|forbidden|not found)'
 )
 
 $FailedDownloadPatterns = @(
@@ -258,16 +259,21 @@ if ($PSCmdlet.ParameterSetName -eq 'Command' -and $Command -eq '--') {
     Write-Error, which the caller's $ErrorActionPreference does not reach.
 #>
 function Receive-OutputRecord {
+    # Not mandatory on purpose: a mandatory parameter refuses an empty string, and a blank output
+    # line is an empty string (and an empty one inside $Lines once it has been kept).
     param(
-        [Parameter(Mandatory = $true)][AllowNull()] $Record,
-        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]] $Lines
+        $Record,
+        [System.Collections.Generic.List[string]] $Lines
     )
 
     if ($Record -is [System.Management.Automation.ErrorRecord]) {
-        $text = $Record.ToString()
+        $isNativeStderr = ([string] $Record.FullyQualifiedErrorId).StartsWith('NativeCommandError')
+        # Keep the inner exceptions' messages too: the reason ("The remote name could not be
+        # resolved") is often only there.
+        $text = if ($isNativeStderr) { $Record.ToString() } else { Format-ExceptionText -ErrorRecord $Record }
         $Lines.Add($text)
         [Console]::Error.WriteLine($text)
-        return (-not ([string] $Record.FullyQualifiedErrorId).StartsWith('NativeCommandError'))
+        return (-not $isNativeStderr)
     }
     if ($Record -is [System.Management.Automation.WarningRecord]) {
         $Lines.Add('WARNING: ' + $Record.Message)
@@ -280,19 +286,17 @@ function Receive-OutputRecord {
     return $false
 }
 
-# Commands whose failure shows only in $LASTEXITCODE: native programs and .ps1 scripts (npm
-# resolves to npm.ps1 on Windows). Aliases are followed to what they name.
-$setsExitCode = $true
+# A native program runs with $ErrorActionPreference 'Continue', so its stderr cannot stop it;
+# anything else runs with 'Stop'. Aliases are followed to what they name. Whatever the command
+# is, a non-zero $LASTEXITCODE fails the attempt: it is reset before every attempt, and a
+# native program, a .ps1 script (npm resolves to npm.ps1 on Windows) or a function that runs
+# one sets it.
 $isNativeApp = $false
 if ($PSCmdlet.ParameterSetName -eq 'Command') {
     $commandInfo = Get-Command -Name $Command -ErrorAction Stop
     while ($commandInfo.CommandType -eq [System.Management.Automation.CommandTypes]::Alias -and $null -ne $commandInfo.ResolvedCommand) {
         $commandInfo = $commandInfo.ResolvedCommand
     }
-    $setsExitCode = $commandInfo.CommandType -in @(
-        [System.Management.Automation.CommandTypes]::Application,
-        [System.Management.Automation.CommandTypes]::ExternalScript
-    )
     $isNativeApp = $commandInfo.CommandType -eq [System.Management.Automation.CommandTypes]::Application
 }
 
@@ -314,7 +318,7 @@ for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
             $ErrorActionPreference = if ($isNativeApp) { 'Continue' } else { 'Stop' }
             $errorFlags = @(& $Command @Arguments 2>&1 3>&1 | ForEach-Object { Receive-OutputRecord -Record $_ -Lines $lines })
         }
-        if ($setsExitCode -and $LASTEXITCODE -ne 0) {
+        if ($LASTEXITCODE -ne 0) {
             $rc = [int] $LASTEXITCODE
         }
     } catch {
