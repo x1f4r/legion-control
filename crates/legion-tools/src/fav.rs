@@ -3539,9 +3539,17 @@ target = "unknown_peer"
 
     #[test]
     fn future_stamped_entries_and_tombstones_are_skipped_individually_with_warnings() {
-        let now: Timestamp = "2026-11-25T12:00:00.000Z".parse().unwrap();
-        let valid_ts = "2026-11-25T12:05:00.000Z";
-        let future_ts = "2026-11-28T00:00:00.000Z"; // > 24h in future
+        // Relative to the build-time floor, which the check uses when it is later than `now`;
+        // fixed dates would turn into the past once the binary is built after them.
+        let fixed: Timestamp = "2026-11-25T12:00:00.000Z".parse().unwrap();
+        let now = fixed.max(build_time_floor());
+        let valid_ts =
+            format_timestamp(now.checked_add(jiff::SignedDuration::from_mins(5)).unwrap());
+        let future_ts = format_timestamp(
+            now.checked_add(jiff::SignedDuration::from_hours(60))
+                .unwrap(),
+        ); // > 24h in future
+        let (valid_ts, future_ts) = (valid_ts.as_str(), future_ts.as_str());
 
         let mut incoming = FavoritesFile::default();
         incoming.entries.insert(
