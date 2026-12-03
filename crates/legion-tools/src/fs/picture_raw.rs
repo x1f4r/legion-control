@@ -272,8 +272,13 @@ impl TiffMainImage {
         let (width, height) = (u64::from(self.width), u64::from(self.height));
         if self.tiled {
             let (tw, tl) = (self.tile_width.unwrap_or(0), self.tile_length.unwrap_or(0));
+            // In u64: a side near `u32::MAX` must not overflow when rounded up to whole tiles.
             let fits = |tile: u32, side: u32| {
-                tile > 0 && tile <= side.next_multiple_of(16).max(MAX_TILE_SIDE_BEYOND_PICTURE)
+                tile > 0
+                    && u64::from(tile)
+                        <= u64::from(side)
+                            .next_multiple_of(16)
+                            .max(u64::from(MAX_TILE_SIDE_BEYOND_PICTURE))
             };
             if !fits(tw, self.width) || !fits(tl, self.height) {
                 return Err(TiffRefusal::TileSize {
@@ -1515,6 +1520,37 @@ mod tests {
             length: 0,
         };
         assert!(!malformed.is_unsupported_feature());
+    }
+
+    #[test]
+    fn a_picture_as_wide_as_the_field_allows_is_checked_without_overflow() {
+        // Found by fuzzing: IFD0 claims a width of u32::MAX with 16x16 tiles, and rounding that
+        // width up to whole tiles overflowed in u32. Fewer tiles than the size implies is not a
+        // layout refusal; the size estimate refuses a picture this large before any decoder.
+        let entries = [
+            (TAG_IMAGE_WIDTH, 4, 1, u32::MAX),
+            (TAG_IMAGE_LENGTH, 4, 1, 24),
+            (TAG_TILE_WIDTH, 4, 1, 16),
+            (TAG_TILE_LENGTH, 4, 1, 16),
+            (TAG_TILE_OFFSETS, 4, 12, 8),
+            (TAG_TILE_BYTE_COUNTS, 4, 12, 8),
+        ];
+        assert_eq!(main_of(&entries).layout_refusal(), None);
+        let tall_tiles = [
+            (TAG_IMAGE_WIDTH, 4, 1, u32::MAX),
+            (TAG_IMAGE_LENGTH, 4, 1, 24),
+            (TAG_TILE_WIDTH, 4, 1, 16),
+            (TAG_TILE_LENGTH, 4, 1, 4096),
+            (TAG_TILE_OFFSETS, 4, 12, 8),
+            (TAG_TILE_BYTE_COUNTS, 4, 12, 8),
+        ];
+        assert_eq!(
+            main_of(&tall_tiles).layout_refusal(),
+            Some(TiffRefusal::TileSize {
+                width: 16,
+                length: 4096
+            })
+        );
     }
 
     #[test]
