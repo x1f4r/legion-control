@@ -173,7 +173,7 @@ jobs:
           $farBin = Join-Path $env:LOCALAPPDATA 'legion\legion.exe'
           New-Item -ItemType Directory -Force -Path $e2e, $farHome | Out-Null
           if (-not (Get-Service -Name sshd -ErrorAction SilentlyContinue)) {
-            ./scripts/retry-fetch.ps1 -ScriptBlock { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null }
+            ./scripts/retry-fetch.ps1 -ScriptBlock { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop | Out-Null }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $programData = Join-Path $env:ProgramData 'ssh'

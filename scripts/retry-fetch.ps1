@@ -7,11 +7,16 @@
     Usage, from inside PowerShell (a workflow step with `shell: pwsh`):
         ./scripts/retry-fetch.ps1 [-Attempts N] [-Delays CSV] [-VerifyCommand NAME] -- <command> [args...]
         ./scripts/retry-fetch.ps1 -VerifyCommand ffmpeg -- choco install ffmpeg -y --no-progress
-        ./scripts/retry-fetch.ps1 -ScriptBlock { Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force }
+        ./scripts/retry-fetch.ps1 -ScriptBlock { Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force -ErrorAction Stop }
 
     Always put `--` before a native command: without it, an argument such as `-c` binds to this
     script's own parameters (PowerShell matches parameter prefixes). `pwsh -File` passes `--` on
     as text instead of ending the parameters, so call the script from a PowerShell session.
+
+    An attempt fails when it throws, when a native program or .ps1 script (also behind an
+    alias, or run inside -ScriptBlock) leaves a non-zero $LASTEXITCODE, or when any error record
+    other than a native program's stderr line reaches the output, even if nothing threw.
+    Warnings are kept with the output, so a package source that could not be reached counts.
 
     Defaults: 4 attempts in all (the first try and up to 3 retries), pausing 10, 30 and 60 s.
     -VerifyCommand also fails an attempt that exits 0 but leaves the named command missing from
@@ -59,93 +64,118 @@ function Resolve-DelayList {
     return $values.ToArray()
 }
 
-function Test-NonFetchFailure {
-    param([Parameter(Mandatory = $true)][string] $Output)
+<#
+    The output is matched case-insensitively, in four classes checked in this order:
 
-    $patterns = @(
-        'error: could not compile',
-        '(?m)^error\[E\d+\]:',
-        'npm (err!|error) code EUSAGE',
-        'can only install packages when your package\.json and package-lock\.json',
-        'the package was not found',
-        'no match was found for the specified search criteria',
-        'capability name .* was not recognized',
-        'failed to find package',
-        'is not recognized as (a|the) name of a cmdlet',
-        'unknown (target|toolchain|command|option)'
+    1. A failure that is not about the network (compiler, lockfile, dpkg, unknown command):
+       never retried, whatever else the output says.
+    2. A network, DNS, TLS, package-source or server-side (429, 5xx) error: retried, even when
+       the output also holds a refusal, since one may cause the other (PowerShellGet prints
+       "No match was found" when it could not reach the gallery at all).
+    3. A refusal from a server that answered (401, 403, 404, no such package): not retried.
+    4. A download that failed without a reason from 2 or 3: retried.
+#>
+function Test-OutputMatch {
+    param(
+        [Parameter(Mandatory = $true)][string] $Output,
+        [Parameter(Mandatory = $true)][string[]] $Pattern
     )
-    foreach ($pattern in $patterns) {
-        if ($Output -imatch $pattern) {
+
+    foreach ($item in $Pattern) {
+        if ($Output -imatch "(?m)$item") {
             return $true
         }
     }
     return $false
 }
 
+$HardFailurePatterns = @(
+    'error: could not compile',
+    '^error\[E\d+\]:',
+    'npm (err!|error) code EUSAGE',
+    'can only install packages when your package\.json and package-lock\.json',
+    'dpkg-deb: error:',
+    'dpkg: error processing',
+    'conflicting dependencies',
+    'capability name .* was not recognized',
+    'is not recognized as (a|the) name of a cmdlet',
+    'unknown (target|toolchain|command|option)'
+)
+
+$TransientFailurePatterns = @(
+    'unable to resolve package source',
+    'spurious network error',
+    'temporary failure resolving',
+    'temporary failure in name resolution',
+    'could not resolve',
+    'name or service not known',
+    'the remote name could not be resolved',
+    'no such host',
+    'dns error',
+    'could not connect',
+    'unable to connect',
+    'timed out',
+    'connection reset',
+    'connection refused',
+    'connection failed',
+    'connection closed',
+    'connection was forcibly closed',
+    'underlying connection was closed',
+    'unable to read data from the transport connection',
+    'unexpected eof',
+    'premature close',
+    'socket hang up',
+    'empty reply from server',
+    '(send failure|connection|socket)[^.\n]*broken pipe',
+    'network is unreachable',
+    'no route to host',
+    'ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ESOCKETTIMEDOUT|ERR_SOCKET_TIMEOUT|EHOSTUNREACH|ENETUNREACH',
+    'sockettimeoutexception|connectexception|unknownhostexception|sslhandshakeexception|sslexception',
+    '(^|[^a-z0-9])(ssl|tls)[^a-z0-9][^\n]*(reset|eof|timeout|connect|handshake|wrong version|unexpected)',
+    'gnutls_handshake\(\) failed',
+    'gnutls (recv|send) error',
+    '(http(/[0-9.]+)?|status( code)?|got|returned( error)?|response code|server returned( error)?):?\s*\(?(429|500|502|503|504)([^0-9]|$)',
+    '(^|[^0-9])(429|500|502|503|504)\s*\(?(too many requests|internal server error|bad gateway|service unavailable|gateway timeout)',
+    '(too many requests|bad gateway|service unavailable|gateway timeout)',
+    'curl: \((6|7|18|28|35|52|55|56|92)\)',
+    '0x800f0954|0x80072ee2|0x80072ee7|0x80072efd|0x80072efe|0x80072f78|0x802440'
+)
+
+$PermanentRefusalPatterns = @(
+    'the package was not found',
+    'no match was found for the specified search criteria',
+    'failed to find package',
+    '(http(/[0-9.]+)?|status( code)?|got|returned( error)?|response code|server returned( error)?):?\s*\(?(401|403|404)([^0-9]|$)',
+    '(^|[^0-9])(401|403|404)\)?\s+(unauthorized|forbidden|not found)'
+)
+
+$FailedDownloadPatterns = @(
+    'failed to fetch',
+    'failed to download',
+    'download failed',
+    'error downloading',
+    'download of .* failed',
+    'could not download',
+    'error sending request',
+    'fetch failed'
+)
+
 function Test-RetryableFetchError {
-    param([Parameter(Mandatory = $true)][string] $Output)
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string] $Output)
 
     if ([string]::IsNullOrWhiteSpace($Output)) {
         return $false
     }
-    if (Test-NonFetchFailure -Output $Output) {
+    if (Test-OutputMatch -Output $Output -Pattern $HardFailurePatterns) {
         return $false
     }
-
-    $patterns = @(
-        'failed to fetch',
-        'failed to download',
-        'download failed',
-        'error downloading',
-        'download of .* failed',
-        'could not download',
-        'error sending request',
-        'spurious network error',
-        'fetch failed',
-        'unable to resolve package source',
-        'temporary failure resolving',
-        'temporary failure in name resolution',
-        'could not resolve',
-        'name or service not known',
-        'the remote name could not be resolved',
-        'no such host',
-        'dns error',
-        'could not connect',
-        'unable to connect',
-        'connection timed out',
-        'connect timed out',
-        'read timed out',
-        'operation timed out',
-        'timed out',
-        'connection reset',
-        'connection refused',
-        'connection failed',
-        'connection closed',
-        'connection was forcibly closed',
-        'underlying connection was closed',
-        'unable to read data from the transport connection',
-        'unexpected eof',
-        'premature close',
-        'socket hang up',
-        'empty reply from server',
-        'broken pipe',
-        'network is unreachable',
-        'no route to host',
-        'ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ESOCKETTIMEDOUT|ERR_SOCKET_TIMEOUT|EHOSTUNREACH|ENETUNREACH',
-        'sockettimeoutexception|connectexception|unknownhostexception|sslhandshakeexception|sslexception',
-        '(ssl|tls).*(reset|eof|timeout|timed out|connect|handshake|wrong version|unexpected)',
-        '(http(/[0-9.]+)?|status( code)?|returned error:?|response code:?|server returned)\s*(429|500|502|503|504)([^0-9]|$)',
-        '(^|[^0-9])(429|500|502|503|504)\s*\(?(too many requests|internal server error|bad gateway|service unavailable|gateway timeout)',
-        '(too many requests|bad gateway|service unavailable|gateway timeout)',
-        'curl: \((6|7|18|28|35|52|55|56|92)\)',
-        '0x800f0954|0x80072ee2|0x80072ee7|0x80072efd|0x80072efe|0x80072f78|0x802440'
-    )
-    foreach ($pattern in $patterns) {
-        if ($Output -imatch $pattern) {
-            return $true
-        }
+    if (Test-OutputMatch -Output $Output -Pattern $TransientFailurePatterns) {
+        return $true
     }
-    return $false
+    if (Test-OutputMatch -Output $Output -Pattern $PermanentRefusalPatterns) {
+        return $false
+    }
+    return (Test-OutputMatch -Output $Output -Pattern $FailedDownloadPatterns)
 }
 
 function Test-CommandPresent {
@@ -219,51 +249,91 @@ if ($PSCmdlet.ParameterSetName -eq 'Command' -and $Command -eq '--') {
     }
 }
 
+<#
+    Prints one record from the command's merged output, error and warning streams where it
+    belongs, keeps its text for classification, and returns $true when the record is an error
+    that is not a native command's stderr line. Such an error means the attempt failed even if
+    nothing threw: a script-module function (Install-Module, or Add-WindowsCapability through
+    the Windows PowerShell compatibility proxy) reports failure with a non-terminating
+    Write-Error, which the caller's $ErrorActionPreference does not reach.
+#>
+function Receive-OutputRecord {
+    param(
+        [Parameter(Mandatory = $true)][AllowNull()] $Record,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]] $Lines
+    )
+
+    if ($Record -is [System.Management.Automation.ErrorRecord]) {
+        $text = $Record.ToString()
+        $Lines.Add($text)
+        [Console]::Error.WriteLine($text)
+        return (-not ([string] $Record.FullyQualifiedErrorId).StartsWith('NativeCommandError'))
+    }
+    if ($Record -is [System.Management.Automation.WarningRecord]) {
+        $Lines.Add('WARNING: ' + $Record.Message)
+        Write-Warning -Message $Record.Message
+        return $false
+    }
+    $text = [string] $Record
+    $Lines.Add($text)
+    [Console]::Out.WriteLine($text)
+    return $false
+}
+
+# Commands whose failure shows only in $LASTEXITCODE: native programs and .ps1 scripts (npm
+# resolves to npm.ps1 on Windows). Aliases are followed to what they name.
+$setsExitCode = $true
+$isNativeApp = $false
+if ($PSCmdlet.ParameterSetName -eq 'Command') {
+    $commandInfo = Get-Command -Name $Command -ErrorAction Stop
+    while ($commandInfo.CommandType -eq [System.Management.Automation.CommandTypes]::Alias -and $null -ne $commandInfo.ResolvedCommand) {
+        $commandInfo = $commandInfo.ResolvedCommand
+    }
+    $setsExitCode = $commandInfo.CommandType -in @(
+        [System.Management.Automation.CommandTypes]::Application,
+        [System.Management.Automation.CommandTypes]::ExternalScript
+    )
+    $isNativeApp = $commandInfo.CommandType -eq [System.Management.Automation.CommandTypes]::Application
+}
+
 for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
     $lines = New-Object -TypeName 'System.Collections.Generic.List[string]'
     $rc = 0
+    # One flag per output record, $true for an error record that is not native stderr.
+    $errorFlags = @()
     $prevEap = $ErrorActionPreference
+    # A script that ends without `exit`, or a script block of cmdlets, leaves $LASTEXITCODE as it
+    # was; start every attempt from 0 so an older value is never taken for this attempt's.
+    Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
 
     try {
         if ($PSCmdlet.ParameterSetName -eq 'ScriptBlock') {
             $ErrorActionPreference = 'Stop'
-            & $ScriptBlock 2>&1 | ForEach-Object {
-                if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                    $text = $_.ToString()
-                    $lines.Add($text)
-                    [Console]::Error.WriteLine($text)
-                } else {
-                    $text = [string] $_
-                    $lines.Add($text)
-                    Write-Output $text
-                }
-            }
+            $errorFlags = @(& $ScriptBlock 2>&1 3>&1 | ForEach-Object { Receive-OutputRecord -Record $_ -Lines $lines })
         } else {
-            $cmdInfo = Get-Command -Name $Command -ErrorAction Stop
-            $isNativeApp = $cmdInfo.CommandType -eq [System.Management.Automation.CommandTypes]::Application
             $ErrorActionPreference = if ($isNativeApp) { 'Continue' } else { 'Stop' }
-            & $Command @Arguments 2>&1 | ForEach-Object {
-                if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                    $text = $_.ToString()
-                    $lines.Add($text)
-                    [Console]::Error.WriteLine($text)
-                } else {
-                    $text = [string] $_
-                    $lines.Add($text)
-                    Write-Output $text
-                }
-            }
-            if ($isNativeApp -and $null -ne $LASTEXITCODE) {
-                $rc = [int] $LASTEXITCODE
-            }
+            $errorFlags = @(& $Command @Arguments 2>&1 3>&1 | ForEach-Object { Receive-OutputRecord -Record $_ -Lines $lines })
+        }
+        if ($setsExitCode -and $LASTEXITCODE -ne 0) {
+            $rc = [int] $LASTEXITCODE
         }
     } catch {
         $errText = Format-ExceptionText -ErrorRecord $_
         $lines.Add($errText)
         [Console]::Error.WriteLine($errText)
         $rc = 1
+        # With $PSNativeCommandUseErrorActionPreference a native failure throws; keep its code.
+        $exitCodeProperty = $_.Exception.PSObject.Properties['ExitCode']
+        if ($null -ne $exitCodeProperty -and [int] $exitCodeProperty.Value -ne 0) {
+            $rc = [int] $exitCodeProperty.Value
+        }
     } finally {
         $ErrorActionPreference = $prevEap
+    }
+
+    if ($rc -eq 0 -and $errorFlags -contains $true) {
+        [Console]::Error.WriteLine("retry-fetch: the command reported an error on attempt $attempt/$Attempts; counting the attempt as failed.")
+        $rc = 1
     }
 
     if ($rc -eq 0 -and -not [string]::IsNullOrWhiteSpace($VerifyCommand)) {

@@ -71,6 +71,15 @@ function runPs(args, options = {}) {
   return spawnSync('pwsh', ['-NoProfile', '-Command', script], { encoding: 'utf8', ...options });
 }
 
+// Runs a PowerShell snippet that calls retry-fetch.ps1 (as `& $RetryFetch ...`), and exits with
+// the helper's exit code.
+function runPsScript(snippet, options = {}) {
+  const script = `$RetryFetch = '${PS_SCRIPT.replaceAll("'", "''")}'\n${snippet}\nexit $LASTEXITCODE`;
+  return spawnSync('pwsh', ['-NoProfile', '-Command', script], { encoding: 'utf8', ...options });
+}
+
+const psQuote = (value) => `'${value.replaceAll("'", "''")}'`;
+
 function readCount(counterFile) {
   return Number.parseInt(fs.readFileSync(counterFile, 'utf8').trim(), 10);
 }
@@ -756,5 +765,118 @@ console.log('installed');
     assert.equal(res.status, 0, res.stderr);
     assert.equal(readCount(counterFile), 2);
     assert.match(res.stderr, /not found on PATH after attempt 1\/3/);
+  },
+);
+
+test(
+  'retry-fetch.ps1 fails an attempt on a non-terminating error from a module function (with pwsh)',
+  { skip: !HAS_PWSH },
+  () => {
+    // Install-Module and the Windows PowerShell compatibility proxy for Add-WindowsCapability
+    // report failure this way; the caller's $ErrorActionPreference does not reach the module.
+    const res = runPsScript(`
+$null = New-Module -Name FakeGallery -ScriptBlock {
+  function Install-Fake { Write-Error "Cannot install 'Nope': the module manifest is not valid." }
+} | Import-Module
+& $RetryFetch -Attempts 3 -Delays 0 -ScriptBlock { Install-Fake }`);
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stderr, /reported an error on attempt 1\/3; counting the attempt as failed/);
+    assert.match(res.stderr, /not a transient fetch error; not retrying/);
+  },
+);
+
+test(
+  'retry-fetch.ps1 keeps the exit code of a .ps1 script, also behind an alias (with pwsh)',
+  { skip: !HAS_PWSH },
+  (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-fetch-ps-script-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const script = path.join(dir, 'fail.ps1');
+    fs.writeFileSync(script, "Write-Output 'npm error code E1'\nexit 42\n");
+
+    const direct = runPsScript(`& $RetryFetch -Attempts 3 -Delays 0 -- ${psQuote(script)}`);
+    assert.equal(direct.status, 42, direct.stdout + direct.stderr);
+
+    const aliased = runPsScript(
+      `Set-Alias -Name legion-fake-npm -Value ${psQuote(script)}\n& $RetryFetch -Attempts 3 -Delays 0 -- legion-fake-npm`,
+    );
+    assert.equal(aliased.status, 42, aliased.stdout + aliased.stderr);
+  },
+);
+
+test(
+  'retry-fetch.ps1 fails a -ScriptBlock whose native command exits non-zero (with pwsh)',
+  { skip: !HAS_PWSH },
+  () => {
+    const res = runPsScript(
+      `& $RetryFetch -Attempts 3 -Delays 0 -ScriptBlock { & ${psQuote(process.execPath)} -e 'process.exit(7)' }`,
+    );
+    assert.equal(res.status, 7, res.stdout + res.stderr);
+    assert.match(res.stderr, /not retrying/);
+  },
+);
+
+test(
+  'retry-fetch.ps1 retries a gallery outage reported as a warning next to "No match was found" (with pwsh)',
+  { skip: !HAS_PWSH },
+  () => {
+    // What Install-Module prints when it cannot reach the PowerShell Gallery at all.
+    for (const call of ['Install-Fake', 'Install-Fake -ErrorAction Stop']) {
+      const res = runPsScript(`
+$null = New-Module -Name FakeGallery -ScriptBlock {
+  $script:calls = 0
+  function Install-Fake {
+    [CmdletBinding()] param()
+    $script:calls++
+    if ($script:calls -lt 2) {
+      Write-Warning "Unable to resolve package source 'https://www.powershellgallery.com/api/v2'."
+      Write-Error "No match was found for the specified search criteria and module name 'PSScriptAnalyzer'. Try Get-PSRepository to see all available registered module repositories."
+      return
+    }
+    "installed on call $script:calls"
+  }
+} | Import-Module
+& $RetryFetch -Attempts 3 -Delays 0 -ScriptBlock { ${call} }`);
+      assert.equal(res.status, 0, `${call}: ${res.stdout}${res.stderr}`);
+      assert.match(res.stdout, /installed on call 2/, call);
+      assert.match(res.stderr, /retrying in 0s/, call);
+    }
+  },
+);
+
+test(
+  'retry-fetch.ps1 fails at once on permanent refusals and packaging errors, and retries a 503 (with pwsh)',
+  { skip: !HAS_PWSH },
+  (t) => {
+    const permanent = [
+      'failed to get successful HTTP response from `https://static.crates.io/crates/nope/9.9.9/download` (192.0.2.20), got 404',
+      'error: caused by: http request returned an unsuccessful status code: 404',
+      'dpkg-deb: error: paste subprocess was killed by signal (Broken pipe)',
+      "Get:1 http://archive.ubuntu.com/ubuntu jammy/main amd64 libgnutls30 amd64 3.7.3\nE: Problem executing scripts",
+    ];
+    for (const line of permanent) {
+      const { counterFile, scriptPath } = makeNodeFixture(
+        t,
+        `console.error(${JSON.stringify(line)});
+process.exit(9);
+`,
+      );
+      const res = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
+      assert.equal(res.status, 9, `${line}: ${res.stderr}`);
+      assert.equal(readCount(counterFile), 1, `${line}: should not retry`);
+    }
+
+    const { counterFile, scriptPath } = makeNodeFixture(
+      t,
+      `if (count < 2) {
+  console.error('failed to get successful HTTP response from \`https://index.crates.io/config.json\`, got 503');
+  process.exit(101);
+}
+console.log('ok');
+`,
+    );
+    const res = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readCount(counterFile), 2);
   },
 );

@@ -346,7 +346,7 @@ jobs:
       # arrive in a change of their own rather than fail an unrelated one.
       - name: Install PSScriptAnalyzer
         shell: pwsh
-        run: ./scripts/retry-fetch.ps1 -ScriptBlock { Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force }
+        run: ./scripts/retry-fetch.ps1 -ScriptBlock { Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force -ErrorAction Stop }
       - shell: pwsh
         run: |
           Import-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0
