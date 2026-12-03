@@ -325,6 +325,29 @@ EOF
   exit 1
 }
 
+# Whether a new login shell has the directory on PATH, read the way `legion meta.doctor` reads it.
+# Debian's and Ubuntu's default ~/.profile adds ~/.local/bin once it exists, so a shell started
+# before the install can lack a directory that every later login has. stdin is /dev/null so a
+# profile cannot read the rest of a piped installer.
+login_path_has() {
+  login_shell="${SHELL:-/bin/sh}"
+  case "${login_shell##*/}" in
+    fish)
+      login_path="$("$login_shell" -l -c 'printf "LEGIONPATH:%s:LEGIONPATH" (string join : $PATH)' </dev/null 2>/dev/null)" || return 1
+      ;;
+    sh | bash | dash | zsh | ksh | mksh)
+      login_path="$("$login_shell" -l -c 'printf "LEGIONPATH:%s:LEGIONPATH" "$PATH"' </dev/null 2>/dev/null)" || return 1
+      ;;
+    *)
+      login_path="$(/bin/sh -l -c 'printf "LEGIONPATH:%s:LEGIONPATH" "$PATH"' </dev/null 2>/dev/null)" || return 1
+      ;;
+  esac
+  case "$login_path" in
+    *":$1:"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 main() {
   trap cleanup EXIT HUP INT TERM
 
@@ -436,9 +459,15 @@ main() {
   case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)
-      printf '\nNote: %s is not on your PATH.\n' "$INSTALL_DIR"
-      printf 'Add it to your shell profile so legion can be run by name:\n'
-      printf '  export PATH="$HOME/.local/bin:$PATH"\n'
+      if login_path_has "$INSTALL_DIR"; then
+        printf '\nNote: %s is not on this shell'"'"'s PATH yet, but your login profile adds it,\n' "$INSTALL_DIR"
+        printf 'so legion runs by name after you log in again. For this shell only:\n'
+        printf '  export PATH="$HOME/.local/bin:$PATH"\n'
+      else
+        printf '\nNote: %s is not on your PATH.\n' "$INSTALL_DIR"
+        printf 'Add it to your shell profile so legion can be run by name:\n'
+        printf '  export PATH="$HOME/.local/bin:$PATH"\n'
+      fi
       ;;
   esac
 }
