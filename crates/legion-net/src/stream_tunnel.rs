@@ -1277,6 +1277,20 @@ mod tests {
             drop(unused);
             let non_local_dir = tempfile::tempdir().unwrap();
             let host = make_host(non_local_dir.path(), "studio", unused_port, &["192.0.2.1"]);
+            // The fallback first dials both loopback addresses, which refuse. Windows retries a
+            // refused connection for about two seconds, so the bound starts from what those two
+            // refusals take on this machine.
+            let refusals_started = Instant::now();
+            for loopback in [
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ] {
+                let _ = StdTcpStream::connect_timeout(
+                    &SocketAddr::new(loopback, unused_port),
+                    SELF_LOOPBACK_CONNECT_TIMEOUT,
+                );
+            }
+            let refusals = refusals_started.elapsed();
             let started = Instant::now();
             let mut out = Vec::new();
             let err = serve_with_options(
@@ -1296,8 +1310,8 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "non-local IP must be rejected locally without waiting on network connect timeout (took {:?})",
+                started.elapsed() < refusals + Duration::from_secs(2),
+                "non-local IP must be rejected locally without waiting on network connect timeout (took {:?}, loopback refusals alone {refusals:?})",
                 started.elapsed()
             );
             assert_eq!(err.code, ErrorCode::Unreachable);
