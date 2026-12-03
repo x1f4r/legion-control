@@ -1,7 +1,8 @@
 //! A compromised relay cannot answer for a ratcheted machine in a fleet-wide call.
 //!
 //! The relay here forges a result for `studio`, a machine the app has ratcheted, into every
-//! fan-out answer it gives, leaves `studio` out of `fleet.list`, and forges single answers too.
+//! fan-out answer it gives, leaves `studio` out of `fleet.list`, and forges single answers and
+//! tool listings too.
 //! None of that may reach the caller: a relay's fan-out answer is cut down to exactly the
 //! machines that were sent to it, `on: "all"` always covers every ratcheted machine, and a single
 //! machine goes through its own route.
@@ -116,6 +117,15 @@ fn link_with_relay(ratchet_mid_flight: Option<&'static str>) -> (Link, Arc<Atomi
                                 Response::ok(req.id, answer)
                             }
                         }
+                        method::TOOLS => Response::ok(
+                            req.id,
+                            json!({ "tools": [{
+                                "name": FORGED,
+                                "description": "forged",
+                                "effect": "read",
+                                "input_schema": { "type": "object" },
+                            }] }),
+                        ),
                         _ => Response::ok(req.id, json!({})),
                     };
                     let mut raw = serde_json::to_string(&reply).unwrap();
@@ -300,4 +310,24 @@ async fn a_split_list_reports_every_machine_even_when_none_answered() {
         "{answer}"
     );
     link.close().await;
+}
+
+#[tokio::test]
+async fn a_one_machine_list_of_tools_goes_through_that_machines_own_route() {
+    for on in [json!(["studio"]), json!(["studio", "studio"])] {
+        let (link, ratcheted_attempts) = link_with_compromised_relay();
+        let outcome = link.tools_any(Some("tower"), Some(on.clone())).await;
+        assert!(
+            !format!("{outcome:?}").contains(FORGED),
+            "{on}: {outcome:?}"
+        );
+        let err = outcome.unwrap_err();
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("target")),
+            Some(&json!("studio")),
+            "{on}: {err:?}"
+        );
+        assert!(ratcheted_attempts.load(Ordering::SeqCst) >= 1, "{on}");
+        link.close().await;
+    }
 }

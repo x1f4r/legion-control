@@ -2776,18 +2776,25 @@ impl Link {
         Ok((answering.unwrap_or(fallback_answering), merged))
     }
 
-    /// Lists tools through the first answering configured node, delegating single-machine `on`
-    /// targets to [`Link::tools_machine`]. Returns the answering node name and `ToolsResult` JSON.
+    /// Lists tools through the first answering configured node, delegating an `on` that names one
+    /// machine, alone or in a list, to [`Link::tools_machine`]. Returns the answering node name and
+    /// `ToolsResult` JSON.
     pub async fn tools_any(
         &self,
         preferred: Option<&str>,
         on: Option<Value>,
     ) -> Result<(String, Value), ErrorBody> {
         let parsed = parse_optional_target(on.clone())?;
-        if let Some(Target::One(machine)) = parsed {
-            let routed = self.tools_machine(&machine).await?;
+        // A list naming one machine, however often, is that machine's own listing too.
+        let sole = match &parsed {
+            Some(Target::One(machine)) => Some(machine.as_str()),
+            Some(Target::Many(names)) => sole_name(names),
+            Some(Target::All) | None => None,
+        };
+        if let Some(machine) = sole {
+            let routed = self.tools_machine(machine).await?;
             let answering = match routed.route {
-                Route::Direct => machine,
+                Route::Direct => machine.to_owned(),
                 Route::Relay { via } => via,
             };
             return Ok((answering, routed.value));
