@@ -52,7 +52,7 @@ Each item below names what an attacker class must not be able to do (`TM-N.M`), 
 - **TM-4.3 — No secret, token, invite, or out-of-grant path leakage in logs or errors.**
   `crates/legion-core/src/audit.rs` redacts sensitive field names, `env` values, secret CLI flags, URL credentials, PEM blocks, `Authorization` headers, `lgn_` tokens, and `legion-invite-1.` invites before writing `audit.jsonl`. HTTP request logs redact `/v1/content/<ticket>` segments regardless of leading slashes or query strings and never log `Authorization` headers or bodies. `Grant::check_path` and `Grant::check_create` omit resolved out-of-grant symlink targets and expanded Legion directory paths from error messages and `details`.
 - **TM-4.4 — Relay policy enforcement for low-role callers.**
-  Relayed RPC calls (`crates/legion-net/src/pool.rs`) and relayed streams (`crates/legion-net/src/stream_relay.rs`) verify pairing revocation and authorize the call against the relay node's own live `policy.toml` for the pinned principal, strip inner `as` fields from relayed stream requests, cap forwarding at `MAX_HOPS` (4), and run a background revocation watchdog on active relayed streams.
+  Relayed RPC calls (`crates/legion-net/src/pool.rs`) and relayed streams (`crates/legion-net/src/stream_relay.rs`) verify pairing revocation and authorize the call against the relay node's own live `policy.toml` for the pinned principal, strip inner `as` fields from relayed stream requests, cap forwarding at `MAX_HOPS` (3), and run a background revocation watchdog on active relayed streams.
 
 ## 5. A compromised relay machine (`TM-5`)
 
