@@ -643,6 +643,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_raw_extension_is_a_picture_the_media_table_thumbnails() {
+        use legion_core::media::{Category, ViewerMode, lookup_extension};
+        for ext in RAW_EXTENSIONS {
+            let entry = lookup_extension(ext).unwrap_or_else(|| panic!("{ext} is not listed"));
+            assert_eq!(entry.category, Category::Image, "{ext}");
+            assert_eq!(entry.viewer_mode, ViewerMode::ThumbOrFallback, "{ext}");
+        }
+    }
+
+    #[test]
     fn sniffs_containers_and_leaves_web_formats_alone() {
         assert_eq!(
             sniff_picture_container(b"II*\0\x08\0\0\0"),
