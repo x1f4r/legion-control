@@ -34,6 +34,14 @@ should start at boot before any login, also enable lingering once:
 sudo loginctl enable-linger "$USER"
 ```
 
+An upgrade replaces `/usr/bin/legion` but leaves a running `legion serve` on the old binary, because
+packages never restart user services. Restart it once the upgrade is done:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart legion-serve.service
+```
+
 ## Debian and Ubuntu (`.deb`)
 
 ### Build
