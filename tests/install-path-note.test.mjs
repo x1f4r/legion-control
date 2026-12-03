@@ -202,6 +202,27 @@ test('a login shell that never prints the marked PATH counts as not adding it', 
   assert.match(out, STANDARD_NOTE);
 });
 
+for (const shell of ['tcsh', 'nu', 'pwsh']) {
+  test(`the installer does not guess for a ${shell} login and shows the standard note`, { skip }, () => {
+    // ~/.profile adds the directory, but only sh-family logins read it, so it says nothing
+    // about a ${shell} login.
+    const { out, calls } = install({ shell, profile: addsBin, dotProfile: addsBin });
+    assert.match(out, STANDARD_NOTE);
+    assert.doesNotMatch(out, ADDS_IT);
+    assert.deepEqual(calls, []);
+  });
+}
+
+for (const [label, shell] of [
+  ['unset', null],
+  ['empty', ''],
+]) {
+  test(`with SHELL ${label} the installer asks /bin/sh as a login shell`, { skip }, () => {
+    const { out } = install({ shell, dotProfile: addsBin });
+    assert.match(out, ADDS_IT);
+  });
+}
+
 test('the installer gives up on a login shell that hangs and shows the standard note', { skip }, () => {
   strays.length = 0;
   const { out, err, elapsed } = install({ profile: hangs });

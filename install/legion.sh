@@ -366,21 +366,23 @@ run_login_probe() {
   return "$probe_status"
 }
 
-# Whether a new login shell has the directory on PATH, read the way `legion meta.doctor` reads it.
+# Whether a new login shell has directory $1 on PATH, read the way `legion meta.doctor` reads it.
 # Debian's and Ubuntu's default ~/.profile adds ~/.local/bin once it exists, so a shell started
-# before the install can lack a directory that every later login has.
+# before the install can lack a directory that every later login has. Only shells whose login
+# startup and syntax are known are asked; /bin/sh stands in only when SHELL is unset or empty.
+# Anything else (tcsh, nu, elvish, pwsh) is "not known", and the caller shows the standard note.
 login_path_has() {
-  login_shell="${SHELL:-/bin/sh}"
+  login_shell="${SHELL:-}"
+  [ -n "$login_shell" ] || login_shell=/bin/sh
   case "${login_shell##*/}" in
     fish)
       probe_command="printf '${LOGIN_PATH_MARKER}%s${LOGIN_PATH_MARKER}' (string join : \$PATH)"
       ;;
-    sh | bash | dash | zsh | ksh | mksh)
+    sh | ash | bash | dash | ksh | mksh | oksh | yash | zsh)
       probe_command="printf '${LOGIN_PATH_MARKER}%s${LOGIN_PATH_MARKER}' \"\$PATH\""
       ;;
     *)
-      login_shell=/bin/sh
-      probe_command="printf '${LOGIN_PATH_MARKER}%s${LOGIN_PATH_MARKER}' \"\$PATH\""
+      return 1
       ;;
   esac
   PROBE_FILE="$(mktemp "${TMPDIR:-/tmp}/legion-login-path.XXXXXX")" || return 1
