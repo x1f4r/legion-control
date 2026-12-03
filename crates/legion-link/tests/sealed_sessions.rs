@@ -11,6 +11,9 @@
 //!    plus optional `LEGION_MAIN_BIN` built from `origin/main` for both directions without hanging).
 //! 4. Live relay revocation watchdog cutting a live sealed session, and OpenSSH `PerSourcePenalties`
 //!    protection on loopback (tested without `PerSourcePenalties no`).
+//! 5. Bulk traffic through one sealed tunnel, each under a hard time limit: an upload and a download
+//!    at once with calls answered mid-transfer (one hop and two), six downloads with three uploads,
+//!    and a relay that stops reading, which must close only that tunnel.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -31,7 +34,7 @@ use common::{
 use legion_link::proto::ErrorCode;
 use legion_link::{
     Link, LinkConfig, LinkOptions, PutIfExists, PutRequest, REASON_HOST_KEY_MISMATCH,
-    REASON_SEAL_REQUIRED, Route,
+    REASON_SEAL_REQUIRED, Route, SshTimeouts,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1516,4 +1519,702 @@ async fn real_sealed_relay_revocation_cuts_live_session_and_per_source_penalties
 
     link_good.close().await;
     link_rev.close().await;
+}
+
+/// `size` bytes of a deterministic pattern for `seed`, built once up front so that sending and
+/// checking them costs the test next to nothing and the tunnel, not the test, sets the pace.
+fn pattern(size: usize, seed: u8) -> Vec<u8> {
+    (0..size)
+        .map(|pos| (pos.wrapping_mul(31).wrapping_add(usize::from(seed)) % 251) as u8)
+        .collect()
+}
+
+/// Writes `data` to `rel_path` under `node`'s home and returns the BLAKE3 hash `legion` reports.
+fn seed_bulk_file(legion_bin: &Path, node: &NodeDirs, rel_path: &str, data: &[u8]) -> String {
+    let full = node.user_home.join(rel_path);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&full, data).unwrap();
+    blake3_of_file(legion_bin, node, &format!("~/{rel_path}"))
+}
+
+/// Uploads `data` to `remote_path` on `machine` in 64 KiB writes, adding each to `progress`.
+async fn upload_bytes(
+    link: &Link,
+    machine: &str,
+    remote_path: &str,
+    data: &[u8],
+    hash: &str,
+    progress: &AtomicUsize,
+) -> Result<legion_link::PutResult, legion_link::proto::ErrorBody> {
+    let mut put = link
+        .open_put(
+            machine,
+            PutRequest {
+                path: remote_path.to_owned(),
+                size: data.len() as u64,
+                hash: hash.to_owned(),
+                mode: Some(0o644),
+                mtime: None,
+                if_exists: PutIfExists::Replace,
+            },
+        )
+        .await?;
+    for chunk in data.chunks(64 * 1024) {
+        put.write_all(chunk).await.map_err(|err| {
+            legion_link::proto::ErrorBody::new(ErrorCode::Failed, err.to_string())
+        })?;
+        progress.fetch_add(chunk.len(), Ordering::SeqCst);
+    }
+    put.finish().await
+}
+
+/// Downloads `path` from `machine` in 64 KiB reads, checks it equals `expected`, and adds each
+/// read to `progress`.
+async fn download_and_compare(
+    link: &Link,
+    machine: &str,
+    path: &str,
+    expected: &[u8],
+    progress: &AtomicUsize,
+) -> Result<(), String> {
+    let mut stream = link
+        .open_content(machine, path, 0, None)
+        .await
+        .map_err(|err| format!("opening {path} failed: {err}"))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0usize;
+    loop {
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|err| format!("reading {path} failed after {total} bytes: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        if expected.get(total..total + n) != Some(&buf[..n]) {
+            return Err(format!(
+                "{path} differs within bytes {total}..{}",
+                total + n
+            ));
+        }
+        total += n;
+        progress.fetch_add(n, Ordering::SeqCst);
+    }
+    if total != expected.len() {
+        return Err(format!(
+            "{path} ended after {total} of {} bytes",
+            expected.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Counts `stream.tunnel` audit records on `relay` for `target`, waiting up to 4 s for them to be
+/// written after the sessions closed.
+async fn tunnel_audits(relay: &NodeDirs, target: &str) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let count = audit_entries(relay)
+            .iter()
+            .filter(|e| e["tool"] == json!("stream.tunnel") && e["target"] == json!(target))
+            .count();
+        if count >= 1 || Instant::now() >= deadline {
+            return count;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// One upload and one download through the same sealed session to `machine`.
+struct UpAndDown<'a> {
+    machine: &'a str,
+    down_path: &'a str,
+    down_bytes: &'a [u8],
+    up_path: &'a str,
+    up_bytes: &'a [u8],
+    up_hash: &'a str,
+    /// Machines that must answer `meta.whoami` while both transfers are under way.
+    probes: &'a [&'a str],
+}
+
+/// Runs the upload and the download at once. Once each has moved a third of its bytes, every
+/// probe machine must answer `meta.whoami` within 10 s, before both transfers are done; then both
+/// transfers must complete intact. Everything happens within `limit`, so a deadlock fails the test
+/// instead of hanging it.
+async fn run_up_and_down_at_once(link: &Link, run: UpAndDown<'_>, limit: Duration) {
+    let up_progress = AtomicUsize::new(0);
+    let down_progress = AtomicUsize::new(0);
+    let both_done = tokio_util::sync::CancellationToken::new();
+    let up_checkpoint = run.up_bytes.len() / 3;
+    let down_checkpoint = run.down_bytes.len() / 3;
+
+    let transfers = async {
+        let (down, up) = tokio::join!(
+            download_and_compare(
+                link,
+                run.machine,
+                run.down_path,
+                run.down_bytes,
+                &down_progress
+            ),
+            upload_bytes(
+                link,
+                run.machine,
+                run.up_path,
+                run.up_bytes,
+                run.up_hash,
+                &up_progress,
+            ),
+        );
+        both_done.cancel();
+        (down, up)
+    };
+    let probes = async {
+        while up_progress.load(Ordering::SeqCst) < up_checkpoint
+            || down_progress.load(Ordering::SeqCst) < down_checkpoint
+        {
+            if both_done.is_cancelled() {
+                panic!("the transfers ended before reaching the probe checkpoint");
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let mut answered = Vec::new();
+        for machine in run.probes {
+            let who = tokio::time::timeout(
+                Duration::from_secs(10),
+                link.call_machine(machine, "meta.whoami", json!({}), |_| {}),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{machine} did not answer within 10 s while the transfers ran (up {} B, down {} B)",
+                    up_progress.load(Ordering::SeqCst),
+                    down_progress.load(Ordering::SeqCst)
+                )
+            })
+            .unwrap_or_else(|err| panic!("{machine} failed while the transfers ran: {err}"));
+            answered.push(who);
+        }
+        (answered, both_done.is_cancelled())
+    };
+
+    let ((down, up), (answered, finished_before_probes)) =
+        tokio::time::timeout(limit, async { tokio::join!(transfers, probes) })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "an upload and a download through one sealed tunnel did not finish within {limit:?} (up {} B, down {} B)",
+                    up_progress.load(Ordering::SeqCst),
+                    down_progress.load(Ordering::SeqCst)
+                )
+            });
+
+    assert!(
+        !finished_before_probes,
+        "the probes must be answered while the transfers are still running"
+    );
+    down.unwrap();
+    let up = up.unwrap();
+    assert_eq!(up.size, run.up_bytes.len() as u64);
+    assert_eq!(up.hash, run.up_hash);
+    for (machine, who) in run.probes.iter().zip(&answered) {
+        assert_eq!(who.value["node"], json!(machine), "{who:?}");
+    }
+}
+
+/// Builds a relay `tower` and a target `studio` behind it, pairs a fresh `Link` with `tower`,
+/// learns the fleet, and breaks the direct route to `studio` so it is reached sealed.
+async fn tower_and_studio(
+    root: &Path,
+    legion_bin: &Path,
+    options: LinkOptions,
+) -> (NodeDirs, NodeDirs, Link) {
+    let tower = NodeDirs::new(root, "tower", "tower", "127.0.0.1", true).expect("tower sshd");
+    let studio = NodeDirs::new(root, "studio", "studio", "127.0.0.1", true).expect("studio sshd");
+    wire_real_ssh_hop(root, &tower, "studio", &studio, legion_bin);
+    fs::write(
+        tower.legion_home.join("config/fleet.toml"),
+        "[machines.tower]\nssh = \"127.0.0.1\"\n\n[machines.studio]\nssh = \"studio\"\n",
+    )
+    .unwrap();
+    fs::write(
+        studio.legion_home.join("config/fleet.toml"),
+        "[machines.studio]\nssh = \"127.0.0.1\"\n",
+    )
+    .unwrap();
+    let invite_out = run_legion(
+        legion_bin,
+        &tower,
+        &[
+            "device.invite",
+            "name=handset",
+            "role=owner",
+            "allow_owner=true",
+        ],
+    );
+    let link = Link::with_options(LinkConfig::default(), options);
+    link.pair(invite_out["invite"].as_str().unwrap(), "handset")
+        .await
+        .unwrap();
+    link.learn().await.unwrap();
+    break_direct_port(&link, "studio");
+    (tower, studio, link)
+}
+
+fn loopback_options() -> LinkOptions {
+    LinkOptions {
+        allow_loopback_endpoints: true,
+        ..LinkOptions::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_sealed_upload_and_download_at_once_do_not_deadlock() {
+    let Some(legion_bin) = real_legion_bin_with_sshd(
+        "sealed_sessions::real_sealed_upload_and_download_at_once_do_not_deadlock",
+    ) else {
+        return;
+    };
+    let root = strict_tempdir();
+    let (tower, studio, link) =
+        tower_and_studio(root.path(), &legion_bin, loopback_options()).await;
+
+    const SIZE: usize = 48 * 1024 * 1024;
+    let down_bytes = pattern(SIZE, 11);
+    let up_bytes = pattern(SIZE, 29);
+    seed_bulk_file(&legion_bin, &studio, "files/down.bin", &down_bytes);
+    let up_hash = seed_bulk_file(&legion_bin, &tower, "files/up-src.bin", &up_bytes);
+
+    let warm = link
+        .call_machine("studio", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(warm.value["door"], json!("ssh"));
+    assert!(link.config().node("studio").unwrap().sealed);
+
+    run_up_and_down_at_once(
+        &link,
+        UpAndDown {
+            machine: "studio",
+            down_path: "~/files/down.bin",
+            down_bytes: &down_bytes,
+            up_path: "~/files/up.bin",
+            up_bytes: &up_bytes,
+            up_hash: &up_hash,
+            probes: &["studio", "tower"],
+        },
+        Duration::from_secs(120),
+    )
+    .await;
+
+    link.close().await;
+    assert_eq!(
+        tunnel_audits(&tower, "studio").await,
+        1,
+        "the transfers and calls must share one tunnel"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_sealed_six_downloads_and_three_uploads_share_one_tunnel() {
+    let Some(legion_bin) = real_legion_bin_with_sshd(
+        "sealed_sessions::real_sealed_six_downloads_and_three_uploads_share_one_tunnel",
+    ) else {
+        return;
+    };
+    let root = strict_tempdir();
+    let (tower, studio, link) =
+        tower_and_studio(root.path(), &legion_bin, loopback_options()).await;
+
+    const SIZE: usize = 8 * 1024 * 1024;
+    let mut downloads = Vec::new();
+    for i in 0..6u8 {
+        let bytes = Arc::new(pattern(SIZE, 10 + i));
+        seed_bulk_file(&legion_bin, &studio, &format!("files/dl-{i}.bin"), &bytes);
+        downloads.push(bytes);
+    }
+    let mut uploads = Vec::new();
+    for i in 0..3u8 {
+        let bytes = Arc::new(pattern(SIZE, 40 + i));
+        let hash = seed_bulk_file(&legion_bin, &tower, &format!("files/ul-{i}.bin"), &bytes);
+        uploads.push((bytes, hash));
+    }
+
+    let warm = link
+        .call_machine("studio", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(warm.value["door"], json!("ssh"));
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let mut set = tokio::task::JoinSet::new();
+        for (i, expected) in downloads.into_iter().enumerate() {
+            let link = link.clone();
+            set.spawn(async move {
+                let progress = AtomicUsize::new(0);
+                download_and_compare(
+                    &link,
+                    "studio",
+                    &format!("~/files/dl-{i}.bin"),
+                    &expected,
+                    &progress,
+                )
+                .await
+                .unwrap_or_else(|err| panic!("download {i}: {err}"));
+            });
+        }
+        for (i, (bytes, hash)) in uploads.into_iter().enumerate() {
+            let link = link.clone();
+            set.spawn(async move {
+                let progress = AtomicUsize::new(0);
+                let done = upload_bytes(
+                    &link,
+                    "studio",
+                    &format!("~/files/uploaded-{i}.bin"),
+                    &bytes,
+                    &hash,
+                    &progress,
+                )
+                .await
+                .unwrap_or_else(|err| panic!("upload {i}: {err}"));
+                assert_eq!(done.size, SIZE as u64);
+                assert_eq!(done.hash, hash);
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            joined.unwrap();
+        }
+    })
+    .await
+    .expect("six downloads and three uploads through one tunnel must finish within 120 s");
+
+    link.close().await;
+    assert_eq!(
+        tunnel_audits(&tower, "studio").await,
+        1,
+        "all nine transfers must share one tunnel"
+    );
+}
+
+/// Forwards connections on a loopback port to `upstream` until `freeze` is cancelled, then stops
+/// reading both sockets without closing them, like a peer that stopped reading entirely.
+async fn spawn_freeze_proxy(
+    upstream: std::net::SocketAddr,
+    freeze: tokio_util::sync::CancellationToken,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> u16 {
+    async fn pump(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        freeze: tokio_util::sync::CancellationToken,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            let read = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                () = freeze.cancelled() => {
+                    // Hold both sockets open, reading nothing, until the test ends.
+                    shutdown.cancelled().await;
+                    return;
+                }
+                res = from.read(&mut buf) => res,
+            };
+            match read {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if to.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                res = listener.accept() => res,
+            };
+            let Ok((client, _)) = accepted else {
+                return;
+            };
+            let Ok(server) = tokio::net::TcpStream::connect(upstream).await else {
+                continue;
+            };
+            let (client_r, client_w) = client.into_split();
+            let (server_r, server_w) = server.into_split();
+            tokio::spawn(pump(client_r, server_w, freeze.clone(), shutdown.clone()));
+            tokio::spawn(pump(server_r, client_w, freeze.clone(), shutdown.clone()));
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_sealed_stalled_peer_closes_its_tunnel_and_spares_the_relay_session() {
+    let Some(legion_bin) = real_legion_bin_with_sshd(
+        "sealed_sessions::real_sealed_stalled_peer_closes_its_tunnel_and_spares_the_relay_session",
+    ) else {
+        return;
+    };
+
+    let root = strict_tempdir();
+    let tower = NodeDirs::new(root.path(), "tower", "tower", "127.0.0.1", true).unwrap();
+    let studio1 = NodeDirs::new(root.path(), "studio1", "studio1", "127.0.0.1", true).unwrap();
+    let studio2 = NodeDirs::new(root.path(), "studio2", "studio2", "127.0.0.1", true).unwrap();
+    wire_real_ssh_hop(root.path(), &tower, "studio1", &studio1, &legion_bin);
+    wire_real_ssh_hop(root.path(), &tower, "studio2", &studio2, &legion_bin);
+    fs::write(
+        tower.legion_home.join("config/fleet.toml"),
+        "[machines.tower]\nssh = \"127.0.0.1\"\n\n[machines.studio1]\nssh = \"studio1\"\n\n[machines.studio2]\nssh = \"studio2\"\n",
+    )
+    .unwrap();
+    for (node, name) in [(&studio1, "studio1"), (&studio2, "studio2")] {
+        fs::write(
+            node.legion_home.join("config/fleet.toml"),
+            format!("[machines.{name}]\nssh = \"127.0.0.1\"\n"),
+        )
+        .unwrap();
+    }
+
+    // studio1's tunnels reach its sshd through a proxy the test can freeze.
+    let freeze = tokio_util::sync::CancellationToken::new();
+    let proxy_stop = tokio_util::sync::CancellationToken::new();
+    let _stop_proxy = proxy_stop.clone().drop_guard();
+    let upstream: std::net::SocketAddr =
+        format!("127.0.0.1:{}", studio1.sshd.port).parse().unwrap();
+    let proxy_port = spawn_freeze_proxy(upstream, freeze.clone(), proxy_stop.clone()).await;
+
+    const UP_SIZE: usize = 64 * 1024 * 1024;
+    let up_bytes = Arc::new(pattern(UP_SIZE, 77));
+    let up_hash = seed_bulk_file(&legion_bin, &tower, "files/stall.bin", &up_bytes);
+
+    let invite_out = run_legion(
+        &legion_bin,
+        &tower,
+        &[
+            "device.invite",
+            "name=handset",
+            "role=owner",
+            "allow_owner=true",
+        ],
+    );
+    // Short keepalives bound how long a stalled tunnel may hang: 1 s x (2 + 1) = 3 s.
+    let link = Link::with_options(
+        LinkConfig::default(),
+        LinkOptions {
+            allow_loopback_endpoints: true,
+            ssh_timeouts: SshTimeouts {
+                keepalive_interval: Some(Duration::from_secs(1)),
+                keepalive_max: 2,
+                ..SshTimeouts::default()
+            },
+            ..LinkOptions::default()
+        },
+    );
+    link.pair(invite_out["invite"].as_str().unwrap(), "handset")
+        .await
+        .unwrap();
+    link.learn().await.unwrap();
+    break_direct_port(&link, "studio1");
+    break_direct_port(&link, "studio2");
+
+    // Route studio1's own tunnel through the proxy now that pairing and learning are done.
+    fs::write(
+        studio1.legion_home.join("config/node.toml"),
+        format!(
+            "name = \"studio1\"\n\n[devices]\nhosts = [\"127.0.0.1\"]\nport = {proxy_port}\nuser = {:?}\nauthorized_keys = {}\nhost_keys = [{}]\n",
+            studio1.sshd.user,
+            toml_literal(&studio1.auth_keys),
+            toml_literal(&studio1.sshd.host_key_pub),
+        ),
+    )
+    .unwrap();
+
+    let w1 = link
+        .call_machine("studio1", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(w1.value["door"], json!("ssh"));
+    let w2 = link
+        .call_machine("studio2", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(w2.value["door"], json!("ssh"));
+
+    let progress = Arc::new(AtomicUsize::new(0));
+    let upload = {
+        let link = link.clone();
+        let up_hash = up_hash.clone();
+        let up_bytes = Arc::clone(&up_bytes);
+        let progress = Arc::clone(&progress);
+        tokio::spawn(async move {
+            upload_bytes(
+                &link,
+                "studio1",
+                "~/files/stalled.bin",
+                &up_bytes,
+                &up_hash,
+                &progress,
+            )
+            .await
+        })
+    };
+    while progress.load(Ordering::SeqCst) < 4 * 1024 * 1024 {
+        assert!(!upload.is_finished(), "the upload ended before the freeze");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    freeze.cancel();
+    let frozen_at = Instant::now();
+
+    // While studio1 reads nothing, the session to tower serves tower and studio2.
+    let (tower_mid, studio2_mid) = tokio::time::timeout(Duration::from_secs(5), async {
+        let t = link
+            .call_machine("tower", "meta.whoami", json!({}), |_| {})
+            .await
+            .unwrap();
+        let s2 = link
+            .call_machine("studio2", "meta.whoami", json!({}), |_| {})
+            .await
+            .unwrap();
+        (t, s2)
+    })
+    .await
+    .expect("the session to tower must stay usable while studio1 reads nothing");
+    assert_eq!(tower_mid.value["node"], json!("tower"));
+    assert_eq!(studio2_mid.value["node"], json!("studio2"));
+    assert_eq!(studio2_mid.value["door"], json!("ssh"));
+
+    let stalled = tokio::time::timeout(Duration::from_secs(20), upload)
+        .await
+        .expect("the stalled upload must fail within 20 s of the freeze")
+        .unwrap();
+    let err = stalled.expect_err("an upload to a peer that reads nothing must fail");
+    eprintln!(
+        "stalled upload failed {:?} after the freeze with {err}",
+        frozen_at.elapsed()
+    );
+    assert!(
+        progress.load(Ordering::SeqCst) < UP_SIZE,
+        "the upload must not have completed"
+    );
+
+    // The same session to tower still serves both machines afterwards.
+    let tower_after = tokio::time::timeout(
+        Duration::from_secs(5),
+        link.call_machine("tower", "meta.whoami", json!({}), |_| {}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(tower_after.value["node"], json!("tower"));
+    let studio2_after = tokio::time::timeout(
+        Duration::from_secs(5),
+        link.call_machine("studio2", "meta.whoami", json!({}), |_| {}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(studio2_after.value["node"], json!("studio2"));
+    assert_eq!(studio2_after.value["door"], json!("ssh"));
+
+    link.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_sealed_upload_and_download_at_once_through_two_hops() {
+    let Some(legion_bin) = real_legion_bin_with_sshd(
+        "sealed_sessions::real_sealed_upload_and_download_at_once_through_two_hops",
+    ) else {
+        return;
+    };
+
+    let root = strict_tempdir();
+    let hop1 = NodeDirs::new(root.path(), "hop1", "hop1", "127.0.0.1", true).unwrap();
+    let hop2 = NodeDirs::new(root.path(), "hop2", "hop2", "127.0.0.1", true).unwrap();
+    let studio = NodeDirs::new(root.path(), "studio", "studio", "127.0.0.1", true).unwrap();
+    wire_real_ssh_hop(root.path(), &hop1, "hop2", &hop2, &legion_bin);
+    wire_real_ssh_hop(root.path(), &hop2, "studio", &studio, &legion_bin);
+    fs::write(
+        hop1.legion_home.join("config/fleet.toml"),
+        "[machines.hop1]\nssh = \"127.0.0.1\"\n\n[machines.hop2]\nssh = \"hop2\"\n\n[machines.studio]\nvia = \"hop2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        hop2.legion_home.join("config/fleet.toml"),
+        "[machines.hop2]\nssh = \"127.0.0.1\"\n\n[machines.studio]\nssh = \"studio\"\n",
+    )
+    .unwrap();
+    fs::write(
+        studio.legion_home.join("config/fleet.toml"),
+        "[machines.studio]\nssh = \"127.0.0.1\"\n",
+    )
+    .unwrap();
+
+    const SIZE: usize = 48 * 1024 * 1024;
+    let down_bytes = pattern(SIZE, 53);
+    let up_bytes = pattern(SIZE, 71);
+    seed_bulk_file(&legion_bin, &studio, "files/down.bin", &down_bytes);
+    let up_hash = seed_bulk_file(&legion_bin, &hop1, "files/up-src.bin", &up_bytes);
+
+    let invite_out = run_legion(
+        &legion_bin,
+        &hop1,
+        &[
+            "device.invite",
+            "name=handset",
+            "role=owner",
+            "allow_owner=true",
+        ],
+    );
+    let link = Link::with_options(LinkConfig::default(), loopback_options());
+    let enrolled = link
+        .pair(invite_out["invite"].as_str().unwrap(), "handset")
+        .await
+        .unwrap();
+    assert_eq!(
+        enrolled.fleet.get("studio").map(|o| o.status.as_str()),
+        Some("synced"),
+        "{enrolled:?}"
+    );
+    link.learn().await.unwrap();
+    break_direct_port(&link, "hop2");
+    break_direct_port(&link, "studio");
+
+    let warm = link
+        .call_machine("studio", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(warm.value["door"], json!("ssh"));
+    assert_eq!(
+        warm.route,
+        Route::Relay {
+            via: "hop1".to_owned()
+        }
+    );
+
+    run_up_and_down_at_once(
+        &link,
+        UpAndDown {
+            machine: "studio",
+            down_path: "~/files/down.bin",
+            down_bytes: &down_bytes,
+            up_path: "~/files/up.bin",
+            up_bytes: &up_bytes,
+            up_hash: &up_hash,
+            probes: &["studio", "hop1"],
+        },
+        Duration::from_secs(180),
+    )
+    .await;
+
+    link.close().await;
 }

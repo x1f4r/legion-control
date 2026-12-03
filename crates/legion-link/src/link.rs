@@ -5529,6 +5529,7 @@ impl Link {
         let tunnel_io = TunnelIo {
             reader: greeted.reader,
             writer: greeted.writer,
+            diagnostics: greeted.stderr,
         };
         let tunnel_guard: Box<dyn Send + Sync> =
             Box::new((greeted.guard, TunnelCancelGuard(greeted.cancel)));
@@ -5849,6 +5850,14 @@ impl Drop for TunnelCancelGuard {
 struct TunnelIo {
     reader: tokio::io::BufReader<BoxStreamRead>,
     writer: BoxStreamWrite,
+    diagnostics: Option<Arc<crate::stderr::StderrTail>>,
+}
+
+#[cfg(feature = "ssh")]
+impl crate::ssh::TunnelTransport for TunnelIo {
+    fn diagnostics(&self) -> Option<Arc<crate::stderr::StderrTail>> {
+        self.diagnostics.clone()
+    }
 }
 
 #[cfg(feature = "ssh")]

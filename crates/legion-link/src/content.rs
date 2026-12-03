@@ -339,8 +339,8 @@ pub trait StreamOpener: Send + Sync + 'static {
     /// pipe.
     ///
     /// Defaults to [`Self::open_stream`]; transports whose ordinary content streams enforce a
-    /// pull-window abort cap (such as `russh`) override this with bounded backpressure so
-    /// concurrent inner streams never trip the content-stream buffer cap.
+    /// smaller pull-window abort cap (such as `russh`) override this with a non-blocking receive
+    /// queue sized for an inner multiplexed SSH session.
     fn open_tunnel_stream(
         &self,
         cancel: CancellationToken,
