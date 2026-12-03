@@ -2100,6 +2100,8 @@ impl Link {
         let mut last_relay_err: Option<ErrorBody> = None;
         let mut relay_auth_err: Option<ErrorBody> = None;
         let mut seal_unsupported_err: Option<ErrorBody> = None;
+        // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
+        let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
         let mut seal_eligible = cfg!(feature = "ssh")
             && entry.as_ref().is_some_and(|e| e.target.is_some())
@@ -2142,6 +2144,14 @@ impl Link {
                         }
                         // Older relay or target on a node that has not yet completed a sealed
                         // session: fall through to the legacy `relay` path on this relay.
+                    }
+                    Err(SealOpenError::OwnSshdUnreachable(err)) => {
+                        if entry_sealed {
+                            own_sshd_err.get_or_insert(err);
+                            continue;
+                        }
+                        // Pre-ratchet: target could not reach its own sshd; fall through to the
+                        // legacy `relay` path on this relay.
                     }
                     Err(SealOpenError::TargetAuthUnsynced(err)) => {
                         self.mark_unsynced(machine);
@@ -2265,6 +2275,9 @@ impl Link {
                 unsupported_err,
                 direct_err.as_ref(),
             ));
+        }
+        if entry_sealed && let Some(err) = own_sshd_err {
+            return Err(err);
         }
         if let Some(err) = direct_err.or(last_relay_err) {
             return Err(err);
@@ -2621,6 +2634,8 @@ impl Link {
         let mut last_relay_err: Option<ErrorBody> = None;
         let mut relay_auth_err: Option<ErrorBody> = None;
         let mut seal_unsupported_err: Option<ErrorBody> = None;
+        // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
+        let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
         let mut seal_eligible = cfg!(feature = "ssh")
             && entry.as_ref().is_some_and(|e| e.target.is_some())
@@ -2662,6 +2677,12 @@ impl Link {
                             if seal_unsupported_err.is_none() {
                                 seal_unsupported_err = Some(err);
                             }
+                            continue;
+                        }
+                    }
+                    Err(SealOpenError::OwnSshdUnreachable(err)) => {
+                        if entry_sealed {
+                            own_sshd_err.get_or_insert(err);
                             continue;
                         }
                     }
@@ -2799,6 +2820,9 @@ impl Link {
                 unsupported_err,
                 direct_err.as_ref(),
             ));
+        }
+        if entry_sealed && let Some(err) = own_sshd_err {
+            return Err(err);
         }
 
         if let Some(err) = direct_err.or(last_relay_err) {
@@ -3193,6 +3217,8 @@ impl Link {
         let mut relay_auth_err: Option<ErrorBody> = None;
         let mut old_relay_err: Option<ErrorBody> = None;
         let mut seal_unsupported_err: Option<ErrorBody> = None;
+        // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
+        let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
         let mut seal_eligible = cfg!(feature = "ssh")
             && entry.as_ref().is_some_and(|e| e.target.is_some())
@@ -3244,6 +3270,12 @@ impl Link {
                             if seal_unsupported_err.is_none() {
                                 seal_unsupported_err = Some(err);
                             }
+                            continue;
+                        }
+                    }
+                    Err(SealOpenError::OwnSshdUnreachable(err)) => {
+                        if entry_sealed {
+                            own_sshd_err.get_or_insert(err);
                             continue;
                         }
                     }
@@ -3384,6 +3416,12 @@ impl Link {
                 unsupported_err,
                 direct_err.as_ref(),
             ));
+        }
+        if entry_sealed
+            && relay_auth_err.is_none()
+            && let Some(err) = own_sshd_err
+        {
+            return Err(err);
         }
 
         if let Some(relay) = pinned_relay
@@ -3810,6 +3848,8 @@ impl Link {
         let mut relay_auth_err: Option<ErrorBody> = None;
         let mut old_relay_err: Option<ErrorBody> = None;
         let mut seal_unsupported_err: Option<ErrorBody> = None;
+        // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
+        let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
         let mut seal_eligible = cfg!(feature = "ssh")
             && entry.as_ref().is_some_and(|e| e.target.is_some())
@@ -3852,6 +3892,12 @@ impl Link {
                             if seal_unsupported_err.is_none() {
                                 seal_unsupported_err = Some(err);
                             }
+                            continue;
+                        }
+                    }
+                    Err(SealOpenError::OwnSshdUnreachable(err)) => {
+                        if entry_sealed {
+                            own_sshd_err.get_or_insert(err);
                             continue;
                         }
                     }
@@ -3973,6 +4019,12 @@ impl Link {
                 unsupported_err,
                 direct_err.as_ref(),
             ));
+        }
+        if entry_sealed
+            && relay_auth_err.is_none()
+            && let Some(err) = own_sshd_err
+        {
+            return Err(err);
         }
 
         Err(self.resolve_stream_fallback_error(
@@ -4477,6 +4529,7 @@ impl Link {
                     ) => return Err(StreamOpenError::Failed(err)),
                     Err(
                         SealOpenError::Unreachable(err)
+                        | SealOpenError::OwnSshdUnreachable(err)
                         | SealOpenError::UnknownMachine(err)
                         | SealOpenError::RelayAuthFailed(err)
                         | SealOpenError::TargetAuthUnsynced(err),
@@ -5477,6 +5530,16 @@ impl Link {
                         return Err(SealOpenError::UnknownMachine(body));
                     }
                     if matches!(body.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
+                        if body.code == ErrorCode::Unreachable
+                            && body
+                                .details
+                                .as_ref()
+                                .and_then(|d| d.get("reason"))
+                                .and_then(Value::as_str)
+                                == Some(crate::REASON_OWN_SSHD_UNREACHABLE)
+                        {
+                            return Err(SealOpenError::OwnSshdUnreachable(body));
+                        }
                         return Err(SealOpenError::Unreachable(body));
                     }
                     if body.code == ErrorCode::Denied {
@@ -5803,6 +5866,7 @@ enum SealOpenError {
     NotApplicable,
     UnsupportedRelay(ErrorBody),
     UnsupportedTarget(ErrorBody),
+    OwnSshdUnreachable(ErrorBody),
     TargetAuthUnsynced(ErrorBody),
     TargetIdentityFailed(ErrorBody),
     RelayAuthFailed(ErrorBody),
@@ -5822,6 +5886,7 @@ impl SealOpenError {
             ),
             SealOpenError::UnsupportedRelay(err)
             | SealOpenError::UnsupportedTarget(err)
+            | SealOpenError::OwnSshdUnreachable(err)
             | SealOpenError::TargetAuthUnsynced(err)
             | SealOpenError::TargetIdentityFailed(err)
             | SealOpenError::RelayAuthFailed(err)

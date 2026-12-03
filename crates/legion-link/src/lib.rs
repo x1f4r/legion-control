@@ -136,6 +136,9 @@ pub const REASON_TARGET_TOO_OLD: &str = "target_too_old";
 /// relay can open a sealed tunnel, so the client refuses to fall back to the legacy unsealed
 /// `relay` path (`code: "unsupported"`).
 pub const REASON_SEAL_REQUIRED: &str = "seal_required";
+/// Structured `details.reason` when a target node's `op: "tunnel"` cannot reach its own local
+/// `sshd` on loopback or any locally assigned advertised address (`code: "unreachable"`).
+pub const REASON_OWN_SSHD_UNREACHABLE: &str = "own_sshd_unreachable";
 /// Structured `details.reason` when neither this device nor its relay knows a machine by that name
 /// (`code: "not_found"`).
 pub const REASON_UNKNOWN_MACHINE: &str = "unknown_machine";

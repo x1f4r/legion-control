@@ -14,6 +14,7 @@
 //! 5. Bulk traffic through one sealed tunnel, each under a hard time limit: an upload and a download
 //!    at once with calls answered mid-transfer (one hop and two), six downloads with three uploads,
 //!    and a relay that stops reading, which must close only that tunnel.
+//! 6. A target that cannot reach its own sshd, before and after the ratchet.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -34,7 +35,7 @@ use common::{
 use legion_link::proto::ErrorCode;
 use legion_link::{
     Link, LinkConfig, LinkOptions, PutIfExists, PutRequest, REASON_HOST_KEY_MISMATCH,
-    REASON_SEAL_REQUIRED, Route, SshTimeouts,
+    REASON_OWN_SSHD_UNREACHABLE, REASON_SEAL_REQUIRED, Route, SshTimeouts,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2215,6 +2216,123 @@ async fn real_sealed_upload_and_download_at_once_through_two_hops() {
         Duration::from_secs(180),
     )
     .await;
+
+    link.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_sealed_own_sshd_unreachable_pre_ratchet_falls_back_post_ratchet_fails() {
+    let Some(legion_bin) = real_legion_bin_with_sshd(
+        "sealed_sessions::real_sealed_own_sshd_unreachable_pre_ratchet_falls_back_post_ratchet_fails",
+    ) else {
+        return;
+    };
+
+    let root = strict_tempdir();
+    let Some(tower) = NodeDirs::new(root.path(), "tower", "tower", "127.0.0.1", true) else {
+        return;
+    };
+    let Some(studio) = NodeDirs::new(root.path(), "studio", "studio", "127.0.0.1", true) else {
+        return;
+    };
+    let studio_exec = root.path().join("studio-exec.sh");
+    write_node_wrapper(&studio_exec, &legion_bin, &studio);
+    fs::write(
+        tower.legion_home.join("config/fleet.toml"),
+        format!(
+            "[machines.tower]\nssh = \"127.0.0.1\"\n\n[machines.studio]\ncommand = [{}, \"rpc\"]\n",
+            toml_literal(&studio_exec),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        studio.legion_home.join("config/fleet.toml"),
+        "[machines.studio]\nssh = \"127.0.0.1\"\n",
+    )
+    .unwrap();
+    let payload = b"own-sshd-fallback-bytes";
+    fs::write(studio.user_home.join("files/note.txt"), payload).unwrap();
+
+    let invite_out = run_legion(
+        &legion_bin,
+        &tower,
+        &[
+            "device.invite",
+            "name=handset",
+            "role=owner",
+            "allow_owner=true",
+        ],
+    );
+    let link = Link::with_options(
+        LinkConfig::default(),
+        LinkOptions {
+            allow_loopback_endpoints: true,
+            ..LinkOptions::default()
+        },
+    );
+    link.pair(invite_out["invite"].as_str().unwrap(), "handset")
+        .await
+        .unwrap();
+    link.learn().await.unwrap();
+    break_direct_port(&link, "studio");
+
+    let real_studio_port = studio.sshd.port;
+    let dead_port = unused_loopback_port();
+    let write_studio_port = |port: u16| {
+        fs::write(
+            studio.legion_home.join("config/node.toml"),
+            format!(
+                "name = \"studio\"\n\n[devices]\nhosts = [\"127.0.0.1\"]\nport = {port}\nuser = {:?}\nauthorized_keys = {}\nhost_keys = [{}]\n",
+                studio.sshd.user,
+                toml_literal(&studio.auth_keys),
+                toml_literal(&studio.sshd.host_key_pub),
+            ),
+        )
+        .unwrap();
+    };
+
+    // 1. Pre-ratchet: studio cannot reach its own sshd -> returns `own_sshd_unreachable`, and
+    //    legion-link falls back to the legacy unsealed relay path on `tower`.
+    write_studio_port(dead_port);
+    let pre_who = link
+        .call_machine("studio", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(pre_who.value["node"], json!("studio"));
+    assert_eq!(pre_who.value["door"], json!("rpc"));
+    assert!(!link.config().node("studio").unwrap().sealed);
+
+    let mut pre_content = link
+        .open_content("studio", "~/files/note.txt", 0, None)
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    pre_content.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, payload);
+
+    // 2. Restore studio's own sshd port and complete one sealed session -> ratchet engages.
+    write_studio_port(real_studio_port);
+    let sealed_who = link
+        .call_machine("studio", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(sealed_who.value["door"], json!("ssh"));
+    assert!(link.config().node("studio").unwrap().sealed);
+    link.close().await;
+
+    // 3. Post-ratchet: break studio's own sshd port again -> must NOT fall back to legacy relay,
+    //    must fail with Unreachable + details.reason == "own_sshd_unreachable".
+    write_studio_port(dead_port);
+    let post_err = link
+        .call_machine("studio", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(post_err.code, ErrorCode::Unreachable, "{post_err}");
+    assert_eq!(
+        post_err.details.as_ref().and_then(|d| d.get("reason")),
+        Some(&json!(REASON_OWN_SSHD_UNREACHABLE)),
+        "{post_err}"
+    );
 
     link.close().await;
 }
