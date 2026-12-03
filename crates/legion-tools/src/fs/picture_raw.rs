@@ -1028,7 +1028,9 @@ impl<R: Read + Seek> Walker<'_, R> {
             let Some(declared) = Endian::Big.u32(&head) else {
                 break;
             };
-            let kind: [u8; 4] = [head[4], head[5], head[6], head[7]];
+            let Some(kind) = head.get(4..8).and_then(|b| <[u8; 4]>::try_from(b).ok()) else {
+                break;
+            };
             let (mut header_len, size) = match declared {
                 0 => (8u64, end - pos),
                 1 => {
@@ -1057,7 +1059,10 @@ impl<R: Read + Seek> Walker<'_, R> {
                     .and_then(|b| <[u8; 16]>::try_from(b).ok());
                 header_len += 16;
             }
-            let body = pos + header_len;
+            // A `uuid` box's header can be longer than the size it declares.
+            let Some(body) = pos.checked_add(header_len) else {
+                break;
+            };
             if body <= box_end {
                 match (level, &kind, uuid) {
                     (Cr3Level::Top, b"moov", _) => {
@@ -1093,8 +1098,11 @@ impl<R: Read + Seek> Walker<'_, R> {
         let Some(head) = self.io.read_up_to(body, 64)? else {
             return Ok(());
         };
-        if let Some(idx) = head.windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) {
-            let offset = body + idx as u64;
+        if let Some(offset) = head
+            .windows(3)
+            .position(|w| w == [0xFF, 0xD8, 0xFF])
+            .and_then(|idx| body.checked_add(idx as u64))
+        {
             self.add_preview(offset, box_end.saturating_sub(offset));
         }
         Ok(())
@@ -1590,6 +1598,57 @@ mod tests {
             (TAG_SAMPLES_PER_PIXEL, 1, 1, 3),
         ]);
         assert_eq!((main.bits_per_sample, main.samples_per_pixel), (16, 3));
+    }
+
+    /// A reader of a file `u64::MAX` bytes long that holds `head` at its start, `tail` at its
+    /// end, and zeros between.
+    struct Ends {
+        head: Vec<u8>,
+        tail: Vec<u8>,
+        pos: u64,
+    }
+
+    impl Read for Ends {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let tail_at = u64::MAX - self.tail.len() as u64;
+            for (i, b) in buf.iter_mut().enumerate() {
+                let at = self.pos.saturating_add(i as u64);
+                *b = if at < self.head.len() as u64 {
+                    self.head[at as usize]
+                } else if at >= tail_at {
+                    self.tail[(at - tail_at) as usize]
+                } else {
+                    0
+                };
+            }
+            self.pos = self.pos.saturating_add(buf.len() as u64);
+            Ok(buf.len())
+        }
+    }
+
+    impl Seek for Ends {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            let SeekFrom::Start(at) = to else {
+                return Err(io::Error::other("only absolute seeks"));
+            };
+            self.pos = at;
+            Ok(at)
+        }
+    }
+
+    #[test]
+    fn cr3_boxes_at_the_end_of_the_largest_file_stop_cleanly() {
+        // A 64-bit `free` box spanning all but the last 12 bytes, then a `uuid` box whose size
+        // 0 ("to the end") leaves 12 bytes, less than its own 24-byte header.
+        let mut head = vec![0, 0, 0, 1];
+        head.extend_from_slice(b"free");
+        head.extend_from_slice(&(u64::MAX - 12).to_be_bytes());
+        let mut tail = vec![0, 0, 0, 0];
+        tail.extend_from_slice(b"uuid");
+        tail.extend_from_slice(&[0xAB; 4]);
+        let mut file = Ends { head, tail, pos: 0 };
+        let found = locate_raw_previews(&mut file, u64::MAX, RawLayout::Cr3).unwrap();
+        assert!(found.previews.is_empty());
     }
 
     #[test]
