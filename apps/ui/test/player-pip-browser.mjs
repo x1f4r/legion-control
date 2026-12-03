@@ -553,7 +553,7 @@ browserTest(
       // Scope to Activity rows: the Files row for the same file also sits in `main.main .list`
       // until the route change renders, and must never satisfy this wait.
       const transferRow = page
-        .locator('main.main .list a.row[href^="#/activity/"]', { hasText: /transfer-sample\.bin/ })
+        .locator('main.main .list a.row[href^="#/activity/"][aria-label*="transfer-sample.bin"]')
         .first();
       await tracker.waitForLocator(transferRow, 'transfer row in Activity');
       const initialRowText = await transferRow.innerText();
@@ -716,9 +716,11 @@ browserTest(
       releaseTransfer();
       await transferResponse;
       const transferRow = page
-        .locator('main.main .list a.row[href^="#/activity/"]', { hasText: /transfer-sample\.bin/ })
+        .locator('main.main .list a.row[href^="#/activity/"][aria-label*="transfer-sample.bin"]')
         .first();
       await tracker.waitForLocator(transferRow, 'transfer row in Activity after the job registered');
+      // The title may be fitted with an ellipsis; log what is shown so CI runs keep the evidence.
+      console.log(`Activity transfer row shows: ${JSON.stringify(await transferRow.innerText())}`);
       await tracker.waitForCondition(
         'transfer row reports Finished',
         async () => /\bFinished\b/.test(await transferRow.innerText()),
