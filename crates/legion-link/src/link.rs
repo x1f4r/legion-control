@@ -11731,4 +11731,249 @@ mod tests {
         );
         link.close().await;
     }
+
+    #[tokio::test]
+    async fn upsert_node_preserves_sealed_ratchet_across_repair_while_forget_resets_it() {
+        let target = crate::SshTarget {
+            hosts: vec!["192.0.2.10".to_owned()],
+            port: 22,
+            user: "me".to_owned(),
+            host_keys: vec![
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+                    .to_owned(),
+            ],
+        };
+        let mut cfg = LinkConfig::default();
+        let mut initial = NodeLink::ssh("studio", target.clone(), None);
+        initial.sealed = true;
+        cfg.upsert_node(initial);
+        assert!(cfg.node("studio").unwrap().sealed);
+
+        // In-place re-pair / upsert with `sealed: false` must preserve the ratchet.
+        let repaired = NodeLink::ssh("studio", target.clone(), None);
+        assert!(!repaired.sealed);
+        cfg.upsert_node(repaired);
+        assert!(
+            cfg.node("studio").unwrap().sealed,
+            "upsert_node on an SSH target must preserve existing.sealed"
+        );
+
+        // Forgetting the node clears the entry so a subsequent re-pair starts with sealed = false.
+        let link = Link::new(cfg);
+        link.forget("studio").await;
+        assert!(link.config().node("studio").is_none());
+        link.upsert_node(NodeLink::ssh("studio", target, None));
+        assert!(
+            !link.config().node("studio").unwrap().sealed,
+            "forget followed by re-pair must reset the sealed ratchet"
+        );
+    }
+
+    #[tokio::test]
+    async fn ratcheted_node_without_device_key_never_falls_back_to_unsealed_relay() {
+        use crate::put::{PutIfExists, PutRequest};
+
+        let relay_calls = Arc::new(AtomicUsize::new(0));
+        let relay_calls_bg = Arc::clone(&relay_calls);
+
+        let opener: SessionOpener = Arc::new(move |entry, _, cancel| {
+            let calls = Arc::clone(&relay_calls_bg);
+            Box::pin(async move {
+                if entry.node == "studio" {
+                    return Err(ErrorBody::new(
+                        ErrorCode::Unreachable,
+                        "direct studio unreachable",
+                    )
+                    .with_machine("studio"));
+                }
+                // Mock `tower` relay that WOULD happily answer unsealed relay RPC/tools/streams
+                // if `if entry_sealed { continue; }` were bypassed!
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                let (client_r, client_w) = tokio::io::split(client);
+                let (server_r, mut server_w) = tokio::io::split(server);
+                let node_name = entry.node.clone();
+                let calls_rpc = Arc::clone(&calls);
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(server_r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let resp = match req.method.as_str() {
+                            method::HELLO => Response::ok(
+                                req.id,
+                                json!({
+                                    "node": node_name,
+                                    "version": "0.1.0",
+                                    "protocol": 1,
+                                    "os": "linux",
+                                    "arch": "x86_64",
+                                    "systems": [],
+                                }),
+                            ),
+                            method::TOOLS | method::CALL => {
+                                calls_rpc.fetch_add(1, Ordering::SeqCst);
+                                Response::ok(req.id, json!({"node": "studio", "tools": []}))
+                            }
+                            _ => Response::ok(req.id, json!({})),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        if server_w.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                struct CountingRelayHandle {
+                    calls: Arc<AtomicUsize>,
+                }
+                struct CountingRelayStreamOpener {
+                    calls: Arc<AtomicUsize>,
+                }
+                impl crate::content::StreamOpener for CountingRelayStreamOpener {
+                    fn open_stream(
+                        &self,
+                        _cancel: CancellationToken,
+                    ) -> Pin<
+                        Box<
+                            dyn Future<
+                                    Output = Result<
+                                        crate::content::RawStream,
+                                        crate::content::StreamOpenError,
+                                    >,
+                                > + Send
+                                + '_,
+                        >,
+                    > {
+                        let calls = Arc::clone(&self.calls);
+                        Box::pin(async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let (c_r, mut s_w) = tokio::io::duplex(4096);
+                            let (mut s_r, c_w) = tokio::io::duplex(4096);
+                            tokio::spawn(async move {
+                                let _ = s_w
+                                    .write_all(
+                                        b"{\"protocol\":1,\"capabilities\":[\"stream.relay\"]}\n",
+                                    )
+                                    .await;
+                                let mut line = String::new();
+                                let mut br = BufReader::new(&mut s_r);
+                                if br.read_line(&mut line).await.is_ok() {
+                                    if line.contains("\"put\"") {
+                                        let _ = s_w.write_all(b"{\"offset\":0}\n").await;
+                                    } else {
+                                        let _ = s_w
+                                            .write_all(
+                                                b"{\"size\":4,\"offset\":0,\"length\":4,\"mtime\":{\"secs\":1,\"nanos\":0}}\nabcd",
+                                            )
+                                            .await;
+                                    }
+                                }
+                            });
+                            Ok(crate::content::RawStream {
+                                reader: Box::new(c_r),
+                                writer: Box::new(c_w),
+                                stderr: None,
+                                cancel: CancellationToken::new(),
+                                park: None,
+                                guard: None,
+                            })
+                        })
+                    }
+                }
+                impl crate::session::TransportHandle for CountingRelayHandle {
+                    fn collect_exit_info(
+                        &mut self,
+                        _wait_limit: Duration,
+                    ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>>
+                    {
+                        Box::pin(async { (Some(0), String::new()) })
+                    }
+                    fn close(
+                        self: Box<Self>,
+                        _grace: Duration,
+                    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                        Box::pin(async {})
+                    }
+                    fn stream_opener(&self) -> Option<Arc<dyn crate::content::StreamOpener>> {
+                        Some(Arc::new(CountingRelayStreamOpener {
+                            calls: Arc::clone(&self.calls),
+                        }))
+                    }
+                }
+
+                Session::open_transport(
+                    client_r,
+                    client_w,
+                    Box::new(CountingRelayHandle { calls }),
+                    &entry.node,
+                    None,
+                    Duration::from_secs(5),
+                    cancel,
+                )
+                .await
+                .map_err(|err| err.into_error())
+            })
+        });
+
+        // No device key, so `seal_eligible == false` even though `studio.sealed == true` and the
+        // paired relay `tower` is reachable.
+        let mut cfg = LinkConfig {
+            device_key: None,
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::local("tower", "/usr/local/bin/legion"));
+        let mut studio = NodeLink::ssh(
+            "studio",
+            crate::SshTarget {
+                hosts: vec!["192.0.2.10".to_owned()],
+                port: 22,
+                user: "me".to_owned(),
+                host_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea".to_owned()],
+            },
+            None,
+        );
+        studio.sealed = true;
+        cfg.upsert_node(studio);
+
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+
+        assert!(
+            link.call_machine("studio", "meta.whoami", json!({}), |_| {})
+                .await
+                .is_err(),
+            "ratcheted studio without device_key must not fall back to unsealed relay on call_machine"
+        );
+        assert!(
+            link.tools_machine("studio").await.is_err(),
+            "ratcheted studio without device_key must not fall back to unsealed relay on tools_machine"
+        );
+        assert!(
+            link.open_content("studio", "~/file.bin", 0, None)
+                .await
+                .is_err(),
+            "ratcheted studio without device_key must not fall back to unsealed relay on open_content"
+        );
+        assert!(
+            link.open_put(
+                "studio",
+                PutRequest {
+                    path: "~/file.bin".to_owned(),
+                    size: 4,
+                    hash: format!("blake3:{}", "0".repeat(64)),
+                    mode: None,
+                    mtime: None,
+                    if_exists: PutIfExists::Replace,
+                },
+            )
+            .await
+            .is_err(),
+            "ratcheted studio without device_key must not fall back to unsealed relay on open_put"
+        );
+        assert_eq!(
+            relay_calls.load(Ordering::SeqCst),
+            0,
+            "ratcheted node must never send a single unsealed relay request to tower"
+        );
+        link.close().await;
+    }
 }
