@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use common::Home;
@@ -3319,26 +3319,51 @@ fn spawn_unpaired_gate_stream(home: &Home, as_principal: &str) -> Child {
         .expect("spawn unpaired legion gate stream")
 }
 
+/// A stream session whose tunnel is open, with both of its pipes.
+///
+/// The reader stays open until the session has exited: a `legion stream` that finds its client's
+/// end of stdout closed takes the client for gone and exits non-zero.
+struct OpenTunnel {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
 /// Sends one request on a fresh stream session and returns the first reply line, leaving the
 /// session open while the reply is `{"tunnel": true}`.
-fn tunnel_reply(mut child: Child, request: &Value) -> (Value, Option<(Child, ChildStdin)>) {
+fn tunnel_reply(mut child: Child, request: &Value) -> (Value, Option<OpenTunnel>) {
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let _ = read_greeting(&mut stdout);
     write_json_line(&mut stdin, request);
     let reply = read_json_line(&mut stdout);
     if reply == json!({ "tunnel": true }) {
-        return (reply, Some((child, stdin)));
+        return (
+            reply,
+            Some(OpenTunnel {
+                child,
+                stdin,
+                stdout,
+            }),
+        );
     }
     drop(stdin);
     assert!(!child.wait().unwrap().success(), "{reply}");
     (reply, None)
 }
 
-fn close_tunnel(open: Option<(Child, ChildStdin)>) {
-    if let Some((mut child, stdin)) = open {
+/// Ends an open tunnel the way a client does, by closing its input, and expects a clean exit.
+fn close_tunnel(open: Option<OpenTunnel>) {
+    if let Some(OpenTunnel {
+        mut child,
+        stdin,
+        stdout,
+    }) = open
+    {
         drop(stdin);
-        assert!(wait_child_exit_within(&mut child, Duration::from_secs(4)).success());
+        let status = wait_child_exit_within(&mut child, Duration::from_secs(4));
+        drop(stdout);
+        assert!(status.success(), "{status:?}");
     }
 }
 
