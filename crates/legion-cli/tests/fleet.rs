@@ -330,7 +330,10 @@ fn run_helper(args: &[String]) -> ExitCode {
         // Writes its own PID then waits up to 30s so signal tests can verify remote child cleanup.
         "hold" => {
             let pid_file = Path::new(&rest[0]);
-            fs::write(pid_file, std::process::id().to_string()).unwrap();
+            // Write then rename, so a waiting test never reads the file while it is still empty.
+            let tmp = pid_file.with_extension("pid.tmp");
+            fs::write(&tmp, std::process::id().to_string()).unwrap();
+            fs::rename(&tmp, pid_file).unwrap();
             for _ in 0..600 {
                 std::thread::sleep(Duration::from_millis(50));
             }
