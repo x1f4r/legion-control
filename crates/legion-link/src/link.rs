@@ -2688,7 +2688,14 @@ impl Link {
             None => {}
             Some(Ok((node, value))) => {
                 if let Some(machine) = only_rest {
-                    results.insert(machine, MachineOutcome::Ok(value));
+                    // `node` answered for its one machine bare, but not even that answer counts
+                    // once the machine's ratchet has engaged, as it can while the call is in flight.
+                    let outcome = if self.is_node_sealed(&machine) {
+                        MachineOutcome::Error(ratcheted_in_flight_error(&machine, &node))
+                    } else {
+                        MachineOutcome::Ok(value)
+                    };
+                    results.insert(machine, outcome);
                 } else {
                     match serde_json::from_value::<FanOut>(value) {
                         Ok(fan_out) => {
@@ -7010,8 +7017,9 @@ struct SealSplit {
 ///
 /// A relay answers for the machines it was asked about and for nothing else: a result for any
 /// other machine, and above all for a ratcheted one (`is_ratcheted`), which only its sealed
-/// session may answer for, is dropped. A machine in `sent` the answer leaves out gets an error
-/// entry, so the caller sees every machine it asked about exactly once.
+/// session may answer for, is dropped. A machine in `sent` whose answer is dropped because it
+/// ratcheted while the call was in flight, or that the answer leaves out, gets an error entry, so
+/// the caller sees every machine it asked about exactly once.
 fn keep_sent_machines(
     node: &str,
     sent: &[String],
@@ -7023,6 +7031,8 @@ fn keep_sent_machines(
         .map(|machine| {
             let outcome = match answers.remove(machine) {
                 Some(outcome) if !is_ratcheted(machine) => outcome,
+                // Every machine sent was unratcheted, so this one ratcheted while in flight.
+                Some(_) => MachineOutcome::Error(ratcheted_in_flight_error(machine, node)),
                 _ => MachineOutcome::Error(
                     ErrorBody::new(
                         ErrorCode::Internal,

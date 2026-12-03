@@ -291,3 +291,34 @@ async fn a_one_machine_list_takes_the_machines_own_route_when_some_machine_is_ra
     assert_eq!(counts.direct_attempts.load(Ordering::SeqCst), 1);
     link.close().await;
 }
+
+fn is_dropped_in_flight(answer: &Value, machine: &str) -> bool {
+    answer["results"][machine]["error"]["details"]["cause"] == json!("ratcheted_in_flight")
+        && answer["results"][machine].get("ok").is_none()
+}
+
+#[tokio::test]
+async fn a_split_lists_rest_machines_take_no_answer_once_they_ratchet_in_flight() {
+    // `pi` alone is left for the relay, which answers for it bare.
+    let (link, _) = link_with_relay(RatchetPi::WhileRelayAnswers, true);
+    let (_, answer) = call_on(&link, json!(["studio", "pi"])).await.unwrap();
+    assert!(pi_ratcheted(&link));
+    assert_nothing_forged(&answer);
+    assert!(is_dropped_in_flight(&answer, "pi"), "{answer}");
+    assert!(
+        answer["results"]["studio"].get("error").is_some(),
+        "{answer}"
+    );
+    link.close().await;
+
+    // `pi` and `tower` are left for the relay, which answers with a fan-out.
+    let (link, _) = link_with_relay(RatchetPi::WhileRelayAnswers, true);
+    let (_, answer) = call_on(&link, json!(["studio", "pi", "tower"]))
+        .await
+        .unwrap();
+    assert!(pi_ratcheted(&link));
+    assert_nothing_forged(&answer);
+    assert!(is_dropped_in_flight(&answer, "pi"), "{answer}");
+    assert_eq!(answer["results"]["tower"]["ok"]["stdout"], json!("tower"));
+    link.close().await;
+}
