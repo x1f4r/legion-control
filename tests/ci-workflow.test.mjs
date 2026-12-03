@@ -80,6 +80,20 @@ test('the scripts and Rust legs run across Linux, macOS and Windows, and UI brow
   assert.match(ui, /node --test apps\/ui\/test\/browser\.test\.mjs/);
 });
 
+test('the sealed-session interop test runs on Linux against a legion built from main, never skipped', () => {
+  const rust = job('rust');
+  const build = /- name: Build legion from main for the interop tests\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
+  assert.match(build, /if: runner\.os == 'Linux'/);
+  assert.match(build, /git fetch --no-tags --depth=1 origin main/);
+  assert.match(build, /git archive FETCH_HEAD/);
+  assert.match(build, /-p legion-cli --bin legion --locked/);
+  assert.match(build, /--target-dir "\$PWD\/target\/main-base"/);
+  const link = /- name: Check legion-link with all features\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
+  assert.match(link, /LEGION_MAIN_BIN="\$PWD\/target\/main-base\/debug\/legion"/);
+  assert.match(link, /LEGION_REQUIRE_REAL_BINARY=1 cargo test -p legion-link --all-features --locked/);
+  assert.ok(rust.indexOf('Build legion from main for the interop tests') < rust.indexOf('Check legion-link with all features'));
+});
+
 test('only private-data reads a repository secret in checks.yml', () => {
   // The release keys never reach CI; the one secret the workflow reads is the private terms list,
   // and only the job that looks for them.

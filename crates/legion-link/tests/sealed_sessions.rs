@@ -8,7 +8,8 @@
 //! 2. Dual-boot `systems` failover, 2-hop chained `via`, and non-`127.0.0.1` `ListenAddress`
 //!    (`127.0.0.2`) advertised-address fallback.
 //! 3. Ratchet & interoperability against older relays and targets (always tested via real binaries
-//!    plus optional `LEGION_MAIN_BIN` built from `origin/main` for both directions without hanging).
+//!    plus `LEGION_MAIN_BIN` built from `origin/main` for both directions without hanging; required
+//!    whenever `LEGION_REQUIRE_REAL_BINARY` is set).
 //! 4. Live relay revocation watchdog cutting a live sealed session, and OpenSSH `PerSourcePenalties`
 //!    protection on loopback (tested without `PerSourcePenalties no`).
 //! 5. Bulk traffic through one sealed tunnel, each under a hard time limit: an upload and a download
@@ -1380,6 +1381,12 @@ async fn real_sealed_origin_main_interop_both_directions() {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
     else {
+        if common::require_real_binary() {
+            panic!(
+                "sealed_sessions::real_sealed_origin_main_interop_both_directions: LEGION_MAIN_BIN is not set (required because {} is enabled; build a pre-tunnel `legion` binary and set LEGION_MAIN_BIN)",
+                common::REQUIRE_REAL_BINARY_ENV
+            );
+        }
         eprintln!(
             "[real-binary] sealed_sessions::real_sealed_origin_main_interop_both_directions: skipped (LEGION_MAIN_BIN not set)"
         );

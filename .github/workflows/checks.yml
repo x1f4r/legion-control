@@ -219,15 +219,30 @@ jobs:
             crate="$(basename "$dir")"
             cargo test -p "$crate" --no-run --locked
           done
+      # The sealed-session interop test runs this build against a legion built from main, as relay
+      # and as target, to prove an older peer never hangs either side. Main's build gets a target
+      # directory of its own under target/, so the cache keeps it between runs.
+      - name: Build legion from main for the interop tests
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin main
+          main_src="$RUNNER_TEMP/legion-main"
+          rm -rf "$main_src"
+          mkdir -p "$main_src"
+          git archive FETCH_HEAD | tar -x -C "$main_src"
+          cargo build --manifest-path "$main_src/Cargo.toml" -p legion-cli --bin legion --locked \
+            --target-dir "$PWD/target/main-base"
       # Check legion-link with all features (including the in-process SSH and local desktop pipes)
-      # and verify the node binary does not pull russh in.
+      # and verify the node binary does not pull russh in. With LEGION_REQUIRE_REAL_BINARY set, a
+      # real-binary test that cannot find its binaries fails instead of skipping.
       - name: Check legion-link with all features
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           cargo clippy -p legion-link --all-targets --all-features --locked -- -D warnings
-          LEGION_BIN="$PWD/target/debug/legion" LEGION_REQUIRE_REAL_BINARY=1 \
-            cargo test -p legion-link --all-features --locked
+          LEGION_BIN="$PWD/target/debug/legion" LEGION_MAIN_BIN="$PWD/target/main-base/debug/legion" \
+            LEGION_REQUIRE_REAL_BINARY=1 cargo test -p legion-link --all-features --locked
           # Search the captured tree: with pipefail, `grep -q` leaving the pipe at its first
           # match can kill `cargo tree` and make the test read as "not found".
           CLI_TREE="$(cargo tree -p legion-cli --locked)"
