@@ -89,7 +89,8 @@ const MAX_INNER_CHANNELS: usize = MAX_CONCURRENT_SSH_STREAMS + 1;
 /// `MAX_INNER_CHANNELS * INNER_SSH_CHANNEL_WINDOW_SIZE` (18 MiB) plus SSH framing (under 1% at
 /// full 32 KiB packets); the remaining 6 MiB is headroom. Going past the cap means the far side
 /// ignored flow control (or a relay is injecting bytes), and the tunnel is closed with an error
-/// instead of growing.
+/// instead of growing. The queue packs packets into fixed slabs, so the memory behind it stays
+/// within the cap plus two slabs however small the packets are.
 const TUNNEL_BUFFER_CAP: usize = 24 * 1024 * 1024;
 
 // Every inner channel's full window, plus 4 MiB for framing, must fit under the cap.
@@ -1750,11 +1751,91 @@ impl Drop for SshStreamGuard {
     }
 }
 
+/// Size of one slab of a bridge's receive queue.
+///
+/// A received packet arrives as a [`russh`] `Bytes` that can keep alive the whole buffer it was
+/// sliced from, so keeping packets as they came made the real memory behind a queue of 1-byte
+/// packets more than 100 times the bytes it counted. Copying every packet into the newest slab
+/// instead bounds what a queue holds in memory to its counted bytes plus two partly used slabs,
+/// whatever the packet sizes; the copy costs one memcpy per byte.
+const RECEIVE_SLAB_BYTES: usize = 64 * 1024;
+
+/// Bytes a channel has received and its reader has not taken yet, packed into slabs of
+/// [`RECEIVE_SLAB_BYTES`].
+///
+/// Only the front slab can be partly read and only the back slab partly filled, so the slabs'
+/// total size never exceeds [`Self::len`] plus `2 * RECEIVE_SLAB_BYTES`.
+#[derive(Default)]
+struct SlabQueue {
+    slabs: VecDeque<Vec<u8>>,
+    /// Bytes of the front slab the reader has already taken.
+    head: usize,
+    /// Bytes received and not read yet.
+    len: usize,
+}
+
+impl SlabQueue {
+    /// Bytes received and not read yet.
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Copies `data` to the end of the queue.
+    fn push(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let room = self
+                .slabs
+                .back()
+                .map_or(0, |slab| RECEIVE_SLAB_BYTES - slab.len());
+            if room == 0 {
+                self.slabs.push_back(Vec::with_capacity(RECEIVE_SLAB_BYTES));
+                continue;
+            }
+            let take = room.min(data.len());
+            if let Some(slab) = self.slabs.back_mut() {
+                slab.extend_from_slice(&data[..take]);
+            }
+            self.len += take;
+            data = &data[take..];
+        }
+    }
+
+    /// Moves as many queued bytes as fit into `buf` and returns how many it moved.
+    fn read_into(&mut self, buf: &mut ReadBuf<'_>) -> usize {
+        let mut copied = 0;
+        while buf.remaining() > 0 && self.len > 0 {
+            let last = self.slabs.len() == 1;
+            let Some(front) = self.slabs.front_mut() else {
+                break;
+            };
+            let available = &front[self.head..];
+            let take = available.len().min(buf.remaining());
+            buf.put_slice(&available[..take]);
+            self.head += take;
+            self.len -= take;
+            copied += take;
+            if self.head == front.len() {
+                self.head = 0;
+                if last {
+                    // Keep the last slab for the next packets instead of allocating a new one.
+                    front.clear();
+                } else {
+                    self.slabs.pop_front();
+                }
+            }
+        }
+        copied
+    }
+
+    /// Drops everything queued and frees the slabs.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Default)]
 struct ChannelBufState {
-    queue: VecDeque<Box<dyn AsRef<[u8]> + Send>>,
-    head_offset: usize,
-    buffered: usize,
+    queue: SlabQueue,
     eof: bool,
     reader_dropped: bool,
     error: Option<io::Error>,
@@ -1775,8 +1856,7 @@ impl Drop for BoundedChannelReader {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let incomplete = !state.eof;
             state.reader_dropped = true;
-            state.queue = VecDeque::new();
-            state.buffered = 0;
+            state.queue.clear();
             incomplete
         };
         if should_cancel {
@@ -1798,25 +1878,7 @@ impl AsyncRead for BoundedChannelReader {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut copied = 0usize;
-        while buf.remaining() > 0 {
-            let Some(front) = state.queue.front() else {
-                break;
-            };
-            let slice = (**front).as_ref();
-            let front_len = slice.len();
-            let avail = &slice[state.head_offset..];
-            let take = avail.len().min(buf.remaining());
-            buf.put_slice(&avail[..take]);
-            state.head_offset += take;
-            state.buffered -= take;
-            copied += take;
-            if state.head_offset >= front_len {
-                state.queue.pop_front();
-                state.head_offset = 0;
-            }
-        }
-        if copied > 0 {
+        if state.queue.read_into(buf) > 0 {
             return Poll::Ready(Ok(()));
         }
         if let Some(err) = state.error.take() {
@@ -1928,9 +1990,7 @@ fn fail_channel_reader(state: &Mutex<ChannelBufState>, tail: &StderrTail, error:
     let mut state = state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.queue = VecDeque::new();
-    state.head_offset = 0;
-    state.buffered = 0;
+    state.queue.clear();
     state.error = Some(error);
     state.eof = true;
     if let Some(waker) = state.waker.take() {
@@ -2013,7 +2073,7 @@ fn bridge_nonblocking_channel(
                         rx_cancel.cancel();
                         break;
                     }
-                    if state.buffered.saturating_add(data.len()) > receive_cap {
+                    if state.queue.len().saturating_add(data.len()) > receive_cap {
                         // Free what is queued at once, hand the reader the error, and close only
                         // this channel; the session and its other channels carry on.
                         drop(state);
@@ -2026,8 +2086,8 @@ fn bridge_nonblocking_channel(
                         rx_cancel.cancel();
                         break;
                     }
-                    state.buffered += data.len();
-                    state.queue.push_back(Box::new(data));
+                    state.queue.push(&data);
+                    drop(data);
                     if let Some(waker) = state.waker.take() {
                         waker.wake();
                     }
@@ -2504,6 +2564,51 @@ mod tests {
             Some("opened"),
             "channel-open retries should outlast a 250 ms sshd reap window"
         );
+    }
+
+    #[test]
+    fn slab_queue_keeps_order_and_holds_at_most_two_slabs_beyond_its_bytes() {
+        let mut queue = SlabQueue::default();
+        let mut expected = std::collections::VecDeque::new();
+        let mut next = 0u8;
+        let mut out = vec![0u8; 3 * RECEIVE_SLAB_BYTES];
+        // Mixed packet sizes, including single bytes and packets larger than a slab, read back in
+        // uneven pieces.
+        for (round, size) in [1, 7, 1, 40_000, 1, 70_000, 3, 65_536, 1, 1, 200_000]
+            .into_iter()
+            .enumerate()
+        {
+            let packet: Vec<u8> = (0..size)
+                .map(|_| {
+                    next = next.wrapping_add(1);
+                    next
+                })
+                .collect();
+            queue.push(&packet);
+            expected.extend(packet);
+            let held: usize = queue.slabs.iter().map(Vec::capacity).sum();
+            assert!(held <= queue.len() + 2 * RECEIVE_SLAB_BYTES);
+            assert_eq!(queue.len(), expected.len());
+
+            let want = (round * 9_000 + 1).min(out.len());
+            let mut buf = ReadBuf::new(&mut out[..want]);
+            let got = queue.read_into(&mut buf);
+            let taken: Vec<u8> = expected.drain(..got).collect();
+            assert_eq!(buf.filled(), taken.as_slice());
+            let held: usize = queue.slabs.iter().map(Vec::capacity).sum();
+            assert!(held <= queue.len() + 2 * RECEIVE_SLAB_BYTES);
+        }
+        while queue.len() > 0 {
+            let mut buf = ReadBuf::new(&mut out);
+            let got = queue.read_into(&mut buf);
+            let taken: Vec<u8> = expected.drain(..got).collect();
+            assert_eq!(buf.filled(), taken.as_slice());
+        }
+        assert!(expected.is_empty());
+        // Fully read, the queue keeps one slab for reuse and nothing more.
+        assert!(queue.slabs.len() <= 1);
+        queue.clear();
+        assert!(queue.slabs.is_empty());
     }
 
     #[test]

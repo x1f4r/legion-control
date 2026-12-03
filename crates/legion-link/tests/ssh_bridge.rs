@@ -1,6 +1,10 @@
 //! The in-process SSH client's channel bridge against a scripted `russh` server on 127.0.0.1:
-//! a peer that ignores the end of input still gets `SSH_MSG_CHANNEL_CLOSE`, so the channel and
-//! the server's session slot are released.
+//!
+//! 1. A peer that floods 1-byte packets at a stream nobody reads: the receive queue's real memory
+//!    stays close to the bytes it counts, and once the peer passes the channel's cap only that
+//!    channel closes while the session keeps answering calls.
+//! 2. A peer that ignores the end of input: the bridge still sends `SSH_MSG_CHANNEL_CLOSE`, so
+//!    the channel and the server's session slot are released.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -14,10 +18,29 @@ use legion_link::{DeviceKey, Link, LinkConfig, LinkOptions, NodeLink, SshTarget}
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
+use tokio::sync::{Mutex, Notify};
 
-/// A server that answers a stream request with 16 bytes and then ignores the client's end of
-/// input.
+/// The tests measure this process's memory, so they never run at the same time.
+static SERIAL: Mutex<()> = Mutex::const_new(());
+
+/// Cap on what one stream channel may hold unread (`SSH_STREAM_BUFFER_CAP` in `ssh.rs`).
+const STREAM_CAP: usize = 2 * 4 * 1024 * 1024 + 256 * 1024;
+
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Answers a stream request, sends `small` 1-byte packets, waits for `go_on`, then sends
+    /// 1 KiB packets until the client closes the channel or `limit` bytes have gone out.
+    Flood { small: usize, limit: usize },
+    /// Answers a stream request with 16 bytes and then ignores the client's end of input.
+    IgnoreEof,
+}
+
 struct ServerState {
+    mode: Mode,
+    small_sent: AtomicUsize,
+    small_done: Notify,
+    go_on: Notify,
+    sent: AtomicUsize,
     stream_eof: AtomicBool,
     stream_close: AtomicBool,
     calls: AtomicUsize,
@@ -126,10 +149,13 @@ impl russh::server::Handler for Handler {
     async fn channel_eof(
         &mut self,
         channel: russh::ChannelId,
-        _session: &mut russh::server::Session,
+        session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         if self.stream == Some(channel) {
             self.state.stream_eof.store(true, Ordering::SeqCst);
+            if matches!(self.state.mode, Mode::Flood { .. }) {
+                session.close(channel)?;
+            }
         }
         Ok(())
     }
@@ -166,15 +192,45 @@ impl Handler {
             )
             .into_bytes()
         };
-        session.data(channel, ready(1024))?;
-        session.data(channel, vec![b'X'; 16])?;
+        match self.state.mode {
+            Mode::IgnoreEof => {
+                session.data(channel, ready(1024))?;
+                session.data(channel, vec![b'X'; 16])?;
+            }
+            Mode::Flood { small, limit } => {
+                session.data(channel, ready(1 << 40))?;
+                let handle = session.handle();
+                let state = Arc::clone(&self.state);
+                tokio::spawn(async move {
+                    for sent in 1..=small {
+                        if handle.data(channel, vec![b'A']).await.is_err() {
+                            break;
+                        }
+                        state.small_sent.store(sent, Ordering::SeqCst);
+                        state.sent.store(sent, Ordering::SeqCst);
+                    }
+                    state.small_done.notify_one();
+                    state.go_on.notified().await;
+                    // `russh` accepts data for a channel the client has closed, so stop on EOF.
+                    let chunk = vec![b'B'; 1024];
+                    while state.sent.load(Ordering::SeqCst) < limit
+                        && !state.stream_eof.load(Ordering::SeqCst)
+                    {
+                        if handle.data(channel, chunk.clone()).await.is_err() {
+                            break;
+                        }
+                        state.sent.fetch_add(chunk.len(), Ordering::SeqCst);
+                    }
+                });
+            }
+        }
         Ok(())
     }
 }
 
 /// Starts a server for one connection on 127.0.0.1 and returns a [`Link`] whose node `relay`
 /// reaches it.
-async fn start() -> (Link, Arc<ServerState>, tokio::task::JoinHandle<()>) {
+async fn start(mode: Mode) -> (Link, Arc<ServerState>, tokio::task::JoinHandle<()>) {
     let host_key = DeviceKey::generate().unwrap();
     let host_key_line = host_key.public_key_line("relay").unwrap();
     let mut config = russh::server::Config::default();
@@ -186,6 +242,11 @@ async fn start() -> (Link, Arc<ServerState>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let state = Arc::new(ServerState {
+        mode,
+        small_sent: AtomicUsize::new(0),
+        small_done: Notify::new(),
+        go_on: Notify::new(),
+        sent: AtomicUsize::new(0),
         stream_eof: AtomicBool::new(false),
         stream_close: AtomicBool::new(false),
         calls: AtomicUsize::new(0),
@@ -228,6 +289,46 @@ async fn start() -> (Link, Arc<ServerState>, tokio::task::JoinHandle<()>) {
     (link, state, server)
 }
 
+/// This process's resident memory in KiB (`None` where `/proc` is unavailable).
+fn rss_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kib| kib.parse().ok())
+}
+
+/// Samples resident memory every 5 ms until `stop` is set and returns the highest value seen.
+fn sample_peak_rss(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<u64> {
+    std::thread::spawn(move || {
+        let mut peak = 0;
+        while !stop.load(Ordering::SeqCst) {
+            peak = peak.max(rss_kib().unwrap_or(0));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        peak.max(rss_kib().unwrap_or(0))
+    })
+}
+
+/// Waits until resident memory has not grown for 300 ms, or `limit` has passed.
+async fn settle_rss(limit: Duration) -> u64 {
+    let deadline = Instant::now() + limit;
+    let mut last = rss_kib().unwrap_or(0);
+    let mut steady_since = Instant::now();
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = rss_kib().unwrap_or(0);
+        if now > last {
+            last = now;
+            steady_since = Instant::now();
+        } else if steady_since.elapsed() >= Duration::from_millis(300) {
+            break;
+        }
+    }
+    last
+}
+
 async fn wait_for(flag: &AtomicBool, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
@@ -240,8 +341,90 @@ async fn wait_for(flag: &AtomicBool, limit: Duration) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unread_small_packets_stay_within_the_cap_and_overflow_closes_only_that_channel() {
+    let _serial = SERIAL.lock().await;
+    // A megabyte of 1-byte packets shows what each packet costs; 1 KiB packets then fill the
+    // rest of the cap in a few seconds where 1-byte ones would take most of a minute.
+    const SMALL: usize = 1024 * 1024;
+    let (link, state, server) = start(Mode::Flood {
+        small: SMALL,
+        limit: STREAM_CAP + 4 * 1024 * 1024,
+    })
+    .await;
+    // Open the session first so only the stream's own memory is measured.
+    link.call("relay", "meta.whoami", json!({}), None, |_| {})
+        .await
+        .unwrap();
+    let before = settle_rss(Duration::from_secs(2)).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = sample_peak_rss(Arc::clone(&stop));
+
+    let stream = link
+        .open_content("relay", "~/flood.bin", 0, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(120), state.small_done.notified())
+        .await
+        .expect("the server sends its 1-byte packets within two minutes");
+    assert_eq!(state.small_sent.load(Ordering::SeqCst), SMALL);
+    let after_small = settle_rss(Duration::from_secs(5)).await;
+    let small_growth = after_small.saturating_sub(before);
+    let payload_kib = (SMALL / 1024) as u64;
+    eprintln!(
+        "{SMALL} unread 1-byte packets ({payload_kib} KiB): resident memory grew {small_growth} KiB"
+    );
+    let measured = rss_kib().is_some();
+    if measured {
+        // The counted bytes, two 64 KiB slabs, and room for allocator and runtime noise. Before
+        // packets were copied into slabs, this grew by over 100 times the payload.
+        assert!(
+            small_growth <= 2 * payload_kib + 2 * 1024,
+            "{SMALL} unread 1-byte packets ({payload_kib} KiB) grew resident memory by {small_growth} KiB"
+        );
+    }
+
+    // Fill the rest of the cap and go past it while nothing reads the stream.
+    state.go_on.notify_one();
+    let closed = wait_for(&state.stream_eof, Duration::from_secs(60)).await;
+    stop.store(true, Ordering::SeqCst);
+    let peak = sampler.join().unwrap();
+    let sent = state.sent.load(Ordering::SeqCst);
+    assert!(
+        closed,
+        "the client never closed the stream channel after {sent} unread bytes (cap {STREAM_CAP})"
+    );
+    let cap_kib = (STREAM_CAP / 1024) as u64;
+    let peak_growth = peak.saturating_sub(before);
+    eprintln!(
+        "closed after {sent} unread bytes: peak resident growth {peak_growth} KiB for a {cap_kib} KiB cap"
+    );
+    if measured {
+        // The queue itself holds at most the cap plus two slabs; the rest is the server running
+        // in this same process and the allocator.
+        assert!(
+            peak_growth <= 2 * cap_kib,
+            "peak resident growth {peak_growth} KiB passed twice the {cap_kib} KiB cap"
+        );
+    }
+
+    // Only that channel closed: the session still answers.
+    let calls_before = state.calls.load(Ordering::SeqCst);
+    let answer = link
+        .call("relay", "meta.whoami", json!({}), None, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(answer, json!({ "answered": true }));
+    assert_eq!(state.calls.load(Ordering::SeqCst), calls_before + 1);
+
+    drop(stream);
+    link.close().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_that_ignores_end_of_input_still_gets_channel_close() {
-    let (link, state, server) = start().await;
+    let _serial = SERIAL.lock().await;
+    let (link, state, server) = start(Mode::IgnoreEof).await;
     let mut stream = link
         .open_content("relay", "~/small.bin", 0, None)
         .await
