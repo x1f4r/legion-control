@@ -3539,30 +3539,40 @@ target = "unknown_peer"
 
     #[test]
     fn future_stamped_entries_and_tombstones_are_skipped_individually_with_warnings() {
-        let now: Timestamp = "2026-11-25T12:00:00.000Z".parse().unwrap();
-        let valid_ts = "2026-11-25T12:05:00.000Z";
-        let future_ts = "2026-11-28T00:00:00.000Z"; // > 24h in future
+        // Sanitizing never judges against a clock older than the binary's build time, so fixed
+        // dates stop being "future" once a build is newer than them: anchor to the build floor.
+        let now = "2026-11-25T12:00:00.000Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .max(build_time_floor());
+        let valid_ts =
+            format_timestamp(now.checked_add(jiff::SignedDuration::from_mins(5)).unwrap());
+        // More than the allowed 24 hours ahead.
+        let future_ts = format_timestamp(
+            now.checked_add(jiff::SignedDuration::from_hours(60))
+                .unwrap(),
+        );
 
         let mut incoming = FavoritesFile::default();
         incoming.entries.insert(
             "good-live".to_owned(),
-            sample_record("good", valid_ts, "pi"),
+            sample_record("good", &valid_ts, "pi"),
         );
         incoming.entries.insert(
             "future-live".to_owned(),
-            sample_record("future", future_ts, "pi"),
+            sample_record("future", &future_ts, "pi"),
         );
         incoming.removed.insert(
             "good-tomb".to_owned(),
             FavoriteTombstone {
-                removed_at: valid_ts.to_owned(),
+                removed_at: valid_ts.clone(),
                 removed_on: "pi".to_owned(),
             },
         );
         incoming.removed.insert(
             "future-tomb".to_owned(),
             FavoriteTombstone {
-                removed_at: future_ts.to_owned(),
+                removed_at: future_ts.clone(),
                 removed_on: "pi".to_owned(),
             },
         );
