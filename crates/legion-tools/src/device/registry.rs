@@ -4069,7 +4069,7 @@ mod tests {
         let names = ["handset", "tablet", "laptop", "phone", "watch"];
         let principals = ["device:handset", "device:tablet", "owner", "phone"];
         let roles: [Option<&str>; 4] = [Some("observer"), Some("editor"), Some("operator"), None];
-        let nodes = ["tower", "pi", "mac"];
+        let nodes = ["tower", "pi", "studio"];
         // Small timestamp pools so tie-breaks trigger frequently across all remaining fields.
         let paired_times = ["2026-11-24T09:00:00Z", "2026-11-24T09:30:00Z"];
         let times = ["2026-11-24T10:00:00Z", "2026-11-24T10:00:00.5Z"];
@@ -4190,7 +4190,7 @@ mod tests {
             principal: "device:alpha".to_owned(),
             role: Some("observer".to_owned()),
             paired_at: "2026-11-24T09:00:00Z".to_owned(),
-            paired_on: "mac".to_owned(),
+            paired_on: "studio".to_owned(),
             paired_by: Some(PairedBy {
                 principal: "owner".to_owned(),
                 device: None,
@@ -4256,7 +4256,7 @@ mod tests {
             principal: "device:alpha".to_owned(),
             fingerprint: Some("SHA256:alpha".to_owned()),
             paired_at: Some("2026-11-24T09:00:00Z".to_owned()),
-            paired_on: Some("mac".to_owned()),
+            paired_on: Some("studio".to_owned()),
             paired_by: Some(PairedBy {
                 principal: "owner".to_owned(),
                 device: None,
