@@ -122,6 +122,7 @@ use tokio::task::JoinSet;
 use super::audio_tags::{
     AudioFormat, CoverExtractMode, audio_format_for_path, mp4_has_video_track, parse_audio,
 };
+use super::decode_guard::{guard_decode, is_undecodable};
 use super::picture::{
     CapPolicy, PICTURE_INITIAL_HEAP_CAP_BYTES, PictureContainer, PictureRender, PictureRequest,
     render_container_picture, sniff_picture_container,
@@ -1263,31 +1264,35 @@ async fn thumb_audio(
     let resolved_decode = resolved.clone();
     let mut handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let extracted = parse_audio(
-            &mut file,
-            open_stamp.size,
-            format,
-            CoverExtractMode::ExtractBytes,
-            &resolved_decode,
-        )?;
-        verify_post_read_stamp(&resolved_decode, &file, open_stamp)?;
-        match extracted.cover {
-            Some(cover_bytes) => {
-                let (decode_bytes, profile, override_orientation) =
-                    select_decode_source(&resolved_decode, cover_bytes)?;
-                let thumb = decode_and_render_image_checked(
-                    &resolved_decode,
-                    decode_bytes,
-                    profile,
-                    override_orientation,
-                    size,
-                    fit,
-                    &abort_worker,
-                )?;
-                Ok::<Result<CachedThumb, super::audio_tags::ParsedAudioTags>, ErrorBody>(Ok(thumb))
+        guard_decode(|| {
+            let extracted = parse_audio(
+                &mut file,
+                open_stamp.size,
+                format,
+                CoverExtractMode::ExtractBytes,
+                &resolved_decode,
+            )?;
+            verify_post_read_stamp(&resolved_decode, &file, open_stamp)?;
+            match extracted.cover {
+                Some(cover_bytes) => {
+                    let (decode_bytes, profile, override_orientation) =
+                        select_decode_source(&resolved_decode, cover_bytes)?;
+                    let thumb = decode_and_render_image_checked(
+                        &resolved_decode,
+                        decode_bytes,
+                        profile,
+                        override_orientation,
+                        size,
+                        fit,
+                        &abort_worker,
+                    )?;
+                    Ok::<Result<CachedThumb, super::audio_tags::ParsedAudioTags>, ErrorBody>(Ok(
+                        thumb,
+                    ))
+                }
+                None => Ok(Err(extracted.tags)),
             }
-            None => Ok(Err(extracted.tags)),
-        }
+        })
     });
 
     let sleep = tokio::time::sleep(decode_timeout);
@@ -1602,6 +1607,11 @@ async fn thumb_image(
                 })?;
                 Ok(ThumbOutcome::Ok(thumb))
             }
+            WorkerOutcome::Rejected(err) if is_undecodable(&err) => {
+                // The decoder gave up mid-way and will give up the same way next time.
+                record_bad_thumb(cache, &resolved, handle_check, open_stamp, bad_key, &err).await;
+                Ok(ThumbOutcome::Error(err))
+            }
             WorkerOutcome::Rejected(err) | WorkerOutcome::TransientFailure(err) => {
                 // External kills, crashes, and normal format rejections are NOT cached as bad.
                 Ok(ThumbOutcome::Error(err))
@@ -1634,20 +1644,26 @@ async fn thumb_image(
     let abort_flag = Arc::new(AtomicBool::new(false));
     let abort_worker = Arc::clone(&abort_flag);
     let resolved_decode = resolved.clone();
+    let handle_bad = match file.try_clone() {
+        Ok(cloned) => cloned,
+        Err(err) => return Ok(ThumbOutcome::Error(map_io_error("read", &resolved, err))),
+    };
     let mut handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let bytes = read_open_file_verified(&resolved_decode, &file, open_stamp)?;
-        let (decode_bytes, profile, override_orientation) =
-            select_decode_source(&resolved_decode, bytes)?;
-        decode_and_render_image_checked(
-            &resolved_decode,
-            decode_bytes,
-            profile,
-            override_orientation,
-            size,
-            fit,
-            &abort_worker,
-        )
+        guard_decode(|| {
+            let (decode_bytes, profile, override_orientation) =
+                select_decode_source(&resolved_decode, bytes)?;
+            decode_and_render_image_checked(
+                &resolved_decode,
+                decode_bytes,
+                profile,
+                override_orientation,
+                size,
+                fit,
+                &abort_worker,
+            )
+        })
     });
 
     let sleep = tokio::time::sleep(decode_timeout);
@@ -1697,6 +1713,10 @@ async fn thumb_image(
             Ok(ThumbOutcome::Ok(thumb))
         }
         Err(err) if err.code == ErrorCode::Cancelled => Err(err),
+        Err(err) if is_undecodable(&err) => {
+            record_bad_thumb(cache, &resolved, handle_bad, open_stamp, bad_key, &err).await;
+            Ok(ThumbOutcome::Error(err))
+        }
         Err(err) => Ok(ThumbOutcome::Error(err)),
     }
 }
@@ -1865,6 +1885,11 @@ async fn thumb_container_picture(
                     record_bad_thumb(cache, &resolved, file, open_stamp, bad_key, &error).await;
                     return Ok(ThumbOutcome::Error(error));
                 }
+                PictureWorkerOutcome::Rejected(err) if is_undecodable(&err) => {
+                    // The decoder gave up mid-way and will give up the same way next time.
+                    record_bad_thumb(cache, &resolved, file, open_stamp, bad_key, &err).await;
+                    return Ok(ThumbOutcome::Error(err));
+                }
                 PictureWorkerOutcome::Rejected(err)
                 | PictureWorkerOutcome::TransientFailure(err) => {
                     return Ok(ThumbOutcome::Error(err));
@@ -1901,6 +1926,10 @@ async fn thumb_container_picture(
     let abort_flag = Arc::new(AtomicBool::new(false));
     let abort_worker = Arc::clone(&abort_flag);
     let resolved_decode = resolved.clone();
+    let handle_bad = match file.try_clone() {
+        Ok(cloned) => cloned,
+        Err(err) => return Ok(ThumbOutcome::Error(map_io_error("read", &resolved, err))),
+    };
     let mut handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut file = file;
@@ -1913,13 +1942,15 @@ async fn thumb_container_picture(
                 allow_needs_cap: false,
             },
         };
-        let rendered = render_container_picture(
-            &mut file,
-            open_stamp.size,
-            container,
-            request,
-            &abort_worker,
-        )?;
+        let rendered = guard_decode(|| {
+            render_container_picture(
+                &mut file,
+                open_stamp.size,
+                container,
+                request,
+                &abort_worker,
+            )
+        })?;
         verify_post_read_stamp(&resolved_decode, &file, open_stamp)?;
         match rendered {
             PictureRender::Thumb(thumb) => Ok(thumb),
@@ -1975,6 +2006,10 @@ async fn thumb_container_picture(
             Ok(ThumbOutcome::Ok(thumb))
         }
         Err(err) if err.code == ErrorCode::Cancelled => Err(err),
+        Err(err) if is_undecodable(&err) => {
+            record_bad_thumb(cache, &resolved, handle_bad, open_stamp, bad_key, &err).await;
+            Ok(ThumbOutcome::Error(err))
+        }
         Err(err) => Ok(ThumbOutcome::Error(err)),
     }
 }

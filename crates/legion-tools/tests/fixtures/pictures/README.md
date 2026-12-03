@@ -36,3 +36,15 @@ heif-enc -q 70 alpha.png -o alpha.heic
 
 The encoders' licenses do not extend to their output. TIFF and camera raw fixtures are built in
 test code instead (`tests/support/picture_fixtures.rs`).
+
+## Hostile files
+
+`hostile/` holds small synthetic files from a hostile-input review of the picture decoders. Each
+one made a decoder panic, allocate far more than its size, or spend seconds on almost nothing;
+the tests check that each now ends in a clean error. They were written byte by byte or found by
+mutating the fixtures above, and contain no picture content of their own.
+
+| File | What it exercises |
+| --- | --- |
+| `planar-tiled-rgb8.tif` | A spec-valid planar (PlanarConfiguration 2) tiled RGB TIFF that trips an assertion in `tiff` 0.11.3. |
+| `heic-sps-bit-depth-overflow.heic`, `heic-fuzz-panic-1.heic`, `heic-fuzz-panic-2.heic` | HEVC parameter sets whose bit depth fields overflow inside `heic-rs` 0.1.5 (a panic in debug builds only). |

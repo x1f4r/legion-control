@@ -41,6 +41,7 @@ use serde_json::{Value, json};
 
 use super::audio_tags::{AudioFormat, CoverExtractMode, ParsedAudioTags, parse_audio};
 use super::cancelled_error;
+use super::decode_guard::{guard_decode, silence_panic_messages};
 use super::picture::{
     CapPolicy, PictureContainer, PictureRender, PictureRequest, render_container_picture,
 };
@@ -906,6 +907,9 @@ fn open_inherited_stdin_regular_file(label_path: &Path) -> Result<(File, u64), E
 }
 
 fn run_worker_main(args: &[OsString]) -> ExitCode {
+    // A decoder panic the guards below cannot contain still ends the worker, but must not write
+    // the decoder's source locations where the parent reads.
+    silence_panic_messages();
     if args.first().is_some_and(|a| a == PROBE_BASELINE_ARG) {
         let baseline = process_rss_bytes(std::process::id()).unwrap_or(0);
         let _ = write_baseline_frame(baseline);
@@ -1002,20 +1006,22 @@ fn run_worker_main(args: &[OsString]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let outcome = select_decode_source(label_path, bytes).and_then(
-        |(decode_bytes, profile, override_orientation)| {
-            let no_abort = AtomicBool::new(false);
-            decode_and_render_image_checked(
-                label_path,
-                decode_bytes,
-                profile,
-                override_orientation,
-                size,
-                fit,
-                &no_abort,
-            )
-        },
-    );
+    let outcome = guard_decode(|| {
+        select_decode_source(label_path, bytes).and_then(
+            |(decode_bytes, profile, override_orientation)| {
+                let no_abort = AtomicBool::new(false);
+                decode_and_render_image_checked(
+                    label_path,
+                    decode_bytes,
+                    profile,
+                    override_orientation,
+                    size,
+                    fit,
+                    &no_abort,
+                )
+            },
+        )
+    });
 
     match outcome {
         Ok(thumb) => {
@@ -1062,13 +1068,15 @@ fn run_audio_tags_worker_main(args: &[OsString]) -> ExitCode {
 
     capped_alloc::set_memory_cap(parsed.heap_cap_usize);
 
-    match parse_audio(
-        &mut file,
-        file_len,
-        parsed.format,
-        CoverExtractMode::CheckOnly,
-        label_path,
-    ) {
+    match guard_decode(|| {
+        parse_audio(
+            &mut file,
+            file_len,
+            parsed.format,
+            CoverExtractMode::CheckOnly,
+            label_path,
+        )
+    }) {
         Ok(extracted) => {
             if write_tags_frame(STATUS_TAGS_OK, &extracted.tags).is_err() {
                 return ExitCode::from(1);
@@ -1113,13 +1121,15 @@ fn run_audio_cover_worker_main(args: &[OsString]) -> ExitCode {
 
     capped_alloc::set_memory_cap(parsed.heap_cap_usize);
 
-    let extracted = match parse_audio(
-        &mut file,
-        file_len,
-        format,
-        CoverExtractMode::ExtractBytes,
-        label_path,
-    ) {
+    let extracted = match guard_decode(|| {
+        parse_audio(
+            &mut file,
+            file_len,
+            format,
+            CoverExtractMode::ExtractBytes,
+            label_path,
+        )
+    }) {
         Ok(extracted) => extracted,
         Err(err) => {
             if write_err_frame(&err).is_err() {
@@ -1139,7 +1149,7 @@ fn run_audio_cover_worker_main(args: &[OsString]) -> ExitCode {
     drop(extracted.tags);
 
     let (decode_bytes, profile, override_orientation) =
-        match select_decode_source(label_path, cover_bytes) {
+        match guard_decode(|| select_decode_source(label_path, cover_bytes)) {
             Ok(selected) => selected,
             Err(err) => {
                 if write_err_frame(&err).is_err() {
@@ -1168,15 +1178,17 @@ fn run_audio_cover_worker_main(args: &[OsString]) -> ExitCode {
     }
 
     let no_abort = AtomicBool::new(false);
-    match decode_and_render_image_checked(
-        label_path,
-        decode_bytes,
-        profile,
-        override_orientation,
-        parsed.size,
-        parsed.fit,
-        &no_abort,
-    ) {
+    match guard_decode(|| {
+        decode_and_render_image_checked(
+            label_path,
+            decode_bytes,
+            profile,
+            override_orientation,
+            parsed.size,
+            parsed.fit,
+            &no_abort,
+        )
+    }) {
         Ok(thumb) => {
             if write_ok_frame(&thumb).is_err() {
                 return ExitCode::from(1);
@@ -1234,8 +1246,9 @@ fn run_picture_worker_main(args: &[OsString]) -> ExitCode {
         },
     };
     let no_abort = AtomicBool::new(false);
-    let written = match render_container_picture(&mut file, file_len, container, request, &no_abort)
-    {
+    let written = match guard_decode(|| {
+        render_container_picture(&mut file, file_len, container, request, &no_abort)
+    }) {
         Ok(PictureRender::Thumb(thumb)) => write_ok_frame(&thumb),
         Ok(PictureRender::NeedsCap(needed)) => write_needs_cap_frame(needed),
         Err(err) => write_err_frame(&err),
@@ -1863,16 +1876,7 @@ fn classify_common_worker_stop(
 }
 
 fn unexpected_worker_stop_error(tool: &str, display_path: &Path, output: &RunOutput) -> ErrorBody {
-    let detail = output.stderr.text.trim();
-    let summary = if let Some(sig) = output.signal {
-        format!("terminated by signal {sig}")
-    } else if !detail.is_empty() {
-        detail.lines().next().unwrap_or(detail).trim().to_owned()
-    } else if let Some(code) = output.exit_code {
-        format!("exited with status {code}")
-    } else {
-        "terminated unexpectedly".to_owned()
-    };
+    let summary = worker_stop_summary(tool, display_path, output);
     ErrorBody::new(
         ErrorCode::Failed,
         format!(
@@ -1883,6 +1887,35 @@ fn unexpected_worker_stop_error(tool: &str, display_path: &Path, output: &RunOut
     .with_hint(format!(
         "This failure was not caused by the memory limit; retry {tool}."
     ))
+}
+
+/// How a worker that wrote no reply ended, for an error message.
+///
+/// Only the signal or exit status is described. What the worker wrote to stderr comes from the
+/// decoders' own source (a stray debug print, say) and goes to this process's log, never into a
+/// reply.
+fn worker_stop_summary(tool: &str, display_path: &Path, output: &RunOutput) -> String {
+    let summary = if let Some(sig) = output.signal {
+        format!("terminated by signal {sig}")
+    } else if let Some(code) = output.exit_code {
+        format!("exited with status {code}")
+    } else {
+        "terminated unexpectedly".to_owned()
+    };
+    if let Some(first) = output
+        .stderr
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "legion: {tool} worker for {} {summary}; it wrote: {first}",
+            display_path.display()
+        );
+    }
+    summary
 }
 
 fn classify_audio_tags_output(
@@ -2083,16 +2116,7 @@ fn classify_worker_output(
     // Worker died for an external or unexpected reason (e.g. external SIGKILL/SIGTERM, host OOM
     // killer under unrelated memory pressure, or crash). Report truthfully and do NOT mark the
     // file bad in cache.
-    let detail = output.stderr.text.trim();
-    let summary = if let Some(sig) = output.signal {
-        format!("terminated by signal {sig}")
-    } else if !detail.is_empty() {
-        detail.lines().next().unwrap_or(detail).trim().to_owned()
-    } else if let Some(code) = output.exit_code {
-        format!("exited with status {code}")
-    } else {
-        "terminated unexpectedly".to_owned()
-    };
+    let summary = worker_stop_summary("fs.thumb", display_path, output);
     let err = ErrorBody::new(
         ErrorCode::Failed,
         format!(

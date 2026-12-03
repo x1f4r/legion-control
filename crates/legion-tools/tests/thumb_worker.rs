@@ -92,6 +92,7 @@ fn main() -> ExitCode {
         test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_uncached().await;
         test_property_hostile_bounds_through_real_worker().await;
         test_container_pictures_through_real_worker().await;
+        test_decoder_panics_end_in_a_cached_clean_error().await;
     });
 
     ExitCode::SUCCESS
@@ -4682,4 +4683,163 @@ async fn test_ffmpeg_sandbox_blocks_network_and_unauthorized_files() {
 
     drop(listener);
     eprintln!("FFMPEG_SANDBOX_PROOF PASSED");
+}
+
+/// What one direct `__thumb-worker --picture` run wrote and how it ended.
+struct PictureWorkerReply {
+    exit: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: String,
+    /// The reply frame's status byte (0 ok, 1 error, 4 needs a larger cap).
+    status: Option<u8>,
+    /// The error frame's body, when the status is 1.
+    error: Option<serde_json::Value>,
+}
+
+/// Runs this test binary's worker on `path` the way the server does, with the file on stdin.
+fn run_picture_worker_cli(
+    container: &str,
+    path: &std::path::Path,
+    heap_cap: u64,
+    allow_needs_cap: bool,
+) -> PictureWorkerReply {
+    let exe = std::env::current_exe().expect("current exe");
+    let out = std::process::Command::new(&exe)
+        .args([
+            "__thumb-worker",
+            "--picture",
+            container,
+            "256",
+            "contain",
+            &heap_cap.to_string(),
+            if allow_needs_cap { "1" } else { "0" },
+            "/x.pic",
+        ])
+        .env_clear()
+        .stdin(Stdio::from(fs::File::open(path).unwrap()))
+        .output()
+        .unwrap();
+    let body = match out.stdout.get(..4) {
+        Some(b"LGTB") => out.stdout.get(12..).unwrap_or_default(),
+        _ => &out.stdout[..],
+    };
+    let status = (body.get(..4) == Some(b"LGTW"))
+        .then(|| body.get(4).copied())
+        .flatten();
+    let error = (status == Some(1))
+        .then(|| {
+            let len = u32::from_le_bytes(body.get(5..9)?.try_into().ok()?) as usize;
+            serde_json::from_slice(body.get(9..9 + len)?).ok()
+        })
+        .flatten();
+    PictureWorkerReply {
+        exit: out.status.code(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        stdout: out.stdout.clone(),
+        status,
+        error,
+    }
+}
+
+/// True when `text` carries anything a decoder panic would add: the panic line, a source file or
+/// a dependency path.
+fn leaks_decoder_internals(text: &str) -> bool {
+    ["panicked", ".rs:", ".cargo", "registry", "/src/"]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
+/// A decoder panic (an assertion inside `tiff`, an overflow inside `heic-rs` in debug builds) ends
+/// in a clean `failed` error with a fixed message, nothing on stderr, and a bad-file record, both
+/// in the worker and through `fs.thumb`.
+async fn test_decoder_panics_end_in_a_cached_clean_error() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // `tiff` 0.11.3 asserts on this spec-valid planar tiled RGB picture in every build.
+    let planar = home.join("planar.tif");
+    fs::write(&planar, pf::fixture("hostile/planar-tiled-rgb8.tif")).unwrap();
+    // `heic-rs` 0.1.5 overflows reading this sequence parameter set; only debug builds panic.
+    let sps = home.join("sps.heic");
+    fs::write(
+        &sps,
+        pf::fixture("hostile/heic-sps-bit-depth-overflow.heic"),
+    )
+    .unwrap();
+
+    let reply = run_picture_worker_cli("tiff", &planar, 112 * 1024 * 1024, true);
+    assert_eq!(
+        reply.exit,
+        Some(0),
+        "the worker must survive: {}",
+        reply.stderr
+    );
+    assert_eq!(
+        reply.status,
+        Some(1),
+        "{:?}",
+        String::from_utf8_lossy(&reply.stdout)
+    );
+    let error = reply.error.unwrap();
+    assert_eq!(error["details"]["reason"], json!("undecodable"), "{error}");
+    assert!(reply.stderr.is_empty(), "stderr: {}", reply.stderr);
+    assert!(!leaks_decoder_internals(&error.to_string()), "{error}");
+
+    let reply = run_picture_worker_cli("heif", &sps, 112 * 1024 * 1024, true);
+    assert_eq!(
+        reply.exit,
+        Some(0),
+        "the worker must survive: {}",
+        reply.stderr
+    );
+    assert_eq!(reply.status, Some(1));
+    let error = reply.error.unwrap();
+    if cfg!(debug_assertions) {
+        assert_eq!(error["details"]["reason"], json!("undecodable"), "{error}");
+    }
+    assert!(reply.stderr.is_empty(), "stderr: {}", reply.stderr);
+    assert!(!leaks_decoder_internals(&error.to_string()), "{error}");
+
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let call = |path: &std::path::Path| {
+        let node = &node;
+        let path = path.to_string_lossy().into_owned();
+        async move {
+            node.call(Call::new(
+                Door::Cli,
+                "fs.thumb",
+                json!({"paths": [path], "size": 256}),
+            ))
+            .await
+            .unwrap()
+        }
+    };
+    let first = call(&planar).await;
+    let item = &first["results"][0];
+    assert_eq!(item["error"]["code"], json!("failed"), "{item}");
+    assert_eq!(
+        item["error"]["details"]["reason"],
+        json!("undecodable"),
+        "{item}"
+    );
+    assert!(!leaks_decoder_internals(&item.to_string()), "{item}");
+    let cache_dir = Paths::under(dir.path()).with_home(&home).thumb_cache_dir();
+    let entries = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".thumb"))
+        .count();
+    assert_eq!(entries, 1, "an undecodable file is remembered as bad");
+    let second = call(&planar).await;
+    assert_eq!(second["results"][0], first["results"][0]);
+
+    let item = &call(&sps).await["results"][0];
+    assert_eq!(item["error"]["code"], json!("failed"), "{item}");
+    assert!(!leaks_decoder_internals(&item.to_string()), "{item}");
 }

@@ -6,6 +6,7 @@
 //! cancellation and emitting `progress` events.
 
 mod audio_tags;
+mod decode_guard;
 mod manage;
 mod picture;
 mod picture_heif;

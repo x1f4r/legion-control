@@ -3459,6 +3459,77 @@ async fn thumb_refuses_truncated_and_hostile_pictures_cleanly() {
     assert_eq!(res["results"][0]["error"]["code"], json!("failed"), "{res}");
 }
 
+/// True when `text` carries anything a decoder panic would add: the panic line, a source file or
+/// a dependency path.
+fn leaks_decoder_internals(text: &str) -> bool {
+    ["panicked", ".rs:", ".cargo", "registry", "/src/"]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
+#[tokio::test]
+async fn thumb_contains_decoder_panics_and_remembers_the_file() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    // `tiff` 0.11.3 asserts on this spec-valid planar tiled RGB picture in every build.
+    let planar = f.work.join("planar.tif");
+    std::fs::write(&planar, pf::fixture("hostile/planar-tiled-rgb8.tif")).unwrap();
+    let first = f
+        .call("fs.thumb", json!({"paths": [f.p(&planar)], "size": 128}))
+        .await
+        .unwrap();
+    let item = &first["results"][0];
+    assert_eq!(item["error"]["code"], json!("failed"), "{item}");
+    assert_eq!(
+        item["error"]["details"]["reason"],
+        json!("undecodable"),
+        "{item}"
+    );
+    assert!(!leaks_decoder_internals(&item.to_string()), "{item}");
+    let cache = Paths::under(f.dir.path())
+        .with_home(&f.home)
+        .thumb_cache_dir();
+    let entries = std::fs::read_dir(&cache)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".thumb"))
+        .count();
+    assert_eq!(entries, 1, "an undecodable file is remembered as bad");
+    let second = f
+        .call("fs.thumb", json!({"paths": [f.p(&planar)], "size": 128}))
+        .await
+        .unwrap();
+    assert_eq!(second["results"][0], first["results"][0]);
+
+    // `heic-rs` 0.1.5 overflows reading this sequence parameter set; only debug builds panic.
+    for name in [
+        "heic-sps-bit-depth-overflow.heic",
+        "heic-fuzz-panic-1.heic",
+        "heic-fuzz-panic-2.heic",
+    ] {
+        let path = f.work.join(name);
+        std::fs::write(&path, pf::fixture(&format!("hostile/{name}"))).unwrap();
+        let res = f
+            .call("fs.thumb", json!({"paths": [f.p(&path)], "size": 128}))
+            .await
+            .unwrap();
+        let item = &res["results"][0];
+        assert_eq!(item["error"]["code"], json!("failed"), "{name}: {item}");
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                item["error"]["details"]["reason"],
+                json!("undecodable"),
+                "{name}: {item}"
+            );
+        }
+        assert!(
+            !leaks_decoder_internals(&item.to_string()),
+            "{name}: {item}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn thumb_handles_hostile_images_without_panicking_or_exhausting_memory() {
     let f = Fixture::new();
