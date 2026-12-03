@@ -74,7 +74,9 @@ pub(crate) fn validate_tunnel_fields(fields: &Map<String, Value>) -> Result<(), 
 /// Checks whether a caller may open a top-level `op: "tunnel"` on this target node.
 ///
 /// Only a delegating relay (never an HTTP door, never a paired device directly, and never a bare
-/// non-delegated call without `as`) carrying a non-`nobody` principal in `as` may open one.
+/// non-delegated call without `as`) carrying a non-`nobody` principal in `as` may open one. How
+/// that relay logged in does not matter here: a restricted `legion gate` key pinned to a delegating
+/// principal passes like a plain login, because the tunnel reaches only this machine's own sshd.
 pub(crate) fn authorise_tunnel_target(
     host: &Host,
     config: &ConfigStore,
@@ -160,11 +162,19 @@ pub(crate) fn authorise_tunnel_target(
 
 /// Checks whether a caller may open `op: "relay"` wrapping `op: "tunnel"` on this relay node.
 ///
+/// Which rule applies follows from how the session reached this machine, never from the request's
+/// own fields (`hops` included):
+///
 /// - HTTP tokens are always refused.
-/// - First hop (`hops == 0`, or any call carrying `pairing_id`): requires a live device pairing
-///   (`legion gate --pairing`) whose resolved principal does not have the `nobody` role.
-/// - Chained intermediate hop (`hops > 0` without `pairing_id`): requires a delegating caller
-///   carrying a non-`nobody` principal in `as`.
+/// - A session through `legion gate` (a device key or a hand-written restricted key) is a first
+///   hop: it needs a live device pairing (`--pairing`) whose resolved principal does not have the
+///   `nobody` role. Without a pairing it is refused, so a fleet machine that reaches this one
+///   through a restricted `legion gate --as owner` key can be a tunnel's target but not a relay
+///   in the middle of a chain.
+/// - Any other session came in through this machine's own login, as a relay from another fleet
+///   machine does: it needs a delegating caller carrying a non-`nobody` principal in `as`, the
+///   same rule as at the target. The owner's own OpenSSH session looks the same and passes too;
+///   it can already reach this machine's sshd itself.
 pub(crate) fn authorise_tunnel_relay(
     host: &Host,
     config: &ConfigStore,
@@ -172,7 +182,6 @@ pub(crate) fn authorise_tunnel_relay(
     door: Door,
     pairing_id: Option<&str>,
     as_principal: Option<&str>,
-    hops: u32,
 ) -> Result<String, (Option<String>, ErrorBody)> {
     if door == Door::Http {
         return Err((
@@ -215,28 +224,29 @@ pub(crate) fn authorise_tunnel_relay(
         return Ok(principal);
     }
 
-    if hops == 0 {
-        let policy = config.get::<Policy>().ok();
-        let caller = pinned
-            .map(str::to_owned)
-            .or_else(|| policy.map(|p| p.default_principal().to_owned()));
-        return Err((
-            caller,
-            ErrorBody::new(
-                ErrorCode::Denied,
-                "Opening a relayed stream tunnel requires a live paired device session.",
-            )
-            .with_hint(
-                "Only paired devices entering via `legion gate --pairing` may start a sealed tunnel.",
-            )
-            .with_details(json!({ "reason": "tunnel_requires_pairing" }))
-            .with_machine(host.name()),
-        ));
+    // Without `as` the caller forwards no device's session, so it would be the first hop, which
+    // only a paired device may be.
+    if door == Door::Ssh || as_principal.is_none() {
+        return Err((pinned.map(str::to_owned), unpaired_gate_tunnel_error(host)));
     }
 
-    // Chained intermediate hop (`hops > 0`, no pairing_id): same rule as target — delegating
-    // upstream relay carrying a non-`nobody` device principal in `as`.
+    // Node-to-node: the same rule as at the target, a delegating caller carrying a non-`nobody`
+    // principal in `as`.
     authorise_tunnel_target(host, config, pinned, door, None, as_principal)
+}
+
+/// Refusal for a relayed tunnel that would start here without a paired device: a `legion gate`
+/// session without a pairing, or a request that forwards no device in `as`.
+fn unpaired_gate_tunnel_error(host: &Host) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Denied,
+        "Opening a stream tunnel requires a live paired device session.",
+    )
+    .with_hint(
+        "Only paired devices entering via `legion gate --pairing` may start a sealed tunnel.",
+    )
+    .with_details(json!({ "reason": "tunnel_requires_pairing" }))
+    .with_machine(host.name())
 }
 
 /// Serves a local `op: "tunnel"` operation: connects to this node's own `sshd`, writes
@@ -878,7 +888,7 @@ mod tests {
 
         // An HTTP token never opens a relayed tunnel, whatever pairing it names.
         let (_, err) =
-            authorise_tunnel_relay(&host, &config, None, Door::Http, Some(pairing), None, 0)
+            authorise_tunnel_relay(&host, &config, None, Door::Http, Some(pairing), None)
                 .unwrap_err();
         assert_eq!(err.code, ErrorCode::Denied, "{err:?}");
         assert_eq!(
@@ -889,7 +899,7 @@ mod tests {
 
         // Nor does a removed pairing over SSH, even while its old session is still open.
         let (_, err) =
-            authorise_tunnel_relay(&host, &config, None, Door::Stream, Some(pairing), None, 0)
+            authorise_tunnel_relay(&host, &config, None, Door::Stream, Some(pairing), None)
                 .unwrap_err();
         assert_eq!(err.code, ErrorCode::Denied, "{err:?}");
         assert!(err.message.contains("removed"), "{err:?}");

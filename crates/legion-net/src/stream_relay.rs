@@ -267,10 +267,9 @@ fn authorise_relay(
     pairing_id: Option<&str>,
     as_principal: Option<&str>,
     inner_op: &Op,
-    hops: u32,
 ) -> Result<String, (Option<String>, ErrorBody)> {
     if matches!(inner_op, Op::Tunnel) {
-        return authorise_tunnel_relay(host, config, pinned, door, pairing_id, as_principal, hops);
+        return authorise_tunnel_relay(host, config, pinned, door, pairing_id, as_principal);
     }
     if let Some(pid) = pairing_id
         && let Err(error) = check_pairing_not_revoked(config, pid)
@@ -823,7 +822,6 @@ pub(crate) fn serve_relay_remote_spawned<R: Read + Send + 'static, W: Write>(
         options.pairing_id.as_deref(),
         as_principal.as_deref(),
         &inner_op,
-        hops,
     ) {
         Ok(principal) => principal,
         Err((principal, error)) => {
@@ -2182,7 +2180,6 @@ async fn relay_keep_open_gets<W: Write>(
                         options.pairing_id.as_deref(),
                         hdr.as_principal.as_deref(),
                         &inner_op,
-                        next_hops.saturating_sub(1),
                     ) {
                         Ok(p) => p,
                         Err((principal, error)) => {

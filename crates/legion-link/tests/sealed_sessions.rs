@@ -418,13 +418,67 @@ fn audit_entries(node: &NodeDirs) -> Vec<Value> {
 
 /// Wires `from`'s `~/.ssh/config` and `known_hosts` so `ssh <alias>` connects over real OpenSSH
 /// to `to`'s throwaway `sshd` using a generated key installed with `legion gate --as owner` on
-/// `to` (setting `LEGION_HOME` and `HOME` on `to` via `--home` and `SetEnv`).
+/// `to` (setting `LEGION_HOME` and `HOME` on `to` via `--home` and `SetEnv`), a hardened key a
+/// fleet machine may log in with.
 fn wire_real_ssh_hop(
     root: &Path,
     from: &NodeDirs,
     alias: &str,
     to: &NodeDirs,
     to_legion_bin: &Path,
+) {
+    let forced = format!(
+        "{} gate --as owner --home {}",
+        to_legion_bin.display(),
+        to.legion_home.display()
+    );
+    wire_real_ssh_hop_forced(root, from, alias, to, &forced);
+}
+
+/// Like [`wire_real_ssh_hop`], but `to` takes the key as the owner's own login, the way a fleet
+/// machine usually reaches another: the remote command runs in a shell that finds `legion` on
+/// `PATH` and reads `to`'s isolated `LEGION_HOME`, so `legion stream` pins no principal.
+fn wire_real_owner_login_hop(
+    root: &Path,
+    from: &NodeDirs,
+    alias: &str,
+    to: &NodeDirs,
+    to_legion_bin: &Path,
+) {
+    let login_dir = root.join(format!("owner-login-{alias}-{}", to.sshd.port));
+    let bin_dir = login_dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let legion_link = bin_dir.join("legion");
+    let shell = login_dir.join("login.sh");
+    fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\nexport LEGION_HOME='{}'\nexport HOME='{}'\nexport PATH='{}':\"$PATH\"\n\
+             unset XDG_CONFIG_HOME XDG_STATE_HOME\nexec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
+            to.legion_home.display(),
+            to.user_home.display(),
+            bin_dir.display(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        if !legion_link.exists() {
+            std::os::unix::fs::symlink(to_legion_bin, &legion_link).unwrap();
+        }
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = (to_legion_bin, legion_link);
+    wire_real_ssh_hop_forced(root, from, alias, to, &shell.display().to_string());
+}
+
+fn wire_real_ssh_hop_forced(
+    root: &Path,
+    from: &NodeDirs,
+    alias: &str,
+    to: &NodeDirs,
+    forced_command: &str,
 ) {
     let keygen = find_tool("ssh-keygen").unwrap();
     let key_path = root.join(format!("hop-key-{alias}-{}", from.sshd.port));
@@ -447,15 +501,10 @@ fn wire_real_ssh_hop(
     }
     let pub_key = fs::read_to_string(key_path.with_extension("pub")).unwrap();
     let pub_key = pub_key.trim();
-    // Authorize the relay key on `to` forced to `to`'s `legion gate --as owner --home <to.legion_home>`
-    // so `ssh <alias> legion rpc` and `ssh <alias> legion stream` hit `to`'s isolated LEGION_HOME.
+    // Authorize the relay key on `to` with `forced_command`, so `ssh <alias> legion rpc` and
+    // `ssh <alias> legion stream` hit `to`'s isolated LEGION_HOME.
     let mut existing_auth = fs::read_to_string(&to.auth_keys).unwrap_or_default();
-    let gate_line = format!(
-        "restrict,command=\"{} gate --as owner --home {}\" {}\n",
-        to_legion_bin.display(),
-        to.legion_home.display(),
-        pub_key
-    );
+    let gate_line = format!("restrict,command=\"{forced_command}\" {pub_key}\n");
     if !existing_auth.contains(&gate_line) {
         existing_auth.push_str(&gate_line);
         fs::write(&to.auth_keys, existing_auth).unwrap();
@@ -2152,7 +2201,9 @@ async fn real_sealed_upload_and_download_at_once_through_two_hops() {
     let hop1 = NodeDirs::new(root.path(), "hop1", "hop1", "127.0.0.1", true).unwrap();
     let hop2 = NodeDirs::new(root.path(), "hop2", "hop2", "127.0.0.1", true).unwrap();
     let studio = NodeDirs::new(root.path(), "studio", "studio", "127.0.0.1", true).unwrap();
-    wire_real_ssh_hop(root.path(), &hop1, "hop2", &hop2, &legion_bin);
+    // `hop2` relays in the middle of the chain, which only a plain login may do; `studio` ends it
+    // and takes the hardened key.
+    wire_real_owner_login_hop(root.path(), &hop1, "hop2", &hop2, &legion_bin);
     wire_real_ssh_hop(root.path(), &hop2, "studio", &studio, &legion_bin);
     fs::write(
         hop1.legion_home.join("config/fleet.toml"),
