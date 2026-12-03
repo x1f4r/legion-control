@@ -3680,28 +3680,15 @@ async fn test_container_pictures_through_real_worker() {
 
     let wide_tiff = home.join("wide.tif");
     fs::write(&wide_tiff, pf::tiff_rgb8(4000, 3000, None)).unwrap();
-    let exe = std::env::current_exe().expect("current exe");
-    let status = std::process::Command::new(&exe)
-        .args([
-            "__thumb-worker",
-            "--picture",
-            "tiff",
-            "256",
-            "contain",
-            "16777216",
-            "0",
-            "/x.tif",
-        ])
-        .env_clear()
-        .stdin(Stdio::from(fs::File::open(&wide_tiff).unwrap()))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
+    // Started the way the server starts it: on Windows the worker only checks that it is inside
+    // its AppContainer and refuses to read anything otherwise.
+    let reply = run_picture_worker_cli("tiff", &wide_tiff, 16 * 1024 * 1024, false).await;
     assert_eq!(
-        status.code(),
+        reply.exit,
         Some(legion_os::capped_alloc::CAP_EXCEEDED_EXIT_CODE),
-        "a 12 MP TIFF under a 16 MiB cap must stop at the allocator cap"
+        "a 12 MP TIFF under a 16 MiB cap must stop at the allocator cap; status {:?}, error {:?}",
+        reply.status,
+        reply.error
     );
 
     // 4. Hostile and truncated structures end in clean errors within the limits.
@@ -4697,32 +4684,48 @@ struct PictureWorkerReply {
     error: Option<serde_json::Value>,
 }
 
-/// Runs this test binary's worker on `path` the way the server does, with the file on stdin.
-fn run_picture_worker_cli(
+/// Runs this test binary's worker on `path` through the launcher the server uses, with the file
+/// on stdin and the worker sandbox applied.
+///
+/// Starting the worker any other way does not test the same thing everywhere: on Windows the
+/// worker only verifies that it runs inside its AppContainer and Job Object, so a plain child
+/// process replies with a sandbox error before it arms the heap cap or reads the file.
+async fn run_picture_worker_cli(
     container: &str,
     path: &std::path::Path,
     heap_cap: u64,
     allow_needs_cap: bool,
 ) -> PictureWorkerReply {
     let exe = std::env::current_exe().expect("current exe");
-    let out = std::process::Command::new(&exe)
-        .args([
-            "__thumb-worker",
-            "--picture",
-            container,
-            "256",
-            "contain",
-            &heap_cap.to_string(),
-            if allow_needs_cap { "1" } else { "0" },
-            "/x.pic",
-        ])
-        .env_clear()
-        .stdin(Stdio::from(fs::File::open(path).unwrap()))
-        .output()
-        .unwrap();
-    let body = match out.stdout.get(..4) {
-        Some(b"LGTB") => out.stdout.get(12..).unwrap_or_default(),
-        _ => &out.stdout[..],
+    let args = [
+        "__thumb-worker",
+        "--picture",
+        container,
+        "256",
+        "contain",
+        &heap_cap.to_string(),
+        if allow_needs_cap { "1" } else { "0" },
+        "/x.pic",
+    ]
+    .map(std::ffi::OsString::from)
+    .to_vec();
+    let out = legion_os::run::run(
+        legion_os::run::RunOptions::new(legion_os::shell::CommandSpec::Argv {
+            program: exe.into_os_string(),
+            args,
+        })
+        .stdin_file(fs::File::open(path).unwrap())
+        .raw_stdout(true)
+        .capture_limit(16 * 1024 * 1024)
+        .timeout(Duration::from_secs(60))
+        .sandbox(legion_os::sandbox::SandboxPolicy::Worker),
+    )
+    .await
+    .expect("start the worker");
+    let stdout = out.stdout_bytes;
+    let body = match stdout.get(..4) {
+        Some(b"LGTB") => stdout.get(12..).unwrap_or_default(),
+        _ => &stdout[..],
     };
     let status = (body.get(..4) == Some(b"LGTW"))
         .then(|| body.get(4).copied())
@@ -4734,11 +4737,11 @@ fn run_picture_worker_cli(
         })
         .flatten();
     PictureWorkerReply {
-        exit: out.status.code(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        stdout: out.stdout.clone(),
+        exit: out.exit_code,
+        stderr: out.stderr.text.clone(),
         status,
         error,
+        stdout: stdout.clone(),
     }
 }
 
@@ -4770,7 +4773,7 @@ async fn test_decoder_panics_end_in_a_cached_clean_error() {
     )
     .unwrap();
 
-    let reply = run_picture_worker_cli("tiff", &planar, 112 * 1024 * 1024, true);
+    let reply = run_picture_worker_cli("tiff", &planar, 112 * 1024 * 1024, true).await;
     assert_eq!(
         reply.exit,
         Some(0),
@@ -4791,7 +4794,7 @@ async fn test_decoder_panics_end_in_a_cached_clean_error() {
     );
     assert!(reply.stderr.is_empty(), "stderr: {}", reply.stderr);
 
-    let reply = run_picture_worker_cli("heif", &sps, 112 * 1024 * 1024, true);
+    let reply = run_picture_worker_cli("heif", &sps, 112 * 1024 * 1024, true).await;
     assert_eq!(
         reply.exit,
         Some(0),
