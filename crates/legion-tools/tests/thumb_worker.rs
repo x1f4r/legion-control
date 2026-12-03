@@ -3585,6 +3585,11 @@ async fn test_container_pictures_through_real_worker() {
                 "{name} at {size} {fit}: corners {:?}, expected {corners:?}",
                 pf::quadrants_of(&img)
             );
+            if name.starts_with("w-camera.") && fit == "contain" {
+                // The 640x480 preview covers 512, so a smaller embedded thumbnail must not win.
+                let long_side = img.width().max(img.height());
+                assert_eq!(long_side, 512, "{name} used a smaller rendering");
+            }
         }
     }
 

@@ -3342,6 +3342,10 @@ async fn thumb_renders_tiff_heif_and_camera_raw_previews_upright() {
                 // Contain keeps the displayed aspect ratio (small sources are not upscaled).
                 assert!(w.max(h) <= 256, "{name}: {w}x{h}");
                 assert_eq!(w * ah, h * aw, "{name} aspect at {size} {fit}: {w}x{h}");
+                if name.starts_with("camera.") {
+                    // The 320x240 preview covers the target, so a smaller thumbnail must not win.
+                    assert_eq!(w.max(h), 256, "{name} used a smaller rendering: {w}x{h}");
+                }
             }
             assert!(
                 pf::quadrants_match(pf::quadrants_of(&img), *corners),
