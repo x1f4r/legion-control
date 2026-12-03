@@ -7,6 +7,7 @@
 
 mod audio_tags;
 mod manage;
+mod picture;
 mod picture_heif;
 mod picture_raw;
 mod platform;

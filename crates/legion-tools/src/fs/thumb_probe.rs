@@ -121,6 +121,10 @@ pub(crate) const BPP_X10_WEBP_ANIMATED: u64 = 112; // 11.2 B/px
 /// BMP (24-bit RGB and 32-bit RGBA): worker-bisected 3.01–3.02 B/px at 4 MP (plus `source_bytes`);
 /// 4.4 B/px covers 32-bit RGBA with alpha.
 pub(crate) const BPP_X10_BMP: u64 = 44; // 4.4 B/px
+/// TIFF decoded with the `image` crate: the decoder's own buffer plus the picture it copies into,
+/// 8 B/px for 8-bit RGBA. Only used for labels and checks; TIFF admission sizes itself from IFD0
+/// (`picture::tiff_estimate`).
+pub(crate) const BPP_X10_TIFF: u64 = 80; // 8.0 B/px
 
 /// Specific format and encoding subtype discovered from the image header before decoding pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +151,7 @@ pub(crate) enum ImageSubtype {
     WebpLossless,
     WebpAnimated,
     Bmp,
+    Tiff,
 }
 
 impl ImageSubtype {
@@ -175,6 +180,7 @@ impl ImageSubtype {
             ImageSubtype::WebpLossless => BPP_X10_WEBP_LOSSLESS,
             ImageSubtype::WebpAnimated => BPP_X10_WEBP_ANIMATED,
             ImageSubtype::Bmp => BPP_X10_BMP,
+            ImageSubtype::Tiff => BPP_X10_TIFF,
         }
     }
 
@@ -203,6 +209,7 @@ impl ImageSubtype {
             ImageSubtype::WebpLossless => "lossless WebP",
             ImageSubtype::WebpAnimated => "animated WebP",
             ImageSubtype::Bmp => "BMP",
+            ImageSubtype::Tiff => "TIFF",
         }
     }
 }

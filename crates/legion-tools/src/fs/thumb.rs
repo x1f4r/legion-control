@@ -2173,6 +2173,19 @@ pub(crate) fn decode_and_render_image_checked(
         .with_hint("The image may be truncated, corrupted, or exceed memory limits.")
     })?;
 
+    render_decoded_image(path, img, orientation, target_size, fit, abort)
+}
+
+/// Downscales an already-decoded picture, applies its orientation, and encodes the thumbnail.
+/// Shared by every decoder so all formats resize, rotate and encode the same way.
+pub(crate) fn render_decoded_image(
+    path: &Path,
+    img: DynamicImage,
+    orientation: Orientation,
+    target_size: u32,
+    fit: ThumbFit,
+    abort: &AtomicBool,
+) -> Result<CachedThumb, ErrorBody> {
     if abort.load(Ordering::Acquire) {
         return Err(ErrorBody::new(
             ErrorCode::Timeout,
