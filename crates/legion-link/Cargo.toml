@@ -63,5 +63,10 @@ name = "ssh_bridge"
 path = "tests/ssh_bridge.rs"
 required-features = ["ssh"]
 
+[[test]]
+name = "fan_out_answers"
+path = "tests/fan_out_answers.rs"
+required-features = ["ssh"]
+
 [lints]
 workspace = true
