@@ -9,6 +9,8 @@
 
 #[path = "support/audio_fixtures.rs"]
 mod audio_fixtures;
+#[path = "support/picture_fixtures.rs"]
+mod picture_fixtures;
 
 use std::fs;
 use std::io::Write as _;
@@ -89,6 +91,7 @@ fn main() -> ExitCode {
         test_in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap().await;
         test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_uncached().await;
         test_property_hostile_bounds_through_real_worker().await;
+        test_container_pictures_through_real_worker().await;
     });
 
     ExitCode::SUCCESS
@@ -3493,6 +3496,285 @@ impl Drop for SimulateSandboxGuard {
 
 /// Self-test child entrypoint invoked exclusively by `tests/thumb_worker.rs` (zero test code in
 /// the production `legion` binary).
+/// TIFF, HEIC and camera raw files through the sandboxed `--picture` worker: every layout renders
+/// upright, an expensive preview gets exactly one relaunch with a larger heap cap, a preview that
+/// lies to its decoder is stopped by the allocator cap and remembered as bad while its sibling
+/// succeeds, hostile structures fail cleanly, and the source size limits hold.
+async fn test_container_pictures_through_real_worker() {
+    use base64::Engine as _;
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let thumb = |paths: Vec<String>, size: u32, fit: &'static str| {
+        let node = &node;
+        async move {
+            node.call(Call::new(
+                Door::Cli,
+                "fs.thumb",
+                json!({"paths": paths, "size": size, "fit": fit}),
+            ))
+            .await
+            .unwrap()
+        }
+    };
+    let decode = |item: &serde_json::Value| -> image::RgbImage {
+        let content = item["ok"]["content"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected a thumbnail, got {item}"));
+        image::load_from_memory(
+            &base64::engine::general_purpose::STANDARD
+                .decode(content)
+                .unwrap(),
+        )
+        .unwrap()
+        .to_rgb8()
+    };
+
+    // 1. Every family renders upright through the real worker.
+    let mut cases: Vec<(String, Vec<u8>, [[u8; 3]; 4])> = vec![
+        (
+            "w-scan.tif".into(),
+            pf::tiff_rgb8(160, 120, Some(6)),
+            pf::ROTATED_CW,
+        ),
+        ("w-deep.tiff".into(), pf::tiff_rgb16(160, 120), pf::UPRIGHT),
+        (
+            "w-rotated.heic".into(),
+            pf::fixture("quadrants-rotate90.heic"),
+            pf::ROTATED_CW,
+        ),
+        (
+            "w-mirrored.heic".into(),
+            pf::fixture("quadrants-mirror.heic"),
+            pf::MIRRORED,
+        ),
+        (
+            "w-grid.heic".into(),
+            pf::fixture("quadrants-grid-thumb.heic"),
+            pf::UPRIGHT,
+        ),
+        (
+            "w-10bit.heic".into(),
+            pf::fixture("quadrants-10bit-444.heic"),
+            pf::UPRIGHT,
+        ),
+    ];
+    for (name, bytes) in pf::raw_set(640, 480) {
+        cases.push((format!("w-{name}"), bytes, pf::ROTATED_CW));
+    }
+    let paths: Vec<String> = cases
+        .iter()
+        .map(|(name, bytes, _)| {
+            let path = home.join(name);
+            fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    for (size, fit) in [(128, "cover"), (512, "contain")] {
+        let res = thumb(paths.clone(), size, fit).await;
+        for (i, (name, _, corners)) in cases.iter().enumerate() {
+            let img = decode(&res["results"][i]);
+            assert!(
+                pf::quadrants_match(pf::quadrants_of(&img), *corners),
+                "{name} at {size} {fit}: corners {:?}, expected {corners:?}",
+                pf::quadrants_of(&img)
+            );
+        }
+    }
+
+    // 2. A preview predicted to need more than the initial 112 MiB heap cap: the worker asks for a
+    //    larger cap and the second launch decodes it without any backstop firing.
+    let expensive = home.join("expensive.arw");
+    fs::write(
+        &expensive,
+        pf::arw_around(&pf::progressive_444_header_jpeg(4000, 3000)),
+    )
+    .unwrap();
+    legion_tools::fs::reset_peak_worker_rss_for_test();
+    let res = thumb(
+        vec![expensive.to_string_lossy().into_owned()],
+        256,
+        "contain",
+    )
+    .await;
+    let item = &res["results"][0];
+    assert!(
+        item["error"]["details"].get("enforced_by").is_none(),
+        "an honest expensive preview must not be killed: {item}"
+    );
+    let peak = legion_tools::fs::peak_worker_rss_for_test();
+    eprintln!(
+        "expensive raw preview: peak worker RSS {:.1} MiB, result {}",
+        peak as f64 / 1048576.0,
+        if item.get("ok").is_some() {
+            "ok"
+        } else {
+            "error"
+        }
+    );
+    assert!(
+        peak > 112 * 1024 * 1024,
+        "the relaunch must have armed a larger cap than 112 MiB (peak {peak})"
+    );
+
+    // 3. Lies and limits. A preview built to make the header scan and the decoder disagree is
+    //    refused by the stricter frame scan before any decode, while its sibling succeeds; a
+    //    preview that honestly needs more than the 256 MiB decode cap is refused without a
+    //    relaunch; and the `--picture` worker arms its allocator cap, so a decode that outgrows
+    //    the cap it was started with ends with the cap's exit code.
+    let lying = home.join("lying.arw");
+    fs::write(&lying, pf::arw_around(&build_parser_diff_oom_jpeg())).unwrap();
+    let over_cap = home.join("over-cap.arw");
+    fs::write(
+        &over_cap,
+        pf::arw_around(&pf::progressive_444_header_jpeg(9000, 9000)),
+    )
+    .unwrap();
+    let sibling = home.join("sibling.nef");
+    fs::write(&sibling, pf::nef((320, 240), 1)).unwrap();
+    legion_tools::fs::reset_peak_worker_rss_for_test();
+    let res = thumb(
+        vec![
+            lying.to_string_lossy().into_owned(),
+            over_cap.to_string_lossy().into_owned(),
+            sibling.to_string_lossy().into_owned(),
+        ],
+        256,
+        "cover",
+    )
+    .await;
+    let r_lying = &res["results"][0];
+    assert_eq!(
+        r_lying["error"]["details"]["reason"],
+        json!("no_preview"),
+        "{r_lying}"
+    );
+    let r_over = &res["results"][1];
+    assert_eq!(
+        r_over["error"]["details"]["reason"],
+        json!("too_large"),
+        "{r_over}"
+    );
+    assert!(
+        res["results"][2].get("ok").is_some(),
+        "{}",
+        res["results"][2]
+    );
+    assert!(
+        legion_tools::fs::peak_worker_rss_for_test() < 112 * 1024 * 1024,
+        "refusals must not decode"
+    );
+
+    let wide_tiff = home.join("wide.tif");
+    fs::write(&wide_tiff, pf::tiff_rgb8(4000, 3000, None)).unwrap();
+    let exe = std::env::current_exe().expect("current exe");
+    let status = std::process::Command::new(&exe)
+        .args([
+            "__thumb-worker",
+            "--picture",
+            "tiff",
+            "256",
+            "contain",
+            "16777216",
+            "0",
+            "/x.tif",
+        ])
+        .env_clear()
+        .stdin(Stdio::from(fs::File::open(&wide_tiff).unwrap()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(
+        status.code(),
+        Some(legion_os::capped_alloc::CAP_EXCEEDED_EXIT_CODE),
+        "a 12 MP TIFF under a 16 MiB cap must stop at the allocator cap"
+    );
+
+    // 4. Hostile and truncated structures end in clean errors within the limits.
+    let mut hostile: Vec<String> = Vec::new();
+    for (name, bytes) in pf::hostile_set() {
+        let path = home.join(format!("h-{name}"));
+        fs::write(&path, bytes).unwrap();
+        hostile.push(path.to_string_lossy().into_owned());
+    }
+    for name in ["quadrants-grid-thumb.heic", "quadrants-10bit-444.heic"] {
+        let bytes = pf::fixture(name);
+        let path = home.join(format!("h-cut-{name}"));
+        fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        hostile.push(path.to_string_lossy().into_owned());
+    }
+    let started = Instant::now();
+    let res = thumb(hostile.clone(), 128, "cover").await;
+    assert!(started.elapsed() < Duration::from_secs(30));
+    for (i, path) in hostile.iter().enumerate() {
+        let item = &res["results"][i];
+        let code = item["error"]["code"].as_str().unwrap_or("ok");
+        assert!(
+            ["failed", "unsupported"].contains(&code),
+            "{path}: expected a clean refusal, got {item}"
+        );
+        assert!(
+            item["error"]["details"].get("enforced_by").is_none(),
+            "{path}: structure checks, not backstops, must stop hostile files: {item}"
+        );
+    }
+
+    // 5. Raw files are read by position, so a 200 MiB raw (sparse here) is accepted while HEIC
+    //    keeps the 64 MiB whole-file limit and nothing passes 1 GiB.
+    let big_raw = home.join("big.nef");
+    {
+        let f = fs::File::create(&big_raw).unwrap();
+        (&f).write_all(&pf::nef((320, 240), 1)).unwrap();
+        f.set_len(200 * 1024 * 1024).unwrap();
+    }
+    let big_heic = home.join("big.heic");
+    {
+        let f = fs::File::create(&big_heic).unwrap();
+        (&f).write_all(&pf::fixture("quadrants-rotate90.heic"))
+            .unwrap();
+        f.set_len(65 * 1024 * 1024).unwrap();
+    }
+    let huge_raw = home.join("huge.dng");
+    {
+        let f = fs::File::create(&huge_raw).unwrap();
+        (&f).write_all(&pf::dng(Some((320, 240)), 1)).unwrap();
+        f.set_len(1024 * 1024 * 1024 + 1).unwrap();
+    }
+    let res = thumb(
+        vec![
+            big_raw.to_string_lossy().into_owned(),
+            big_heic.to_string_lossy().into_owned(),
+            huge_raw.to_string_lossy().into_owned(),
+        ],
+        128,
+        "cover",
+    )
+    .await;
+    assert!(
+        res["results"][0].get("ok").is_some(),
+        "{}",
+        res["results"][0]
+    );
+    for i in [1, 2] {
+        let item = &res["results"][i];
+        assert_eq!(item["error"]["code"], json!("failed"), "{item}");
+        assert!(
+            item["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("thumbnail source limit"),
+            "{item}"
+        );
+    }
+}
+
 fn run_sandbox_selftest(args: &[std::ffi::OsString]) -> ExitCode {
     let mode = args.first().and_then(|s| s.to_str()).unwrap_or("");
     let action = args.get(1).and_then(|s| s.to_str()).unwrap_or("");

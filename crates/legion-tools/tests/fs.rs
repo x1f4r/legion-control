@@ -4,6 +4,8 @@
 
 #[path = "support/audio_fixtures.rs"]
 mod audio_fixtures;
+#[path = "support/picture_fixtures.rs"]
+mod picture_fixtures;
 
 use std::path::{Path, PathBuf};
 
@@ -3241,6 +3243,216 @@ async fn thumb_decodes_supported_formats_fit_modes_and_validates_args() {
         let err = f.call("fs.thumb", bad.clone()).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgs, "{bad}");
     }
+}
+
+/// Decodes one `fs.thumb` result into RGB pixels.
+fn thumb_pixels(item: &Value) -> image::RgbImage {
+    assert!(item.get("ok").is_some(), "expected a thumbnail, got {item}");
+    let content = item["ok"]["content"].as_str().unwrap();
+    image::load_from_memory(&BASE64.decode(content).unwrap())
+        .unwrap()
+        .to_rgb8()
+}
+
+#[tokio::test]
+async fn thumb_renders_tiff_heif_and_camera_raw_previews_upright() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    // (name, bytes, displayed width:height, expected corners after orientation)
+    /// File name, contents, displayed aspect ratio, and corner colours once shown.
+    type Case = (String, Vec<u8>, (u32, u32), [[u8; 3]; 4]);
+    let mut cases: Vec<Case> = vec![
+        (
+            "scan.tif".into(),
+            pf::tiff_rgb8(160, 120, None),
+            (4, 3),
+            pf::UPRIGHT,
+        ),
+        (
+            "turned.tiff".into(),
+            pf::tiff_rgb8(160, 120, Some(6)),
+            (3, 4),
+            pf::ROTATED_CW,
+        ),
+        (
+            "deep.tif".into(),
+            pf::tiff_rgb16(160, 120),
+            (4, 3),
+            pf::UPRIGHT,
+        ),
+        (
+            "rotated.heic".into(),
+            pf::fixture("quadrants-rotate90.heic"),
+            (3, 4),
+            pf::ROTATED_CW,
+        ),
+        (
+            "mirrored.heif".into(),
+            pf::fixture("quadrants-mirror.heic"),
+            (4, 3),
+            pf::MIRRORED,
+        ),
+        (
+            "grid.heic".into(),
+            pf::fixture("quadrants-grid-thumb.heic"),
+            (4, 3),
+            pf::UPRIGHT,
+        ),
+        (
+            "deep.heic".into(),
+            pf::fixture("quadrants-10bit-444.heic"),
+            (4, 3),
+            pf::UPRIGHT,
+        ),
+        (
+            "thumb-only.dng".into(),
+            pf::dng(None, 8),
+            (3, 4),
+            pf::ROTATED_CCW,
+        ),
+    ];
+    for (name, bytes) in pf::raw_set(320, 240) {
+        cases.push((name.into(), bytes, (3, 4), pf::ROTATED_CW));
+    }
+
+    let paths: Vec<String> = cases
+        .iter()
+        .map(|(name, bytes, _, _)| {
+            let path = f.work.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            f.p(&path)
+        })
+        .collect();
+    for (size, fit) in [(96, "cover"), (256, "contain")] {
+        let res = f
+            .call(
+                "fs.thumb",
+                json!({"paths": paths, "size": size, "fit": fit}),
+            )
+            .await
+            .unwrap();
+        for (i, (name, _, (aw, ah), corners)) in cases.iter().enumerate() {
+            let item = &res["results"][i];
+            let img = thumb_pixels(item);
+            let (w, h) = img.dimensions();
+            if fit == "cover" {
+                assert_eq!((w, h), (96, 96), "{name} at {size} {fit}: {item}");
+            } else {
+                // Contain keeps the displayed aspect ratio (small sources are not upscaled).
+                assert!(w.max(h) <= 256, "{name}: {w}x{h}");
+                assert_eq!(w * ah, h * aw, "{name} aspect at {size} {fit}: {w}x{h}");
+            }
+            assert!(
+                pf::quadrants_match(pf::quadrants_of(&img), *corners),
+                "{name} at {size} {fit}: corners {:?}, expected {corners:?}",
+                pf::quadrants_of(&img)
+            );
+        }
+    }
+
+    // Transparent HEIC keeps its alpha and comes back as PNG.
+    let alpha = f.work.join("alpha.heic");
+    std::fs::write(&alpha, pf::fixture("alpha.heic")).unwrap();
+    let res = f
+        .call("fs.thumb", json!({"paths": [f.p(&alpha)], "size": 128}))
+        .await
+        .unwrap();
+    assert_eq!(res["results"][0]["ok"]["mime"], json!("image/png"), "{res}");
+
+    // Content decides, not the name: a TIFF called .jpg renders, a JPEG called .dng renders.
+    let tiff_as_jpg = f.work.join("misnamed.jpg");
+    std::fs::write(&tiff_as_jpg, pf::tiff_rgb8(64, 48, None)).unwrap();
+    let jpeg_as_dng = f.work.join("misnamed.dng");
+    std::fs::write(&jpeg_as_dng, pf::quadrant_jpeg(64, 48)).unwrap();
+    let res = f
+        .call(
+            "fs.thumb",
+            json!({"paths": [f.p(&tiff_as_jpg), f.p(&jpeg_as_dng)], "size": 96}),
+        )
+        .await
+        .unwrap();
+    assert!(res["results"][0].get("ok").is_some(), "{res}");
+    assert!(res["results"][1].get("ok").is_some(), "{res}");
+}
+
+#[tokio::test]
+async fn thumb_refuses_truncated_and_hostile_pictures_cleanly() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, bytes) in pf::raw_set(320, 240) {
+        // Cut inside the preview so the container still parses but the JPEG is short.
+        let mut cut = bytes.clone();
+        cut.truncate(bytes.len() * 2 / 3);
+        cases.push((format!("cut-{name}"), cut));
+        // Cut inside the header.
+        cases.push((
+            format!("head-{name}"),
+            bytes[..bytes.len().min(40)].to_vec(),
+        ));
+    }
+    for name in ["quadrants-grid-thumb.heic", "quadrants-rotate90.heic"] {
+        let bytes = pf::fixture(name);
+        cases.push((format!("cut-{name}"), bytes[..bytes.len() / 2].to_vec()));
+        let mut flipped = bytes.clone();
+        for b in flipped.iter_mut().skip(200).step_by(7) {
+            *b ^= 0xA5;
+        }
+        cases.push((format!("noise-{name}"), flipped));
+    }
+    let tiff = pf::tiff_rgb8(160, 120, None);
+    cases.push(("cut.tif".into(), tiff[..tiff.len() / 2].to_vec()));
+    for (name, bytes) in pf::hostile_set() {
+        cases.push((name.into(), bytes));
+    }
+    let good = f.work.join("good.dng");
+    std::fs::write(&good, pf::dng(Some((320, 240)), 1)).unwrap();
+
+    let mut paths: Vec<String> = vec![f.p(&good)];
+    for (name, bytes) in &cases {
+        let path = f.work.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(f.p(&path));
+    }
+    for chunk in paths.chunks(32) {
+        let started = std::time::Instant::now();
+        let res = f
+            .call("fs.thumb", json!({"paths": chunk, "size": 128}))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "hostile batch took {:?}",
+            started.elapsed()
+        );
+        for (i, item) in res["results"].as_array().unwrap().iter().enumerate() {
+            let path = &chunk[i];
+            if path.ends_with("good.dng") {
+                assert!(item.get("ok").is_some(), "{path}: {item}");
+                continue;
+            }
+            // Truncated previews may still decode partially (JPEG decoders fill the rest); what
+            // matters is a result or a clean error, never a panic or a hang.
+            if let Some(err) = item.get("error") {
+                let code = err["code"].as_str().unwrap();
+                assert!(
+                    ["failed", "unsupported", "conflict"].contains(&code),
+                    "{path}: unexpected {item}"
+                );
+                assert!(err["message"].as_str().is_some_and(|m| !m.is_empty()));
+            }
+        }
+    }
+
+    // Header-only and structurally hostile files never produce a picture.
+    let hostile = f.work.join("giant.tif");
+    let res = f
+        .call("fs.thumb", json!({"paths": [f.p(&hostile)], "size": 128}))
+        .await
+        .unwrap();
+    assert_eq!(res["results"][0]["error"]["code"], json!("failed"), "{res}");
 }
 
 #[tokio::test]
