@@ -375,7 +375,7 @@ pub(super) fn register(registry: &mut Registry) {
     registry.add(ThumbTool {
         spec: ToolSpec {
             name: "fs.thumb".to_owned(),
-            description: "Generate thumbnails for 1 to 32 image, audio or video paths on this node (size 96 to 1024; 64 MiB image source cap, 256 MiB estimated decode memory per image with EXIF/MPF preview fallback for larger JPEGs, audio embedded cover or folder cover fallback with 16 MiB tag cap, out-of-process OS-sandboxed memory-bounded workers, in-flight budget capped at min(512 MiB, effective RAM/8)), returning per-path base64 JPEG (or PNG when transparent) thumbnails or per-path errors in input order, cached in a 256 MiB LRU store in the state directory. Total base64 content in one reply is capped at 12 MiB; once adding the next path would exceed that budget, that path and every later path return retryable busy (details.reason = \"reply_budget\") so the caller can ask for them again.".to_owned(),
+            description: "Generate thumbnails for 1 to 32 image, audio or video paths on this node (size 96 to 1024; JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files through their embedded JPEG preview; 64 MiB source cap for pictures read whole, 1 GiB for camera raw, 256 MiB estimated decode memory per image with EXIF/MPF preview fallback for larger JPEGs, audio embedded cover or folder cover fallback with 16 MiB tag cap, out-of-process OS-sandboxed memory-bounded workers, in-flight budget capped at min(512 MiB, effective RAM/8)), returning per-path base64 JPEG (or PNG when transparent) thumbnails or per-path errors in input order, cached in a 256 MiB LRU store in the state directory. Total base64 content in one reply is capped at 12 MiB; once adding the next path would exceed that budget, that path and every later path return retryable busy (details.reason = \"reply_budget\") so the caller can ask for them again.".to_owned(),
             effect: Effect::Read,
             input_schema: input_schema::<ThumbArgs>(),
         },
@@ -844,7 +844,7 @@ async fn thumb_one(
                         category
                     ),
                 )
-                .with_hint("fs.thumb supports raster images (JPEG, PNG, GIF, WebP, BMP), audio covers (embedded or folder picture), and videos (when ffmpeg is on PATH)."),
+                .with_hint("fs.thumb supports pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, HEIC/HEIF, and camera raw files through their embedded preview), audio covers (embedded or folder picture), and videos (when ffmpeg is on PATH)."),
             ))
         }
     }

@@ -362,7 +362,7 @@ pub(crate) fn probe_image_profile_with_source_size(
                     path.display()
                 ),
             )
-            .with_hint("Supported raster formats are JPEG, PNG, GIF, WebP and BMP."));
+            .with_hint("Supported pictures are JPEG, PNG, GIF, WebP, BMP, TIFF, HEIC/HEIF and camera raw files (shown through their embedded preview)."));
         }
     };
 
