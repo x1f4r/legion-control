@@ -21,8 +21,10 @@ TMP_DIR=''
 STAGED_FILE=''
 PROBE_FILE=''
 
-# How long the login-shell PATH probe may run, as `meta.doctor`'s PROBE_TIMEOUT.
+# How long the login-shell PATH probe may run, as `meta.doctor`'s PROBE_TIMEOUT, and the sentinel
+# both wrap the printed PATH in, so a banner from a profile cannot be mistaken for it.
 LOGIN_PROBE_TIMEOUT=5
+LOGIN_PATH_MARKER='__LEGION_LOGIN_PATH__'
 
 cleanup() {
   if [ -n "$STAGED_FILE" ] && [ -e "$STAGED_FILE" ]; then
@@ -371,22 +373,29 @@ login_path_has() {
   login_shell="${SHELL:-/bin/sh}"
   case "${login_shell##*/}" in
     fish)
-      probe_command='printf "LEGIONPATH:%s:LEGIONPATH" (string join : $PATH)'
+      probe_command="printf '${LOGIN_PATH_MARKER}%s${LOGIN_PATH_MARKER}' (string join : \$PATH)"
       ;;
     sh | bash | dash | zsh | ksh | mksh)
-      probe_command='printf "LEGIONPATH:%s:LEGIONPATH" "$PATH"'
+      probe_command="printf '${LOGIN_PATH_MARKER}%s${LOGIN_PATH_MARKER}' \"\$PATH\""
       ;;
     *)
       login_shell=/bin/sh
-      probe_command='printf "LEGIONPATH:%s:LEGIONPATH" "$PATH"'
+      probe_command="printf '${LOGIN_PATH_MARKER}%s${LOGIN_PATH_MARKER}' \"\$PATH\""
       ;;
   esac
   PROBE_FILE="$(mktemp "${TMPDIR:-/tmp}/legion-login-path.XXXXXX")" || return 1
   run_login_probe "$login_shell" -l -c "$probe_command" || return 1
-  login_path="$(cat "$PROBE_FILE")" || return 1
+  login_output="$(cat "$PROBE_FILE")" || return 1
   rm -f "$PROBE_FILE"
   PROBE_FILE=''
-  case "$login_path" in
+  # Only what sits between the two markers is the PATH; a banner around it is not.
+  case "$login_output" in
+    *"$LOGIN_PATH_MARKER"*"$LOGIN_PATH_MARKER"*) ;;
+    *) return 1 ;;
+  esac
+  login_path="${login_output#*"$LOGIN_PATH_MARKER"}"
+  login_path="${login_path%%"$LOGIN_PATH_MARKER"*}"
+  case ":$login_path:" in
     *":$1:"*) return 0 ;;
     *) return 1 ;;
   esac

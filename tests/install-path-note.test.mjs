@@ -187,6 +187,21 @@ for (const shell of ['zsh', 'dash', 'fish']) {
   });
 }
 
+test('a login banner that names ~/.local/bin is not taken for the PATH', { skip }, () => {
+  const { out } = install({
+    profile: 'echo "Tools live in :$HOME/.local/bin: on this machine"',
+  });
+  assert.match(out, STANDARD_NOTE);
+  assert.doesNotMatch(out, ADDS_IT);
+});
+
+test('a login shell that never prints the marked PATH counts as not adding it', { skip }, () => {
+  const { out } = install({
+    profile: `PATH="/usr/bin:$HOME/.local/bin:$PATH"\nexec /bin/sh -c 'printf "%s" "$PATH"'`,
+  });
+  assert.match(out, STANDARD_NOTE);
+});
+
 test('the installer gives up on a login shell that hangs and shows the standard note', { skip }, () => {
   strays.length = 0;
   const { out, err, elapsed } = install({ profile: hangs });
