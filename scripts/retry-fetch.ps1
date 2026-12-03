@@ -4,10 +4,19 @@
     transient network, mirror, or HTTP 429/5xx fetch failures. Real packaging,
     compilation, and local failures exit immediately on the first attempt.
 
-    Usage:
-        ./scripts/retry-fetch.ps1 [--] <command> [args...]
+    Usage, from inside PowerShell (a workflow step with `shell: pwsh`):
+        ./scripts/retry-fetch.ps1 [-Attempts N] [-Delays CSV] [-VerifyCommand NAME] -- <command> [args...]
         ./scripts/retry-fetch.ps1 -VerifyCommand ffmpeg -- choco install ffmpeg -y --no-progress
         ./scripts/retry-fetch.ps1 -ScriptBlock { Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force }
+
+    Always put `--` before a native command: without it, an argument such as `-c` binds to this
+    script's own parameters (PowerShell matches parameter prefixes). `pwsh -File` passes `--` on
+    as text instead of ending the parameters, so call the script from a PowerShell session.
+
+    Defaults: 4 attempts in all (the first try and up to 3 retries), pausing 10, 30 and 60 s.
+    -VerifyCommand also fails an attempt that exits 0 but leaves the named command missing from
+    PATH (Chocolatey can report success after a download error), and retries it when the output
+    shows a fetch error.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Command')]
 param(

@@ -62,6 +62,15 @@ ${jsBody}
   return { dir, counterFile, scriptPath };
 }
 
+// Runs retry-fetch.ps1 the way the workflows do: from inside PowerShell, where `--` ends the
+// script's own parameters. (`pwsh -File` hands `--` over as a parameter named '' and fails.)
+// Parameter names and `--` go through as they are; every other argument is single-quoted.
+function runPs(args, options = {}) {
+  const quoted = args.map((a) => (a === '--' || /^-[A-Za-z]+$/.test(a) ? a : `'${a.replaceAll("'", "''")}'`));
+  const script = `& '${PS_SCRIPT.replaceAll("'", "''")}' ${quoted.join(' ')}; exit $LASTEXITCODE`;
+  return spawnSync('pwsh', ['-NoProfile', '-Command', script], { encoding: 'utf8', ...options });
+}
+
 function readCount(counterFile) {
   return Number.parseInt(fs.readFileSync(counterFile, 'utf8').trim(), 10);
 }
@@ -444,11 +453,7 @@ console.log('installed ok on attempt ' + count);
 `,
     );
 
-    const res = spawnSync(
-      'pwsh',
-      ['-NoProfile', '-File', PS_SCRIPT, '-Attempts', '4', '-Delays', '0,0,0', '--', process.execPath, scriptPath],
-      { encoding: 'utf8' },
-    );
+    const res = runPs(['-Attempts', '4', '-Delays', '0,0,0', '--', process.execPath, scriptPath]);
     assert.equal(res.status, 0, res.stderr);
     assert.equal(readCount(counterFile), 3);
     assert.match(res.stdout, /installed ok on attempt 3/);
@@ -466,11 +471,7 @@ test(
 process.exit(42);
 `,
     );
-    const failRes = spawnSync(
-      'pwsh',
-      ['-NoProfile', '-File', PS_SCRIPT, '-Attempts', '3', '-Delays', '0', '--', process.execPath, alwaysFail.scriptPath],
-      { encoding: 'utf8' },
-    );
+    const failRes = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, alwaysFail.scriptPath]);
     assert.equal(failRes.status, 42);
     assert.equal(readCount(alwaysFail.counterFile), 3);
     assert.match(failRes.stderr, /giving up/);
@@ -481,11 +482,7 @@ process.exit(42);
 process.exit(101);
 `,
     );
-    const nonFetchRes = spawnSync(
-      'pwsh',
-      ['-NoProfile', '-File', PS_SCRIPT, '-Attempts', '3', '-Delays', '0,0', '--', process.execPath, nonFetch.scriptPath],
-      { encoding: 'utf8' },
-    );
+    const nonFetchRes = runPs(['-Attempts', '3', '-Delays', '0,0', '--', process.execPath, nonFetch.scriptPath]);
     assert.equal(nonFetchRes.status, 101);
     assert.equal(readCount(nonFetch.counterFile), 1);
     assert.match(nonFetchRes.stderr, /not retrying/);
@@ -497,12 +494,8 @@ test(
   { skip: !HAS_PWSH },
   (t) => {
     const { counterFile, scriptPath } = makeNodeFixture(t, `console.log('done');`);
-    const res = spawnSync(
-      'pwsh',
+    const res = runPs(
       [
-        '-NoProfile',
-        '-File',
-        PS_SCRIPT,
         '-Attempts',
         '3',
         '-Delays',
@@ -513,10 +506,72 @@ test(
         process.execPath,
         scriptPath,
       ],
-      { encoding: 'utf8' },
     );
     assert.equal(res.status, 1);
     assert.equal(readCount(counterFile), 1);
     assert.match(res.stderr, /not found on PATH/);
+  },
+);
+
+test(
+  'retry-fetch.ps1 -ScriptBlock retries a cmdlet that throws a transient 503 (with pwsh)',
+  { skip: !HAS_PWSH },
+  (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-fetch-ps-block-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const counterFile = path.join(dir, 'count.txt');
+    const block = `{
+  $n = 1
+  if (Test-Path -LiteralPath '${counterFile}') { $n = [int] (Get-Content -LiteralPath '${counterFile}') + 1 }
+  Set-Content -LiteralPath '${counterFile}' -Value $n
+  if ($n -lt 2) { throw 'Response status code does not indicate success: 503 (Service Unavailable).' }
+  'module installed'
+}`;
+    const res = spawnSync(
+      'pwsh',
+      ['-NoProfile', '-Command', `& '${PS_SCRIPT}' -Attempts 3 -Delays 0 -ScriptBlock ${block}; exit $LASTEXITCODE`],
+      { encoding: 'utf8' },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readCount(counterFile), 2);
+    assert.match(res.stdout, /module installed/);
+  },
+);
+
+test(
+  'retry-fetch.ps1 -VerifyCommand retries an install that exits 0 after a 504 without the tool (with pwsh)',
+  { skip: !HAS_PWSH || process.platform === 'win32' },
+  (t) => {
+    // What choco did on the Windows worker sandbox job: a 504 mid-install, exit code 0, no ffmpeg.
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-fetch-ps-bin-'));
+    t.after(() => fs.rmSync(binDir, { recursive: true, force: true }));
+    const tool = path.join(binDir, 'legion-fake-ffmpeg');
+    const { counterFile, scriptPath } = makeNodeFixture(
+      t,
+      `if (count < 2) {
+  console.log('The remote server returned an error: (504) Gateway Timeout.');
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(tool)}, '#!/bin/sh\\nexit 0\\n', { mode: 0o755 });
+console.log('installed');
+`,
+    );
+    const res = runPs(
+      [
+        '-Attempts',
+        '3',
+        '-Delays',
+        '0',
+        '-VerifyCommand',
+        'legion-fake-ffmpeg',
+        '--',
+        process.execPath,
+        scriptPath,
+      ],
+      { env: { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}` } },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readCount(counterFile), 2);
+    assert.match(res.stderr, /not found on PATH after attempt 1\/3/);
   },
 );
