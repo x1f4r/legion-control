@@ -130,20 +130,45 @@ it writes `{"busy": true}` every 10 seconds where a reply line is awaited:
 | `unpack` | `{protocol, op, root, entries: [{path, kind, size?, hash?, target?}]}` | `{ready}` on stdout; a tar stream on stdin (only the planned `entries` are accepted, verified before replacing the destination); `{ok, files, …}` when done |
 | `delete` | `{protocol, op, root, names: […]}` | `{removed, skipped}` on stdout |
 | `relay` | `{protocol, op, on, request, as?, hops?}` | forwards the inner direct stream `request` to fleet machine `on` (serving locally when `on` names this node); the relay checks the caller's principal against its own policy without checking paths, then passes that principal on so the target enforces its own policy and path confinement; bounded buffers, hop cap, heartbeat pass-through, and audit logs on both nodes |
-| `tunnel` | `{protocol, op, as?}` | accepts no destination fields; connects strictly to this node's own `sshd` (`127.0.0.1` first, then the node's own advertised addresses), replies `{"tunnel": true}` on stdout, then copies raw bytes bidirectionally with bounded buffers, live revocation checks, and no idle timeout |
+| `tunnel` | `{protocol, op, as}` | accepts no destination fields; connects only to this node's own `sshd` (see below), replies `{"tunnel": true}` on stdout, then copies raw bytes bidirectionally with bounded buffers, live revocation checks, and no idle timeout |
 
 The file operations are the same permission-checked operations as the `fs.*` tools (`fs.read` for
 `manifest`, `stat`, `get` and `pack`; `fs.write` for `put` and `unpack`; `fs.remove` for `delete`),
-audited with door `stream`. `tunnel` (both directly and via `relay`) requires any resolved
-principal whose role is not `nobody` and an unrevoked pairing: it grants no access on its own, as
-everything inside the pipe is authenticated by the target's `sshd` against the caller's own key and
-forced command. Using distinct `relay` and `tunnel` operations and greeting capabilities
-(`stream.relay`, `stream.tunnel`, `stream.relay.tunnel`) ensures older nodes fail cleanly with
-`unsupported` rather than misreading a header. When a controller app (`legion-link`) cannot reach a
-known node directly, it opens a relayed `tunnel` and runs its in-process SSH session end-to-end
-inside it against the target's pinned host keys, falling back to legacy `relay` only when an older
-relay or target answers `unsupported`; once a node completes one sealed session, the app persists
-that per-node ratchet in its own state and refuses to fall back to unsealed `relay` for it again.
+audited with door `stream`. A `tunnel` grants no access on its own, as everything inside the pipe
+is authenticated by the target's `sshd` against the caller's own key and forced command; the rules
+below decide only who may open one and where it may lead:
+
+- **Who may open one.** A tunnel is always wrapped in `relay`. The first relay accepts it only from
+  a live, unrevoked device pairing (`legion gate --pairing`) whose principal is not `nobody`; HTTP
+  tokens, unpaired shells and a `relay` that names the relay itself are refused with `denied`
+  (`details.reason` `tunnel_requires_pairing` or `tunnel_self`). The target, and any further relay
+  on a chained route, accepts it only from a delegating caller that carries the device's principal
+  in `as` (`tunnel_requires_delegate`, `tunnel_requires_relay`); a bare `tunnel` from a paired
+  device is refused with `tunnel_requires_relay`.
+- **How many.** Each pairing holds at most 4 open tunnels on its first relay, counted in that
+  relay's device-session registry; a fifth is refused with `busy` (`details.reason =
+  "tunnel_limit"`) until one closes.
+- **Where it leads.** The target dials its own `sshd` on its advertised port at `127.0.0.1`, then
+  `::1`, then at the addresses its advertised hosts resolve to, but only those assigned to this
+  machine (an address counts only if a socket can be bound to it here), so neither a caller nor a
+  name that resolves elsewhere can point it at another machine. When nothing answers it refuses
+  with `unreachable` and `details.reason = "own_sshd_unreachable"`.
+
+Using distinct `relay` and `tunnel` operations and greeting capabilities (`stream.relay`,
+`stream.tunnel`, `stream.relay.tunnel`) ensures older nodes fail cleanly with `unsupported` rather
+than misreading a header. When a controller app (`legion-link`) cannot reach a known node directly,
+it opens a relayed `tunnel` and runs its in-process SSH session end-to-end inside it against the
+target's pinned host keys. Until that node's first sealed session completes, it falls back to the
+legacy `relay` path on the same relay when the relay or target answers `unsupported` or
+`own_sshd_unreachable`. Once one completes, the app persists that per-node ratchet in its own state
+and never reaches the node through unsealed `relay` again: it tries other relays, then fails. A
+content stream opened through `relay` before the ratchet reopens through the sealed session on its
+next window. A call to several machines (`on: "all"` or a list) is split once any of them is
+ratcheted: each ratcheted machine is called over its own sealed session, concurrently, and only the
+rest goes to the answering node as one fan-out (for `all`, the machines that node's `fleet.list`
+names, plus itself). The answers merge into the usual `{"results": {machine: {"ok"|"error": …}}}`,
+and a ratcheted machine that cannot be sealed gets its own error entry.
+
 Hashes are BLAKE3, written `blake3:<hex>`.
 
 The remote command line is therefore always one of two fixed strings, `legion rpc` or
