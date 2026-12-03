@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use legion_core::config::{ConfigStore, NodeFile};
 use legion_core::policy::{NOBODY, Policy};
 use legion_core::{CancellationToken, Door};
+use legion_os::net_addr::InterfaceAddr;
 use legion_proto::{ErrorBody, ErrorCode};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -505,14 +506,55 @@ pub(crate) fn serve_tunnel<R: Read + Send + 'static, W: Write>(
     outcome
 }
 
-/// Returns `true` only when `ip` is a specific address currently assigned to a local network
-/// interface on this machine (verified by binding an ephemeral TCP port on `(ip, 0)` without
-/// transmitting any packets), rejecting unspecified (`0.0.0.0`, `::`) and multicast addresses.
-pub(crate) fn is_local_assigned_ip(ip: IpAddr) -> bool {
+/// The address a tunnel may dial for `ip`, or `None` when `ip` is not this machine.
+///
+/// An IPv4-mapped IPv6 address is first read as the IPv4 address it carries. The address must then
+/// be one that an interface holds right now (`assigned`), or, for loopback only, fall inside a
+/// listed loopback network: Linux lists `127.0.0.1/8` and answers on all of it, so an sshd with
+/// `ListenAddress 127.0.0.2` counts. Unspecified, multicast, broadcast, and IPv4-compatible IPv6
+/// (`::a.b.c.d`) addresses are refused outright, whatever the list says.
+pub(crate) fn tunnel_dial_ip(ip: IpAddr, assigned: &[InterfaceAddr]) -> Option<IpAddr> {
+    let ip = ip.to_canonical();
     if ip.is_unspecified() || ip.is_multicast() {
-        return false;
+        return None;
     }
-    std::net::TcpListener::bind(SocketAddr::new(ip, 0)).is_ok()
+    match ip {
+        IpAddr::V4(v4) if v4.is_broadcast() => return None,
+        IpAddr::V6(v6) if !v6.is_loopback() && v6.segments()[..6] == [0; 6] => return None,
+        _ => {}
+    }
+    assigned
+        .iter()
+        .any(|held| {
+            let addr = held.addr.to_canonical();
+            addr == ip || (ip.is_loopback() && addr.is_loopback() && same_network(addr, ip, held))
+        })
+        .then_some(ip)
+}
+
+/// Whether `ip` lies in the network `held` reaches with `addr` (its canonical form).
+fn same_network(addr: IpAddr, ip: IpAddr, held: &InterfaceAddr) -> bool {
+    match (addr, ip) {
+        (IpAddr::V4(net), IpAddr::V4(ip)) => {
+            // A mapped entry's prefix counts the 96 bits in front of the IPv4 address.
+            let prefix = if held.addr.is_ipv6() {
+                held.prefix.saturating_sub(96)
+            } else {
+                held.prefix
+            };
+            let mask = u32::MAX
+                .checked_shl(32 - u32::from(prefix.min(32)))
+                .unwrap_or(0);
+            u32::from(net) & mask == u32::from(ip) & mask
+        }
+        (IpAddr::V6(net), IpAddr::V6(ip)) => {
+            let mask = u128::MAX
+                .checked_shl(128 - u32::from(held.prefix.min(128)))
+                .unwrap_or(0);
+            u128::from(net) & mask == u128::from(ip) & mask
+        }
+        _ => false,
+    }
 }
 
 async fn connect_self_sshd(
@@ -521,18 +563,27 @@ async fn connect_self_sshd(
     options: &StreamServeOptions,
     auth_check: &RelayAuthCheck,
 ) -> Result<TcpStream, ErrorBody> {
-    connect_self_sshd_with(host, config, options, auth_check, is_local_assigned_ip).await
+    connect_self_sshd_with(
+        host,
+        config,
+        options,
+        auth_check,
+        legion_os::net_addr::assigned_addresses,
+    )
+    .await
 }
 
+/// Like [`connect_self_sshd`], reading this machine's interface addresses from `assigned_addrs`
+/// once `127.0.0.1` and `::1` have failed.
 async fn connect_self_sshd_with<F>(
     host: &Host,
     config: &ConfigStore,
     options: &StreamServeOptions,
     auth_check: &RelayAuthCheck,
-    is_local_ip: F,
+    assigned_addrs: F,
 ) -> Result<TcpStream, ErrorBody>
 where
-    F: Fn(IpAddr) -> bool,
+    F: FnOnce() -> Vec<InterfaceAddr>,
 {
     let node_file = config
         .get::<NodeFile>()
@@ -591,6 +642,7 @@ where
     };
 
     if let Ok(hosts) = advertised {
+        let assigned = assigned_addrs();
         let mut fallback_addrs = Vec::new();
         for name in hosts {
             let trimmed = name
@@ -616,12 +668,21 @@ where
             };
             match looked_up {
                 Ok(Ok(iter)) => {
-                    for addr in iter {
-                        if !tried.insert(addr) {
+                    for resolved in iter {
+                        let Some(ip) = tunnel_dial_ip(resolved.ip(), &assigned) else {
+                            if tried.insert(resolved) {
+                                errors.push(format!("{resolved}: skipped (not a local address)"));
+                            }
                             continue;
-                        }
-                        if !is_local_ip(addr.ip()) {
-                            errors.push(format!("{addr}: skipped (not a local address)"));
+                        };
+                        // Dial a mapped address as the IPv4 address it carries; keep an IPv6
+                        // address as resolved, with its scope.
+                        let addr = if ip == resolved.ip() {
+                            resolved
+                        } else {
+                            SocketAddr::new(ip, port)
+                        };
+                        if !tried.insert(addr) {
                             continue;
                         }
                         fallback_addrs.push(addr);
@@ -1036,21 +1097,91 @@ mod tests {
     }
 
     #[test]
+    fn tunnel_dials_only_addresses_this_machine_holds() {
+        let v4 = |text: &str| IpAddr::V4(text.parse::<Ipv4Addr>().unwrap());
+        let v6 = |text: &str| IpAddr::V6(text.parse::<Ipv6Addr>().unwrap());
+        let held = |text: &str, prefix: u8| InterfaceAddr {
+            addr: text.parse().unwrap(),
+            prefix,
+        };
+        let assigned = [
+            held("127.0.0.1", 8),
+            held("::1", 128),
+            held("192.0.2.10", 24),
+            held("2001:db8::10", 64),
+            held("::ffff:198.51.100.20", 120),
+        ];
+
+        // Held addresses are dialled.
+        for ip in ["127.0.0.1", "::1", "192.0.2.10", "2001:db8::10"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(tunnel_dial_ip(ip, &assigned), Some(ip), "{ip}");
+        }
+        // A list entry in mapped form counts as the IPv4 address it carries.
+        assert_eq!(
+            tunnel_dial_ip(v4("198.51.100.20"), &assigned),
+            Some(v4("198.51.100.20"))
+        );
+
+        // Other addresses on a held network belong to other machines, except on loopback, where
+        // this machine answers the whole listed network.
+        assert_eq!(tunnel_dial_ip(v4("192.0.2.11"), &assigned), None);
+        assert_eq!(tunnel_dial_ip(v6("2001:db8::11"), &assigned), None);
+        assert_eq!(tunnel_dial_ip(v4("198.51.100.21"), &assigned), None);
+        assert_eq!(
+            tunnel_dial_ip(v4("127.0.0.2"), &assigned),
+            Some(v4("127.0.0.2"))
+        );
+        assert_eq!(
+            tunnel_dial_ip(v4("127.0.0.2"), &[held("127.0.0.1", 32)]),
+            None
+        );
+        // Without a list nothing is dialled, loopback included.
+        assert_eq!(tunnel_dial_ip(v4("127.0.0.1"), &[]), None);
+
+        // IPv4-mapped IPv6 is read as its IPv4 address, then judged and dialled as that.
+        assert_eq!(
+            tunnel_dial_ip(v6("::ffff:192.0.2.10"), &assigned),
+            Some(v4("192.0.2.10"))
+        );
+        assert_eq!(
+            tunnel_dial_ip(v6("::ffff:127.0.0.1"), &assigned),
+            Some(v4("127.0.0.1"))
+        );
+        assert_eq!(tunnel_dial_ip(v6("::ffff:192.0.2.11"), &assigned), None);
+
+        // Refused outright, even when the list claims them.
+        let claimed = [
+            held("0.0.0.0", 0),
+            held("::", 0),
+            held("224.0.0.1", 32),
+            held("ff02::1", 128),
+            held("255.255.255.255", 32),
+            held("::192.0.2.10", 128),
+            held("::127.0.0.1", 128),
+        ];
+        for entry in claimed {
+            assert_eq!(tunnel_dial_ip(entry.addr, &claimed), None, "{entry:?}");
+        }
+        for ip in [
+            "::ffff:0.0.0.0",
+            "::ffff:255.255.255.255",
+            "::ffff:224.0.0.1",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(tunnel_dial_ip(ip, &assigned), None, "{ip}");
+        }
+        // IPv4-compatible IPv6 is not read as its IPv4 address either.
+        assert_eq!(tunnel_dial_ip(v6("::192.0.2.10"), &assigned), None);
+        assert_eq!(tunnel_dial_ip(v6("::127.0.0.1"), &assigned), None);
+        // A subnet's broadcast address is not an interface address.
+        assert_eq!(tunnel_dial_ip(v4("192.0.2.255"), &assigned), None);
+    }
+
+    #[test]
     fn serve_tunnel_falls_back_to_local_advertised_host_ipv6_and_never_dials_non_local() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        // 1. `is_local_assigned_ip` rejects unspecified, multicast, and RFC 5737 non-local IPs,
-        //    while accepting local loopback.
-        assert!(is_local_assigned_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        assert!(!is_local_assigned_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
-        assert!(!is_local_assigned_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
-        assert!(!is_local_assigned_ip(IpAddr::V4(Ipv4Addr::new(
-            224, 0, 0, 1
-        ))));
-        assert!(!is_local_assigned_ip(IpAddr::V4(Ipv4Addr::new(
-            192, 0, 2, 1
-        ))));
 
         // 2. Real listener on a non-127.0.0.1 address must NEVER be dialled when the local-IP
         //    check says it is not a locally assigned interface address.
@@ -1101,7 +1232,12 @@ mod tests {
                         &config,
                         &options,
                         &auth_check,
-                        |ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        || {
+                            vec![InterfaceAddr {
+                                addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                                prefix: 32,
+                            }]
+                        },
                     ))
                     .unwrap_err();
                 stop.store(true, Ordering::Relaxed);

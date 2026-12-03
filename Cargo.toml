@@ -57,7 +57,7 @@ zeroize = "1.9.2"
 legion-os = { path = "crates/legion-os" }
 nix = { version = "0.31.1", default-features = false, features = ["signal"] }
 # Only what sys.info and sys.procs read: CPUs, memory and processes, disks, and user names.
-sysinfo = { version = "0.40.4", default-features = false, features = ["system", "disk", "user"] }
+sysinfo = { version = "0.40.4", default-features = false, features = ["system", "disk", "network", "user"] }
 base64 = "0.23.1"
 blake3 = "1.8.7"
 # The operating system's randomness, for the HTTP door's tokens.
