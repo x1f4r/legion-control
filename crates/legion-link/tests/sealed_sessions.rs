@@ -2462,19 +2462,52 @@ async fn real_sealed_own_sshd_unreachable_pre_ratchet_falls_back_post_ratchet_fa
     assert!(link.config().node("studio").unwrap().sealed);
     link.close().await;
 
-    // 3. Post-ratchet: break studio's own sshd port again -> must NOT fall back to legacy relay,
-    //    must fail with Unreachable + details.reason == "own_sshd_unreachable".
+    // 3. Post-ratchet: break studio's own sshd port again -> no route may fall back to the legacy
+    //    relay; each fails with Unreachable + details.reason == "own_sshd_unreachable".
     write_studio_port(dead_port);
-    let post_err = link
-        .call_machine("studio", "meta.whoami", json!({}), |_| {})
-        .await
-        .unwrap_err();
-    assert_eq!(post_err.code, ErrorCode::Unreachable, "{post_err}");
-    assert_eq!(
-        post_err.details.as_ref().and_then(|d| d.get("reason")),
-        Some(&json!(REASON_OWN_SSHD_UNREACHABLE)),
-        "{post_err}"
-    );
+    for (op, err) in [
+        (
+            "call_machine",
+            link.call_machine("studio", "meta.whoami", json!({}), |_| {})
+                .await
+                .unwrap_err(),
+        ),
+        (
+            "tools_machine",
+            link.tools_machine("studio").await.unwrap_err(),
+        ),
+        (
+            "open_content",
+            link.open_content("studio", "~/files/note.txt", 0, None)
+                .await
+                .err()
+                .unwrap(),
+        ),
+        (
+            "open_put",
+            link.open_put(
+                "studio",
+                PutRequest {
+                    path: "~/files/refused.bin".to_owned(),
+                    size: 5,
+                    hash: format!("blake3:{}", "0".repeat(64)),
+                    mode: None,
+                    mtime: None,
+                    if_exists: PutIfExists::Replace,
+                },
+            )
+            .await
+            .err()
+            .unwrap(),
+        ),
+    ] {
+        assert_eq!(err.code, ErrorCode::Unreachable, "{op}: {err}");
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!(REASON_OWN_SSHD_UNREACHABLE)),
+            "{op}: {err}"
+        );
+    }
 
     link.close().await;
 }
