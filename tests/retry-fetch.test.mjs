@@ -297,6 +297,102 @@ exit 0
   },
 );
 
+// The libtiff5 case seen in the ubuntu:22.04 build container: the job's index was minutes
+// old, a security update replaced the file, and the mirror answered 404 for the old one.
+const STALE_INDEX_404 = `echo "Err:1 http://security.ubuntu.com/ubuntu jammy-updates/main amd64 libtiff5 amd64 4.3.0-6ubuntu0.14" >&2
+  echo "  404  Not Found [IP: 192.0.2.10 80]" >&2
+  echo "E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/t/tiff/libtiff5_4.3.0-6ubuntu0.14_amd64.deb  404  Not Found [IP: 192.0.2.10 80]" >&2
+  echo "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?" >&2
+  exit 100`;
+
+test(
+  'retry-fetch.sh answers a stale-index 404 with apt-get update and one more attempt, without a pause',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const { argsLog, fakeCmd } = makeShFixture(
+      t,
+      `case "$*" in
+  *" update "*)
+    exit 0
+    ;;
+esac
+if [ "$count" -eq 1 ]; then
+  ${STALE_INDEX_404}
+fi
+echo "Setting up legion-app ..."
+exit 0
+`,
+      { cmdName: 'apt-get' },
+    );
+
+    // The default pauses stay in place: the 404 retry must not wait for them.
+    const started = Date.now();
+    const res = spawnSync('sh', [SH_SCRIPT, '--quiet', '--', fakeCmd, 'install', '-y', '-qq', './legion-app.deb'], {
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(Date.now() - started < 5000, 'the 404 retry paused');
+    assert.match(res.stderr, /404 Not Found .*stale; refreshing them and trying once more/);
+    const loggedArgs = fs.readFileSync(argsLog, 'utf8').trim().split('\n');
+    assert.deepEqual(loggedArgs, [
+      '-o Acquire::Retries=3 install -y -qq ./legion-app.deb',
+      '-o Acquire::Retries=3 update -qq',
+      '-o Acquire::Retries=3 install -y -qq ./legion-app.deb',
+    ]);
+  },
+);
+
+test(
+  'retry-fetch.sh stops when apt still gets 404 after refreshing its indexes',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const { argsLog, fakeCmd } = makeShFixture(
+      t,
+      `case "$*" in
+  *" update "*)
+    exit 0
+    ;;
+esac
+${STALE_INDEX_404}
+`,
+      { cmdName: 'apt-get' },
+    );
+
+    const res = spawnSync('sh', [SH_SCRIPT, '--', fakeCmd, 'install', '-y', 'libtiff5'], { encoding: 'utf8' });
+    assert.equal(res.status, 100);
+    assert.match(res.stderr, /still gets 404 Not Found after refreshing its indexes on attempt 2\/4; not retrying/);
+    const loggedArgs = fs.readFileSync(argsLog, 'utf8').trim().split('\n');
+    assert.deepEqual(loggedArgs, [
+      '-o Acquire::Retries=3 install -y libtiff5',
+      '-o Acquire::Retries=3 update -qq',
+      '-o Acquire::Retries=3 install -y libtiff5',
+    ]);
+  },
+);
+
+test(
+  'retry-fetch.sh fails a local .deb install at once when the failure is not a fetch',
+  { skip: process.platform === 'win32' },
+  (t) => {
+    const { argsLog, fakeCmd } = makeShFixture(
+      t,
+      `echo "Setting up legion (0.1.0-1) ..." >&2
+echo "dpkg: error processing package legion (--configure):" >&2
+echo " installed legion package post-installation script subprocess returned error exit status 1" >&2
+echo "E: Sub-process /usr/bin/dpkg returned an error code (1)" >&2
+exit 100
+`,
+      { cmdName: 'apt-get' },
+    );
+
+    const res = spawnSync('sh', [SH_SCRIPT, '--', fakeCmd, 'install', '-y', './legion.deb'], { encoding: 'utf8' });
+    assert.equal(res.status, 100);
+    assert.match(res.stderr, /not a transient fetch error; not retrying/);
+    const loggedArgs = fs.readFileSync(argsLog, 'utf8').trim().split('\n');
+    assert.deepEqual(loggedArgs, ['-o Acquire::Retries=3 install -y ./legion.deb']);
+  },
+);
+
 test(
   'retry-fetch.sh --quiet hides output on success and dumps it to stderr on failure',
   { skip: process.platform === 'win32' },

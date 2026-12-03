@@ -6,6 +6,20 @@
 # POSIX sh only so it runs unmodified inside minimal debian:*, ubuntu:*, and
 # archlinux:* verification containers as well as on Linux, macOS, and Windows
 # Git Bash runners.
+#
+# Defaults: 4 attempts in all (the first try and up to 3 retries), pausing 10,
+# 30 and 60 s. A healthy command runs once with no added time.
+#
+# apt and apt-get (also behind sudo) get more:
+# - every call carries -o Acquire::Retries=3, so apt retries single files itself;
+# - `apt-get update` that exits 0 but prints "Some index files failed to
+#   download" counts as a failure and is retried;
+# - a failed install refreshes the indexes before its next attempt;
+# - a 404 for a package file means the index is stale: the indexes are
+#   refreshed and the command tried once more without a pause, and a second
+#   404 against the fresh index fails at once.
+# A mixed command such as `apt-get install ./legion.deb` is retried only when
+# its output shows a fetch error; a dpkg or dependency failure fails at once.
 set -eu
 
 usage() {
@@ -294,6 +308,9 @@ is_retryable_fetch_error() {
     "$file"
 }
 
+# Set once apt has been given a fresh index after a 404, so a second 404 stops.
+apt_404_refreshed=0
+
 attempt=1
 while true; do
   : > "$tmp_log"
@@ -341,6 +358,22 @@ while true; do
     exit "$rc"
   fi
 
+  # apt asking for a package file the mirror no longer has (HTTP 404) means the
+  # index is older than the archive: a security update replaced the file since
+  # `apt-get update` ran. A fresh index fixes that at once, so refresh and try
+  # exactly once more without a pause; a 404 against a fresh index is real.
+  apt_404=0
+  if [ -n "$apt_bin" ] && grep -Eqi 'failed to fetch .*[[:space:]]404[[:space:]]+not found' "$tmp_log"; then
+    apt_404=1
+    if [ "$apt_404_refreshed" -eq 1 ]; then
+      if [ "$quiet" -eq 1 ] && [ -s "$tmp_log" ]; then
+        cat "$tmp_log" >&2
+      fi
+      printf 'retry-fetch: apt still gets 404 Not Found after refreshing its indexes on attempt %s/%s; not retrying.\n' "$attempt" "$attempts" >&2
+      exit "$rc"
+    fi
+  fi
+
   if [ "$attempt" -ge "$attempts" ]; then
     if [ "$quiet" -eq 1 ] && [ -s "$tmp_log" ]; then
       cat "$tmp_log" >&2
@@ -350,7 +383,11 @@ while true; do
   fi
 
   delay="$(delay_for_retry "$attempt")"
-  if [ "$stale_apt_index" -eq 1 ]; then
+  if [ "$apt_404" -eq 1 ]; then
+    apt_404_refreshed=1
+    delay=0
+    printf 'retry-fetch: apt got 404 Not Found on attempt %s/%s, so its package indexes are stale; refreshing them and trying once more.\n' "$attempt" "$attempts" >&2
+  elif [ "$stale_apt_index" -eq 1 ]; then
     printf 'retry-fetch: apt update reported failed index downloads on attempt %s/%s; retrying in %ss...\n' "$attempt" "$attempts" "$delay" >&2
   else
     printf 'retry-fetch: attempt %s/%s failed with transient fetch error; retrying in %ss...\n' "$attempt" "$attempts" "$delay" >&2
@@ -362,6 +399,7 @@ while true; do
   # A mirror sync or package rotation between apt-get update and apt-get install
   # requires refreshing indexes before retrying the install.
   if [ "$apt_subcmd" = "install" ]; then
+    printf 'retry-fetch: refreshing apt package indexes before the next install attempt.\n' >&2
     if [ -n "$apt_sudo" ]; then
       "$apt_sudo" "$apt_bin" -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
     else
