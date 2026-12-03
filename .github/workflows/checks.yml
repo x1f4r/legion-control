@@ -162,7 +162,7 @@ jobs:
         with:
           node-version: 24
       - name: Install Rust
-        run: rustup toolchain install
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -177,8 +177,8 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update -q
-            sudo apt-get install -y -q --no-install-recommends ffmpeg
+            sh scripts/retry-fetch.sh -- sudo apt-get update -q
+            sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends ffmpeg
           fi
           ffmpeg -version | head -n 1
       - name: Run Linux decode worker and ffmpeg sandbox tests
@@ -247,7 +247,7 @@ jobs:
         with:
           node-version: 24
       - name: Install Rust
-        run: rustup toolchain install
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -262,7 +262,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v ffmpeg >/dev/null 2>&1; then
-            brew install --quiet ffmpeg
+            sh scripts/retry-fetch.sh --verify-cmd ffmpeg -- brew install --quiet ffmpeg
           fi
           ffmpeg -version | head -n 1
       - name: Run macOS decode worker and ffmpeg sandbox tests
@@ -331,7 +331,8 @@ jobs:
         with:
           node-version: 24
       - name: Install Rust
-        run: rustup toolchain install
+        shell: pwsh
+        run: ./scripts/retry-fetch.ps1 -- rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -347,7 +348,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
-            choco install ffmpeg --no-progress -y
+            # Chocolatey has exited 0 after a 504 without installing anything, so the helper also
+            # checks that ffmpeg is on PATH afterwards.
+            ./scripts/retry-fetch.ps1 -VerifyCommand ffmpeg -- choco install ffmpeg --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           # Prefer the real ffmpeg.exe over Chocolatey's shim binary so single-process Job Object
           # tests can execute ffmpeg directly without a shim spawning a child process.
