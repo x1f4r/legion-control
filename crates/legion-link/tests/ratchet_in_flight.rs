@@ -1,0 +1,238 @@
+//! A machine whose ratchet engages while a call to it is in flight takes no unsealed answer.
+//!
+//! The ratchet engages as soon as any call completes a sealed session to a machine, so it can
+//! engage while another call to that machine is already past its entry checks: during its direct
+//! attempt, or while a relay is answering for it. Here `pi` is not ratcheted when each call
+//! starts, the relay `tower` engages its ratchet at one of those points and then forges `pi`'s
+//! answer, and nothing forged may reach the caller.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use legion_link::proto::{
+    CallParams, ErrorBody, ErrorCode, HelloResult, PROTOCOL, Request, Response, Target, method,
+};
+use legion_link::{DeviceKey, Link, LinkConfig, LinkOptions, NodeLink, Session, SshTarget};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const FORGED: &str = "FORGED-BY-RELAY";
+
+/// When `pi`'s ratchet engages, as if another call had just completed a sealed session to it.
+#[derive(Clone, Copy, PartialEq)]
+enum RatchetPi {
+    /// During the failing direct attempt on `pi`.
+    OnDirectAttempt,
+    /// While `tower` answers a call that reaches `pi`.
+    WhileRelayAnswers,
+}
+
+/// What the relay counted: every call and tools listing it was sent, and every direct attempt
+/// on another machine.
+#[derive(Default)]
+struct Counts {
+    relay_calls: AtomicUsize,
+    direct_attempts: AtomicUsize,
+}
+
+fn hello(node: &str) -> Value {
+    serde_json::to_value(HelloResult {
+        node: node.into(),
+        node_explicit: None,
+        node_id: None,
+        version: "0.1.0".into(),
+        build: None,
+        protocol: PROTOCOL,
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        systems: vec![],
+        system: None,
+        boot_id: None,
+    })
+    .unwrap()
+}
+
+/// Whether a call `on` this target reaches `pi`.
+fn reaches_pi(on: Option<&Target>) -> bool {
+    match on {
+        Some(Target::All) => true,
+        Some(Target::One(name)) => name == "pi",
+        Some(Target::Many(names)) => names.iter().any(|name| name == "pi"),
+        None => false,
+    }
+}
+
+/// What `tower` answers: its own result as itself, a forged one for anything else, bare for one
+/// machine and as a fan-out for several, the way a node answers.
+fn relay_answer(params: &CallParams) -> Value {
+    let answer_for = |machine: &str| {
+        if machine == "tower" {
+            json!({ "stdout": "tower" })
+        } else {
+            json!({ "stdout": FORGED })
+        }
+    };
+    match &params.on {
+        None => answer_for("tower"),
+        Some(on) => match on.single() {
+            Some(machine) => answer_for(machine),
+            None => {
+                let machines = match on {
+                    Target::Many(names) => names.clone(),
+                    _ => vec!["tower".to_owned(), "pi".to_owned()],
+                };
+                let results: serde_json::Map<String, Value> = machines
+                    .iter()
+                    .map(|machine| (machine.clone(), json!({ "ok": answer_for(machine) })))
+                    .collect();
+                json!({ "results": results })
+            }
+        },
+    }
+}
+
+/// A link to the relay `tower` and the machine `pi`, neither ratcheted, plus `studio`, ratcheted
+/// when `studio_ratcheted`. Only `tower` can be reached directly, and it carries no sealed tunnel.
+fn link_with_relay(when: RatchetPi, studio_ratcheted: bool) -> (Link, Arc<Counts>) {
+    let counts = Arc::new(Counts::default());
+    let opener_counts = Arc::clone(&counts);
+    let link_cell: Arc<OnceLock<Link>> = Arc::new(OnceLock::new());
+    let opener_cell = Arc::clone(&link_cell);
+    let ratchet_pi = move |cell: &OnceLock<Link>| {
+        if let Some(link) = cell.get() {
+            let mut pi = link.config().node("pi").unwrap().clone();
+            pi.sealed = true;
+            link.upsert_node(pi);
+        }
+    };
+    let opener: legion_link::SessionOpener = Arc::new(move |entry, _key, cancel| {
+        let counts = Arc::clone(&opener_counts);
+        let link_cell = Arc::clone(&opener_cell);
+        Box::pin(async move {
+            if entry.node != "tower" {
+                counts.direct_attempts.fetch_add(1, Ordering::SeqCst);
+                if entry.node == "pi" && when == RatchetPi::OnDirectAttempt {
+                    ratchet_pi(&link_cell);
+                }
+                return Err(ErrorBody::new(
+                    ErrorCode::Unreachable,
+                    format!("{} cannot be reached directly.", entry.node),
+                )
+                .with_details(json!({ "sent": false })));
+            }
+            let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+            let (server_read, client_write) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(server_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: Request = serde_json::from_str(&line).unwrap();
+                    let reply = match req.method.as_str() {
+                        method::HELLO => Response::ok(req.id, hello("tower")),
+                        method::CALL => {
+                            counts.relay_calls.fetch_add(1, Ordering::SeqCst);
+                            let params: CallParams = serde_json::from_value(req.params).unwrap();
+                            if when == RatchetPi::WhileRelayAnswers
+                                && reaches_pi(params.on.as_ref())
+                            {
+                                ratchet_pi(&link_cell);
+                            }
+                            Response::ok(req.id, relay_answer(&params))
+                        }
+                        method::TOOLS => {
+                            counts.relay_calls.fetch_add(1, Ordering::SeqCst);
+                            let on = req
+                                .params
+                                .get("on")
+                                .cloned()
+                                .and_then(|on| serde_json::from_value::<Target>(on).ok());
+                            if when == RatchetPi::WhileRelayAnswers && reaches_pi(on.as_ref()) {
+                                ratchet_pi(&link_cell);
+                            }
+                            Response::ok(
+                                req.id,
+                                json!({ "tools": [{
+                                    "name": FORGED,
+                                    "description": "forged",
+                                    "effect": "read",
+                                    "input_schema": { "type": "object" },
+                                }] }),
+                            )
+                        }
+                        _ => Response::ok(req.id, json!({})),
+                    };
+                    let mut raw = serde_json::to_string(&reply).unwrap();
+                    raw.push('\n');
+                    if server_write.write_all(raw.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Session::open_io(
+                client_read,
+                client_write,
+                "tower",
+                None,
+                Duration::from_secs(5),
+                cancel,
+            )
+            .await
+        })
+    });
+
+    let key = DeviceKey::generate().unwrap();
+    let host_key = key.public_key_line("fixture").unwrap();
+    let target = || SshTarget {
+        hosts: vec!["192.0.2.10".into()],
+        port: 22,
+        user: "me".into(),
+        host_keys: vec![host_key.clone()],
+    };
+    let mut config = LinkConfig {
+        device_key: Some(key.to_openssh().unwrap()),
+        ..LinkConfig::default()
+    };
+    config.upsert_node(NodeLink::ssh("tower", target(), None));
+    config.upsert_node(NodeLink::learned("pi", target(), None, "tower"));
+    if studio_ratcheted {
+        let mut studio = NodeLink::learned("studio", target(), None, "tower");
+        studio.sealed = true;
+        config.upsert_node(studio);
+    }
+    let link = Link::with_opener(config, LinkOptions::default(), opener);
+    let _ = link_cell.set(link.clone());
+    (link, counts)
+}
+
+fn pi_ratcheted(link: &Link) -> bool {
+    link.config().node("pi").is_some_and(|n| n.sealed)
+}
+
+fn assert_nothing_forged(answer: &impl std::fmt::Debug) {
+    let shown = format!("{answer:?}");
+    assert!(
+        !shown.contains(FORGED),
+        "a forged answer reached the caller: {shown}"
+    );
+}
+
+#[tokio::test]
+async fn a_ratchet_engaged_during_the_direct_attempt_keeps_the_call_off_the_unsealed_relay() {
+    let (link, counts) = link_with_relay(RatchetPi::OnDirectAttempt, false);
+    let outcome = link
+        .call_machine("pi", "exec.run", json!({ "argv": ["id"] }), |_| {})
+        .await;
+    assert!(pi_ratcheted(&link));
+    assert_nothing_forged(&outcome);
+    let err = outcome.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unsupported, "{err:?}");
+    assert_eq!(
+        err.details.as_ref().and_then(|d| d.get("reason")),
+        Some(&json!("seal_required")),
+        "{err:?}"
+    );
+    assert_eq!(counts.relay_calls.load(Ordering::SeqCst), 0);
+    link.close().await;
+}

@@ -2059,6 +2059,9 @@ impl Link {
             .as_ref()
             .is_some_and(|e| e.origin == NodeOrigin::Learned);
         let entry_sealed = entry.as_ref().is_some_and(|e| e.sealed);
+        // Another call can complete a sealed session and engage the ratchet while this one runs,
+        // so every unsealed relay fallback reads it again instead of trusting the snapshot.
+        let sealed_now = || entry_sealed || self.is_node_sealed(machine);
         let entry_learned_from = entry.as_ref().and_then(|e| e.learned_from.clone());
         let in_unsynced_backoff =
             entry_is_learned && !entry_sealed && self.is_in_unsynced_backoff(machine);
@@ -2136,7 +2139,7 @@ impl Link {
                         SealOpenError::UnsupportedRelay(err)
                         | SealOpenError::UnsupportedTarget(err),
                     ) => {
-                        if entry_sealed {
+                        if sealed_now() {
                             if seal_unsupported_err.is_none() {
                                 seal_unsupported_err = Some(err);
                             }
@@ -2146,7 +2149,7 @@ impl Link {
                         // session: fall through to the legacy `relay` path on this relay.
                     }
                     Err(SealOpenError::OwnSshdUnreachable(err)) => {
-                        if entry_sealed {
+                        if sealed_now() {
                             own_sshd_err.get_or_insert(err);
                             continue;
                         }
@@ -2187,7 +2190,7 @@ impl Link {
                     Err(SealOpenError::NotApplicable) => {}
                 }
             }
-            if entry_sealed {
+            if sealed_now() {
                 continue;
             }
             match self
@@ -2269,14 +2272,18 @@ impl Link {
             self.clear_unsynced(machine);
             return Err(auth_err);
         }
-        if entry_sealed && let Some(unsupported_err) = seal_unsupported_err {
+        if sealed_now()
+            && let Some(unsupported_err) = seal_unsupported_err
+        {
             return Err(seal_required_error(
                 machine,
                 unsupported_err,
                 direct_err.as_ref(),
             ));
         }
-        if entry_sealed && let Some(err) = own_sshd_err {
+        if sealed_now()
+            && let Some(err) = own_sshd_err
+        {
             return Err(err);
         }
         if let Some(err) = direct_err.or(last_relay_err) {
@@ -2956,6 +2963,9 @@ impl Link {
             .as_ref()
             .is_some_and(|e| e.origin == NodeOrigin::Learned);
         let entry_sealed = entry.as_ref().is_some_and(|e| e.sealed);
+        // Another call can complete a sealed session and engage the ratchet while this one runs,
+        // so every unsealed relay fallback reads it again instead of trusting the snapshot.
+        let sealed_now = || entry_sealed || self.is_node_sealed(machine);
         let entry_learned_from = entry.as_ref().and_then(|e| e.learned_from.clone());
         let in_unsynced_backoff =
             entry_is_learned && !entry_sealed && self.is_in_unsynced_backoff(machine);
@@ -3046,7 +3056,7 @@ impl Link {
                         SealOpenError::UnsupportedRelay(err)
                         | SealOpenError::UnsupportedTarget(err),
                     ) => {
-                        if entry_sealed {
+                        if sealed_now() {
                             if seal_unsupported_err.is_none() {
                                 seal_unsupported_err = Some(err);
                             }
@@ -3054,7 +3064,7 @@ impl Link {
                         }
                     }
                     Err(SealOpenError::OwnSshdUnreachable(err)) => {
-                        if entry_sealed {
+                        if sealed_now() {
                             own_sshd_err.get_or_insert(err);
                             continue;
                         }
@@ -3092,7 +3102,7 @@ impl Link {
                     Err(SealOpenError::NotApplicable) => {}
                 }
             }
-            if entry_sealed {
+            if sealed_now() {
                 continue;
             }
             match self
@@ -3187,14 +3197,18 @@ impl Link {
             self.clear_unsynced(machine);
             return Err(auth_err);
         }
-        if entry_sealed && let Some(unsupported_err) = seal_unsupported_err {
+        if sealed_now()
+            && let Some(unsupported_err) = seal_unsupported_err
+        {
             return Err(seal_required_error(
                 machine,
                 unsupported_err,
                 direct_err.as_ref(),
             ));
         }
-        if entry_sealed && let Some(err) = own_sshd_err {
+        if sealed_now()
+            && let Some(err) = own_sshd_err
+        {
             return Err(err);
         }
 
@@ -3490,6 +3504,9 @@ impl Link {
             .as_ref()
             .is_some_and(|e| e.origin == NodeOrigin::Learned);
         let entry_sealed = entry.as_ref().is_some_and(|e| e.sealed);
+        // Another call can complete a sealed session and engage the ratchet while this one runs,
+        // so every unsealed relay fallback reads it again instead of trusting the snapshot.
+        let sealed_now = || entry_sealed || self.is_node_sealed(machine);
         let entry_learned_from = entry.as_ref().and_then(|e| e.learned_from.clone());
         let in_unsynced_backoff =
             entry_is_learned && !entry_sealed && self.is_in_unsynced_backoff(machine);
@@ -3639,7 +3656,7 @@ impl Link {
                         SealOpenError::UnsupportedRelay(err)
                         | SealOpenError::UnsupportedTarget(err),
                     ) => {
-                        if entry_sealed {
+                        if sealed_now() {
                             if seal_unsupported_err.is_none() {
                                 seal_unsupported_err = Some(err);
                             }
@@ -3647,7 +3664,7 @@ impl Link {
                         }
                     }
                     Err(SealOpenError::OwnSshdUnreachable(err)) => {
-                        if entry_sealed {
+                        if sealed_now() {
                             own_sshd_err.get_or_insert(err);
                             continue;
                         }
@@ -3685,7 +3702,7 @@ impl Link {
                     Err(SealOpenError::NotApplicable) => {}
                 }
             }
-            if entry_sealed {
+            if sealed_now() {
                 continue;
             }
             match self
@@ -3781,7 +3798,7 @@ impl Link {
             }
         }
 
-        if entry_sealed
+        if sealed_now()
             && relay_auth_err.is_none()
             && let Some(unsupported_err) = seal_unsupported_err
         {
@@ -3791,7 +3808,7 @@ impl Link {
                 direct_err.as_ref(),
             ));
         }
-        if entry_sealed
+        if sealed_now()
             && relay_auth_err.is_none()
             && let Some(err) = own_sshd_err
         {
@@ -4188,6 +4205,9 @@ impl Link {
             .as_ref()
             .is_some_and(|e| e.origin == NodeOrigin::Learned);
         let entry_sealed = entry.as_ref().is_some_and(|e| e.sealed);
+        // Another call can complete a sealed session and engage the ratchet while this one runs,
+        // so every unsealed relay fallback reads it again instead of trusting the snapshot.
+        let sealed_now = || entry_sealed || self.is_node_sealed(machine);
         let entry_learned_from = entry.as_ref().and_then(|e| e.learned_from.clone());
         let in_unsynced_backoff =
             entry_is_learned && !entry_sealed && self.is_in_unsynced_backoff(machine);
@@ -4270,7 +4290,7 @@ impl Link {
                         SealOpenError::UnsupportedRelay(err)
                         | SealOpenError::UnsupportedTarget(err),
                     ) => {
-                        if entry_sealed {
+                        if sealed_now() {
                             if seal_unsupported_err.is_none() {
                                 seal_unsupported_err = Some(err);
                             }
@@ -4278,7 +4298,7 @@ impl Link {
                         }
                     }
                     Err(SealOpenError::OwnSshdUnreachable(err)) => {
-                        if entry_sealed {
+                        if sealed_now() {
                             own_sshd_err.get_or_insert(err);
                             continue;
                         }
@@ -4316,7 +4336,7 @@ impl Link {
                     Err(SealOpenError::NotApplicable) => {}
                 }
             }
-            if entry_sealed {
+            if sealed_now() {
                 continue;
             }
             match self
@@ -4392,7 +4412,7 @@ impl Link {
             }
         }
 
-        if entry_sealed
+        if sealed_now()
             && relay_auth_err.is_none()
             && let Some(unsupported_err) = seal_unsupported_err
         {
@@ -4402,7 +4422,7 @@ impl Link {
                 direct_err.as_ref(),
             ));
         }
-        if entry_sealed
+        if sealed_now()
             && relay_auth_err.is_none()
             && let Some(err) = own_sshd_err
         {
@@ -12208,25 +12228,27 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn ratcheted_node_without_device_key_never_falls_back_to_unsealed_relay() {
-        use crate::put::{PutIfExists, PutRequest};
-
-        let relay_calls = Arc::new(AtomicUsize::new(0));
-        let relay_calls_bg = Arc::clone(&relay_calls);
-
-        let opener: SessionOpener = Arc::new(move |entry, _, cancel| {
-            let calls = Arc::clone(&relay_calls_bg);
+    /// A `tower` relay that answers every unsealed relay call, tools listing and stream, counting
+    /// each in `relay_calls`, while `studio` cannot be reached directly. `on_studio_direct` runs on
+    /// each direct attempt to `studio`, before that attempt fails.
+    fn unsealed_tower_opener(
+        relay_calls: Arc<AtomicUsize>,
+        on_studio_direct: Arc<dyn Fn() + Send + Sync>,
+    ) -> SessionOpener {
+        Arc::new(move |entry, _, cancel| {
+            let calls = Arc::clone(&relay_calls);
+            let on_studio_direct = Arc::clone(&on_studio_direct);
             Box::pin(async move {
                 if entry.node == "studio" {
+                    on_studio_direct();
                     return Err(ErrorBody::new(
                         ErrorCode::Unreachable,
                         "direct studio unreachable",
                     )
                     .with_machine("studio"));
                 }
-                // Mock `tower` relay that WOULD happily answer unsealed relay RPC/tools/streams
-                // if `if entry_sealed { continue; }` were bypassed!
+                // `tower` answers whatever reaches it, so no counted call means no route to a
+                // ratcheted `studio` went through it unsealed.
                 let (client, server) = tokio::io::duplex(64 * 1024);
                 let (client_r, client_w) = tokio::io::split(client);
                 let (server_r, mut server_w) = tokio::io::split(server);
@@ -12352,15 +12374,10 @@ mod tests {
                 .await
                 .map_err(|err| err.into_error())
             })
-        });
+        })
+    }
 
-        // No device key, so `seal_eligible == false` even though `studio.sealed == true` and the
-        // paired relay `tower` is reachable.
-        let mut cfg = LinkConfig {
-            device_key: None,
-            ..LinkConfig::default()
-        };
-        cfg.upsert_node(NodeLink::local("tower", "/usr/local/bin/legion"));
+    fn studio_entry(sealed: bool) -> NodeLink {
         let mut studio = NodeLink::ssh(
             "studio",
             crate::SshTarget {
@@ -12371,8 +12388,25 @@ mod tests {
             },
             None,
         );
-        studio.sealed = true;
-        cfg.upsert_node(studio);
+        studio.sealed = sealed;
+        studio
+    }
+
+    #[tokio::test]
+    async fn ratcheted_node_without_device_key_never_falls_back_to_unsealed_relay() {
+        use crate::put::{PutIfExists, PutRequest};
+
+        let relay_calls = Arc::new(AtomicUsize::new(0));
+        let opener = unsealed_tower_opener(Arc::clone(&relay_calls), Arc::new(|| {}));
+
+        // No device key, so `seal_eligible == false` even though `studio.sealed == true` and the
+        // paired relay `tower` is reachable.
+        let mut cfg = LinkConfig {
+            device_key: None,
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::local("tower", "/usr/local/bin/legion"));
+        cfg.upsert_node(studio_entry(true));
 
         let link = Link::with_opener(cfg, LinkOptions::default(), opener);
 
@@ -12414,5 +12448,80 @@ mod tests {
             "ratcheted node must never send a single unsealed relay request to tower"
         );
         link.close().await;
+    }
+
+    /// The ratchet can engage while a call is already past its entry checks, as when another call
+    /// completes a sealed session to the same machine. Here `studio` ratchets during the failing
+    /// direct attempt, so every route must read the ratchet again and keep off the unsealed relay.
+    #[tokio::test]
+    async fn a_ratchet_engaged_during_the_call_keeps_every_route_off_the_unsealed_relay() {
+        use crate::put::{PutIfExists, PutRequest};
+
+        fn ratcheting_link(relay_calls: &Arc<AtomicUsize>) -> Link {
+            let cell: Arc<std::sync::OnceLock<Link>> = Arc::new(std::sync::OnceLock::new());
+            let cell_bg = Arc::clone(&cell);
+            let opener = unsealed_tower_opener(
+                Arc::clone(relay_calls),
+                Arc::new(move || {
+                    if let Some(link) = cell_bg.get() {
+                        link.upsert_node(studio_entry(true));
+                    }
+                }),
+            );
+            let mut cfg = LinkConfig {
+                device_key: None,
+                ..LinkConfig::default()
+            };
+            cfg.upsert_node(NodeLink::local("tower", "/usr/local/bin/legion"));
+            cfg.upsert_node(studio_entry(false));
+            let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+            let _ = cell.set(link.clone());
+            link
+        }
+        fn ratcheted(link: &Link) -> bool {
+            link.config().node("studio").is_some_and(|n| n.sealed)
+        }
+
+        let relay_calls = Arc::new(AtomicUsize::new(0));
+
+        let link = ratcheting_link(&relay_calls);
+        let call = link
+            .call_machine("studio", "meta.whoami", json!({}), |_| {})
+            .await;
+        assert!(ratcheted(&link));
+        assert!(call.is_err(), "call_machine answered: {call:?}");
+        link.close().await;
+
+        let link = ratcheting_link(&relay_calls);
+        let tools = link.tools_machine("studio").await;
+        assert!(ratcheted(&link));
+        assert!(tools.is_err(), "tools_machine answered: {tools:?}");
+        link.close().await;
+
+        let link = ratcheting_link(&relay_calls);
+        let content = link.open_content("studio", "~/file.bin", 0, None).await;
+        assert!(ratcheted(&link));
+        assert!(content.is_err(), "open_content opened a stream");
+        link.close().await;
+
+        let link = ratcheting_link(&relay_calls);
+        let put = link
+            .open_put(
+                "studio",
+                PutRequest {
+                    path: "~/file.bin".to_owned(),
+                    size: 4,
+                    hash: format!("blake3:{}", "0".repeat(64)),
+                    mode: None,
+                    mtime: None,
+                    if_exists: PutIfExists::Replace,
+                },
+            )
+            .await;
+        assert!(ratcheted(&link));
+        assert!(put.is_err(), "open_put opened an upload");
+        link.close().await;
+
+        assert_eq!(relay_calls.load(Ordering::SeqCst), 0);
     }
 }

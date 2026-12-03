@@ -81,5 +81,10 @@ name = "content_reopen"
 path = "tests/content_reopen.rs"
 required-features = ["ssh"]
 
+[[test]]
+name = "ratchet_in_flight"
+path = "tests/ratchet_in_flight.rs"
+required-features = ["ssh"]
+
 [lints]
 workspace = true
