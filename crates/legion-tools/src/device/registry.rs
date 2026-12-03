@@ -4069,7 +4069,7 @@ mod tests {
         let names = ["handset", "tablet", "laptop", "phone", "watch"];
         let principals = ["device:handset", "device:tablet", "owner", "phone"];
         let roles: [Option<&str>; 4] = [Some("observer"), Some("editor"), Some("operator"), None];
-        let nodes = ["tower", "pi", "mac"];
+        let nodes = ["tower", "pi", "studio"];
         // Small timestamp pools so tie-breaks trigger frequently across all remaining fields.
         let paired_times = ["2026-11-24T09:00:00Z", "2026-11-24T09:30:00Z"];
         let times = ["2026-11-24T10:00:00Z", "2026-11-24T10:00:00.5Z"];
@@ -4190,7 +4190,7 @@ mod tests {
             principal: "device:alpha".to_owned(),
             role: Some("observer".to_owned()),
             paired_at: "2026-11-24T09:00:00Z".to_owned(),
-            paired_on: "mac".to_owned(),
+            paired_on: "studio".to_owned(),
             paired_by: Some(PairedBy {
                 principal: "owner".to_owned(),
                 device: None,
@@ -4256,7 +4256,7 @@ mod tests {
             principal: "device:alpha".to_owned(),
             fingerprint: Some("SHA256:alpha".to_owned()),
             paired_at: Some("2026-11-24T09:00:00Z".to_owned()),
-            paired_on: Some("mac".to_owned()),
+            paired_on: Some("studio".to_owned()),
             paired_by: Some(PairedBy {
                 principal: "owner".to_owned(),
                 device: None,
@@ -4774,7 +4774,7 @@ updated_on = \"pi\"
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path().join("legion"));
         std::fs::create_dir_all(paths.config_dir()).unwrap();
-        let pixel_id = sample_id(1);
+        let handset_id = sample_id(1);
         std::fs::write(
             paths.config_file("policy.toml"),
             format!(
@@ -4790,7 +4790,7 @@ allow = [\"effect:read\", \"effect:write\"]
 # Stale leftover owner entry owned by device:handset's pairing id must be downgraded when syncing an observer device!
 [principals.\"device:handset\"]
 role = \"owner\"
-device = \"{pixel_id}\"
+device = \"{handset_id}\"
 
 # Custom non-device principal must never be touched by device reconciliation.
 [principals.phone]
