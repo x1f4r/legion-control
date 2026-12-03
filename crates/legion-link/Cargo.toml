@@ -13,6 +13,9 @@ default = []
 ssh = ["dep:russh", "dep:getrandom", "tokio/net"]
 # Desktop-only child-process pipe (`legion rpc` over stdio).
 local = ["tokio/process"]
+# In-process fakes for tests in this crate and its embedders: relays that open sealed tunnels to an
+# in-process SSH target (`legion_link::testing`). Never enabled in a shipped build.
+testing = ["ssh"]
 # Optional JSON Schema derives for shared wire/command enums used by legion-net.
 schemars = ["dep:schemars"]
 
@@ -57,6 +60,11 @@ required-features = ["ssh"]
 name = "sealed_sessions"
 path = "tests/sealed_sessions.rs"
 required-features = ["ssh"]
+
+[[test]]
+name = "sealed_auth"
+path = "tests/sealed_auth.rs"
+required-features = ["testing"]
 
 [[test]]
 name = "ssh_bridge"

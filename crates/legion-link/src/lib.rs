@@ -104,6 +104,8 @@ pub mod session;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 pub mod stderr;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 /// Structured `details.reason` for a pinned host key mismatch (`code: "denied"`).
 pub const REASON_HOST_KEY_MISMATCH: &str = "host_key_mismatch";
