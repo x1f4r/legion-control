@@ -59,6 +59,11 @@ sudo apt-get install ./legion-app_<ver>_amd64.deb
 # Remove with: sudo apt-get remove legion-app
 ```
 
+The `.AppImage` brings its own GTK and WebKitGTK but mounts itself with FUSE, so it needs the
+`fusermount3` program from the `fuse3` package (desktop installs usually have it; `libfuse2` is not
+needed). Without it the AppImage stops with "No suitable fusermount binary found"; install `fuse3`
+(`sudo apt-get install fuse3`) or start it with `--appimage-extract-and-run`.
+
 ### Install on Arch
 
 Three `PKGBUILD` files live in `packaging/arch/`:
@@ -90,8 +95,8 @@ not already present so Legion can reach remote machines. As on Debian and Ubuntu
 `legion-serve.service` user unit is disabled by default; enable it with
 `systemctl --user enable --now legion-serve.service` (plus `sudo loginctl enable-linger "$USER"` to
 start it at boot before any login). If you prefer not to build `legion-app`
-from source, the Linux `.AppImage` also runs on Arch once `webkit2gtk-4.1` and `gtk3` are
-installed. To remove `legion`, disable the user unit first if you enabled it
+from source, the Linux `.AppImage` also runs on Arch: it brings its own GTK and WebKitGTK and needs
+only `fuse3` (or `fuse2`) for the `fusermount` program it mounts itself with. To remove `legion`, disable the user unit first if you enabled it
 (`systemctl --user disable --now legion-serve.service`), then run `sudo pacman -R legion` (your
 configuration under `~/.config/legion` and state under `~/.local/state/legion` are kept). As with
 `.deb`, package-managed installations refuse `meta.update` and `fleet.install` and direct you to
