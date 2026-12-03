@@ -1146,6 +1146,16 @@ mod tests {
             tunnel_dial_ip(v4("127.0.0.2"), &[held("127.0.0.1", 32)]),
             None
         );
+        // A loopback entry in mapped form states its prefix over all 128 bits: `/104` is the
+        // IPv4 `/8`, `/128` the address alone.
+        assert_eq!(
+            tunnel_dial_ip(v4("127.0.0.2"), &[held("::ffff:127.0.0.1", 104)]),
+            Some(v4("127.0.0.2"))
+        );
+        assert_eq!(
+            tunnel_dial_ip(v4("127.0.0.2"), &[held("::ffff:127.0.0.1", 128)]),
+            None
+        );
         // Without a list nothing is dialled, loopback included.
         assert_eq!(tunnel_dial_ip(v4("127.0.0.1"), &[]), None);
 
