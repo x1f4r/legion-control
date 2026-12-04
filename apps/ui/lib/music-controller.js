@@ -1718,6 +1718,43 @@ export function createMusicController({
     }
   }
 
+  function reloadNativeQueue(nextQueue, { positionSec = 0, autoPlay = false, targetKey = null } = {}) {
+    if (!usingNative || !nextQueue?.items?.length) return;
+    const seekMs = Math.max(0, Math.round(positionSec * 1000));
+    nativeAudio
+      .loadQueue({
+        machine: state.machine,
+        tracks: nextQueue.items.map((item) => ({
+          path: item.path,
+          name: item.name || baseFileName(item.path),
+          size: item.size ?? null,
+          mtime: item.mtime ?? null,
+          mime: item.mime || mimeFromName(item.name || item.path),
+          duration_s: item.duration_s ?? null,
+        })),
+        startIndex: Math.max(0, nextQueue.index),
+        shuffle: state.shuffle,
+        repeat: state.repeat,
+        playbackRate: state.playbackRate,
+        autoPlay,
+      })
+      .then(() => {
+        if (targetKey && fileKeyOf(state.machine, state.path) !== targetKey) return null;
+        if (seekMs > 0) {
+          return nativeAudio.command('seek', { positionMs: seekMs });
+        }
+        return null;
+      })
+      .catch((err) => {
+        if (targetKey && fileKeyOf(state.machine, state.path) !== targetKey) return;
+        setState({
+          mediaLoading: false,
+          playing: false,
+          mediaError: classifyMintError(err),
+        });
+      });
+  }
+
   function applyPathChange(machine, from, to, isDir = false, { matchMachine = null } = {}) {
     const matches = typeof matchMachine === 'function' ? matchMachine : (c) => c === machine;
     resumeStore.renamePath?.(machine, from, to, isDir, { matchMachine: matches });
@@ -1747,21 +1784,21 @@ export function createMusicController({
         repeat: state.repeat,
       });
       setState({ siblings: nextSiblings, queue: nextQueue });
-      return true;
-    }
-
-    // Android's Media3 service owns its native queue and has no in-place item replace bridge;
-    // keep the existing dismiss behaviour on Android only.
-    if (usingNative) {
-      dismiss();
+      if (usingNative) {
+        reloadNativeQueue(nextQueue, {
+          positionSec: state.currentTime,
+          autoPlay: Boolean(state.playing),
+          targetKey: fileKeyOf(state.machine, state.path),
+        });
+      }
       return true;
     }
 
     let savedTime = state.currentTime;
-    if (audioEl && Number.isFinite(audioEl.currentTime) && audioEl.currentTime > 0) {
+    if (!usingNative && audioEl && Number.isFinite(audioEl.currentTime) && audioEl.currentTime > 0) {
       savedTime = audioEl.currentTime;
     }
-    const wasPlaying = Boolean(state.playing || (audioEl && !audioEl.paused));
+    const wasPlaying = Boolean(state.playing || (!usingNative && audioEl && !audioEl.paused));
     const nextPath = rewrittenCurrent;
     const nextName = baseFileName(nextPath) || state.name;
     const nextEntry = {
@@ -1775,6 +1812,31 @@ export function createMusicController({
       repeat: state.repeat,
     });
     const nextKey = fileKeyOf(state.machine, nextPath);
+
+    if (usingNative) {
+      if (metaAbort) metaAbort.abort();
+      setState(
+        {
+          path: nextPath,
+          name: nextName,
+          entry: nextEntry,
+          siblings: nextSiblings,
+          queue: nextQueue,
+          mediaLoading: true,
+          mediaError: null,
+          playing: wasPlaying,
+          currentTime: savedTime,
+        },
+        { syncMedia: false },
+      );
+      loadTrackMetadata(state.machine, nextPath, nextEntry, state.caps);
+      reloadNativeQueue(nextQueue, {
+        positionSec: savedTime,
+        autoPlay: wasPlaying,
+        targetKey: nextKey,
+      });
+      return true;
+    }
 
     if (loadAbort) loadAbort.abort();
     if (metaAbort) metaAbort.abort();
@@ -1828,6 +1890,13 @@ export function createMusicController({
       repeat: state.repeat,
     });
     setState({ siblings: nextSiblings, queue: nextQueue });
+    if (usingNative) {
+      reloadNativeQueue(nextQueue, {
+        positionSec: state.currentTime,
+        autoPlay: Boolean(state.playing),
+        targetKey: fileKeyOf(state.machine, state.path),
+      });
+    }
     return true;
   }
 

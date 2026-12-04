@@ -18,6 +18,7 @@ import {
   recordRecentFile,
   writeFolderViewMode,
 } from '../files-store.js';
+import { createMusicController } from '../music-controller.js';
 import { createResumeStore } from '../player.js';
 import { parseRoute } from '../route.js';
 
@@ -246,4 +247,106 @@ test('isFileNotFoundError distinguishes missing files from unknown or unpaired m
   );
   assert.equal(isFileNotFoundError({ code: 'denied', message: 'Permission denied' }), false);
   assert.equal(isFileNotFoundError({ code: 'unreachable', message: 'Offline' }), false);
+});
+
+test('music controller updates native Android Media3 queue with loadQueue + seek on playing or sibling rename', async () => {
+  const storage = makeMemoryStorage();
+  const loadCalls = [];
+  const commands = [];
+  let dismissed = 0;
+  let stateCb = null;
+
+  const nativeAudio = {
+    async loadQueue(payload) {
+      loadCalls.push(payload);
+    },
+    async command(name, payload) {
+      commands.push({ name, payload });
+    },
+    async dismiss() {
+      dismissed += 1;
+    },
+    async getState() {
+      return { loaded: false };
+    },
+    onState(fn) {
+      stateCb = fn;
+      return () => {
+        stateCb = null;
+      };
+    },
+  };
+
+  const link = {
+    nativeAudio,
+    async call() {
+      return {};
+    },
+  };
+
+  const controller = createMusicController({ link, storage });
+  const track1 = { path: '/home/me/Music/01.mp3', name: '01.mp3', kind: 'file' };
+  const track2 = { path: '/home/me/Music/02.mp3', name: '02.mp3', kind: 'file' };
+  controller.openTrack({
+    machine: 'tower',
+    path: track1.path,
+    entry: track1,
+    siblings: [track1, track2],
+    autoPlay: true,
+  });
+  // Simulate native player reporting position 42.5s while playing.
+  stateCb?.({
+    loaded: true,
+    machine: 'tower',
+    path: track1.path,
+    name: '01.mp3',
+    playing: true,
+    positionMs: 42_500,
+    durationMs: 180_000,
+  });
+
+  // 1. Renaming a sibling track reloads the native queue with the updated path and seeks to 42.5s.
+  loadCalls.length = 0;
+  commands.length = 0;
+  const changedSibling = controller.applyPathChange(
+    'tower',
+    '/home/me/Music/02.mp3',
+    '/home/me/Music/02-renamed.mp3',
+    false,
+  );
+  assert.equal(changedSibling, true);
+  await Promise.resolve();
+  assert.equal(dismissed, 0);
+  assert.equal(loadCalls.length, 1);
+  assert.deepEqual(
+    loadCalls[0].tracks.map((t) => t.path),
+    ['/home/me/Music/01.mp3', '/home/me/Music/02-renamed.mp3'],
+  );
+  assert.equal(loadCalls[0].startIndex, 0);
+  assert.equal(loadCalls[0].autoPlay, true);
+  assert.deepEqual(commands, [{ name: 'seek', payload: { positionMs: 42_500 } }]);
+
+  // 2. Renaming the active playing track reloads the native queue in place + seeks without dismissing!
+  loadCalls.length = 0;
+  commands.length = 0;
+  const changedCurrent = controller.applyPathChange(
+    'tower',
+    '/home/me/Music/01.mp3',
+    '/home/me/Music/01-renamed.mp3',
+    false,
+  );
+  assert.equal(changedCurrent, true);
+  await Promise.resolve();
+  assert.equal(dismissed, 0);
+  assert.equal(controller.getState().path, '/home/me/Music/01-renamed.mp3');
+  assert.equal(loadCalls.length, 1);
+  assert.deepEqual(
+    loadCalls[0].tracks.map((t) => t.path),
+    ['/home/me/Music/01-renamed.mp3', '/home/me/Music/02-renamed.mp3'],
+  );
+  assert.equal(loadCalls[0].startIndex, 0);
+  assert.equal(loadCalls[0].autoPlay, true);
+  assert.deepEqual(commands, [{ name: 'seek', payload: { positionMs: 42_500 } }]);
+
+  controller.dispose();
 });
