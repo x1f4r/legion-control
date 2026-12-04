@@ -706,7 +706,7 @@ browserTest(
           return el && el.value === 'My phone';
         },
         null,
-        'pair screen prefilled device name Pixel 10',
+        'pair screen prefilled device name My phone',
       );
       await maybeShot(p, `mock-${label}-dark-start-pair`);
 
