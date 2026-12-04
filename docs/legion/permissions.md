@@ -117,6 +117,11 @@ role that does not allow `effect:admin`:
   `~/.config/github-copilot`.
 - **Browser profiles**: Firefox, Chrome, Chromium, Brave, and Edge profile directories across
   Linux, macOS, and Windows.
+- **The Legion app's own data**: `~/.local/share/com.x1f4r.legion`,
+  `~/Library/Application Support/com.x1f4r.legion`, `~/AppData/Roaming/com.x1f4r.legion` and
+  `~/AppData/Local/com.x1f4r.legion`, where the desktop app keeps this device's private key, its
+  pairings, the host keys it pins, and its update floor. Reading the key would let a role log in
+  as this device wherever it is paired.
 
 A broad root such as `paths = ["~/**"]` does **not** opt in: to allow a non-admin role to touch one
 of these locations, the role's `paths` must explicitly name the location (or a path inside it). This

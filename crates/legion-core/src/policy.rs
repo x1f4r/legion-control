@@ -110,6 +110,10 @@ pub const NOBODY: &str = "nobody";
 /// | `AppData/Roaming/Microsoft/Credentials` | Windows Credential Manager roaming store |
 /// | `AppData/Roaming/Microsoft/Protect` | Windows DPAPI master keys |
 /// | `AppData/Local/Microsoft/Credentials` | Windows Credential Manager local store |
+/// | `.local/share/com.x1f4r.legion` | Legion app's device key, pairings and pinned host keys (Linux) |
+/// | `Library/Application Support/com.x1f4r.legion` | Legion app's device key, pairings and pinned host keys (macOS) |
+/// | `AppData/Roaming/com.x1f4r.legion` | Legion app's device key, pairings and pinned host keys (Windows) |
+/// | `AppData/Local/com.x1f4r.legion` | Legion app's update floor and staged updates (Windows) |
 pub const SECRET_LOCATIONS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -157,6 +161,10 @@ pub const SECRET_LOCATIONS: &[&str] = &[
     "AppData/Roaming/Microsoft/Credentials",
     "AppData/Roaming/Microsoft/Protect",
     "AppData/Local/Microsoft/Credentials",
+    ".local/share/com.x1f4r.legion",
+    "Library/Application Support/com.x1f4r.legion",
+    "AppData/Roaming/com.x1f4r.legion",
+    "AppData/Local/com.x1f4r.legion",
 ];
 
 /// `policy.toml`.
@@ -3930,6 +3938,74 @@ role = "partial_optin"
                 .is_none()
         );
         assert!(owner.protected_filter().is_empty());
+    }
+
+    #[test]
+    fn the_legion_app_s_data_directories_are_secret_locations() {
+        // The desktop app keeps this device's private SSH key, its pairings and the host keys it
+        // pins in `legion-app.json` under its data directory, and its update floor and staged
+        // updates beside it. A role that may read the key can log in as the device wherever it is
+        // paired, and one that may write there can swap the pinned host keys or the update floor.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = under(dir.path());
+        let home = paths.home().unwrap().to_path_buf();
+        let stores = [
+            ".local/share/com.x1f4r.legion",
+            "Library/Application Support/com.x1f4r.legion",
+            "AppData/Roaming/com.x1f4r.legion",
+            "AppData/Local/com.x1f4r.legion",
+        ];
+        for store in stores {
+            let full = store
+                .split('/')
+                .fold(home.clone(), |acc, part| acc.join(part));
+            std::fs::create_dir_all(full.join("updates")).unwrap();
+            std::fs::write(full.join("legion-app.json"), "{\"device_key\":\"x\"}").unwrap();
+            std::fs::write(full.join("updates").join("floor.json"), "{}").unwrap();
+        }
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write"]
+
+[roles.home]
+allow = ["effect:read", "effect:write"]
+paths = ["~/**"]
+
+[principals.wide]
+role = "wide"
+
+[principals.homey]
+role = "home"
+"#,
+        );
+        let owner = policy.grant("owner", &paths);
+        for who in ["wide", "homey"] {
+            let grant = policy.grant(who, &paths);
+            assert!(grant.check_path("~/projects", Access::Read).is_ok());
+            for store in stores {
+                for file in ["legion-app.json", "updates/floor.json"] {
+                    let path = format!("~/{store}/{file}");
+                    for access in [Access::Read, Access::Write] {
+                        let error = grant.check_path(&path, access).unwrap_err();
+                        assert_eq!(error.code, ErrorCode::Denied, "{who} {access:?} {path}");
+                        assert!(error.message.contains("secret locations"), "{error:?}");
+                    }
+                    assert!(owner.check_path(&path, Access::Read).is_ok(), "{path}");
+                }
+                let full = store
+                    .split('/')
+                    .fold(home.clone(), |acc, part| acc.join(part));
+                assert_eq!(grant.protected(&full).unwrap(), Some(Place::Secret));
+                assert!(
+                    grant
+                        .protected_filter()
+                        .blocked(&full.join("legion-app.json"))
+                        .is_some()
+                );
+            }
+        }
     }
 
     #[test]
