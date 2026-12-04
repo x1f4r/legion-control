@@ -6354,13 +6354,13 @@ impl Link {
             Err(err) => {
                 let err = mark_not_sent(classify_open_error(machine, err));
                 if is_host_key_mismatch(&err) {
-                    return Err(SealOpenError::TargetIdentityFailed(err));
+                    return Err(target_identity_failed(err, relay));
                 }
                 if is_device_removed_or_unknown(&err) {
                     if entry.origin == NodeOrigin::Learned && !entry.sealed {
                         return Err(SealOpenError::TargetAuthUnsynced(err));
                     }
-                    return Err(SealOpenError::TargetIdentityFailed(err));
+                    return Err(target_identity_failed(err, relay));
                 }
                 if err.code == ErrorCode::Cancelled && cancel.is_cancelled() {
                     return Err(SealOpenError::Fatal(err));
@@ -6374,7 +6374,7 @@ impl Link {
         let actual = session.info().hello.node.clone();
         if actual != entry.node {
             session.close().await;
-            return Err(SealOpenError::TargetIdentityFailed(mark_not_sent(
+            return Err(target_identity_failed(
                 ErrorBody::new(
                     ErrorCode::Denied,
                     format!(
@@ -6391,7 +6391,8 @@ impl Link {
                     "expected": entry.node,
                     "actual": actual,
                 })),
-            )));
+                relay,
+            ));
         }
 
         self.mark_node_sealed(machine);
@@ -6931,6 +6932,17 @@ fn attach_direct_error(mut err: ErrorBody, direct: Option<&ErrorBody>) -> ErrorB
 /// `details.reason` of a relay's `busy` reply when the pairing already holds its tunnels there.
 #[cfg(feature = "ssh")]
 const REASON_TUNNEL_LIMIT: &str = "tunnel_limit";
+
+/// The target answered through the sealed tunnel `relay` carried, but not as the machine pinned
+/// here: its host key did not match, it refused this device's key, or it named itself as another
+/// machine. Unlike a relay's own failure, this ends routing: the tunnel may lead to an impostor,
+/// and trying the next relay would only offer it another chance (the exception to the relay's-word
+/// rule in `docs/legion/security.md`). Nothing was sent, and `details.relay` names the path that
+/// led there.
+#[cfg(feature = "ssh")]
+fn target_identity_failed(err: ErrorBody, relay: &str) -> SealOpenError {
+    SealOpenError::TargetIdentityFailed(crate::unsent_via(err, relay))
+}
 
 /// Sorts a relay's error reply to a tunnel request for `machine`.
 ///
@@ -9462,6 +9474,25 @@ mod tests {
         };
         link.close().await;
         err
+    }
+
+    /// A target that does not answer as the machine pinned here, through a relay's sealed tunnel,
+    /// ends routing, and the error says which relay the path went through.
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn a_target_identity_failure_names_the_relay_it_came_through() {
+        let mismatch = ErrorBody::new(ErrorCode::Denied, "Host key changed.")
+            .with_machine("pi")
+            .with_details(json!({ "reason": crate::REASON_HOST_KEY_MISMATCH }));
+        let SealOpenError::TargetIdentityFailed(err) = target_identity_failed(mismatch, "tower")
+        else {
+            panic!("a host key mismatch must end routing");
+        };
+        let details = err.details.unwrap();
+        assert_eq!(details["reason"], json!(crate::REASON_HOST_KEY_MISMATCH));
+        assert_eq!(details["relay"], json!("tower"));
+        assert_eq!(details[crate::DETAIL_SENT], json!(false));
+        assert_eq!(err.machine.as_deref(), Some("pi"));
     }
 
     /// The content reopen router weighs its errors the way the other routers do: the ratchet is

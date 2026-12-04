@@ -878,6 +878,12 @@ async fn real_sealed_session_end_to_end_reuse_concurrency_reconnect_mitm_and_tea
         json!(REASON_HOST_KEY_MISMATCH),
         "{mitm_err}"
     );
+    // The error names the relay whose tunnel led to the impostor.
+    assert_eq!(
+        mitm_err.details.as_ref().unwrap()["relay"],
+        json!("tower"),
+        "{mitm_err}"
+    );
 
     link.close().await;
 }
