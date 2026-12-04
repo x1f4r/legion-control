@@ -200,7 +200,7 @@ mod imp {
         };
         let created = meta.created().ok()?;
         let dur = created.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some(i128::try_from(dur.as_nanos()).ok()?)
+        i128::try_from(dur.as_nanos()).ok()
     }
 
     #[cfg(target_os = "macos")]
