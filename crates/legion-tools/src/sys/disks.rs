@@ -11,8 +11,104 @@
 //! drives of one model report the same size to the byte.
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
+use std::time::Duration;
 
+use legion_os::hardware::{ProbeOutcome, ProbeSlot, run_guarded_probe_outcome};
 use serde::Serialize;
+use sysinfo::Disks;
+
+/// Default wall-clock limit for disk enumeration so a hung FUSE or network mount never stalls
+/// `sys.info` or `meta.doctor`.
+pub(crate) const DISK_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+static DISKS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+static LOCAL_DISKS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+
+/// Outcome of a bounded disk listing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DiskProbe {
+    /// Summarised mounted disks (or local-only fallback when full enumeration timed out).
+    pub(crate) disks: Vec<Disk>,
+    /// `true` when the full disk listing exceeded its time limit (e.g. a hung FUSE/network mount).
+    pub(crate) timed_out: bool,
+    /// `true` when another full disk listing was already in flight.
+    pub(crate) busy: bool,
+}
+
+/// Lists mounted disks through a single-flight `ProbeSlot` bounded by `timeout`.
+///
+/// If full enumeration times out (for example because an `sshfs` or `rclone` mount stopped
+/// answering), falls back to reading local-only mounts (skipping FUSE and network file systems)
+/// and sets `timed_out: true`.
+pub(crate) async fn probe_disks_bounded(timeout: Duration) -> DiskProbe {
+    probe_disks_with_slots(
+        &DISKS_SLOT,
+        &LOCAL_DISKS_SLOT,
+        timeout,
+        || {
+            Disks::new_with_refreshed_list()
+                .ok()
+                .map(|list| summarise(list.iter().map(Mounted::from)))
+        },
+        || {
+            Some(summarise(
+                legion_os::mounts::read_local_mounts()
+                    .into_iter()
+                    .map(Mounted::from),
+            ))
+        },
+    )
+    .await
+}
+
+async fn probe_disks_with_slots<F, L>(
+    full_slot: &ProbeSlot,
+    local_slot: &ProbeSlot,
+    timeout: Duration,
+    full_probe: F,
+    local_probe: L,
+) -> DiskProbe
+where
+    F: FnOnce() -> Option<Vec<Disk>> + Send + 'static,
+    L: FnOnce() -> Option<Vec<Disk>> + Send + 'static,
+{
+    match run_guarded_probe_outcome(full_slot, "disks", timeout, full_probe).await {
+        ProbeOutcome::Done(disks) => DiskProbe {
+            disks: disks.unwrap_or_default(),
+            timed_out: false,
+            busy: false,
+        },
+        ProbeOutcome::TimedOut => {
+            let local =
+                match run_guarded_probe_outcome(local_slot, "local-disks", timeout, local_probe)
+                    .await
+                {
+                    ProbeOutcome::Done(disks) => disks.unwrap_or_default(),
+                    ProbeOutcome::Busy | ProbeOutcome::TimedOut => Vec::new(),
+                };
+            DiskProbe {
+                disks: local,
+                timed_out: true,
+                busy: false,
+            }
+        }
+        ProbeOutcome::Busy => {
+            let local =
+                match run_guarded_probe_outcome(local_slot, "local-disks", timeout, local_probe)
+                    .await
+                {
+                    ProbeOutcome::Done(disks) => disks.unwrap_or_default(),
+                    ProbeOutcome::Busy | ProbeOutcome::TimedOut => Vec::new(),
+                };
+            DiskProbe {
+                disks: local,
+                timed_out: false,
+                busy: true,
+            }
+        }
+    }
+}
 
 /// One file system in `sys.info`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -25,6 +121,10 @@ pub struct Disk {
     pub total: u64,
     /// The bytes a program could still write.
     pub available: u64,
+    /// Whether the mount is read-only (not serialized in `sys.info`; used by `meta.doctor` to skip
+    /// read-only media such as mounted ISOs or optical discs).
+    #[serde(skip)]
+    pub read_only: bool,
 }
 
 /// A mount as the system lists it, before anything is dropped.
@@ -40,6 +140,8 @@ pub(crate) struct Mounted {
     pub(crate) total: u64,
     /// The bytes a program could still write.
     pub(crate) available: u64,
+    /// Whether the mount is read-only.
+    pub(crate) read_only: bool,
 }
 
 impl From<&sysinfo::Disk> for Mounted {
@@ -50,6 +152,20 @@ impl From<&sysinfo::Disk> for Mounted {
             mount: disk.mount_point().to_string_lossy().into_owned(),
             total: disk.total_space(),
             available: disk.available_space(),
+            read_only: disk.is_read_only(),
+        }
+    }
+}
+
+impl From<legion_os::mounts::LocalMountStat> for Mounted {
+    fn from(m: legion_os::mounts::LocalMountStat) -> Mounted {
+        Mounted {
+            device: m.device,
+            fs: m.fs,
+            mount: m.mount,
+            total: m.total,
+            available: m.available,
+            read_only: m.read_only,
         }
     }
 }
@@ -139,6 +255,7 @@ pub(crate) fn summarise(mounts: impl IntoIterator<Item = Mounted>) -> Vec<Disk> 
                 fs: mount.fs,
                 total: mount.total,
                 available: mount.available,
+                read_only: mount.read_only,
             });
         }
     }
@@ -162,7 +279,38 @@ mod tests {
             mount: mount.to_owned(),
             total,
             available,
+            read_only: false,
         }
+    }
+
+    #[tokio::test]
+    async fn hung_disk_probe_times_out_and_falls_back_to_local_disks() {
+        let full_slot = ProbeSlot::new();
+        let local_slot = ProbeSlot::new();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let fallback_disk = Disk {
+            mount: "/".to_owned(),
+            fs: "ext4".to_owned(),
+            total: 100_000,
+            available: 50_000,
+            read_only: false,
+        };
+        let fallback_clone = fallback_disk.clone();
+        let res = probe_disks_with_slots(
+            &full_slot,
+            &local_slot,
+            Duration::from_millis(60),
+            move || {
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Some(Vec::new())
+            },
+            move || Some(vec![fallback_clone]),
+        )
+        .await;
+        assert!(res.timed_out);
+        assert!(!res.busy);
+        assert_eq!(res.disks, vec![fallback_disk]);
+        let _ = release_tx.send(());
     }
 
     #[test]

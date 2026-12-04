@@ -17,6 +17,7 @@ pub mod fs_kind;
 pub mod hardware;
 pub mod lock;
 pub mod mem_limit;
+pub mod mounts;
 pub mod net_addr;
 pub mod open_regular;
 pub mod pipe;
