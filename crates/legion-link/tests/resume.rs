@@ -17,7 +17,7 @@ use legion_link::proto::{
     ErrorBody, ErrorCode, HelloResult, PROTOCOL, Request, Response, VERSION, method,
 };
 use legion_link::{
-    CancellationToken, Link, LinkConfig, LinkOptions, NodeLink, NodeOrigin, PutIfExists,
+    CancellationToken, Link, LinkConfig, LinkOptions, NodeLink, NodeOrigin, OpenError, PutIfExists,
     PutRequest, RawStream, Session, SessionOpener, SshTarget, StreamOpenError, StreamOpener,
     TransportHandle,
 };
@@ -615,6 +615,33 @@ async fn refuse_hello(server_in: DuplexStream, mut server_out: DuplexStream) {
         let _keep = server_out;
         std::future::pending::<()>().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_refusing_hello_cannot_claim_what_only_this_device_may_say() {
+    let (client_in, server_out) = tokio::io::duplex(16 * 1024);
+    let (server_in, client_out) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(refuse_hello(server_in, server_out));
+    let err = match Session::open_transport(
+        client_in,
+        client_out,
+        Box::new(FakeTransport {
+            streams: None,
+            closes: Arc::new(AtomicUsize::new(0)),
+        }),
+        "pi",
+        None,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    )
+    .await
+    {
+        Err(OpenError::Unsupported(err)) => err,
+        other => panic!("expected unsupported, got {:?}", other.map(|_| ())),
+    };
+    // Only this device may say whether a request left it. (A `slept` key from a peer means
+    // nothing: this device learns it slept from its own clock, never from an error.)
+    assert!(!mentions(err.details.as_ref(), "sent"), "{:?}", err.details);
 }
 
 #[tokio::test(start_paused = true)]
