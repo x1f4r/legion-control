@@ -223,7 +223,7 @@ browserTest(
       await binRow.click();
       await page.locator('.sheet .row', { hasText: 'Remove from favourites' }).waitFor();
       assert.equal(await page.locator('.sheet .row', { hasText: 'Find it' }).count(), 0);
-      await waitForLayoutSettled(page, 1);
+      await page.waitForFunction(() => document.activeElement?.classList.contains('sheet'));
       await page.keyboard.press('Escape');
       await page.locator('.sheet').waitFor({ state: 'detached' });
 
@@ -268,7 +268,7 @@ browserTest(
         const parsed = JSON.parse(raw);
         return Array.isArray(parsed.pi) && !parsed.pi.includes('/home/me/VanishedDest');
       });
-      await waitForLayoutSettled(page, 1);
+      await page.waitForFunction(() => document.activeElement?.classList.contains('sheet'));
       await page.keyboard.press('Escape');
       await page.locator('.sheet').waitFor({ state: 'detached' });
 
