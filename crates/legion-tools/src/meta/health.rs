@@ -140,7 +140,14 @@ pub(super) async fn append_health_checks(
         disks::probe_disks_bounded(disks::DISK_PROBE_TIMEOUT),
         blocking_fut,
     );
-    let disk_check = check_disks_with_timeout(&disk_probe.disks, &state_dir, disk_probe.timed_out);
+    let disk_status = if disk_probe.timed_out {
+        DiskCheckStatus::TimedOut
+    } else if disk_probe.busy {
+        DiskCheckStatus::Busy
+    } else {
+        DiskCheckStatus::Ok
+    };
+    let disk_check = check_disks_with_status(&disk_probe.disks, &state_dir, disk_status);
     let (update_check, clock_check) = blocking_res.unwrap_or_else(|_| {
         (
             check_update_store(
@@ -228,14 +235,27 @@ fn is_readonly_media_fs(fs: &str) -> bool {
     )
 }
 
-/// Evaluates the `disk` health check from a list of summarised disks and Legion's state directory.
-pub fn check_disks(disks: &[Disk], state_dir: &Path) -> Check {
-    check_disks_with_timeout(disks, state_dir, false)
+/// Outcome of the underlying mount enumeration passed into [`check_disks_with_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskCheckStatus {
+    /// Mount enumeration completed within its time limit.
+    Ok,
+    /// Another mount enumeration was already in flight on the single-flight slot.
+    Busy,
+    /// Full mount enumeration exceeded its time limit (for example a hung FUSE/network mount).
+    TimedOut,
 }
 
-/// Evaluates the `disk` health check, recording `timed_out: true` and raising a warning when full
-/// mount enumeration timed out (for example on a hung FUSE or network mount).
-pub fn check_disks_with_timeout(disks: &[Disk], state_dir: &Path, timed_out: bool) -> Check {
+/// Evaluates the `disk` health check from a list of summarised disks and Legion's state directory.
+pub fn check_disks(disks: &[Disk], state_dir: &Path) -> Check {
+    check_disks_with_status(disks, state_dir, DiskCheckStatus::Ok)
+}
+
+/// Evaluates the `disk` health check with explicit probe status (`Ok`, `Busy`, or `TimedOut`).
+///
+/// Never claims storage is fine when no disks were read or when full enumeration was busy or timed
+/// out.
+pub fn check_disks_with_status(disks: &[Disk], state_dir: &Path, status: DiskCheckStatus) -> Check {
     let state_idx = find_state_disk_index(disks, state_dir);
     let mut entries = Vec::new();
     for (idx, disk) in disks.iter().enumerate() {
@@ -256,12 +276,10 @@ pub fn check_disks_with_timeout(disks: &[Disk], state_dir: &Path, timed_out: boo
         });
     }
 
-    let make_data = |entries: &[DoctorDisk]| {
-        if timed_out {
-            json!({ "timed_out": true, "disks": entries })
-        } else {
-            json!({ "disks": entries })
-        }
+    let make_data = |entries: &[DoctorDisk]| match status {
+        DiskCheckStatus::TimedOut => json!({ "timed_out": true, "disks": entries }),
+        DiskCheckStatus::Busy => json!({ "busy": true, "disks": entries }),
+        DiskCheckStatus::Ok => json!({ "disks": entries }),
     };
 
     let full_state = entries
@@ -321,8 +339,14 @@ pub fn check_disks_with_timeout(disks: &[Disk], state_dir: &Path, timed_out: boo
                 format_bytes_human(d.total)
             )
         };
-        if timed_out {
-            detail.push_str(" Some mounts did not answer in time and were skipped.");
+        match status {
+            DiskCheckStatus::TimedOut => {
+                detail.push_str(" Some mounts did not answer in time and were skipped.");
+            }
+            DiskCheckStatus::Busy => {
+                detail.push_str(" Another disk check was already in progress.");
+            }
+            DiskCheckStatus::Ok => {}
         }
         return Check {
             id: "disk".to_owned(),
@@ -340,7 +364,7 @@ pub fn check_disks_with_timeout(disks: &[Disk], state_dir: &Path, timed_out: boo
         };
     }
 
-    if timed_out {
+    if status == DiskCheckStatus::TimedOut {
         return Check {
             id: "disk".to_owned(),
             group: CheckGroup::Health,
@@ -356,15 +380,33 @@ pub fn check_disks_with_timeout(disks: &[Disk], state_dir: &Path, timed_out: boo
         };
     }
 
-    let detail = if let Some(primary) = entries.iter().find(|d| d.holds_state).or(entries.first()) {
-        format!(
-            "{} has {} free of {}.",
-            primary.mount,
-            format_bytes_human(primary.available),
-            format_bytes_human(primary.total)
-        )
-    } else {
-        "No mounted disks were reported.".to_owned()
+    if status == DiskCheckStatus::Busy {
+        return Check {
+            id: "disk".to_owned(),
+            group: CheckGroup::Health,
+            name: "storage".to_owned(),
+            ok: true,
+            warning: true,
+            detail: "Another storage check is already in progress; full disk listing was skipped."
+                .to_owned(),
+            hint: Some("Wait a moment and run the check again.".to_owned()),
+            data: Some(make_data(&entries)),
+            fix: None,
+        };
+    }
+
+    let Some(primary) = entries.iter().find(|d| d.holds_state).or(entries.first()) else {
+        return Check {
+            id: "disk".to_owned(),
+            group: CheckGroup::Health,
+            name: "storage".to_owned(),
+            ok: true,
+            warning: true,
+            detail: "No mounted disks could be read.".to_owned(),
+            hint: Some("Run the check again or inspect mounted storage directly.".to_owned()),
+            data: Some(make_data(&entries)),
+            fix: None,
+        };
     };
 
     Check {
@@ -373,7 +415,12 @@ pub fn check_disks_with_timeout(disks: &[Disk], state_dir: &Path, timed_out: boo
         name: "storage".to_owned(),
         ok: true,
         warning: false,
-        detail,
+        detail: format!(
+            "{} has {} free of {}.",
+            primary.mount,
+            format_bytes_human(primary.available),
+            format_bytes_human(primary.total)
+        ),
         hint: None,
         data: Some(make_data(&entries)),
         fix: None,
@@ -1008,13 +1055,26 @@ mod tests {
         assert_eq!(listed[0]["mount"], json!("/"));
 
         // Timed-out mount enumeration raises warning with data.timed_out = true.
-        let timed = check_disks_with_timeout(
+        let timed = check_disks_with_status(
             &[disk("/", 100 * GIB, 50 * GIB)],
             Path::new("/home/me/.local/state/legion"),
-            true,
+            DiskCheckStatus::TimedOut,
         );
         assert!(timed.ok && timed.warning);
         assert_eq!(timed.data.as_ref().unwrap()["timed_out"], json!(true));
+
+        // Busy mount enumeration raises warning with data.busy = true, even with empty fallback.
+        let busy = check_disks_with_status(
+            &[],
+            Path::new("/home/me/.local/state/legion"),
+            DiskCheckStatus::Busy,
+        );
+        assert!(busy.ok && busy.warning);
+        assert_eq!(busy.data.as_ref().unwrap()["busy"], json!(true));
+
+        // Empty disk list never reports storage as fine.
+        let empty = check_disks(&[], Path::new("/home/me/.local/state/legion"));
+        assert!(empty.ok && empty.warning);
     }
 
     fn keypair(seed: u8) -> (SigningKey, [u8; 32]) {

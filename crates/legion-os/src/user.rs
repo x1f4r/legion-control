@@ -160,6 +160,22 @@ pub fn is_privileged() -> bool {
     }
 }
 
+/// Returns `false` on Windows when opening `pid` with `PROCESS_TERMINATE` fails with
+/// `ERROR_ACCESS_DENIED` (for example a same-user elevated/high-integrity process when Legion runs
+/// unelevated). Returns `true` when access is allowed, when `pid` no longer exists, or on
+/// non-Windows platforms.
+pub fn can_open_for_terminate(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::can_open_for_terminate(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Returns `true` on Windows when the current account is a member of the local `Administrators`
 /// group (`BUILTIN\Administrators`, `S-1-5-32-544`), including when running under an unelevated
 /// UAC token where the group is present as deny-only.
@@ -263,8 +279,8 @@ mod windows_impl {
     use std::process::{Command, Stdio};
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
-        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
     };
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{
@@ -274,7 +290,9 @@ mod windows_impl {
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_TERMINATE,
+    };
     use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     use windows::core::{PCWSTR, PWSTR};
 
@@ -441,6 +459,22 @@ mod windows_impl {
             return None;
         }
         Some(PathBuf::from(OsString::from_wide(wide)))
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn can_open_for_terminate(pid: u32) -> bool {
+        // SAFETY: `OpenProcess` with `PROCESS_TERMINATE` is a pure permission check; any returned
+        // handle is immediately closed.
+        match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+            Ok(handle) => {
+                if !handle.is_invalid() {
+                    // SAFETY: `handle` was just returned by `OpenProcess` and is closed once.
+                    let _ = unsafe { CloseHandle(handle) };
+                }
+                true
+            }
+            Err(err) => err.code() != ERROR_ACCESS_DENIED.to_hresult(),
+        }
     }
 
     #[allow(unsafe_code)]

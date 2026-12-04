@@ -328,14 +328,39 @@ async fn collect_info_with_sample_interval(
     })
     .await?;
 
-    let disks = match disk_task {
-        Some(handle) => Some(handle.await.unwrap_or_default().disks),
+    let disk_probe = match disk_task {
+        Some(handle) => Some(handle.await.unwrap_or_default()),
         None => None,
     };
 
     let hw = match hw {
         Some(handle) => handle.await.unwrap_or_default(),
         None => hardware::HardwareSnapshot::default(),
+    };
+
+    let mut unreported = hw.unreported;
+    let disks = match disk_probe {
+        Some(probe) => {
+            if probe.timed_out {
+                let item = Unreported {
+                    part: UnreportedPart::Disks,
+                    reason: UnreportedReason::TimedOut,
+                };
+                if !unreported.contains(&item) {
+                    unreported.push(item);
+                }
+            } else if probe.busy {
+                let item = Unreported {
+                    part: UnreportedPart::Disks,
+                    reason: UnreportedReason::Busy,
+                };
+                if !unreported.contains(&item) {
+                    unreported.push(item);
+                }
+            }
+            Some(probe.disks)
+        }
+        None => None,
     };
 
     if let Some(ref mut cpu) = cpu {
@@ -365,7 +390,7 @@ async fn collect_info_with_sample_interval(
         gpus,
         sensors,
         battery,
-        unreported: hw.unreported,
+        unreported,
     })
 }
 
@@ -536,7 +561,8 @@ async fn procs(_ctx: &Ctx, args: ProcsArgs) -> Result<Procs, ToolError> {
         )
         .with_hint("Narrow the list with `filter` instead of asking for more."));
     }
-    let gpu_mem_task = tokio::spawn(hardware::probe_gpu_process_memory(
+    let gpu_mem_task = tokio::spawn(hardware::probe_gpu_process_memory_for_os(
+        std::path::PathBuf::from("/sys"),
         hardware::default_nvidia_pmon_procs_command(),
         hardware::DEFAULT_PROBE_TIMEOUT,
     ));
@@ -599,6 +625,15 @@ async fn procs(_ctx: &Ctx, args: ProcsArgs) -> Result<Procs, ToolError> {
                     is_privileged,
                     os,
                 );
+                let protected = if protected.is_none() && !is_privileged && os == "windows" {
+                    apply_terminate_access(
+                        protected,
+                        is_privileged,
+                        legion_os::user::can_open_for_terminate(pid),
+                    )
+                } else {
+                    protected
+                };
                 Proc {
                     pid,
                     ppid: process.parent().map(Pid::as_u32),
@@ -801,6 +836,20 @@ fn classify_protected(
         }
     }
     None
+}
+
+fn apply_terminate_access(
+    existing: Option<ProtectedReason>,
+    is_privileged: bool,
+    can_terminate: bool,
+) -> Option<ProtectedReason> {
+    if existing.is_some() || is_privileged || can_terminate {
+        return existing;
+    }
+    // On an unelevated Windows node, a same-user elevated (high-integrity) process has a matching
+    // SID but refuses `OpenProcess(PROCESS_TERMINATE)`. Report `other_user` so the UI never offers
+    // Stop where `sys.kill` will deny it.
+    Some(ProtectedReason::OtherUser)
 }
 
 fn is_system_protected_proc(pid: u32, name: &str, os: &str) -> bool {
@@ -2026,6 +2075,14 @@ mod tests {
             ),
             None
         );
+        // Same-user elevated process on an unelevated Windows node: SIDs match, but
+        // OpenProcess(PROCESS_TERMINATE) is denied -> protected as other_user.
+        assert_eq!(
+            apply_terminate_access(None, false, false),
+            Some(ProtectedReason::OtherUser)
+        );
+        assert_eq!(apply_terminate_access(None, false, true), None);
+        assert_eq!(apply_terminate_access(None, true, false), None);
 
         // Grouped rows: all protected picks first in self > system > other_user order.
         let mut p_self = proc(10, 1.0, 100);
@@ -2091,6 +2148,12 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let drm_dev = dir.path().join("class/drm/card0/device");
+            std::fs::create_dir_all(&drm_dev).unwrap();
+            std::fs::write(drm_dev.join("vendor"), "0x10de\n").unwrap();
+        }
         let counter = dir.path().join("gpu-invocations.log");
         let counter_cmd = CommandSpec::argv(
             "sh",

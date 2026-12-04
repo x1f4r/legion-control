@@ -21,9 +21,9 @@ pub use doctor::{
     extract_login_path, fleet_ping_checks, parse_linger_output,
 };
 pub use health::{
-    DiskLevel, DoctorDisk, DoctorNewestUpdate, SERVE_UNIT, ServeUnitStatus, check_clock,
-    check_disks, check_seal, check_serve_unit, check_update_store, classify_disk_level,
-    parse_serve_show,
+    DiskCheckStatus, DiskLevel, DoctorDisk, DoctorNewestUpdate, SERVE_UNIT, ServeUnitStatus,
+    check_clock, check_disks, check_disks_with_status, check_seal, check_serve_unit,
+    check_update_store, classify_disk_level, parse_serve_show,
 };
 pub use init::{InitResult, render_node_toml, render_policy_toml};
 
