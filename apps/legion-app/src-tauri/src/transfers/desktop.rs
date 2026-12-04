@@ -248,17 +248,36 @@ impl TransferPlatform for DesktopTransferPlatform {
             }
             #[cfg(target_os = "macos")]
             {
-                Command::new("open")
-                    .arg("-R")
-                    .arg(&path)
-                    .spawn()
-                    .map_err(|err| {
+                let mut cmd = Command::new("/usr/bin/open");
+                // An absolute path cannot be mistaken for an option. A root is opened itself.
+                match reveal_target(&path) {
+                    Reveal::Select { item, .. } => cmd.arg("-R").arg(item),
+                    Reveal::Open(root) => cmd.arg(root),
+                };
+                tokio::task::spawn_blocking(move || {
+                    let outcome = run_and_wait(cmd, MAC_OPEN_WAIT).map_err(|err| {
                         AppError::new(
                             ErrorCode::Failed,
                             format!("Could not show {} in Finder: {err}.", path.display()),
                         )
                     })?;
-                Ok(())
+                    if outcome.still_running || outcome.exit_code == Some(0) {
+                        Ok(())
+                    } else {
+                        Err(launch_failed_error(
+                            "open",
+                            outcome.exit_code,
+                            &outcome.stderr,
+                        ))
+                    }
+                })
+                .await
+                .map_err(|err| {
+                    AppError::new(
+                        ErrorCode::Internal,
+                        format!("The Finder request stopped unexpectedly: {err}."),
+                    )
+                })?
             }
             #[cfg(target_os = "windows")]
             {
@@ -774,18 +793,30 @@ fn run_and_wait(mut cmd: Command, wait: Duration) -> std::io::Result<LaunchOutco
 }
 
 /// Reveals `path` with the item selected through the freedesktop `FileManager1` service on the
-/// session bus. Without a session bus, or when no file manager answers, the containing folder is
-/// opened instead, as before.
+/// session bus. Without a session bus, or when no file manager answers within
+/// [`SHOW_ITEMS_WAIT`], the containing folder is opened instead. A root has no folder above it,
+/// so it is opened itself.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn show_in_folder_linux(path: &Path) -> Result<(), AppError> {
-    if show_items_over_dbus(path) {
-        return Ok(());
+    match reveal_target(path) {
+        Reveal::Open(root) => open_folder_linux(root, std::env::vars_os()),
+        Reveal::Select { item, folder } => {
+            if show_items_over_dbus(item) {
+                return Ok(());
+            }
+            open_folder_linux(folder, std::env::vars_os())
+        }
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "This item has no parent folder."))?;
-    let env = crate::child_env::build_sanitized_unix_env(std::env::vars_os(), None);
-    let Some((launcher, cmd)) = linux_launcher(parent, &env) else {
+}
+
+/// Opens `folder` in the file manager with the first launcher on the sanitized `PATH`.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn open_folder_linux<I>(folder: &Path, raw_env: I) -> Result<(), AppError>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let env = crate::child_env::build_sanitized_unix_env(raw_env, None);
+    let Some((launcher, cmd)) = linux_launcher(folder, &env) else {
         return Err(AppError::new(
             ErrorCode::Unsupported,
             "This desktop has no way to open folders from apps.",
@@ -811,21 +842,56 @@ fn show_in_folder_linux(path: &Path) -> Result<(), AppError> {
 }
 
 /// Calls `org.freedesktop.FileManager1.ShowItems([uri], "")`. Returns false when there is no
-/// session bus, no file manager owns the name, or the call fails.
+/// session bus, no file manager owns the name, the call fails, or no answer comes within
+/// [`SHOW_ITEMS_WAIT`]; a late answer is left to its own thread.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn show_items_over_dbus(path: &Path) -> bool {
-    let Ok(conn) = zbus::blocking::Connection::session() else {
-        return false;
-    };
     let uri = file_uri(path);
-    conn.call_method(
-        Some("org.freedesktop.FileManager1"),
-        "/org/freedesktop/FileManager1",
-        Some("org.freedesktop.FileManager1"),
-        "ShowItems",
-        &(vec![uri.as_str()], ""),
-    )
-    .is_ok()
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("legion-show-items".to_owned())
+        .spawn(move || {
+            let shown = zbus::blocking::Connection::session().is_ok_and(|conn| {
+                conn.call_method(
+                    Some("org.freedesktop.FileManager1"),
+                    "/org/freedesktop/FileManager1",
+                    Some("org.freedesktop.FileManager1"),
+                    "ShowItems",
+                    &(vec![uri.as_str()], ""),
+                )
+                .is_ok()
+            });
+            let _ = tx.send(shown);
+        });
+    started.is_ok() && rx.recv_timeout(SHOW_ITEMS_WAIT).unwrap_or(false)
+}
+
+/// How long the file manager may take to answer `ShowItems` before the folder is opened instead.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const SHOW_ITEMS_WAIT: Duration = Duration::from_secs(2);
+
+/// What showing an item asks the file manager for.
+#[cfg(any(not(target_os = "windows"), test))]
+#[derive(Debug, PartialEq, Eq)]
+enum Reveal<'a> {
+    /// The item, selected in the folder that holds it.
+    Select {
+        /// The file or folder to select.
+        item: &'a Path,
+        /// The folder that holds it, opened when selecting is not possible.
+        folder: &'a Path,
+    },
+    /// A root (`/`, a drive, a share), which has no folder above it: opened itself.
+    Open(&'a Path),
+}
+
+/// Whether `path` is shown selected in its folder or, for a root, opened itself.
+#[cfg(any(not(target_os = "windows"), test))]
+fn reveal_target(path: &Path) -> Reveal<'_> {
+    match path.parent() {
+        Some(folder) => Reveal::Select { item: path, folder },
+        None => Reveal::Open(path),
+    }
 }
 
 /// `file://` URI for an absolute local path, percent-encoding every byte outside the unreserved
@@ -1086,18 +1152,14 @@ mod tests {
     }
 
     #[test]
-    fn show_items_uri_percent_encodes_everything_but_unreserved_and_slashes() {
+    fn a_root_is_opened_and_anything_else_is_selected_in_its_folder() {
+        assert_eq!(reveal_target(Path::new("/")), Reveal::Open(Path::new("/")));
         assert_eq!(
-            file_uri(Path::new("/home/me/a b,c#d%e?f.txt")),
-            "file:///home/me/a%20b%2Cc%23d%25e%3Ff.txt"
-        );
-        assert_eq!(
-            file_uri(Path::new("/home/me/Résumé \"final\".pdf")),
-            "file:///home/me/R%C3%A9sum%C3%A9%20%22final%22.pdf"
-        );
-        assert_eq!(
-            file_uri(Path::new("/home/me/-dash_~x.md")),
-            "file:///home/me/-dash_~x.md"
+            reveal_target(Path::new("/home/me/a, b.txt")),
+            Reveal::Select {
+                item: Path::new("/home/me/a, b.txt"),
+                folder: Path::new("/home/me"),
+            }
         );
     }
 
@@ -1213,6 +1275,27 @@ mod tests {
         fs::write(record.join("exit-code"), "1").unwrap();
         let err = open_in_place_linux_with_env(&file, raw_env()).unwrap_err();
         assert_eq!(err.details.unwrap()["reason"], "launch_failed");
+
+        // Revealing `/` opens `/`.
+        fs::write(record.join("exit-code"), "0").unwrap();
+        open_folder_linux(Path::new("/"), raw_env()).unwrap();
+        assert_eq!(read("open-argv"), "/\n");
+    }
+
+    #[test]
+    fn show_items_uri_percent_encodes_everything_but_unreserved_and_slashes() {
+        assert_eq!(
+            file_uri(Path::new("/home/me/a b,c#d%e?f.txt")),
+            "file:///home/me/a%20b%2Cc%23d%25e%3Ff.txt"
+        );
+        assert_eq!(
+            file_uri(Path::new("/home/me/Résumé \"final\".pdf")),
+            "file:///home/me/R%C3%A9sum%C3%A9%20%22final%22.pdf"
+        );
+        assert_eq!(
+            file_uri(Path::new("/home/me/-dash_~x.md")),
+            "file:///home/me/-dash_~x.md"
+        );
     }
 
     #[cfg(unix)]
