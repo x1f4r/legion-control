@@ -1276,6 +1276,14 @@ fn a_tools_listing_on_a_list_or_all_lists_the_nodes_own_tools_without_on() {
 // ---------------------------------------------------------------------------------------------
 // The shape of the code: relay frames are built only where the gate writes them
 // ---------------------------------------------------------------------------------------------
+//
+// These scans read the crate's source as text, not as a parsed syntax tree. They read past
+// comments, string and character literals and test modules, and they see any spacing, path
+// calls (`Session::tools(`) and JSON keys set after their object is built (by index, `insert`,
+// `get_mut` or `entry`). They cannot follow a name that exists only at run time: a JSON key
+// built from a variable or reached through a JSON pointer, a `CallParams` built through a type
+// alias or `Self { .. }`, or `Session::tools` passed around as a function value. Review has to
+// catch those; the sweeps above still check every frame that actually reaches `tower`.
 
 /// Every `.rs` file under `dir`, however deep.
 fn rust_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
@@ -1289,9 +1297,8 @@ fn rust_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// The crate's source without comment lines or `#[cfg(test)]` modules, file by file, named by
-/// their path under `src/`. Every file under `src/` is read, in any module directory, and code
-/// after a test module stays in.
+/// The crate's source as the scan reads it, file by file, named by their path under `src/`:
+/// every file under `src/`, in any module directory, through [`scanned`].
 fn sources() -> Vec<(String, String)> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut paths = Vec::new();
@@ -1300,11 +1307,6 @@ fn sources() -> Vec<(String, String)> {
         .into_iter()
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap();
-            let code: String = text
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .map(|line| format!("{line}\n"))
-                .collect();
             let name = path
                 .strip_prefix(&root)
                 .unwrap()
@@ -1312,7 +1314,7 @@ fn sources() -> Vec<(String, String)> {
                 .map(|part| part.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
-            (name, without_test_modules(&code))
+            (name, scanned(&text))
         })
         .collect();
     files.sort();
@@ -1324,12 +1326,42 @@ fn sources() -> Vec<(String, String)> {
     files
 }
 
-/// `code` without its inline `#[cfg(test)]` modules.
+/// One source file as the scan reads it: without comments, then without `#[cfg(test)]` modules.
+/// Code after a test module stays in.
+fn scanned(text: &str) -> String {
+    without_test_modules(&without_comments(text))
+}
+
+/// `code` with every line and block comment (nested ones too) blanked out, byte for byte, so
+/// nothing in a comment is read as code and every position stays where it was. Line breaks stay.
+fn without_comments(code: &str) -> String {
+    let mut bytes = code.as_bytes().to_vec();
+    let mut at = 0;
+    while at < bytes.len() {
+        match literal_or_comment_end(&bytes, at) {
+            Some(end) => {
+                if bytes[at] == b'/' {
+                    for byte in &mut bytes[at..=end] {
+                        if *byte != b'\n' {
+                            *byte = b' ';
+                        }
+                    }
+                }
+                at = end + 1;
+            }
+            None => at += 1,
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+/// `code` without its inline `#[cfg(test)]` modules. Only a mark outside literals and comments
+/// counts.
 fn without_test_modules(code: &str) -> String {
     const MARK: &str = "#[cfg(test)]";
     let mut kept = String::new();
     let mut rest = code;
-    while let Some(at) = rest.find(MARK) {
+    while let Some(at) = find_outside_literals(rest, MARK) {
         let mut item = rest[at + MARK.len()..].trim_start();
         // Other attributes may sit between the mark and the item.
         while item.starts_with("#[") {
@@ -1354,6 +1386,22 @@ fn without_test_modules(code: &str) -> String {
     }
     kept.push_str(rest);
     kept
+}
+
+/// Where `needle` first occurs in `code` outside string and character literals and comments.
+fn find_outside_literals(code: &str, needle: &str) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(end) = literal_or_comment_end(bytes, at) {
+            at = end + 1;
+        } else if code[at..].starts_with(needle) {
+            return Some(at);
+        } else {
+            at += 1;
+        }
+    }
+    None
 }
 
 /// Where each match of `needle` starts in `code`.
@@ -1398,7 +1446,7 @@ fn before(code: &str, at: usize) -> &str {
 }
 
 /// Where the bracket opening at `open` (`(`, `[` or `{`) closes, skipping brackets inside string
-/// and character literals.
+/// and character literals and comments.
 fn closing(code: &str, open: usize) -> Option<usize> {
     let bytes = code.as_bytes();
     let (left, right) = match bytes[open] {
@@ -1409,20 +1457,11 @@ fn closing(code: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut at = open;
     while at < bytes.len() {
+        if let Some(end) = literal_or_comment_end(bytes, at) {
+            at = end + 1;
+            continue;
+        }
         match bytes[at] {
-            b'"' => at = string_end(bytes, at, None),
-            b'r' if starts_raw_string(bytes, at) => {
-                let hashes = bytes[at + 1..].iter().take_while(|&&b| b == b'#').count();
-                at = string_end(bytes, at + 1 + hashes, Some(hashes));
-            }
-            // A character literal such as '{' or '\'' (not a lifetime).
-            b'\'' if bytes.get(at + 2) == Some(&b'\'') => at += 2,
-            b'\'' if bytes.get(at + 1) == Some(&b'\\') => {
-                at += bytes[at + 3..]
-                    .iter()
-                    .position(|&b| b == b'\'')
-                    .map_or(0, |n| n + 3);
-            }
             byte if byte == left => depth += 1,
             byte if byte == right => {
                 depth -= 1;
@@ -1435,6 +1474,56 @@ fn closing(code: &str, open: usize) -> Option<usize> {
         at += 1;
     }
     None
+}
+
+/// The last byte of the string or character literal, or the line or block comment, that starts at
+/// `at`, if one does. A line comment ends before its line break.
+fn literal_or_comment_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let last = bytes.len().saturating_sub(1);
+    match bytes[at] {
+        b'"' => Some(string_end(bytes, at, None).min(last)),
+        b'r' if starts_raw_string(bytes, at) => {
+            let hashes = bytes[at + 1..].iter().take_while(|&&b| b == b'#').count();
+            Some(string_end(bytes, at + 1 + hashes, Some(hashes)).min(last))
+        }
+        // A character literal such as '{' or '\'' (not a lifetime).
+        b'\'' if bytes.get(at + 2) == Some(&b'\'') => Some(at + 2),
+        b'\'' if bytes.get(at + 1) == Some(&b'\\') => bytes
+            .get(at + 3..)
+            .and_then(|tail| tail.iter().position(|&b| b == b'\''))
+            .map(|n| at + 3 + n),
+        b'/' if bytes.get(at + 1) == Some(&b'/') => Some(
+            bytes[at..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(last, |n| at + n - 1),
+        ),
+        b'/' if bytes.get(at + 1) == Some(&b'*') => Some(block_comment_end(bytes, at)),
+        _ => None,
+    }
+}
+
+/// The last byte of the block comment opening at `open`, counting nested ones.
+fn block_comment_end(bytes: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut at = open;
+    while at + 1 < bytes.len() {
+        match (bytes[at], bytes[at + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                at += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                if depth == 0 {
+                    return at + 1;
+                }
+                at += 2;
+            }
+            _ => at += 1,
+        }
+    }
+    bytes.len() - 1
 }
 
 /// Whether a raw string (`r"`, `r#"`, `br"` and so on) starts at the `r` at `at`.
@@ -1476,11 +1565,17 @@ fn bracketed(code: &str, open: usize) -> &str {
 }
 
 /// The top-level items of a comma-separated list: a call's arguments or a struct literal's fields.
+/// Commas and brackets inside literals and comments are skipped.
 fn arguments(list: &str) -> Vec<&str> {
+    let bytes = list.as_bytes();
     let mut found = Vec::new();
-    let (mut depth, mut start) = (0i32, 0);
-    for (at, byte) in list.bytes().enumerate() {
-        match byte {
+    let (mut depth, mut start, mut at) = (0i32, 0, 0);
+    while at < bytes.len() {
+        if let Some(end) = literal_or_comment_end(bytes, at) {
+            at = end + 1;
+            continue;
+        }
+        match bytes[at] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
             b',' if depth == 0 => {
@@ -1489,6 +1584,7 @@ fn arguments(list: &str) -> Vec<&str> {
             }
             _ => {}
         }
+        at += 1;
     }
     if !list[start..].trim().is_empty() {
         found.push(list[start..].trim());
@@ -1496,9 +1592,25 @@ fn arguments(list: &str) -> Vec<&str> {
     found
 }
 
+/// Whether the JSON key at `at` (a string literal) is set after its object is built: by index
+/// (`value["key"] = …`), or through `insert("key"…`, `get_mut("key"…` or `entry("key"…`.
+fn key_set_later(code: &str, at: usize, key: &str) -> bool {
+    let tail = code[at + key.len()..].trim_start();
+    let assigned = tail.strip_prefix(']').is_some_and(|tail| {
+        let tail = tail.trim_start();
+        tail.starts_with('=') && !tail.starts_with("==")
+    });
+    let lead = before(code, at);
+    assigned
+        || ["insert(", "get_mut(", "entry("]
+            .iter()
+            .any(|call| lead.ends_with(call))
+}
+
 /// Every place a stream relay envelope (`"op": "relay"`) is built, as `file::fn`. An `"op"` whose
-/// value is not a string literal, and `"relay"` bound by `=` anywhere (a constant, a variable, a
-/// serde rename), count too, since either could build one out of sight.
+/// value is not a string literal, an `"op"` set by index or inserted later, and `"relay"` bound by
+/// `=` anywhere (a constant, a variable, a serde rename), count too, since any of them could build
+/// one out of sight.
 fn relay_envelopes(files: &[(String, String)]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for (file, code) in files {
@@ -1524,9 +1636,35 @@ fn relay_envelopes(files: &[(String, String)]) -> BTreeSet<String> {
                     enclosing_fn(code, at)
                 ));
             }
+            if key_set_later(code, at, "\"op\"") {
+                found.insert(format!("{file}::{} (op set later)", enclosing_fn(code, at)));
+            }
         }
     }
     found
+}
+
+/// Where each `CallParams` struct literal opens its fields (`CallParams {`, with any spacing or
+/// none, path-qualified or not), leaving out the type named by an `impl`, a `struct`, a `for` or
+/// a return type.
+fn call_params_literals(code: &str) -> Vec<usize> {
+    const NAME: &str = "CallParams";
+    positions(code, NAME)
+        .into_iter()
+        .filter_map(|at| {
+            let lead = before(code, at);
+            let after = &code[at + NAME.len()..];
+            let whole_name = !lead.bytes().last().is_some_and(is_ident)
+                && !after.bytes().next().is_some_and(is_ident);
+            let is_type = lead.ends_with("->")
+                || ["impl", "struct", "for", "enum"].iter().any(|word| {
+                    lead.strip_suffix(word)
+                        .is_some_and(|rest| !rest.bytes().last().is_some_and(is_ident))
+                });
+            let open = at + NAME.len() + (after.len() - after.trim_start().len());
+            (whole_name && !is_type && code.as_bytes().get(open) == Some(&b'{')).then_some(open)
+        })
+        .collect()
 }
 
 /// Every `CallParams` built with an `on` other than `None`, or whose `on` is set after it is
@@ -1534,8 +1672,8 @@ fn relay_envelopes(files: &[(String, String)]) -> BTreeSet<String> {
 fn calls_built_with_on(files: &[(String, String)]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for (file, code) in files {
-        for at in positions(code, "CallParams {") {
-            let fields = bracketed(code, at + "CallParams ".len());
+        for open in call_params_literals(code) {
+            let fields = bracketed(code, open);
             let on = arguments(fields)
                 .into_iter()
                 .find_map(|field| {
@@ -1546,7 +1684,7 @@ fn calls_built_with_on(files: &[(String, String)]) -> BTreeSet<String> {
                 })
                 .unwrap_or_else(|| "(not named)".to_owned());
             if on != "None" {
-                found.insert(format!("{file}::{}", enclosing_fn(code, at)));
+                found.insert(format!("{file}::{}", enclosing_fn(code, open)));
             }
         }
         for at in positions(code, ".on") {
@@ -1567,12 +1705,15 @@ fn calls_built_with_on(files: &[(String, String)]) -> BTreeSet<String> {
     found
 }
 
-/// Every JSON object built with an `"on"` key, as `file::fn`.
+/// Every JSON object built with an `"on"` key, or given one later by index or `insert`, as
+/// `file::fn`.
 fn json_built_with_on(files: &[(String, String)]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for (file, code) in files {
         for at in positions(code, "\"on\"") {
-            if code[at + "\"on\"".len()..].trim_start().starts_with(':') {
+            if code[at + "\"on\"".len()..].trim_start().starts_with(':')
+                || key_set_later(code, at, "\"on\"")
+            {
                 found.insert(format!("{file}::{}", enclosing_fn(code, at)));
             }
         }
@@ -1581,14 +1722,18 @@ fn json_built_with_on(files: &[(String, String)]) -> BTreeSet<String> {
 }
 
 /// Every `Session::tools` asked with a target other than `None`, as `file::fn`: any `.tools(`
-/// with `Session::tools`'s three arguments, whatever its receiver is called.
+/// with `Session::tools`'s three arguments, whatever its receiver is called, and any path call
+/// (`Session::tools(`, `Self::tools(`) with the receiver first and four.
 fn session_tools_with_on(files: &[(String, String)]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for (file, code) in files {
-        for at in positions(code, ".tools(") {
-            let arguments = arguments(bracketed(code, at + ".tools".len()));
-            if arguments.len() == 3 && arguments[0] != "None" {
-                found.insert(format!("{file}::{}", enclosing_fn(code, at)));
+        for (needle, count, target) in [(".tools(", 3, 0), ("::tools(", 4, 1)] {
+            for at in positions(code, needle) {
+                let open = at + needle.len() - 1;
+                let arguments = arguments(bracketed(code, open));
+                if arguments.len() == count && arguments[target] != "None" {
+                    found.insert(format!("{file}::{}", enclosing_fn(code, at)));
+                }
             }
         }
     }
@@ -1683,4 +1828,162 @@ fn renamed_session(live: &Live) { let s = &live.session; s.tools(Some(target), c
     );
     assert_eq!(arguments("f(a, b), c"), ["f(a, b)", "c"]);
     assert_eq!(bracketed("x(\"(\", r#\")\"#, y)", 1), "\"(\", r#\")\"#, y");
+}
+
+#[test]
+fn a_bracket_in_a_comment_leaves_a_test_module_where_it_ends() {
+    // A bracket in a block comment or after code on a line inside a test module must not end
+    // the module early or late and swallow the code after it.
+    for module in [
+        "#[cfg(test)]\n    mod tests {\n        /* { */\n    }",
+        "#[cfg(test)]\n    mod tests {\n        let x = 1; // {\n    }",
+        "#[cfg(test)]\n    mod tests {\n        /* } */ let y = '}';\n    }",
+    ] {
+        let code = format!(
+            "mod outer {{\n    {module}\n    fn after_tests() {{ let h = json!({{ \"op\": \"relay\", \"on\": machine }}); }}\n}}\n"
+        );
+        let files = [("probe.rs".to_owned(), scanned(&code))];
+        assert_eq!(
+            relay_envelopes(&files),
+            BTreeSet::from(["probe.rs::after_tests".to_owned()]),
+            "{code}"
+        );
+        assert_eq!(
+            json_built_with_on(&files),
+            BTreeSet::from(["probe.rs::after_tests".to_owned()]),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn a_test_module_mark_in_a_comment_or_a_string_hides_nothing() {
+    // A test-module mark in a comment or a string is not a test module.
+    for mark in [
+        "/* #[cfg(test)] mod x { */",
+        "// #[cfg(test)] mod x {",
+        "let s = \"#[cfg(test)] mod x {\";",
+    ] {
+        let code = format!(
+            "fn normal() {{\n    {mark}\n    let h = json!({{ \"op\": \"relay\" }});\n}}\n"
+        );
+        let files = [("probe.rs".to_owned(), scanned(&code))];
+        assert_eq!(
+            relay_envelopes(&files),
+            BTreeSet::from(["probe.rs::normal".to_owned()]),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn a_string_in_an_argument_list_neither_splits_nor_ends_it() {
+    // Commas and brackets inside a string do not split or end an argument list.
+    let files = [(
+        "probe.rs".to_owned(),
+        scanned(
+            r#"
+fn string_in_tools(s: &Session, cancel: CancellationToken) {
+    s.tools(Some(Target::One("a)b,c".into())), cancel, None);
+}
+"#,
+        ),
+    )];
+    assert_eq!(
+        session_tools_with_on(&files),
+        BTreeSet::from(["probe.rs::string_in_tools".to_owned()])
+    );
+    assert_eq!(
+        arguments(r#""a)b,c", /* x, ( */ d"#),
+        [r#""a)b,c""#, "/* x, ( */ d"]
+    );
+}
+
+#[test]
+fn a_json_key_set_after_its_object_is_built_is_seen() {
+    // A key set by index or inserted after the object is built.
+    let files = [(
+        "probe.rs".to_owned(),
+        scanned(
+            r#"
+fn by_index(machine: &str) {
+    let mut envelope = json!({});
+    envelope["op"] = json!("relay");
+    envelope["on"] = json!(machine);
+}
+fn by_insert(map: &mut Map<String, Value>, machine: &str) {
+    map.insert("op".to_owned(), json!("relay"));
+    map.insert("on".into(), json!(machine));
+}
+fn only_read(envelope: &Value) -> bool {
+    envelope["op"].is_string() || envelope["on"] == json!(null)
+}
+"#,
+        ),
+    )];
+    assert_eq!(
+        relay_envelopes(&files),
+        BTreeSet::from([
+            "probe.rs::by_index (op set later)".to_owned(),
+            "probe.rs::by_insert (op set later)".to_owned(),
+        ])
+    );
+    assert_eq!(
+        json_built_with_on(&files),
+        BTreeSet::from([
+            "probe.rs::by_index".to_owned(),
+            "probe.rs::by_insert".to_owned(),
+        ])
+    );
+}
+
+#[test]
+fn session_tools_called_by_its_path_is_seen() {
+    // `Session::tools` called by its path, with the receiver first.
+    let files = [(
+        "probe.rs".to_owned(),
+        scanned(
+            r#"
+fn ufcs_tools(s: &Session, t: Target, cancel: CancellationToken) {
+    Session::tools(s, Some(t), cancel, None);
+}
+fn ufcs_local(s: &Session, cancel: CancellationToken) {
+    Session::tools(s, None, cancel, None);
+}
+"#,
+        ),
+    )];
+    assert_eq!(
+        session_tools_with_on(&files),
+        BTreeSet::from(["probe.rs::ufcs_tools".to_owned()])
+    );
+}
+
+#[test]
+fn a_call_params_literal_is_seen_however_its_brace_is_spaced() {
+    // A `CallParams` literal with no space, or a line break, before its brace; not the type an
+    // `impl` or a return type names.
+    let files = [(
+        "probe.rs".to_owned(),
+        scanned(
+            r#"
+fn compact(tool: String, target: Target) {
+    let _p = CallParams{ tool, args: json!({}), as_principal: None, on: Some(target), hops: 0 };
+}
+fn broken(tool: String, target: Target) {
+    let _p = legion_proto::CallParams
+    { tool, on: Some(target) };
+}
+fn returned() -> CallParams { todo!() }
+impl Clone for CallParams { fn clone(&self) -> Self { todo!() } }
+"#,
+        ),
+    )];
+    assert_eq!(
+        calls_built_with_on(&files),
+        BTreeSet::from([
+            "probe.rs::broken".to_owned(),
+            "probe.rs::compact".to_owned()
+        ])
+    );
 }
