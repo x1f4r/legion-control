@@ -5966,7 +5966,7 @@ target = "unknown_peer"
         initial.entries.insert(id_win.clone(), rec_win);
 
         // 2. Stored with Windows 8.3 short path; case-only rename passes both canonical and raw.
-        let stored_short = r"C:\Users\RUNNER~1\AppData\Local\Temp\Plan.md";
+        let stored_short = r"C:\Users\me\AppData\Local\LONGFO~1\Plan.md";
         let id_short = favorite_id("tower", stored_short);
         let mut rec_short = sample_record("short", t1, "tower");
         rec_short.machine = "tower".to_owned();
@@ -6021,13 +6021,13 @@ target = "unknown_peer"
             &paths,
             "tower",
             PathChange::Moved {
-                from: r"\\?\C:\Users\runneradmin\AppData\Local\Temp\Plan.md".to_owned(),
-                to: r"\\?\C:\Users\runneradmin\AppData\Local\Temp\plan.md".to_owned(),
+                from: r"\\?\C:\Users\me\AppData\Local\LongFolderName\Plan.md".to_owned(),
+                to: r"\\?\C:\Users\me\AppData\Local\LongFolderName\plan.md".to_owned(),
                 is_dir: false,
             },
             Some(PathChange::Moved {
-                from: r"C:\Users\RUNNER~1\AppData\Local\Temp\Plan.md".to_owned(),
-                to: r"C:\Users\RUNNER~1\AppData\Local\Temp\plan.md".to_owned(),
+                from: r"C:\Users\me\AppData\Local\LONGFO~1\Plan.md".to_owned(),
+                to: r"C:\Users\me\AppData\Local\LONGFO~1\plan.md".to_owned(),
                 is_dir: false,
             }),
         )
@@ -6037,7 +6037,7 @@ target = "unknown_peer"
         let moved_short = after_short.entries.get(&id_short).unwrap();
         assert_eq!(
             moved_short.path,
-            r"C:\Users\RUNNER~1\AppData\Local\Temp\plan.md"
+            r"C:\Users\me\AppData\Local\LONGFO~1\plan.md"
         );
         assert_eq!(moved_short.label.as_deref(), Some("Custom Plan"));
         assert!(moved_short.added_at.as_str() > t1);
