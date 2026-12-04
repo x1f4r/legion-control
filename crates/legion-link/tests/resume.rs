@@ -64,6 +64,9 @@ struct Machine {
     open_release: Arc<Notify>,
     /// How long closing each session takes, as an SSH connection may wait out its close grace.
     close_takes: std::sync::Mutex<Duration>,
+    /// When set, this token is cancelled as soon as a `get`'s channel is let go, which a read
+    /// that gives up does only after it has found whether it slept.
+    cancel_on_give_up: Arc<std::sync::Mutex<Option<CancellationToken>>>,
 }
 
 impl Machine {
@@ -91,6 +94,7 @@ impl Machine {
             opening: Arc::new(Notify::new()),
             open_release: Arc::new(Notify::new()),
             close_takes: std::sync::Mutex::new(Duration::ZERO),
+            cancel_on_give_up: Arc::default(),
         });
         (machine, seen)
     }
@@ -124,6 +128,7 @@ impl Machine {
                         release: Arc::clone(&machine.release),
                         headers: machine.headers.clone(),
                         puts: Arc::clone(&machine.puts),
+                        cancel_on_give_up: Arc::clone(&machine.cancel_on_give_up),
                     })),
                     closes: Arc::clone(&machine.closes),
                     close_takes: *machine.close_takes.lock().unwrap(),
@@ -272,6 +277,7 @@ struct FakeStreams {
     release: Arc<Notify>,
     headers: mpsc::UnboundedSender<usize>,
     puts: Arc<AtomicUsize>,
+    cancel_on_give_up: Arc<std::sync::Mutex<Option<CancellationToken>>>,
 }
 
 impl StreamOpener for FakeStreams {
@@ -287,6 +293,7 @@ impl StreamOpener for FakeStreams {
             let release = Arc::clone(&self.release);
             let headers = self.headers.clone();
             let puts = Arc::clone(&self.puts);
+            let cancel_on_give_up = self.cancel_on_give_up.lock().unwrap().clone();
             tokio::spawn(async move {
                 let greeting = json!({ "protocol": 1 });
                 let _ = server_out
@@ -325,7 +332,11 @@ impl StreamOpener for FakeStreams {
                 let _ = server_out.write_all(format!("{ready}\n").as_bytes()).await;
                 let _ = server_out.shutdown().await;
             });
-            Ok(raw_stream(client_in, client_out))
+            let mut raw = raw_stream(client_in, client_out);
+            if let Some(token) = cancel_on_give_up {
+                raw.guard = Some(Box::new(token.drop_guard()));
+            }
+            Ok(raw)
         })
     }
 }
@@ -489,6 +500,43 @@ async fn get_cancelled_during_its_grace_is_not_asked_again() {
     assert_eq!(err.code, ErrorCode::Cancelled);
     assert_eq!(machine.opens(), 1);
     assert!(headers.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn get_cancelled_as_it_gives_up_after_a_sleep_is_not_asked_again() {
+    let (machine, mut headers) = Machine::new(vec![Answer::Never, Answer::Now]);
+    let link = machine.link();
+
+    // The caller cancels the moment the read gives up: after the read found it slept through its
+    // deadline, before the link decides whether to ask again.
+    let cancel = CancellationToken::new();
+    *machine.cancel_on_give_up.lock().unwrap() = Some(cancel.clone());
+    let open = {
+        let link = link.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            link.open_content_with_cancel("tower", PATH, 0, Some(0), cancel)
+                .await
+                .map(|stream| stream.size())
+        })
+    };
+    assert_eq!(headers.recv().await, Some(0));
+    suspend_for(76).await;
+
+    let err = open.await.unwrap().unwrap_err();
+    assert!(cancel.is_cancelled());
+    assert_eq!(
+        err.message, GET_TIMED_OUT,
+        "the read's own failure: {err:?}"
+    );
+    assert_eq!(machine.opens(), 1);
+    assert!(headers.try_recv().is_err());
+    link.close_idle().await;
+    assert_eq!(
+        machine.closes(),
+        0,
+        "a read nobody waits for any more sets no session aside"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -941,6 +989,7 @@ async fn a_slept_get_leaves_no_trace_in_a_relay_error() {
                         release: Arc::new(Notify::new()),
                         headers: headers_tx,
                         puts: Arc::new(AtomicUsize::new(0)),
+                        cancel_on_give_up: Arc::default(),
                     })
                 };
                 Session::open_transport(
