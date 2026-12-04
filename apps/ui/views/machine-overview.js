@@ -226,6 +226,15 @@ function ProgramSheet({
   const [stillTargets, setStillTargets] = useState([]);
   const [refusals, setRefusals] = useState([]);
   const [error, setError] = useState(null);
+  // A reply that lands after the sheet has gone (another machine, another screen) changes nothing.
+  const mountedRef = useRef(true);
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    [],
+  );
+
   if (!program) return null;
 
   const protection = program.protection || null;
@@ -255,14 +264,15 @@ function ProgramSheet({
   }
 
   async function sendStop(targets, force) {
+    if (targets.length === 0) return;
     setSending(true);
     setError(null);
-    if (targets.length === 0) return;
     try {
       const args = { targets, force };
       const res = capsStore
         ? (await capsStore.call('sys.kill', args, { on })).value
         : await link.call('sys.kill', args, { on });
+      if (!mountedRef.current) return;
       const items = Array.isArray(res?.results) ? res.results : [];
       if (items.length === 0) {
         if (res?.stopped === false) {
@@ -298,9 +308,9 @@ function ProgramSheet({
         finishStopped();
       }
     } catch (err) {
-      setError(err);
+      if (mountedRef.current) setError(err);
     } finally {
-      setSending(false);
+      if (mountedRef.current) setSending(false);
     }
   }
 
