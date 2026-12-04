@@ -17,6 +17,7 @@ pub mod desktop;
 pub mod file_policy;
 #[cfg(target_os = "ios")]
 pub mod ios;
+mod local;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -305,14 +306,20 @@ pub struct TransferIdResult {
 /// Result returned immediately by `transfer_open_externally`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenExternallyResult {
-    /// Identifier of the queued or reused transfer.
+    /// Identifier of the queued or reused transfer. Empty, and left out of the reply, when a file
+    /// on this computer was opened in place: there is no transfer to name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     /// Always true when queued or opened cleanly.
     pub ok: bool,
-    /// True when an unchanged cached copy was already on this device and opened immediately
-    /// without downloading again.
+    /// True when the file opened at once: an unchanged cached copy already on this device, or a
+    /// file on this computer opened in place.
     #[serde(rename = "openedImmediately", default)]
     pub opened_immediately: bool,
+    /// True when a file on this computer was opened where it is, with no copy, no transfer and no
+    /// Activity row.
+    #[serde(rename = "inPlace", default)]
+    pub in_place: bool,
 }
 
 /// Pre-selected upload file accepted ONLY in debug builds compiled with the `test-upload-paths`
@@ -600,6 +607,20 @@ pub trait TransferPlatform: Send + Sync + 'static {
         local_path: &'a str,
         mime: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), AppError>>;
+
+    /// Opens the real file at `path` on this device in its default app, without copying it, and
+    /// reports what the operating system answered (`no_handler`, `not_found`, `denied`, or
+    /// `failed` with the technical reason in `details`). `path` is always one this computer's own
+    /// node returned after checking it, never a string from the page. The default refuses, so
+    /// platforms without a local node (Android, iOS) need nothing.
+    fn open_in_place<'a>(&'a self, _path: &'a Path) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                ErrorCode::Unsupported,
+                "Opening files where they are is not supported on this platform.",
+            ))
+        })
+    }
 
     /// Reveals a finished download in its folder (never executes the file).
     fn show_in_folder<'a>(&'a self, _local_path: &'a str) -> BoxFuture<'a, Result<(), AppError>> {
@@ -1520,12 +1541,13 @@ impl TransferManager {
             .map(sanitize_file_name)
             .unwrap_or_else(|| sanitize_file_name(&inferred_name));
         if !can_open_file_name(&display_name) {
-            return Err(
-                AppError::new(ErrorCode::Denied, REFUSED_OPEN_MESSAGE).with_hint(REFUSED_OPEN_HINT)
-            );
+            return Err(self.refused_open_error(&machine_trimmed));
         }
 
         let target = self.backend.content_target(&machine_trimmed)?;
+        if target.is_local_pipe() {
+            return self.open_local_in_place(&target, &path).await;
+        }
 
         // 1) Deduplicate against an already-active external-open download for the exact same file.
         // 2) Otherwise look for the newest completed cache copy we can reuse if unchanged.
@@ -1545,6 +1567,7 @@ impl TransferManager {
                     id: active.transfer.id.clone(),
                     ok: true,
                     opened_immediately: false,
+                    in_place: false,
                 });
             }
             guard
@@ -1629,6 +1652,7 @@ impl TransferManager {
                     id: cached_id,
                     ok: true,
                     opened_immediately: true,
+                    in_place: false,
                 });
             }
         }
@@ -1647,6 +1671,7 @@ impl TransferManager {
             id,
             ok: true,
             opened_immediately: false,
+            in_place: false,
         })
     }
 

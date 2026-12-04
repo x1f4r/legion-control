@@ -117,6 +117,13 @@ impl AppError {
         self
     }
 
+    /// Names the machine the error is about.
+    #[must_use]
+    pub fn with_machine(mut self, machine: impl Into<String>) -> Self {
+        self.machine = Some(machine.into());
+        self
+    }
+
     /// Standard error returned when an operation requires a paired node.
     pub fn not_paired() -> Self {
         Self::new(
@@ -478,6 +485,21 @@ pub struct ContentTarget {
     /// Populated only when this target resolves to a direct learned entry (never for directly
     /// paired entries, local pipes, or unlearned relayed-only fleet machines).
     pub learned_identity: Option<LearnedDirectIdentity>,
+}
+
+/// Link node name of the desktop app's own local node, reached over its local pipe.
+pub const LOCAL_PIPE_NODE: &str = "local";
+
+impl ContentTarget {
+    /// True only when this target is the app's own local node reached over the local pipe: the one
+    /// case where the node's filesystem is this device's filesystem. A machine paired over ssh
+    /// stays false even when it happens to be this computer, because the app has no proof that it
+    /// shares this filesystem, and guessing wrong would open an unrelated local file.
+    pub fn is_local_pipe(&self) -> bool {
+        cfg!(not(any(target_os = "android", target_os = "ios")))
+            && self.link_node == LOCAL_PIPE_NODE
+            && self.principal == "local"
+    }
 }
 
 /// Snapshot returned by the `state` command.

@@ -30,7 +30,7 @@ use crate::store::{AppStore, AppStoreData, StoredNodeMeta};
 
 /// Internal node key used for the implicit desktop local pipe (`legion rpc`).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-const LOCAL_NODE_ID: &str = "local";
+const LOCAL_NODE_ID: &str = crate::backend::LOCAL_PIPE_NODE;
 
 /// How long an observed answering relay stays preferred for door-level discovery reads.
 const PREFERRED_RELAY_TTL: Duration = Duration::from_secs(5 * 60);

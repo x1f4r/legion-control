@@ -841,8 +841,9 @@ pub async fn transfer_upload_test_files(
         .await
 }
 
-/// Opens `machine:path` in another app: opens an unchanged cached copy immediately when present,
-/// or enqueues a resumable cache download that launches the system chooser once verified.
+/// Opens `machine:path` in another app. A file on this computer opens where it is; a file on
+/// another machine opens from an unchanged cached copy immediately when present, or from a
+/// resumable cache download that launches the system chooser once verified.
 #[tauri::command]
 pub async fn transfer_open_externally(
     transfers: State<'_, SharedTransfers>,
