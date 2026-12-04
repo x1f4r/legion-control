@@ -132,14 +132,26 @@ function publishStatus(machine, status) {
   for (const fn of statusListeners) fn(machine);
 }
 
-function useNow(enabled, everyMs = 1000) {
+/** The time, once a second while `enabled` and the app is in front; nothing runs while hidden. */
+function useNow(enabled, link = null, everyMs = 1000) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!enabled) return undefined;
-    setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), everyMs);
-    return () => clearInterval(id);
-  }, [enabled, everyMs]);
+    let id = null;
+    const run = () => {
+      if (id !== null) clearInterval(id);
+      id = null;
+      if (!isForegroundVisible(link)) return;
+      setNow(Date.now());
+      id = setInterval(() => setNow(Date.now()), everyMs);
+    };
+    run();
+    const unsub = subscribeForegroundVisibility(link, run);
+    return () => {
+      unsub();
+      if (id !== null) clearInterval(id);
+    };
+  }, [enabled, link, everyMs]);
   return now;
 }
 
@@ -152,7 +164,7 @@ function stateLineFor(status, sys, now) {
 }
 
 /** "Busy · on for 3 days" beside "Now" in the split view, or why the values are not fresh. */
-export function OverviewStateFact({ machine }) {
+export function OverviewStateFact({ machine, link = null }) {
   const name = machine?.name;
   const [status, setStatus] = useState(() => statusByMachine.get(name) || null);
   useEffect(() => {
@@ -163,7 +175,7 @@ export function OverviewStateFact({ machine }) {
     statusListeners.add(listener);
     return () => statusListeners.delete(listener);
   }, [name]);
-  const now = useNow(Boolean(status?.stale) && status?.mode !== 'paused');
+  const now = useNow(Boolean(status?.stale) && status?.mode !== 'paused', link);
   const line = stateLineFor(status, status?.sys || machine?.sys, now);
   return html`
     <span class="machine-state" role=${line.live ? 'status' : undefined}>
@@ -174,7 +186,7 @@ export function OverviewStateFact({ machine }) {
 }
 
 /** The split view's label row for the Overview: "Now" and its fact, and "Using it now" beside it. */
-export function OverviewLabelRow({ machine, capsStore = null, allowedSet = null }) {
+export function OverviewLabelRow({ machine, link = null, capsStore = null, allowedSet = null }) {
   const [, setRev] = useState(0);
   useEffect(() => (capsStore ? capsStore.subscribe(() => setRev((n) => n + 1)) : undefined), [capsStore]);
   const showPrograms = overviewShowsPrograms(capsStore, machine?.name, allowedSet);
@@ -183,7 +195,7 @@ export function OverviewLabelRow({ machine, capsStore = null, allowedSet = null 
       <span class="ov-split-inner">
         <span class="ov-split-now">
           <span class="split-label-text">Now</span>
-          <${OverviewStateFact} machine=${machine} />
+          <${OverviewStateFact} machine=${machine} link=${link} />
         </span>
         ${showPrograms ? html`<span class="ov-split-using split-label-text">Using it now</span>` : null}
       </span>
@@ -961,7 +973,7 @@ export function OverviewTab({
     firstPaintRef.current = false;
   }, []);
 
-  const statusNow = useNow(stale && mode !== 'paused');
+  const statusNow = useNow(stale && mode !== 'paused', link);
 
   if (machine.status === 'asking' || machine.asking) {
     return html`<div class="empty">Checking ${machine.name}…</div>`;

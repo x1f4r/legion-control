@@ -344,7 +344,7 @@ export function MachinesView({
     if (selectedMachine) {
       if (effectiveTab === 'overview' && selectedMachine.reachable) {
         rightLabel = html`
-          <${OverviewLabelRow} machine=${selectedMachine} capsStore=${capsStore} allowedSet=${allowedSet} />
+          <${OverviewLabelRow} machine=${selectedMachine} link=${link} capsStore=${capsStore} allowedSet=${allowedSet} />
         `;
       } else {
         rightLabel = selectedMachine.reachable ? WIDE_TAB_LABELS[effectiveTab] || 'Overview' : 'Status';

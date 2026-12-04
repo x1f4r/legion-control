@@ -324,6 +324,14 @@ browserTest(
         assert.ok(fleetChecks.length >= 1, 'after three failed ticks the fleet re-checks the machine');
         await shot(page, 'phone-overview-stale');
 
+        // Hidden, the "last update" clock stops too.
+        const shownBefore = await status.innerText();
+        await page.evaluate(() => window.__setTestVisibility('hidden'));
+        await advance(page, 10_000);
+        assert.equal(await status.innerText(), shownBefore, 'nothing ticks while hidden');
+        await page.evaluate(() => window.__setTestVisibility('visible'));
+        await page.waitForTimeout(100);
+
         await page.evaluate(() => {
           window.__LEGION_MOCK_FAIL_TOOLS__ = [];
         });
