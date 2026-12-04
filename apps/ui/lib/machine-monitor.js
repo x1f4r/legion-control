@@ -740,9 +740,17 @@ function carryTransient(merged, prev, carry) {
   }
   if ([...carry].some((p) => p.startsWith('gpu.')) && Array.isArray(prev.gpus) && prev.gpus.length > 0) {
     const now = Array.isArray(out.gpus) ? out.gpus : [];
-    const have = new Set(now.map(gpuIdentity));
-    const missing = prev.gpus.filter((g, i) => !have.has(gpuIdentity(g, i)));
-    if (missing.length > 0) out.gpus = [...now, ...missing];
+    const fresh = new Map(now.map((g, i) => [gpuIdentity(g, i), g]));
+    if (prev.gpus.some((g, i) => !fresh.has(gpuIdentity(g, i)))) {
+      // Each card keeps its place, so one carried over for a tick never jumps below the others.
+      const kept = prev.gpus.map((g, i) => {
+        const id = gpuIdentity(g, i);
+        const card = fresh.get(id) ?? g;
+        fresh.delete(id);
+        return card;
+      });
+      out.gpus = [...kept, ...fresh.values()];
+    }
   }
   if (carry.has('fans') && prev.sensors && !(out.sensors?.fans?.length > 0)) {
     out.sensors = { ...(out.sensors || {}), fans: prev.sensors.fans || [] };

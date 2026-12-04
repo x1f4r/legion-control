@@ -429,14 +429,28 @@ test('a part missed for a moment keeps its last value instead of blinking out', 
   const gone = mergeSysInfo(TOWER, tick, TICK_PARTS, { carry: transientParts(tick.unreported, three) });
   assert.equal(gone.gpus, undefined);
   assert.equal(gone.cpu.temperature_c, undefined);
-  // A card that did answer is kept as it answered; only the missing one is carried.
+  // A card that did answer is kept as it answered; only the missing one is carried, in its place.
   const partial = mergeSysInfo(
     { gpus: [{ id: 'nvidia:0', utilization_pct: 10 }, { id: 'drm:card1', utilization_pct: 5 }] },
-    { gpus: [{ id: 'drm:card1', utilization_pct: 9 }], unreported: [{ part: 'gpu.load', reason: 'busy' }] },
+    {
+      gpus: [
+        { id: 'drm:card1', utilization_pct: 9 },
+        { id: 'drm:card2', utilization_pct: 1 },
+      ],
+      unreported: [{ part: 'gpu.load', reason: 'busy' }],
+    },
     ['gpus'],
     { carry: new Set(['gpu.load']) },
   );
-  assert.deepEqual(partial.gpus.map((g) => [g.id, g.utilization_pct]), [['drm:card1', 9], ['nvidia:0', 10]]);
+  assert.deepEqual(
+    partial.gpus.map((g) => [g.id, g.utilization_pct]),
+    [
+      ['nvidia:0', 10],
+      ['drm:card1', 9],
+      ['drm:card2', 1],
+    ],
+    'the cards keep their order, and a new one comes last',
+  );
 });
 
 test('disks missed by a busy or slow listing stay, and count only on the full refreshes', () => {
