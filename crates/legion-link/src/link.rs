@@ -6086,7 +6086,7 @@ impl Link {
             tunnel_io,
             tunnel_guard,
             retry_open,
-            cancel,
+            cancel.clone(),
         )
         .await
         {
@@ -6102,13 +6102,12 @@ impl Link {
                     }
                     return Err(SealOpenError::TargetIdentityFailed(err));
                 }
-                if err.code == ErrorCode::Cancelled {
+                if err.code == ErrorCode::Cancelled && cancel.is_cancelled() {
                     return Err(SealOpenError::Fatal(err));
                 }
-                if matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
-                    return Err(SealOpenError::Unreachable(err));
-                }
-                return Err(SealOpenError::Fatal(err));
+                // Anything else failed before the session's first request, inside a tunnel the
+                // relay carries, so it ends only the attempt through this relay.
+                return Err(SealOpenError::Unreachable(crate::unsent_via(err, relay)));
             }
         };
 
@@ -6183,7 +6182,14 @@ impl Link {
         let (mut raw, relay_live, relay_flight) =
             match self.open_tunnel_stream_on_peer(relay, cancel.clone()).await {
                 Ok(opened) => opened,
-                Err(err) => return Err(relay_failure_before_tunnel_request(err)),
+                Err(err) => {
+                    return Err(relay_failure_before_tunnel_request(
+                        relay,
+                        machine,
+                        err,
+                        cancel.is_cancelled(),
+                    ));
+                }
             };
         let prev_guard = raw.guard.take();
         raw.guard = Some(Box::new((prev_guard, relay_flight)));
@@ -6199,7 +6205,14 @@ impl Link {
         .await
         {
             Ok(greeted) => greeted,
-            Err(err) => return Err(relay_failure_before_tunnel_request(err)),
+            Err(err) => {
+                return Err(relay_failure_before_tunnel_request(
+                    relay,
+                    machine,
+                    err,
+                    cancel.is_cancelled(),
+                ));
+            }
         };
         relay_live.record_stream_capabilities(greeted.capabilities.clone());
         if !greeted
@@ -6234,21 +6247,23 @@ impl Link {
                 .write_all(&header_bytes)
                 .await
                 .map_err(|err| {
-                    SealOpenError::Unreachable(mark_not_sent(
+                    SealOpenError::Unreachable(crate::unsent_via(
                         ErrorBody::new(
                             ErrorCode::Unreachable,
                             format!("Could not send tunnel request to {relay}: {err}."),
                         )
                         .with_machine(relay),
+                        relay,
                     ))
                 })?;
             greeted.writer.flush().await.map_err(|err| {
-                SealOpenError::Unreachable(mark_not_sent(
+                SealOpenError::Unreachable(crate::unsent_via(
                     ErrorBody::new(
                         ErrorCode::Unreachable,
                         format!("Could not flush tunnel request to {relay}: {err}."),
                     )
                     .with_machine(relay),
+                    relay,
                 ))
             })?;
 
@@ -6259,12 +6274,13 @@ impl Link {
                 let n = read_bounded_line(&mut greeted.reader, &mut line, MAX_TUNNEL_READY_LINE)
                     .await
                     .map_err(|err| {
-                        SealOpenError::Unreachable(mark_not_sent(
+                        SealOpenError::Unreachable(crate::unsent_via(
                             ErrorBody::new(
                                 ErrorCode::Unreachable,
                                 format!("Reading tunnel reply from {relay} failed: {err}."),
                             )
                             .with_machine(relay),
+                            relay,
                         ))
                     })?;
                 if n == 0 {
@@ -6279,87 +6295,58 @@ impl Link {
                             err = err.with_hint(format!("Remote stderr: {text}"));
                         }
                     }
-                    return Err(SealOpenError::Unreachable(mark_not_sent(err)));
+                    return Err(SealOpenError::Unreachable(crate::unsent_via(err, relay)));
                 }
                 let Value::Object(fields) =
                     serde_json::from_slice::<Value>(&line).map_err(|_| {
-                        SealOpenError::Unreachable(mark_not_sent(
+                        SealOpenError::Unreachable(crate::unsent_via(
                             ErrorBody::new(
                                 ErrorCode::Failed,
                                 format!("{relay} answered tunnel request with non-JSON output."),
                             )
                             .with_machine(relay),
+                            relay,
                         ))
                     })?
                 else {
-                    return Err(SealOpenError::Unreachable(mark_not_sent(
+                    return Err(SealOpenError::Unreachable(crate::unsent_via(
                         ErrorBody::new(
                             ErrorCode::Failed,
                             format!("{relay} answered tunnel request with a non-object JSON line."),
                         )
                         .with_machine(relay),
+                        relay,
                     )));
                 };
                 if fields.len() == 1 && fields.get("busy") == Some(&Value::Bool(true)) {
                     busy_count += 1;
                     if busy_count > MAX_TUNNEL_BUSY_LINES {
-                        return Err(SealOpenError::Unreachable(mark_not_sent(
+                        return Err(SealOpenError::Unreachable(crate::unsent_via(
                             ErrorBody::new(
                                 ErrorCode::Timeout,
                                 format!(
                                     "{relay} stayed busy while opening a sealed tunnel to {machine}."
                                 ),
                             )
-                            .with_machine(relay),
+                            .with_machine(relay), relay
                         )));
                     }
                     continue;
                 }
                 if let Some(err_val) = fields.get("error") {
-                    let body = mark_not_sent(crate::decode_remote_error(err_val, machine));
-                    if body.code == ErrorCode::Unsupported {
-                        let reason = body
-                            .details
-                            .as_ref()
-                            .and_then(|d| d.get("reason"))
-                            .and_then(Value::as_str);
-                        if reason == Some(crate::REASON_RELAY_TOO_OLD) {
-                            return Err(SealOpenError::UnsupportedRelay(body));
-                        }
-                        return Err(SealOpenError::UnsupportedTarget(
-                            ensure_target_too_old_reason(body, machine),
-                        ));
-                    }
-                    if is_unknown_machine(&body) {
-                        return Err(SealOpenError::UnknownMachine(body));
-                    }
-                    if matches!(body.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
-                        if body.code == ErrorCode::Unreachable
-                            && body
-                                .details
-                                .as_ref()
-                                .and_then(|d| d.get("reason"))
-                                .and_then(Value::as_str)
-                                == Some(crate::REASON_OWN_SSHD_UNREACHABLE)
-                        {
-                            return Err(SealOpenError::OwnSshdUnreachable(body));
-                        }
-                        return Err(SealOpenError::Unreachable(body));
-                    }
-                    if body.code == ErrorCode::Denied {
-                        return Err(SealOpenError::Denied(body));
-                    }
-                    return Err(SealOpenError::Fatal(body));
+                    let claim = crate::decode_remote_error(err_val, machine);
+                    return Err(relay_tunnel_reply_failure(relay, machine, &claim));
                 }
                 if fields.get("tunnel") == Some(&Value::Bool(true)) {
                     return Ok(());
                 }
-                return Err(SealOpenError::Unreachable(mark_not_sent(
+                return Err(SealOpenError::Unreachable(crate::unsent_via(
                     ErrorBody::new(
                         ErrorCode::Failed,
                         format!("{relay} answered tunnel request with an unexpected reply."),
                     )
                     .with_machine(relay),
+                    relay,
                 )));
             }
         };
@@ -6375,7 +6362,7 @@ impl Link {
             )),
             res = tokio::time::timeout(timeout, ready_fut) => match res {
                 Ok(inner) => inner,
-                Err(_) => Err(SealOpenError::Unreachable(mark_not_sent(
+                Err(_) => Err(SealOpenError::Unreachable(crate::unsent_via(
                     ErrorBody::new(
                         ErrorCode::Timeout,
                         format!(
@@ -6383,7 +6370,7 @@ impl Link {
                             timeout.as_secs_f64()
                         ),
                     )
-                    .with_machine(relay),
+                    .with_machine(relay), relay
                 ))),
             },
         };
@@ -6665,30 +6652,137 @@ fn attach_direct_error(mut err: ErrorBody, direct: Option<&ErrorBody>) -> ErrorB
     err
 }
 
-/// Sorts a relay's failure to open or greet a channel for a sealed tunnel, before the tunnel
-/// request was written to it.
+/// `details.reason` of a relay's `busy` reply when the pairing already holds its tunnels there.
+#[cfg(feature = "ssh")]
+const REASON_TUNNEL_LIMIT: &str = "tunnel_limit";
+
+/// Sorts a relay's error reply to a tunnel request for `machine`.
+///
+/// The reply is the relay's word, and nothing for `machine` has been sent through it yet, so it
+/// ends only the attempt through `relay` (the relay's-word rule in `docs/legion/security.md`):
+/// whatever it says, routing goes on to the next relay. Its code and `details.reason` only pick one
+/// of a fixed set of errors written here, which name `machine`, carry `relay` in `details.relay`
+/// and are marked unsent. Nothing else of the reply (message, hint, machine, details) is kept, and
+/// none of these errors can stop routing.
+#[cfg(feature = "ssh")]
+fn relay_tunnel_reply_failure(relay: &str, machine: &str, claim: &ErrorBody) -> SealOpenError {
+    let reason = claim
+        .details
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str);
+    let ours = |code: ErrorCode, message: String, hint: String, reason: Option<&str>| {
+        let mut details = json!({ "target": machine });
+        if let Some(reason) = reason {
+            details["reason"] = json!(reason);
+        }
+        crate::unsent_via(
+            ErrorBody::new(code, message)
+                .with_hint(hint)
+                .with_machine(machine)
+                .with_details(details),
+            relay,
+        )
+    };
+    let elsewhere = format!("Try again, or reach {machine} directly or through another relay.");
+    match claim.code {
+        ErrorCode::Unsupported if reason == Some(crate::REASON_RELAY_TOO_OLD) => {
+            SealOpenError::UnsupportedRelay(relay_tunnel_too_old_error(relay, machine))
+        }
+        ErrorCode::Unsupported => SealOpenError::UnsupportedTarget(ours(
+            ErrorCode::Unsupported,
+            format!("{relay} says {machine} cannot take a sealed tunnel."),
+            format!("Check that {machine} runs a current legion build, or reach it directly."),
+            Some(crate::REASON_TARGET_TOO_OLD),
+        )),
+        ErrorCode::NotFound if reason == Some(crate::REASON_UNKNOWN_MACHINE) => {
+            SealOpenError::UnknownMachine(ours(
+                ErrorCode::NotFound,
+                format!("{relay} does not know a machine called {machine}."),
+                elsewhere,
+                Some(crate::REASON_UNKNOWN_MACHINE),
+            ))
+        }
+        ErrorCode::Unreachable | ErrorCode::Timeout
+            if reason == Some(crate::REASON_OWN_SSHD_UNREACHABLE) =>
+        {
+            SealOpenError::OwnSshdUnreachable(ours(
+                ErrorCode::Unreachable,
+                format!("{relay} says {machine} could not reach its own SSH server."),
+                format!("Check that sshd is running on {machine}, or reach it directly."),
+                Some(crate::REASON_OWN_SSHD_UNREACHABLE),
+            ))
+        }
+        ErrorCode::Unreachable | ErrorCode::Timeout => SealOpenError::Unreachable(ours(
+            claim.code,
+            format!("{relay} could not reach {machine} to open a sealed tunnel."),
+            elsewhere,
+            None,
+        )),
+        ErrorCode::Denied => SealOpenError::Denied(ours(
+            ErrorCode::Denied,
+            format!("{relay} refused to open a sealed tunnel to {machine}."),
+            elsewhere,
+            None,
+        )),
+        ErrorCode::Busy => SealOpenError::Unreachable(ours(
+            ErrorCode::Busy,
+            format!("{relay} was too busy to open a sealed tunnel to {machine}."),
+            format!("Wait for another tunnel through {relay} to close, or try another relay."),
+            (reason == Some(REASON_TUNNEL_LIMIT)).then_some(REASON_TUNNEL_LIMIT),
+        )),
+        // Any other code, including `cancelled`: only a cancel made on this device stops routing.
+        _ => SealOpenError::Unreachable(ours(
+            ErrorCode::Failed,
+            format!("{relay} could not open a sealed tunnel to {machine}."),
+            elsewhere,
+            None,
+        )),
+    }
+}
+
+/// Sorts a relay's failure to open or greet a channel for a sealed tunnel to `machine`, before the
+/// tunnel request was written to it.
 ///
 /// Nothing for the target machine has reached the relay yet, so its failure is the relay's word
 /// and ends only the attempt through it (the relay's-word rule in `docs/legion/security.md`): a
-/// refusal is reported as the relay refusing the tunnel, which the routers relabel to the target
-/// and move past, and anything else as an unsent failure of this relay. Only a cancel stops
-/// routing. Our own standing with the relay (a removed device key, a changed host key) stays
-/// named after the relay.
+/// refusal or an `unsupported` becomes an error written here for `machine`, and anything else an
+/// unsent failure of this relay with `details.relay` set. Only a cancel made on this device
+/// (`cancelled`) stops routing. Our own standing with the relay (a removed device key, a changed
+/// host key) stays named after the relay.
 #[cfg(feature = "ssh")]
-fn relay_failure_before_tunnel_request(err: ErrorBody) -> SealOpenError {
+fn relay_failure_before_tunnel_request(
+    relay: &str,
+    machine: &str,
+    err: ErrorBody,
+    cancelled: bool,
+) -> SealOpenError {
     let reason = err
         .details
         .as_ref()
         .and_then(|d| d.get("reason"))
         .and_then(Value::as_str);
     match err.code {
-        ErrorCode::Cancelled => SealOpenError::Fatal(err),
-        ErrorCode::Unsupported => SealOpenError::UnsupportedRelay(err),
+        ErrorCode::Cancelled if cancelled => SealOpenError::Fatal(err),
+        ErrorCode::Unsupported => {
+            SealOpenError::UnsupportedRelay(relay_tunnel_too_old_error(relay, machine))
+        }
         _ if is_device_removed_or_unknown(&err) => SealOpenError::RelayAuthFailed(err),
         ErrorCode::Denied if reason != Some(crate::REASON_HOST_KEY_MISMATCH) => {
-            SealOpenError::Denied(err)
+            SealOpenError::Denied(crate::unsent_via(
+                ErrorBody::new(
+                    ErrorCode::Denied,
+                    format!("{relay} refused to open a sealed tunnel to {machine}."),
+                )
+                .with_hint(format!(
+                    "Try again, or reach {machine} directly or through another relay."
+                ))
+                .with_machine(machine)
+                .with_details(json!({ "target": machine })),
+                relay,
+            ))
         }
-        _ => SealOpenError::Unreachable(mark_not_sent(err)),
+        _ => SealOpenError::Unreachable(crate::unsent_via(err, relay)),
     }
 }
 
@@ -6801,25 +6895,6 @@ fn is_host_key_mismatch(err: &ErrorBody) -> bool {
             .and_then(|d| d.get("reason"))
             .and_then(Value::as_str)
             == Some(crate::REASON_HOST_KEY_MISMATCH)
-}
-
-#[cfg(feature = "ssh")]
-fn ensure_target_too_old_reason(mut err: ErrorBody, target: &str) -> ErrorBody {
-    let mut details = err.details.take().unwrap_or_else(|| json!({}));
-    if let Some(obj) = details.as_object_mut() {
-        obj.entry("reason".to_owned())
-            .or_insert_with(|| json!(crate::REASON_TARGET_TOO_OLD));
-        obj.entry("target".to_owned())
-            .or_insert_with(|| json!(target));
-    } else {
-        details = json!({
-            "reason": crate::REASON_TARGET_TOO_OLD,
-            "target": target,
-            "detail": details,
-        });
-    }
-    err.details = Some(details);
-    err
 }
 
 #[cfg(feature = "ssh")]
