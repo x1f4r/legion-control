@@ -27,6 +27,7 @@
 mod api;
 mod content;
 mod gate;
+mod linger;
 mod reply;
 mod sessions;
 mod ui;
@@ -73,6 +74,7 @@ use tokio_util::task::TaskTracker;
 
 use self::content::ContentAuditCoalescer;
 use self::gate::Refusal;
+use self::linger::{Lingering, MAX_LINGERING};
 use self::sessions::{Abandonable, SessionRef, Sessions};
 use crate::Authenticated;
 use crate::mcp::{HttpLink, McpDoor};
@@ -395,6 +397,7 @@ impl HttpDoor {
         let connections = TaskTracker::new();
         let closing = CancellationToken::new();
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let linger_places = Arc::new(Semaphore::new(MAX_LINGERING));
         tokio::pin!(shutdown);
         loop {
             let slot = tokio::select! {
@@ -442,15 +445,22 @@ impl HttpDoor {
                     live_check,
                 },
             };
+            // Hyper flushes the last response before it shuts the socket down, and only then does
+            // the socket linger, after giving its slot back.
+            let socket = Lingering::new(
+                monitored,
+                Some(slot),
+                Arc::clone(&linger_places),
+                closing.clone(),
+            );
             let closing = closing.clone();
             connections.spawn(async move {
-                let _slot = slot;
                 let mut builder = hyper::server::conn::http1::Builder::new();
                 builder
                     .timer(TokioTimer::new())
                     .header_read_timeout(HEADER_TIMEOUT)
                     .max_buf_size(CONTENT_WRITE_SLICE);
-                let connection = builder.serve_connection(TokioIo::new(monitored), service);
+                let connection = builder.serve_connection(TokioIo::new(socket), service);
                 tokio::pin!(connection);
                 tokio::select! {
                     biased;
@@ -461,6 +471,7 @@ impl HttpDoor {
                     }
                     _ = connection.as_mut() => {}
                     () = closing.cancelled() => {
+                        // A connection lingering in its shutdown sees `closing` and stops.
                         connection.as_mut().graceful_shutdown();
                         let _ = connection.await;
                     }
