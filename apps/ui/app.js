@@ -1857,7 +1857,16 @@ function App() {
   }, []);
 
   const openConfirm = useCallback((req) => {
-    if (!sheetHistoryRef.current) {
+    if (filesSheetHistoryRef.current) {
+      setFilesSheet(null);
+      filesSheetHistoryRef.current = false;
+      if (!sheetHistoryRef.current) {
+        window.history.replaceState({ legionSheet: true }, '');
+        sheetHistoryRef.current = true;
+      } else {
+        window.history.back();
+      }
+    } else if (!sheetHistoryRef.current) {
       window.history.pushState({ legionSheet: true }, '');
       sheetHistoryRef.current = true;
     }
@@ -2057,6 +2066,15 @@ function App() {
               parsedTarget.view === cur?.view &&
               parsedTarget.machine === cur?.machine &&
               parsedTarget.path === cur?.path;
+            if (filesSheetHistoryRef.current) {
+              setFilesSheet(null);
+              filesSheetHistoryRef.current = false;
+              filesHistoryDepthRef.current += 1;
+              viewerHistoryPushedRef.current = sameUnderlyingRoute;
+              window.history.replaceState(sameUnderlyingRoute ? { legionViewerOverlay: true } : null, '', targetHref);
+              window.dispatchEvent(new HashChangeEvent('hashchange'));
+              return;
+            }
             filesHistoryDepthRef.current += 1;
             viewerHistoryPushedRef.current = sameUnderlyingRoute;
             window.history.pushState(sameUnderlyingRoute ? { legionViewerOverlay: true } : null, '', targetHref);
@@ -2267,10 +2285,12 @@ function App() {
           return;
         } catch (err) {
           showToast(
-            plainErrorMessage(err, 'Could not open this download.', {
-              technical: Boolean(settingsRef.current?.technical),
-              deviceNoun,
-            }),
+            err?.code === 'not_found'
+              ? `No longer on this ${deviceNoun}.`
+              : plainErrorMessage(err, 'Could not open this download.', {
+                  technical: Boolean(settingsRef.current?.technical),
+                  deviceNoun,
+                }),
           );
           return;
         }

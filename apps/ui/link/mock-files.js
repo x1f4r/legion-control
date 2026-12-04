@@ -11,6 +11,7 @@ import {
   parentFilePath,
   sortEntries,
 } from '../lib/files.js';
+import { pathMatchesTarget, rewriteMatchedPath } from '../lib/path-change.js';
 import {
   base64ToBlobUrl,
   makeSampleImageBase64,
@@ -1207,6 +1208,7 @@ export function createMockFilesState({
       added_by: 'phone',
     },
   ];
+  const goneReasons = new Map();
 
   let syncFolders = [
     {
@@ -1947,26 +1949,69 @@ export function createMockFilesState({
           throw { code: 'conflict', message: `${baseFileName(to)} already exists.`, hint: 'Choose a different name.', machine: machineName };
         }
         const [item] = fromList.splice(idx, 1);
+        const isDir = item.kind === 'dir';
         const updated = { ...item, name: baseFileName(to), path: to, mtime: new Date().toISOString() };
         toList.push(updated);
-        if (item.kind === 'dir' && tree.has(from)) {
-          const children = tree.get(from);
-          tree.delete(from);
-          tree.set(
-            to,
-            children.map((c) => ({ ...c, path: joinFilePath(to, c.name) })),
-          );
+        if (isDir) {
+          const toMoveDirs = [...tree.keys()].filter((k) => pathMatchesTarget(k, from, true));
+          const movedSnap = toMoveDirs.map((k) => [k, tree.get(k)]);
+          for (const [oldDir] of movedSnap) {
+            tree.delete(oldDir);
+          }
+          for (const [oldDir, children] of movedSnap) {
+            const newDir = rewriteMatchedPath(oldDir, from, to, true) || oldDir;
+            tree.set(
+              newDir,
+              children.map((c) => {
+                const nextChildPath = rewriteMatchedPath(c.path, from, to, true) || joinFilePath(newDir, c.name);
+                return { ...c, path: nextChildPath };
+              }),
+            );
+          }
         }
-        const oldKey = `${machineName}:${from}`;
-        if (Object.prototype.hasOwnProperty.call(textFiles, oldKey)) {
-          textFiles[`${machineName}:${to}`] = textFiles[oldKey];
-          delete textFiles[oldKey];
+        for (const key of Object.keys(textFiles)) {
+          if (!key.startsWith(`${machineName}:`)) continue;
+          const filePath = key.slice(machineName.length + 1);
+          const nextFilePath = rewriteMatchedPath(filePath, from, to, isDir);
+          if (nextFilePath && nextFilePath !== filePath) {
+            textFiles[`${machineName}:${nextFilePath}`] = textFiles[key];
+            delete textFiles[key];
+          }
         }
-        // Update matching favourites path if any.
-        favourites = favourites.map((f) =>
-          f.machine === machineName && f.path === from ? { ...f, path: to, label: updated.name } : f,
-        );
-        return { from, to };
+        // Rewrite matching favourites (exact and nested when moving a folder) like the node does.
+        let favoritesMoved = 0;
+        const nextFavs = [];
+        for (const f of favourites) {
+          if (f.machine !== machineName) {
+            nextFavs.push(f);
+            continue;
+          }
+          const rewritten = rewriteMatchedPath(f.path, from, to, isDir);
+          if (!rewritten || rewritten === f.path) {
+            nextFavs.push(f);
+            continue;
+          }
+          favoritesMoved += 1;
+          goneReasons.delete(`${machineName}\0${f.path}`);
+          const existingDst = nextFavs.find((x) => x.machine === machineName && x.path === rewritten);
+          if (existingDst) {
+            existingDst.pinned = Boolean(existingDst.pinned || f.pinned);
+            if (!existingDst.label && f.label) existingDst.label = f.label;
+          } else {
+            const isDirect = pathMatchesTarget(f.path, from, false);
+            const keepCustomLabel = f.label && f.label !== baseFileName(f.path);
+            nextFavs.push({
+              ...f,
+              path: rewritten,
+              label: isDirect && !keepCustomLabel ? null : f.label,
+              category: f.kind === 'dir' ? null : categoryFromName(rewritten),
+              exists: true,
+              gone: undefined,
+            });
+          }
+        }
+        favourites = nextFavs;
+        return favoritesMoved > 0 ? { from, to, favorites_moved: favoritesMoved } : { from, to };
       }
 
       case 'fs.remove': {
@@ -1980,10 +2025,21 @@ export function createMockFilesState({
         if (args?.dry_run) {
           return { path: target, removed: 1, dry_run: true };
         }
-        list.splice(idx, 1);
-        tree.delete(target);
-        delete textFiles[`${machineName}:${target}`];
-        favourites = favourites.filter((f) => !(f.machine === machineName && f.path === target));
+        const [removedItem] = list.splice(idx, 1);
+        const isDir = removedItem?.kind === 'dir';
+        if (isDir) {
+          for (const k of [...tree.keys()]) {
+            if (pathMatchesTarget(k, target, true)) tree.delete(k);
+          }
+        } else {
+          tree.delete(target);
+        }
+        for (const key of Object.keys(textFiles)) {
+          if (!key.startsWith(`${machineName}:`)) continue;
+          const filePath = key.slice(machineName.length + 1);
+          if (pathMatchesTarget(filePath, target, isDir)) delete textFiles[key];
+        }
+        favourites = favourites.filter((f) => !(f.machine === machineName && pathMatchesTarget(f.path, target, isDir)));
         return { path: target, removed: 1 };
       }
 
@@ -2093,7 +2149,25 @@ export function createMockFilesState({
         let list = favourites;
         if (args?.machine) list = list.filter((f) => f.machine === args.machine);
         if (typeof args?.pinned === 'boolean') list = list.filter((f) => Boolean(f.pinned) === args.pinned);
-        return { entries: list.map((f) => ({ ...f })) };
+        return {
+          entries: list.map((f) => {
+            const view = { ...f };
+            if (f.machine === machineName) {
+              const found = findEntryOnMachine(machineName, f.path);
+              const kindOk = Boolean(found && (f.kind === 'dir' ? found.kind === 'dir' : found.kind !== 'dir'));
+              view.exists = kindOk;
+              if (kindOk) {
+                delete view.gone;
+              } else {
+                view.gone = goneReasons.get(`${machineName}\0${f.path}`) || 'missing';
+              }
+            } else {
+              delete view.exists;
+              delete view.gone;
+            }
+            return view;
+          }),
+        };
       }
 
       case 'fav.add': {
@@ -2116,7 +2190,7 @@ export function createMockFilesState({
           path: norm,
           kind,
           category: kind === 'dir' ? null : categoryFromName(norm),
-          label: args?.label || baseFileName(norm) || norm,
+          label: args?.label || null,
           pinned: Boolean(args?.pinned),
           exists: Boolean(entry),
           added_at: new Date().toISOString(),
@@ -2786,6 +2860,41 @@ export function createMockFilesState({
           trees[machineName].set(full, []);
         }
         return full;
+      },
+      vanishPath(machineName, rawPath, { gone = 'missing' } = {}) {
+        const tree = trees[machineName];
+        if (!tree) return false;
+        const target = normalizePath(rawPath || '');
+        const parent = parentFilePath(target);
+        const list = tree.get(parent);
+        if (!list) return false;
+        const idx = list.findIndex((e) => e.path === target);
+        if (idx === -1) return false;
+        const [removedItem] = list.splice(idx, 1);
+        const isDir = removedItem?.kind === 'dir';
+        if (isDir) {
+          for (const k of [...tree.keys()]) {
+            if (pathMatchesTarget(k, target, true)) tree.delete(k);
+          }
+        } else {
+          tree.delete(target);
+        }
+        for (const key of Object.keys(textFiles)) {
+          if (!key.startsWith(`${machineName}:`)) continue;
+          const filePath = key.slice(machineName.length + 1);
+          if (pathMatchesTarget(filePath, target, isDir)) delete textFiles[key];
+        }
+        goneReasons.set(`${machineName}\0${target}`, gone);
+        return true;
+      },
+      setMachineReachable(machineName, reachable) {
+        const m = machines[machineName];
+        if (!m) return false;
+        m.reachable = Boolean(reachable);
+        if (!reachable && !m.error) {
+          m.error = { code: 'unreachable', message: `Can't reach ${machineName} right now.`, hint: null, machine: machineName };
+        }
+        return true;
       },
       addExternalJob(machineName, job) {
         const m = machines[machineName];

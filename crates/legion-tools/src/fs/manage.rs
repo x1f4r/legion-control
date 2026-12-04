@@ -54,11 +54,19 @@ struct MoveArgs {
     overwrite: bool,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Result of `fs.move`.
 #[derive(Debug, Serialize)]
 struct MoveResult {
     from: String,
     to: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    favorites_moved: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> {
@@ -68,8 +76,12 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
     let allows_destroy = ctx.grant().allows_effect(Effect::Destroy);
     let principal = ctx.principal().to_owned();
     let overwrite = args.overwrite;
+    let raw_from = args.from.clone();
+    let raw_to = args.to.clone();
+    let paths = ctx.paths().clone();
+    let node_name = ctx.node_name().to_owned();
 
-    run_blocking(ctx, "fs.move", move |cancel, mut progress| {
+    let (result, favs_changed) = run_blocking(ctx, "fs.move", move |cancel, mut progress| {
         if cancel.is_cancelled() {
             return Err(cancelled_error("fs.move"));
         }
@@ -77,10 +89,15 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
             .map_err(|error| map_io_error("move", &from, error))?;
         grant.check_create(&to, create_kind_for(&from_meta), false)?;
         if from.as_os_str() == to.as_os_str() {
-            return Ok(MoveResult {
-                from: path_to_string(&from),
-                to: path_to_string(&to),
-            });
+            return Ok((
+                MoveResult {
+                    from: path_to_string(&from),
+                    to: path_to_string(&to),
+                    favorites_moved: 0,
+                    note: None,
+                },
+                false,
+            ));
         }
         if from_meta.is_dir() && is_strict_ancestor(&from, &to) {
             return Err(ErrorBody::new(
@@ -176,12 +193,56 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
             Err(error) => return Err(map_os_error("move", &from, error)),
         }
 
-        Ok(MoveResult {
-            from: path_to_string(&from),
-            to: path_to_string(&to),
-        })
+        let from_str = path_to_string(&from);
+        let to_str = path_to_string(&to);
+        let (favorites_moved, note) = match crate::fav::apply_path_change_with_aliases_blocking(
+            &paths,
+            &node_name,
+            crate::fav::PathChange::Moved {
+                from: from_str.clone(),
+                to: to_str.clone(),
+                is_dir: from_meta.is_dir(),
+            },
+            Some(crate::fav::PathChange::Moved {
+                from: raw_from,
+                to: raw_to,
+                is_dir: from_meta.is_dir(),
+            }),
+        ) {
+            Ok(report) => (report.moved, None),
+            Err(err) => {
+                let msg = format!(
+                    "The move succeeded, but favourites could not be updated: {}",
+                    err.message
+                );
+                let _ = io::Write::write_all(&mut io::stderr(), format!("fs.move: {msg}\n").as_bytes());
+                (0, Some(msg))
+            }
+        };
+
+        Ok((
+            MoveResult {
+                from: from_str,
+                to: to_str,
+                favorites_moved,
+                note,
+            },
+            favorites_moved > 0,
+        ))
     })
-    .await
+    .await?;
+
+    if favs_changed {
+        let _ = crate::fav::push_favorites_to_fleet(
+            ctx.node(),
+            ctx.door(),
+            ctx.device().map(str::to_owned),
+            ctx.credential_expires(),
+        )
+        .await;
+    }
+
+    Ok(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -844,6 +905,10 @@ struct RemoveResult {
     sample: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skipped: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    favorites_removed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 async fn remove_entry(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolError> {
@@ -851,8 +916,11 @@ async fn remove_entry(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolE
     check_not_protected_tree(ctx.grant(), &path)?;
     let recursive = args.recursive;
     let dry_run = args.dry_run;
+    let raw_path = args.path.clone();
+    let paths = ctx.paths().clone();
+    let node_name = ctx.node_name().to_owned();
 
-    run_blocking(ctx, "fs.remove", move |cancel, mut progress| {
+    let (result, favs_changed) = run_blocking(ctx, "fs.remove", move |cancel, mut progress| {
         if cancel.is_cancelled() {
             return Err(cancelled_error("fs.remove"));
         }
@@ -861,7 +929,7 @@ async fn remove_entry(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolE
             fs::symlink_metadata(&path).map_err(|error| map_io_error("remove", &path, error))?;
         let root_dev = platform::device_id(&path, &meta);
         let same_dev = |p: &Path, m: &Metadata| platform::same_device(&root_dev, p, m);
-        execute_remove(
+        let mut res = execute_remove(
             &path,
             &meta,
             recursive,
@@ -869,9 +937,53 @@ async fn remove_entry(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolE
             &same_dev,
             &cancel,
             &mut progress,
-        )
+        )?;
+        let mut favs_changed = false;
+        if !dry_run {
+            match crate::fav::apply_path_change_with_aliases_blocking(
+                &paths,
+                &node_name,
+                crate::fav::PathChange::Removed {
+                    path: res.path.clone(),
+                    is_dir: meta.is_dir(),
+                },
+                Some(crate::fav::PathChange::Removed {
+                    path: raw_path,
+                    is_dir: meta.is_dir(),
+                }),
+            ) {
+                Ok(report) => {
+                    res.favorites_removed = report.removed;
+                    favs_changed = report.removed > 0;
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "The delete succeeded, but favourites could not be updated: {}",
+                        err.message
+                    );
+                    let _ = io::Write::write_all(
+                        &mut io::stderr(),
+                        format!("fs.remove: {msg}\n").as_bytes(),
+                    );
+                    res.note = Some(msg);
+                }
+            }
+        }
+        Ok((res, favs_changed))
     })
-    .await
+    .await?;
+
+    if favs_changed {
+        let _ = crate::fav::push_favorites_to_fleet(
+            ctx.node(),
+            ctx.door(),
+            ctx.device().map(str::to_owned),
+            ctx.credential_expires(),
+        )
+        .await;
+    }
+
+    Ok(result)
 }
 
 fn execute_remove(
@@ -932,6 +1044,8 @@ fn execute_remove(
         dry_run,
         sample: totals.sample,
         skipped: totals.skipped,
+        favorites_removed: 0,
+        note: None,
     })
 }
 

@@ -13,7 +13,12 @@ import {
   plainCategoryLabel,
   revealLabel,
 } from '../lib/files.js';
-import { readRecentDestinations, recordRecentDestination } from '../lib/files-store.js';
+import {
+  readRecentDestinations,
+  recordRecentDestination,
+  removePathFromRecentDestinations,
+} from '../lib/files-store.js';
+import { isFileNotFoundError } from '../lib/path-change.js';
 import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { CopyButton, Notice, Sheet } from './common.js';
@@ -146,15 +151,54 @@ export function SendToSheet({
     };
   }, [hasWakingOffMachine, onRefreshFleet, link]);
 
+  const [recentDirsRev, setRecentDirsRev] = useState(0);
+
   const pinnedDirsForDest = useMemo(() => {
     if (!dest || dest === '__device__') return [];
-    return (favourites || []).filter((f) => f.machine === dest && f.kind === 'dir' && f.pinned);
+    return (favourites || []).filter(
+      (f) => f.machine === dest && f.kind === 'dir' && f.pinned && f.exists !== false,
+    );
   }, [favourites, dest]);
 
   const recentDirsForDest = useMemo(() => {
     if (!dest || dest === '__device__') return [];
     return readRecentDestinations(safeStorage(), dest);
-  }, [dest]);
+  }, [dest, recentDirsRev]);
+
+  // Drop recent Send-to destinations that no longer exist on a reachable destination machine.
+  useEffect(() => {
+    if (!dest || dest === '__device__' || recentDirsForDest.length === 0) return undefined;
+    const destMachineObj = machines.find((m) => m.name === dest);
+    if (destMachineObj && !destMachineObj.reachable) return undefined;
+    let alive = true;
+    const toCheck = recentDirsForDest.slice(0, 8);
+    (async () => {
+      let dropped = false;
+      for (const dirPath of toCheck) {
+        if (!alive) return;
+        try {
+          if (capsStore) {
+            await capsStore.call('fs.stat', { path: dirPath }, { on: dest });
+          } else {
+            await link.call('fs.stat', { path: dirPath }, { on: dest });
+          }
+        } catch (err) {
+          if (!alive) return;
+          if (isFileNotFoundError(err)) {
+            if (removePathFromRecentDestinations(safeStorage(), dest, dirPath, false)) {
+              dropped = true;
+            }
+          }
+        }
+      }
+      if (alive && dropped) {
+        setRecentDirsRev((n) => n + 1);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [dest, machines, capsStore, link, recentDirsForDest.join('\0')]);
 
   const chosenDir = useMemo(() => {
     if (!dest || dest === '__device__') return '';
@@ -279,6 +323,7 @@ export function SendToSheet({
       const folderName = folderDisplayName(targetDir, { technical });
       const runLocal = async () => {
         const touchedSources = new Set();
+        const movedEntries = [];
         let anySucceeded = false;
         for (let idx = 0; idx < items.length; idx += 1) {
           const item = items[idx];
@@ -290,6 +335,13 @@ export function SendToSheet({
           const ok = await callPromise.then(() => true, () => false);
           if (ok) {
             anySucceeded = true;
+            if (isMove) {
+              movedEntries.push({
+                from: item.path,
+                to: destPath,
+                kind: item.kind || 'file',
+              });
+            }
             const srcParent = parentFilePath(item.path) || '~';
             if (isMove) touchedSources.add(srcParent);
             if (idx < items.length - 1 && folderChanges) {
@@ -318,7 +370,7 @@ export function SendToSheet({
             });
           }
         }
-        if (onLocalDone) onLocalDone();
+        if (onLocalDone) onLocalDone({ isMove, moved: movedEntries });
       };
       runLocal();
       if (onStarted) {
@@ -881,7 +933,6 @@ export function ItemSheet({
                 type="button"
                 class="row"
                 onClick=${() => {
-                  onClose();
                   onSendTo([entry]);
                 }}
               >
@@ -933,7 +984,6 @@ export function ItemSheet({
                 type="button"
                 class="row"
                 onClick=${() => {
-                  onClose();
                   onRename(entry);
                 }}
               >
@@ -948,7 +998,6 @@ export function ItemSheet({
                 type="button"
                 class="row"
                 onClick=${() => {
-                  onClose();
                   onDelete([entry]);
                 }}
               >
@@ -1534,6 +1583,55 @@ export function SyncAddMachineSheet({ syncFolder, machines, link, onChanged, onC
               </div>
             </form>
           `}
+    <//>
+  `;
+}
+
+export function MissingItemSheet({
+  title,
+  subtitle,
+  showFindIt = true,
+  removeLabel = 'Remove from favourites',
+  onFindIt,
+  onRemove,
+  onClose,
+}) {
+  return html`
+    <${Sheet} title=${title} onClose=${onClose}>
+      ${subtitle ? html`<p class="sheet-sub">${subtitle}</p>` : null}
+      <div class="list">
+        ${showFindIt && onFindIt
+          ? html`
+              <button
+                type="button"
+                class="row"
+                onClick=${() => {
+                  onFindIt();
+                }}
+              >
+                <span class="body">
+                  <span class="title">Find it</span>
+                </span>
+              </button>
+            `
+          : null}
+        ${onRemove
+          ? html`
+              <button
+                type="button"
+                class="row"
+                onClick=${() => {
+                  onClose();
+                  onRemove();
+                }}
+              >
+                <span class="body">
+                  <span class="title">${removeLabel}</span>
+                </span>
+              </button>
+            `
+          : null}
+      </div>
     <//>
   `;
 }

@@ -19,14 +19,17 @@ import {
   entryIconName,
   extensionFromName,
   extractThumbMap,
+  formatPathForDisplay,
   isExtensionlessName,
   mimeFromName,
+  parentFilePath,
   plainCategoryLabel,
   revealLabel,
   viewerElsewhereSentence,
   viewerFailedOpenSentence,
   viewerModeFromName,
 } from '../lib/files.js';
+import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { readTextWrapPreference, writeTextWrapPreference } from '../lib/files-store.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
@@ -192,6 +195,9 @@ export function FilesViewer({
   isPinned = false,
   onClose,
   onNavigateSibling,
+  onNavigateFolder = null,
+  onNavigateHref = null,
+  onFileNotFound = null,
   onToggleStar,
   onTogglePin,
   onSendTo,
@@ -259,6 +265,11 @@ export function FilesViewer({
   const [hashInfo, setHashInfo] = useState(() => ({ key: fileKey, value: null }));
   const [openState, setOpenState] = useState(() => makeIdleOpenState(fileKey));
   const [viewerNotice, setViewerNotice] = useState(null);
+  const [notFoundProbe, setNotFoundProbe] = useState(() => ({
+    key: fileKey,
+    parentExists: false,
+    nearestParent: null,
+  }));
 
   const isBinaryTs = binaryTsVideo.key === fileKey && binaryTsVideo.active;
   const isExtensionlessProbe = rawCategory === 'other' && isExtensionlessName(name) && Boolean(caps?.hasRead);
@@ -304,6 +315,48 @@ export function FilesViewer({
           loading: false,
           error: null,
         };
+  const isViewerNotFound = isFileNotFoundError(mediaError) || isFileNotFoundError(activeText.error);
+
+  useEffect(() => {
+    if (!isViewerNotFound || !machine || !path) return undefined;
+    if (typeof onFileNotFound === 'function') {
+      onFileNotFound(machine, path);
+    }
+    let cancelled = false;
+    const directParent = parentFilePath(path);
+    const statCall = (targetPath) =>
+      capsStore
+        ? capsStore.call('fs.stat', { path: targetPath }, { on: machine }).then((r) => r.value)
+        : link.call('fs.stat', { path: targetPath }, { on: machine });
+
+    (async () => {
+      let cur = directParent;
+      let parentExists = false;
+      let nearestParent = null;
+      for (let step = 0; step < 6 && cur; step += 1) {
+        try {
+          const st = await statCall(cur);
+          if (cancelled) return;
+          if (st) {
+            if (step === 0) parentExists = true;
+            nearestParent = cur;
+            break;
+          }
+        } catch {
+          if (cancelled) return;
+        }
+        const nextParent = parentFilePath(cur);
+        if (!nextParent || nextParent === cur) break;
+        cur = nextParent;
+      }
+      if (!cancelled) {
+        setNotFoundProbe({ key: fileKey, parentExists, nearestParent });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isViewerNotFound, machine, path, fileKey, capsStore, link, onFileNotFound]);
   const activeHash = hashInfo.key === fileKey ? hashInfo.value : null;
   const activeOpen = openState.key === fileKey ? openState : makeIdleOpenState(fileKey);
 
@@ -2406,6 +2459,63 @@ export function FilesViewer({
       .join(' · ');
   }
 
+  function renderNotFoundCard() {
+    const directParent = parentFilePath(path) || '~';
+    const parentDisplay = formatPathForDisplay(directParent, { technical });
+    const probe = notFoundProbe.key === fileKey ? notFoundProbe : { parentExists: false, nearestParent: null };
+    const findHref = buildFindItHref(machine, path, {
+      searchRoot: probe.nearestParent || '~',
+    });
+    const body =
+      directParent && directParent !== '~'
+        ? `${name} is not in ${parentDisplay} on ${machine} any more. It may have been moved, renamed or deleted.`
+        : `${name} is not on ${machine} any more. It may have been moved, renamed or deleted.`;
+
+    return html`
+      <div class="said">
+        <div class="viewer-said-icon" aria-hidden="true">
+          <${Icon} name=${entryIconName(effectiveEntry)} />
+        </div>
+        <strong>No longer at this path</strong>
+        <span class="path-wrap">${body}</span>
+        <div class="viewer-said-actions">
+          <a
+            class="btn primary"
+            href=${findHref}
+            onClick=${(e) => {
+              e.preventDefault();
+              if (typeof onNavigateHref === 'function') {
+                onNavigateHref(findHref);
+              } else {
+                window.location.hash = findHref;
+              }
+            }}
+          >
+            Find it
+          </a>
+          ${probe.parentExists && directParent
+            ? html`
+                <button
+                  type="button"
+                  class="btn"
+                  onClick=${() => {
+                    if (typeof onNavigateFolder === 'function') {
+                      onNavigateFolder(machine, directParent);
+                    } else if (typeof onClose === 'function') {
+                      onClose();
+                    }
+                  }}
+                >
+                  Open folder
+                </button>
+              `
+            : null}
+          <button type="button" class="btn" onClick=${handleClose}>Back</button>
+        </div>
+      </div>
+    `;
+  }
+
   function renderCommonMediaError(err, kindLabel) {
     const techHint = technicalErrorDetail(err);
     const withMachine = err.machine ? err : { ...err, machine };
@@ -2445,16 +2555,8 @@ export function FilesViewer({
         { showRetry: true, hint: techHint },
       );
     }
-    if (err.code === 'not_found') {
-      return renderFallbackCard(
-        "Couldn't reach this file",
-        plainErrorMessage(
-          withMachine,
-          `${machine} couldn't serve this file, or it may have moved.`,
-          { technical, deviceNoun },
-        ),
-        { showRetry: true, hint: techHint },
-      );
+    if (isFileNotFoundError(err)) {
+      return renderNotFoundCard();
     }
     if (err.code === 'too_large') {
       return renderFallbackCard(
@@ -2621,6 +2723,9 @@ export function FilesViewer({
 
     if (category === 'text' || isExtensionlessProbe) {
       if (activeText.error) {
+        if (isFileNotFoundError(activeText.error)) {
+          return renderNotFoundCard();
+        }
         return html`<div class="said"><${Notice} error=${activeText.error} technical=${technical} deviceNoun=${deviceNoun} /></div>`;
       }
       if (activeText.binary) {
@@ -2968,7 +3073,7 @@ export function FilesViewer({
                 <div class="bar4">
                   ${caps?.hasDownload
                     ? html`
-                        <button type="button" onClick=${handleDownloadClick}>
+                        <button type="button" disabled=${isViewerNotFound} onClick=${handleDownloadClick}>
                           <${Icon} name="download" />Download
                         </button>
                       `
@@ -2977,6 +3082,7 @@ export function FilesViewer({
                     ? html`
                         <button
                           type="button"
+                          disabled=${isViewerNotFound}
                           onClick=${() => runOutsideFullscreen(() => onSendTo && onSendTo([effectiveEntry]))}
                         >
                           <${Icon} name="send" />Send to
@@ -2987,6 +3093,7 @@ export function FilesViewer({
                     ? html`
                         <button
                           type="button"
+                          disabled=${isViewerNotFound}
                           class=${isStarred ? 'active' : ''}
                           aria-pressed=${isStarred ? 'true' : 'false'}
                           onClick=${() => onToggleStar && onToggleStar(effectiveEntry)}
@@ -2999,7 +3106,7 @@ export function FilesViewer({
                     ? html`
                         <button
                           type="button"
-                          disabled=${openBusy}
+                          disabled=${openBusy || isViewerNotFound}
                           aria-busy=${openingInPlace ? 'true' : null}
                           onClick=${handleOpenExternally}
                         >

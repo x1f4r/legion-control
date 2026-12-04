@@ -5,6 +5,7 @@
 // or unloads playback; dismissing the small player stops playback and revokes the stream.
 
 import { baseFileName, extractThumbMap, mimeFromName } from './files.js';
+import { pathMatchesTarget, rewriteMatchedPath } from './path-change.js';
 import {
   buildMediaQueue,
   clampVolume,
@@ -144,6 +145,7 @@ export function createMusicController({
   const nativeAudio = link?.nativeAudio && typeof link.nativeAudio === 'object' ? link.nativeAudio : null;
   const iosAudio = link?.iosAudio && typeof link.iosAudio === 'object' ? link.iosAudio : null;
   const usingNative = Boolean(nativeAudio);
+  let nativeQueueDirty = false;
 
   let state = {
     loaded: false,
@@ -765,6 +767,7 @@ export function createMusicController({
     loadTrackMetadata(machine, path, effectiveEntry, caps || state.caps);
 
     if (usingNative) {
+      nativeQueueDirty = false;
       // On Android, Media3 MediaSessionService owns the queue, fresh URL minting, cover updates,
       // lock-screen controls, audio focus, becoming-noisy, and 10-minute paused auto-dismiss.
       nativeAudio
@@ -832,6 +835,58 @@ export function createMusicController({
 
     const nextMachine = typeof raw.machine === 'string' ? raw.machine : state.machine;
     const nextPath = typeof raw.path === 'string' ? raw.path : state.path;
+    if (
+      nativeQueueDirty &&
+      state.loaded &&
+      nextMachine === state.machine &&
+      nextPath &&
+      nextPath !== state.path &&
+      state.siblings.length > 0 &&
+      !state.siblings.some((s) => s.path === nextPath)
+    ) {
+      // Media3 auto-advanced onto a sibling path that was renamed or deleted while the active
+      // track kept playing uninterrupted; switch cleanly to the updated queue's next track, or
+      // stop playback when repeat is off and the deleted track was the last in the queue.
+      const fallback =
+        state.queue.next ||
+        (state.repeat === 'folder' || state.repeat === 'one'
+          ? state.entry || state.siblings[0]
+          : null);
+      if (fallback) {
+        nativeQueueDirty = false;
+        const nextQueue = resolveMusicQueueState(state.siblings, fallback.path, {
+          shuffle: state.shuffle,
+          shuffledPaths: state.queue.shuffledPaths,
+          repeat: state.repeat,
+        });
+        setState(
+          {
+            path: fallback.path,
+            name: fallback.name || baseFileName(fallback.path),
+            entry: fallback,
+            queue: nextQueue,
+            mediaLoading: true,
+            mediaError: null,
+            currentTime: 0,
+          },
+          { syncMedia: false },
+        );
+        loadTrackMetadata(state.machine, fallback.path, fallback, state.caps);
+        reloadNativeQueue(nextQueue, {
+          positionSec: 0,
+          autoPlay: Boolean(raw.playing ?? state.playing),
+          targetKey: fileKeyOf(state.machine, fallback.path),
+        });
+        return;
+      }
+      // Keep `nativeQueueDirty` set so follow-up paused callbacks for the deleted path are not
+      // adopted and a later Play flushes the cleaned queue onto the current track.
+      if (raw.playing !== false || state.playing) {
+        nativeAudio.command('pause').catch(() => {});
+      }
+      setState({ playing: false, mediaLoading: false }, { syncMedia: false });
+      return;
+    }
     const hydratedSiblings =
       state.siblings.length > 0
         ? state.siblings
@@ -1190,6 +1245,17 @@ export function createMusicController({
   function play() {
     if (!state.loaded) return;
     if (usingNative) {
+      if (nativeQueueDirty) {
+        const positionSec =
+          state.duration > 0 && state.currentTime >= state.duration ? 0 : state.currentTime;
+        reloadNativeQueue(state.queue, {
+          positionSec,
+          autoPlay: true,
+          targetKey: fileKeyOf(state.machine, state.path),
+        });
+        setState({ playing: true }, { syncMedia: false });
+        return;
+      }
       nativeAudio.command('play').catch(() => {});
       setState({ playing: true }, { syncMedia: false });
       return;
@@ -1299,6 +1365,36 @@ export function createMusicController({
   function prev() {
     if (!state.loaded) return;
     if (usingNative) {
+      if (nativeQueueDirty) {
+        const decision = resolveMusicPrevAction(state.queue, state.currentTime);
+        if (decision.action === 'previous' && decision.entry) {
+          const target = decision.entry;
+          const nextQueue = resolveMusicQueueState(state.siblings, target.path, {
+            shuffle: state.shuffle,
+            shuffledPaths: state.queue.shuffledPaths,
+            repeat: state.repeat,
+          });
+          setState(
+            {
+              path: target.path,
+              name: target.name || baseFileName(target.path),
+              entry: target,
+              queue: nextQueue,
+              mediaLoading: true,
+              mediaError: null,
+              currentTime: 0,
+            },
+            { syncMedia: false },
+          );
+          loadTrackMetadata(state.machine, target.path, target, state.caps);
+          reloadNativeQueue(nextQueue, {
+            positionSec: 0,
+            autoPlay: Boolean(state.playing),
+            targetKey: fileKeyOf(state.machine, target.path),
+          });
+          return;
+        }
+      }
       nativeAudio.command('prev').catch(() => {});
       return;
     }
@@ -1333,6 +1429,33 @@ export function createMusicController({
     if (!state.loaded) return;
     if (usingNative) {
       if (state.queue.next) {
+        if (nativeQueueDirty) {
+          const target = state.queue.next;
+          const nextQueue = resolveMusicQueueState(state.siblings, target.path, {
+            shuffle: state.shuffle,
+            shuffledPaths: state.queue.shuffledPaths,
+            repeat: state.repeat,
+          });
+          setState(
+            {
+              path: target.path,
+              name: target.name || baseFileName(target.path),
+              entry: target,
+              queue: nextQueue,
+              mediaLoading: true,
+              mediaError: null,
+              currentTime: 0,
+            },
+            { syncMedia: false },
+          );
+          loadTrackMetadata(state.machine, target.path, target, state.caps);
+          reloadNativeQueue(nextQueue, {
+            positionSec: 0,
+            autoPlay: Boolean(state.playing),
+            targetKey: fileKeyOf(state.machine, target.path),
+          });
+          return;
+        }
         nativeAudio.command('next').catch(() => {});
       }
       return;
@@ -1462,6 +1585,7 @@ export function createMusicController({
 
   function dismiss() {
     if (!state.loaded) return;
+    nativeQueueDirty = false;
     saveCurrentResume();
     cancelPausedDismiss();
     clearStallTimer();
@@ -1717,6 +1841,183 @@ export function createMusicController({
     }
   }
 
+  function reloadNativeQueue(nextQueue, { positionSec = 0, autoPlay = false, targetKey = null } = {}) {
+    if (!usingNative || !nextQueue?.items?.length) return;
+    nativeQueueDirty = false;
+    const seekMs = Math.max(0, Math.round(positionSec * 1000));
+    nativeAudio
+      .loadQueue({
+        machine: state.machine,
+        tracks: nextQueue.items.map((item) => ({
+          path: item.path,
+          name: item.name || baseFileName(item.path),
+          size: item.size ?? null,
+          mtime: item.mtime ?? null,
+          mime: item.mime || mimeFromName(item.name || item.path),
+          duration_s: item.duration_s ?? null,
+        })),
+        startIndex: Math.max(0, nextQueue.index),
+        shuffle: state.shuffle,
+        repeat: state.repeat,
+        playbackRate: state.playbackRate,
+        autoPlay,
+      })
+      .then(() => {
+        if (targetKey && fileKeyOf(state.machine, state.path) !== targetKey) return null;
+        if (seekMs > 0) {
+          return nativeAudio.command('seek', { positionMs: seekMs });
+        }
+        return null;
+      })
+      .catch((err) => {
+        if (targetKey && fileKeyOf(state.machine, state.path) !== targetKey) return;
+        setState({
+          mediaLoading: false,
+          playing: false,
+          mediaError: classifyMintError(err),
+        });
+      });
+  }
+
+  function applyPathChange(machine, from, to, isDir = false, { matchMachine = null } = {}) {
+    const matches = typeof matchMachine === 'function' ? matchMachine : (c) => c === machine;
+    resumeStore.renamePath?.(machine, from, to, isDir, { matchMachine: matches });
+    if (!state.loaded || !matches(state.machine)) return false;
+
+    let siblingsChanged = false;
+    const nextSiblings = state.siblings.map((item) => {
+      const rewritten = rewriteMatchedPath(item.path, from, to, isDir);
+      if (!rewritten || rewritten === item.path) return item;
+      siblingsChanged = true;
+      return { ...item, path: rewritten, name: baseFileName(rewritten) || item.name };
+    });
+
+    const nextShuffled = Array.isArray(state.queue.shuffledPaths)
+      ? state.queue.shuffledPaths.map((p) => rewriteMatchedPath(p, from, to, isDir) || p)
+      : null;
+
+    const rewrittenCurrent = rewriteMatchedPath(state.path, from, to, isDir);
+    const currentChanged = Boolean(rewrittenCurrent && rewrittenCurrent !== state.path);
+
+    if (!currentChanged && !siblingsChanged) return false;
+
+    if (!currentChanged) {
+      const nextQueue = resolveMusicQueueState(nextSiblings, state.path, {
+        shuffle: state.shuffle,
+        shuffledPaths: nextShuffled,
+        repeat: state.repeat,
+      });
+      setState({ siblings: nextSiblings, queue: nextQueue });
+      if (usingNative) {
+        // Keep the active native track playing uninterrupted; flush the updated queue when
+        // advancing to another track.
+        nativeQueueDirty = true;
+      }
+      return true;
+    }
+
+    let savedTime = state.currentTime;
+    if (!usingNative && audioEl && Number.isFinite(audioEl.currentTime) && audioEl.currentTime > 0) {
+      savedTime = audioEl.currentTime;
+    }
+    const wasPlaying = Boolean(state.playing || (!usingNative && audioEl && !audioEl.paused));
+    const nextPath = rewrittenCurrent;
+    const nextName = baseFileName(nextPath) || state.name;
+    const nextEntry = {
+      ...(state.entry || { kind: 'file' }),
+      path: nextPath,
+      name: nextName,
+    };
+    const nextQueue = resolveMusicQueueState(nextSiblings, nextPath, {
+      shuffle: state.shuffle,
+      shuffledPaths: nextShuffled,
+      repeat: state.repeat,
+    });
+    const nextKey = fileKeyOf(state.machine, nextPath);
+
+    if (usingNative) {
+      if (metaAbort) metaAbort.abort();
+      setState(
+        {
+          path: nextPath,
+          name: nextName,
+          entry: nextEntry,
+          siblings: nextSiblings,
+          queue: nextQueue,
+          mediaLoading: true,
+          mediaError: null,
+          playing: wasPlaying,
+          currentTime: savedTime,
+        },
+        { syncMedia: false },
+      );
+      loadTrackMetadata(state.machine, nextPath, nextEntry, state.caps);
+      reloadNativeQueue(nextQueue, {
+        positionSec: savedTime,
+        autoPlay: wasPlaying,
+        targetKey: nextKey,
+      });
+      return true;
+    }
+
+    if (loadAbort) loadAbort.abort();
+    if (metaAbort) metaAbort.abort();
+    revokeActiveMintedUrl();
+
+    playbackTrack = { key: nextKey, time: savedTime, wantPlay: wasPlaying };
+    pendingResume =
+      savedTime > 0 ? { key: nextKey, time: savedTime, play: wasPlaying, showChip: false } : null;
+    autoPlayTarget = wasPlaying ? { path: nextPath, play: true } : null;
+    recovery = { key: nextKey, lastAttemptAt: 0, inFlight: false };
+    windowHiddenPause = null;
+    resumedAppliedKey = nextKey;
+
+    setState({
+      path: nextPath,
+      name: nextName,
+      entry: nextEntry,
+      siblings: nextSiblings,
+      queue: nextQueue,
+      mediaUrl: null,
+      mediaLoading: true,
+      mediaError: null,
+      playing: wasPlaying,
+      currentTime: savedTime,
+    });
+
+    loadTrackMetadata(state.machine, nextPath, nextEntry, state.caps);
+    mintTrackUrl(state.machine, nextPath, state.caps);
+    return true;
+  }
+
+  function applyPathRemoved(machine, path, isDir = false, { matchMachine = null } = {}) {
+    const matches = typeof matchMachine === 'function' ? matchMachine : (c) => c === machine;
+    resumeStore.removePath?.(machine, path, isDir, { matchMachine: matches });
+    if (!state.loaded || !matches(state.machine)) return false;
+
+    if (pathMatchesTarget(state.path, path, isDir)) {
+      dismiss();
+      return true;
+    }
+
+    const nextSiblings = state.siblings.filter((item) => !pathMatchesTarget(item.path, path, isDir));
+    if (nextSiblings.length === state.siblings.length) return false;
+
+    const nextShuffled = Array.isArray(state.queue.shuffledPaths)
+      ? state.queue.shuffledPaths.filter((p) => !pathMatchesTarget(p, path, isDir))
+      : null;
+    const nextQueue = resolveMusicQueueState(nextSiblings, state.path, {
+      shuffle: state.shuffle,
+      shuffledPaths: nextShuffled,
+      repeat: state.repeat,
+    });
+    setState({ siblings: nextSiblings, queue: nextQueue });
+    if (usingNative) {
+      nativeQueueDirty = true;
+    }
+    return true;
+  }
+
   // Subscribe to desktop window-hide events: pause music in place and keep it resumable.
   if (typeof link?.onWindowHidden === 'function') {
     unsubWindowHidden = link.onWindowHidden(() => {
@@ -1869,6 +2170,8 @@ export function createMusicController({
     retry,
     dismiss,
     renameMachine,
+    applyPathChange,
+    applyPathRemoved,
     dispose,
   };
 }

@@ -529,6 +529,14 @@ object TransferBridge {
     val displayName: String
     if (uriOrPath.startsWith("content://")) {
       uri = Uri.parse(uriOrPath)
+      val afd = try {
+        context.contentResolver.openAssetFileDescriptor(uri, "r")
+      } catch (_: FileNotFoundException) {
+        throw FileNotFoundException("No longer on this phone.")
+      } catch (_: IllegalArgumentException) {
+        throw FileNotFoundException("No longer on this phone.")
+      } ?: throw FileNotFoundException("No longer on this phone.")
+      afd.close()
       displayName = resolveDisplayNameForUri(context, uri)
     } else {
       val allowedCache = File(context.cacheDir, "open-externally")
