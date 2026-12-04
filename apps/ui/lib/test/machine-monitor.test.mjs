@@ -544,14 +544,13 @@ test('traces keep 24 points from the last two minutes for the three latest machi
 });
 
 test('trace geometry puts the newest sample at the right edge and never bridges a gap', () => {
-  assert.deepEqual(buildTraceGeometry([]), { lines: [], areas: [], dotY: null, baseline: true });
+  assert.deepEqual(buildTraceGeometry([]), { lines: [], areas: [], dotY: null });
   const one = buildTraceGeometry([{ t: 0, v: 50, gapMs: 15_000 }]);
-  assert.equal(one.baseline, true);
+  assert.deepEqual(one.lines, []);
   assert.equal(one.dotY, 14);
   const samples = [0, 5, 10, 15, 40, 45].map((s, i) => ({ t: s * 1000, v: i * 10, gapMs: 15_000 }));
   const geo = buildTraceGeometry(samples);
   assert.equal(geo.lines.length, 2, 'the 25 s gap splits the line');
-  assert.equal(geo.baseline, false);
   assert.match(geo.lines[1], /L100,/);
   assert.equal(geo.dotY, buildTraceGeometry([{ t: 0, v: 50 }]).dotY - (50 - 50));
   const full = buildTraceGeometry([
@@ -559,13 +558,6 @@ test('trace geometry puts the newest sample at the right edge and never bridges 
     { t: 5_000, v: 0 },
   ]);
   assert.match(full.lines[0], /,2L100,26$/, 'y runs from 0 to 100 percent inside the inset');
-  assert.equal(full.baseline, false, 'a line one refresh long replaces the baseline');
-  const refreshed = buildTraceGeometry([
-    { t: 0, v: 40 },
-    { t: 600, v: 42 },
-  ]);
-  assert.equal(refreshed.lines.length, 1);
-  assert.equal(refreshed.baseline, true, 'a line hidden under the dot keeps the baseline');
 });
 
 // ── Polling ───────────────────────────────────────────────────────────────────────────────────

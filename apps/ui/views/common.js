@@ -66,7 +66,7 @@ export function Trace({ samples, amber = false, windowMs = TRACE_WINDOW_MS }) {
   return html`
     <span class=${amber ? 'trace warn' : 'trace'} aria-hidden="true">
       <svg viewBox="0 0 100 28" preserveAspectRatio="none" focusable="false">
-        ${geo.baseline ? html`<line class="trace-base" x1="0" y1="27.5" x2="100" y2="27.5" />` : null}
+        <line class="trace-base" x1="0" y1="27.5" x2="100" y2="27.5" />
         ${geo.areas.map((d, i) => html`<path key=${`a${i}`} class="trace-area" d=${d} />`)}
         ${geo.lines.map((d, i) => html`<path key=${`l${i}`} class="trace-line" d=${d} />`)}
       </svg>

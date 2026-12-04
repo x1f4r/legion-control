@@ -1047,10 +1047,10 @@ function round2(n) {
 export function buildTraceGeometry(samples, { width = 100, height = 28, inset = 2, windowMs = TRACE_WINDOW_MS } = {}) {
   const list = Array.isArray(samples) ? samples.filter((s) => Number.isFinite(s?.t) && Number.isFinite(s?.v)) : [];
   const yOf = (v) => round2(inset + (1 - Math.max(0, Math.min(100, v)) / 100) * (height - inset * 2));
-  if (list.length === 0) return { lines: [], areas: [], dotY: null, baseline: true };
+  if (list.length === 0) return { lines: [], areas: [], dotY: null };
   const newest = list[list.length - 1];
   const dotY = yOf(newest.v);
-  if (list.length < 2) return { lines: [], areas: [], dotY, baseline: true };
+  if (list.length < 2) return { lines: [], areas: [], dotY };
   const xOf = (t) => round2(width * (1 - (newest.t - t) / windowMs));
 
   const segments = [];
@@ -1071,19 +1071,15 @@ export function buildTraceGeometry(samples, { width = 100, height = 28, inset = 
   const lines = [];
   const areas = [];
   const bottom = height;
-  let drawnFrom = null;
   for (const seg of segments) {
     if (seg.length < 2) continue;
-    if (drawnFrom == null) drawnFrom = seg[0].t;
     const pts = seg.map((s) => `${xOf(s.t)},${yOf(s.v)}`);
     lines.push(`M${pts.join('L')}`);
     // Two points make a sliver, not an area: the fill waits for a third.
     if (seg.length < 3) continue;
     areas.push(`M${xOf(seg[0].t)},${bottom}L${pts.join('L')}L${xOf(seg[seg.length - 1].t)},${bottom}Z`);
   }
-  // A line shorter than one refresh hides under the dot, so the baseline stays until it is longer.
-  const baseline = drawnFrom == null || newest.t - drawnFrom < windowMs / TRACE_POINTS;
-  return { lines, areas, dotY, baseline };
+  return { lines, areas, dotY };
 }
 
 // ── Polling ───────────────────────────────────────────────────────────────────────────────────
