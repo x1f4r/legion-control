@@ -322,6 +322,13 @@ pub struct OpenExternallyResult {
     pub in_place: bool,
 }
 
+/// Result returned by `reveal_local_file`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevealResult {
+    /// True once the file manager was asked to show the item.
+    pub ok: bool,
+}
+
 /// Pre-selected upload file accepted ONLY in debug builds compiled with the `test-upload-paths`
 /// feature (and Rust unit tests).
 #[cfg(any(test, all(debug_assertions, feature = "test-upload-paths")))]
@@ -622,7 +629,8 @@ pub trait TransferPlatform: Send + Sync + 'static {
         })
     }
 
-    /// Reveals a finished download in its folder (never executes the file).
+    /// Reveals a finished download, or a file or folder on this computer, in its folder with the
+    /// item selected (never executes the file).
     fn show_in_folder<'a>(&'a self, _local_path: &'a str) -> BoxFuture<'a, Result<(), AppError>> {
         Box::pin(async {
             Err(AppError::new(

@@ -22,6 +22,8 @@ use crate::backend::{
     RepairResult, UnpairResult,
 };
 use crate::content::{ContentUrlResult, ContentUrlStatus, SharedContentServer};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::transfers::RevealResult;
 #[cfg(all(debug_assertions, feature = "test-upload-paths"))]
 use crate::transfers::UploadFileInput;
 use crate::transfers::{
@@ -898,6 +900,19 @@ pub async fn show_transfer_in_folder(
 ) -> Result<OpenTransferResult, AppError> {
     validate_label_size("Transfer id", &id)?;
     transfers.0.show_transfer_in_folder(&id).await
+}
+
+/// Shows a file or folder on this computer in the file manager with the item selected. Only the
+/// local machine qualifies; files on other machines have no folder here. Desktop only.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+pub async fn reveal_local_file(
+    transfers: State<'_, SharedTransfers>,
+    machine: String,
+    path: String,
+) -> Result<RevealResult, AppError> {
+    validate_label_size("Machine name", &machine)?;
+    transfers.0.reveal_local(machine, path).await
 }
 
 /// Subscribes `on_event` to throttled live snapshots of the transfer queue and returns the

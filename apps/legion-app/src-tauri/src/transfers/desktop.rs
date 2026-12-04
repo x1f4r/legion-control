@@ -6,6 +6,8 @@
 //!   cache and launches the system opener (`open`), refusing executable and installer extensions.
 //!   A file on this computer opens where it is ([`TransferPlatform::open_in_place`]), and the
 //!   launcher's real answer is reported: `no_handler` only on evidence, `failed` otherwise.
+//! - "Show in folder" opens the file manager with the item selected (Finder, Explorer, or the
+//!   freedesktop `FileManager1` service, falling back to the containing folder).
 //! - Uploads use the native OS file dialog (`rfd`).
 //! - Closing the window while transfers are running hides the window, sends a system notification,
 //!   and exits automatically once no active transfers remain; quitting outright prompts for
@@ -30,7 +32,7 @@ use crate::transfers::file_policy::{
     mime_for_file_name, place_file_without_overwrite, prune_cache_dir, sanitize_file_name,
     validate_child_in_dir,
 };
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use crate::transfers::local::shell_path_from_canonical;
 #[cfg(windows)]
 use crate::transfers::local::{GONE_HINT, GONE_MESSAGE, NO_PERMISSION_HINT, NO_PERMISSION_MESSAGE};
@@ -254,8 +256,14 @@ impl TransferPlatform for DesktopTransferPlatform {
             }
             #[cfg(target_os = "windows")]
             {
+                use std::os::windows::process::CommandExt;
+
+                // Explorer parses its own command line: the path must be quoted inside the one
+                // `/select,` argument, or a space or comma in it ends the path early. Explorer's
+                // exit code means nothing, so only a failure to start it is reported.
+                let arg = explorer_select_arg(&path.to_string_lossy());
                 Command::new("explorer.exe")
-                    .arg(format!("/select,{}", path.display()))
+                    .raw_arg(arg)
                     .spawn()
                     .map_err(|err| {
                         AppError::new(
@@ -267,15 +275,14 @@ impl TransferPlatform for DesktopTransferPlatform {
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
-                let parent = path.parent().ok_or_else(|| {
-                    AppError::new(ErrorCode::NotFound, "Downloaded file has no parent folder.")
-                })?;
-                open::that_detached(parent).map_err(|err| {
-                    AppError::new(
-                        ErrorCode::Failed,
-                        format!("Could not open folder {}: {err}.", parent.display()),
-                    )
-                })
+                tokio::task::spawn_blocking(move || show_in_folder_linux(&path))
+                    .await
+                    .map_err(|err| {
+                        AppError::new(
+                            ErrorCode::Internal,
+                            format!("The file manager request stopped unexpectedly: {err}."),
+                        )
+                    })?
             }
         })
     }
@@ -735,6 +742,92 @@ fn run_and_wait(mut cmd: Command, wait: Duration) -> std::io::Result<LaunchOutco
     })
 }
 
+/// Reveals `path` with the item selected through the freedesktop `FileManager1` service on the
+/// session bus. Without a session bus, or when no file manager answers, the containing folder is
+/// opened instead, as before.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn show_in_folder_linux(path: &Path) -> Result<(), AppError> {
+    if show_items_over_dbus(path) {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::new(ErrorCode::NotFound, "This item has no parent folder."))?;
+    let env = crate::child_env::build_sanitized_unix_env(std::env::vars_os(), None);
+    let Some((launcher, cmd)) = linux_launcher(parent, &env) else {
+        return Err(AppError::new(
+            ErrorCode::Unsupported,
+            "This desktop has no way to open folders from apps.",
+        )
+        .with_hint("Install xdg-utils.")
+        .with_details(json!({ "reason": "no_opener" })));
+    };
+    let outcome = run_and_wait(cmd, LINUX_LAUNCH_WAIT).map_err(|err| {
+        AppError::new(
+            ErrorCode::Failed,
+            format!("Could not start {launcher}: {err}."),
+        )
+    })?;
+    if outcome.still_running || outcome.exit_code == Some(0) {
+        Ok(())
+    } else {
+        Err(launch_failed_error(
+            &launcher,
+            outcome.exit_code,
+            &outcome.stderr,
+        ))
+    }
+}
+
+/// Calls `org.freedesktop.FileManager1.ShowItems([uri], "")`. Returns false when there is no
+/// session bus, no file manager owns the name, or the call fails.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn show_items_over_dbus(path: &Path) -> bool {
+    let Ok(conn) = zbus::blocking::Connection::session() else {
+        return false;
+    };
+    let uri = file_uri(path);
+    conn.call_method(
+        Some("org.freedesktop.FileManager1"),
+        "/org/freedesktop/FileManager1",
+        Some("org.freedesktop.FileManager1"),
+        "ShowItems",
+        &(vec![uri.as_str()], ""),
+    )
+    .is_ok()
+}
+
+/// `file://` URI for an absolute local path, percent-encoding every byte outside the unreserved
+/// set and `/` (spaces, commas, `#`, `%`, `?`, non-ASCII, and the rest).
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn file_uri(path: &Path) -> String {
+    use std::fmt::Write as _;
+
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = path.to_string_lossy().replace('\\', "/").into_bytes();
+    let mut uri = String::from("file://");
+    for b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            uri.push(char::from(b));
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    uri
+}
+
+/// Explorer's argument for selecting `path`: `/select,"<path>"`, with the verbatim prefix that
+/// path canonicalization adds removed. Windows paths cannot contain `"`, so quoting is enough.
+#[cfg(any(windows, test))]
+fn explorer_select_arg(path: &str) -> String {
+    format!("/select,\"{}\"", shell_path_from_canonical(path))
+}
+
 /// Shows a native confirmation dialog before quitting outright while transfers are still active.
 /// Returns `true` when the user confirmed quitting.
 pub fn confirm_quit_with_active_transfers() -> bool {
@@ -908,6 +1001,35 @@ mod tests {
         let none = no_handler_error();
         assert_eq!(none.code, ErrorCode::Unsupported);
         assert_eq!(none.details.unwrap()["reason"], "no_handler");
+    }
+
+    #[test]
+    fn explorer_select_argument_quotes_the_path_and_drops_the_verbatim_prefix() {
+        assert_eq!(
+            explorer_select_arg(r"\\?\C:\Users\me\My Files\a, b.txt"),
+            r#"/select,"C:\Users\me\My Files\a, b.txt""#
+        );
+        assert_eq!(
+            explorer_select_arg(r"\\?\UNC\nas\share\report.pdf"),
+            r#"/select,"\\nas\share\report.pdf""#
+        );
+        assert_eq!(explorer_select_arg(r"D:\"), r#"/select,"D:\""#);
+    }
+
+    #[test]
+    fn show_items_uri_percent_encodes_everything_but_unreserved_and_slashes() {
+        assert_eq!(
+            file_uri(Path::new("/home/me/a b,c#d%e?f.txt")),
+            "file:///home/me/a%20b%2Cc%23d%25e%3Ff.txt"
+        );
+        assert_eq!(
+            file_uri(Path::new("/home/me/Résumé \"final\".pdf")),
+            "file:///home/me/R%C3%A9sum%C3%A9%20%22final%22.pdf"
+        );
+        assert_eq!(
+            file_uri(Path::new("/home/me/-dash_~x.md")),
+            "file:///home/me/-dash_~x.md"
+        );
     }
 
     #[cfg(unix)]

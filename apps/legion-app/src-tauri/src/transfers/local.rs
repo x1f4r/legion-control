@@ -1,4 +1,4 @@
-//! "Open in another app" for files on this computer (desktop app).
+//! "Open in another app" and "Show in folder" for files on this computer (desktop app).
 //!
 //! A file on this computer opens where it is: nothing is copied, queued or recorded, so edits made
 //! in the other app land in the real file. Only the app's own local node counts as this computer
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::backend::{AppError, ContentTarget, ErrorCode};
 use crate::transfers::file_policy::{REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name};
-use crate::transfers::{OpenExternallyResult, TransferManager};
+use crate::transfers::{OpenExternallyResult, RevealResult, TransferManager};
 
 impl TransferManager {
     /// Opens a file on this computer where it is: no copy, no transfer record, no Activity row, no
@@ -57,6 +57,55 @@ impl TransferManager {
             opened_immediately: true,
             in_place: true,
         })
+    }
+
+    /// Shows a file or folder on this computer in the file manager with the item selected.
+    ///
+    /// Only the app's own local node qualifies (a file on another machine has no folder here).
+    /// The path goes through the same node check and link resolution as an in-place open; there
+    /// is no type allow-list because revealing runs nothing.
+    pub async fn reveal_local(
+        &self,
+        machine: String,
+        path: String,
+    ) -> Result<RevealResult, AppError> {
+        let machine_trimmed = machine.trim().to_owned();
+        if machine_trimmed.is_empty() {
+            return Err(
+                AppError::new(ErrorCode::InvalidArgs, "Machine name cannot be empty.")
+                    .with_hint("Pass the name of this computer."),
+            );
+        }
+        if path.is_empty() {
+            return Err(
+                AppError::new(ErrorCode::InvalidArgs, "File path cannot be empty.")
+                    .with_hint("Pass an absolute or `~`-prefixed file path."),
+            );
+        }
+        if !self.platform.supports_show_in_folder() {
+            return Err(AppError::new(
+                ErrorCode::Unsupported,
+                "Showing a file in its folder is not supported on this platform.",
+            ));
+        }
+        let target = self.backend.content_target(&machine_trimmed)?;
+        if !target.is_local_pipe() {
+            return Err(AppError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "{machine_trimmed} is not this computer, so its files have no folder here."
+                ),
+            )
+            .with_hint("Download the file first, then show it in its folder from Activity."));
+        }
+        let entry = self.resolve_local_entry(&target, &path).await?;
+        if entry.kind != "file" && entry.kind != "dir" {
+            return Err(not_a_file_error(&entry));
+        }
+        self.platform
+            .show_in_folder(&entry.path.to_string_lossy())
+            .await?;
+        Ok(RevealResult { ok: true })
     }
 
     /// The refusal for a type Legion never opens directly, worded for where the file is: nothing
@@ -934,6 +983,74 @@ mod tests {
         );
         assert!(fx.mgr.list().is_empty());
         assert!(fx.app_dir_has_no_copies());
+        fx.mgr.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reveal_local_shows_files_and_folders_on_this_computer_only() {
+        let fx = LocalFixture::new();
+        fs::create_dir_all(fx.home.join("Docs")).unwrap();
+        let script = fx.write("setup.sh", b"#!/bin/sh\n");
+        std::os::unix::fs::symlink(fx.home.join("setup.sh"), fx.home.join("setup-link")).unwrap();
+        let private = fx.write("private.md", b"secret");
+        fx.node.lock().unwrap().stat_denied.insert(private.clone());
+
+        let docs = fx.home.join("Docs").to_string_lossy().into_owned();
+        assert!(
+            fx.mgr
+                .reveal_local("studio".into(), docs.clone())
+                .await
+                .unwrap()
+                .ok
+        );
+        // Revealing runs nothing, so refused types may be shown.
+        fx.mgr
+            .reveal_local("studio".into(), script.clone())
+            .await
+            .unwrap();
+        // A link is shown where it really points.
+        fx.mgr
+            .reveal_local(
+                "studio".into(),
+                fx.home.join("setup-link").to_string_lossy().into_owned(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *fx.platform.shown_in_folder.lock().unwrap(),
+            vec![docs, script.clone(), script]
+        );
+
+        let err = fx
+            .mgr
+            .reveal_local("studio".into(), private)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Denied, "outside the role's paths");
+
+        let err = fx
+            .mgr
+            .reveal_local("tower".into(), "/home/me/notes.txt".into())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::Unsupported,
+            "a remote machine has no folder here"
+        );
+
+        let err = fx
+            .mgr
+            .reveal_local(
+                "studio".into(),
+                fx.home.join("gone").to_string_lossy().into_owned(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert_eq!(fx.platform.shown_in_folder.lock().unwrap().len(), 3);
+        assert!(fx.platform.opened_in_place.lock().unwrap().is_empty());
         fx.mgr.shutdown();
     }
 
