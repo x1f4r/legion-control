@@ -388,6 +388,33 @@ const SECRET_KEY_ENDINGS: [&str; 3] = ["_key", "_auth", "_pass"];
 /// Flags whose value is a secret besides those named like a secret key: `-p` takes a password for
 /// `sshpass` and others, and `-u`/`--user` takes `user:password` for `curl`.
 const SECRET_FLAGS: [&str; 3] = ["p", "u", "user"];
+/// Programs that take a secret written against a short flag in the same word, and the flag: a
+/// password against `-p` (`mysql -phunter2`, `sshpass -phunter2`, `7z x -phunter2`), and
+/// `user:password` against `-u` (`curl -ume:hunter2`). Other programs use `-p` and `-u` for ports,
+/// paths and much else (`ssh -p2222`, `patch -p1`, `find -print0`), so only these are read so.
+const ATTACHED_SECRET_FLAGS: [(&str, char); 21] = [
+    ("mysql", 'p'),
+    ("mysqladmin", 'p'),
+    ("mysqlcheck", 'p'),
+    ("mysqldump", 'p'),
+    ("mysqlimport", 'p'),
+    ("mysqlpump", 'p'),
+    ("mysqlsh", 'p'),
+    ("mysqlshow", 'p'),
+    ("mariadb", 'p'),
+    ("mariadb-admin", 'p'),
+    ("mariadb-check", 'p'),
+    ("mariadb-dump", 'p'),
+    ("mariadb-import", 'p'),
+    ("mariadb-show", 'p'),
+    ("sshpass", 'p'),
+    ("7z", 'p'),
+    ("7za", 'p'),
+    ("7zr", 'p'),
+    ("rar", 'p'),
+    ("unrar", 'p'),
+    ("curl", 'u'),
+];
 /// How a token from a well-known service starts, as a word: GitHub, GitLab, OpenAI, Slack, AWS,
 /// Google, npm, PyPI, Hugging Face, Stripe, and Legion's own HTTP tokens and pairing invites.
 const TOKEN_PREFIXES: [&str; 25] = [
@@ -461,15 +488,17 @@ pub const REDACTED: &str = "[redacted]";
 /// (a known token, a URL with credentials, a bearer header) become [`REDACTED`].
 pub fn redact_command(args: &[String]) -> Vec<String> {
     let mut follows_flag = false;
+    let mut attached = AttachedSecrets::default();
     args.iter()
         .map(|arg| {
+            let attached_flag = attached.flag_of(arg);
             let shown = if follows_flag {
                 REDACTED.to_owned()
             } else if let Some((name, _)) = arg.split_once('=')
                 && (takes_secret(name) || is_sensitive_key(name.trim_start_matches('-')))
             {
                 format!("{name}={REDACTED}")
-            } else if let Some(flag) = attached_secret_flag(arg) {
+            } else if let Some(flag) = attached_flag {
                 format!("{flag}{REDACTED}")
             } else if looks_secret(arg) {
                 REDACTED.to_owned()
@@ -506,11 +535,13 @@ fn redact_value(key: Option<&str>, value: &Value) -> Value {
         ),
         Value::Array(items) => {
             let mut follows_flag = false;
+            let mut attached = AttachedSecrets::default();
             Value::Array(
                 items
                     .iter()
                     .map(|item| {
-                        let recorded = if follows_flag {
+                        let attached_flag = item.as_str().and_then(|text| attached.flag_of(text));
+                        let recorded = if follows_flag || attached_flag.is_some() {
                             size_of(item)
                         } else {
                             redact_value(None, item)
@@ -607,17 +638,48 @@ fn passes_a_secret_flag(text: &str) -> bool {
 
 /// A command line in one string with a secret written against its short flag: `mysql -phunter2`.
 fn attaches_a_secret_flag(text: &str) -> bool {
+    let mut attached = AttachedSecrets::default();
     text.split_whitespace()
         .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'')))
-        .any(|word| attached_secret_flag(word).is_some())
+        .any(|word| attached.flag_of(word).is_some())
 }
 
-/// The flag of an argument that is a short flag taking a secret with the value in the same word,
-/// as `mysql -phunter2` and `curl -ume:hunter2` take one: `-p` and `-u`.
-fn attached_secret_flag(arg: &str) -> Option<&str> {
-    let flag = arg.get(..2)?;
-    let name = flag.strip_prefix('-')?;
-    (arg.len() > flag.len() && SECRET_FLAGS.contains(&name)).then_some(flag)
+/// The words of one command line read in turn, for secrets written against a short flag by the
+/// programs in [`ATTACHED_SECRET_FLAGS`], wherever they stand in it (`sudo mysql -phunter2`).
+#[derive(Default)]
+struct AttachedSecrets {
+    /// The flags of the programs named so far.
+    flags: Vec<char>,
+}
+
+impl AttachedSecrets {
+    /// The flag `word` writes a secret against, such as `-p` in `-phunter2` after `mysql`.
+    fn flag_of<'a>(&mut self, word: &'a str) -> Option<&'a str> {
+        if matches!(word, "|" | "||" | "&&" | ";" | "&") {
+            self.flags.clear();
+            return None;
+        }
+        if let Some(flag) = attached_secret_flag_of(word) {
+            self.flags.push(flag);
+            return None;
+        }
+        let mut chars = word.strip_prefix('-')?.chars();
+        let name = chars.next()?;
+        let value = chars.as_str();
+        // `-uroot` names only a user; `-ume:hunter2` gives the password with it.
+        (self.flags.contains(&name) && !value.is_empty() && (name != 'u' || value.contains(':')))
+            .then(|| &word[..2])
+    }
+}
+
+/// The flag the program `word` names takes a secret against, as `-p` for `/usr/bin/mysql`.
+fn attached_secret_flag_of(word: &str) -> Option<char> {
+    let name = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    ATTACHED_SECRET_FLAGS
+        .iter()
+        .find(|(program, _)| *program == name)
+        .map(|(_, flag)| *flag)
 }
 
 /// `scheme://user:password@host`, or a token as the user: `https://ghp_…@github.com`.
@@ -785,33 +847,82 @@ mod tests {
         assert_eq!(kept, json!(["ls", "-l", "/home/me"]));
     }
 
+    fn words(line: &[&str]) -> Vec<String> {
+        line.iter().map(|word| (*word).to_owned()).collect()
+    }
+
     #[test]
     fn a_secret_written_against_its_short_flag_is_redacted() {
         // `mysql -phunter2` and `curl -ume:hunter2` give the value in the same word as the flag.
         let argv = json!(["mysqldump", "-uroot", "-phunter2", "db"]);
         let kept = recorded(argv.clone());
-        assert!(is_redacted(&kept[1]), "{kept}");
         assert!(is_redacted(&kept[2]), "{kept}");
         assert_eq!(kept[0], argv[0]);
+        assert_eq!(kept[1], argv[1]);
         assert_eq!(kept[3], argv[3]);
+        let kept = recorded(json!(["curl", "-ume:hunter2", "https://example.com"]));
+        assert!(is_redacted(&kept[1]), "{kept}");
         for line in [
             "mysqldump -uroot -phunter2 db",
             "sshpass -phunter2 ssh tower",
             "curl -ume:hunter2 https://example.com",
             "mysql '-phunter2'",
+            "/usr/bin/mysql -phunter2",
+            "sudo mariadb -phunter2",
+            "7z x -phunter2 backup.7z",
+            r"C:\Tools\7z.exe x -phunter2 backup.7z",
+            "sh -c 'mysql -phunter2 db'",
         ] {
             assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
         }
-        let words: Vec<String> = ["mysql", "-uroot", "-phunter2", "-h", "db", "-la"]
-            .iter()
-            .map(|word| (*word).to_owned())
-            .collect();
         assert_eq!(
-            redact_command(&words),
-            ["mysql", "-u[redacted]", "-p[redacted]", "-h", "db", "-la"]
+            redact_command(&words(&["mysql", "-uroot", "-phunter2", "-h", "db", "-la"])),
+            ["mysql", "-uroot", "-p[redacted]", "-h", "db", "-la"]
         );
-        for plain in ["ls -la /home/me", "-l", "--pretty", "-Phunter", "x-ploit"] {
-            assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
+        assert_eq!(
+            redact_command(&words(&["curl", "-ume:hunter2", "https://example.com"])),
+            ["curl", "-u[redacted]", "https://example.com"]
+        );
+        assert_eq!(
+            redact_command(&words(&["sh", "-c", "mysql -phunter2 db"])),
+            ["sh", "-c", REDACTED]
+        );
+    }
+
+    #[test]
+    fn short_flags_of_programs_that_take_no_secret_that_way_are_kept() {
+        // Most programs use `-p` and `-u` for ports, paths, processes and much else.
+        for line in [
+            "find . -path '*.rs' -print0",
+            "find . -perm 644",
+            "find . -name target -prune",
+            "ffmpeg -i in.mkv -pix_fmt yuv420p -preset fast -profile:v high out.mp4",
+            "ffmpeg -protocol_whitelist file -use_absolute_path 1 -i list.txt",
+            "gcc -pthread -pipe -pedantic main.c",
+            "go test -parallel 4 ./...",
+            "git status -uno",
+            "diff -urN a b",
+            "diff -u3 a b",
+            "patch -p1",
+            "mkdir -pv /home/me/a",
+            "cp -pr a b",
+            "docker run -p8080:80 nginx",
+            "ssh -p2222 tower",
+            "ps -p1234",
+            "mysql -uroot db",
+            "curl -uroot https://example.com",
+            "mysql -e 'select 1' | patch -p1",
+            "Cannot run patch -p1: not found.",
+            "find: unknown predicate `-print0'",
+            "ls -la /home/me",
+            "-Phunter",
+            "x-ploit",
+        ] {
+            assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
+            assert_eq!(redact_message(line), json!(line), "{line:?}");
+            let argv: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(redact_command(&words(&argv)), argv, "{line:?}");
+            assert_eq!(recorded(json!(argv)), json!(argv), "{line:?}");
         }
     }
 
