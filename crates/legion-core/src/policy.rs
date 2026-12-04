@@ -1875,7 +1875,8 @@ fn push_program_secrets(
 ) {
     let resolve_any =
         |path: &Path| resolve_keeping_last(path).unwrap_or_else(|_| raw_fallback_resolved(path));
-    let mut spelt = program.to_path_buf();
+    // Without `\\?\`, as other paths are spelt, so its places read from `~` (see `where_link_leads`).
+    let mut spelt = dunce::simplified(program).to_path_buf();
     for _ in 0..PROGRAM_LINK_HOPS {
         // Walked part by part up to the first link, `walked` holds no link, so `..` is its parent.
         let mut walked = PathBuf::new();
@@ -1924,15 +1925,24 @@ fn push_program_secrets(
         let Ok(target) = read_link(&walked) else {
             return;
         };
-        let target = walked
-            .parent()
-            .map_or(target.clone(), |dir| dir.join(&target));
-        spelt = if rest.as_os_str().is_empty() {
-            target
-        } else {
-            target.join(rest)
-        };
+        spelt = where_link_leads(&walked, &target, rest);
     }
+}
+
+/// Where the link at `link`, which reads `target`, leads, with `rest` (the parts of the path after
+/// the link) after it. A relative target is read from the link's directory. Both are taken without
+/// Windows' `\\?\` prefix where they can be: after it `/` is part of a name, not a separator, so a
+/// relative hop such as `../current/legion.exe` joined to such a path would lead nowhere.
+fn where_link_leads(link: &Path, target: &Path, rest: &Path) -> PathBuf {
+    let target = dunce::simplified(target);
+    let mut leads_to = match link.parent() {
+        Some(dir) => dunce::simplified(dir).join(target),
+        None => target.to_path_buf(),
+    };
+    if !rest.as_os_str().is_empty() {
+        leads_to.push(rest);
+    }
+    leads_to
 }
 
 /// A path as a secret location's label shows it: from `~` when it lies there, as the built-in
@@ -4658,6 +4668,100 @@ role = "wide"
             let raw: Vec<_> = places.iter().map(|place| place.raw_path.clone()).collect();
             assert_eq!(raw, [kept], "{}", program.display());
         }
+    }
+
+    #[test]
+    fn a_link_leads_on_from_its_own_directory() {
+        // A relative target is read from the link's directory, leaving `..` for the walk; an
+        // absolute one stands alone; the parts after a linked directory follow its target.
+        let cases = [
+            (
+                "/home/me/.local/bin/legion",
+                "../../opt/legion/legion",
+                "",
+                "/home/me/.local/bin/../../opt/legion/legion",
+            ),
+            (
+                "/home/me/.local/bin/legion",
+                "/home/me/opt/legion/legion",
+                "",
+                "/home/me/opt/legion/legion",
+            ),
+            (
+                "/home/me/tools/bin",
+                "../dotfiles/bin",
+                "legion",
+                "/home/me/tools/../dotfiles/bin/legion",
+            ),
+            (
+                "/home/me/opt/current",
+                "/home/me/releases/v1",
+                "bin/legion",
+                "/home/me/releases/v1/bin/legion",
+            ),
+        ];
+        for (link, target, rest, leads_to) in cases {
+            assert_eq!(
+                where_link_leads(Path::new(link), Path::new(target), Path::new(rest)),
+                Path::new(leads_to),
+                "{link} -> {target}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_leads_on_from_a_verbatim_path_as_from_any_other() {
+        // After `\\?\`, `/` is part of a name, so a hop written with `/` would lead nowhere.
+        let cases = [
+            (
+                r"\\?\C:\Users\me\bin\legion.exe",
+                "../scoop/apps/legion/current/legion.exe",
+                "",
+                r"C:\Users\me\bin\..\scoop\apps\legion\current\legion.exe",
+            ),
+            (
+                r"C:\Users\me\scoop\apps\legion\current",
+                r"\\?\C:\Users\me\scoop\apps\legion\1.2.3",
+                "legion.exe",
+                r"C:\Users\me\scoop\apps\legion\1.2.3\legion.exe",
+            ),
+        ];
+        for (link, target, rest, leads_to) in cases {
+            assert_eq!(
+                where_link_leads(Path::new(link), Path::new(target), Path::new(rest)),
+                Path::new(leads_to),
+                "{link} -> {target}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_program_path_is_kept_as_it_is_spelt_elsewhere() {
+        // A program started through a canonical path records it with `\\?\`; the places it keeps
+        // are still spelt, and labelled from `~`, as every other path is.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(dir.path()).unwrap().join("home");
+        let app = home.join("scoop").join("apps").join("legion");
+        std::fs::create_dir_all(app.join("1.2.3")).unwrap();
+        std::fs::write(app.join("1.2.3").join("legion.exe"), "program").unwrap();
+        junction(&app.join("1.2.3"), &app.join("current"));
+        let program = std::fs::canonicalize(&app)
+            .unwrap()
+            .join("current")
+            .join("legion.exe");
+        assert!(
+            program.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            program.display()
+        );
+        let mut places = Vec::new();
+        push_program_secrets(&mut places, &program, Some(&home), None, |link| {
+            std::fs::read_link(link)
+        });
+        assert_eq!(places[0].raw_path, app.join("current"));
+        assert_eq!(places[0].label, "~/scoop/apps/legion/current");
     }
 
     #[test]
