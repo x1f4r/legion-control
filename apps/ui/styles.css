@@ -1295,6 +1295,51 @@ button.row:active {
   border-top: 0;
 }
 
+/* Show in folder at the end of a finished download's row: the glyph's right edge lines up with the
+   row's content edge, quiet until the row is hovered or the button has focus. */
+.swipe-row > .row:has(+ .transfer-reveal) {
+  padding-right: 4px;
+}
+
+.swipe-row > .transfer-reveal {
+  flex: none;
+  align-self: center;
+  margin-right: calc(var(--row-px) - (var(--tap) - 22px) / 2);
+  color: var(--dim);
+}
+
+/* The list clips anything outside it, so the ring sits inside the button, on the 40px press circle. */
+.swipe-row > .transfer-reveal:focus-visible {
+  outline-offset: -5px;
+}
+
+/* Swiped open, the row's Show in folder action stands in for the button, so it is never shown
+   twice, and the row keeps the padding every other swiped row has. */
+.swipe-row:has(> .swipe-actions) > .transfer-reveal {
+  display: none;
+}
+
+.swipe-row:has(> .swipe-actions) > .row:has(+ .transfer-reveal) {
+  padding-right: var(--row-px);
+}
+
+@media (hover: hover) {
+  .swipe-row > .transfer-reveal {
+    color: var(--faint);
+    transition: color 120ms ease;
+  }
+
+  .swipe-row:hover > .transfer-reveal,
+  .swipe-row > .transfer-reveal:focus-visible {
+    color: var(--text);
+  }
+
+  .swipe-row > .transfer-reveal:hover::before {
+    opacity: 0.6;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
 .swipe-actions {
   flex: none;
   display: flex;
@@ -2719,7 +2764,7 @@ button.row:active {
   transition: transform 120ms ease, background-color 120ms ease, color 120ms ease;
 }
 
-.bar4 button:active:not([disabled]) {
+.bar4 button:active:not([disabled]):not([aria-busy='true']) {
   transform: scale(0.97);
   background-color: var(--press-surface);
   transition-duration: 0ms;
@@ -2750,6 +2795,25 @@ button.row:active {
 .bar4 button[disabled] {
   opacity: 0.45;
   cursor: default;
+}
+
+.bar4 button[aria-busy='true'] {
+  cursor: progress;
+}
+
+/* Two labels in one cell: the hidden one keeps the button's size while the other shows, so a
+   label change ("Open in…" to "Opening…") never moves anything. */
+.busy-label {
+  display: inline-grid;
+}
+
+.busy-label > span {
+  grid-area: 1 / 1;
+  text-align: center;
+}
+
+.busy-label > .off {
+  visibility: hidden;
 }
 
 /* Kind filters above the search box: they scroll sideways and never wrap. */
@@ -4330,7 +4394,7 @@ button.row:active {
   color: #fff;
 }
 
-.viewer-bar .bar4 button:active:not([disabled]) {
+.viewer-bar .bar4 button:active:not([disabled]):not([aria-busy='true']) {
   background-color: rgb(255 255 255 / 0.16);
 }
 

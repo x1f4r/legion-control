@@ -1218,7 +1218,6 @@ function App() {
             n.isLocalComputer ||
             n.nodeNamePending ||
             n.via === LOCAL_PIPE_CONNECTION ||
-            isLocalConnectionName(n.node) ||
             isPendingLocalName(n.node);
           const nodeName = isLocalEntry ? realName : n.node;
           if (!nodeName) continue;
@@ -2226,6 +2225,25 @@ function App() {
       },
     }),
     [],
+  );
+
+  const handleShowDeviceTransferInFolder = useCallback(
+    async (transfer) => {
+      if (!transfer || typeof link.showTransferInFolder !== 'function') return;
+      try {
+        await link.showTransferInFolder(transfer.id);
+      } catch (err) {
+        showToast(
+          err?.code === 'not_found'
+            ? `No longer on this ${deviceNoun}.`
+            : plainErrorMessage(err, "Couldn't show this download in its folder.", {
+                technical: Boolean(settingsRef.current?.technical),
+                deviceNoun,
+              }),
+        );
+      }
+    },
+    [link, showToast, deviceNoun],
   );
 
   const handleOpenDeviceTransfer = useCallback(
@@ -3273,6 +3291,11 @@ function App() {
                               transferStartSeq=${transferStartSeq}
                               onRegisterRefresh=${registerScreenRefresh}
                               onOpenTransfer=${handleOpenDeviceTransfer}
+                              onShowTransferInFolder=${
+                                typeof link?.showTransferInFolder === 'function'
+                                  ? handleShowDeviceTransferInFolder
+                                  : null
+                              }
                               onRefreshFleet=${() => refreshFleet(nodeInfo)}
                             />
                           `

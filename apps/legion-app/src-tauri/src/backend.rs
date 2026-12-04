@@ -128,6 +128,13 @@ impl AppError {
         self
     }
 
+    /// Names the machine the error is about.
+    #[must_use]
+    pub fn with_machine(mut self, machine: impl Into<String>) -> Self {
+        self.machine = Some(machine.into());
+        self
+    }
+
     /// Standard error returned when an operation requires a paired node.
     pub fn not_paired() -> Self {
         Self::new(
@@ -362,6 +369,11 @@ pub struct NodeLink {
     /// Pending host-key change warning requiring explicit user acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_changed: Option<IdentityChangedInfo>,
+    /// True in the desktop app for a stored machine named `local`, the name this computer's own
+    /// connection needs. While it is stored, this computer is not available, so the interface
+    /// asks to forget it. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reserved_name: bool,
 }
 
 /// One paired introducer's description inside a [`DisagreementView`].
@@ -510,6 +522,24 @@ pub struct ContentTarget {
     /// Populated only when this target resolves to a direct learned entry (never for directly
     /// paired entries, local pipes, or unlearned relayed-only fleet machines).
     pub learned_identity: Option<LearnedDirectIdentity>,
+    /// True only when the backend resolved this target to the app's own local node, started from
+    /// the `legion` program it found on this computer. Names never set it: a paired or learned
+    /// machine stays false whatever it is called.
+    pub local_pipe: bool,
+}
+
+/// Link node name of the desktop app's own local node, reached over its local pipe.
+pub const LOCAL_PIPE_NODE: &str = "local";
+
+impl ContentTarget {
+    /// True only when this target is the app's own local node reached over the local pipe: the one
+    /// case where the node's filesystem is this device's filesystem. A machine paired over ssh
+    /// stays false even when it happens to be this computer, or is named `local`, because the app
+    /// has no proof that it shares this filesystem, and guessing wrong would open an unrelated
+    /// local file.
+    pub fn is_local_pipe(&self) -> bool {
+        cfg!(not(any(target_os = "android", target_os = "ios"))) && self.local_pipe
+    }
 }
 
 /// Snapshot returned by the `state` command.
@@ -942,6 +972,7 @@ mod tests {
                 route: "direct".to_owned(),
                 route_via: None,
                 identity_changed: None,
+                reserved_name: false,
             }],
             needs: None,
             repair: None,

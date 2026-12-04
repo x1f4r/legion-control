@@ -376,6 +376,18 @@ export function createMockFilesState({
   const isSlowContent = flags.has('slow-content');
   const isFormats = flags.has('formats');
   const isNoHandler = flags.has('no-handler');
+  // `local=<machine>` names the machine that is this computer (the desktop app's own node);
+  // `local-open=<outcome>` picks how opening a file there in place ends: ok (default),
+  // no_handler, failed, not_found or denied. Tests can change both at runtime through
+  // `window.__LEGION_MOCK__.setLocalMachine` and `setLocalOpenOutcome`.
+  let localMachine = null;
+  let localOpenOutcome = 'ok';
+  for (const f of flags) {
+    if (f.startsWith('local=')) localMachine = f.slice('local='.length) || null;
+    else if (f.startsWith('local-open=')) localOpenOutcome = f.slice('local-open='.length) || 'ok';
+  }
+  const isLocalMachineName = (name) =>
+    Boolean(localMachine) && typeof name === 'string' && name.trim() === localMachine;
   const isLongNames = flags.has('longnames');
   const isLongList = flags.has('longlist');
   const LONG_MACHINE_NAME = 'studio-rendering-workstation-north-01';
@@ -1365,6 +1377,7 @@ export function createMockFilesState({
       finished: isoAgo(3596),
       hash: 'blake3:88f12c09aa7b34e2c51d0e899a441f2c',
       canOpen: true,
+      canShowInFolder: true,
     },
     {
       id: 'dt-failed-1',
@@ -2242,6 +2255,57 @@ export function createMockFilesState({
     }
   }
 
+  function recordMockCall(key, call) {
+    if (typeof window === 'undefined') return;
+    if (!Array.isArray(window[key])) window[key] = [];
+    window[key].push(call);
+  }
+
+  // What the desktop app answers when a file on this computer cannot be opened in place.
+  function localOpenError(outcome, machine) {
+    switch (outcome) {
+      case 'no_handler':
+        return {
+          code: 'unsupported',
+          message: 'No app on this computer can open this file.',
+          hint: 'Show the file in its folder to choose an app yourself.',
+          machine,
+          details: { reason: 'no_handler' },
+        };
+      case 'failed':
+        return {
+          code: 'failed',
+          message: "This computer couldn't start an app for this file.",
+          hint: 'Try again, or show the file in its folder and open it from there.',
+          machine,
+          details: {
+            reason: 'launch_failed',
+            launcher: 'xdg-open',
+            exit_code: 3,
+            detail: 'xdg-open exited with status 3: no method available for opening the file',
+          },
+        };
+      case 'not_found':
+        return {
+          code: 'not_found',
+          message: 'This file is no longer there.',
+          hint: 'It may have been moved or deleted.',
+          machine,
+          details: null,
+        };
+      case 'denied':
+        return {
+          code: 'denied',
+          message: 'You do not have permission to open this file.',
+          hint: "Check the file's permissions, or ask whoever owns it.",
+          machine,
+          details: null,
+        };
+      default:
+        return null;
+    }
+  }
+
   // Optional link methods (omitted completely when `?mock=old`).
   const optionalLinkMethods = isOld
     ? {}
@@ -2523,18 +2587,70 @@ export function createMockFilesState({
           return wasFresh;
         },
 
+        isLocalMachine(name) {
+          return isLocalMachineName(name);
+        },
+
+        // Shows a file or folder on this computer in the file manager (desktop app only).
+        async revealLocalFile({ machine, path } = {}) {
+          const target = machine || activeNodeRef();
+          const norm = normalizePath(path);
+          if (!isLocalMachineName(target)) {
+            throw {
+              code: 'unsupported',
+              message: `${target} is not this computer, so its files have no folder here.`,
+              hint: 'Download the file first, then show it in its folder from Activity.',
+              machine: target,
+            };
+          }
+          if (!findEntryOnMachine(target, norm)) {
+            throw localOpenError('not_found', target);
+          }
+          recordMockCall('__LEGION_MOCK_REVEAL_CALLS__', { machine: target, path: norm });
+          return { ok: true };
+        },
+
+        async showTransferInFolder(id) {
+          const item = deviceTransfers.find((t) => t.id === id);
+          if (!item || item.state !== 'done') {
+            throw { code: 'invalid_state', message: 'This download is not finished yet.', hint: null, machine: null };
+          }
+          recordMockCall('__LEGION_MOCK_SHOW_IN_FOLDER_CALLS__', { id });
+          // Tests set this to a list of ids whose downloaded file was since moved or deleted.
+          const gone = typeof window !== 'undefined' ? window.__LEGION_MOCK_GONE_DOWNLOADS__ : null;
+          if (Array.isArray(gone) && gone.includes(id)) {
+            throw { code: 'not_found', message: 'The downloaded file is no longer there.', hint: null, machine: null };
+          }
+          return { ok: true };
+        },
+
         async openExternally({ machine, path, name, size, mime }) {
           const target = machine || activeNodeRef();
           const norm = normalizePath(path);
           const entry = findEntryOnMachine(target, norm);
           const fileName = name || baseFileName(norm);
+          const local = isLocalMachineName(target);
           if (!canOpenExternally(fileName)) {
-            throw {
-              code: 'denied',
-              message: 'Legion refuses to open this file type directly.',
-              hint: 'Download it first if you want to inspect it.',
-              machine: target,
-            };
+            throw local
+              ? {
+                  code: 'denied',
+                  message: 'Legion does not open executable or installer files directly.',
+                  hint: 'Show the file in its folder if you trust it and want to inspect or run it yourself.',
+                  machine: target,
+                }
+              : {
+                  code: 'denied',
+                  message: 'Legion refuses to open this file type directly.',
+                  hint: 'Download it first if you want to inspect it.',
+                  machine: target,
+                };
+          }
+          if (local) {
+            // A file on this computer opens where it is: no copy, no transfer, no Activity row.
+            recordMockCall('__LEGION_MOCK_OPEN_IN_PLACE_CALLS__', { machine: target, path: norm });
+            const err = localOpenError(entry ? localOpenOutcome : 'not_found', target);
+            if (err) throw err;
+            return { ok: true, openedImmediately: true, inPlace: true };
           }
           const active = deviceTransfers.find(
             (t) =>
@@ -2646,6 +2762,12 @@ export function createMockFilesState({
 
   if (typeof window !== 'undefined') {
     window.__LEGION_MOCK__ = {
+      setLocalMachine(name) {
+        localMachine = typeof name === 'string' && name.trim() ? name.trim() : null;
+      },
+      setLocalOpenOutcome(outcome) {
+        localOpenOutcome = outcome || 'ok';
+      },
       addExternalFile(machineName, dirPath, name, opts = {}) {
         const normDir = normalizePath(dirPath || '~');
         const list = trees[machineName]?.get(normDir);

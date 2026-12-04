@@ -22,6 +22,9 @@ import {
   isExtensionlessName,
   mimeFromName,
   plainCategoryLabel,
+  revealLabel,
+  viewerElsewhereSentence,
+  viewerFailedOpenSentence,
   viewerModeFromName,
 } from '../lib/files.js';
 import { readTextWrapPreference, writeTextWrapPreference } from '../lib/files-store.js';
@@ -154,6 +157,21 @@ function makeIdleOpenState(key) {
   };
 }
 
+// The shortest time "Opening…" stays on the button, so an open that returns at once never
+// flickers the label.
+const MIN_OPENING_LABEL_MS = 400;
+
+// Swaps a button's label without changing its size: both labels share one grid cell and the
+// hidden one keeps its space, so nothing around the button moves.
+function BusyLabel({ busy, idle, active }) {
+  return html`
+    <span class="busy-label">
+      <span class=${busy ? 'off' : ''}>${idle}</span>
+      <span class=${busy ? '' : 'off'}>${active}</span>
+    </span>
+  `;
+}
+
 export function FilesViewer({
   machine,
   path,
@@ -192,6 +210,20 @@ export function FilesViewer({
   const fileKey = `${machine || ''}\0${path || ''}`;
   const hasContentUrl = Boolean(caps?.hasContentUrl);
   const allowExternalOpen = Boolean(caps?.hasOpenExternally && canOpenExternally(effectiveEntry));
+  // A file on this computer (desktop app) opens where it is, is never downloaded, and can be
+  // shown in its folder.
+  const isLocalFile = link?.isLocalMachine?.(machine) === true;
+  const canReveal = isLocalFile && Boolean(caps?.hasReveal);
+  // Cards suggest downloading only when the file can be downloaded.
+  const openElsewhereSentence = caps?.hasDownload
+    ? 'Open it in another app that can, or download it first.'
+    : 'Open it in another app that can.';
+  const getItSentence = viewerElsewhereSentence({
+    hasDownload: Boolean(caps?.hasDownload),
+    canReveal,
+    deviceNoun,
+    machine,
+  });
 
   const [chromeHidden, setChromeHidden] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -304,6 +336,9 @@ export function FilesViewer({
   mediaStateRef.current = activeMedia;
   const openStateRef = useRef(activeOpen);
   openStateRef.current = activeOpen;
+  // The file key of an in-place open still waiting for the other app, so a second press made
+  // before the "Opening…" label renders is ignored too.
+  const openingInPlaceKeyRef = useRef(null);
   const playbackRef = useRef({ key: fileKey, time: 0, wantPlay: false });
   const pendingResumeRef = useRef(null);
   const recoveryRef = useRef({ key: fileKey, lastAttemptAt: 0, inFlight: false });
@@ -724,10 +759,21 @@ export function FilesViewer({
   async function handleOpenExternally() {
     if (!allowExternalOpen) return;
     const targetKey = fileKey;
+    // A file on this computer opens in place: the button reads "Opening…" and no progress shows.
+    const inPlace = isLocalFile;
+    if (inPlace) {
+      if (openingInPlaceKeyRef.current === targetKey) return;
+      openingInPlaceKeyRef.current = targetKey;
+    }
+    const startedAt = Date.now();
+    const holdOpeningLabel = async () => {
+      const wait = MIN_OPENING_LABEL_MS - (Date.now() - startedAt);
+      if (inPlace && wait > 0) await new Promise((resolve) => window.setTimeout(resolve, wait));
+    };
     setViewerNotice(null);
     setOpenState({
       key: targetKey,
-      status: 'starting',
+      status: inPlace ? 'opening' : 'starting',
       transferId: null,
       bytesDone: 0,
       bytesTotal: effectiveEntry.size || 0,
@@ -766,6 +812,7 @@ export function FilesViewer({
       }
 
       const res = await invokeOpen();
+      await holdOpeningLabel();
       if (activeFileKeyRef.current !== targetKey) return;
 
       if (res?.openedImmediately) {
@@ -799,6 +846,7 @@ export function FilesViewer({
       // Simple mock/caller that resolved without a queued transfer id.
       setOpenState(makeIdleOpenState(targetKey));
     } catch (err) {
+      await holdOpeningLabel();
       if (activeFileKeyRef.current !== targetKey) return;
       const errObj =
         err && typeof err === 'object' && typeof err.message === 'string'
@@ -824,6 +872,8 @@ export function FilesViewer({
         pausedReason: null,
         error: errObj,
       });
+    } finally {
+      if (inPlace && openingInPlaceKeyRef.current === targetKey) openingInPlaceKeyRef.current = null;
     }
   }
 
@@ -877,6 +927,21 @@ export function FilesViewer({
           );
         }
       });
+    }
+  }
+
+  async function handleReveal() {
+    if (!canReveal || typeof link?.revealLocalFile !== 'function') return;
+    const targetKey = fileKey;
+    try {
+      await link.revealLocalFile({ machine, path });
+    } catch (err) {
+      if (activeFileKeyRef.current === targetKey) {
+        showViewerNotice(
+          plainErrorMessage(err, "Couldn't show this file in its folder.", { technical, deviceNoun }),
+          'error',
+        );
+      }
     }
   }
 
@@ -2188,6 +2253,8 @@ export function FilesViewer({
         : null;
       const noHandler = !sealCard && isNoHandler(err);
       const isDenied = err.code === 'denied';
+      // A file on this computer that is gone: say so and offer only Back.
+      const isGone = isLocalFile && err.code === 'not_found';
       const errHeading = sealCard
         ? sealCard.heading
         : noHandler
@@ -2195,17 +2262,26 @@ export function FilesViewer({
           : "Couldn't open in another app";
       const defaultErrBody = noHandler
         ? `No app on this ${deviceNoun} handles this file type.`
-        : 'Try again, or download the file instead.';
+        : viewerFailedOpenSentence({ hasDownload: Boolean(caps?.hasDownload), canReveal });
+      const showReveal = canReveal && !isGone;
+      // A file on this computer has nothing to download; its folder is the way forward.
       const errBody = sealCard
         ? sealCard.body
-        : plainErrorMessage(err, defaultErrBody, { technical, deviceNoun });
+        : noHandler && showReveal
+          ? `${revealLabel()} to choose an app yourself.`
+          : plainErrorMessage(err, defaultErrBody, { technical, deviceNoun });
       const techMeta = technical
-        ? [err.hint, err.code ? `code: ${err.code}` : '', err.reason ? `reason: ${err.reason}` : '']
+        ? [
+            err.hint,
+            err.code ? `code: ${err.code}` : '',
+            err.reason ? `reason: ${err.reason}` : '',
+            err.details?.detail || '',
+          ]
             .filter(Boolean)
             .join(' · ')
         : '';
       const showDownload = Boolean(caps?.hasDownload);
-      const showTryAgain = allowExternalOpen && !noHandler && !isDenied;
+      const showTryAgain = allowExternalOpen && !noHandler && !isDenied && !isGone;
       return html`
         <div class="said">
           <div class="viewer-said-icon" aria-hidden="true">
@@ -2233,6 +2309,17 @@ export function FilesViewer({
                   </button>
                 `
               : null}
+            ${showReveal
+              ? html`
+                  <button
+                    type="button"
+                    class=${showTryAgain ? 'btn' : 'btn primary'}
+                    onClick=${handleReveal}
+                  >
+                    ${revealLabel()}
+                  </button>
+                `
+              : null}
             <button
               type="button"
               class="btn"
@@ -2247,6 +2334,8 @@ export function FilesViewer({
 
     const showExternal = !hideActions && !showRetry && allowExternalOpen;
     const showDownload = !hideActions && Boolean(caps?.hasDownload);
+    const showReveal = !hideActions && canReveal;
+    const opening = activeOpen.status === 'opening';
     return html`
       <div class="said">
         <div class="viewer-said-icon" aria-hidden="true">
@@ -2255,7 +2344,7 @@ export function FilesViewer({
         <strong>${heading}</strong>
         <span>${body}</span>
         ${hint ? html`<span class="viewer-open-hint">${hint}</span>` : null}
-        ${showRetry || showExternal || showDownload
+        ${showRetry || showExternal || showDownload || showReveal
           ? html`
               <div class="viewer-said-actions">
                 ${showRetry
@@ -2267,8 +2356,13 @@ export function FilesViewer({
                   : null}
                 ${showExternal
                   ? html`
-                      <button type="button" class="btn primary" onClick=${handleOpenExternally}>
-                        Open in another app
+                      <button
+                        type="button"
+                        class="btn primary"
+                        aria-busy=${opening ? 'true' : null}
+                        onClick=${handleOpenExternally}
+                      >
+                        <${BusyLabel} busy=${opening} idle="Open in another app" active="Opening…" />
                       </button>
                     `
                   : null}
@@ -2280,6 +2374,17 @@ export function FilesViewer({
                         onClick=${handleDownloadClick}
                       >
                         Download to this ${deviceNoun}
+                      </button>
+                    `
+                  : null}
+                ${showReveal
+                  ? html`
+                      <button
+                        type="button"
+                        class=${showRetry || showExternal ? 'btn' : 'btn primary'}
+                        onClick=${handleReveal}
+                      >
+                        ${revealLabel()}
                       </button>
                     `
                   : null}
@@ -2355,8 +2460,10 @@ export function FilesViewer({
       return renderFallbackCard(
         'This file is too large to open inline',
         allowExternalOpen
-          ? `Open it in another app, or download it to this ${deviceNoun}.`
-          : `Download it to this ${deviceNoun} to open it.`,
+          ? caps?.hasDownload
+            ? `Open it in another app, or download it to this ${deviceNoun}.`
+            : 'Open it in another app.'
+          : getItSentence,
         { hint: techHint },
       );
     }
@@ -2385,7 +2492,7 @@ export function FilesViewer({
         kindLabel === 'picture'
           ? `This version of Legion on ${machine} doesn't serve picture previews yet.`
           : allowExternalOpen
-            ? 'Open it in another app that can, or download it first.'
+            ? openElsewhereSentence
             : caps?.hasDownload
               ? `Download it to this ${deviceNoun} to play it.`
               : `${machine} needs a newer Legion to stream ${kindLabel} here.`;
@@ -2413,7 +2520,7 @@ export function FilesViewer({
         const msg =
           allowExternalOpen || caps?.hasDownload
             ? allowExternalOpen
-              ? 'Open it in another app that can, or download it first.'
+              ? openElsewhereSentence
               : `Download it to this ${deviceNoun} to view it.`
             : `This ${deviceNoun} can't show this kind of picture.`;
         return renderFallbackCard("Can't show this picture here", msg);
@@ -2447,9 +2554,7 @@ export function FilesViewer({
         const fmt = ext ? `${ext.toUpperCase()} ` : '';
         return renderFallbackCard(
           `This ${deviceNoun} can't play ${fmt}video directly`,
-          allowExternalOpen
-            ? 'Open it in another app that can, or download it first.'
-            : `Download it to this ${deviceNoun} to open it.`,
+          allowExternalOpen ? openElsewhereSentence : getItSentence,
         );
       }
       if (mediaError) {
@@ -2467,7 +2572,7 @@ export function FilesViewer({
           );
         }
         const body = allowExternalOpen
-          ? 'Open it in another app that can, or download it first.'
+          ? openElsewhereSentence
           : caps?.hasDownload
             ? `Download it to this ${deviceNoun} to play it.`
             : `This ${deviceNoun} can't play this video format.`;
@@ -2484,9 +2589,7 @@ export function FilesViewer({
         const fmt = ext ? `${ext.toUpperCase()} ` : '';
         return renderFallbackCard(
           `This ${deviceNoun} can't play ${fmt}audio directly`,
-          allowExternalOpen
-            ? 'Open it in another app that can, or download it first.'
-            : `Download it to this ${deviceNoun} to open it.`,
+          allowExternalOpen ? openElsewhereSentence : getItSentence,
         );
       }
       if (mediaError) {
@@ -2504,7 +2607,7 @@ export function FilesViewer({
           );
         }
         const body = allowExternalOpen
-          ? 'Open it in another app that can, or download it first.'
+          ? openElsewhereSentence
           : caps?.hasDownload
             ? `Download it to this ${deviceNoun} to play it.`
             : `This ${deviceNoun} can't play this audio format.`;
@@ -2533,7 +2636,9 @@ export function FilesViewer({
         return renderFallbackCard(
           "Can't show this file as text",
           allowExternalOpen
-            ? 'Open it in another app or download it first.'
+            ? caps?.hasDownload
+              ? 'Open it in another app or download it first.'
+              : 'Open it in another app.'
             : caps?.hasDownload
               ? `Download it to this ${deviceNoun} to inspect it.`
               : 'This file is not plain text.',
@@ -2651,6 +2756,7 @@ export function FilesViewer({
         ? sealRefusalFileCard(err, { machine, technical, deviceNoun })
         : null;
       const noHandler = !sealCard && isNoHandler(err);
+      const showReveal = canReveal && err.code !== 'not_found';
       const errMsg = sealCard
         ? sealCard.body
         : plainErrorMessage(
@@ -2661,7 +2767,12 @@ export function FilesViewer({
             { technical, deviceNoun },
           );
       const techMeta = technical
-        ? [err.hint, err.code ? `code: ${err.code}` : '', err.reason ? `reason: ${err.reason}` : '']
+        ? [
+            err.hint,
+            err.code ? `code: ${err.code}` : '',
+            err.reason ? `reason: ${err.reason}` : '',
+            err.details?.detail || '',
+          ]
             .filter(Boolean)
             .join(' · ')
         : '';
@@ -2681,6 +2792,17 @@ export function FilesViewer({
                       onClick=${handleDownloadClick}
                     >
                       Download
+                    </button>
+                  `
+                : null}
+              ${showReveal
+                ? html`
+                    <button
+                      type="button"
+                      class=${noHandler ? 'btn small primary' : 'btn small'}
+                      onClick=${handleReveal}
+                    >
+                      ${revealLabel()}
                     </button>
                   `
                 : null}
@@ -2722,6 +2844,7 @@ export function FilesViewer({
     .join(' ');
   const stageCls = isShowingText ? 'viewer-stage scrollable' : 'viewer-stage';
   const openBusy = activeOpen.status === 'starting' || activeOpen.status === 'downloading';
+  const openingInPlace = activeOpen.status === 'opening';
   const expectedKey = fileKey;
   const expectedUrl = mediaUrl;
   const openBanner = renderOpenBanner();
@@ -2874,8 +2997,14 @@ export function FilesViewer({
                     : null}
                   ${allowExternalOpen
                     ? html`
-                        <button type="button" disabled=${openBusy} onClick=${handleOpenExternally}>
-                          <${Icon} name="more" />Open in…
+                        <button
+                          type="button"
+                          disabled=${openBusy}
+                          aria-busy=${openingInPlace ? 'true' : null}
+                          onClick=${handleOpenExternally}
+                        >
+                          <${Icon} name="open-external" />
+                          <${BusyLabel} busy=${openingInPlace} idle="Open in…" active="Opening…" />
                         </button>
                       `
                     : null}
@@ -3005,7 +3134,7 @@ export function FilesViewer({
                       </button>
                     `
                   : null}
-                ${usingCustomPlayer && allowExternalOpen && !openBusy
+                ${usingCustomPlayer && allowExternalOpen && !openBusy && !openingInPlace
                   ? html`
                       <button
                         type="button"
@@ -3013,6 +3142,17 @@ export function FilesViewer({
                         onClick=${() => runOutsideFullscreen(() => handleOpenExternally())}
                       >
                         <span class="body"><span class="title">Open in another app</span></span>
+                      </button>
+                    `
+                  : null}
+                ${canReveal
+                  ? html`
+                      <button
+                        type="button"
+                        class="row"
+                        onClick=${() => runOutsideFullscreen(() => handleReveal())}
+                      >
+                        <span class="body"><span class="title">${revealLabel()}</span></span>
                       </button>
                     `
                   : null}

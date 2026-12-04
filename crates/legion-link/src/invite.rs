@@ -1255,6 +1255,20 @@ mod enrol_client {
                 )
                 .with_machine(&invite.node));
             }
+            // The entry is stored and routed under this name, so a reply naming another machine
+            // would take over that machine's place (or a name kept for something else).
+            if node != invite.node {
+                return Err(ErrorBody::new(
+                    ErrorCode::Failed,
+                    format!(
+                        "{} answered the enrolment as `{node}`, a different machine than the invite names.",
+                        invite.node
+                    ),
+                )
+                .with_hint("Make a new invite on the machine you want to pair, then pair again.")
+                .with_machine(&invite.node)
+                .with_details(json!({ "invite_node": invite.node, "answered_node": node })));
+            }
             return Ok(Enrolled {
                 node,
                 target,
@@ -1687,6 +1701,58 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::Failed);
         assert!(err.hint.is_some());
+    }
+
+    /// Review repro: a server answering an invite for one machine with another machine's name
+    /// (such as `local`) had that name stored and routed to it.
+    #[cfg(feature = "ssh")]
+    #[tokio::test]
+    async fn enrol_reply_naming_another_machine_is_refused() {
+        use std::time::Duration;
+
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio_util::sync::CancellationToken;
+
+        let invite = sample_invite();
+        let pub_line = format!("{SAMPLE_HOST_KEY} phone");
+        for answered in ["local", "pi", "Tower"] {
+            let (client, server) = tokio::io::duplex(4 * 1024);
+            let (client_r, client_w) = tokio::io::split(client);
+            let (server_r, mut server_w) = tokio::io::split(server);
+            let reply = json!({
+                "ok": true,
+                "node": answered,
+                "principal": "phone",
+                "role": "owner",
+                "device": "phone",
+            });
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(server_r).lines();
+                let _ = lines.next_line().await;
+                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+            });
+            let err = enrol_client::enrol_exchange(
+                client_r,
+                client_w,
+                None,
+                None,
+                &invite,
+                &pub_line,
+                "phone",
+                Duration::from_secs(5),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Failed, "{answered}");
+            assert_eq!(err.machine.as_deref(), Some("tower"));
+            assert_eq!(
+                err.details
+                    .as_ref()
+                    .map(|d| (&d["invite_node"], &d["answered_node"])),
+                Some((&json!("tower"), &json!(answered)))
+            );
+        }
     }
 
     #[test]

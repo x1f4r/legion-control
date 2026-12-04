@@ -280,6 +280,19 @@ test('a relay that is too old, or any relay failure, never reads as a missing ap
   assert.equal(isNoHandler({ code: 'failed', message: 'Copy failed.' }), false);
 });
 
+test('an unsupported open with another reason is a plain failure, not a missing app', () => {
+  // No launcher at all, a name Legion won't launch, or a name it keeps: each says something else.
+  for (const reason of ['no_opener', 'unsafe_name', 'reserved_name']) {
+    assert.equal(isNoHandler({ code: 'unsupported', reason }), false, reason);
+    assert.equal(isNoHandler({ code: 'unsupported', details: { reason } }), false, reason);
+  }
+  // A route claim without a reason still never reads as a missing app.
+  assert.equal(isNoHandler({ code: 'unsupported', details: { relay: 'studio' } }), false);
+  assert.equal(isNoHandler({ code: 'unsupported', details: { sent: false } }), false);
+  // The device's own word wins whatever the code.
+  assert.equal(isNoHandler({ code: 'failed', reason: 'no_handler' }), true);
+});
+
 /**
  * Runs `run` with `fetch` answering every request with `answer(url, init)`: a JSON `body`, or,
  * given `events` (`[event, data]` pairs), a `text/event-stream` of them.
