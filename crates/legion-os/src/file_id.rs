@@ -494,7 +494,8 @@ mod imp {
         loop {
             // SAFETY: `target.0` is a valid handle and `buf` is a writable UTF-16 buffer.
             #[allow(unsafe_code)]
-            let len = unsafe { GetFinalPathNameByHandleW(target.0, &mut buf, FILE_NAME_NORMALIZED) };
+            let len =
+                unsafe { GetFinalPathNameByHandleW(target.0, &mut buf, FILE_NAME_NORMALIZED) };
             if len == 0 {
                 return None;
             }

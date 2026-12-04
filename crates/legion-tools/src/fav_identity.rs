@@ -248,12 +248,7 @@ fn capture_identity(
 }
 
 /// Records or refreshes the sidecar entry for one favourite on this node (`fav.add` / `fav.set`).
-pub fn record_entry_blocking(
-    paths: &Paths,
-    id: &str,
-    record: &FavoriteRecord,
-    local_path: &Path,
-) {
+pub fn record_entry_blocking(paths: &Paths, id: &str, record: &FavoriteRecord, local_path: &Path) {
     let Some(captured) = capture_identity(&record.path, record.kind, local_path) else {
         return;
     };
@@ -680,14 +675,9 @@ fn resolve_missing_favorite(
             }
             if found_parent.is_none() && !state.exhausted() {
                 let mut p_state = SearchState::new(budget, pass_deadline);
-                if let Some(Ok(p)) = scan_dir_for_identity(
-                    gp,
-                    p_idx,
-                    p_bt,
-                    FavoriteKind::Dir,
-                    None,
-                    &mut p_state,
-                ) {
+                if let Some(Ok(p)) =
+                    scan_dir_for_identity(gp, p_idx, p_bt, FavoriteKind::Dir, None, &mut p_state)
+                {
                     found_parent = Some(p);
                 } else if let Some(ggp) = gp.parent() {
                     for gp_sib in collect_direct_subdirs(ggp, Some(gp), None, &mut p_state) {
@@ -982,11 +972,8 @@ pub fn refresh_blocking_with_budget(
             }
         } else {
             // No followable identity recorded: mark missing in sidecar.
-            let needs_update = sidecar
-                .entries
-                .get(&id)
-                .and_then(|s| s.gone.as_deref())
-                != Some("missing");
+            let needs_update =
+                sidecar.entries.get(&id).and_then(|s| s.gone.as_deref()) != Some("missing");
             if needs_update {
                 let entry = sidecar.entries.entry(id.clone()).or_insert(StoredIdentity {
                     path: rec.path.clone(),
@@ -1008,7 +995,9 @@ pub fn refresh_blocking_with_budget(
 
     // Prune sidecar entries whose favourite is no longer live on this node.
     let before_len = sidecar.entries.len();
-    sidecar.entries.retain(|id, _| current_live_ids.contains(id));
+    sidecar
+        .entries
+        .retain(|id, _| current_live_ids.contains(id));
     let pruned = before_len - sidecar.entries.len();
     if pruned > 0 {
         report.pruned = pruned;
@@ -1213,7 +1202,10 @@ mod tests {
             Path::new("/home/me/.local/share/Trash/files/plan.md"),
             Some(home)
         ));
-        assert!(is_bin_path(Path::new("/home/me/.Trash/plan.md"), Some(home)));
+        assert!(is_bin_path(
+            Path::new("/home/me/.Trash/plan.md"),
+            Some(home)
+        ));
         assert!(is_bin_path(
             Path::new("/mnt/data/.Trash-1000/files/plan.md"),
             Some(home)
@@ -1222,10 +1214,7 @@ mod tests {
             Path::new(r"C:\$Recycle.Bin\S-1-5-21\plan.md"),
             None
         ));
-        assert!(is_bin_path(
-            Path::new(r"D:\$RECYCLE.BIN\plan.md"),
-            None
-        ));
+        assert!(is_bin_path(Path::new(r"D:\$RECYCLE.BIN\plan.md"), None));
         assert!(!is_bin_path(
             Path::new("/home/me/notes/plan.md"),
             Some(home)
@@ -1302,7 +1291,12 @@ mod tests {
         let r_sib = refresh_blocking(&paths, "tower");
         assert_eq!(r_sib.followed, 1);
         let id3 = favorite_id("tower", &archived.to_string_lossy());
-        assert!(load_favorites_snapshot(&paths).unwrap().entries.contains_key(&id3));
+        assert!(
+            load_favorites_snapshot(&paths)
+                .unwrap()
+                .entries
+                .contains_key(&id3)
+        );
 
         // 5. Rename parent folder (`archive` -> `vault`) outside Legion -> followed via parent id.
         let vault = home.join("vault");
@@ -1311,7 +1305,12 @@ mod tests {
         assert_eq!(r_parent.followed, 1);
         let in_vault = vault.join("roadmap.md");
         let id4 = favorite_id("tower", &in_vault.to_string_lossy());
-        assert!(load_favorites_snapshot(&paths).unwrap().entries.contains_key(&id4));
+        assert!(
+            load_favorites_snapshot(&paths)
+                .unwrap()
+                .entries
+                .contains_key(&id4)
+        );
     }
 
     #[test]
@@ -1343,7 +1342,10 @@ mod tests {
         assert_eq!(r_mismatch.followed, 0);
         let sc_after = load_sidecar(&paths);
         assert_eq!(
-            sc_after.entries.get(&id_doc).and_then(|e| e.gone.as_deref()),
+            sc_after
+                .entries
+                .get(&id_doc)
+                .and_then(|e| e.gone.as_deref()),
             Some("missing")
         );
 

@@ -1107,9 +1107,9 @@ fn apply_path_change_blocking_with_timeout(
             }
             matched.sort();
             for (old_id, new_path) in matched {
-                if let Some((new_id, _)) =
-                    rewrite_favorite_incarnation(&mut file, &old_id, node, new_path, node, now, floor)
-                {
+                if let Some((new_id, _)) = rewrite_favorite_incarnation(
+                    &mut file, &old_id, node, new_path, node, now, floor,
+                ) {
                     report.moved += 1;
                     report.rewritten_ids.push((old_id, new_id));
                 }
@@ -5335,24 +5335,49 @@ target = "unknown_peer"
         let t1 = "2026-01-10T10:00:00.000Z";
         let t2 = "2026-01-10T11:00:00.000Z";
         let mut initial = FavoritesFile::default();
-        let mut add_entry = |machine: &str, path: &str, kind: FavoriteKind, label: Option<&str>, pinned: bool| {
-            let id = favorite_id(machine, path);
-            let mut rec = sample_record(path, t1, machine);
-            rec.machine = machine.to_owned();
-            rec.path = path.to_owned();
-            rec.kind = kind;
-            rec.label = label.map(str::to_owned);
-            rec.pinned = pinned;
-            rec.added_by = "owner".to_owned();
-            initial.entries.insert(id.clone(), rec);
-            id
-        };
+        let mut add_entry =
+            |machine: &str, path: &str, kind: FavoriteKind, label: Option<&str>, pinned: bool| {
+                let id = favorite_id(machine, path);
+                let mut rec = sample_record(path, t1, machine);
+                rec.machine = machine.to_owned();
+                rec.path = path.to_owned();
+                rec.kind = kind;
+                rec.label = label.map(str::to_owned);
+                rec.pinned = pinned;
+                rec.added_by = "owner".to_owned();
+                initial.entries.insert(id.clone(), rec);
+                id
+            };
 
         // Entries on `tower`:
-        let id_dir = add_entry("tower", "/home/me/a", FavoriteKind::Dir, Some("Folder A"), false);
-        let id_child = add_entry("tower", "/home/me/a/plan.md", FavoriteKind::File, Some("Plan"), true);
-        let id_boundary = add_entry("tower", "/home/me/ab/other.md", FavoriteKind::File, None, false);
-        let id_peer = add_entry("pi", "/home/me/a/plan.md", FavoriteKind::File, Some("Pi Copy"), true);
+        let id_dir = add_entry(
+            "tower",
+            "/home/me/a",
+            FavoriteKind::Dir,
+            Some("Folder A"),
+            false,
+        );
+        let id_child = add_entry(
+            "tower",
+            "/home/me/a/plan.md",
+            FavoriteKind::File,
+            Some("Plan"),
+            true,
+        );
+        let id_boundary = add_entry(
+            "tower",
+            "/home/me/ab/other.md",
+            FavoriteKind::File,
+            None,
+            false,
+        );
+        let id_peer = add_entry(
+            "pi",
+            "/home/me/a/plan.md",
+            FavoriteKind::File,
+            Some("Pi Copy"),
+            true,
+        );
         let id_win_nested = add_entry(
             "tower",
             "c:/users/me/NOTES/Sub/Plan.md",
@@ -5388,13 +5413,8 @@ target = "unknown_peer"
             Some("Carry Label"),
             false,
         );
-        let id_dst_overwrite2 = add_entry(
-            "tower",
-            "/home/me/dst2.md",
-            FavoriteKind::File,
-            None,
-            false,
-        );
+        let id_dst_overwrite2 =
+            add_entry("tower", "/home/me/dst2.md", FavoriteKind::File, None, false);
         // Prior tombstone at a destination id must be superseded cleanly.
         let new_child_id = favorite_id("tower", "/home/me/b/plan.md");
         initial.removed.insert(
@@ -5483,7 +5503,10 @@ target = "unknown_peer"
         let after_case = load_favorites(&paths).unwrap();
         assert!(after_case.entries.contains_key(&id_win_case));
         assert!(!after_case.removed.contains_key(&id_win_case));
-        assert_eq!(after_case.entries[&id_win_case].path, r"C:\Users\me\case.md");
+        assert_eq!(
+            after_case.entries[&id_win_case].path,
+            r"C:\Users\me\case.md"
+        );
         assert_eq!(
             after_case.entries[&id_win_case].label.as_deref(),
             Some("CaseLabel")
@@ -5549,7 +5572,10 @@ target = "unknown_peer"
         let after_tilde = load_favorites(&paths).unwrap();
         assert!(!after_tilde.entries.contains_key(&id_tilde));
         let new_tilde_id = favorite_id("tower", "~/docs/handbook.md");
-        assert_eq!(after_tilde.entries[&new_tilde_id].path, "~/docs/handbook.md");
+        assert_eq!(
+            after_tilde.entries[&new_tilde_id].path,
+            "~/docs/handbook.md"
+        );
 
         // 6. Removed drops exact and nested favourites, leaves boundary and other machines untouched.
         let r_rm = apply_path_change_blocking(
@@ -5611,8 +5637,9 @@ target = "unknown_peer"
 
         // Busy lock times out cleanly with ErrorCode::Busy.
         let lock_path = favorites_lock_path(&paths);
-        let _held = FileLock::acquire_timeout(&lock_path, LockMode::Exclusive, Duration::from_secs(2))
-            .unwrap();
+        let _held =
+            FileLock::acquire_timeout(&lock_path, LockMode::Exclusive, Duration::from_secs(2))
+                .unwrap();
         let err = apply_path_change_blocking_with_timeout(
             &paths,
             "tower",

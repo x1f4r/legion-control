@@ -5689,7 +5689,11 @@ allow = ["fs.move", "fs.stat"]
         .unwrap();
 
     let mv = f
-        .call_as("mover", "fs.move", json!({"from": f.p(&src), "to": f.p(&dst)}))
+        .call_as(
+            "mover",
+            "fs.move",
+            json!({"from": f.p(&src), "to": f.p(&dst)}),
+        )
         .await
         .unwrap();
     assert_eq!(mv["favorites_moved"], json!(1));
