@@ -226,7 +226,6 @@ function ProgramSheet({
   const [stillTargets, setStillTargets] = useState([]);
   const [refusals, setRefusals] = useState([]);
   const [error, setError] = useState(null);
-
   if (!program) return null;
 
   const protection = program.protection || null;
@@ -1174,14 +1173,6 @@ export function OverviewTab({
                 `,
               )}
             </div>
-            ${notReportedLine
-              ? html`
-                  <button type="button" class="ov-unreported" onClick=${() => setSheet('unreported')}>
-                    <span>${notReportedLine}</span>
-                    <span class="chev" aria-hidden="true">›</span>
-                  </button>
-                `
-              : null}
           `
         : (infoError || capsError) && !sys
           ? html`<${Notice} error=${infoError || capsError} technical=${technical} />`
@@ -1191,6 +1182,14 @@ export function OverviewTab({
                 <div class="empty">Checking ${machine.name}…</div>
               `
             : null}
+    ${notReportedLine && sys && !access.infoDenied
+      ? html`
+          <button type="button" class="ov-unreported" onClick=${() => setSheet('unreported')}>
+            <span>${notReportedLine}</span>
+            <span class="chev" aria-hidden="true">›</span>
+          </button>
+        `
+      : null}
   `;
 
   const programsSection = showPrograms
