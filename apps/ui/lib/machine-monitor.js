@@ -762,6 +762,16 @@ function carryTransient(merged, prev, carry) {
     const missing = prev.disks.filter((d) => !have.has(d?.mount));
     if (missing.length > 0) out.disks = [...now, ...missing];
   }
+  // A lasting reason ("no sensor") stays while its part is only busy for a moment, so the
+  // not-reported line does not blink out for a tick.
+  if (Array.isArray(out.unreported) && Array.isArray(prev.unreported)) {
+    const lasting = new Map(
+      prev.unreported.filter((u) => u && !TRANSIENT_REASONS.has(u.reason)).map((u) => [u.part, u]),
+    );
+    out.unreported = out.unreported.map((u) =>
+      u && carry.has(u.part) && TRANSIENT_REASONS.has(u.reason) && lasting.has(u.part) ? lasting.get(u.part) : u,
+    );
+  }
   return out;
 }
 

@@ -453,6 +453,23 @@ test('a part missed for a moment keeps its last value instead of blinking out', 
   );
 });
 
+test('a part that has no sensor stays named while its probe is busy for a moment', () => {
+  const before = { ...TOWER, unreported: [{ part: 'fans', reason: 'no_sensor' }] };
+  const tick = { cpu: TOWER.cpu, unreported: [{ part: 'fans', reason: 'busy' }] };
+  const streaks = nextTimedOutStreaks(null, tick.unreported, TICK_PARTS);
+  const merged = mergeSysInfo(before, tick, TICK_PARTS, { carry: transientParts(tick.unreported, streaks) });
+  assert.deepEqual(merged.unreported, [{ part: 'fans', reason: 'no_sensor' }]);
+  assert.equal(
+    formatNotReportedLine(describeUnreported(merged, { machine: 'tower', timedOutStreaks: streaks }), 'tower'),
+    'Not reported by tower: fan speed',
+  );
+  // Busy three times in a row is a gap of its own, and says so.
+  let three = null;
+  for (let i = 0; i < 3; i += 1) three = nextTimedOutStreaks(three, tick.unreported, TICK_PARTS);
+  const busy = mergeSysInfo(before, tick, TICK_PARTS, { carry: transientParts(tick.unreported, three) });
+  assert.deepEqual(busy.unreported, [{ part: 'fans', reason: 'busy' }]);
+});
+
 test('disks missed by a busy or slow listing stay, and count only on the full refreshes', () => {
   const full = { ...TOWER, disks: [TOWER.disks[0]], unreported: [{ part: 'disks', reason: 'timed_out' }] };
   let streaks = nextTimedOutStreaks(null, full.unreported);
