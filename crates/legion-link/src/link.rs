@@ -12112,16 +12112,18 @@ mod tests {
         assert_eq!(done.size, 4096);
         assert_eq!(*uploaded.lock().unwrap(), upload_bytes[1024..]);
 
-        // 2. Unknown machine through capable relay returns plain unknown-machine NotFound.
+        // 2. A machine the capable relay does not know: the request was written to the relay, so
+        //    its answer ends the open (no later relay is asked) and is reported as the relay's.
         let ghost_err = link
             .open_content("ghost", "~/a.txt", 0, None)
             .await
             .err()
             .unwrap();
         assert_eq!(ghost_err.code, ErrorCode::NotFound);
+        assert_eq!(ghost_err.machine.as_deref(), Some("tower"));
         assert_eq!(
             ghost_err.message,
-            "This device doesn't know a machine called ghost."
+            "No machine called `ghost` in fleet.toml."
         );
         assert_eq!(
             ghost_err.details.as_ref().and_then(|d| d.get("reason")),
