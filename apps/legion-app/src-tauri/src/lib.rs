@@ -2,6 +2,8 @@
 
 pub mod audio;
 pub mod backend;
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+pub mod child_env;
 pub mod commands;
 pub mod content;
 pub mod keep_screen_on;
