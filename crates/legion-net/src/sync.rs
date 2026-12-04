@@ -8606,13 +8606,15 @@ removed_on = \"box-a\"
 
         // Pre-stamp `last_pass_unix_ms` to now so `spawn_post_merge_refresh` is debounced,
         // ensuring only the synchronous post-merge identity capture records `id` (kills U2).
-        let mut sc = legion_tools::fav_identity::IdentitySidecar::default();
-        sc.last_pass_unix_ms = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as i64,
-        );
+        let sc = legion_tools::fav_identity::IdentitySidecar {
+            last_pass_unix_ms: Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+            ),
+            ..Default::default()
+        };
         legion_tools::fav_identity::save_sidecar(&paths, &sc).unwrap();
 
         let path_str = target_file.to_string_lossy().into_owned();

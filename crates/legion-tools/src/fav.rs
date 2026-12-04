@@ -6512,13 +6512,15 @@ role = "observer_home"
         // Pre-stamp `last_pass_unix_ms` to now so `maybe_refresh_for_list` is debounced (60 s),
         // proving `fav.list` captures `id_live` directly via `record_uncaptured_entries_blocking`
         // (kills U1).
-        let mut sc = crate::fav_identity::IdentitySidecar::default();
-        sc.last_pass_unix_ms = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as i64,
-        );
+        let sc = crate::fav_identity::IdentitySidecar {
+            last_pass_unix_ms: Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+            ),
+            ..Default::default()
+        };
         crate::fav_identity::save_sidecar(&paths, &sc).unwrap();
 
         let mut reg = Registry::new();

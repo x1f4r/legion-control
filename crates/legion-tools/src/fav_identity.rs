@@ -1443,6 +1443,34 @@ pub async fn maybe_refresh_for_list(
 }
 
 #[cfg(test)]
+type BeforeSaveHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+fn before_save_hooks() -> &'static StdMutex<HashMap<PathBuf, BeforeSaveHook>> {
+    static HOOKS: OnceLock<StdMutex<HashMap<PathBuf, BeforeSaveHook>>> = OnceLock::new();
+    HOOKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn set_before_sidecar_save_hook(state_dir: PathBuf, hook: BeforeSaveHook) {
+    before_save_hooks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(state_dir, hook);
+}
+
+#[cfg(test)]
+fn run_before_sidecar_save_hook(paths: &Paths) {
+    let hook = before_save_hooks()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(paths.state_dir());
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::fav::{favorite_id, write_favorites_for_test};
@@ -2139,8 +2167,10 @@ mod tests {
         let node = Node::new(paths.clone(), legion_core::Registry::new());
 
         // Simulate a fresh process whose state dir just completed a pass (no in-memory timestamp).
-        let mut sc = IdentitySidecar::default();
-        sc.last_pass_unix_ms = Some(now_unix_ms());
+        let mut sc = IdentitySidecar {
+            last_pass_unix_ms: Some(now_unix_ms()),
+            ..Default::default()
+        };
         save_sidecar(&paths, &sc).unwrap();
 
         // Both routine startup pass and forced post-merge pass respect the disk debounce stamp.
@@ -2224,33 +2254,5 @@ mod tests {
             sc.entries.contains_key(&id_added),
             "refresh merge-on-save must preserve concurrent record_entry_blocking writes"
         );
-    }
-}
-
-#[cfg(test)]
-type BeforeSaveHook = Box<dyn FnOnce() + Send>;
-
-#[cfg(test)]
-fn before_save_hooks() -> &'static StdMutex<HashMap<PathBuf, BeforeSaveHook>> {
-    static HOOKS: OnceLock<StdMutex<HashMap<PathBuf, BeforeSaveHook>>> = OnceLock::new();
-    HOOKS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_before_sidecar_save_hook(state_dir: PathBuf, hook: BeforeSaveHook) {
-    before_save_hooks()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(state_dir, hook);
-}
-
-#[cfg(test)]
-fn run_before_sidecar_save_hook(paths: &Paths) {
-    let hook = before_save_hooks()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(paths.state_dir());
-    if let Some(f) = hook {
-        f();
     }
 }
