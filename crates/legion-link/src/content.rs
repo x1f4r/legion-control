@@ -2666,8 +2666,8 @@ async fn open_one_chunk(
             .with_machine(machine));
         }
         // A deadline this process slept through (a phone app frozen in the background) gets a
-        // short grace for the reply that may already be waiting, and is marked so the caller can
-        // retry the read on a fresh session.
+        // short grace for the reply that may already be waiting, and is reported to the link so
+        // it can retry the read on a fresh session.
         res = crate::suspend::timeout(timeout, handshake) => match res {
             Ok(Ok(ready)) => ready,
             Ok(Err(err)) => {
@@ -2691,7 +2691,7 @@ async fn open_one_chunk(
                     }
                 }
                 if elapsed.slept {
-                    err = crate::suspend::mark_slept(err);
+                    crate::suspend::note_slept();
                 }
                 return Err(err);
             }

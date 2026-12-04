@@ -138,12 +138,10 @@ pub const REASON_UNKNOWN_MACHINE: &str = "unknown_machine";
 pub const DETAIL_SENT: &str = "sent";
 
 /// Removes any caller-reserved [`DETAIL_SENT`] key from an error received over the wire so a
-/// remote node can never spoof `details.sent = false` to trigger failover or retries. The local
-/// slept-through-deadline marker is removed for the same reason.
+/// remote node can never spoof `details.sent = false` to trigger failover or retries.
 pub(crate) fn strip_remote_sent(mut err: legion_proto::ErrorBody) -> legion_proto::ErrorBody {
     if let Some(serde_json::Value::Object(ref mut obj)) = err.details {
         obj.remove(DETAIL_SENT);
-        obj.remove(suspend::DETAIL_SLEPT);
         if obj.is_empty() {
             err.details = None;
         }

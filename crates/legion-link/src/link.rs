@@ -3724,10 +3724,14 @@ impl Link {
     }
 
     /// Opens content through [`Self::open_content_inner`], and once more on fresh sessions when
-    /// the first attempt timed out only because this process slept through its deadline (an app
-    /// frozen in the background while the `get` waited for its reply). A `get` changes nothing on
-    /// the node, so asking again is safe although the first request was written; any other
+    /// the first attempt failed after a `get` gave up on a deadline this process slept through (an
+    /// app frozen in the background while the `get` waited for its reply). A `get` changes nothing
+    /// on the node, so asking again is safe although the first request was written; any other
     /// failure is returned as it is.
+    ///
+    /// Only this process can tell it slept: the signal comes from [`crate::suspend::watch`], never
+    /// from an error a peer could have shaped, and the second attempt is not watched, so a read is
+    /// retried at most once.
     #[allow(clippy::too_many_arguments)]
     async fn open_content_across_sleep(
         &self,
@@ -3739,19 +3743,18 @@ impl Link {
         cancel: CancellationToken,
         park_pool: Option<Arc<ParkedStreamPool>>,
     ) -> Result<ContentStream, ErrorBody> {
-        let first = self
-            .open_content_inner(
-                machine,
-                path,
-                offset,
-                length,
-                route_policy.clone(),
-                cancel.clone(),
-                park_pool.clone(),
-            )
-            .await;
+        let (first, slept) = crate::suspend::watch(self.open_content_inner(
+            machine,
+            path,
+            offset,
+            length,
+            route_policy.clone(),
+            cancel.clone(),
+            park_pool.clone(),
+        ))
+        .await;
         match first {
-            Err(err) if crate::suspend::is_slept(&err) && !cancel.is_cancelled() => {
+            Err(_) if slept && !cancel.is_cancelled() => {
                 // Whatever was pooled before the sleep is suspect, not only the session that
                 // carried this request.
                 self.note_resumed();
@@ -3765,9 +3768,8 @@ impl Link {
                     park_pool,
                 )
                 .await
-                .map_err(crate::suspend::clear_slept)
             }
-            other => other.map_err(crate::suspend::clear_slept),
+            other => other,
         }
     }
 

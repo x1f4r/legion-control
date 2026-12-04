@@ -5,15 +5,18 @@
 //! long gone when the app comes back, and fails at once although the reply may already be waiting
 //! in the socket, queued behind the tasks that have to carry it in. [`timeout`] notices a deadline
 //! that fired well after it was due, which only happens when this process did not run, and gives
-//! the wait a short grace instead of failing outright. If that is not enough either, the error says
-//! so ([`mark_slept`]) and the request may be retried on a fresh connection: whatever this process
-//! had open before it slept may have been dropped by the operating system or the network meanwhile.
+//! the wait a short grace instead of failing outright. If that is not enough either, the wait says
+//! so ([`note_slept`]) to whoever [`watch`]es it, which may then retry on a fresh connection:
+//! whatever this process had open before it slept may have been dropped meanwhile.
+//!
+//! That signal never travels inside an error. It lives in a task-local slot that only [`watch`]
+//! sets up, so nothing a peer sends can raise it and nothing of it can reach a caller.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use legion_proto::ErrorBody;
-use serde_json::{Value, json};
 use tokio::time::Instant;
 
 /// How much later than due a deadline has to fire before it counts as slept through rather than
@@ -25,9 +28,10 @@ pub(crate) const LATE_DEADLINE: Duration = Duration::from_secs(2);
 /// this process was frozen and still has to be read in.
 pub(crate) const SLEPT_GRACE: Duration = Duration::from_secs(2);
 
-/// Error `details` key set to `true` on a local timeout whose deadline this process slept through.
-/// Never trusted from a peer: [`crate::strip_remote_sent`] removes it from every remote error.
-pub(crate) const DETAIL_SLEPT: &str = "slept";
+tokio::task_local! {
+    /// Raised by [`note_slept`] inside a [`watch`].
+    static SLEPT: Arc<AtomicBool>;
+}
 
 /// A [`timeout`] that ran out, saying whether this process slept through the deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,44 +60,23 @@ pub(crate) async fn timeout<F: Future>(limit: Duration, fut: F) -> Result<F::Out
         .map_err(|_| Elapsed { slept: true })
 }
 
-/// Marks `err`, a timeout raised on this device, as one whose deadline this process slept
-/// through, so the caller knows a retry on a fresh connection may well succeed.
-pub(crate) fn mark_slept(mut err: ErrorBody) -> ErrorBody {
-    let mut details = err.details.take().unwrap_or_else(|| json!({}));
-    if let Some(obj) = details.as_object_mut() {
-        obj.insert(DETAIL_SLEPT.to_owned(), Value::Bool(true));
-        err.details = Some(details);
-    } else {
-        err.details = Some(json!({ DETAIL_SLEPT: true, "detail": details }));
-    }
-    err
+/// Runs `fut` and says whether a wait inside it gave up on a deadline this process slept through
+/// ([`note_slept`]). Only waits polled by `fut` itself count, not tasks it spawns.
+pub(crate) async fn watch<F: Future>(fut: F) -> (F::Output, bool) {
+    let slept = Arc::new(AtomicBool::new(false));
+    let out = SLEPT.scope(Arc::clone(&slept), fut).await;
+    (out, slept.load(Ordering::Acquire))
 }
 
-/// Returns `true` when `err` carries the [`mark_slept`] marker.
-pub(crate) fn is_slept(err: &ErrorBody) -> bool {
-    err.details
-        .as_ref()
-        .and_then(|d| d.get(DETAIL_SLEPT))
-        .and_then(Value::as_bool)
-        == Some(true)
-}
-
-/// Removes the [`mark_slept`] marker, dropping `details` when nothing else is left in it.
-pub(crate) fn clear_slept(mut err: ErrorBody) -> ErrorBody {
-    if let Some(Value::Object(ref mut obj)) = err.details {
-        obj.remove(DETAIL_SLEPT);
-        if obj.is_empty() {
-            err.details = None;
-        }
-    }
-    err
+/// Tells the enclosing [`watch`], if any, that a wait gave up on a deadline this process slept
+/// through. Does nothing outside one.
+pub(crate) fn note_slept() {
+    let _ = SLEPT.try_with(|slept| slept.store(true, Ordering::Release));
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-
-    use legion_proto::ErrorCode;
 
     use super::*;
 
@@ -155,35 +138,29 @@ mod tests {
         assert_eq!(resumed.elapsed(), SLEPT_GRACE);
     }
 
-    #[test]
-    fn slept_marker_round_trips_and_keeps_other_details() {
-        let plain = ErrorBody::new(ErrorCode::Timeout, "Timed out.");
-        assert!(!is_slept(&plain));
-        let marked = mark_slept(plain);
-        assert!(is_slept(&marked));
-        assert_eq!(clear_slept(marked).details, None);
-
-        let detailed = ErrorBody::new(ErrorCode::Timeout, "Timed out.")
-            .with_details(json!({ "reason": "timeout" }));
-        let marked = mark_slept(detailed);
-        assert!(is_slept(&marked));
+    #[tokio::test]
+    async fn watch_reports_a_slept_wait_and_nothing_else() {
+        assert_eq!(watch(async { 1 }).await, (1, false));
         assert_eq!(
-            clear_slept(marked).details,
-            Some(json!({ "reason": "timeout" }))
+            watch(async {
+                note_slept();
+                2
+            })
+            .await,
+            (2, true)
         );
+        // Outside a watch there is nobody to tell, and a later watch starts clean.
+        note_slept();
+        assert_eq!(watch(async { 3 }).await, (3, false));
     }
 
-    #[test]
-    fn slept_marker_from_a_peer_is_not_trusted() {
-        let spoofed = crate::decode_remote_error(
-            &json!({
-                "code": "timeout",
-                "message": "Timed out.",
-                "details": { "slept": true, "extra": 1 }
-            }),
-            "tower",
-        );
-        assert!(!is_slept(&spoofed));
-        assert_eq!(spoofed.details, Some(json!({ "extra": 1 })));
+    #[tokio::test]
+    async fn watch_does_not_hear_spawned_tasks() {
+        let (out, slept) = watch(async {
+            tokio::spawn(async { note_slept() }).await.unwrap();
+        })
+        .await;
+        assert_eq!(out, ());
+        assert!(!slept);
     }
 }
