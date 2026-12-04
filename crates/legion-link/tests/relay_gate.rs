@@ -1239,6 +1239,40 @@ fn the_wire_log_sees_every_relayed_window() {
     assert_eq!(to_pi, expected, "{:#?}", run.wire);
 }
 
+/// A tools listing whose `on` names a list or `all` lists the answering node's own tools, so it
+/// goes out without `on`: it asks nothing of another machine, and the gate has nothing to hold
+/// it to, ratchet or not.
+#[test]
+fn a_tools_listing_on_a_list_or_all_lists_the_nodes_own_tools_without_on() {
+    for on in [json!(["tower", "pi"]), json!("all")] {
+        for ratcheted in [false, true] {
+            let context = format!("on {on} with pi ratcheted: {ratcheted}");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (link, fleet) = build(Setup::default(), None);
+                if ratcheted {
+                    fleet.engage();
+                }
+                let listed = link.tools("tower", Some(on.clone())).await;
+                assert_eq!(listed, Ok(json!({ "tools": [] })), "{context}");
+                let wire = fleet.wire.lock().unwrap().clone();
+                let tools: Vec<&WireFrame> = wire
+                    .iter()
+                    .filter(|frame| frame.kind == method::TOOLS)
+                    .collect();
+                assert_eq!(tools.len(), 1, "{context}: {wire:#?}");
+                assert_eq!(tools[0].names, ["tower"], "{context}: {wire:#?}");
+                assert_eq!(fleet.pi_runs.load(Ordering::SeqCst), 0, "{context}");
+                link.close().await;
+            });
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The shape of the code: relay frames are built only where the gate writes them
 // ---------------------------------------------------------------------------------------------
