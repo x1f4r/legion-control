@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use legion_os::atomic::{FileClaimIdentity, RenameNoReplaceError};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,9 @@ pub const PART_SUFFIX: &str = ".legion-part";
 /// Maximum retry attempts when a state-dir lock file is swept between `create_new` and `open` or
 /// fails the live-inode check.
 const LOCK_RETRY_LIMIT: usize = 16;
+/// How long a Windows delete-pending or sharing race may keep `try_lock_state_file` retrying. The
+/// deleting handle closes within milliseconds; an error still there after this is a real one.
+const TRANSIENT_UNLINK_RACE_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct PartialMeta {
@@ -1273,15 +1276,23 @@ pub fn try_lock_state_file(lock_path: &Path) -> Result<Option<File>> {
     {
         fs::create_dir_all(parent).map_err(|e| classify_io(parent, e))?;
     }
-    for attempt in 0..LOCK_RETRY_LIMIT {
-        let can_retry = attempt + 1 < LOCK_RETRY_LIMIT;
+    // Windows unlink races retry against a deadline rather than the attempt count: a sweeper
+    // deleting the lock again and again can otherwise use up every attempt on them.
+    let race_deadline = Instant::now() + TRANSIENT_UNLINK_RACE_WINDOW;
+    let transient =
+        |err: &io::Error| is_windows_transient_unlink_race(err) && Instant::now() < race_deadline;
+    let mut attempt = 0;
+    while attempt < LOCK_RETRY_LIMIT {
         let lock_file = match platform::create_new_private(lock_path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 let meta = match fs::symlink_metadata(lock_path) {
                     Ok(meta) => meta,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) if can_retry && is_windows_transient_unlink_race(&e) => {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        attempt += 1;
+                        continue;
+                    }
+                    Err(e) if transient(&e) => {
                         std::thread::sleep(Duration::from_millis(1));
                         continue;
                     }
@@ -1292,15 +1303,18 @@ pub fn try_lock_state_file(lock_path: &Path) -> Result<Option<File>> {
                 }
                 match OpenOptions::new().write(true).open(lock_path) {
                     Ok(file) => file,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) if can_retry && is_windows_transient_unlink_race(&e) => {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        attempt += 1;
+                        continue;
+                    }
+                    Err(e) if transient(&e) => {
                         std::thread::sleep(Duration::from_millis(1));
                         continue;
                     }
                     Err(e) => return Err(classify_io(lock_path, e)),
                 }
             }
-            Err(err) if can_retry && is_windows_transient_unlink_race(&err) => {
+            Err(err) if transient(&err) => {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
@@ -1320,6 +1334,7 @@ pub fn try_lock_state_file(lock_path: &Path) -> Result<Option<File>> {
             .zip(platform::symlink_file_identity(lock_path).ok())
             .is_some_and(|(a, b)| a.same_file(&b));
         if !same_live_inode {
+            attempt += 1;
             continue;
         }
 
