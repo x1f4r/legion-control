@@ -14,27 +14,50 @@ programs with `sys.kill`, so an agent sees and can do the same.
 Every field below is optional. Absent means "this machine does not report it". A value is never
 guessed and never zero as a stand-in.
 
+- `parts` (argument): optional array of any of `os`, `cpu`, `memory`, `disks`, `gpus`, `sensors`,
+  `battery`. Absent returns every section; unknown names fail with `invalid_args` listing the valid
+  ones. `node`, `uptime_s`, and `boot_id` are always returned. Any section not asked for costs
+  nothing: no CPU sampling sleep without `cpu`, no GPU probes without `gpus`, no disk listing
+  without `disks`.
 - `cpu.temperature_c`: the processor's package temperature.
-- `gpus[]` gains `vendor`, `temperature_c` and `power_w`. Graphics cards that are not NVIDIA are
-  listed too where the system exposes them (on Linux through `/sys/class/drm`), with whichever of
-  `utilization_pct`, `memory_total` and `memory_used` the driver gives.
+- `gpus[]` carries `id` (`nvidia:0`, `drm:card1`, `apple:0`), `vendor`, `temperature_c`, `power_w`,
+  `memory_shared` (`true` when the card shares system memory, with `memory_total` absent and
+  `memory_used` holding current in-use bytes), `fan_pct`, and `fan_rpm`. Graphics cards that are
+  not NVIDIA are listed where the system exposes them (Linux `/sys/class/drm`, macOS `ioreg`), with
+  whichever metrics the driver gives.
+- `sensors`: `{temperatures, fans}`, omitted when both lists are empty. `temperatures` holds up to
+  16 non-CPU, non-GPU readings (`{chip, label?, kind, temperature_c}` with `kind` one of `disk`,
+  `board`, `other`); `fans` holds up to 8 non-GPU fan readings (`{chip, label?, rpm}`, where `0` is
+  a real reading).
 - `battery`: `{percent, state, on_ac, time_left_s}` with `state` one of `charging`,
   `discharging`, `full`, `unknown`. Absent on a machine without a battery.
+- `unreported`: array of `{part, reason}` naming requested metrics that could not be reported
+  (`cpu.temperature`, `gpu.load`, `gpu.memory`, `gpu.temperature`, `fans`) and why (`not_exposed`,
+  `no_sensor`, `needs_vendor_tool`, `asleep`, `not_permitted`, `timed_out`). Never emitted for
+  sections that were not asked for or for hardware that is simply absent (such as no battery).
 
-Where they come from: Linux reads `/sys/class/hwmon`, `/sys/class/power_supply` and
-`/sys/class/drm`, and asks `nvidia-smi` when it exists. macOS and Windows report the battery
-through the system's own interface and NVIDIA cards through `nvidia-smi`; temperatures there are
-absent rather than read through private interfaces.
+Where they come from: Linux reads `/sys/class/hwmon` (CPU temperature, non-CPU/non-GPU
+temperatures, and chassis fans), `/sys/class/power_supply`, and `/sys/class/drm` (including AMD
+hwmon fans via `fan1_input` or `pwm1`/`pwm1_max`), and asks `nvidia-smi` (including `fan.speed`)
+when it exists. macOS reads graphics accelerators through `/usr/sbin/ioreg -r -d 1 -w 0 -c
+IOAccelerator` and the battery through `pmset -g batt`; temperatures and fans there stay absent
+and are reported under `unreported` (`not_exposed`) rather than read through private interfaces.
+Windows reads the battery through `GetSystemPowerStatus` and NVIDIA cards through `nvidia-smi`;
+CPU temperature and chassis fans are reported under `unreported` (`not_exposed`).
 
-Each source is a separate probe with its own one-second limit. A probe that fails or is slow
-leaves its fields out; it never fails the call and never delays it past that limit. Probes run
-side by side, so `sys.info` stays as fast as its slowest single probe.
+Each source is a separate probe with its own one-second limit and single-flight guard. A probe that
+fails or is slow leaves its fields out (reporting `timed_out` under `unreported` when it exceeds
+its limit); it never fails the call and never delays it past that limit. Probes run side by side,
+so `sys.info` stays as fast as its slowest single probe.
 
 ### `sys.procs` gains
 
 - `gpu_memory` on a process, when the graphics driver reports memory per process.
 - `sort: "gpu_memory"`.
 - `self: true` on the node's own process and its ancestors, which no screen offers to stop.
+- `protected`: `"self"`, `"system"`, or `"other_user"` (absent when Legion could stop it). On a
+  grouped row it is present only when every member is protected, with the first reason in that
+  order. This is display advice; `sys.kill` decides again per target at the moment it acts.
 - `group: true`: one row per program instead of one per process. Processes belong together when
   they have the same name and the same user. A row is `{name, user, count, cpu_pct, memory,
   gpu_memory, members, more}`: the figures are sums, `members` is up to 64 `{pid, start_time}`

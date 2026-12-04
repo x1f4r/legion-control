@@ -263,10 +263,14 @@ legion meta.doctor
 ```
 
 `meta.doctor` checks that the configuration directory is readable, the state directory is writable,
-every configuration file parses strictly, `tools.d/` is valid, the `legion` binary and `ssh` are on
-`PATH`, systemd user lingering is enabled on Linux (so background jobs survive logout), policy
-roles do not grant `exec` unexpectedly, and every machine in `fleet.toml` answers. Pass
-`quick=true` to skip pinging remote machines.
+every configuration file parses strictly, `tools.d/` is valid, storage has free space, local signed
+update sets, kernel clock synchronisation (on Linux), the `legion-serve.service` unit (on Linux,
+when installed), sealed-connection support, the `legion` binary and `ssh` are on `PATH`, systemd
+user lingering is enabled on Linux (so background jobs survive logout), policy roles do not grant
+`exec` unexpectedly, and every machine in `fleet.toml` answers. Pass `only=health` for local health
+checks only without contacting any other machine (or `legion meta.doctor only=health --on all` for
+a fleet-wide check-up in one call), `only=setup` for setup notes only, or `quick=true` to skip
+pinging remote machines.
 
 ## Where files live
 
