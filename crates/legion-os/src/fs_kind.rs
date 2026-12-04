@@ -356,7 +356,7 @@ fn unescape_mountinfo(raw: &str) -> String {
 ///
 /// Any error (missing path, failed `statfs`, unreadable mountinfo, or unknown FUSE/magic type)
 /// returns [`FsLocality::Unknown`] rather than assuming local.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn detect_fs_locality(path: &Path) -> FsLocality {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -393,7 +393,7 @@ pub fn detect_fs_locality(path: &Path) -> FsLocality {
 ///
 /// Any error or unverified filesystem (including `macfuse` / `osxfuse`) returns
 /// [`FsLocality::Unknown`].
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub fn detect_fs_locality(path: &Path) -> FsLocality {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -455,7 +455,7 @@ pub fn detect_fs_locality(_path: &Path) -> FsLocality {
 
 /// Returns `true` when `path` lies on a provably local filesystem with stable inode/file-index
 /// identity (never network, unverified FUSE, `vfat`, `msdos`, or `exfat`).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn supports_stable_file_identity(path: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -489,7 +489,7 @@ pub fn supports_stable_file_identity(path: &Path) -> bool {
 
 /// Returns `true` when `path` lies on a provably local filesystem with stable inode/file-index
 /// identity (never network, unverified FUSE, `vfat`, `msdos`, or `exfat`).
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub fn supports_stable_file_identity(path: &Path) -> bool {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -574,7 +574,7 @@ pub fn supports_stable_file_identity(_path: &Path) -> bool {
 
 /// Returns the mount point (Linux/macOS) or volume/drive root (Windows) holding `path`, used to
 /// distinguish a disconnected removable drive from a deleted file.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn mount_point_of(path: &Path) -> Option<String> {
     let canonical = std::fs::canonicalize(path).ok()?;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
@@ -582,7 +582,7 @@ pub fn mount_point_of(path: &Path) -> Option<String> {
 }
 
 /// Returns the mount point (`f_mntonname`) holding `path` on macOS / BSD.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub fn mount_point_of(path: &Path) -> Option<String> {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -636,7 +636,7 @@ pub fn mount_point_of(_path: &Path) -> Option<String> {
 /// The root filesystem (`/`) never counts as disconnected. On Linux this checks
 /// `/proc/self/mountinfo`; on macOS it checks `statfs::f_mntonname`; on Windows it checks
 /// `GetDriveTypeW` and root existence.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn is_mount_point_connected(mount_point: &str) -> bool {
     if mount_point.is_empty() || mount_point == "/" {
         return true;
@@ -648,7 +648,7 @@ pub fn is_mount_point_connected(mount_point: &str) -> bool {
 }
 
 /// Returns `true` when `mount_point` is currently mounted on macOS / BSD.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub fn is_mount_point_connected(mount_point: &str) -> bool {
     use std::ffi::{CStr, CString};
 
