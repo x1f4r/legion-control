@@ -520,6 +520,9 @@ browserTest(
         assert.ok(Math.abs(nowBox.y - sideBox.y) < 1, 'both columns start on the same line');
         const usingLabel = await page.locator('.ov-split-using').boundingBox();
         assert.ok(Math.abs(usingLabel.x - sideBox.x) < 1.5, 'the label sits over its column');
+        const stripBox = await page.locator('.ov-strip').boundingBox();
+        const programsBox = await page.locator('.ov-col-side .list').first().boundingBox();
+        assert.ok(Math.abs(stripBox.y - programsBox.y) < 1, 'the strip starts level with the program list');
 
         const th = page.locator('.ov-th[data-col="memory"]');
         await th.waitFor();

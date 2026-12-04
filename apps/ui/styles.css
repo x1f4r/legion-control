@@ -4983,6 +4983,12 @@ button.row:active {
     display: none;
   }
 
+  /* With no "Now" label above it, a strip or pending line starts level with the other column. */
+  .split-body .ov-col-now > .ov-strip:first-child,
+  .split-body .ov-col-now > .ov-pending:first-child {
+    margin-top: 0;
+  }
+
   .split-body .ov-grid.has-programs .ov-using-label + .list {
     margin-top: 0;
   }
