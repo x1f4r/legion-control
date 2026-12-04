@@ -161,13 +161,15 @@ export function marksContentUnsupported(error) {
 
 /**
  * Whether opening a file in another app failed because no app on this device handles it: the
- * device says so (`no_handler`), or the open was `unsupported` for a reason that is not about the
- * route. A sealed-session refusal or a relay's failure never reads as a missing app.
+ * device says so (`no_handler`), or the open was `unsupported` with no reason at all and not about
+ * the route. Any other reason is a plain failure: no launcher at all (`no_opener`), a name Legion
+ * won't launch (`unsafe_name`), or a sealed-session refusal or relay failure never reads as a
+ * missing app.
  */
 export function isNoHandler(error) {
-  const reason = error?.reason ?? error?.details?.reason;
+  const reason = error?.reason || error?.details?.reason || null;
   if (reason === 'no_handler') return true;
-  return String(error?.code || '').toLowerCase() === 'unsupported' && !isRouteError(error);
+  return String(error?.code || '').toLowerCase() === 'unsupported' && !reason && !isRouteError(error);
 }
 
 /**
