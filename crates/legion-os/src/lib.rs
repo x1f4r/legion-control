@@ -8,6 +8,7 @@
 
 pub mod atomic;
 pub mod capped_alloc;
+pub mod clock;
 pub mod detach;
 pub mod display_awake;
 mod error;

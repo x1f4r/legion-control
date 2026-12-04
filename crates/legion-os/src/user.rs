@@ -128,6 +128,25 @@ pub fn windows_program_data_dir() -> Option<PathBuf> {
     }
 }
 
+/// Returns `true` when the current process runs with administrative / superuser privileges:
+/// effective UID 0 (`root`) on Unix, or an elevated UAC token (`TokenElevation`) on Windows.
+///
+/// Always returns `false` on other platforms.
+pub fn is_privileged() -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::Uid::effective().is_root()
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::is_token_elevated()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
 /// Returns `true` on Windows when the current account is a member of the local `Administrators`
 /// group (`BUILTIN\Administrators`, `S-1-5-32-544`), including when running under an unelevated
 /// UAC token where the group is present as deny-only.
@@ -236,8 +255,8 @@ mod windows_impl {
     };
     use windows::Win32::Security::{
         CreateWellKnownSid, EqualSid, GetTokenInformation, LookupAccountSidW, PSID,
-        SECURITY_MAX_SID_SIZE, SID_NAME_USE, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenGroups,
-        TokenUser, WinBuiltinAdministratorsSid,
+        SECURITY_MAX_SID_SIZE, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY,
+        TOKEN_USER, TokenElevation, TokenGroups, TokenUser, WinBuiltinAdministratorsSid,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
@@ -370,6 +389,37 @@ mod windows_impl {
             return None;
         }
         Some(PathBuf::from(OsString::from_wide(wide)))
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn is_token_elevated() -> bool {
+        let mut token = HANDLE::default();
+        // SAFETY: `GetCurrentProcess()` returns the calling process pseudo-handle and `token` is
+        // immediately wrapped in `TokenGuard`.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+            return false;
+        }
+        let _guard = TokenGuard(token);
+
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned: u32 = 0;
+        let size = u32::try_from(std::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(0);
+        // SAFETY: `elevation` is a writable `TOKEN_ELEVATION` struct whose exact byte size is
+        // passed in `size`.
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(std::ptr::addr_of_mut!(elevation).cast::<c_void>()),
+                size,
+                &mut returned,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        elevation.TokenIsElevated != 0
     }
 
     #[allow(unsafe_code)]

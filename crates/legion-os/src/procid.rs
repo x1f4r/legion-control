@@ -848,7 +848,9 @@ pub(crate) const fn unbiased_windows_boot_ticks(boot_time: i64, boot_time_bias: 
 /// Return `true` when `image_path` names one of the Windows core session executables that must
 /// never be terminated (`csrss`, `wininit`, `smss`, `lsass`, `services`, `winlogon`).
 #[allow(dead_code)]
-pub(crate) fn is_windows_core_session_image(image_path: &str) -> bool {
+/// Returns `true` when `image_path` names a Windows core session process (`csrss`, `wininit`,
+/// `smss`, `lsass`, `services`, or `winlogon`, with or without `.exe`, case-insensitive).
+pub fn is_windows_core_session_image(image_path: &str) -> bool {
     let file_name = image_path
         .rsplit(['\\', '/'])
         .next()
