@@ -2249,10 +2249,12 @@ function App() {
           return;
         } catch (err) {
           showToast(
-            plainErrorMessage(err, 'Could not open this download.', {
-              technical: Boolean(settingsRef.current?.technical),
-              deviceNoun,
-            }),
+            err?.code === 'not_found'
+              ? `No longer on this ${deviceNoun}.`
+              : plainErrorMessage(err, 'Could not open this download.', {
+                  technical: Boolean(settingsRef.current?.technical),
+                  deviceNoun,
+                }),
           );
           return;
         }

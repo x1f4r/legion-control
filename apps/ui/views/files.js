@@ -40,8 +40,10 @@ import {
   readFolderViewMode,
   readRecentFiles,
   recordRecentFile,
+  removePathFromRecents,
   writeFolderViewMode,
 } from '../lib/files-store.js';
+import { applyPathChange, applyPathRemoved, buildFindItHref } from '../lib/path-change.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { createCoalescedRefetch, STALE_AFTER_MS } from '../lib/folder-changes.js';
 import { formatBytes, formatElapsed, formatRelativeTime, primaryDisk } from '../lib/format.js';
@@ -58,6 +60,7 @@ import { Notice, OlderMachineNote, ProgressBar, SwipeRow } from './common.js';
 import {
   FolderMoreSheet,
   ItemSheet,
+  MissingItemSheet,
   NewFolderSheet,
   RenameSheet,
   SearchFiltersSheet,
@@ -79,6 +82,34 @@ const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 const VIRTUAL_MIN_ITEMS = 60;
 const VIRTUAL_GRID_MIN_ITEMS = 60;
 const INITIAL_ROW_HEIGHT_FALLBACK_PX = 56;
+const RECENT_STAT_CACHE_TTL_MS = 5 * 60 * 1000;
+const PEER_FAV_CONCURRENCY = 4;
+const RECENT_STAT_CONCURRENCY_PER_MACHINE = 4;
+
+function missingReasonSubtitle(item) {
+  if (item?.gone === 'bin') return `In the bin on ${item.machine}`;
+  if (item?.gone === 'volume') return 'Drive not connected';
+  return 'Moved or deleted';
+}
+
+function isFavouriteMissing(item, reachableMap) {
+  if (!item || item.exists !== false) return false;
+  if (reachableMap && reachableMap.has(item.machine) && !reachableMap.get(item.machine)) {
+    return false;
+  }
+  return true;
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  const queue = [...items];
+  const workers = Array.from({ length: Math.min(limit, queue.length) }, async () => {
+    while (queue.length > 0) {
+      const next = queue.shift();
+      await worker(next);
+    }
+  });
+  await Promise.all(workers);
+}
 
 function findScrollParent(el) {
   let node = el?.parentElement || null;
@@ -1683,8 +1714,10 @@ export function FilesHome({
   onNavigate,
   onOpenFile,
   onOpenItemSheet = null,
+  onOpenMissingFav = null,
   onStartSearch,
 }) {
+  const reachableMap = useMemo(() => new Map((machines || []).map((m) => [m.name, Boolean(m.reachable)])), [machines]);
   const pinned = useMemo(() => (favourites || []).filter((f) => f.pinned), [favourites]);
   const pinnedLongPress = useItemLongPress(
     useCallback(
@@ -1760,17 +1793,19 @@ export function FilesHome({
                 const prevLabel = idx > 0 ? pinned[idx - 1].label || baseFileName(pinned[idx - 1].path) : null;
                 const nextLabel =
                   idx + 1 < pinned.length ? pinned[idx + 1].label || baseFileName(pinned[idx + 1].path) : null;
+                const missing = isFavouriteMissing(item, reachableMap);
                 const href =
                   item.kind === 'dir'
                     ? routeHref({ section: 'files', view: 'folder', machine: item.machine, path: item.path })
                     : routeHref({ section: 'files', view: 'home', viewer: { machine: item.machine, path: item.path } });
-                const thumbUrl = isThumbEligible(item, { allowAudio: allowPinnedAudio })
-                  ? getPinnedThumbUrl(item.machine, item.path, '')
-                  : null;
+                const thumbUrl =
+                  !missing && isThumbEligible(item, { allowAudio: allowPinnedAudio })
+                    ? getPinnedThumbUrl(item.machine, item.path, '')
+                    : null;
                 return html`
                   <a
                     key=${item.id}
-                    class="tile"
+                    class=${missing ? 'tile missing' : 'tile'}
                     href=${href}
                     aria-label=${label}
                     title=${label}
@@ -1782,6 +1817,10 @@ export function FilesHome({
                     onClick=${(e) => {
                       e.preventDefault();
                       if (pinnedLongPress.consumeFired()) return;
+                      if (missing && onOpenMissingFav) {
+                        onOpenMissingFav(item);
+                        return;
+                      }
                       if (item.kind === 'dir') {
                         onNavigate(href);
                       } else {
@@ -1807,7 +1846,7 @@ export function FilesHome({
                       lines=${2}
                       titleOnHover=${false}
                     />
-                    <span>${item.machine}</span>
+                    <span>${missing ? missingReasonSubtitle(item) : item.machine}</span>
                   </a>
                 `;
               })}
@@ -2024,6 +2063,7 @@ export function FolderBrowser({
   const [renderLimit, setRenderLimit] = useState(RENDER_STEP);
   const [quietRefreshSeq, setQuietRefreshSeq] = useState(0);
   const [error, setError] = useState(null);
+  const [nearestParent, setNearestParent] = useState(null);
   const [justAddedPaths, setJustAddedPaths] = useState(() => new Set());
 
   const browserRootRef = useRef(null);
@@ -2677,7 +2717,61 @@ export function FolderBrowser({
     if (idx >= renderLimit) {
       setRenderLimit((n) => Math.max(n, idx + 1));
     }
+    if (activeReturnTarget.focus && idx >= 0) {
+      window.requestAnimationFrame(() => {
+        const root = browserRootRef.current;
+        if (!root) return;
+        const rows = root.querySelectorAll('a[data-entry-path]');
+        for (const el of rows) {
+          if (el.getAttribute('data-entry-path') === activeReturnTarget.path) {
+            el.focus({ preventScroll: true });
+            break;
+          }
+        }
+      });
+    }
   }, [activeReturnTarget, entries, renderLimit]);
+
+  // When a folder route returns not_found on a reachable machine, walk up up to 6 ancestors
+  // with fs.stat to offer the nearest existing parent folder.
+  useEffect(() => {
+    if (error?.code !== 'not_found' || !reachable || !machine) {
+      setNearestParent(null);
+      return undefined;
+    }
+    let cancelled = false;
+    const startPath = resolvedPath || path || '~';
+    const statCall = (targetPath) =>
+      capsStore
+        ? capsStore.call('fs.stat', { path: targetPath }, { on: machine }).then((r) => r.value)
+        : link.call('fs.stat', { path: targetPath }, { on: machine });
+
+    (async () => {
+      let cur = parentFilePath(startPath);
+      let found = null;
+      for (let step = 0; step < 6 && cur; step += 1) {
+        try {
+          const st = await statCall(cur);
+          if (cancelled) return;
+          if (st) {
+            found = cur;
+            break;
+          }
+        } catch {
+          if (cancelled) return;
+        }
+        const up = parentFilePath(cur);
+        if (!up || up === cur) break;
+        cur = up;
+      }
+      if (!cancelled) {
+        setNearestParent(found || '~');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [error?.code, reachable, machine, resolvedPath, path, capsStore, link]);
 
   const handleNearEnd = useCallback(() => {
     if (!isForegroundVisible(link)) return false;
@@ -2814,6 +2908,7 @@ export function FolderBrowser({
     const rowEl = html`
       <a
         class=${rowCls}
+        data-entry-path=${entry.path}
         href=${href}
         aria-label=${entry.name}
         title=${entry.name}
@@ -3104,11 +3199,55 @@ export function FolderBrowser({
                 : null}
             </div>
           `
-        : error
-          ? html`<${Notice} error=${error} technical=${technical} deviceNoun=${deviceNoun} />`
-          : null}
+        : error?.code === 'not_found'
+          ? (() => {
+              const targetPath = resolvedPath || path || '~';
+              const folderName = baseFileName(targetPath) || formatPathForDisplay(targetPath, { technical });
+              const directParent = parentFilePath(targetPath);
+              const goTarget = nearestParent || directParent || '~';
+              const goLabel = `Go to ${formatPathForDisplay(goTarget, { technical })}`;
+              const findHref = buildFindItHref(machine, targetPath, { searchRoot: goTarget });
+              const body = directParent
+                ? `${folderName} is not in ${formatPathForDisplay(directParent, { technical })} on ${machine} any more. It may have been moved, renamed or deleted.`
+                : `${formatPathForDisplay(targetPath, { technical })} is not on ${machine} any more. It may have been moved, renamed or deleted.`;
+              return html`
+                <div class="said">
+                  <div class="viewer-said-icon" aria-hidden="true">
+                    <${Icon} name="files" />
+                  </div>
+                  <strong>This folder is no longer at this path</strong>
+                  <span class="path-wrap">${body}</span>
+                  <div class="viewer-said-actions">
+                    <button
+                      type="button"
+                      class="btn primary"
+                      onClick=${() => onNavigateFolder(machine, goTarget)}
+                    >
+                      ${goLabel}
+                    </button>
+                    <a
+                      class="btn"
+                      href=${findHref}
+                      onClick=${(e) => {
+                        e.preventDefault();
+                        if (onOpenSearch) {
+                          onOpenSearch(baseFileName(targetPath) || '', machine, goTarget);
+                        } else {
+                          window.location.hash = findHref;
+                        }
+                      }}
+                    >
+                      Find it
+                    </a>
+                  </div>
+                </div>
+              `;
+            })()
+          : error
+            ? html`<${Notice} error=${error} technical=${technical} deviceNoun=${deviceNoun} />`
+            : null}
 
-      ${error?.code === 'denied'
+      ${error?.code === 'denied' || error?.code === 'not_found'
         ? null
         : loading && rawEntries.length === 0
           ? html`<div class="empty">Loading folder…</div>`
@@ -3696,14 +3835,17 @@ export function FilesSearchView({
 
 function FavouritesView({
   favourites,
+  machines,
   technical,
   onNavigateFolder,
   onOpenFile,
   onOpenItemSheet = null,
+  onOpenMissing = null,
   onTogglePin,
   onRemoveFav,
   caps,
 }) {
+  const reachableMap = useMemo(() => new Map((machines || []).map((m) => [m.name, Boolean(m.reachable)])), [machines]);
   const favLongPress = useItemLongPress(
     useCallback(
       (item) => {
@@ -3728,16 +3870,19 @@ function FavouritesView({
         const prevLabel = idx > 0 ? favourites[idx - 1].label || baseFileName(favourites[idx - 1].path) : null;
         const nextLabel =
           idx + 1 < favourites.length ? favourites[idx + 1].label || baseFileName(favourites[idx + 1].path) : null;
-        const sub = [item.machine, formatPathForDisplay(item.path, { technical }), item.pinned ? 'Pinned' : null]
-          .filter(Boolean)
-          .join(' · ');
+        const missing = isFavouriteMissing(item, reachableMap);
+        const sub = missing
+          ? missingReasonSubtitle(item)
+          : [item.machine, formatPathForDisplay(item.path, { technical }), item.pinned ? 'Pinned' : null]
+              .filter(Boolean)
+              .join(' · ');
         const href =
           item.kind === 'dir'
             ? routeHref({ section: 'files', view: 'folder', machine: item.machine, path: item.path })
             : routeHref({ section: 'files', view: 'favourites', viewer: { machine: item.machine, path: item.path } });
         const rowEl = html`
           <a
-            class="row"
+            class=${missing ? 'row missing' : 'row'}
             href=${href}
             aria-label=${label}
             title=${label}
@@ -3749,6 +3894,10 @@ function FavouritesView({
             onClick=${(e) => {
               e.preventDefault();
               if (favLongPress.consumeFired()) return;
+              if (missing && onOpenMissing) {
+                onOpenMissing(item);
+                return;
+              }
               if (item.kind === 'dir') onNavigateFolder(item.machine, item.path);
               else
                 onOpenFile(item.machine, {
@@ -3801,7 +3950,24 @@ function FavouritesView({
   `;
 }
 
-function RecentView({ recentFiles, deviceNoun, technical, onOpenFile, onOpenItemSheet = null }) {
+function RecentView({
+  recentFiles,
+  machines,
+  missingRecents = null,
+  deviceNoun,
+  technical,
+  onOpenFile,
+  onOpenItemSheet = null,
+  onOpenMissing = null,
+  onCheckRecents = null,
+}) {
+  const reachableMap = useMemo(() => new Map((machines || []).map((m) => [m.name, Boolean(m.reachable)])), [machines]);
+  useEffect(() => {
+    if (typeof onCheckRecents === 'function') {
+      onCheckRecents(recentFiles);
+    }
+  }, [onCheckRecents, recentFiles]);
+
   const recentLongPress = useItemLongPress(
     useCallback(
       (item) => {
@@ -3828,17 +3994,22 @@ function RecentView({ recentFiles, deviceNoun, technical, onOpenFile, onOpenItem
         const prevLabel = idx > 0 ? recentFiles[idx - 1].name || baseFileName(recentFiles[idx - 1].path) : null;
         const nextLabel =
           idx + 1 < recentFiles.length ? recentFiles[idx + 1].name || baseFileName(recentFiles[idx + 1].path) : null;
-        const sub = [
-          item.machine,
-          item.size != null ? formatBytes(item.size) : null,
-          item.openedAt ? formatRelativeTime(item.openedAt) : null,
-        ]
-          .filter(Boolean)
-          .join(' · ');
+        const missing =
+          Boolean(missingRecents?.has(`${item.machine}\0${item.path}`)) &&
+          (!reachableMap.has(item.machine) || reachableMap.get(item.machine));
+        const sub = missing
+          ? 'Moved or deleted'
+          : [
+              item.machine,
+              item.size != null ? formatBytes(item.size) : null,
+              item.openedAt ? formatRelativeTime(item.openedAt) : null,
+            ]
+              .filter(Boolean)
+              .join(' · ');
         return html`
           <a
             key=${`${item.machine}:${item.path}`}
-            class="row"
+            class=${missing ? 'row missing' : 'row'}
             href=${routeHref({ section: 'files', view: 'recent', viewer: { machine: item.machine, path: item.path } })}
             aria-label=${label}
             title=${label}
@@ -3850,6 +4021,10 @@ function RecentView({ recentFiles, deviceNoun, technical, onOpenFile, onOpenItem
             onClick=${(e) => {
               e.preventDefault();
               if (recentLongPress.consumeFired()) return;
+              if (missing && onOpenMissing) {
+                onOpenMissing(item);
+                return;
+              }
               onOpenFile(item.machine, item);
             }}
           >
@@ -4216,6 +4391,7 @@ export function FilesView({
   const [favourites, setFavourites] = useState([]);
   const [syncFolders, setSyncFolders] = useState([]);
   const [recentFiles, setRecentFiles] = useState(() => readRecentFiles(safeStorage()));
+  const [missingRecents, setMissingRecents] = useState(() => new Set());
   const [folderEntries, setFolderEntries] = useState([]);
   const [resolvedFolderPath, setResolvedFolderPath] = useState(route.path || '~');
   const [folderSummary, setFolderSummary] = useState({ totalCount: null, totalExact: true });
@@ -4225,6 +4401,11 @@ export function FilesView({
   const [reloadToken, setReloadToken] = useState(0);
   const [viewerEntryCache, setViewerEntryCache] = useState(null);
   const migratedFavNodeRef = useRef(null);
+  const peerFavCacheRef = useRef(new Map());
+  const favLoadSeqRef = useRef(0);
+  const recentStatCacheRef = useRef(new Map());
+  const machinesRef = useRef(machines);
+  machinesRef.current = machines;
   const [returnTarget, setReturnTarget] = useState(null);
   const returnTokenRef = useRef(0);
   const viewerTrackRef = useRef({ machine: null, openedPath: null, currentPath: null });
@@ -4313,49 +4494,126 @@ export function FilesView({
     setRecentFiles(readRecentFiles(safeStorage()));
   }, [localNode]);
 
-  const loadFavourites = useCallback(() => {
-    if (!localCaps.hasFav || !localNode) {
-      setFavourites([]);
-      return Promise.resolve();
+  const mergePeerFavourites = useCallback((baseList, peerMachine, peerEntries) => {
+    if (!Array.isArray(peerEntries)) return baseList;
+    const byId = new Map(peerEntries.map((e) => [e.id, e]));
+    const byPath = new Map(peerEntries.map((e) => [e.path, e]));
+    const matchedPeerIds = new Set();
+    const updated = [];
+    for (const item of baseList) {
+      if (item.machine !== peerMachine) {
+        updated.push(item);
+        continue;
+      }
+      const match = byId.get(item.id) || byPath.get(item.path);
+      if (match) {
+        matchedPeerIds.add(match.id);
+        updated.push({
+          ...item,
+          id: match.id || item.id,
+          path: match.path || item.path,
+          exists: match.exists,
+          gone: match.gone,
+        });
+      } else {
+        updated.push(item);
+      }
     }
-    const req = capsStore
-      ? capsStore.call('fav.list', {}, { on: localNode }).then((r) => r.value)
-      : link.call('fav.list', {}, { on: localNode });
-    return req
-      .then(async (res) => {
-        const rawEntries = Array.isArray(res?.entries) ? res.entries : [];
-        const normalized = isRealMachineName(localNode)
-          ? normalizeFavouritesMachine(rawEntries, localNode)
-          : rawEntries;
-        setFavourites(normalized);
+    // Include any entry the peer followed to a fresh id/path not yet merged back to localNode.
+    for (const peerItem of peerEntries) {
+      if (!matchedPeerIds.has(peerItem.id) && peerItem.machine === peerMachine) {
+        updated.push(peerItem);
+      }
+    }
+    return updated;
+  }, []);
 
-        if (
-          isRealMachineName(localNode) &&
-          localCaps.hasFavWrite &&
-          migratedFavNodeRef.current !== localNode &&
-          rawEntries.some((e) => e?.machine === 'local' || e?.machine === PENDING_LOCAL_MACHINE_NAME)
-        ) {
-          migratedFavNodeRef.current = localNode;
-          const outcome = await migrateLocalFavouritesOnNode({
-            entries: rawEntries,
-            realNodeName: localNode,
-            link,
-            localNode,
-            canWrite: true,
-          });
-          if (outcome.migrated) {
-            const refreshed = await (capsStore
-              ? capsStore.call('fav.list', {}, { on: localNode }).then((r) => r.value)
-              : link.call('fav.list', {}, { on: localNode })
-            ).catch(() => null);
-            if (Array.isArray(refreshed?.entries)) {
-              setFavourites(normalizeFavouritesMachine(refreshed.entries, localNode));
+  const loadFavourites = useCallback(
+    ({ forcePeers = false } = {}) => {
+      if (!localCaps.hasFav || !localNode) {
+        setFavourites([]);
+        return Promise.resolve();
+      }
+      const seq = ++favLoadSeqRef.current;
+      if (forcePeers) {
+        peerFavCacheRef.current.clear();
+      }
+      const req = capsStore
+        ? capsStore.call('fav.list', {}, { on: localNode }).then((r) => r.value)
+        : link.call('fav.list', {}, { on: localNode });
+      return req
+        .then(async (res) => {
+          if (seq !== favLoadSeqRef.current) return;
+          const rawEntries = Array.isArray(res?.entries) ? res.entries : [];
+          let normalized = isRealMachineName(localNode)
+            ? normalizeFavouritesMachine(rawEntries, localNode)
+            : rawEntries;
+
+          // Apply any cached per-machine peer results immediately so rows don't flicker.
+          for (const [peerMachine, cachedEntries] of peerFavCacheRef.current.entries()) {
+            const mObj = (machinesRef.current || []).find((m) => m.name === peerMachine);
+            if (mObj?.reachable) {
+              normalized = mergePeerFavourites(normalized, peerMachine, cachedEntries);
             }
           }
-        }
-      })
-      .catch(() => setFavourites([]));
-  }, [localCaps.hasFav, localCaps.hasFavWrite, capsStore, link, localNode]);
+          setFavourites(normalized);
+
+          if (
+            isRealMachineName(localNode) &&
+            localCaps.hasFavWrite &&
+            migratedFavNodeRef.current !== localNode &&
+            rawEntries.some((e) => e?.machine === 'local' || e?.machine === PENDING_LOCAL_MACHINE_NAME)
+          ) {
+            migratedFavNodeRef.current = localNode;
+            const outcome = await migrateLocalFavouritesOnNode({
+              entries: rawEntries,
+              realNodeName: localNode,
+              link,
+              localNode,
+              canWrite: true,
+            });
+            if (outcome.migrated && seq === favLoadSeqRef.current) {
+              const refreshed = await (capsStore
+                ? capsStore.call('fav.list', {}, { on: localNode }).then((r) => r.value)
+                : link.call('fav.list', {}, { on: localNode })
+              ).catch(() => null);
+              if (Array.isArray(refreshed?.entries) && seq === favLoadSeqRef.current) {
+                normalized = normalizeFavouritesMachine(refreshed.entries, localNode);
+                setFavourites(normalized);
+              }
+            }
+          }
+
+          // Background per-machine fav.list for each other reachable machine that has favourites.
+          const reachableMap = new Map((machinesRef.current || []).map((m) => [m.name, Boolean(m.reachable)]));
+          const peerMachines = [
+            ...new Set(
+              normalized
+                .map((e) => e.machine)
+                .filter((m) => m && m !== localNode && reachableMap.get(m) === true),
+            ),
+          ];
+          const toFetch = peerMachines.filter((m) => forcePeers || !peerFavCacheRef.current.has(m));
+          if (toFetch.length > 0) {
+            runWithConcurrency(toFetch, PEER_FAV_CONCURRENCY, async (peerMachine) => {
+              try {
+                const peerRes = capsStore
+                  ? await capsStore.call('fav.list', { machine: peerMachine }, { on: peerMachine }).then((r) => r.value)
+                  : await link.call('fav.list', { machine: peerMachine }, { on: peerMachine });
+                if (seq !== favLoadSeqRef.current) return;
+                const peerEntries = Array.isArray(peerRes?.entries) ? peerRes.entries : [];
+                peerFavCacheRef.current.set(peerMachine, peerEntries);
+                setFavourites((prev) => mergePeerFavourites(prev, peerMachine, peerEntries));
+              } catch {
+                // Unreachable or older peer: leave entries as-is (no missing state).
+              }
+            });
+          }
+        })
+        .catch(() => setFavourites([]));
+    },
+    [localCaps.hasFav, localCaps.hasFavWrite, capsStore, link, localNode, mergePeerFavourites],
+  );
 
   const loadSyncFolders = useCallback(() => {
     if (!localCaps.hasSync || !localNode) {
@@ -4378,11 +4636,82 @@ export function FilesView({
   const refreshFilesHome = useCallback(async () => {
     setRecentFiles(readRecentFiles(safeStorage()));
     await Promise.all([
-      loadFavourites(),
+      loadFavourites({ forcePeers: true }),
       loadSyncFolders(),
       onRefreshFleet ? onRefreshFleet({ forceOffline: true }) : Promise.resolve(),
     ]);
   }, [loadFavourites, loadSyncFolders, onRefreshFleet]);
+
+  const markRecentNotFound = useCallback((machine, path) => {
+    if (!machine || !path) return;
+    const key = `${machine}\0${path}`;
+    recentStatCacheRef.current.set(key, { missing: true, at: Date.now() });
+    setMissingRecents((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  }, []);
+
+  const checkRecentsMissing = useCallback(
+    (items) => {
+      if (!Array.isArray(items) || items.length === 0) return;
+      const reachableMap = new Map((machinesRef.current || []).map((m) => [m.name, Boolean(m.reachable)]));
+      const now = Date.now();
+      const byMachine = new Map();
+      for (const item of items) {
+        if (!item?.machine || !item?.path) continue;
+        if (reachableMap.has(item.machine) && !reachableMap.get(item.machine)) continue;
+        const key = `${item.machine}\0${item.path}`;
+        const cached = recentStatCacheRef.current.get(key);
+        if (cached && now - cached.at < RECENT_STAT_CACHE_TTL_MS) {
+          if (cached.missing) {
+            setMissingRecents((prev) => {
+              if (prev.has(key)) return prev;
+              const next = new Set(prev);
+              next.add(key);
+              return next;
+            });
+          }
+          continue;
+        }
+        if (!byMachine.has(item.machine)) byMachine.set(item.machine, []);
+        byMachine.get(item.machine).push(item);
+      }
+      for (const [mName, list] of byMachine.entries()) {
+        runWithConcurrency(list, RECENT_STAT_CONCURRENCY_PER_MACHINE, async (item) => {
+          const key = `${item.machine}\0${item.path}`;
+          try {
+            if (capsStore) {
+              await capsStore.call('fs.stat', { path: item.path }, { on: mName });
+            } else {
+              await link.call('fs.stat', { path: item.path }, { on: mName });
+            }
+            recentStatCacheRef.current.set(key, { missing: false, at: Date.now() });
+            setMissingRecents((prev) => {
+              if (!prev.has(key)) return prev;
+              const next = new Set(prev);
+              next.delete(key);
+              return next;
+            });
+          } catch (err) {
+            // Only not_found means missing; denied/unreachable must never mark a row missing.
+            if (err?.code === 'not_found') {
+              recentStatCacheRef.current.set(key, { missing: true, at: Date.now() });
+              setMissingRecents((prev) => {
+                if (prev.has(key)) return prev;
+                const next = new Set(prev);
+                next.add(key);
+                return next;
+              });
+            }
+          }
+        });
+      }
+    },
+    [capsStore, link],
+  );
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function' || wide) return undefined;
@@ -4456,12 +4785,12 @@ export function FilesView({
         } else {
           await link.call(
             'fav.add',
-            { machine, path: entry.path, label: entry.name || baseFileName(entry.path), pinned: false },
+            { machine, path: entry.path, pinned: false },
             { on: localNode },
           );
           if (onToast) onToast(`Starred ${entry.name || baseFileName(entry.path)}.`);
         }
-        loadFavourites();
+        loadFavourites({ forcePeers: true });
       } catch (err) {
         if (onToast) onToast(plainErrorMessage(err, 'Could not update favourite.', { technical, deviceNoun }));
       }
@@ -4477,19 +4806,60 @@ export function FilesView({
       try {
         if (existing) {
           const nextPin = !existing.pinned;
+          const displayLabel = existing.label || baseFileName(existing.path);
           await link.call('fav.set', { id: existing.id, pinned: nextPin }, { on: localNode });
-          if (onToast) onToast(nextPin ? `Pinned ${existing.label} to Files.` : `Unpinned ${existing.label}.`);
+          if (onToast) onToast(nextPin ? `Pinned ${displayLabel} to Files.` : `Unpinned ${displayLabel}.`);
         } else {
           const label = entry.name || folderDisplayName(entry.path);
-          await link.call('fav.add', { machine, path: entry.path, label, pinned: true }, { on: localNode });
+          await link.call('fav.add', { machine, path: entry.path, pinned: true }, { on: localNode });
           if (onToast) onToast(`Pinned ${label} to Files.`);
         }
-        loadFavourites();
+        loadFavourites({ forcePeers: true });
       } catch (err) {
         if (onToast) onToast(plainErrorMessage(err, 'Could not update pin.', { technical, deviceNoun }));
       }
     },
     [localCaps.hasFavWrite, machineCapsFor, favourites, link, localNode, loadFavourites, onToast, technical, deviceNoun],
+  );
+
+  const openMissingFavSheet = useCallback(
+    (item) => {
+      if (!item) return;
+      const label = item.label || baseFileName(item.path);
+      const showFindIt = item.gone !== 'bin' && item.gone !== 'volume';
+      filesActions.openSheet({
+        kind: 'missing',
+        title: label,
+        subtitle: missingReasonSubtitle(item),
+        showFindIt,
+        removeLabel: 'Remove from favourites',
+        onFindIt: showFindIt
+          ? () => navigateHref(buildFindItHref(item.machine, item.path))
+          : null,
+        onRemove: () => toggleStar(item.machine, { path: item.path, name: label }),
+      });
+    },
+    [filesActions, navigateHref, toggleStar],
+  );
+
+  const openMissingRecentSheet = useCallback(
+    (item) => {
+      if (!item) return;
+      const label = item.name || baseFileName(item.path);
+      filesActions.openSheet({
+        kind: 'missing',
+        title: label,
+        subtitle: 'Moved or deleted',
+        showFindIt: true,
+        removeLabel: 'Remove from Recent',
+        onFindIt: () => navigateHref(buildFindItHref(item.machine, item.path)),
+        onRemove: () => {
+          removePathFromRecents(safeStorage(), item.machine, item.path, false);
+          setRecentFiles(readRecentFiles(safeStorage()));
+        },
+      });
+    },
+    [filesActions, navigateHref],
   );
 
   const startDownload = useCallback(
@@ -4633,17 +5003,18 @@ export function FilesView({
             }
           }
           filesActions.endSelect();
-          if (
-            musicController &&
-            musicState?.loaded &&
-            musicState.machine === machine &&
-            items.some((i) => i.path === musicState.path)
-          ) {
-            musicController.dismiss();
+          const storage = safeStorage();
+          for (const item of items) {
+            applyPathRemoved(machine, item.path, item.kind || 'file', {
+              storage,
+              localNode,
+              isLocalMachine: link?.isLocalMachine,
+              musicController,
+              route,
+              closeViewer: filesActions.closeViewer,
+            });
           }
-          if (route.viewer && items.some((i) => i.path === route.viewer.path)) {
-            filesActions.closeViewer();
-          }
+          setRecentFiles(readRecentFiles(storage));
           if (folderChanges) {
             for (const parent of touchedParents) {
               folderChanges.changed(machine, parent, { throttle: false, reason: 'delete' });
@@ -4651,7 +5022,7 @@ export function FilesView({
           } else {
             setReloadToken((n) => n + 1);
           }
-          loadFavourites();
+          loadFavourites({ forcePeers: true });
           if (onToast) onToast(`Deleted ${label}.`);
         },
       });
@@ -4826,11 +5197,13 @@ export function FilesView({
       return html`
         <${FavouritesView}
           favourites=${favourites}
+          machines=${machines}
           technical=${technical}
           caps=${localCaps}
           onNavigateFolder=${navigateFolder}
           onOpenFile=${openFile}
           onOpenItemSheet=${openItemSheet}
+          onOpenMissing=${openMissingFavSheet}
           onTogglePin=${(item) => togglePin(item.machine, { path: item.path, name: item.label })}
           onRemoveFav=${(item) => toggleStar(item.machine, { path: item.path, name: item.label })}
         />
@@ -4840,10 +5213,14 @@ export function FilesView({
       return html`
         <${RecentView}
           recentFiles=${recentFiles}
+          machines=${machines}
+          missingRecents=${missingRecents}
           deviceNoun=${deviceNoun}
           technical=${technical}
           onOpenFile=${openFile}
           onOpenItemSheet=${openItemSheet}
+          onOpenMissing=${openMissingRecentSheet}
+          onCheckRecents=${checkRecentsMissing}
         />
       `;
     }
@@ -4881,6 +5258,7 @@ export function FilesView({
         onNavigate=${navigateHref}
         onOpenFile=${openFile}
         onOpenItemSheet=${openItemSheet}
+        onOpenMissingFav=${openMissingFavSheet}
         onStartSearch=${(q) =>
           navigateHref(routeHref({ section: 'files', view: 'search', query: { q: q || '', kinds: [], size: '', changed: '' } }))}
       />
@@ -4966,6 +5344,7 @@ export function FilesView({
         onNavigate=${navigateHref}
         onOpenFile=${openFile}
         onOpenItemSheet=${openItemSheet}
+        onOpenMissingFav=${openMissingFavSheet}
         onStartSearch=${(q) =>
           navigateHref(
             routeHref({ section: 'files', view: 'search', query: { q: q || '', kinds: [], size: '', changed: '' } }),
@@ -5196,6 +5575,9 @@ export function FilesView({
               isStarred=${Boolean(viewerFav)}
               isPinned=${Boolean(viewerFav?.pinned)}
               onClose=${filesActions.closeViewer}
+              onNavigateFolder=${navigateFolder}
+              onNavigateHref=${navigateHref}
+              onFileNotFound=${markRecentNotFound}
               onNavigateSibling=${(nextEntry) => {
                 // Replace viewer URL so swiping through 20 photos doesn't require 20 backs.
                 const href = routeHref({ ...route, viewer: { machine: viewer.machine, path: nextEntry.path } });
@@ -5231,7 +5613,25 @@ export function FilesView({
               link=${link}
               onEnsureAwake=${onEnsureAwake}
               onRefreshFleet=${onRefreshFleet}
-              onLocalDone=${() => {
+              onLocalDone=${(info) => {
+                if (info?.isMove && Array.isArray(info.moved) && info.moved.length > 0) {
+                  const storage = safeStorage();
+                  for (const moved of info.moved) {
+                    applyPathChange(sheet.sourceMachine, moved.from, moved.to, moved.kind || 'file', {
+                      storage,
+                      localNode,
+                      isLocalMachine: link?.isLocalMachine,
+                      musicController,
+                      route,
+                      replaceHref: (href) => {
+                        window.history.replaceState(window.history.state, '', href);
+                        window.dispatchEvent(new HashChangeEvent('hashchange'));
+                      },
+                    });
+                  }
+                  setRecentFiles(readRecentFiles(storage));
+                  loadFavourites({ forcePeers: true });
+                }
                 if (!folderChanges) setReloadToken((n) => n + 1);
               }}
               onStarted=${(info) => {
@@ -5359,21 +5759,29 @@ export function FilesView({
               capsStore=${capsStore}
               folderChanges=${folderChanges}
               onRenamed=${(nextPath) => {
+                const storage = safeStorage();
+                applyPathChange(sheet.machine, sheet.entry.path, nextPath, sheet.entry.kind || 'file', {
+                  storage,
+                  localNode,
+                  isLocalMachine: link?.isLocalMachine,
+                  musicController,
+                  route,
+                  replaceHref: (href) => {
+                    window.history.replaceState(window.history.state, '', href);
+                    window.dispatchEvent(new HashChangeEvent('hashchange'));
+                  },
+                });
+                setRecentFiles(readRecentFiles(storage));
+                returnTokenRef.current += 1;
+                setReturnTarget({
+                  machine: sheet.machine,
+                  path: nextPath,
+                  onlyIfOffscreen: true,
+                  focus: true,
+                  token: returnTokenRef.current,
+                });
                 if (!folderChanges) setReloadToken((n) => n + 1);
-                loadFavourites();
-                if (
-                  musicController &&
-                  musicState?.loaded &&
-                  musicState.machine === sheet.machine &&
-                  musicState.path === sheet.entry.path
-                ) {
-                  musicController.dismiss();
-                }
-                if (route.viewer && route.viewer.path === sheet.entry.path) {
-                  const href = routeHref({ ...route, viewer: { machine: sheet.machine, path: nextPath } });
-                  window.history.replaceState(window.history.state, '', href);
-                  window.dispatchEvent(new HashChangeEvent('hashchange'));
-                }
+                loadFavourites({ forcePeers: true });
                 if (onToast) onToast('Renamed.');
               }}
               onClose=${filesActions.closeSheet}
@@ -5418,6 +5826,20 @@ export function FilesView({
               link=${link}
               folderChanges=${folderChanges}
               onChanged=${sheet.onChanged}
+              onClose=${filesActions.closeSheet}
+            />
+          `
+        : null}
+
+      ${sheet?.kind === 'missing'
+        ? html`
+            <${MissingItemSheet}
+              title=${sheet.title}
+              subtitle=${sheet.subtitle}
+              showFindIt=${sheet.showFindIt}
+              removeLabel=${sheet.removeLabel}
+              onFindIt=${sheet.onFindIt}
+              onRemove=${sheet.onRemove}
               onClose=${filesActions.closeSheet}
             />
           `

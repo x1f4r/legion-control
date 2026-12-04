@@ -1193,11 +1193,13 @@ button.row:active {
 
 .row .sub {
   display: block;
+  min-height: 1.35em;
   color: var(--dim);
   font-size: var(--text-sub);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: color 140ms ease;
 }
 
 .row .sub.wrap {
@@ -1212,6 +1214,29 @@ button.row:active {
 .row.off,
 .row.asking {
   color: var(--dim);
+}
+
+.row.missing {
+  color: var(--dim);
+  transition: transform 120ms ease, color 140ms ease;
+}
+
+.row.missing:active {
+  transform: scale(0.97);
+}
+
+.row.missing .title,
+.row.missing .thumb {
+  color: var(--dim);
+}
+
+.row.missing .thumb svg {
+  color: var(--dim);
+}
+
+.path-wrap {
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .row.off .title,
@@ -1582,6 +1607,21 @@ button.row:active {
 .tile.na {
   opacity: 0.5;
   cursor: default;
+}
+
+.tile.missing {
+  color: var(--dim);
+  transition: transform 120ms ease, color 140ms ease;
+}
+
+.tile.missing:active {
+  transform: scale(0.97);
+}
+
+.tile.missing strong,
+.tile.missing .thumb,
+.tile.missing .thumb svg {
+  color: var(--dim);
 }
 
 /* ── Settings controls (segmented control & colour swatches) ────────────────────────────────── */

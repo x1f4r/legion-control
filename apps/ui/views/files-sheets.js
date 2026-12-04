@@ -278,6 +278,7 @@ export function SendToSheet({
       const folderName = folderDisplayName(targetDir, { technical });
       const runLocal = async () => {
         const touchedSources = new Set();
+        const movedEntries = [];
         let anySucceeded = false;
         for (let idx = 0; idx < items.length; idx += 1) {
           const item = items[idx];
@@ -289,6 +290,13 @@ export function SendToSheet({
           const ok = await callPromise.then(() => true, () => false);
           if (ok) {
             anySucceeded = true;
+            if (isMove) {
+              movedEntries.push({
+                from: item.path,
+                to: destPath,
+                kind: item.kind || 'file',
+              });
+            }
             const srcParent = parentFilePath(item.path) || '~';
             if (isMove) touchedSources.add(srcParent);
             if (idx < items.length - 1 && folderChanges) {
@@ -317,7 +325,7 @@ export function SendToSheet({
             });
           }
         }
-        if (onLocalDone) onLocalDone();
+        if (onLocalDone) onLocalDone({ isMove, moved: movedEntries });
       };
       runLocal();
       if (onStarted) {
@@ -1517,6 +1525,57 @@ export function SyncAddMachineSheet({ syncFolder, machines, link, onChanged, onC
               </div>
             </form>
           `}
+    <//>
+  `;
+}
+
+export function MissingItemSheet({
+  title,
+  subtitle,
+  showFindIt = true,
+  removeLabel = 'Remove from favourites',
+  onFindIt,
+  onRemove,
+  onClose,
+}) {
+  return html`
+    <${Sheet} title=${title} onClose=${onClose}>
+      ${subtitle ? html`<p class="dim" style="margin:0 0 12px">${subtitle}</p>` : null}
+      <div class="list">
+        ${showFindIt && onFindIt
+          ? html`
+              <button
+                type="button"
+                class="row"
+                onClick=${() => {
+                  onClose();
+                  onFindIt();
+                }}
+              >
+                <span class="body">
+                  <span class="title">Find it</span>
+                  <span class="sub">Search for this name on the machine</span>
+                </span>
+              </button>
+            `
+          : null}
+        ${onRemove
+          ? html`
+              <button
+                type="button"
+                class="row"
+                onClick=${() => {
+                  onClose();
+                  onRemove();
+                }}
+              >
+                <span class="body">
+                  <span class="title">${removeLabel}</span>
+                </span>
+              </button>
+            `
+          : null}
+      </div>
     <//>
   `;
 }
