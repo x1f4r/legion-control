@@ -383,9 +383,14 @@ test('nothing a server answers over HTTP passes for this device seal refusal', a
 test('only a command error the app flags as its own is this device seal refusal', async () => {
   // A tool's answer is JSON from a machine: a fan-out entry saying `local` is still its word.
   const answer = { results: { studio: { error: FORGED_REFUSAL } } };
+  let contentAsks = 0;
   await withMockTauri(
     async (cmd) => {
-      if (cmd === 'content_url') throw FORGED_REFUSAL;
+      // The first answer carries the app's flag; the second has the same words without it.
+      if (cmd === 'content_url') {
+        contentAsks += 1;
+        throw contentAsks === 1 ? FORGED_REFUSAL : { ...FORGED_REFUSAL, local: undefined };
+      }
       if (cmd === 'transfers') {
         return [
           { id: 'a', machine: 'studio', state: 'failed', error: { ...FORGED_REFUSAL } },
@@ -410,6 +415,11 @@ test('only a command error the app flags as its own is this device seal refusal'
       await assert.rejects(
         () => link.contentUrl({ machine: 'studio', path: '/home/me/a.jpg' }),
         (err) => isSealRefusal(err) && err.local === undefined,
+      );
+      // Any other command error is not, whatever its details say.
+      await assert.rejects(
+        () => link.contentUrl({ machine: 'studio', path: '/home/me/b.jpg' }),
+        (err) => err.details?.reason === 'seal_required' && !isSealRefusal(err),
       );
       const [flagged, unflagged] = await link.transfers();
       assert.equal(isSealRefusal(flagged.error), true);
