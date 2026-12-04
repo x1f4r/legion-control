@@ -346,7 +346,7 @@ function ProgramSheet({
           <dt>${technical ? 'cpu' : 'Processor'}</dt>
           <dd>
             ${technical
-              ? `${Math.round(program.wholeCpuPct)}% (${program.cpu_pct}% across cores)`
+              ? `${Math.round(program.wholeCpuPct)}% (${Math.round(program.cpu_pct)}% across cores)`
               : `${Math.round(program.wholeCpuPct)}%`}
           </dd>
           <dt>${technical ? 'memory' : 'Memory'}</dt>
