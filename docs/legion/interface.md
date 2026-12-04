@@ -107,6 +107,24 @@ identical to a working control:
   shares the common unavailable look: **45 percent opacity**, `cursor: default`, and no press
   response.
 
+## Traces and bars
+
+A row on a machine's Overview shows activity as a trace and capacity as a bar: processor and
+graphics load move, and the movement is the information; memory, graphics memory, storage and
+battery are how full something is.
+
+- **Trace:** inline SVG, 28 px tall, the row's full width, the vertical axis fixed at 0 to 100
+  percent, no axes or labels. The line is 1.5 px in the text colour at 70 percent opacity, with
+  the area under it at 8 percent once there are three samples. The newest sample sits at the right
+  edge with a 5 px dot; on a new sample the path is redrawn (it never slides) and only the dot
+  eases to its new height over 400 ms. With fewer than two samples: a hairline baseline and the
+  dot. A pause longer than three refresh intervals is drawn as a gap, never bridged. The trace is
+  amber with its row and `aria-hidden`; the row carries `role="img"` and a label such as
+  "Processor, 34 percent, 64 degrees".
+- **Bar:** 5 px. Its width eases over 400 ms when a value changes, never on first paint.
+- **Values** are mono with tabular digits, so a changing number never moves its neighbours.
+- Reduced motion turns the easing, the attention strip's fade and the row pulse off.
+
 ## Checks
 
 - `node scripts/ui-contact-sheet.mjs --check` renders every icon at 24 px inside `.btn.icon` across

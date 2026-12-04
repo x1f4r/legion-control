@@ -96,35 +96,85 @@ The effect stays `destroy`, so who may stop programs is what the role already sa
 
 ## The screen
 
-Overview, top to bottom. Nothing is shown for a value the machine does not report: no empty
-meters, no dashes.
+Overview, top to bottom. Nothing is drawn for a value the machine does not report: no empty
+meters, no dashes. The one exception is the wide program table, where "--" keeps a column aligned.
 
-1. **State.** One line: "On for 3 days" with "Busy" when the processor or a graphics card is
-   above 60 percent, otherwise "Idle". The existing lines for off, asleep and waking stay.
-2. **Meters.** Processor, Memory, Graphics (use and memory; one row per card when there are
-   several), Storage (the fullest real disk, as free space), Temperature (the hottest reported
-   part), Battery. A meter turns amber when it needs attention: storage under 5 percent free,
-   85 °C or more, battery at 15 percent or less while not charging.
-3. **Using it now.** Up to five programs from `sys.procs {group: true}`, those using at least
+1. **State.** The header reads "Busy · on for 3 days" (Busy when the processor or a graphics card
+   is above 60 percent, otherwise Idle). Stale values add "Not answering · last update 20 s ago",
+   and a paused screen adds "Paused. Tap to update." ("Click" with a mouse); on a phone that line
+   sits above the rows, in the split view beside "Now". The lines for off, asleep and waking stay.
+2. **Attention strip.** Only while a row is amber: "Storage almost full on Photos", or "… and
+   1 more". Tapping it scrolls to the row and pulses it once.
+3. **Now.** Traces for what moves, bars for how full:
+   - Processor: "34% · 64 °C" and a two-minute trace.
+   - Memory: "10 of 64 GB" and a bar; "500 MB left" when under 5 percent is available.
+   - Graphics: one block per card that reports any figure, labelled "Graphics", or by the card's
+     name when there are two or more. "12% · 41 °C" with a trace, then "Graphics memory" with
+     "0.5 of 16 GB" and a bar, or "0.8 GB · shared" without a bar for a card that uses system
+     memory.
+   - Storage: the system disk first ("Storage"), then the fullest; other disks are named by the
+     last part of the mount ("Photos", "D:"). Three at most; "2 more disks" opens all of them.
+   - Fans: "1,150 rpm", "3 fans · up to 1,150 rpm", or "stopped".
+   - Battery: "82% · 3 h 10 min left".
+
+   A row turns amber when it needs attention: storage under 5 percent free (or under 2 GB on a
+   disk that is also under 20 percent free), 85 °C or more on the processor or a card, battery at
+   15 percent or less while not charging, memory under 5 percent available. Technical details adds
+   the raw names (cpu, ram, gpu, vram), load and cores, watts, the card's fan and name, and mounts.
+4. **Not reported.** One dim line under the rows, from `unreported`: "Not reported by tower:
+   processor temperature, fan speed", three at most, then "and 2 more". It opens a sheet with one
+   sentence per item that says why ("macOS does not share this with apps like Legion.", "Install
+   the graphics driver's tools on tower to see this."). A part that timed out is listed only after
+   three ticks in a row. Hardware that is simply absent, such as a desktop's battery, is never
+   listed.
+5. **Using it now.** Up to five programs from `sys.procs {group: true}`, those using at least
    5 percent of the whole processor, 5 percent of memory, or 256 MB of graphics memory. Each row
    is the name, "× 12" when it is several processes, and its largest figure in words: "62% of the
-   processor", "9.1 GB of graphics memory". When nothing qualifies: "Nothing much is running."
-   Tapping a row opens a sheet with all its figures, since when it runs and as whom; with
-   Technical details also the command line and process ids.
-   - **Stop** asks first: "Stop rustc on tower? Anything unsaved in it is lost." It sends the
-     row's members as `targets`. If some are `still_running`, the sheet says so and offers
-     **Force stop**. Refusals are shown as the sentence the node gave.
-   - A device that may not stop programs sees the sentence that says so instead of the button,
-     as everywhere else.
-4. **Running** (jobs started through Legion) and the details list stay as they are.
+   processor", "9.1 GB of graphics memory". When nothing qualifies: "Nothing much is running." A
+   last row, "All programs", opens a sheet with the top 30, sorted by Processor, Memory or
+   Graphics (`sort` on `sys.procs`). Tapping a program opens a sheet with all its figures, since
+   when it runs and as whom; with Technical details also the command line and process ids.
+   - **Stop** asks first: "Stop rustc on tower? Anything unsaved in it is lost.", or "Stop all 12
+     rustc programs on tower? Anything unsaved in them is lost." It sends the row's members as
+     `targets`. If some are `still_running`, the sheet says so and offers **Force stop** for those.
+     Refusals are shown as the sentence the node gave. On a phone, swiping a row left reveals Stop,
+     which opens the same question.
+   - A program with `protected` says why instead of offering Stop ("tower needs this program to
+     run, so Legion will not stop it.").
+   - A device that may not stop programs on that machine sees "This device may not stop programs
+     on tower." What a device may do is read per machine, since a role can differ between machines.
+6. **Running now.** Jobs started through Legion, from `job.list {state: "running"}` on the
+   screen's own schedule.
+7. **About.** System, Legion version, On for, and what keeps the machine busy. A machine that is
+   off still shows System and Legion from the last answer it gave, never old meters.
 
-Refreshing: while Overview is visible and the app is in front, `sys.info` and
-`sys.procs {group: true, limit: 12}` every five seconds. A tick is skipped while the previous
-answer is outstanding, so calls never pile up on a slow connection. Values older than fifteen
-seconds are dimmed. Hidden screens ask nothing.
+From 680 px wide the Overview has two columns: Now on the left; programs, jobs and About on the
+right. The programs become a table with Processor, Memory and Graphics mem columns, and the column
+headers sort it.
 
-On the Machines list a machine gets one amber word when a meter above is amber ("Storage almost
-full", "Running hot", "Battery low"), from the `sys.info` the list already has. No extra calls.
+Refreshing: a tick runs only while the Overview (or its All programs sheet) is on screen, the app
+is in front, the machine answers, and no earlier tick is outstanding.
+
+- Every 5 seconds: `sys.info {parts: ["cpu", "memory", "gpus", "sensors", "battery"]}` and
+  `sys.procs {group: true, limit: 12}`. Every 10 seconds also `job.list {state: "running",
+  limit: 20}`. Every minute, on open, on pull to refresh and after a stop: `sys.info` without
+  `parts` (adding disks and the system) and `power.status`. Disks stay out of the 5-second tick
+  because listing them touches every mount, including slow network ones.
+- Attention: every 5 seconds while someone used the app in the last 3 minutes, every 30 seconds
+  until 15 minutes, then paused until the next click, key, scroll or touch, which asks at once.
+- Failures wait 5, 10, 20, then 30 seconds; three in a row ask the fleet to re-check the machine.
+  Values with no fresh answer for 15 seconds (90 while relaxed) are dimmed.
+- Hidden, suspended or left: timers stop and outstanding calls are aborted. Coming back asks once,
+  then resumes the schedule.
+- Older nodes: `parts` and `sort` are left out for a machine whose tool list lacks them, and when a
+  node refuses one with `invalid_args` the call is repeated without it and that is remembered for
+  that machine.
+- Traces keep two minutes (24 points) in memory for the three machines viewed last; nothing is
+  stored.
+
+On the Machines list a machine gets one amber word when a row above is amber ("Storage almost
+full", "Running hot", "Battery low", "Memory almost full"), from the `sys.info` the list already
+has. No extra calls.
 
 ## Wake it and continue
 
@@ -242,6 +292,8 @@ machine; this document does not include it.
 - Grouping: sums, ordering, the 64-member cap and `more`.
 - `sys.kill` with `targets`: stopped, already gone, a reused id, one that ignores the request
   until forced, and each refusal.
-- Interface: meters absent when values are absent; amber thresholds; the stop and force-stop
-  flow; refresh never overlapping; wake and continue with a clock under test control, including
-  timeout, leaving the screen, and two waiters sharing one wake.
+- Interface: rows absent when values are absent; amber thresholds; the not-reported line; the
+  stop and force-stop flow; the refresh schedule (5 seconds, relaxed, paused, hidden, backoff)
+  never overlapping and counted call by call; older nodes without `parts`; wake and continue with
+  a clock under test control, including timeout, leaving the screen, and two waiters sharing one
+  wake.
