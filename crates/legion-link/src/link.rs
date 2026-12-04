@@ -153,7 +153,9 @@ pub struct LinkConfig {
 pub struct RatchetMemory {
     /// The machine's name when its entry was dropped.
     pub node: String,
-    /// Its pinned host keys then.
+    /// Its pinned host keys then, as `"<algo> <base64>"` without comments. Records saved before
+    /// keys were stored this way may still hold whole key lines; [`RatchetMemory::matches`] reads
+    /// both.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_keys: Vec<String>,
 }
@@ -165,18 +167,20 @@ impl RatchetMemory {
             host_keys: entry
                 .target
                 .as_ref()
-                .map(|t| t.host_keys.clone())
+                .map(|t| canonical_host_keys(&t.host_keys).into_iter().collect())
                 .unwrap_or_default(),
         }
     }
 
     /// Whether `entry` is the remembered machine: the same name, or any of the same host keys.
+    /// Keys compare by algorithm and key alone, so a key line taught again with another comment,
+    /// or none, is still the same key.
     fn matches(&self, entry: &NodeLink) -> bool {
         self.node == entry.node
-            || entry
-                .target
-                .as_ref()
-                .is_some_and(|t| t.host_keys.iter().any(|k| self.host_keys.contains(k)))
+            || entry.target.as_ref().is_some_and(|t| {
+                !canonical_host_keys(&t.host_keys)
+                    .is_disjoint(&canonical_host_keys(&self.host_keys))
+            })
     }
 }
 
@@ -9329,7 +9333,7 @@ mod tests {
             link.config().ratchet_memory,
             vec![RatchetMemory {
                 node: "pi".to_owned(),
-                host_keys: pi.host_keys.clone(),
+                host_keys: canonical_host_keys(&pi.host_keys).into_iter().collect(),
             }]
         );
 
@@ -9382,6 +9386,97 @@ mod tests {
         cfg.clear_forgotten("pi");
         cfg.upsert_node(NodeLink::learned("pi", endpoint_target(15), None, "tower"));
         assert!(!cfg.node("pi").unwrap().sealed);
+    }
+
+    /// `pi`'s key line with `comment` in place of its own, or with none.
+    fn host_key_with_comment(seed: u8, comment: Option<&str>) -> String {
+        let line = test_host_key(seed);
+        let mut parts = line.split_whitespace();
+        let (algo, blob) = (parts.next().unwrap(), parts.next().unwrap());
+        comment.map_or_else(
+            || format!("{algo} {blob}"),
+            |c| format!("{algo} {blob} {c}"),
+        )
+    }
+
+    /// A remembered machine taught again under another name keeps its ratchet though its key
+    /// line comes back with another comment or none: only the algorithm and key say which key
+    /// it is.
+    #[tokio::test]
+    async fn the_ratchet_memory_knows_a_host_key_whatever_its_comment() {
+        let mut pi = endpoint_target(12);
+        pi.host_keys = vec![host_key_with_comment(12, Some("root@pi"))];
+        let taught = host_key_with_comment(12, Some("me@pi"));
+        let replies = Arc::new(Mutex::new(vec![json!({
+            "results": {
+                "berry": {
+                    "ok": {
+                        "node": "berry",
+                        "hosts": pi.hosts.clone(),
+                        "port": 22,
+                        "user": "me",
+                        "host_keys": [taught],
+                    }
+                }
+            }
+        })]));
+        let opener: SessionOpener = Arc::new(move |entry, _, cancel| {
+            let replies = Arc::clone(&replies);
+            Box::pin(async move {
+                let (r, w) = spawn_endpoint_responder(entry.node.clone(), replies);
+                Session::open_io(r, w, &entry.node, None, Duration::from_secs(5), cancel).await
+            })
+        });
+        let mut cfg = LinkConfig {
+            device_key: Some("dummy-key".to_owned()),
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        cfg.upsert_node(NodeLink::ssh("hub", endpoint_target(11), None));
+        let mut learned = NodeLink::learned("pi", pi.clone(), None, "tower");
+        learned.sealed = true;
+        cfg.upsert_node(learned);
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+
+        assert!(link.forget("tower").await);
+        let report = link.learn_from("hub").await.unwrap();
+        assert_eq!(report.added, vec!["berry".to_owned()]);
+        let cfg = link.config();
+        assert!(
+            cfg.node("berry").unwrap().sealed,
+            "the same key with another comment must keep the ratchet"
+        );
+        assert!(cfg.ratchet_memory.is_empty());
+        link.close().await;
+
+        // The same through `upsert_node`, with no comment at all.
+        let mut cfg = LinkConfig::default();
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        let mut learned = NodeLink::learned("pi", pi.clone(), None, "tower");
+        learned.sealed = true;
+        cfg.upsert_node(learned);
+        cfg.forget_node("tower");
+        let mut bare = endpoint_target(12);
+        bare.host_keys = vec![host_key_with_comment(12, None)];
+        cfg.upsert_node(NodeLink::learned("berry", bare, None, "hub"));
+        assert!(cfg.node("berry").unwrap().sealed);
+    }
+
+    /// A record saved before keys were stored without comments still matches the machine.
+    #[test]
+    fn a_ratchet_record_saved_with_whole_key_lines_still_matches() {
+        let mut cfg = LinkConfig {
+            ratchet_memory: vec![RatchetMemory {
+                node: "pi".to_owned(),
+                host_keys: vec![host_key_with_comment(12, Some("root@pi"))],
+            }],
+            ..LinkConfig::default()
+        };
+        let mut taught = endpoint_target(12);
+        taught.host_keys = vec![host_key_with_comment(12, Some("me@pi"))];
+        cfg.upsert_node(NodeLink::learned("berry", taught, None, "hub"));
+        assert!(cfg.node("berry").unwrap().sealed);
+        assert!(cfg.ratchet_memory.is_empty());
     }
 
     #[test]
