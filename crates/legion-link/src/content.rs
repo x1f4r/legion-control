@@ -5119,4 +5119,262 @@ mod tests {
         assert_eq!(out3, *payload);
         assert_eq!(session_opens.load(Ordering::SeqCst), 3);
     }
+
+    // -----------------------------------------------------------------------------------------
+    // Streams through an unsealed relay
+    // -----------------------------------------------------------------------------------------
+
+    /// The `get` headers channels were asked for, each with the node it went to.
+    type SeenRequests = Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>;
+
+    /// One `legion stream` channel on `node` serving `get` windows of `payload`, relayed or
+    /// direct, and logging each header it is sent. `after_first_ready` runs once, between the
+    /// first window's ready line and its bytes.
+    fn serve_get_channel(
+        node: &'static str,
+        payload: Arc<Vec<u8>>,
+        seen: SeenRequests,
+        mut after_first_ready: Option<Box<dyn FnOnce() + Send>>,
+    ) -> RawStream {
+        let (client_in, mut server_out) = tokio::io::duplex(256 * 1024);
+        let (server_in, client_out) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let greeting = b"{\"protocol\":1,\"capabilities\":[\"stream.relay\"]}\n";
+            if server_out.write_all(greeting).await.is_err() {
+                return;
+            }
+            let mut reader = BufReader::new(server_in);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let header: Value = serde_json::from_str(&line).unwrap();
+                seen.lock().unwrap().push((node, header.clone()));
+                let request = header.get("request").cloned().unwrap_or(header);
+                let keep_open = request["keep_open"].as_bool().unwrap_or(false);
+                let size = payload.len();
+                let offset = usize::try_from(request["offset"].as_u64().unwrap_or(0))
+                    .unwrap()
+                    .min(size);
+                let length = request["length"].as_u64().map_or(size - offset, |n| {
+                    usize::try_from(n).unwrap().min(size - offset)
+                });
+                let ready = json!({
+                    "size": size,
+                    "offset": offset,
+                    "length": length,
+                    "mtime": { "secs": 1_700_000_000i64, "nanos": 0u32 },
+                    "keep_open": keep_open,
+                });
+                if server_out
+                    .write_all(format!("{ready}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if let Some(hook) = after_first_ready.take() {
+                    hook();
+                }
+                if server_out
+                    .write_all(&payload[offset..offset + length])
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if !keep_open {
+                    break;
+                }
+                if server_out.write_all(b"{\"done\":true}\n").await.is_err() {
+                    break;
+                }
+                let _ = server_out.flush().await;
+            }
+            let _ = server_out.shutdown().await;
+        });
+        RawStream {
+            reader: Box::new(client_in),
+            writer: Box::new(client_out),
+            stderr: None,
+            cancel: CancellationToken::new(),
+            park: None,
+            guard: None,
+        }
+    }
+
+    /// Reopens a stream on `pi`'s own route, as a sealed session would, without ever reporting
+    /// the move ahead of a reopen. That stands in for a ratchet engaging between a stream's own
+    /// check and its gate's, so only the gate keeps the next window from the relay.
+    struct OwnRouteOnReopen {
+        policy: Option<WindowPolicy>,
+        payload: Arc<Vec<u8>>,
+        seen: SeenRequests,
+    }
+
+    impl StreamOpener for OwnRouteOnReopen {
+        fn window_policy(&self) -> Option<WindowPolicy> {
+            self.policy
+        }
+
+        fn open_stream(
+            &self,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>> {
+            let raw = serve_get_channel(
+                "pi",
+                Arc::clone(&self.payload),
+                Arc::clone(&self.seen),
+                None,
+            );
+            Box::pin(async move { Ok(raw) })
+        }
+
+        fn open_stream_for_reopen(&self, cancel: CancellationToken) -> ReopenedStreamFuture<'_> {
+            Box::pin(async move { Ok((self.open_stream(cancel).await?, true)) })
+        }
+    }
+
+    /// `tower`, paired, and `pi`, learned through it and not ratcheted. Neither is ever
+    /// connected to: the streams under test are handed their channels.
+    fn relay_link() -> Link {
+        let target = crate::SshTarget {
+            hosts: vec!["192.0.2.1".to_owned()],
+            port: 22,
+            user: "me".to_owned(),
+            host_keys: vec!["ssh-ed25519 AAAA".to_owned()],
+        };
+        let mut config = LinkConfig::default();
+        config.upsert_node(NodeLink::ssh("tower", target.clone(), None));
+        config.upsert_node(NodeLink::learned("pi", target, None, "tower"));
+        let opener: SessionOpener = Arc::new(|entry, _, _| {
+            Box::pin(async move {
+                Err(
+                    ErrorBody::new(ErrorCode::Unreachable, "Not reachable in this test.")
+                        .with_machine(&entry.node),
+                )
+            })
+        });
+        Link::with_opener(config, LinkOptions::default(), opener)
+    }
+
+    /// Opens `pi`'s file through the unsealed relay `tower` on the channel `relay`.
+    async fn open_relayed(
+        link: &Link,
+        opener: Arc<OwnRouteOnReopen>,
+        relay: RawStream,
+        length: Option<u64>,
+    ) -> ContentStream {
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(5);
+        let greeted = greet_raw_stream(relay, "tower", STREAM_BUF_BYTES, timeout, &cancel)
+            .await
+            .unwrap();
+        let gate = link.relay_gate("tower", &crate::relay_gate::Reach::One("pi".to_owned()));
+        handshake_get_relayed(
+            greeted,
+            opener,
+            "pi",
+            gate,
+            "/home/me/notes.bin",
+            0,
+            length,
+            None,
+            timeout,
+            cancel,
+            ContentStreamOptions::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The node, offset and length of each `get` asked for, relayed or direct.
+    fn asked(seen: &SeenRequests) -> Vec<(&'static str, u64, Option<u64>)> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|(node, header)| {
+                let request = header.get("request").unwrap_or(header);
+                (
+                    *node,
+                    request["offset"].as_u64().unwrap(),
+                    request["length"].as_u64(),
+                )
+            })
+            .collect()
+    }
+
+    /// A ratchet engaging between a relayed window's ready line and its bytes keeps the next
+    /// window from the relay at the read that would have asked for it ahead: the bytes read
+    /// stand, and the rest comes over the machine's own route.
+    #[tokio::test]
+    async fn a_ratchet_under_a_relayed_window_moves_the_read_ahead_to_the_machines_own_route() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..64u8).collect());
+        let seen = SeenRequests::default();
+        let link = relay_link();
+        let ratchet = link.clone();
+        let relay = serve_get_channel(
+            "tower",
+            Arc::clone(&payload),
+            Arc::clone(&seen),
+            Some(Box::new(move || ratchet.mark_node_sealed("pi"))),
+        );
+        let opener = Arc::new(OwnRouteOnReopen {
+            policy: Some(WindowPolicy {
+                initial_bytes: 16,
+                max_bytes: 16,
+            }),
+            payload: Arc::clone(&payload),
+            seen: Arc::clone(&seen),
+        });
+        let mut stream = open_relayed(&link, opener, relay, None).await;
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, *payload);
+        let asked = asked(&seen);
+        assert_eq!(asked[0], ("tower", 0, Some(16)), "{asked:?}");
+        assert!(
+            asked[1..].iter().all(|(node, _, _)| *node == "pi"),
+            "{asked:?}"
+        );
+        assert_eq!(asked[1].1, 16, "{asked:?}");
+    }
+
+    /// Through an unsealed relay, a stream with no window policy still asks again at least every
+    /// [`SSH_STREAM_MAX_WINDOW`] bytes, however long a range it was opened for, so a ratchet
+    /// engaging under it takes effect by the next chunk.
+    #[tokio::test]
+    async fn a_relayed_stream_without_a_window_policy_asks_again_every_four_mib() {
+        let window = usize::try_from(SSH_STREAM_MAX_WINDOW).unwrap();
+        let payload: Arc<Vec<u8>> = Arc::new((0..window + 16).map(|i| (i % 251) as u8).collect());
+        for length in [None, Some(SSH_STREAM_MAX_WINDOW + 1024 * 1024)] {
+            let seen = SeenRequests::default();
+            let link = relay_link();
+            let relay = serve_get_channel("tower", Arc::clone(&payload), Arc::clone(&seen), None);
+            let opener = Arc::new(OwnRouteOnReopen {
+                policy: None,
+                payload: Arc::clone(&payload),
+                seen: Arc::clone(&seen),
+            });
+            let mut stream = open_relayed(&link, opener, relay, length).await;
+            let mut all = Vec::new();
+            stream.read_to_end(&mut all).await.unwrap();
+            assert_eq!(all.len(), payload.len(), "opened for {length:?}");
+            assert!(all == *payload, "opened for {length:?}");
+            let asked = asked(&seen);
+            assert_eq!(
+                asked[0],
+                ("tower", 0, Some(SSH_STREAM_MAX_WINDOW)),
+                "opened for {length:?}: {asked:?}"
+            );
+            assert_eq!(asked.len(), 2, "opened for {length:?}: {asked:?}");
+            assert_eq!(asked[1].0, "pi", "opened for {length:?}: {asked:?}");
+            assert_eq!(
+                asked[1].1, SSH_STREAM_MAX_WINDOW,
+                "opened for {length:?}: {asked:?}"
+            );
+        }
+    }
 }
