@@ -111,6 +111,11 @@ pub(crate) fn validate_blake3_hash(hash: &str, machine: &str) -> Result<(), Erro
     Ok(())
 }
 
+/// Says whether an upload carried by an unsealed relay may still hand anything back: `Err` with
+/// the refusal once the target's ratchet has engaged, from the link's one relay gate
+/// (`Link::accept_relayed`).
+pub(crate) type RelayRule = Arc<dyn Fn() -> Result<(), ErrorBody> + Send + Sync>;
+
 /// Async resumable file upload stream returned by [`Link::open_put`](crate::Link::open_put).
 ///
 /// After the `put` handshake completes, [`PutStream::offset`] reports how many bytes the target
@@ -139,6 +144,9 @@ pub struct PutStream {
     channel_cancel: CancellationToken,
     _guard: Option<Box<dyn Send + Sync>>,
     _flight: Option<Box<dyn Send + Sync>>,
+    /// Set when the upload goes through an unsealed relay, whose word for the target stops
+    /// counting once the target's ratchet engages.
+    relay_rule: Option<RelayRule>,
 }
 
 impl PutStream {
@@ -188,6 +196,11 @@ impl PutStream {
     ///
     /// Uses a short bounded read timeout so a half-closed peer can never stall error handling.
     pub async fn read_error_after_write_failure(mut self) -> Option<ErrorBody> {
+        let found = self.read_error_unchecked().await;
+        self.relay_rule_refusal().or(found)
+    }
+
+    async fn read_error_unchecked(&mut self) -> Option<ErrorBody> {
         drop(self.writer.take());
         let wait = self.timeout.min(Duration::from_secs(2));
         let mut line = Vec::new();
@@ -221,9 +234,36 @@ impl PutStream {
         self._flight = Some(guard);
     }
 
+    /// Holds every write, the final confirmation and any error read after a failed write to
+    /// `rule`, for an upload carried by an unsealed relay.
+    pub(crate) fn hold_to_relay_rule(&mut self, rule: RelayRule) {
+        self.relay_rule = Some(rule);
+    }
+
+    /// The relay rule's refusal, if this upload goes through an unsealed relay and the target's
+    /// ratchet has engaged; the channel is closed then, so nothing more goes through the relay.
+    fn relay_rule_refusal(&self) -> Option<ErrorBody> {
+        let refusal = self.relay_rule.as_ref()?().err()?;
+        self.channel_cancel.cancel();
+        Some(refusal)
+    }
+
     /// Flushes the upload stream, signals EOF, and waits for the remote machine to verify the
     /// BLAKE3 hash and atomically rename the file into place.
+    ///
+    /// Through an unsealed relay, the confirmation counts only while the target is unsealed.
     pub async fn finish(mut self) -> Result<PutResult, ErrorBody> {
+        if let Some(refusal) = self.relay_rule_refusal() {
+            return Err(refusal);
+        }
+        let confirmed = self.finish_unchecked().await;
+        match self.relay_rule_refusal() {
+            Some(refusal) => Err(refusal),
+            None => confirmed,
+        }
+    }
+
+    async fn finish_unchecked(&mut self) -> Result<PutResult, ErrorBody> {
         if self.cancel.is_cancelled() {
             self.channel_cancel.cancel();
             return Err(ErrorBody::new(
@@ -347,6 +387,12 @@ impl AsyncWrite for PutStream {
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        if let Some(refusal) = self.relay_rule_refusal() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                refusal.message,
+            )));
         }
         if (buf.len() as u64) > self.remaining {
             return Poll::Ready(Err(io::Error::new(
@@ -642,6 +688,7 @@ async fn handshake_put_from_source(
         channel_cancel,
         _guard: guard,
         _flight: None,
+        relay_rule: None,
     })
 }
 

@@ -86,6 +86,16 @@ pub struct RoutedValue {
     pub route: Route,
 }
 
+impl RoutedValue {
+    /// The node that answered for `machine`: the machine itself, or the relay that carried it.
+    fn answering(&self, machine: &str) -> String {
+        match &self.route {
+            Route::Direct => machine.to_owned(),
+            Route::Relay { via } => via.clone(),
+        }
+    }
+}
+
 /// Observed runtime reachability status for a machine known to [`Link`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1941,7 +1951,8 @@ impl Link {
     }
 
     /// Lists tools offered by `node`, passing `on` through untouched when provided, and returns
-    /// the `ToolsResult` JSON object (`{"tools": [...]}`).
+    /// the `ToolsResult` JSON object (`{"tools": [...]}`). A listing asked of one other machine
+    /// is held to the relay rule (see [`Link::accept_relayed`]).
     pub async fn tools(&self, node: &str, on: Option<Value>) -> Result<Value, ErrorBody> {
         self.ensure_reaper();
         let target = parse_optional_target(on)?;
@@ -1956,19 +1967,27 @@ impl Link {
                 let _flight2 = fresh.acquire_flight();
                 fresh
                     .session
-                    .tools(target, cancel)
+                    .tools(target.clone(), cancel)
                     .await
                     .map_err(|err| self.handle_call_error(node, &fresh.session, err))
             }
             Err(err) => Err(self.handle_call_error(node, &live.session, err)),
-        }?;
-        serde_json::to_value(&result).map_err(|err| {
-            ErrorBody::new(
-                ErrorCode::Internal,
-                format!("Could not serialize tools result: {err}."),
-            )
-            .with_machine(node)
-        })
+        }
+        .and_then(|result| {
+            serde_json::to_value(&result).map_err(|err| {
+                ErrorBody::new(
+                    ErrorCode::Internal,
+                    format!("Could not serialize tools result: {err}."),
+                )
+                .with_machine(node)
+            })
+        });
+        // Relay-return site 3. The `tools` op lists the answering node's own tools whatever `on`
+        // says, so only a listing asked of one other machine is that machine's answer.
+        match target.as_ref().map(Reach::of) {
+            Some(Reach::One(machine)) => self.accept_relayed(&machine, node, result),
+            Some(Reach::Listed(_) | Reach::All) | None => result,
+        }
     }
 
     /// Calls `tool` on `machine` using direct-first routing with relay fallback:
@@ -2198,11 +2217,6 @@ impl Link {
                 .await
             {
                 Ok(value) => {
-                    // The ratchet engaged while the relay was answering: only the machine's
-                    // sealed session may answer for it now.
-                    if self.is_node_sealed(machine) {
-                        return Err(ratcheted_in_flight_error(machine, &relay));
-                    }
                     let status = if in_unsynced_backoff || learned_auth_err.is_some() {
                         MachineRouteStatus::NotSyncedYet {
                             introducer: entry_learned_from.clone(),
@@ -2223,9 +2237,6 @@ impl Link {
                         continue;
                     }
                     if !is_unsent(&err) {
-                        if self.is_node_sealed(machine) {
-                            return Err(ratcheted_in_flight_error(machine, &relay));
-                        }
                         if in_unsynced_backoff || learned_auth_err.is_some() {
                             self.record_route(
                                 machine,
@@ -2321,7 +2332,7 @@ impl Link {
     /// to the answering node's unsealed fan-out. The answering node's fan-out is trusted only for
     /// the machines it was sent: anything else it puts in its answer is dropped, and a machine it
     /// leaves out gets an error entry. So does a machine whose ratchet engages while the call is in
-    /// flight, in place of the answer the node gave for it unsealed.
+    /// flight, in place of the answer the node gave for it unsealed (see [`Link::accept_relayed`]).
     pub async fn call_any_with_id(
         &self,
         call_id: Option<String>,
@@ -2336,24 +2347,13 @@ impl Link {
         let target = parse_optional_target(on)?;
         let (cancel, _active_guard) = self.register_call_id(call_id)?;
 
-        // A node answers a list naming one machine with that machine's own result, as it answers
-        // `on: "<machine>"`, so both take the machine's own route.
-        let sole = match &target {
-            Some(Target::One(machine)) => Some(machine.as_str()),
-            Some(Target::Many(names)) => sole_name(names),
-            Some(Target::All) | None => None,
-        };
-        if let Some(machine) = sole {
+        if let Some(Reach::One(machine)) = target.as_ref().map(Reach::of) {
             let routed = self
-                .call_machine_routed(machine, tool, args, cancel, &mut events)
+                .call_machine_routed(&machine, tool, args, cancel, &mut events)
                 .await?;
-            let answering = match routed.route {
-                Route::Direct => machine.to_owned(),
-                Route::Relay { via } => via,
-            };
-            return Ok((answering, routed.value));
+            return Ok((routed.answering(&machine), routed.value));
         }
-        if let Some(fan_out @ (Target::All | Target::Many(_))) = &target
+        if let Some(fan_out) = &target
             && self.has_sealed_nodes()
         {
             let split = self
@@ -2364,19 +2364,12 @@ impl Link {
                 .await;
         }
 
-        let candidates = self.any_node_candidates(preferred)?;
-        let (node, value) = self
-            .call_first_answering(candidates, tool, args, target.clone(), cancel, &mut events)
-            .await?;
         // Nothing was ratcheted when the call left, but a machine can ratchet while it is in
-        // flight, and from then on the answering node may not answer for it.
-        let value = match &target {
-            Some(Target::Many(_) | Target::All) => {
-                self.drop_answers_ratcheted_in_flight(&node, value)
-            }
-            Some(Target::One(_)) | None => value,
-        };
-        Ok((node, value))
+        // flight; `call_with_cancel` holds the node's answer for it to the relay rule.
+        let candidates = self.any_node_candidates(preferred)?;
+        self.call_first_answering(candidates, tool, args, target, cancel, &mut events)
+            .await
+            .map_err(|unanswered| unanswered.error)
     }
 
     /// Configured nodes in the order fleet-wide calls try them: `preferred` first, then paired,
@@ -2403,7 +2396,8 @@ impl Link {
     }
 
     /// Sends one call with `target` to the first of `candidates` that answers, failing over only
-    /// while attempts provably never sent the request. Returns the answering node and its result.
+    /// while attempts provably never sent the request. Returns the answering node and its result,
+    /// already held to the relay rule by [`Link::call_with_cancel`].
     async fn call_first_answering(
         &self,
         candidates: Vec<String>,
@@ -2412,7 +2406,7 @@ impl Link {
         target: Option<Target>,
         cancel: CancellationToken,
         events: &mut impl FnMut(Value),
-    ) -> Result<(String, Value), ErrorBody> {
+    ) -> Result<(String, Value), UnansweredCall> {
         let mut last_err: Option<ErrorBody> = None;
         let mut auth_err: Option<ErrorBody> = None;
 
@@ -2435,7 +2429,7 @@ impl Link {
                 }
                 Err(err) => {
                     if !is_unsent(&err) {
-                        return Err(err);
+                        return Err(UnansweredCall::from(&candidate, err));
                     }
                     if is_device_removed_or_unknown(&err) {
                         let is_learned = self.is_learned(&candidate);
@@ -2451,20 +2445,20 @@ impl Link {
                         last_err = Some(err);
                         continue;
                     }
-                    return Err(err);
+                    return Err(UnansweredCall::from(&candidate, err));
                 }
             }
         }
 
         if let Some(err) = auth_err {
-            return Err(err);
+            return Err(UnansweredCall::unsent(err));
         }
-        Err(last_err.unwrap_or_else(|| {
+        Err(UnansweredCall::unsent(last_err.unwrap_or_else(|| {
             ErrorBody::new(
                 ErrorCode::Unreachable,
                 "Could not reach any configured node.",
             )
-        }))
+        })))
     }
 
     /// Whether any configured node has an engaged sealed ratchet.
@@ -2476,20 +2470,6 @@ impl Link {
             .nodes
             .iter()
             .any(|n| n.sealed)
-    }
-
-    /// Replaces the entry in `node`'s fan-out answer for every machine that is ratcheted now with
-    /// an error. Used for a call sent while no machine was ratcheted, so each such machine
-    /// ratcheted while the call was in flight, and only its sealed session may answer for it.
-    fn drop_answers_ratcheted_in_flight(&self, node: &str, mut answer: Value) -> Value {
-        if let Some(results) = answer.get_mut("results").and_then(Value::as_object_mut) {
-            for (machine, entry) in results.iter_mut() {
-                if self.is_node_sealed(machine) {
-                    *entry = json!({ "error": ratcheted_in_flight_error(machine, node) });
-                }
-            }
-        }
-        answer
     }
 
     /// Decides how a fleet-wide call is divided once some machines have an engaged ratchet.
@@ -2568,7 +2548,7 @@ impl Link {
                 &mut |_| {},
             )
             .await
-            .map_err(|mut err| {
+            .map_err(|UnansweredCall { error: mut err, .. }| {
                 err.message = format!(
                     "Could not list the machines `on: \"all\"` covers, so ratcheted machines could not be kept off the unsealed fan-out: {}",
                     err.message
@@ -2602,7 +2582,9 @@ impl Link {
     /// as one fan-out, all at once, forwarding every event as it arrives. Each session stamps its
     /// events with its own machine name, so a ratcheted machine's events carry that machine and
     /// the fan-out's carry the node that ran it, as they always have. The fan-out's answer is
-    /// taken only for the machines sent to it (see [`keep_sent_machines`]). Returns the node that
+    /// taken only for the machines sent to it (see [`Link::keep_sent_machines`]), and each of
+    /// those entries is held to the relay rule again when the results are merged, since a rest
+    /// machine can ratchet while the sealed calls are still running. Returns the node that
     /// carried the rest (else `preferred`) and the merged result, which holds an entry for every
     /// machine even when none of them answered.
     async fn call_split(
@@ -2649,7 +2631,7 @@ impl Link {
                 Some(via) => vec![via.clone()],
                 None => match self.any_node_candidates(preferred) {
                     Ok(candidates) => candidates,
-                    Err(err) => return Some(Err(err)),
+                    Err(err) => return Some(Err(UnansweredCall::unsent(err))),
                 },
             };
             let mut forward = |event: Value| {
@@ -2703,43 +2685,40 @@ impl Link {
         match rest_outcome {
             None => {}
             Some(Ok((node, value))) => {
-                if let Some(machine) = only_rest {
-                    // `node` answered for its one machine bare, but not even that answer counts
-                    // once the machine's ratchet has engaged, as it can while the call is in flight.
-                    let outcome = if self.is_node_sealed(&machine) {
-                        MachineOutcome::Error(ratcheted_in_flight_error(&machine, &node))
-                    } else {
-                        MachineOutcome::Ok(value)
-                    };
+                // `call_with_cancel` held this answer to the relay rule when it arrived: a lone
+                // rest machine's answer is bare, a longer rest's a fan-out cut to the machines
+                // sent. Each entry is held to it again here, at the moment it is handed over.
+                let entries = match only_rest {
+                    Some(machine) => BTreeMap::from([(machine, MachineOutcome::Ok(value))]),
+                    None => match serde_json::from_value::<FanOut>(value) {
+                        Ok(fan_out) => self.keep_sent_machines(&node, &rest, fan_out),
+                        Err(_) => rest
+                            .iter()
+                            .map(|machine| {
+                                let err = not_a_fan_out_error(&node).with_machine(machine);
+                                (machine.clone(), MachineOutcome::Error(err))
+                            })
+                            .collect(),
+                    },
+                };
+                for (machine, outcome) in entries {
+                    let outcome = self.accept_relayed_entry(&machine, &node, outcome);
                     results.insert(machine, outcome);
-                } else {
-                    match serde_json::from_value::<FanOut>(value) {
-                        Ok(fan_out) => {
-                            let kept = keep_sent_machines(&node, &rest, fan_out, |machine| {
-                                self.is_node_sealed(machine)
-                            });
-                            results.extend(kept);
-                        }
-                        Err(_) => {
-                            let err = ErrorBody::new(
-                                ErrorCode::Internal,
-                                format!("{node} answered the fan-out without per-machine results."),
-                            );
-                            for machine in rest {
-                                results.insert(
-                                    machine.clone(),
-                                    MachineOutcome::Error(err.clone().with_machine(machine)),
-                                );
-                            }
-                        }
-                    }
                 }
                 answering = Some(node);
             }
-            Some(Err(err)) => {
+            Some(Err(UnansweredCall { node, error })) => {
+                // A sent error is the node's word for every rest machine, so each entry is held
+                // to the relay rule again; an error that never left this device is not.
+                let via = node.filter(|_| !is_unsent(&error));
                 for machine in rest {
-                    let entry = with_machine_if_missing(err.clone(), &machine);
-                    results.insert(machine, MachineOutcome::Error(entry));
+                    let entry = with_machine_if_missing(error.clone(), &machine);
+                    let entry = MachineOutcome::Error(entry);
+                    let entry = match &via {
+                        Some(via) => self.accept_relayed_entry(&machine, via, entry),
+                        None => entry,
+                    };
+                    results.insert(machine, entry);
                 }
             }
         }
@@ -2771,18 +2750,9 @@ impl Link {
     ) -> Result<(String, Value), ErrorBody> {
         let parsed = parse_optional_target(on.clone())?;
         // A list naming one machine, however often, is that machine's own listing too.
-        let sole = match &parsed {
-            Some(Target::One(machine)) => Some(machine.as_str()),
-            Some(Target::Many(names)) => sole_name(names),
-            Some(Target::All) | None => None,
-        };
-        if let Some(machine) = sole {
-            let routed = self.tools_machine(machine).await?;
-            let answering = match routed.route {
-                Route::Direct => machine.to_owned(),
-                Route::Relay { via } => via,
-            };
-            return Ok((answering, routed.value));
+        if let Some(Reach::One(machine)) = parsed.as_ref().map(Reach::of) {
+            let routed = self.tools_machine(&machine).await?;
+            return Ok((routed.answering(&machine), routed.value));
         }
 
         let all_candidates = self.ordered_candidates(preferred);
@@ -3139,11 +3109,6 @@ impl Link {
                 .await
             {
                 Ok(value) => {
-                    // The ratchet engaged while the relay was answering: only the machine's
-                    // sealed session may answer for it now.
-                    if self.is_node_sealed(machine) {
-                        return Err(ratcheted_in_flight_error(machine, &relay));
-                    }
                     let status = if in_unsynced_backoff || learned_auth_err.is_some() {
                         MachineRouteStatus::NotSyncedYet {
                             introducer: entry_learned_from.clone(),
@@ -3164,9 +3129,6 @@ impl Link {
                         continue;
                     }
                     if !is_unsent(&err) {
-                        if self.is_node_sealed(machine) {
-                            return Err(ratcheted_in_flight_error(machine, &relay));
-                        }
                         if in_unsynced_backoff || learned_auth_err.is_some() {
                             self.record_route(
                                 machine,
@@ -3749,11 +3711,6 @@ impl Link {
                 .await
             {
                 Ok(stream) => {
-                    // The ratchet engaged while the relay was answering: only the machine's
-                    // sealed session may answer for it now.
-                    if self.is_node_sealed(machine) {
-                        return Err(ratcheted_in_flight_error(machine, &relay));
-                    }
                     let status = if in_unsynced_backoff || learned_auth_err.is_some() {
                         MachineRouteStatus::NotSyncedYet {
                             introducer: entry_learned_from.clone(),
@@ -3777,9 +3734,6 @@ impl Link {
                         continue;
                     }
                     if !is_unsent(&err) {
-                        if self.is_node_sealed(machine) {
-                            return Err(ratcheted_in_flight_error(machine, &relay));
-                        }
                         if in_unsynced_backoff || learned_auth_err.is_some() {
                             self.record_route(
                                 machine,
@@ -4122,9 +4076,9 @@ impl Link {
             moved_to_machine: AtomicBool::new(false),
         });
 
-        handshake_get_relayed(
+        let opened = handshake_get_relayed(
             greeted,
-            Some(reopener),
+            reopener,
             machine,
             relay,
             path,
@@ -4138,7 +4092,9 @@ impl Link {
                 ..ContentStreamOptions::default()
             },
         )
-        .await
+        .await;
+        // Relay-return site 4: the stream's size, mtime and first window came from the relay.
+        self.accept_relayed(machine, relay, opened)
     }
 
     /// Returns the stream capabilities observed on the live session to `machine`, or `None` if no
@@ -4382,11 +4338,6 @@ impl Link {
                 .await
             {
                 Ok(stream) => {
-                    // The ratchet engaged while the relay was answering: only the machine's
-                    // sealed session may answer for it now.
-                    if self.is_node_sealed(machine) {
-                        return Err(ratcheted_in_flight_error(machine, &relay));
-                    }
                     let status = if in_unsynced_backoff || learned_auth_err.is_some() {
                         MachineRouteStatus::NotSyncedYet {
                             introducer: entry_learned_from.clone(),
@@ -4410,9 +4361,6 @@ impl Link {
                         continue;
                     }
                     if !is_unsent(&err) {
-                        if self.is_node_sealed(machine) {
-                            return Err(ratcheted_in_flight_error(machine, &relay));
-                        }
                         if in_unsynced_backoff || learned_auth_err.is_some() {
                             self.record_route(
                                 machine,
@@ -4603,7 +4551,7 @@ impl Link {
             return Err(relay_too_old_error(relay, machine));
         }
 
-        let mut stream = handshake_put_relayed(
+        let opened = handshake_put_relayed(
             greeted,
             machine,
             relay,
@@ -4612,8 +4560,16 @@ impl Link {
             self.inner.options.ssh_timeouts.handshake,
             cancel,
         )
-        .await?;
+        .await;
+        // Relay-return site 7: the resume offset came from the relay.
+        let mut stream = self.accept_relayed(machine, relay, opened)?;
         stream.attach_flight(Box::new(flight));
+        // Relay-return site 8: everything the upload hands back from now on.
+        let link = self.clone();
+        let (machine, relay) = (machine.to_owned(), relay.to_owned());
+        stream.hold_to_relay_rule(Arc::new(move || {
+            link.accept_relayed(&machine, &relay, Ok(()))
+        }));
         Ok(stream)
     }
 
@@ -5015,6 +4971,213 @@ impl Link {
             .node(machine)
             .is_some_and(|n| n.sealed)
     }
+
+    /// Whether an answer `via` gave for `machine` may still be handed to the caller now: always
+    /// when `via` answered for itself over its own session, otherwise only while `machine` is
+    /// unsealed.
+    ///
+    /// This is the relay rule. Once `machine`'s ratchet has engaged, only its sealed session may
+    /// answer for it, so anything an unsealed relay hands back for it from then on is dropped,
+    /// even for a request sent before the ratchet engaged. The ratchet is read at the moment of
+    /// asking, never from a snapshot, because another call can complete `machine`'s first sealed
+    /// session at any point.
+    pub(crate) fn relayed_result_stands(&self, machine: &str, via: &str) -> bool {
+        machine == via || !self.is_node_sealed(machine)
+    }
+
+    /// The one gate for what a relay hands back for another machine.
+    ///
+    /// Any result that came through `via` for `machine` (an `Ok` value of any shape, or an error
+    /// that was sent) is handed on only if [`Link::relayed_result_stands`]; otherwise it becomes
+    /// [`ratcheted_in_flight_error`]. An error that provably never left this device
+    /// (`details.sent == false`, which a remote reply can never set) carries nothing from the
+    /// relay and passes unchanged.
+    ///
+    /// Every place in this crate where a relay's answer for another machine reaches the caller
+    /// asks this gate, or [`Link::relayed_result_stands`] directly when the answer is not a
+    /// `Result`, at the moment it hands the answer over:
+    ///
+    /// | # | Relay-return site | What is checked | Test |
+    /// |---|---|---|---|
+    /// | 1 | [`Link::call_with_cancel`]: every call sent to a node with `on` (the unsealed relay fallback of [`Link::call_machine`], the fan-out of [`Link::call_any_with_id`], the rest of a split call, and [`Link::call`] with `on`) | bare answer and sent error for one machine; each fan-out entry, a reply that is not a fan-out, and a whole sent error for several; each event | `relay_gate::site_1_*` |
+    /// | 2 | `call_split` merging the rest's answers after the sealed calls finish | each rest machine's entry again, since the sealed calls can take a while | `relay_gate::site_2_*` |
+    /// | 3 | [`Link::tools`] with `on` naming one machine (the unsealed relay fallback of [`Link::tools_machine`]) | the listing and a sent error | `relay_gate::site_3_*` |
+    /// | 4 | `open_content_via_relay` | the opened stream (size, mtime and first window) and a sent error | `relay_gate::site_4_*` |
+    /// | 5 | [`ContentStream`] reads of a relayed stream | every window's bytes, read-ahead kept while parked, and trailer, at each read | `relay_gate::site_5_*` |
+    /// | 6 | [`ContentStream`] reopens and continuation windows through the relay | the reopened window's reply and errors, before its bytes are read | `relay_gate::site_6_*` |
+    /// | 7 | `open_put_via_relay` | the opened upload (resume offset) and a sent error | `relay_gate::site_7_*` |
+    /// | 8 | [`PutStream`] through an unsealed relay | each write, the final confirmation, and an error read after a failed write | `relay_gate::site_8_*` |
+    ///
+    /// Not relay returns, so not gated: a node's answer for itself (no `on`, or `on` naming only
+    /// that node, including `fleet.list` when planning a split), a listing of tools for several
+    /// machines (the `tools` op ignores `on`, so the node lists its own), and everything that
+    /// comes over a sealed session, which ends at the machine itself.
+    pub(crate) fn accept_relayed<T>(
+        &self,
+        machine: &str,
+        via: &str,
+        result: Result<T, ErrorBody>,
+    ) -> Result<T, ErrorBody> {
+        if matches!(&result, Err(err) if is_unsent(err)) || self.relayed_result_stands(machine, via)
+        {
+            result
+        } else {
+            Err(ratcheted_in_flight_error(machine, via))
+        }
+    }
+
+    /// [`Link::accept_relayed`] for one machine's entry in `via`'s fan-out. An entry is always the
+    /// relay's word, so its own `details.sent` earns it nothing.
+    fn accept_relayed_entry(
+        &self,
+        machine: &str,
+        via: &str,
+        outcome: MachineOutcome,
+    ) -> MachineOutcome {
+        if self.relayed_result_stands(machine, via) {
+            outcome
+        } else {
+            MachineOutcome::Error(ratcheted_in_flight_error(machine, via))
+        }
+    }
+
+    /// Holds the result of a call sent to `node` with `on` reaching `reach` to the relay rule,
+    /// machine by machine.
+    ///
+    /// - No `on`: the node answered for itself, and the result stands.
+    /// - One machine: [`Link::accept_relayed`].
+    /// - A list of several: the answer must be a fan-out, and is cut down to exactly the machines
+    ///   sent (see [`Link::keep_sent_machines`]). Any other shape gets an error entry for every
+    ///   machine. A whole sent error stands only while every machine sent is unsealed; otherwise
+    ///   it is split into one entry per machine, so a ratcheted one gets its own refusal.
+    /// - `all`: only the node knows which machines that covers, so each entry is checked as it
+    ///   is, an answer that is not a fan-out is refused, and a whole sent error stands only while
+    ///   no machine other than the node is ratcheted.
+    fn accept_relayed_answer(
+        &self,
+        node: &str,
+        reach: Option<&Reach>,
+        result: Result<Value, ErrorBody>,
+    ) -> Result<Value, ErrorBody> {
+        let Some(reach) = reach else {
+            return result;
+        };
+        if matches!(&result, Err(err) if is_unsent(err)) {
+            return result;
+        }
+        match reach {
+            Reach::One(machine) => self.accept_relayed(machine, node, result),
+            Reach::Listed(sent) => {
+                let results = match result {
+                    Ok(value) => match serde_json::from_value::<FanOut>(value) {
+                        Ok(fan_out) => self.keep_sent_machines(node, sent, fan_out),
+                        Err(_) => sent
+                            .iter()
+                            .map(|machine| {
+                                let err = not_a_fan_out_error(node).with_machine(machine);
+                                let entry = MachineOutcome::Error(err);
+                                (
+                                    machine.clone(),
+                                    self.accept_relayed_entry(machine, node, entry),
+                                )
+                            })
+                            .collect(),
+                    },
+                    Err(err) => {
+                        if sent
+                            .iter()
+                            .all(|machine| self.relayed_result_stands(machine, node))
+                        {
+                            return Err(err);
+                        }
+                        sent.iter()
+                            .map(|machine| {
+                                let entry = with_machine_if_missing(err.clone(), machine);
+                                let entry = MachineOutcome::Error(entry);
+                                (
+                                    machine.clone(),
+                                    self.accept_relayed_entry(machine, node, entry),
+                                )
+                            })
+                            .collect()
+                    }
+                };
+                fan_out_value(results)
+            }
+            Reach::All => match result {
+                Ok(value) => match serde_json::from_value::<FanOut>(value) {
+                    Ok(fan_out) => fan_out_value(
+                        fan_out
+                            .results
+                            .into_iter()
+                            .map(|(machine, outcome)| {
+                                let outcome = self.accept_relayed_entry(&machine, node, outcome);
+                                (machine, outcome)
+                            })
+                            .collect(),
+                    ),
+                    Err(_) => Err(not_a_fan_out_error(node).with_machine(node)),
+                },
+                Err(err) => match self
+                    .sealed_node_names()
+                    .into_iter()
+                    .find(|machine| machine != node)
+                {
+                    Some(machine) => Err(ratcheted_in_flight_error(&machine, node)),
+                    None => Err(err),
+                },
+            },
+        }
+    }
+
+    /// Whether an event from a call sent to `node` with `on` reaching `reach` may be handed over
+    /// now: always for the node's own call, else only while every machine the call reaches stands
+    /// by [`Link::relayed_result_stands`]. A fan-out's events cannot be told apart by machine.
+    fn relayed_events_stand(&self, node: &str, reach: Option<&Reach>) -> bool {
+        match reach {
+            None => true,
+            Some(Reach::One(machine)) => self.relayed_result_stands(machine, node),
+            Some(Reach::Listed(sent)) => sent
+                .iter()
+                .all(|machine| self.relayed_result_stands(machine, node)),
+            Some(Reach::All) => self
+                .sealed_node_names()
+                .iter()
+                .all(|machine| machine == node),
+        }
+    }
+
+    /// Cuts `node`'s fan-out answer down to exactly the machines in `sent` and holds each entry
+    /// to the relay rule.
+    ///
+    /// A relay answers for the machines it was asked about and for nothing else: a result for any
+    /// other machine is dropped. A machine in `sent` that the answer leaves out gets an error
+    /// entry, so the caller sees every machine it asked about exactly once.
+    fn keep_sent_machines(
+        &self,
+        node: &str,
+        sent: &[String],
+        fan_out: FanOut,
+    ) -> BTreeMap<String, MachineOutcome> {
+        let mut answers = fan_out.results;
+        sent.iter()
+            .map(|machine| {
+                let outcome = match answers.remove(machine) {
+                    Some(outcome) => self.accept_relayed_entry(machine, node, outcome),
+                    None => MachineOutcome::Error(
+                        ErrorBody::new(
+                            ErrorCode::Internal,
+                            format!("{node} answered the fan-out without a result for {machine}."),
+                        )
+                        .with_hint(format!("Call {machine} on its own to see how it is doing."))
+                        .with_machine(machine)
+                        .with_details(json!({ "reason": "missing_from_fan_out", "via": node })),
+                    ),
+                };
+                (machine.clone(), outcome)
+            })
+            .collect()
+    }
 }
 
 enum StreamOpenOrHandshakeError {
@@ -5065,10 +5228,14 @@ impl crate::content::StreamOpener for LinkStreamOpener {
         self.window_policy
     }
 
+    /// The relay rule for a stream opened through an unsealed relay (relay-return sites 5 and 6,
+    /// see [`Link::accept_relayed`]): `true` once the machine's ratchet has engaged, or the stream
+    /// has already moved to the machine's own route.
     fn should_upgrade_from_relay(&self) -> bool {
         match &self.mode {
-            StreamReopenMode::RelayedOrSealed { machine, .. } => {
-                self.moved_to_machine.load(Ordering::Acquire) || self.link.is_node_sealed(machine)
+            StreamReopenMode::RelayedOrSealed { relay, machine, .. } => {
+                self.moved_to_machine.load(Ordering::Acquire)
+                    || !self.link.relayed_result_stands(machine, relay)
             }
             StreamReopenMode::DirectPeer(_) | StreamReopenMode::RoutedMachine { .. } => false,
         }
@@ -5111,9 +5278,7 @@ impl crate::content::StreamOpener for LinkStreamOpener {
                     machine,
                     route_policy,
                 } => {
-                    if self.moved_to_machine.load(Ordering::Acquire)
-                        || self.link.is_node_sealed(machine)
-                    {
+                    if self.should_upgrade_from_relay() {
                         self.moved_to_machine.store(true, Ordering::Release);
                         let (raw, flight) = self
                             .link
@@ -5199,7 +5364,39 @@ impl Link {
             .await
     }
 
+    /// Calls `tool` on `node` with `on: target` over `node`'s own direct session and holds what
+    /// comes back to the relay rule (relay-return site 1, see [`Link::accept_relayed`]).
+    ///
+    /// Every call this crate sends with a `target` goes through here, so this is where a node's
+    /// answer for other machines is checked: the result machine by machine (see
+    /// [`Link::accept_relayed_answer`]) and each event as it arrives. A fan-out's events carry the
+    /// answering node's name rather than the machine they came from, so they are handed over only
+    /// while every machine the call reaches is still unsealed.
     async fn call_with_cancel(
+        &self,
+        node: &str,
+        tool: &str,
+        args: Value,
+        target: Option<Target>,
+        cancel: CancellationToken,
+        events: &mut impl FnMut(Value),
+    ) -> Result<Value, ErrorBody> {
+        let reach = target.as_ref().map(Reach::of);
+        let mut gated_events = |event: Value| {
+            if self.relayed_events_stand(node, reach.as_ref()) {
+                events(event);
+            }
+        };
+        let result = self
+            .send_call(node, tool, args, target, cancel, &mut gated_events)
+            .await;
+        self.accept_relayed_answer(node, reach.as_ref(), result)
+    }
+
+    /// Sends one call to `node` over its direct session, retrying once on a fresh session when the
+    /// first attempt was provably never written. Applies no relay rule: only
+    /// [`Link::call_with_cancel`] may call it.
+    async fn send_call(
         &self,
         node: &str,
         tool: &str,
@@ -6585,14 +6782,16 @@ fn seal_required_error(
 }
 
 /// The error for an unsealed answer `via` gave for `machine` after `machine`'s ratchet engaged,
-/// which happens when another call completes a sealed session to it while this one is in flight.
+/// which happens when another call completes a sealed session to it while this one is in flight
+/// (or, through [`Link::call`], which does not route, when a call names a ratcheted machine).
 /// The answer is dropped, since only the sealed session may answer for the machine from then on,
-/// but the request did reach the relay, so it may already have run.
-fn ratcheted_in_flight_error(machine: &str, via: &str) -> ErrorBody {
+/// but the request did reach the relay, so it may already have run. Names `machine`, never the
+/// relay, which goes in `details.relay`.
+pub(crate) fn ratcheted_in_flight_error(machine: &str, via: &str) -> ErrorBody {
     ErrorBody::new(
         ErrorCode::Unsupported,
         format!(
-            "Dropped {via}'s unsealed answer for {machine}: {machine} completed a sealed session while this call was in flight, and only that session may answer for it now."
+            "Dropped {via}'s unsealed answer for {machine}: {machine} has completed a sealed session, and only that session may answer for it now."
         ),
     )
     .with_hint(format!(
@@ -7014,6 +7213,26 @@ fn classify_open_error(node: &str, mut err: ErrorBody) -> ErrorBody {
     .with_details(details)
 }
 
+/// Why [`Link::call_first_answering`] has no answer, with the node that took the call when one
+/// did, so a sent error can be held to the relay rule for the machines that node answers for.
+struct UnansweredCall {
+    node: Option<String>,
+    error: ErrorBody,
+}
+
+impl UnansweredCall {
+    fn from(node: &str, error: ErrorBody) -> Self {
+        Self {
+            node: Some(node.to_owned()),
+            error,
+        }
+    }
+
+    fn unsent(error: ErrorBody) -> Self {
+        Self { node: None, error }
+    }
+}
+
 /// How a fleet-wide call is divided once some of its machines have an engaged sealed ratchet.
 struct SealSplit {
     /// Ratcheted machines, each called over its own sealed route.
@@ -7024,39 +7243,58 @@ struct SealSplit {
     rest_via: Option<String>,
 }
 
-/// Cuts `node`'s fan-out answer down to exactly the machines in `sent`.
-///
-/// A relay answers for the machines it was asked about and for nothing else: a result for any
-/// other machine, and above all for a ratcheted one (`is_ratcheted`), which only its sealed
-/// session may answer for, is dropped. A machine in `sent` whose answer is dropped because it
-/// ratcheted while the call was in flight, or that the answer leaves out, gets an error entry, so
-/// the caller sees every machine it asked about exactly once.
-fn keep_sent_machines(
-    node: &str,
-    sent: &[String],
-    fan_out: FanOut,
-    is_ratcheted: impl Fn(&str) -> bool,
-) -> BTreeMap<String, MachineOutcome> {
-    let mut answers = fan_out.results;
-    sent.iter()
-        .map(|machine| {
-            let outcome = match answers.remove(machine) {
-                Some(outcome) if !is_ratcheted(machine) => outcome,
-                // Every machine sent was unratcheted, so this one ratcheted while in flight.
-                Some(_) => MachineOutcome::Error(ratcheted_in_flight_error(machine, node)),
-                _ => MachineOutcome::Error(
-                    ErrorBody::new(
-                        ErrorCode::Internal,
-                        format!("{node} answered the fan-out without a result for {machine}."),
+/// The machines a call's `on` reaches, resolved the way the node it is sent to resolves it.
+#[derive(Debug)]
+enum Reach {
+    /// One machine, answered bare: `on: "<machine>"`, or a list naming only that machine.
+    One(String),
+    /// Several machines, answered as a fan-out keyed by machine, in order without repeats.
+    Listed(Vec<String>),
+    /// `on: "all"`: the node itself and its `fleet.toml` machines, which only that node knows.
+    All,
+}
+
+impl Reach {
+    fn of(target: &Target) -> Self {
+        match target {
+            Target::One(machine) => Self::One(machine.clone()),
+            Target::Many(names) => match sole_name(names) {
+                Some(machine) => Self::One(machine.to_owned()),
+                None => {
+                    let mut seen = HashSet::new();
+                    Self::Listed(
+                        names
+                            .iter()
+                            .filter(|name| seen.insert(name.as_str()))
+                            .cloned()
+                            .collect(),
                     )
-                    .with_hint(format!("Call {machine} on its own to see how it is doing."))
-                    .with_machine(machine)
-                    .with_details(json!({ "reason": "missing_from_fan_out", "via": node })),
-                ),
-            };
-            (machine.clone(), outcome)
-        })
-        .collect()
+                }
+            },
+            Target::All => Self::All,
+        }
+    }
+}
+
+/// The error for a fan-out call that `node` answered with something other than per-machine
+/// results, which only an answer for a single machine may be.
+fn not_a_fan_out_error(node: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Internal,
+        format!("{node} answered the fan-out without per-machine results."),
+    )
+    .with_hint("Name each machine on its own, or update legion on the answering node.")
+    .with_details(json!({ "reason": "not_a_fan_out", "via": node }))
+}
+
+/// Encodes per-machine results in the usual `{"results": {machine: {"ok"|"error": ...}}}` shape.
+fn fan_out_value(results: BTreeMap<String, MachineOutcome>) -> Result<Value, ErrorBody> {
+    serde_json::to_value(FanOut { results }).map_err(|err| {
+        ErrorBody::new(
+            ErrorCode::Internal,
+            format!("Could not encode the merged fan-out: {err}"),
+        )
+    })
 }
 
 /// The one machine `names` lists, however often, when it lists only one.

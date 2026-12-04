@@ -366,6 +366,10 @@ pub trait StreamOpener: Send + Sync + 'static {
 
     /// Returns `true` when a previously legacy-relayed stream should stop pipelining unsealed
     /// windows on its old relay channel and reopen via [`Self::open_stream_for_reopen`].
+    ///
+    /// For a stream carried by an unsealed relay this is also the relay rule: once it returns
+    /// `true`, nothing more the relay sent may reach the reader, so bytes already buffered from
+    /// the relay are dropped and the stream reads on from the same offset over the new route.
     fn should_upgrade_from_relay(&self) -> bool {
         false
     }
@@ -530,10 +534,12 @@ struct ActiveChunk {
     checked_eof: bool,
     chunk_cancel: CancellationToken,
     _guard: Option<Box<dyn Send + Sync>>,
+    /// The unsealed relay this chunk's bytes come through, if any.
+    relayed_via: Option<String>,
 }
 
 impl ActiveChunk {
-    fn from_opened(ch: OpenedChannel, chunk_remaining: u64) -> Self {
+    fn from_opened(ch: OpenedChannel, chunk_remaining: u64, relayed_via: Option<String>) -> Self {
         Self {
             reader: ch.reader,
             _writer: ch.writer,
@@ -541,8 +547,29 @@ impl ActiveChunk {
             checked_eof: false,
             chunk_cancel: ch.channel_cancel,
             _guard: ch.guard,
+            relayed_via,
         }
     }
+}
+
+/// Content's side of the link's one relay gate (`Link::accept_relayed`): whether what came
+/// through the unsealed relay `relay_via` may still be handed to the reader.
+///
+/// Always, for a stream that does not go through an unsealed relay. Otherwise only while
+/// `opener` has not seen the machine's ratchet engage, which it reports through
+/// [`StreamOpener::should_upgrade_from_relay`]. A relayed stream always has an opener; without
+/// one, nothing relayed would stand.
+fn relayed_content_stands(opener: Option<&Arc<dyn StreamOpener>>, relay_via: Option<&str>) -> bool {
+    relay_via.is_none() || opener.is_some_and(|opener| !opener.should_upgrade_from_relay())
+}
+
+/// The reader's error for bytes `via` sent for `machine` after its ratchet engaged, when the
+/// stream cannot move to the machine's own route.
+fn relayed_content_refused(machine: &str, via: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        crate::link::ratcheted_in_flight_error(machine, via).message,
+    )
 }
 
 impl Drop for ActiveChunk {
@@ -1055,6 +1082,11 @@ struct PerChunkState {
     machine: String,
     progress_timeout: Duration,
     progress_deadline: Option<Pin<Box<Sleep>>>,
+    /// Asked before each read of a relayed chunk whether the relay rule still lets it through.
+    opener: Option<Arc<dyn StreamOpener>>,
+    /// Offset just past the last byte the caller asked for, so a dropped relayed chunk can be
+    /// read again from the first byte not yet handed over.
+    logical_end: u64,
 }
 
 enum StreamMode {
@@ -1245,6 +1277,32 @@ fn poll_keep_open(
                         started: Instant::now(),
                     };
                     continue;
+                }
+            }
+        }
+
+        // Relay-return site 5 (see `Link::accept_relayed`): what came through an unsealed relay
+        // reaches the reader only while the machine is unsealed. Once its ratchet engages,
+        // everything still buffered from the relay (read-ahead, a parked head, a trailer) is
+        // dropped, and the stream reads on from the first byte not yet handed over, through the
+        // route the opener now takes to the machine itself.
+        if let Some(via) = state.relay_via.clone()
+            && !relayed_content_stands(state.opener.as_ref(), Some(&via))
+            && !matches!(
+                state.phase,
+                KeepOpenPhase::Finished | KeepOpenPhase::Reopening(_)
+            )
+        {
+            if *total_remaining == 0 {
+                state.fail_stream(total_remaining);
+                return Poll::Ready(Ok(()));
+            }
+            let refused = relayed_content_refused(&state.machine, &via);
+            match state.begin_reopen(*total_remaining, refused) {
+                Ok(()) => continue,
+                Err(err) => {
+                    state.fail_stream(total_remaining);
+                    return Poll::Ready(Err(err));
                 }
             }
         }
@@ -1859,7 +1917,29 @@ fn poll_per_chunk(
     let machine = &state.machine;
     let progress_timeout = state.progress_timeout;
     let progress_deadline = &mut state.progress_deadline;
+    let opener = state.opener.as_ref();
+    let logical_end = state.logical_end;
     loop {
+        // Relay-return site 5, chunk by chunk: a chunk that came through an unsealed relay is
+        // read only while the machine is unsealed. Once its ratchet engages, the chunk is dropped
+        // and the next one starts at the first byte not yet handed over, through the route the
+        // opener now takes to the machine itself.
+        if let Some(via) = active_slot.as_ref().and_then(|a| a.relayed_via.clone())
+            && !relayed_content_stands(opener, Some(&via))
+        {
+            *active_slot = None;
+            *progress_deadline = None;
+            if *total_remaining == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            match continuation.as_mut() {
+                Some(cont) => cont.next_offset = logical_end.saturating_sub(*total_remaining),
+                None => {
+                    *total_remaining = 0;
+                    return Poll::Ready(Err(relayed_content_refused(machine, &via)));
+                }
+            }
+        }
         if let Some(active) = active_slot.as_mut() {
             if active.chunk_remaining > 0 {
                 match Pin::new(&mut active.reader).poll_fill_buf(cx) {
@@ -2239,11 +2319,12 @@ pub(crate) async fn handshake_get_with_options(
 }
 
 /// Runs the `legion stream` `get` handshake on an already-greeted relayed stream and returns a
-/// positioned [`ContentStream`] recording `Route::Relay { via }`.
+/// positioned [`ContentStream`] recording `Route::Relay { via }`. `opener` reopens the stream and
+/// answers the relay rule for every later read and window (relay-return sites 5 and 6).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handshake_get_relayed(
     stream: GreetedStream,
-    opener: Option<Arc<dyn StreamOpener>>,
+    opener: Arc<dyn StreamOpener>,
     machine: &str,
     relay_via: &str,
     path: &str,
@@ -2256,7 +2337,7 @@ pub(crate) async fn handshake_get_relayed(
 ) -> Result<ContentStream, ErrorBody> {
     handshake_get_from_source(
         StreamStart::Greeted(stream),
-        opener,
+        Some(opener),
         machine,
         Some(relay_via),
         Route::Relay {
@@ -2385,16 +2466,25 @@ async fn handshake_get_from_source(
             busy_count: 0,
         }))
     } else {
-        let chunk = ActiveChunk::from_opened(opened, validated.length);
-        let continuation = match (opener, policy) {
-            (Some(opener), Some(p)) if validated.length < total_length => Some(ChunkContinuation {
+        let chunk =
+            ActiveChunk::from_opened(opened, validated.length, relay_via.map(str::to_owned));
+        // A relayed stream always keeps a way to read on, so that a chunk dropped by the relay
+        // rule can be read again over the machine's own route.
+        let chunk_bytes = match (policy, relay_via) {
+            (Some(p), _) if validated.length < total_length => Some(p.max_bytes),
+            (Some(p), Some(_)) => Some(p.max_bytes),
+            (None, Some(_)) => Some(u64::MAX),
+            _ => None,
+        };
+        let continuation = match (opener.clone(), chunk_bytes) {
+            (Some(opener), Some(chunk_bytes)) => Some(ChunkContinuation {
                 opener,
                 machine: machine.to_owned(),
                 relay_via: relay_via.map(str::to_owned),
                 path: path.to_owned(),
                 as_principal: as_principal.map(str::to_owned),
                 timeout,
-                chunk_bytes: p.max_bytes,
+                chunk_bytes,
                 next_offset: validated.offset.saturating_add(validated.length),
                 expected_size: validated.size,
                 expected_mtime: validated.mtime,
@@ -2409,6 +2499,8 @@ async fn handshake_get_from_source(
             machine: machine.to_owned(),
             progress_timeout: options.progress_timeout,
             progress_deadline: None,
+            opener,
+            logical_end: validated.offset.saturating_add(total_length),
         }))
     };
 
@@ -2441,81 +2533,18 @@ async fn reopen_keep_open_channel(
     expected_file_id: Option<u64>,
     cancel: CancellationToken,
 ) -> Result<ReopenedKeepOpen, io::Error> {
-    let deadline = Instant::now() + timeout;
-    let mut backoff = CHANNEL_REFUSED_INITIAL_BACKOFF;
-    let (raw, upgraded_to_direct) = loop {
-        match opener.open_stream_for_reopen(cancel.clone()).await {
-            Ok(pair) => break pair,
-            Err(StreamOpenError::ChannelRefused(body)) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::Error::other(body.message));
-                }
-                let delay = backoff.min(remaining);
-                backoff = backoff.saturating_mul(2).min(CHANNEL_REFUSED_MAX_BACKOFF);
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "content stream was cancelled",
-                        ));
-                    }
-                    () = tokio::time::sleep(delay) => {}
-                }
-            }
-            Err(StreamOpenError::DeadSession(body) | StreamOpenError::Failed(body)) => {
-                let kind = match body.code {
-                    ErrorCode::Denied => io::ErrorKind::PermissionDenied,
-                    ErrorCode::NotFound => io::ErrorKind::NotFound,
-                    ErrorCode::Timeout => io::ErrorKind::TimedOut,
-                    ErrorCode::Cancelled => io::ErrorKind::Interrupted,
-                    _ => io::ErrorKind::Other,
-                };
-                return Err(io::Error::new(kind, body.message));
-            }
-        }
-    };
-
-    let effective_relay_via = if upgraded_to_direct {
-        None
-    } else {
-        relay_via.as_deref()
-    };
-    let effective_as_principal = if upgraded_to_direct {
-        None
-    } else {
-        as_principal.as_deref()
-    };
-
-    let start = if let Some(via) = effective_relay_via {
-        let greeted = greet_raw_stream(raw, via, STREAM_BUF_BYTES, timeout, &cancel)
-            .await
-            .map_err(|err| io::Error::other(err.message))?;
-        if !greeted.capabilities.iter().any(|c| c == CAP_STREAM_RELAY) {
-            greeted.cancel.cancel();
-            return Err(io::Error::other(format!(
-                "{via} needs an update before it can pass files along from {machine}."
-            )));
-        }
-        StreamStart::Greeted(greeted)
-    } else {
-        StreamStart::Raw(raw)
-    };
-
-    let (opened, validated) = open_one_chunk(
-        start,
+    let window = open_window(
+        &opener,
         &machine,
-        effective_relay_via,
+        relay_via.as_deref(),
         &path,
         cursor_offset,
-        Some(length),
-        effective_as_principal,
+        length,
+        as_principal.as_deref(),
         true,
         timeout,
         max_busy_lines,
-        cancel,
-        None,
+        &cancel,
     )
     .await
     .map_err(|err| {
@@ -2529,11 +2558,11 @@ async fn reopen_keep_open_channel(
         io::Error::new(kind, err.message)
     })?;
 
-    if validated.size != expected_size
-        || validated.mtime != expected_mtime
-        || validated.file_id != expected_file_id
+    if window.validated.size != expected_size
+        || window.validated.mtime != expected_mtime
+        || window.validated.file_id != expected_file_id
     {
-        opened.channel_cancel.cancel();
+        window.opened.channel_cancel.cancel();
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "file changed on remote node while streaming",
@@ -2541,10 +2570,10 @@ async fn reopen_keep_open_channel(
     }
 
     Ok(ReopenedKeepOpen {
-        opened,
-        validated,
+        opened: window.opened,
+        validated: window.validated,
         cursor_offset,
-        upgraded_to_direct,
+        upgraded_to_direct: window.upgraded_to_direct,
     })
 }
 
@@ -2563,23 +2592,158 @@ async fn open_continuation_chunk(
     expected_file_id: Option<u64>,
     cancel: CancellationToken,
 ) -> Result<(ActiveChunk, bool), io::Error> {
+    let window = open_window(
+        &opener,
+        &machine,
+        relay_via.as_deref(),
+        &path,
+        offset,
+        length,
+        as_principal.as_deref(),
+        false,
+        timeout,
+        DEFAULT_MAX_BUSY_LINES,
+        &cancel,
+    )
+    .await
+    .map_err(|err| match err.code {
+        ErrorCode::Cancelled => io::Error::new(io::ErrorKind::Interrupted, err.message),
+        _ => io::Error::other(err.message),
+    })?;
+
+    if window.validated.size != expected_size
+        || window.validated.mtime != expected_mtime
+        || window.validated.file_id != expected_file_id
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file changed on remote node while streaming",
+        ));
+    }
+    let relayed_via = if window.upgraded_to_direct {
+        None
+    } else {
+        relay_via
+    };
+    Ok((
+        ActiveChunk::from_opened(window.opened, window.validated.length, relayed_via),
+        window.upgraded_to_direct,
+    ))
+}
+
+/// One window channel opened through a [`StreamOpener`] and positioned by its `get` handshake.
+struct OpenedWindow {
+    opened: OpenedChannel,
+    validated: ValidatedGet,
+    /// The channel goes straight to the machine now, no longer through the stream's relay.
+    upgraded_to_direct: bool,
+}
+
+/// Opens a fresh channel through `opener` and runs the `get` handshake for `length` bytes at
+/// `offset`, for every reopened `keep_open` channel and every continuation chunk.
+///
+/// This is relay-return site 6 (see `Link::accept_relayed`). A window asked through the unsealed
+/// relay `relay_via` is taken only if the machine is still unsealed once the relay has answered.
+/// If its ratchet engaged in the meantime, the relay's reply or error is dropped and the window is
+/// asked once more, which the opener then sends over the machine's own route; if that second
+/// attempt still goes through the relay, the window is refused.
+#[allow(clippy::too_many_arguments)]
+async fn open_window(
+    opener: &Arc<dyn StreamOpener>,
+    machine: &str,
+    relay_via: Option<&str>,
+    path: &str,
+    offset: u64,
+    length: u64,
+    as_principal: Option<&str>,
+    keep_open: bool,
+    timeout: Duration,
+    max_busy_lines: usize,
+    cancel: &CancellationToken,
+) -> Result<OpenedWindow, ErrorBody> {
+    for _ in 0..2 {
+        let (raw, upgraded_to_direct) = open_stream_for_window(opener, timeout, cancel).await?;
+        let via = if upgraded_to_direct { None } else { relay_via };
+        let as_principal = if upgraded_to_direct {
+            None
+        } else {
+            as_principal
+        };
+        let answered = async {
+            let start = match via {
+                Some(via) => {
+                    let greeted =
+                        greet_raw_stream(raw, via, STREAM_BUF_BYTES, timeout, cancel).await?;
+                    if !greeted.capabilities.iter().any(|c| c == CAP_STREAM_RELAY) {
+                        greeted.cancel.cancel();
+                        return Err(ErrorBody::new(
+                            ErrorCode::Unsupported,
+                            format!(
+                                "{via} needs an update before it can pass files along from {machine}."
+                            ),
+                        )
+                        .with_machine(via));
+                    }
+                    StreamStart::Greeted(greeted)
+                }
+                None => StreamStart::Raw(raw),
+            };
+            open_one_chunk(
+                start,
+                machine,
+                via,
+                path,
+                offset,
+                Some(length),
+                as_principal,
+                keep_open,
+                timeout,
+                max_busy_lines,
+                cancel.clone(),
+                None,
+            )
+            .await
+        }
+        .await;
+        if relayed_content_stands(Some(opener), via) {
+            return answered.map(|(opened, validated)| OpenedWindow {
+                opened,
+                validated,
+                upgraded_to_direct,
+            });
+        }
+        if let Ok((opened, _)) = answered {
+            opened.channel_cancel.cancel();
+        }
+    }
+    let via = relay_via.unwrap_or_default();
+    Err(crate::link::ratcheted_in_flight_error(machine, via))
+}
+
+/// Opens a fresh channel through `opener` for a window, retrying refused channels with backoff
+/// until `timeout`. Returns the channel and whether it goes straight to the machine.
+async fn open_stream_for_window(
+    opener: &Arc<dyn StreamOpener>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(RawStream, bool), ErrorBody> {
     let deadline = Instant::now() + timeout;
     let mut backoff = CHANNEL_REFUSED_INITIAL_BACKOFF;
-    let (raw, upgraded_to_direct) = loop {
+    loop {
         match opener.open_stream_for_reopen(cancel.clone()).await {
-            Ok(pair) => break pair,
+            Ok(pair) => return Ok(pair),
             Err(StreamOpenError::ChannelRefused(body)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(io::Error::other(body.message));
+                    return Err(body);
                 }
                 let delay = backoff.min(remaining);
                 backoff = backoff.saturating_mul(2).min(CHANNEL_REFUSED_MAX_BACKOFF);
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
+                        return Err(ErrorBody::new(
+                            ErrorCode::Cancelled,
                             "content stream was cancelled",
                         ));
                     }
@@ -2587,64 +2751,10 @@ async fn open_continuation_chunk(
                 }
             }
             Err(StreamOpenError::DeadSession(body) | StreamOpenError::Failed(body)) => {
-                return Err(io::Error::other(body.message));
+                return Err(body);
             }
         }
-    };
-    let effective_relay_via = if upgraded_to_direct {
-        None
-    } else {
-        relay_via.as_deref()
-    };
-    let effective_as_principal = if upgraded_to_direct {
-        None
-    } else {
-        as_principal.as_deref()
-    };
-    let start = if let Some(via) = effective_relay_via {
-        let greeted = greet_raw_stream(raw, via, STREAM_BUF_BYTES, timeout, &cancel)
-            .await
-            .map_err(|err| io::Error::other(err.message))?;
-        if !greeted.capabilities.iter().any(|c| c == CAP_STREAM_RELAY) {
-            greeted.cancel.cancel();
-            return Err(io::Error::other(format!(
-                "{via} needs an update before it can pass files along from {machine}."
-            )));
-        }
-        StreamStart::Greeted(greeted)
-    } else {
-        StreamStart::Raw(raw)
-    };
-    let (opened, validated) = open_one_chunk(
-        start,
-        &machine,
-        effective_relay_via,
-        &path,
-        offset,
-        Some(length),
-        effective_as_principal,
-        false,
-        timeout,
-        DEFAULT_MAX_BUSY_LINES,
-        cancel,
-        None,
-    )
-    .await
-    .map_err(|err| io::Error::other(err.message))?;
-
-    if validated.size != expected_size
-        || validated.mtime != expected_mtime
-        || validated.file_id != expected_file_id
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file changed on remote node while streaming",
-        ));
     }
-    Ok((
-        ActiveChunk::from_opened(opened, validated.length),
-        upgraded_to_direct,
-    ))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -86,5 +86,10 @@ name = "ratchet_in_flight"
 path = "tests/ratchet_in_flight.rs"
 required-features = ["ssh"]
 
+[[test]]
+name = "relay_gate"
+path = "tests/relay_gate.rs"
+required-features = ["ssh"]
+
 [lints]
 workspace = true
