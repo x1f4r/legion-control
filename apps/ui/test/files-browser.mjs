@@ -1281,6 +1281,15 @@ browserTest(
       await viewer.getByRole('button', { name: 'Back' }).click();
       await closeViewer();
 
+      // The item sheet offers Show in folder in Download's place.
+      await page.locator('.list a.row', { hasText: 'legacy-track.wma' }).click({ button: 'right' });
+      const itemSheet = page.locator('.sheet');
+      await itemSheet.getByRole('button', { name: 'Show in folder' }).waitFor();
+      assert.equal(await itemSheet.locator('button.row', { hasText: /Download/ }).count(), 0);
+      await itemSheet.getByRole('button', { name: 'Show in folder' }).click();
+      await itemSheet.waitFor({ state: 'hidden' });
+      assert.equal((await revealCalls()).length, 3);
+
       // Nothing was copied: Activity has no row for the file.
       await page.goto(`${server.url}/?mock=formats,local=tower#/activity`, { waitUntil: 'domcontentloaded' });
       await page.locator('main.main .list').first().waitFor();
@@ -1291,6 +1300,11 @@ browserTest(
         waitUntil: 'domcontentloaded',
       });
       await page.locator('header.top h1', { hasText: 'Formats' }).waitFor();
+      await page.locator('.list a.row', { hasText: 'legacy-track.wma' }).click({ button: 'right' });
+      await page.locator('.sheet button.row', { hasText: /Download to this/ }).waitFor();
+      assert.equal(await page.locator('.sheet').getByRole('button', { name: 'Show in folder' }).count(), 0);
+      await page.locator('.scrim').click({ position: { x: 10, y: 10 } });
+      await page.locator('.sheet').waitFor({ state: 'hidden' });
       await openTrack();
       await viewer.getByRole('button', { name: /Download to this/ }).waitFor();
       assert.equal(await viewer.getByRole('button', { name: 'Show in folder' }).count(), 0);
