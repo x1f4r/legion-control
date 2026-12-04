@@ -210,6 +210,7 @@ browserTest(
         const jobs = live.filter((c) => c.tool === 'job.list');
         assert.ok(jobs.length >= 6 && jobs.length <= 7, `running jobs every other tick, got ${jobs.length}`);
         assert.equal(live.filter((c) => c.tool === 'power.status').length, 1, 'power state once a minute');
+        await shot(page, 'phone-overview-traces');
 
         // Hidden: nothing at all.
         await page.evaluate(() => window.__setTestVisibility('hidden'));
