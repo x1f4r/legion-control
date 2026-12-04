@@ -2320,7 +2320,7 @@ impl Link {
                     if self.refused_by_gate(&err) || err.code == ErrorCode::Cancelled {
                         return Err(err);
                     }
-                    if is_unknown_machine(&err) {
+                    if is_unknown_machine(&err) && failed_before_write_through(&err, &relay) {
                         unknown_machine_err = Some(err);
                         continue;
                     }
@@ -3302,7 +3302,7 @@ impl Link {
                     if self.refused_by_gate(&err) || err.code == ErrorCode::Cancelled {
                         return Err(err);
                     }
-                    if is_unknown_machine(&err) {
+                    if is_unknown_machine(&err) && failed_before_write_through(&err, &relay) {
                         unknown_machine_err = Some(err);
                         continue;
                     }
@@ -4016,13 +4016,13 @@ impl Link {
                     if self.refused_by_gate(&err) || err.code == ErrorCode::Cancelled {
                         return Err(err);
                     }
-                    if is_relay_too_old(&err) {
+                    if is_relay_too_old(&err) && failed_before_write_through(&err, &relay) {
                         if old_relay_err.is_none() {
                             old_relay_err = Some(err);
                         }
                         continue;
                     }
-                    if is_unknown_machine(&err) {
+                    if is_unknown_machine(&err) && failed_before_write_through(&err, &relay) {
                         unknown_machine_err = Some(err);
                         continue;
                     }
@@ -4727,13 +4727,13 @@ impl Link {
                     if self.refused_by_gate(&err) || err.code == ErrorCode::Cancelled {
                         return Err(err);
                     }
-                    if is_relay_too_old(&err) {
+                    if is_relay_too_old(&err) && failed_before_write_through(&err, &relay) {
                         if old_relay_err.is_none() {
                             old_relay_err = Some(err);
                         }
                         continue;
                     }
-                    if is_unknown_machine(&err) {
+                    if is_unknown_machine(&err) && failed_before_write_through(&err, &relay) {
                         unknown_machine_err = Some(err);
                         continue;
                     }
@@ -6739,6 +6739,22 @@ fn is_unsent(err: &ErrorBody) -> bool {
         .and_then(|d| d.get(crate::DETAIL_SENT))
         .and_then(Value::as_bool)
         == Some(false)
+}
+
+/// Whether `err` is `relay`'s own failure from before anything for the target machine was
+/// written to it: marked unsent with `relay` in `details.relay`, which only this device sets
+/// (`crate::unsent_via`), since a remote error's `sent` is dropped on arrival. Only such a failure
+/// moves routing on to the next relay. Anything that comes back after the write, whatever it
+/// claims (a target tool's own `unknown_machine`, say), ends the call where it went, so a tool
+/// never runs twice.
+fn failed_before_write_through(err: &ErrorBody, relay: &str) -> bool {
+    is_unsent(err)
+        && err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("relay"))
+            .and_then(Value::as_str)
+            == Some(relay)
 }
 
 fn is_unsent_connect_error(err: &ErrorBody) -> bool {
