@@ -729,7 +729,7 @@ fn attaches_a_secret_flag(text: &str) -> bool {
 /// programs in [`ATTACHED_SECRET_FLAGS`], wherever they stand in it (`sudo mysql -phunter2`).
 #[derive(Default)]
 struct AttachedSecrets {
-    /// The flags of the programs named so far.
+    /// The flags of the programs named so far, each once.
     flags: Vec<char>,
 }
 
@@ -741,7 +741,9 @@ impl AttachedSecrets {
             return None;
         }
         if let Some(flag) = attached_secret_flag_of(word) {
-            self.flags.push(flag);
+            if !self.flags.contains(&flag) {
+                self.flags.push(flag);
+            }
             return None;
         }
         let mut chars = word.strip_prefix('-')?.chars();
@@ -1022,6 +1024,17 @@ mod tests {
             assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
             assert_eq!(redact_message(plain), json!(plain), "{plain:?}");
         }
+    }
+
+    #[test]
+    fn naming_a_program_again_adds_no_flag_to_look_for() {
+        // A process's command line has no length cap, and every later word is checked against
+        // the flags noted, so they stay one per kind however often a program is named.
+        let mut attached = AttachedSecrets::default();
+        for word in ["mysql", "curl", "sshpass", "7z"].repeat(1000) {
+            assert_eq!(attached.flag_of(word), None);
+        }
+        assert_eq!(attached.flags.len(), 2);
     }
 
     #[test]
