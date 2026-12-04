@@ -380,6 +380,50 @@ test('nothing a server answers over HTTP passes for this device seal refusal', a
   );
 });
 
+test('an error the app link reads twice keeps this device mark', async () => {
+  await withMockTauri(
+    async (cmd) => {
+      if (cmd === 'state') {
+        return {
+          ready: true,
+          nodes: [{ node: 'studio', via: 'ssh', principal: 'phone', role: 'owner' }],
+        };
+      }
+      if (cmd === 'call') throw { ...RELAY_TOO_OLD };
+      throw new Error(`unexpected ${cmd}`);
+    },
+    async () => {
+      const link = createAppLink();
+      await assert.rejects(
+        () => link.call('meta.whoami', {}, { on: 'studio' }),
+        (err) => isSealRefusal(err),
+      );
+      // `state()` reads the error its own `call` already read once.
+      const state = await link.state();
+      const err = state.nodes[0].unreachableError;
+      assert.equal(err?.details?.reason, 'seal_required', JSON.stringify(state));
+      assert.equal(isSealRefusal(err), true);
+    },
+  );
+  // A peer's error read twice stays a peer's.
+  await withMockTauri(
+    async (cmd) => {
+      if (cmd === 'state') {
+        return {
+          ready: true,
+          nodes: [{ node: 'studio', via: 'ssh', principal: 'phone', role: 'owner' }],
+        };
+      }
+      if (cmd === 'call') throw { ...RELAY_TOO_OLD, local: undefined };
+      throw new Error(`unexpected ${cmd}`);
+    },
+    async () => {
+      const state = await createAppLink().state();
+      assert.equal(isSealRefusal(state.nodes[0].unreachableError), false);
+    },
+  );
+});
+
 test('only a command error the app flags as its own is this device seal refusal', async () => {
   // A tool's answer is JSON from a machine: a fan-out entry saying `local` is still its word.
   const answer = { results: { studio: { error: FORGED_REFUSAL } } };

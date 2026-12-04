@@ -5,7 +5,7 @@ import {
   LOCAL_PIPE_CONNECTION,
   PENDING_LOCAL_MACHINE_NAME,
 } from '../lib/local-machine.js';
-import { markLocal, marksContentUnsupported } from '../lib/errors.js';
+import { isLocal, markLocal, marksContentUnsupported } from '../lib/errors.js';
 import { isFanOut } from '../lib/result.js';
 
 const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
@@ -43,7 +43,8 @@ function invoke(command, payload) {
 /**
  * A native command's error as the interface uses it. The app flags an error its own router wrote
  * with `local: true`; that becomes this device's mark (see `markLocal`), which no machine's answer
- * can carry, and the flag itself is not kept.
+ * can carry, and the flag itself is not kept. An error read here once already keeps its mark when
+ * it is read again, as `state()` does with a failed call.
  */
 function normalizeError(err) {
   if (err && typeof err === 'object' && typeof err.message === 'string') {
@@ -54,7 +55,7 @@ function normalizeError(err) {
       machine: err.machine || null,
       details: err.details || null,
     };
-    return err.local === true ? markLocal(out) : out;
+    return err.local === true || isLocal(err) ? markLocal(out) : out;
   }
   return {
     code: 'failed',
