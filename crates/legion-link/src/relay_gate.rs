@@ -31,6 +31,11 @@ use crate::{DETAIL_SENT, REASON_SEAL_REQUIRED};
 /// carry anything new for it.
 pub(crate) const CAUSE_RATCHETED: &str = "ratcheted";
 
+/// The local tag ([`ErrorBody::with_local_tag`]) on every [`RelayGate`] refusal. It is what makes
+/// a refusal one: the tag never crosses the wire, so no peer can produce it, whatever the
+/// `details` of its error say.
+const GATE_REFUSAL_TAG: &str = "legion_link::relay_gate";
+
 /// Which machines a request sent to a node with `on` reaches through that node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Reach {
@@ -93,7 +98,8 @@ pub(crate) fn first_sealed_reached(reach: &Reach, via: &str, cfg: &LinkConfig) -
 }
 
 /// The refusal for a frame [`RelayGate`] kept from `via`: `machine` is ratcheted, and nothing was
-/// sent. Callers reroute on it (see [`is_gate_refusal`]) instead of showing it.
+/// sent. Callers reroute on it (see [`is_gate_refusal`]) instead of showing it. Its `details`
+/// describe it for a reader; only its local tag identifies it.
 pub(crate) fn gate_refusal(machine: &str, via: &str) -> ErrorBody {
     ErrorBody::new(
         ErrorCode::Unsupported,
@@ -112,17 +118,14 @@ pub(crate) fn gate_refusal(machine: &str, via: &str) -> ErrorBody {
         "relay": via,
         DETAIL_SENT: false,
     }))
+    .with_local_tag(GATE_REFUSAL_TAG)
 }
 
-/// Whether `err` is a [`RelayGate`] refusal made on this device. `details.sent` is never taken
-/// from a remote reply, so a relay cannot forge one.
+/// Whether `err` is a [`RelayGate`] refusal made by this process. Only the local tag counts: an
+/// error read from a peer never carries one, so a relay cannot pass off its own error as a
+/// refusal by copying a refusal's `details`.
 pub(crate) fn is_gate_refusal(err: &ErrorBody) -> bool {
-    let Some(details) = err.details.as_ref() else {
-        return false;
-    };
-    details.get("reason").and_then(|v| v.as_str()) == Some(REASON_SEAL_REQUIRED)
-        && details.get("cause").and_then(|v| v.as_str()) == Some(CAUSE_RATCHETED)
-        && details.get(DETAIL_SENT) == Some(&serde_json::Value::Bool(false))
+    err.local_tag() == Some(GATE_REFUSAL_TAG)
 }
 
 /// The send rule for one relay and the machines a request reaches through it.
@@ -408,8 +411,24 @@ mod tests {
     fn a_remote_error_cannot_pass_for_a_gate_refusal() {
         let refusal = gate_refusal("pi", "tower");
         assert!(is_gate_refusal(&refusal));
-        let forged = crate::strip_remote_sent(refusal);
-        assert!(!is_gate_refusal(&forged));
+        // A relay that copies a refusal word for word, and an error this device then marks as
+        // unsent, are still not refusals: the tag never crosses the wire.
+        let copied: ErrorBody =
+            serde_json::from_value(serde_json::to_value(&refusal).unwrap()).unwrap();
+        assert_eq!(copied.details, refusal.details);
+        assert!(!is_gate_refusal(&copied));
+        assert!(!is_gate_refusal(&crate::unsent_via(copied, "tower")));
+    }
+
+    #[test]
+    fn a_refusal_counts_only_while_its_machine_is_ratcheted() {
+        let link = Link::new(config(&["pi"]));
+        let refusal = gate_refusal("pi", "tower");
+        assert!(link.refused_by_gate(&refusal));
+        // A machine forgotten (or never ratcheted) since: the refusal no longer explains anything,
+        // so the routers treat it like any other unsent failure.
+        assert!(!link.refused_by_gate(&gate_refusal("nas", "tower")));
+        assert!(!link.refused_by_gate(&gate_refusal("laptop", "tower")));
     }
 
     /// A writer that accepts up to `budget` more bytes, then reports pending.
