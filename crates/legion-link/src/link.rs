@@ -953,6 +953,7 @@ impl Link {
             entry.sealed = true;
             cfg.clone()
         };
+        self.forget_unsealed_route_state(machine);
         let hook = self
             .inner
             .on_config_change
@@ -1301,12 +1302,24 @@ impl Link {
 
     /// Adds or updates a node entry in the live config. If its connection details changed, any
     /// existing session to that node will be replaced on next use.
+    ///
+    /// Upserting a ratcheted entry over an unsealed one engages the ratchet the same way
+    /// [`Link::mark_node_sealed`] does.
     pub fn upsert_node(&self, entry: NodeLink) {
-        self.inner
-            .config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .upsert_node(entry);
+        let machine = entry.node.clone();
+        let became_sealed = {
+            let mut cfg = self
+                .inner
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let was_sealed = cfg.node(&machine).is_some_and(|n| n.sealed);
+            cfg.upsert_node(entry);
+            !was_sealed && cfg.node(&machine).is_some_and(|n| n.sealed)
+        };
+        if became_sealed {
+            self.forget_unsealed_route_state(&machine);
+        }
     }
 
     /// Closes any live or retired sessions for `node` (and any learned entries introduced by it),
@@ -2285,7 +2298,7 @@ impl Link {
                     } else {
                         MachineRouteStatus::Relay { via: relay.clone() }
                     };
-                    self.record_route(machine, status);
+                    self.record_unsealed_route(machine, status);
                     return Ok(RoutedValue {
                         value,
                         route: Route::Relay { via: relay },
@@ -2303,7 +2316,7 @@ impl Link {
                     }
                     if !is_unsent(&err) {
                         if in_unsynced_backoff || learned_auth_err.is_some() {
-                            self.record_route(
+                            self.record_unsealed_route(
                                 machine,
                                 MachineRouteStatus::NotSyncedYet {
                                     introducer: entry_learned_from.clone(),
@@ -3250,7 +3263,7 @@ impl Link {
                     } else {
                         MachineRouteStatus::Relay { via: relay.clone() }
                     };
-                    self.record_route(machine, status);
+                    self.record_unsealed_route(machine, status);
                     return Ok(RoutedValue {
                         value,
                         route: Route::Relay { via: relay },
@@ -3268,7 +3281,7 @@ impl Link {
                     }
                     if !is_unsent(&err) {
                         if in_unsynced_backoff || learned_auth_err.is_some() {
-                            self.record_route(
+                            self.record_unsealed_route(
                                 machine,
                                 MachineRouteStatus::NotSyncedYet {
                                     introducer: entry_learned_from.clone(),
@@ -3387,8 +3400,20 @@ impl Link {
         }
     }
 
+    /// Starts the unsynced backoff for `node`, unless `node` is ratcheted: a sealed machine is
+    /// never reached through an unsealed relay, so the backoff (which prefers one) does not apply,
+    /// and a call that saw the refusal before the ratchet engaged must not start it late. The
+    /// check runs under the configuration lock, the one [`Link::mark_node_sealed`] takes.
     fn mark_unsynced(&self, node: &str) {
         if self.inner.options.unsynced_backoff.is_zero() {
+            return;
+        }
+        let cfg = self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cfg.node(node).is_some_and(|n| n.sealed) {
             return;
         }
         self.inner
@@ -3409,12 +3434,53 @@ impl Link {
             .remove(node);
     }
 
+    /// Records the route a call to `machine` just took: direct, or a sealed session (whose
+    /// `Relay` status names the relay carrying its tunnel). For the legacy `relay` op use
+    /// [`Link::record_unsealed_route`].
     fn record_route(&self, machine: &str, status: MachineRouteStatus) {
         self.inner
             .routes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(machine.to_owned(), status);
+    }
+
+    /// Records a route that an unsealed relay answered for (`Relay` or `NotSyncedYet`), unless
+    /// `machine` is ratcheted. A call planned before the ratchet can finish after it; its late
+    /// report must not replace the route the ratchet left, so the check and the write both run
+    /// under the configuration lock, the one [`Link::mark_node_sealed`] takes.
+    fn record_unsealed_route(&self, machine: &str, status: MachineRouteStatus) {
+        let cfg = self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cfg.node(machine).is_some_and(|n| n.sealed) {
+            return;
+        }
+        self.inner
+            .routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(machine.to_owned(), status);
+    }
+
+    /// Drops what unsealed relays left behind for `machine` once its ratchet engages: the unsynced
+    /// backoff and a `Relay` or `NotSyncedYet` route. Whatever a sealed session records after this
+    /// stands.
+    fn forget_unsealed_route_state(&self, machine: &str) {
+        self.clear_unsynced(machine);
+        let mut routes = self
+            .inner
+            .routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(
+            routes.get(machine),
+            Some(MachineRouteStatus::Relay { .. } | MachineRouteStatus::NotSyncedYet { .. })
+        ) {
+            routes.remove(machine);
+        }
     }
 
     fn clear_route_state(&self, node: &str) {
@@ -3897,7 +3963,7 @@ impl Link {
                     } else {
                         MachineRouteStatus::Relay { via: relay }
                     };
-                    self.record_route(machine, status);
+                    self.record_unsealed_route(machine, status);
                     return Ok(stream);
                 }
                 Err(err) => {
@@ -3918,7 +3984,7 @@ impl Link {
                     }
                     if !is_unsent(&err) {
                         if in_unsynced_backoff || learned_auth_err.is_some() {
-                            self.record_route(
+                            self.record_unsealed_route(
                                 machine,
                                 MachineRouteStatus::NotSyncedYet {
                                     introducer: entry_learned_from.clone(),
@@ -4041,7 +4107,7 @@ impl Link {
         if let Some(old_err) = old_relay_err {
             if in_unsynced_backoff || learned_auth_err.is_some() {
                 self.mark_unsynced(machine);
-                self.record_route(
+                self.record_unsealed_route(
                     machine,
                     MachineRouteStatus::NotSyncedYet {
                         introducer: entry_learned_from,
@@ -4058,7 +4124,7 @@ impl Link {
                     .map(str::to_owned)
                     .or_else(|| old_err.machine.clone())
             {
-                self.record_route(machine, MachineRouteStatus::Relay { via: relay_name });
+                self.record_unsealed_route(machine, MachineRouteStatus::Relay { via: relay_name });
             }
             return attach_direct_error(old_err, learned_auth_err.as_ref().or(direct_err.as_ref()));
         }
@@ -4591,7 +4657,7 @@ impl Link {
                     } else {
                         MachineRouteStatus::Relay { via: relay }
                     };
-                    self.record_route(machine, status);
+                    self.record_unsealed_route(machine, status);
                     return Ok(stream);
                 }
                 Err(err) => {
@@ -4612,7 +4678,7 @@ impl Link {
                     }
                     if !is_unsent(&err) {
                         if in_unsynced_backoff || learned_auth_err.is_some() {
-                            self.record_route(
+                            self.record_unsealed_route(
                                 machine,
                                 MachineRouteStatus::NotSyncedYet {
                                     introducer: entry_learned_from.clone(),
