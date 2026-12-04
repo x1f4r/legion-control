@@ -15,6 +15,8 @@ pub struct Paths {
     state: PathBuf,
     home: Option<PathBuf>,
     explicit_home: Option<PathBuf>,
+    /// The legion program this node runs, when a test names one; otherwise the running executable.
+    program: Option<PathBuf>,
 }
 
 impl Paths {
@@ -83,6 +85,7 @@ impl Paths {
             state,
             home: env_home(&var),
             explicit_home: None,
+            program: None,
         })
     }
 
@@ -105,6 +108,7 @@ impl Paths {
             state: root.join("state"),
             home: None,
             explicit_home: Some(root),
+            program: None,
         }
     }
 
@@ -119,6 +123,23 @@ impl Paths {
     pub fn with_home(mut self, home: impl Into<PathBuf>) -> Paths {
         self.home = Some(home.into());
         self
+    }
+
+    /// The same directories, with `program` standing for the legion executable this node runs, as
+    /// a test names it instead of its own test binary.
+    #[must_use]
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Paths {
+        self.program = Some(program.into());
+        self
+    }
+
+    /// The legion executable this node runs, and that every forced `legion gate` command names:
+    /// the one [`Paths::with_program`] gave, or the running executable as recorded at startup.
+    pub fn program(&self) -> Option<PathBuf> {
+        match &self.program {
+            Some(program) => Some(program.clone()),
+            None => crate::exe::current_exe().ok(),
+        }
     }
 
     /// Where the configuration files live. It may not exist: every file then takes its default.
@@ -224,6 +245,7 @@ fn resolve(
             state,
             home,
             explicit_home: None,
+            program: None,
         }),
         _ => {
             let missing = if windows {
@@ -263,6 +285,7 @@ fn resolve_gate_default(
             state,
             home,
             explicit_home: None,
+            program: None,
         }),
         _ => {
             let missing = if windows {
@@ -310,6 +333,7 @@ mod tests {
                 state: root.join("state"),
                 home: Some(PathBuf::from("/home/me")),
                 explicit_home: Some(root),
+                program: None,
             })
         );
     }

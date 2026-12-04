@@ -122,6 +122,11 @@ role that does not allow `effect:admin`:
   `~/AppData/Local/com.x1f4r.legion`, where the desktop app keeps this device's private key, its
   pairings, the host keys it pins, and its update floor. Reading the key would let a role log in
   as this device wherever it is paired.
+- **Legion's own program**: the directory the running `legion` executable is in, such as
+  `~/.local/bin`. Every forced `legion gate` command runs that program, so a role that could
+  replace it, or put another program beside it on the `PATH`, would run code as the account at the
+  next session. When the program sits in the home directory itself, or in a directory holding it,
+  only the program file is protected.
 
 A broad root such as `paths = ["~/**"]` does **not** opt in: to allow a non-admin role to touch one
 of these locations, the role's `paths` must explicitly name the location (or a path inside it). This

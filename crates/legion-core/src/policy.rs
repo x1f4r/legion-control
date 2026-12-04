@@ -1413,6 +1413,17 @@ impl Grant {
                 resolved,
             ));
         }
+        // Every forced `legion gate` command and every node-to-node session runs this program, so
+        // a role that could replace it, or put another program beside it on the PATH, would run
+        // code as the account at the next session. (Path guards apply to file tools, not to roles
+        // that allow `exec`.)
+        if let Some(program) = self.paths.program() {
+            places.push(program_secret_place(
+                &program,
+                self.paths.home(),
+                home_resolved.as_ref(),
+            ));
+        }
         // Protect Windows OpenSSH's administrator authorized_keys and host keys under
         // `%ProgramData%\ssh` alongside `~/.ssh` from non-admin file tools. (Path guards apply to
         // file tools, not to roles that allow `exec`.)
@@ -1817,6 +1828,43 @@ fn push_auth_keys_secret(
         dir_identity,
         file_prefix: format!(".{base}.legion-tmp-"),
     });
+}
+
+/// The secret place that keeps Legion's own program from roles without `effect:admin`: the
+/// directory it runs from, or the program alone when that directory is the root of a file system,
+/// the home directory, or a directory holding the home directory.
+fn program_secret_place(
+    program: &Path,
+    home: Option<&Path>,
+    home_resolved: Option<&Resolved>,
+) -> SecretPlace {
+    let resolve_any = |path: &Path| {
+        resolve(path)
+            .or_else(|_| resolve_keeping_last(path))
+            .unwrap_or_else(|_| raw_fallback_resolved(path))
+    };
+    let program_resolved = resolve_any(program);
+    let program_path = program_resolved.path();
+    let dir = program_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| (dir.to_path_buf(), resolve_any(dir)))
+        .filter(|(_, dir)| {
+            !names_of(dir, Platform::HOST).1.is_empty()
+                && !home_resolved.is_some_and(|home| within(home, dir, Platform::HOST))
+        });
+    let (full, resolved) = dir.unwrap_or((program_path, program_resolved));
+    // Spelt from `~` when it lies there, as the built-in secret locations are.
+    let shown = resolved.path();
+    let label = home_resolved
+        .map(Resolved::path)
+        .or_else(|| home.map(Path::to_path_buf))
+        .and_then(|home| shown.strip_prefix(home).ok().map(Path::to_path_buf))
+        .map_or_else(
+            || shown.display().to_string(),
+            |rel| format!("~/{}", rel.to_string_lossy().replace('\\', "/")),
+        );
+    build_secret_place(label, full, resolved)
 }
 
 fn build_secret_place(label: String, raw_path: PathBuf, resolved: Resolved) -> SecretPlace {
@@ -4005,6 +4053,88 @@ role = "home"
                         .is_some()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_program_legion_runs_and_its_directory_are_kept_from_roles_without_admin() {
+        // Every forced `legion gate` command runs this program, so a role that may replace it, or
+        // put another program beside it on the PATH, runs code as the account at the next session.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("legion"), "program").unwrap();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+
+[roles.home]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+paths = ["~/**"]
+
+[roles.bin]
+allow = ["effect:read", "effect:write"]
+paths = ["~/.local/bin/**"]
+
+[principals.wide]
+role = "wide"
+
+[principals.homey]
+role = "home"
+
+[principals.binny]
+role = "bin"
+"#,
+        );
+        let paths = under(dir.path()).with_program(bin.join("legion"));
+        for who in ["wide", "homey"] {
+            let grant = policy.grant(who, &paths);
+            assert!(grant.check_path("~/projects/a.txt", Access::Write).is_ok());
+            for path in ["~/.local/bin/legion", "~/.local/bin/git"] {
+                let error = grant.check_path(path, Access::Write).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied, "{who} {path}");
+                assert!(error.message.contains("secret locations"), "{error:?}");
+            }
+            assert!(
+                grant
+                    .check_create(&bin.join("ssh"), CreateKind::File, false)
+                    .is_err()
+            );
+            assert_eq!(grant.protected(&bin).unwrap(), Some(Place::Secret));
+            assert!(grant.check_tree(&bin).is_err());
+        }
+        // Naming the directory explicitly opts in, as it does for every secret location.
+        let binny = policy.grant("binny", &paths);
+        assert!(
+            binny
+                .check_path("~/.local/bin/legion", Access::Write)
+                .is_ok()
+        );
+        let owner = policy.grant("owner", &paths);
+        assert!(
+            owner
+                .check_path("~/.local/bin/legion", Access::Write)
+                .is_ok()
+        );
+
+        // A program in the home directory, or in a directory holding it, is kept by itself.
+        std::fs::write(home.join("legion"), "program").unwrap();
+        // (`legion` beside `home` is the node's own directory in these tests.)
+        std::fs::write(dir.path().join("legion-cli"), "program").unwrap();
+        for program in [home.join("legion"), dir.path().join("legion-cli")] {
+            let paths = under(dir.path()).with_program(&program);
+            let wide = policy.grant("wide", &paths);
+            assert!(wide.check_path("~/projects/a.txt", Access::Write).is_ok());
+            assert!(wide.check_path("~/notes.txt", Access::Write).is_ok());
+            assert_eq!(
+                wide.check_path(&program, Access::Write).unwrap_err().code,
+                ErrorCode::Denied,
+                "{}",
+                program.display()
+            );
         }
     }
 
