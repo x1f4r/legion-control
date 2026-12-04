@@ -412,8 +412,10 @@ async fn procs_hides_secrets_in_command_lines() {
         .cloned()
         .unwrap_or_else(|| panic!("process {pid} is not among {listed:#}"));
     let cmd = proc["cmd"].as_str().unwrap();
+    assert!(!cmd.contains("hunter2") && !cmd.contains("s3cr3t"), "{cmd}");
+    // A long checkout path can push the arguments past the characters `sys.procs` keeps.
     assert!(
-        cmd.ends_with("60 --password [redacted] --token=[redacted]"),
+        cmd.ends_with("60 --password [redacted] --token=[redacted]") || cmd.ends_with('…'),
         "{cmd}"
     );
     // A filter cannot find a process by its secret either.
