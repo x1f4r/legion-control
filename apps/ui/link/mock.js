@@ -1,6 +1,7 @@
 import { formatBusyReasonLines } from '../lib/format.js';
 import { createBrowserImmersive } from '../lib/immersive-browser.js';
 import { createMockFilesState, FILES_EXTRA_TOOLS, OLD_FS_FIND_TOOL } from './mock-files.js';
+import { mountMockShare } from './mock-share.js';
 import {
   OLD_FIXTURE_BUILD,
   OLD_FIXTURE_TOOLS,
@@ -2556,6 +2557,7 @@ export function createMockLink(mode = '') {
     keepScreenOnCalls,
     hapticCalls,
     ...filesState.optionalLinkMethods,
+    ...mountMockShare(flags, { call, ...filesState.optionalLinkMethods }),
   };
 
   if (kind === 'app') {

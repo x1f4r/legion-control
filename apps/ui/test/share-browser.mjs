@@ -1,0 +1,447 @@
+// Headless browser tests for the share screen (Share to Legion on Android), driven by the mock
+// share target in link/mock-share.js: every state at phone, large phone, and tablet sizes, no
+// layout shift between states, press feedback, the radio group, focus, Back, and announcements.
+// Set LEGION_SHARE_SHOTS_DIR to keep light and dark screenshots of every state.
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { browserTest, launchBrowser, setTheme, startStaticUiServer, waitForLayoutSettled } from './browser-helpers.mjs';
+
+const SHOTS_DIR = process.env.LEGION_SHARE_SHOTS_DIR || '';
+
+const SIZES = [
+  { name: 'phone-small', width: 360, height: 640 },
+  { name: 'phone', width: 412, height: 915 },
+  { name: 'tablet', width: 600, height: 960 },
+];
+
+const FIRST_DONE = { state: 'done', bytes_done: 4_800_000 };
+
+// Every state reached from a running send, as patches of the three mock items.
+const STATES = [
+  ['preparing', [{ state: 'running', phase: 'preparing', phase_bytes: 2_000_000 }, {}, {}], 'Preparing'],
+  [
+    'sending',
+    [
+      { state: 'done', bytes_done: 4_800_000, phase: undefined },
+      { state: 'running', phase: 'sending', bytes_done: 1_300_000 },
+      {},
+    ],
+    'Sending to pi',
+  ],
+  ['paused', [FIRST_DONE, { state: 'paused', pausedReason: 'user' }, { state: 'paused', pausedReason: 'user' }], 'Paused'],
+  ['wifi', [FIRST_DONE, { state: 'paused', pausedReason: 'wifi_only' }, { state: 'paused', pausedReason: 'wifi_only' }], 'Waiting for Wi-Fi'],
+  [
+    'paused-android',
+    [FIRST_DONE, { state: 'paused', pausedReason: 'fgs_timeout' }, { state: 'paused', pausedReason: 'fgs_timeout' }],
+    'Paused by Android',
+  ],
+  ['done', 'done', 'Sent to pi'],
+  ['unreachable', 'failed:unreachable', "Couldn't reach pi"],
+  ['denied', 'failed:denied', "This phone can't add files to Downloads on pi"],
+  ['failed', 'failed:failed', "Couldn't send to pi"],
+  ['gone', 'failed:gone', 'Android withdrew access to these files'],
+  ['no-space', 'failed:no_space', 'Not enough space on this phone to prepare IMG_2041.jpg'],
+  [
+    'partial',
+    [
+      { state: 'done', bytes_done: 4_800_000 },
+      { state: 'failed', error: { code: 'unreachable', message: 'pi did not answer.' } },
+      { state: 'failed', error: { code: 'unreachable', message: 'pi did not answer.' } },
+    ],
+    '1 of 3 sent',
+  ],
+  ['stopped', [{ state: 'done', bytes_done: 4_800_000 }, { state: 'cancelled' }, { state: 'cancelled' }], 'Stopped'],
+];
+
+const ERRORS = {
+  unreachable: { code: 'unreachable', message: 'pi did not answer.' },
+  denied: { code: 'denied', message: 'This device may not use fs.write on pi.' },
+  failed: { code: 'failed', message: 'The disk on pi is full.' },
+  gone: { code: 'not_found', message: 'Android withdrew access.', reason: 'share_source_gone' },
+  no_space: { code: 'failed', message: 'Not enough space.', reason: 'no_space' },
+};
+
+async function shot(page, name) {
+  if (!SHOTS_DIR) return;
+  fs.mkdirSync(SHOTS_DIR, { recursive: true });
+  for (const theme of ['dark', 'light']) {
+    await setTheme(page, theme);
+    await page.screenshot({ path: path.join(SHOTS_DIR, `${name}-${theme}.png`) });
+  }
+  await setTheme(page, 'dark');
+}
+
+async function openShare(browser, tracker, errors, { width = 412, height = 915, flags = 'share', largeText = false } = {}) {
+  const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: 'dark', reducedMotion: 'reduce' });
+  const page = tracker.attach(await ctx.newPage(), { collectConsole: errors.console, collectPage: errors.page });
+  await page.goto(`${tracker.serverUrl}/?mock=${flags}#/machines`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.share').waitFor({ timeout: 10_000 });
+  if (largeText) {
+    // Android scales text with the system font size; double every text size the screen uses.
+    // (A constructed sheet: the page's policy refuses inline styles.)
+    await page.evaluate(() => {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(':root{--text-base:30px;--text-sub:26px;--text-small:24px}.share-title{font-size:38px}.share .label{font-size:22px}');
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    });
+  }
+  return { ctx, page };
+}
+
+async function waitForRows(page) {
+  await page.locator('.share-machines[data-settled="1"]').waitFor({ timeout: 10_000 });
+  await waitForLayoutSettled(page, 3);
+}
+
+async function regionBoxes(page) {
+  return page.evaluate(() => {
+    const box = (sel) => {
+      const r = document.querySelector(sel)?.getBoundingClientRect();
+      return r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null;
+    };
+    return { head: box('.share-head'), summary: box('.share-summary'), bar: box('.share-bar') };
+  });
+}
+
+function assertSameBoxes(actual, expected, label, keys = ['head', 'summary', 'bar']) {
+  for (const key of keys) {
+    assert.ok(actual[key] && expected[key], `${label}: missing ${key}`);
+    for (const dim of ['x', 'y', 'w', 'h']) {
+      assert.ok(
+        Math.abs(actual[key][dim] - expected[key][dim]) < 0.5,
+        `${label}: the ${key} moved (${dim} ${expected[key][dim]} -> ${actual[key][dim]})`,
+      );
+    }
+  }
+}
+
+async function applyState(page, spec) {
+  await page.evaluate(
+    ({ spec, errors }) => {
+      const mock = window.__LEGION_MOCK_SHARE__;
+      const items = mock.items();
+      const byId = new Map(items.map((t) => [t.id, t]));
+      const ids = mock.ids();
+      const reset = (i) => ({
+        state: 'queued',
+        bytes_done: 0,
+        error: null,
+        pausedReason: undefined,
+        phase: undefined,
+        phase_bytes: undefined,
+        name: byId.get(ids[i]).name.replace(' (2)', ''),
+      });
+      ids.forEach((id, i) => {
+        let patch;
+        if (spec === 'done') patch = { state: 'done', bytes_done: byId.get(id).bytes_total };
+        else if (typeof spec === 'string' && spec.startsWith('failed:')) patch = { state: 'failed', error: errors[spec.slice(7)] };
+        else patch = spec[i] || {};
+        mock.patch(i, { ...reset(i), ...patch });
+      });
+    },
+    { spec, errors: ERRORS },
+  );
+}
+
+browserTest('Share screen: every state at three sizes keeps the header, summary, bar, and card still', { timeout: 300_000 }, async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  tracker.serverUrl = server.url;
+  const browser = await launchBrowser();
+  const errors = { console: [], page: [] };
+  try {
+    for (const size of SIZES) {
+      for (const largeText of [false, true]) {
+        const label = `${size.name}${largeText ? '-200' : ''}`;
+        tracker.setStep(`${label}: choose`);
+        const { ctx, page } = await openShare(browser, tracker, errors, { ...size, largeText });
+        await waitForRows(page);
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+        assert.ok(overflow <= 1, `${label}: the page scrolls sideways by ${overflow}px`);
+
+        // CHOOSE: the remembered or first reachable machine is selected and Send names it.
+        const checked = page.locator('.share-machine[aria-checked="true"]');
+        assert.equal(await checked.getAttribute('data-machine'), 'pi');
+        assert.equal((await page.locator('.share-bar .btn').innerText()).trim(), 'Send to pi');
+        for (const row of await page.locator('.share-machine').all()) {
+          const h = (await row.boundingBox()).height;
+          assert.ok(h >= 56, `${label}: machine rows are at least 56 high (${h})`);
+        }
+        // Each status dot is centred on the first line of its machine's name.
+        const dotOff = await page.evaluate(() =>
+          [...document.querySelectorAll('.share-machine')].map((row) => {
+            const dot = row.querySelector('.share-machine-dot').getBoundingClientRect();
+            const range = document.createRange();
+            range.selectNodeContents(row.querySelector('.share-machine-name'));
+            const line = range.getClientRects()[0];
+            return Math.abs(dot.top + dot.height / 2 - (line.top + line.height / 2));
+          }),
+        );
+        assert.ok(dotOff.every((d) => d <= 1), `${label}: status dots sit off their name's first line by ${dotOff}`);
+        if (!largeText && size.height <= 640) {
+          // Small phone: two machines and the folder row show without scrolling.
+          const folderBottom = await page.evaluate(() => {
+            const rows = document.querySelectorAll('.share-machine');
+            const body = document.querySelector('.share-body').getBoundingClientRect();
+            const second = rows[1].getBoundingClientRect();
+            return { second: second.bottom <= body.bottom, body };
+          });
+          assert.ok(folderBottom.second, `${label}: the second machine row shows without scrolling`);
+        }
+        const base = await regionBoxes(page);
+        await shot(page, `${label}-choose`);
+
+        tracker.setStep(`${label}: send`);
+        await page.evaluate(() => window.__LEGION_MOCK_SHARE__.manual(true));
+        await page.locator('.share-bar .btn.primary').click();
+        await page.locator('.share-card').waitFor();
+        let cardHeight = null;
+        const noun = await page.evaluate(() => document.documentElement.dataset.deviceNoun || 'phone');
+        for (const [name, spec, phoneTitle] of STATES) {
+          tracker.setStep(`${label}: ${name}`);
+          const title = phoneTitle.replace(/this phone/i, (m) => `${m.slice(0, 5)}${noun}`);
+          await applyState(page, spec);
+          await page.locator('.share-card-title', { hasText: title }).waitFor({ timeout: 5_000 });
+          await waitForLayoutSettled(page, 2);
+          // At double text size two buttons that do not fit stack, which grows the bar by design.
+          assertSameBoxes(await regionBoxes(page), base, `${label} ${name}`, largeText ? ['head', 'summary'] : undefined);
+          const h = (await page.locator('.share-card').boundingBox()).height;
+          assert.ok(h >= 132, `${label} ${name}: the status card is at least 132 high (${h})`);
+          if (!largeText && size.width >= 412) {
+            if (cardHeight == null) cardHeight = h;
+            assert.ok(Math.abs(h - cardHeight) < 0.5, `${label} ${name}: the status card changed height (${cardHeight} -> ${h})`);
+          }
+          const overflowNow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          assert.ok(overflowNow <= 1, `${label} ${name}: sideways scroll ${overflowNow}px`);
+          await shot(page, `${label}-${name}`);
+        }
+
+        if (largeText && size.width === 360) {
+          // Two bar buttons that do not fit side by side stack.
+          await applyState(page, 'done');
+          await page.locator('.share-card-title', { hasText: 'Sent to pi' }).waitFor();
+          const [a, b] = await page.locator('.share-bar .btn').all();
+          const ba = await a.boundingBox();
+          const bb = await b.boundingBox();
+          assert.ok(bb.y >= ba.y + ba.height - 1 || Math.abs(ba.y - bb.y) < 1, `${label}: bar buttons either fit or stack`);
+        }
+        await ctx.close();
+      }
+    }
+
+    // Tablet: a 480 column on the dimmed app.
+    {
+      const { ctx, page } = await openShare(browser, tracker, errors, { width: 600, height: 960 });
+      const col = await page.locator('.share').boundingBox();
+      assert.equal(Math.round(col.width), 480);
+      assert.ok(Math.abs(col.x + col.width / 2 - 300) < 1, 'The column is centred');
+      await ctx.close();
+    }
+
+    assert.deepEqual(errors.page, [], `Page errors: ${errors.page.join('\n')}`);
+    assert.deepEqual(errors.console, [], `Console errors: ${errors.console.join('\n')}`);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+browserTest('Share screen: radio keys, unavailable rows, press feedback, focus, Back, Done, and Show in Files', { timeout: 180_000 }, async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  tracker.serverUrl = server.url;
+  const browser = await launchBrowser();
+  const errors = { console: [], page: [] };
+  try {
+    // ── Radio group, an unavailable machine, and focus ───────────────────────────────────────────
+    {
+      tracker.setStep('radio group');
+      const { ctx, page } = await openShare(browser, tracker, errors, { flags: 'share,shareviewonly' });
+      await waitForRows(page);
+      const order = await page.locator('.share-machine').evaluateAll((els) => els.map((e) => e.dataset.machine));
+      assert.deepEqual(order, ['studio', 'tower', 'laptop', 'nas', 'pi'], 'Able first, then off, then unable, alphabetical inside each');
+      assert.equal(await page.getByRole('heading', { name: 'Send to a machine' }).evaluate((el) => el === document.activeElement), true, 'Focus starts on the header');
+
+      const pi = page.locator('.share-machine[data-machine="pi"]');
+      assert.equal(await pi.getAttribute('aria-disabled'), 'true');
+      assert.equal(await pi.getAttribute('aria-label'), 'pi, view only from this phone');
+      assert.equal(await pi.locator('.share-machine-sub').innerText(), 'View only from this phone');
+      assert.equal(await pi.evaluate((el) => getComputedStyle(el).opacity), '0.45');
+      await pi.click({ force: true });
+      assert.equal(await pi.getAttribute('aria-checked'), 'false', 'An unavailable machine cannot be chosen');
+
+      const group = page.getByRole('radiogroup', { name: 'To' });
+      assert.equal(await group.count(), 1);
+      await page.locator('.share-machine[aria-checked="true"]').focus();
+      assert.equal(await page.locator('.share-machine[aria-checked="true"]').getAttribute('data-machine'), 'studio');
+      await page.keyboard.press('ArrowDown');
+      assert.equal(await page.locator('.share-machine[aria-checked="true"]').getAttribute('data-machine'), 'tower');
+      await page.keyboard.press('ArrowDown');
+      await page.keyboard.press('ArrowDown');
+      assert.equal(await page.locator('.share-machine[aria-checked="true"]').getAttribute('data-machine'), 'nas');
+      await page.keyboard.press('ArrowDown');
+      assert.equal(await page.locator('.share-machine[aria-checked="true"]').getAttribute('data-machine'), 'studio', 'Arrow keys skip the unavailable machine and wrap');
+      await page.keyboard.press('ArrowUp');
+      assert.equal(await page.locator('.share-machine[aria-checked="true"]').getAttribute('data-machine'), 'nas');
+      assert.equal((await page.locator('.share-bar .btn').innerText()).trim(), 'Send to nas');
+      assert.equal(await page.evaluate(() => document.activeElement?.dataset?.machine), 'nas', 'Focus follows the selection');
+
+      // Focus stays inside the screen.
+      for (let i = 0; i < 12; i += 1) {
+        await page.keyboard.press('Tab');
+        assert.ok(await page.evaluate(() => Boolean(document.activeElement?.closest('.share'))), 'Tab never leaves the share screen');
+      }
+
+      // Press feedback within one frame on a machine row and a bar button.
+      for (const sel of ['.share-machine[data-machine="tower"]', '.share-bar .btn']) {
+        const loc = page.locator(sel);
+        const box = await loc.boundingBox();
+        const before = await loc.evaluate((el) => getComputedStyle(el).backgroundColor);
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        await page.mouse.down();
+        const pressed = await loc.evaluate(
+          (el) =>
+            new Promise((resolve) => {
+              requestAnimationFrame(() => {
+                const cs = getComputedStyle(el);
+                resolve({ transform: cs.transform, bg: cs.backgroundColor, touch: cs.touchAction });
+              });
+            }),
+        );
+        await page.mouse.up();
+        assert.notEqual(pressed.bg, before, `${sel}: the surface steps within one frame`);
+        assert.equal(pressed.touch, 'manipulation', `${sel}: touch-action manipulation`);
+      }
+      await ctx.close();
+    }
+
+    // ── Back before sending cancels and leaves ───────────────────────────────────────────────────
+    {
+      tracker.setStep('back cancels');
+      const { ctx, page } = await openShare(browser, tracker, errors);
+      await waitForRows(page);
+      assert.equal(await page.locator('.share-head .btn').getAttribute('aria-label'), 'Cancel');
+      await page.goBack();
+      await page.locator('.share').waitFor({ state: 'detached' });
+      const calls = await page.evaluate(() => ({ leave: window.__LEGION_MOCK_SHARE__.leaveCalls.length, discards: window.__LEGION_MOCK_SHARE__.discards.length }));
+      assert.deepEqual(calls, { leave: 1, discards: 1 });
+      await ctx.close();
+    }
+
+    // ── Back while sending hides; the send carries on ────────────────────────────────────────────
+    {
+      tracker.setStep('back hides');
+      const { ctx, page } = await openShare(browser, tracker, errors);
+      await waitForRows(page);
+      await page.evaluate(() => window.__LEGION_MOCK_SHARE__.manual(true));
+      await page.keyboard.press('Enter');
+      await page.locator('.share-card').waitFor();
+      assert.equal(await page.locator('.share-head .btn').getAttribute('aria-label'), 'Hide');
+      await applyState(page, STATES[0][1]);
+      await page.locator('.share-live', { hasText: 'Preparing' }).waitFor();
+      assert.equal(await page.locator('.share-live').getAttribute('aria-live'), 'polite');
+      const bar = page.getByRole('progressbar');
+      assert.equal(await bar.getAttribute('aria-valuetext'), '2 of 14 megabytes');
+      await applyState(page, 'failed:unreachable');
+      await page.locator('.share-live', { hasText: "Couldn't reach pi" }).waitFor();
+      assert.equal(await page.locator('.share-live').getAttribute('aria-live'), 'assertive');
+      await applyState(page, STATES[1][1]);
+      await page.locator('.share-card-title', { hasText: 'Sending to pi' }).waitFor();
+      await page.keyboard.press('Escape');
+      await page.locator('.share').waitFor({ state: 'detached' });
+      const calls = await page.evaluate(() => ({ leave: window.__LEGION_MOCK_SHARE__.leaveCalls.length, discards: window.__LEGION_MOCK_SHARE__.discards.length }));
+      assert.deepEqual(calls, { leave: 1, discards: 0 }, 'Hide leaves without dropping the share');
+      await ctx.close();
+    }
+
+    // ── A full send: Done remembers the machine; Show in Files opens the folder ──────────────────
+    {
+      tracker.setStep('send and done');
+      const { ctx, page } = await openShare(browser, tracker, errors);
+      await waitForRows(page);
+      await page.locator('.share-machine[data-machine="tower"]').click();
+      await page.locator('.share-bar .btn.primary', { hasText: 'Send to tower' }).click();
+      await page.locator('.share-card-title', { hasText: 'Sent to tower' }).waitFor({ timeout: 15_000 });
+      assert.equal(await page.locator('.share-card-line').innerText(), '3 items · 14 MB · in Downloads');
+      const remembered = await page.evaluate(() => JSON.parse(localStorage.getItem('legion.share.v1')));
+      assert.deepEqual(remembered, { machine: 'tower', dirByMachine: { tower: '~/Downloads' } });
+      await page.getByRole('button', { name: 'Show in Files' }).click();
+      await page.locator('.share').waitFor({ state: 'detached' });
+      await page.waitForFunction(() => window.location.hash.startsWith('#/files/tower/'));
+      const leave = await page.evaluate(() => window.__LEGION_MOCK_SHARE__.leaveCalls.length);
+      assert.equal(leave, 0, 'Show in Files stays in Legion');
+
+      // The next share preselects the machine last sent to.
+      await page.evaluate(() => window.__LEGION_MOCK_SHARE__.deliver());
+      await page.locator('.share').waitFor();
+      await waitForRows(page);
+      assert.equal(await page.locator('.share-machine[aria-checked="true"]').getAttribute('data-machine'), 'tower');
+      await ctx.close();
+    }
+
+    // ── A name that already exists, and Done ─────────────────────────────────────────────────────
+    {
+      tracker.setStep('renamed');
+      const { ctx, page } = await openShare(browser, tracker, errors, { flags: 'share1' });
+      await waitForRows(page);
+      await page.evaluate(() => window.__LEGION_MOCK_SHARE__.exists('IMG_2041.jpg'));
+      await page.locator('.share-bar .btn.primary').click();
+      await page.locator('.share-card-title', { hasText: 'Sent to pi' }).waitFor({ timeout: 15_000 });
+      assert.equal(await page.locator('.share-card-line').innerText(), 'IMG_2041.jpg · in Downloads');
+      assert.equal(await page.locator('.share-card-detail').innerText(), 'Saved as IMG_2041 (2).jpg, because IMG_2041.jpg already existed.');
+      await shot(page, 'phone-done-renamed');
+      await page.getByRole('button', { name: 'Done' }).click();
+      await page.locator('.share').waitFor({ state: 'detached' });
+      assert.equal(await page.evaluate(() => window.__LEGION_MOCK_SHARE__.leaveCalls.length), 1);
+      await ctx.close();
+    }
+
+    // ── Retry after an unreachable machine resends the same batch ────────────────────────────────
+    {
+      tracker.setStep('retry');
+      const { ctx, page } = await openShare(browser, tracker, errors);
+      await waitForRows(page);
+      await page.evaluate(() => window.__LEGION_MOCK_SHARE__.outcome('pi', 'unreachable'));
+      await page.locator('.share-bar .btn.primary').click();
+      await page.locator('.share-card-title', { hasText: "Couldn't reach pi" }).waitFor({ timeout: 15_000 });
+      await page.evaluate(() => window.__LEGION_MOCK_SHARE__.outcome('pi', 'done'));
+      await page.getByRole('button', { name: 'Retry' }).click();
+      await page.locator('.share-card-title', { hasText: 'Sent to pi' }).waitFor({ timeout: 15_000 });
+      const sends = await page.evaluate(() => window.__LEGION_MOCK_SHARE__.sends.length);
+      assert.equal(sends, 2);
+      await ctx.close();
+    }
+
+    // ── Text and links wait for PR 2; nothing readable; no machines ──────────────────────────────
+    for (const [flags, title, name] of [
+      ['sharetext', 'Nothing to send', 'text'],
+      ['sharelink', 'Nothing to send', 'link'],
+      ['shareempty', 'Nothing to send', 'empty'],
+      ['pair,share', 'No machines yet', 'no-machines'],
+    ]) {
+      tracker.setStep(`empty: ${flags}`);
+      const { ctx, page } = await openShare(browser, tracker, errors, { flags });
+      await page.locator('.share-card-title', { hasText: title }).waitFor({ timeout: 10_000 });
+      assert.equal(await page.locator('.share-head .btn').getAttribute('aria-label'), 'Close');
+      await shot(page, `phone-${name}`);
+      await ctx.close();
+    }
+
+    // Over the limit: the notes say what was left out.
+    {
+      const { ctx, page } = await openShare(browser, tracker, errors, { flags: 'sharemany' });
+      await waitForRows(page);
+      await page.getByText('Only the first 500 items are included. Share the rest again.').waitFor();
+      await page.getByText('1 could not be read and will not be sent.').waitFor();
+      assert.equal(await page.locator('.share-more').innerText(), 'and 499 more');
+      await shot(page, 'phone-many');
+      await ctx.close();
+    }
+
+    assert.deepEqual(errors.page, [], `Page errors: ${errors.page.join('\n')}`);
+    assert.deepEqual(errors.console, [], `Console errors: ${errors.console.join('\n')}`);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
