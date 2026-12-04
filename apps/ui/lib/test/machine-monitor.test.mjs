@@ -172,6 +172,18 @@ test('a desktop draws processor and graphics traces, bars for capacity, and fans
   assert.equal(line(TOWER, 'disk:/mnt/Photos').amber, true);
   assert.equal(line(TOWER, 'disk:/mnt/Photos').strip, 'Storage almost full on Photos');
   assert.equal(line(TOWER, 'disk:more').opens, 'disks');
+  assert.equal(line(TOWER, 'fans').aria, 'Fan, 1150 revolutions per minute');
+  const twoFans = {
+    sensors: {
+      fans: [
+        { chip: 'nct6798', label: 'CPU fan', rpm: 1150 },
+        { chip: 'nct6798', label: 'Case fan', rpm: 900 },
+      ],
+    },
+  };
+  assert.equal(line(twoFans, 'fans').value, '2 fans · up to 1,150 rpm');
+  assert.equal(line(twoFans, 'fans').aria, '2 fans, up to 1150 revolutions per minute');
+  assert.equal(line({ sensors: { fans: [{ chip: 'x', rpm: 0 }] } }, 'fans').aria, 'Fan, stopped');
 });
 
 test('plain mode never shows jargon; technical details add the raw names and figures', () => {

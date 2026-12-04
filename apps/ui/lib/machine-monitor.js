@@ -496,7 +496,12 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
               : technical
                 ? fans[0].label || fans[0].chip || null
                 : null,
-          aria: fastest > 0 ? `Fans, up to ${Math.round(fastest)} revolutions per minute` : 'Fans, stopped',
+          aria:
+            fastest > 0
+              ? `${fans.length > 1 ? `${fans.length} fans, up to` : 'Fan,'} ${Math.round(fastest)} revolutions per minute`
+              : fans.length > 1
+                ? `${fans.length} fans, stopped`
+                : 'Fan, stopped',
           strip: null,
         },
       ],
