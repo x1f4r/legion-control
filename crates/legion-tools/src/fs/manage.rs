@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode};
 use legion_core::{Access, CancellationToken, CreateKind, Ctx, Grant, Registry, ToolError};
 use legion_os::OsError;
-use legion_os::atomic::{WriteOptions, replace_file, write_atomic_from_reader};
+use legion_os::atomic::{
+    RenameNoReplaceError, WriteOptions, move_no_replace, replace_file, write_atomic_from_reader,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -70,118 +72,185 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
     let overwrite = args.overwrite;
 
     run_blocking(ctx, "fs.move", move |cancel, mut progress| {
-        if cancel.is_cancelled() {
-            return Err(cancelled_error("fs.move"));
-        }
-        let from_meta = fs::symlink_metadata(&from)
-            .map_err(|error| map_io_error("move", &from, error))?;
-        grant.check_create(&to, create_kind_for(&from_meta), false)?;
-        if from.as_os_str() == to.as_os_str() {
-            return Ok(MoveResult {
-                from: path_to_string(&from),
-                to: path_to_string(&to),
-            });
-        }
-        if from_meta.is_dir() && is_strict_ancestor(&from, &to) {
-            return Err(ErrorBody::new(
-                ErrorCode::InvalidArgs,
-                format!(
-                    "Cannot move {} inside itself ({}).",
-                    from.display(),
-                    to.display()
-                ),
-            )
-            .with_hint("Choose a destination outside the source directory."));
-        }
-        ensure_parent_exists(&to)?;
-
-        let mut to_was_empty_dir = false;
-        match fs::symlink_metadata(&to) {
-            Ok(to_meta) => {
-                if !overwrite {
-                    return Err(ErrorBody::new(
-                        ErrorCode::Exists,
-                        format!("{} already exists.", to.display()),
-                    )
-                    .with_hint("Pass overwrite: true to replace it."));
-                }
-                if to_meta.is_dir() && !allows_destroy {
-                    return Err(deny_replace_directory(&principal, &to));
-                }
-                if from_meta.is_dir() != to_meta.is_dir() {
-                    return Err(ErrorBody::new(
-                        ErrorCode::Conflict,
-                        format!(
-                            "Cannot overwrite {} with {} because one is a directory and the other is not.",
-                            to.display(),
-                            from.display()
-                        ),
-                    )
-                    .with_hint("Remove the destination first with fs.remove, or choose another path."));
-                }
-                if to_meta.is_dir() {
-                    if dir_is_non_empty(&to)? {
-                        return Err(ErrorBody::new(
-                            ErrorCode::Conflict,
-                            format!("Destination directory {} is not empty.", to.display()),
-                        )
-                        .with_hint(
-                            "Remove the destination directory first with fs.remove if you intend to replace it.",
-                        ));
-                    }
-                    to_was_empty_dir = true;
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(map_io_error("inspect", &to, error)),
-        }
-
-        let rename_result = match replace_file(&from, &to) {
-            Ok(()) => Ok(()),
-            // Windows cannot rename a directory onto an existing empty directory without removing
-            // the empty target first.
-            Err(OsError::Io { ref source, .. } | OsError::PermissionDenied { source: Some(ref source), .. })
-                if to_was_empty_dir
-                    && matches!(
-                        source.kind(),
-                        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
-                    ) =>
-            {
-                fs::remove_dir(&to)
-                    .map_err(|error| map_io_error("replace empty directory", &to, error))?;
-                replace_file(&from, &to)
-            }
-            Err(other) => Err(other),
-        };
-
-        match rename_result {
-            Ok(()) => {}
-            Err(OsError::Io { source, .. }) if source.kind() == io::ErrorKind::CrossesDevices => {
-                let root_dev = platform::device_id(&from, &from_meta);
-                let same_dev = |p: &Path, m: &Metadata| platform::same_device(&root_dev, p, m);
-                move_across_devices(
-                    &from,
-                    &to,
-                    &from_meta,
-                    overwrite,
-                    allows_destroy,
-                    &principal,
-                    &grant,
-                    &own_dirs,
-                    &same_dev,
-                    &cancel,
-                    &mut progress,
-                )?;
-            }
-            Err(error) => return Err(map_os_error("move", &from, error)),
-        }
-
+        move_path_with_hook(
+            &from,
+            &to,
+            overwrite,
+            allows_destroy,
+            &principal,
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || {},
+        )?;
         Ok(MoveResult {
             from: path_to_string(&from),
             to: path_to_string(&to),
         })
     })
     .await
+}
+
+/// Moves `from` to `to` for `fs.move`. `before_rename` runs after the last look at `to` and
+/// before the rename, so a test can put something there at exactly that moment.
+#[allow(clippy::too_many_arguments)]
+fn move_path_with_hook(
+    from: &Path,
+    to: &Path,
+    overwrite: bool,
+    allows_destroy: bool,
+    principal: &str,
+    grant: &Grant,
+    own_dirs: &OwnDirFilter,
+    cancel: &CancellationToken,
+    progress: &mut Progress,
+    before_rename: impl FnOnce(),
+) -> Result<(), ToolError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_error("fs.move"));
+    }
+    let from_meta =
+        fs::symlink_metadata(from).map_err(|error| map_io_error("move", from, error))?;
+    grant.check_create(to, create_kind_for(&from_meta), false)?;
+    if from.as_os_str() == to.as_os_str() {
+        return Ok(());
+    }
+    if from_meta.is_dir() && is_strict_ancestor(from, to) {
+        return Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            format!(
+                "Cannot move {} inside itself ({}).",
+                from.display(),
+                to.display()
+            ),
+        )
+        .with_hint("Choose a destination outside the source directory."));
+    }
+    ensure_parent_exists(to)?;
+
+    let mut to_was_empty_dir = false;
+    match fs::symlink_metadata(to) {
+        Ok(to_meta) => {
+            if !overwrite {
+                return Err(move_target_exists(to));
+            }
+            if to_meta.is_dir() && !allows_destroy {
+                return Err(deny_replace_directory(principal, to));
+            }
+            if from_meta.is_dir() != to_meta.is_dir() {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "Cannot overwrite {} with {} because one is a directory and the other is not.",
+                        to.display(),
+                        from.display()
+                    ),
+                )
+                .with_hint("Remove the destination first with fs.remove, or choose another path."));
+            }
+            if to_meta.is_dir() {
+                if dir_is_non_empty(to)? {
+                    return Err(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        format!("Destination directory {} is not empty.", to.display()),
+                    )
+                    .with_hint(
+                        "Remove the destination directory first with fs.remove if you intend to replace it.",
+                    ));
+                }
+                to_was_empty_dir = true;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(map_io_error("inspect", to, error)),
+    }
+
+    before_rename();
+
+    // Without `overwrite` the look above only gives a clear early answer. The rename itself must
+    // refuse an entry that appears after it, so it never replaces.
+    let rename_result = if overwrite {
+        match replace_file(from, to) {
+            Ok(()) => Ok(()),
+            // Windows cannot rename a directory onto an existing empty directory without removing
+            // the empty target first.
+            Err(
+                OsError::Io { ref source, .. }
+                | OsError::PermissionDenied {
+                    source: Some(ref source),
+                    ..
+                },
+            ) if to_was_empty_dir
+                && matches!(
+                    source.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                fs::remove_dir(to)
+                    .map_err(|error| map_io_error("replace empty directory", to, error))?;
+                replace_file(from, to)
+            }
+            Err(other) => Err(other),
+        }
+    } else {
+        match move_no_replace(from, to) {
+            Ok(()) => Ok(()),
+            Err(RenameNoReplaceError::AlreadyExists) => return Err(move_target_exists(to)),
+            Err(RenameNoReplaceError::Io(error))
+                if error.kind() == io::ErrorKind::CrossesDevices =>
+            {
+                Err(OsError::Io {
+                    context: format!("cannot rename {} to {}", from.display(), to.display()),
+                    source: error,
+                })
+            }
+            Err(RenameNoReplaceError::Io(error)) => return Err(map_io_error("move", from, error)),
+            Err(RenameNoReplaceError::Unsupported) => {
+                // Only a file system with neither a no-replace rename nor hard links gets here
+                // (some FUSE and network mounts, FAT-family drives on macOS), and on Unix only for
+                // files: a folder claims `to` with an empty folder first. This look and the rename
+                // after it are two steps, so an entry created at `to` between them is replaced.
+                match fs::symlink_metadata(to) {
+                    Ok(_) => return Err(move_target_exists(to)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(map_io_error("inspect", to, error)),
+                }
+                replace_file(from, to)
+            }
+        }
+    };
+
+    match rename_result {
+        Ok(()) => {}
+        Err(OsError::Io { source, .. }) if source.kind() == io::ErrorKind::CrossesDevices => {
+            let root_dev = platform::device_id(from, &from_meta);
+            let same_dev = |p: &Path, m: &Metadata| platform::same_device(&root_dev, p, m);
+            move_across_devices(
+                from,
+                to,
+                &from_meta,
+                overwrite,
+                allows_destroy,
+                principal,
+                grant,
+                own_dirs,
+                &same_dev,
+                cancel,
+                progress,
+            )?;
+        }
+        Err(error) => return Err(map_os_error("move", from, error)),
+    }
+    Ok(())
+}
+
+fn move_target_exists(to: &Path) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Exists,
+        format!("{} already exists.", to.display()),
+    )
+    .with_hint("Pass overwrite: true to replace it.")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1412,5 +1481,92 @@ mod tests {
         assert_eq!(d4["copy_completed"], json!(true));
         assert_eq!(d4["files_copied"], json!(1));
         assert_eq!(fs::read_to_string(&dst4).unwrap(), "payload");
+    }
+
+    #[test]
+    fn move_without_overwrite_keeps_a_target_that_appears_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let grant = Grant::owner(&legion_core::Paths::under(dir.path()));
+        let own_dirs = OwnDirFilter::allow_all_for_test();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut progress = Progress::for_test(tx);
+        let cancel = CancellationToken::new();
+        let archive = dir.path().join("Archive");
+        fs::create_dir(&archive).unwrap();
+
+        // Another program saves a file at the destination after fs.move found the name free and
+        // before it renames: the move is refused and both files keep their content.
+        let from = dir.path().join("report.txt");
+        let to = archive.join("report.txt");
+        fs::write(&from, "mine").unwrap();
+        let err = move_path_with_hook(
+            &from,
+            &to,
+            false,
+            true,
+            "owner",
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || fs::write(&to, "theirs").unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Exists, "{err}");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(&from).unwrap(), "mine");
+
+        // The same for a folder meeting a new folder of the same name.
+        let folder = dir.path().join("Holiday");
+        let folder_to = archive.join("Holiday");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("beach.jpg"), "beach").unwrap();
+        let result = move_path_with_hook(
+            &folder,
+            &folder_to,
+            false,
+            true,
+            "owner",
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || {
+                fs::create_dir(&folder_to).unwrap();
+                fs::write(folder_to.join("theirs.txt"), "theirs").unwrap();
+            },
+        );
+        // Windows may refuse a folder in the way as access denied instead; nothing moves either way.
+        let err = result.unwrap_err();
+        if !cfg!(windows) {
+            assert_eq!(err.code, ErrorCode::Exists, "{err}");
+        }
+        assert_eq!(
+            fs::read_to_string(folder_to.join("theirs.txt")).unwrap(),
+            "theirs"
+        );
+        assert!(fs::symlink_metadata(folder_to.join("beach.jpg")).is_err());
+        assert_eq!(
+            fs::read_to_string(folder.join("beach.jpg")).unwrap(),
+            "beach"
+        );
+
+        // With the name still free when the rename happens, the move goes ahead.
+        let free = archive.join("report-2.txt");
+        move_path_with_hook(
+            &from,
+            &free,
+            false,
+            true,
+            "owner",
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || {},
+        )
+        .unwrap();
+        assert!(fs::symlink_metadata(&from).is_err());
+        assert_eq!(fs::read_to_string(&free).unwrap(), "mine");
     }
 }
