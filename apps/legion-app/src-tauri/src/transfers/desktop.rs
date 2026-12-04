@@ -267,7 +267,7 @@ impl TransferPlatform for DesktopTransferPlatform {
                 // Explorer parses its own command line: the path must be quoted inside the one
                 // `/select,` argument, or a space or comma in it ends the path early. Explorer's
                 // exit code means nothing, so only a failure to start it is reported.
-                let arg = explorer_select_arg(&path.to_string_lossy());
+                let arg = explorer_arg(&path.to_string_lossy());
                 Command::new("explorer.exe")
                     .raw_arg(arg)
                     .spawn()
@@ -852,11 +852,26 @@ fn file_uri(path: &Path) -> String {
     uri
 }
 
-/// Explorer's argument for selecting `path`: `/select,"<path>"`, with the verbatim prefix that
-/// path canonicalization adds removed. Windows paths cannot contain `"`, so quoting is enough.
+/// Explorer's command line for showing `path`: `/select,"<path>"` with the item selected, after
+/// the verbatim prefix that path canonicalization adds and any trailing backslash are removed (a
+/// backslash before the closing quote would escape it). A drive root such as `D:\` has no folder
+/// above it and is opened as it is, unquoted, since it holds no space; a share root
+/// `\\nas\share` is opened quoted. Windows paths cannot contain `"`, so quoting is enough.
 #[cfg(any(windows, test))]
-fn explorer_select_arg(path: &str) -> String {
-    format!("/select,\"{}\"", shell_path_from_canonical(path))
+fn explorer_arg(path: &str) -> String {
+    let shell = shell_path_from_canonical(path);
+    let trimmed = shell.trim_end_matches('\\');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{trimmed}\\");
+    }
+    let is_share_root = trimmed
+        .strip_prefix(r"\\")
+        .is_some_and(|rest| rest.split('\\').filter(|p| !p.is_empty()).count() == 2);
+    if is_share_root {
+        return format!("\"{trimmed}\"");
+    }
+    format!("/select,\"{trimmed}\"")
 }
 
 /// Shows a native confirmation dialog before quitting outright while transfers are still active.
@@ -1043,16 +1058,31 @@ mod tests {
     }
 
     #[test]
-    fn explorer_select_argument_quotes_the_path_and_drops_the_verbatim_prefix() {
+    fn explorer_argument_selects_items_and_opens_roots_without_an_escaped_quote() {
         assert_eq!(
-            explorer_select_arg(r"\\?\C:\Users\me\My Files\a, b.txt"),
+            explorer_arg(r"\\?\C:\Users\me\My Files\a, b.txt"),
             r#"/select,"C:\Users\me\My Files\a, b.txt""#
         );
         assert_eq!(
-            explorer_select_arg(r"\\?\UNC\nas\share\report.pdf"),
+            explorer_arg(r"\\?\UNC\nas\share\report.pdf"),
             r#"/select,"\\nas\share\report.pdf""#
         );
-        assert_eq!(explorer_select_arg(r"D:\"), r#"/select,"D:\""#);
+        assert_eq!(
+            explorer_arg(r"C:\Users\me\Docs\"),
+            r#"/select,"C:\Users\me\Docs""#,
+            "a trailing backslash would escape the closing quote"
+        );
+        // Review repro: a drive root became `/select,"D:\"`, whose closing quote is escaped.
+        assert_eq!(explorer_arg(r"D:\"), r"D:\");
+        assert_eq!(explorer_arg(r"\\?\D:\"), r"D:\");
+        assert_eq!(explorer_arg(r"\\?\UNC\nas\share\"), r#""\\nas\share""#);
+        for arg in [
+            explorer_arg(r"D:\"),
+            explorer_arg(r"C:\Users\me\Docs\"),
+            explorer_arg(r"\\?\UNC\nas\share\"),
+        ] {
+            assert!(!arg.ends_with(r#"\""#), "{arg}");
+        }
     }
 
     #[test]
