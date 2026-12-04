@@ -968,35 +968,41 @@ async fn read_hello_reply<R: AsyncBufRead + Unpin>(
                                 ErrorBody::new(ErrorCode::Failed, rpc_err.message.clone())
                             });
                             if body.code == ErrorCode::Unsupported {
-                                let remote_versions = body
+                                // The peer's word about the protocols it speaks. Only the version
+                                // numbers are kept: its other details could make the error read as
+                                // something this device decided (a relay could otherwise copy a
+                                // seal refusal's details here).
+                                let supported: Vec<u64> = body
                                     .details
                                     .as_ref()
                                     .and_then(|d| d.get("supported"))
                                     .and_then(Value::as_array)
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(Value::as_u64)
-                                            .map(|v| v.to_string())
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    })
-                                    .filter(|s| !s.is_empty());
-                                let message = match remote_versions {
-                                    Some(supported) => format!(
-                                        "{machine} speaks protocol {supported}, and this node speaks protocol {PROTOCOL}."
-                                    ),
-                                    None => format!(
+                                    .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                                    .unwrap_or_default();
+                                let message = if supported.is_empty() {
+                                    format!(
                                         "{machine} rejected protocol {PROTOCOL}: {}",
                                         body.message
-                                    ),
+                                    )
+                                } else {
+                                    let listed = supported
+                                        .iter()
+                                        .map(u64::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!(
+                                        "{machine} speaks protocol {listed}, and this node speaks protocol {PROTOCOL}."
+                                    )
                                 };
-                                let mut err = ErrorBody::new(ErrorCode::Unsupported, message)
-                                    .with_hint(body.hint.unwrap_or_else(|| {
-                                        "Update legion on whichever side is older so both speak the same protocol.".to_owned()
-                                    }));
-                                if let Some(details) = body.details {
-                                    err = err.with_details(details);
+                                let mut details = json!({ "local_protocol": PROTOCOL });
+                                if !supported.is_empty() {
+                                    details["supported"] = json!(supported);
                                 }
+                                let err = ErrorBody::new(ErrorCode::Unsupported, message)
+                                    .with_hint(
+                                        "Update legion on whichever side is older so both speak the same protocol.",
+                                    )
+                                    .with_details(details);
                                 Err(HandshakeFailure::Unsupported(err))
                             } else {
                                 Err(HandshakeFailure::RemoteError(body))
@@ -1450,7 +1456,8 @@ mod tests {
 
     #[tokio::test]
     async fn protocol_mismatch_fails_with_unsupported_naming_both_versions() {
-        // Case 1: remote refuses hello with Unsupported error naming supported versions.
+        // Case 1: remote refuses hello with Unsupported error naming supported versions. Of its
+        // details only the version numbers are kept, so it cannot dress up as a seal refusal.
         let (client, server) = tokio::io::duplex(16 * 1024);
         let (client_r, client_w) = tokio::io::split(client);
         let (server_r, mut server_w) = tokio::io::split(server);
@@ -1462,7 +1469,13 @@ mod tests {
                 RpcError::new(
                     TOOL_ERROR,
                     ErrorBody::new(ErrorCode::Unsupported, "Protocol 99 only.")
-                        .with_details(json!({"supported": [99]})),
+                        .with_hint("Forged hint.")
+                        .with_details(json!({
+                            "supported": [99],
+                            "reason": "seal_required",
+                            "cause": "ratcheted",
+                            "relay": "nas",
+                        })),
                 ),
             );
             let _ = server_w
@@ -1488,6 +1501,11 @@ mod tests {
             "{}",
             err.message
         );
+        assert_eq!(
+            err.details,
+            Some(json!({ "local_protocol": PROTOCOL, "supported": [99] }))
+        );
+        assert_ne!(err.hint.as_deref(), Some("Forged hint."));
 
         // Case 2: remote returns HelloResult claiming a different protocol.
         let (client, server) = tokio::io::duplex(16 * 1024);
