@@ -12,9 +12,6 @@ use std::path::{Path, PathBuf};
 use legion_core::proto::{ErrorBody, ErrorCode};
 use serde_json::json;
 
-/// Relative path under the installation prefix where system packages write their ownership marker.
-pub const MANAGED_BY_REL_PATH: &str = "lib/legion/managed-by";
-
 /// Package manager that owns an installed `legion` binary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PackageManager {
