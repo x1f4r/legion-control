@@ -2552,11 +2552,14 @@ impl Link {
                         }
                         continue;
                     }
-                    if matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
-                        last_err = Some(err);
-                        continue;
+                    // Nothing was written to this node, so whatever it failed with is its own
+                    // word and ends only the attempt through it; only a cancel made here stops
+                    // the search.
+                    if err.code == ErrorCode::Cancelled && cancel.is_cancelled() {
+                        return Err(err);
                     }
-                    return Err(err);
+                    last_err = Some(err);
+                    continue;
                 }
             }
         }
@@ -2929,11 +2932,13 @@ impl Link {
                         }
                         continue;
                     }
-                    if matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
-                        last_err = Some(err);
-                        continue;
+                    // Nothing was written to this node, so whatever it failed with is its own
+                    // word and ends only the attempt through it; only a cancel stops the search.
+                    if err.code == ErrorCode::Cancelled {
+                        return Err(err);
                     }
-                    return Err(err);
+                    last_err = Some(err);
+                    continue;
                 }
             }
         }
