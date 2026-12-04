@@ -222,6 +222,15 @@ fn capture_identity(
     kind: FavoriteKind,
     local_path: &Path,
 ) -> Option<StoredIdentity> {
+    capture_identity_with_check(stored_path, kind, local_path, supports_stable_file_identity)
+}
+
+fn capture_identity_with_check(
+    stored_path: &str,
+    kind: FavoriteKind,
+    local_path: &Path,
+    is_stable_fs: impl FnOnce(&Path) -> bool,
+) -> Option<StoredIdentity> {
     let meta = std::fs::metadata(local_path).ok()?;
     let matches_kind = match kind {
         FavoriteKind::Dir => meta.is_dir(),
@@ -231,7 +240,7 @@ fn capture_identity(
         return None;
     }
     let mount_point = mount_point_of(local_path);
-    let stable = supports_stable_file_identity(local_path);
+    let stable = is_stable_fs(local_path);
     let (volume_hint, index, bt) = if stable {
         match (path_identity(local_path), birth_time(local_path)) {
             (Some(pid), Some(btime)) => (Some(pid.volume), Some(pid.index), Some(btime)),
@@ -1012,13 +1021,8 @@ pub fn refresh_blocking_with_budget(
             match resolve_missing_favorite(&local_path, stored, home, budget, pass_deadline) {
                 Resolution::Found(new_path) => {
                     let new_str = new_path.to_string_lossy().into_owned();
-                    let in_own_dirs = (new_path.starts_with(paths.config_dir())
-                        && !local_path.starts_with(paths.config_dir()))
-                        || (new_path.starts_with(paths.state_dir())
-                            && !local_path.starts_with(paths.state_dir()));
                     let visible = follow_grant.check_path(&new_path, Access::Read).is_ok();
-                    let valid = !in_own_dirs
-                        && visible
+                    let valid = visible
                         && !is_bin_path(&new_path, home)
                         && validate_path_for_os(&new_str, Some(TargetOs::HOST)).is_ok();
                     if valid {
@@ -1769,7 +1773,31 @@ mod tests {
             "disconnected mount point must report gone=volume"
         );
 
-        // 4. Denied filesystem (vfat/msdos/exfat) must not record followable identity (kills M7).
+        // 4. Denied filesystem (vfat/msdos/exfat/network) must not record followable identity
+        //    even when the OS reports both a file index and a birth time (kills M7).
+        let stable_sample = notes.join("unstable-fs-check.txt");
+        std::fs::write(&stable_sample, b"hello").unwrap();
+        if birth_time(&stable_sample).is_some() && path_identity(&stable_sample).is_some() {
+            let cap_unstable = capture_identity_with_check(
+                &stable_sample.to_string_lossy(),
+                FavoriteKind::File,
+                &stable_sample,
+                |_| false,
+            )
+            .unwrap();
+            assert!(
+                !cap_unstable.has_followable_identity(),
+                "unstable filesystem must never record followable identity"
+            );
+            let cap_stable = capture_identity_with_check(
+                &stable_sample.to_string_lossy(),
+                FavoriteKind::File,
+                &stable_sample,
+                |_| true,
+            )
+            .unwrap();
+            assert!(cap_stable.has_followable_identity());
+        }
         #[cfg(target_os = "linux")]
         if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") {
             for line in mountinfo.lines() {
@@ -1783,17 +1811,11 @@ mod tests {
                 let Some(mp) = pre.split_whitespace().nth(4) else {
                     continue;
                 };
-                let mp_path = Path::new(mp);
-                if birth_time(mp_path).is_some()
-                    && path_identity(mp_path).is_some()
-                    && let Some(cap) = capture_identity(mp, FavoriteKind::Dir, mp_path)
-                {
-                    assert!(
-                        !cap.has_followable_identity(),
-                        "denied filesystem {fstype} at {mp} must never record followable identity"
-                    );
-                    break;
-                }
+                assert!(
+                    !supports_stable_file_identity(Path::new(mp)),
+                    "denied filesystem {fstype} at {mp} must report unstable"
+                );
+                break;
             }
         }
 
@@ -1835,7 +1857,7 @@ mod tests {
             }
         }
 
-        // 6. PermissionDenied is never treated as missing (kills M9).
+        // 6. PermissionDenied is never treated as missing and clears any stale gone state (kills M9).
         #[cfg(unix)]
         if nix::unistd::Uid::effective().as_raw() != 0 {
             use std::os::unix::fs::PermissionsExt;
@@ -1852,6 +1874,10 @@ mod tests {
                 false,
             );
             refresh_blocking(&paths, "tower");
+            // Pre-seed a stale `gone = "missing"` so PermissionDenied must actively clear it.
+            let mut sc_perm = load_sidecar(&paths);
+            sc_perm.entries.get_mut(&id_perm).unwrap().gone = Some("missing".to_owned());
+            save_sidecar(&paths, &sc_perm).unwrap();
 
             struct RestoreMode(PathBuf);
             impl Drop for RestoreMode {
@@ -1870,7 +1896,7 @@ mod tests {
                     .get(&id_perm)
                     .and_then(|e| e.gone.as_deref()),
                 None,
-                "PermissionDenied must never mark a favourite as missing"
+                "PermissionDenied must never mark a favourite as missing and must clear stale gone"
             );
         }
 
