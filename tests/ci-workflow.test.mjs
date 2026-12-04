@@ -80,18 +80,21 @@ test('the scripts and Rust legs run across Linux, macOS and Windows, and UI brow
   assert.match(ui, /node --test apps\/ui\/test\/browser\.test\.mjs/);
 });
 
-test('the sealed-session interop test runs on Linux against a legion built from main, never skipped', () => {
+test('the sealed-session interop test runs on Linux against a pinned pre-sealed legion, never skipped', () => {
   const rust = job('rust');
-  const build = /- name: Build legion from main for the interop tests\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
+  const build = /- name: Build a pre-sealed legion for the interop tests\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
   assert.match(build, /if: runner\.os == 'Linux'/);
-  assert.match(build, /git fetch --no-tags --depth=1 origin main/);
+  // Main has sealed sessions itself, so the older peer must be a fixed commit from before them.
+  assert.match(build, /INTEROP_BASE: [0-9a-f]{40}\n/);
+  assert.match(build, /git fetch --no-tags --depth=1 origin "\$INTEROP_BASE"/);
+  assert.doesNotMatch(build, /origin main/);
   assert.match(build, /git archive FETCH_HEAD/);
   assert.match(build, /-p legion-cli --bin legion --locked/);
   assert.match(build, /--target-dir "\$PWD\/target\/main-base"/);
   const link = /- name: Check legion-link with all features\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
   assert.match(link, /LEGION_MAIN_BIN="\$PWD\/target\/main-base\/debug\/legion"/);
   assert.match(link, /LEGION_REQUIRE_REAL_BINARY=1 cargo test -p legion-link --all-features --locked/);
-  assert.ok(rust.indexOf('Build legion from main for the interop tests') < rust.indexOf('Check legion-link with all features'));
+  assert.ok(rust.indexOf('Build a pre-sealed legion for the interop tests') < rust.indexOf('Check legion-link with all features'));
 });
 
 test('only private-data reads a repository secret in checks.yml', () => {
