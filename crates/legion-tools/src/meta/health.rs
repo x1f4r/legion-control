@@ -256,7 +256,13 @@ pub fn check_disks(disks: &[Disk], state_dir: &Path) -> Check {
 /// Never claims storage is fine when no disks were read or when full enumeration was busy or timed
 /// out.
 pub fn check_disks_with_status(disks: &[Disk], state_dir: &Path, status: DiskCheckStatus) -> Check {
-    let state_idx = find_state_disk_index(disks, state_dir);
+    let state = resolve_existing_prefix(state_dir);
+    disk_check_for(disks, &state.to_string_lossy(), status)
+}
+
+/// The `disk` check against a state directory already resolved to the spelling mounts use.
+fn disk_check_for(disks: &[Disk], state: &str, status: DiskCheckStatus) -> Check {
+    let state_idx = state_disk_index(disks, state);
     let mut entries = Vec::new();
     for (idx, disk) in disks.iter().enumerate() {
         let holds_state = state_idx == Some(idx);
@@ -427,13 +433,11 @@ pub fn check_disks_with_status(disks: &[Disk], state_dir: &Path, status: DiskChe
     }
 }
 
-fn find_state_disk_index(disks: &[Disk], state_dir: &Path) -> Option<usize> {
-    let resolved = resolve_existing_prefix(state_dir);
-    let state_str = resolved.to_string_lossy();
+fn state_disk_index(disks: &[Disk], state_str: &str) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None;
 
     for (idx, disk) in disks.iter().enumerate() {
-        if mount_contains_path(&disk.mount, &state_str) {
+        if mount_contains_path(&disk.mount, state_str) {
             let len = disk.mount.len();
             if best.is_none_or(|(best_len, _)| len > best_len) {
                 best = Some((len, idx));
@@ -998,13 +1002,14 @@ mod tests {
         assert_eq!(classify_disk_level(5 * GIB, 200 * MIB - 1), DiskLevel::Full);
 
         // Full disk NOT holding state dir -> ok: true, warning: true.
-        let non_state_full = check_disks(
+        let non_state_full = disk_check_for(
             &[
                 disk("/", 100 * GIB, 50 * GIB),
                 disk("/mnt/photos", 100 * GIB, 100 * MIB),
                 disk("/boot/efi", 512 * MIB, 100 * MIB),
             ],
-            Path::new("/home/me/.local/state/legion"),
+            "/home/me/.local/state/legion",
+            DiskCheckStatus::Ok,
         );
         assert_eq!(non_state_full.id, "disk");
         assert_eq!(non_state_full.group, CheckGroup::Health);
@@ -1021,12 +1026,13 @@ mod tests {
         assert_eq!(listed[1]["holds_state"], json!(false));
 
         // Full disk HOLDING state dir -> ok: false, warning: false.
-        let state_full = check_disks(
+        let state_full = disk_check_for(
             &[
                 disk("/", 100 * GIB, 50 * GIB),
                 disk("/home", 100 * GIB, 100 * MIB),
             ],
-            Path::new("/home/me/.local/state/legion"),
+            "/home/me/.local/state/legion",
+            DiskCheckStatus::Ok,
         );
         assert!(!state_full.ok && !state_full.warning);
         let listed = state_full.data.as_ref().unwrap()["disks"]
@@ -1035,6 +1041,20 @@ mod tests {
         assert_eq!(listed[0]["holds_state"], json!(false));
         assert_eq!(listed[1]["holds_state"], json!(true));
         assert_eq!(listed[1]["level"], json!("full"));
+
+        // Windows drive letters match whatever the spelling and case.
+        let windows = disk_check_for(
+            &[
+                disk("C:\\", 100 * GIB, 50 * GIB),
+                disk("D:\\", 100 * GIB, 100 * MIB),
+            ],
+            "c:\\Users\\me\\AppData\\Local\\legion",
+            DiskCheckStatus::Ok,
+        );
+        assert!(windows.ok && windows.warning);
+        let listed = windows.data.as_ref().unwrap()["disks"].as_array().unwrap();
+        assert_eq!(listed[0]["holds_state"], json!(true));
+        assert_eq!(listed[1]["holds_state"], json!(false));
 
         // Read-only media (mounted ISO / optical disc with available 0) is skipped unless it
         // holds Legion's state directory.
@@ -1045,9 +1065,10 @@ mod tests {
             available: 0,
             read_only: true,
         };
-        let with_iso = check_disks(
+        let with_iso = disk_check_for(
             &[disk("/", 100 * GIB, 50 * GIB), iso],
-            Path::new("/home/me/.local/state/legion"),
+            "/home/me/.local/state/legion",
+            DiskCheckStatus::Ok,
         );
         assert!(with_iso.ok && !with_iso.warning);
         let listed = with_iso.data.as_ref().unwrap()["disks"].as_array().unwrap();
@@ -1055,25 +1076,21 @@ mod tests {
         assert_eq!(listed[0]["mount"], json!("/"));
 
         // Timed-out mount enumeration raises warning with data.timed_out = true.
-        let timed = check_disks_with_status(
+        let timed = disk_check_for(
             &[disk("/", 100 * GIB, 50 * GIB)],
-            Path::new("/home/me/.local/state/legion"),
+            "/home/me/.local/state/legion",
             DiskCheckStatus::TimedOut,
         );
         assert!(timed.ok && timed.warning);
         assert_eq!(timed.data.as_ref().unwrap()["timed_out"], json!(true));
 
         // Busy mount enumeration raises warning with data.busy = true, even with empty fallback.
-        let busy = check_disks_with_status(
-            &[],
-            Path::new("/home/me/.local/state/legion"),
-            DiskCheckStatus::Busy,
-        );
+        let busy = disk_check_for(&[], "/home/me/.local/state/legion", DiskCheckStatus::Busy);
         assert!(busy.ok && busy.warning);
         assert_eq!(busy.data.as_ref().unwrap()["busy"], json!(true));
 
         // Empty disk list never reports storage as fine.
-        let empty = check_disks(&[], Path::new("/home/me/.local/state/legion"));
+        let empty = disk_check_for(&[], "/home/me/.local/state/legion", DiskCheckStatus::Ok);
         assert!(empty.ok && empty.warning);
     }
 
