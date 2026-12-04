@@ -10,8 +10,7 @@
 //! `legion-core`). The `legion` node binary depends on `legion-link` with default features only so
 //! `russh` is never compiled into the node binary.
 //!
-//! - **`ssh`**: adds `DeviceKey`, `ssh::open`, `ssh::open_raw`, `enrol`, and `Link::pair` using
-//!   `russh`.
+//! - **`ssh`**: adds `DeviceKey`, `ssh::open`, `enrol`, and `Link::pair` using `russh`.
 //! - **`local`**: adds `local::open_local_session` for desktop apps that spawn a local `legion
 //!   rpc` child process.
 //! - **`schemars`**: derives `JsonSchema` on [`RemoteOs`] for `legion-net`.
@@ -60,9 +59,8 @@
 //!   it. Preserves `details.host`, `details.port`, and `details.user` when available, and includes
 //!   a `hint` instructing the user to pair the device again.
 //! - **`"auth_failed"`** ([`REASON_AUTH_FAILED`], `code: "denied"`): emitted by low-level
-//!   `ssh::open` / `ssh::open_raw` and by `enrol` / `Link::pair` when SSH public-key
-//!   authentication is rejected (during pairing, usually because the single-use invite expired or
-//!   was already consumed).
+//!   `ssh::open` and by `enrol` / `Link::pair` when SSH public-key authentication is rejected
+//!   (during pairing, usually because the single-use invite expired or was already consumed).
 //! - **`"host_key_mismatch"`** ([`REASON_HOST_KEY_MISMATCH`], `code: "denied"`): the server
 //!   offered a host key that did not match any pinned key in `host_keys`. Includes `details.host`,
 //!   `details.port`, and either `details.offered` / `details.expected` SHA-256 fingerprints or
