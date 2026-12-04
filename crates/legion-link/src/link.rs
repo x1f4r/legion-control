@@ -207,7 +207,11 @@ impl LinkConfig {
         if entry.origin == NodeOrigin::Paired {
             self.clear_forgotten(&entry.node);
         }
-        self.recall_ratchet(&mut entry);
+        // Only an entry reached over SSH can be ratcheted; a local entry leaves the record for
+        // the machine it names.
+        if entry.target.is_some() {
+            self.recall_ratchet(&mut entry);
+        }
         if let Some(existing) = self.nodes.iter_mut().find(|n| n.node == entry.node) {
             if entry.target.is_some() {
                 entry.sealed |= existing.sealed;
@@ -9476,6 +9480,27 @@ mod tests {
         taught.host_keys = vec![host_key_with_comment(12, Some("me@pi"))];
         cfg.upsert_node(NodeLink::learned("berry", taught, None, "hub"));
         assert!(cfg.node("berry").unwrap().sealed);
+        assert!(cfg.ratchet_memory.is_empty());
+    }
+
+    /// A local entry (no SSH target) is never ratcheted, so it neither takes on a remembered
+    /// ratchet nor spends the record that the machine of that name needs when it comes back.
+    #[test]
+    fn a_local_entry_leaves_the_ratchet_memory_alone() {
+        let mut cfg = LinkConfig::default();
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        let mut pi = NodeLink::learned("pi", endpoint_target(12), None, "tower");
+        pi.sealed = true;
+        cfg.upsert_node(pi);
+        cfg.forget_node("tower");
+        assert_eq!(cfg.ratchet_memory.len(), 1);
+
+        cfg.upsert_node(NodeLink::local("pi", "/usr/bin/legion"));
+        assert!(!cfg.node("pi").unwrap().sealed);
+        assert_eq!(cfg.ratchet_memory.len(), 1);
+
+        cfg.upsert_node(NodeLink::learned("pi", endpoint_target(12), None, "hub"));
+        assert!(cfg.node("pi").unwrap().sealed);
         assert!(cfg.ratchet_memory.is_empty());
     }
 
