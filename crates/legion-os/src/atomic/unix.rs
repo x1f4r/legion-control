@@ -87,7 +87,7 @@ mod exclusive_rename {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn rename_noreplace(
         from: &Path,
         to: &Path,
@@ -145,7 +145,7 @@ mod exclusive_rename {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     pub(super) fn rename_noreplace(
         _from: &Path,
         _to: &Path,
