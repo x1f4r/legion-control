@@ -26,7 +26,6 @@ use legion_update::{
 };
 use serde::Serialize;
 use serde_json::json;
-use sysinfo::Disks;
 
 use crate::package::{PackageManager, detect_package_manager};
 use crate::sys::disks::{self, Disk};
@@ -121,12 +120,7 @@ pub(super) async fn append_health_checks(
 
     let state_dir_for_blocking = state_dir.clone();
     let pm_for_blocking = package_manager.clone();
-    let (disk_check, update_check, clock_check) = tokio::task::spawn_blocking(move || {
-        let mounted = Disks::new_with_refreshed_list()
-            .map(|list| disks::summarise(list.iter().map(disks::Mounted::from)))
-            .unwrap_or_default();
-        let disk = check_disks(&mounted, &state_dir_for_blocking);
-
+    let blocking_fut = tokio::task::spawn_blocking(move || {
         let updates_root = state_dir_for_blocking.join("updates");
         let update = check_update_store(
             &updates_root,
@@ -139,12 +133,16 @@ pub(super) async fn append_health_checks(
         );
 
         let clock = check_clock(legion_os::clock::is_synchronized());
-        (disk, update, clock)
-    })
-    .await
-    .unwrap_or_else(|_| {
+        (update, clock)
+    });
+
+    let (disk_probe, blocking_res) = tokio::join!(
+        disks::probe_disks_bounded(disks::DISK_PROBE_TIMEOUT),
+        blocking_fut,
+    );
+    let disk_check = check_disks_with_timeout(&disk_probe.disks, &state_dir, disk_probe.timed_out);
+    let (update_check, clock_check) = blocking_res.unwrap_or_else(|_| {
         (
-            check_disks(&[], &state_dir),
             check_update_store(
                 &state_dir.join("updates"),
                 compiled_sequence(),
@@ -222,13 +220,31 @@ pub fn classify_disk_level(total: u64, available: u64) -> DiskLevel {
     DiskLevel::Ok
 }
 
+/// Returns `true` for inherently read-only disc/image file systems (ISO, UDF, CDFS).
+fn is_readonly_media_fs(fs: &str) -> bool {
+    matches!(
+        fs.trim().to_ascii_lowercase().as_str(),
+        "iso9660" | "udf" | "cdfs"
+    )
+}
+
 /// Evaluates the `disk` health check from a list of summarised disks and Legion's state directory.
 pub fn check_disks(disks: &[Disk], state_dir: &Path) -> Check {
+    check_disks_with_timeout(disks, state_dir, false)
+}
+
+/// Evaluates the `disk` health check, recording `timed_out: true` and raising a warning when full
+/// mount enumeration timed out (for example on a hung FUSE or network mount).
+pub fn check_disks_with_timeout(disks: &[Disk], state_dir: &Path, timed_out: bool) -> Check {
     let state_idx = find_state_disk_index(disks, state_dir);
     let mut entries = Vec::new();
     for (idx, disk) in disks.iter().enumerate() {
         let holds_state = state_idx == Some(idx);
-        if !holds_state && IGNORED_BOOT_MOUNTS.contains(&disk.mount.as_str()) {
+        if !holds_state
+            && (IGNORED_BOOT_MOUNTS.contains(&disk.mount.as_str())
+                || disk.read_only
+                || is_readonly_media_fs(&disk.fs))
+        {
             continue;
         }
         entries.push(DoctorDisk {
@@ -239,6 +255,14 @@ pub fn check_disks(disks: &[Disk], state_dir: &Path) -> Check {
             holds_state,
         });
     }
+
+    let make_data = |entries: &[DoctorDisk]| {
+        if timed_out {
+            json!({ "timed_out": true, "disks": entries })
+        } else {
+            json!({ "disks": entries })
+        }
+    };
 
     let full_state = entries
         .iter()
@@ -260,7 +284,7 @@ pub fn check_disks(disks: &[Disk], state_dir: &Path) -> Check {
                 "Free up space on {}, or move data to another disk.",
                 d.mount
             )),
-            data: Some(json!({ "disks": entries })),
+            data: Some(make_data(&entries)),
             fix: None,
         };
     }
@@ -282,7 +306,7 @@ pub fn check_disks(disks: &[Disk], state_dir: &Path) -> Check {
         });
 
     if let Some(d) = worst_warn {
-        let detail = if d.level == DiskLevel::Full {
+        let mut detail = if d.level == DiskLevel::Full {
             format!(
                 "{} is full ({} free of {}).",
                 d.mount,
@@ -297,6 +321,9 @@ pub fn check_disks(disks: &[Disk], state_dir: &Path) -> Check {
                 format_bytes_human(d.total)
             )
         };
+        if timed_out {
+            detail.push_str(" Some mounts did not answer in time and were skipped.");
+        }
         return Check {
             id: "disk".to_owned(),
             group: CheckGroup::Health,
@@ -308,7 +335,23 @@ pub fn check_disks(disks: &[Disk], state_dir: &Path) -> Check {
                 "Free up space on {}, or move data to another disk.",
                 d.mount
             )),
-            data: Some(json!({ "disks": entries })),
+            data: Some(make_data(&entries)),
+            fix: None,
+        };
+    }
+
+    if timed_out {
+        return Check {
+            id: "disk".to_owned(),
+            group: CheckGroup::Health,
+            name: "storage".to_owned(),
+            ok: true,
+            warning: true,
+            detail: "Listing all mounted disks timed out (a FUSE or network mount did not answer in time).".to_owned(),
+            hint: Some(
+                "Check for hung network or FUSE mounts such as sshfs or rclone.".to_owned(),
+            ),
+            data: Some(make_data(&entries)),
             fix: None,
         };
     }
@@ -332,7 +375,7 @@ pub fn check_disks(disks: &[Disk], state_dir: &Path) -> Check {
         warning: false,
         detail,
         hint: None,
-        data: Some(json!({ "disks": entries })),
+        data: Some(make_data(&entries)),
         fix: None,
     }
 }
@@ -479,10 +522,10 @@ pub fn check_update_store(
                     kind: FixKind::Update,
                     allowed: allow_update,
                 }),
-                Some(
-                    "Run `legion meta.update` to install the newest published release, or update from the fleet's newest build."
-                        .to_owned(),
-                ),
+                Some(format!(
+                    "This machine holds a newer signed build ({} sequence {}). `legion meta.update` installs the newest stable release, which may not be this build.",
+                    newest.version, newest.sequence
+                )),
             ),
         };
         return Check {
@@ -732,6 +775,24 @@ pub fn check_serve_unit(
     });
 
     if status.enabled && !active {
+        if matches!(state, "activating" | "reloading") {
+            let verb = if state == "reloading" {
+                "reloading"
+            } else {
+                "starting"
+            };
+            return Check {
+                id: "serve".to_owned(),
+                group: CheckGroup::Health,
+                name: "browser access".to_owned(),
+                ok: true,
+                warning: true,
+                detail: format!("{} is {verb} ({state}).", status.unit),
+                hint: Some("Wait a moment and run the check again.".to_owned()),
+                data: Some(data),
+                fix: None,
+            };
+        }
         return Check {
             id: "serve".to_owned(),
             group: CheckGroup::Health,
@@ -860,6 +921,7 @@ mod tests {
             fs: "ext4".to_owned(),
             total,
             available,
+            read_only: false,
         }
     }
 
@@ -926,6 +988,33 @@ mod tests {
         assert_eq!(listed[0]["holds_state"], json!(false));
         assert_eq!(listed[1]["holds_state"], json!(true));
         assert_eq!(listed[1]["level"], json!("full"));
+
+        // Read-only media (mounted ISO / optical disc with available 0) is skipped unless it
+        // holds Legion's state directory.
+        let iso = Disk {
+            mount: "/run/media/me/DISC".to_owned(),
+            fs: "iso9660".to_owned(),
+            total: 4 * GIB,
+            available: 0,
+            read_only: true,
+        };
+        let with_iso = check_disks(
+            &[disk("/", 100 * GIB, 50 * GIB), iso],
+            Path::new("/home/me/.local/state/legion"),
+        );
+        assert!(with_iso.ok && !with_iso.warning);
+        let listed = with_iso.data.as_ref().unwrap()["disks"].as_array().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["mount"], json!("/"));
+
+        // Timed-out mount enumeration raises warning with data.timed_out = true.
+        let timed = check_disks_with_timeout(
+            &[disk("/", 100 * GIB, 50 * GIB)],
+            Path::new("/home/me/.local/state/legion"),
+            true,
+        );
+        assert!(timed.ok && timed.warning);
+        assert_eq!(timed.data.as_ref().unwrap()["timed_out"], json!(true));
     }
 
     fn keypair(seed: u8) -> (SigningKey, [u8; 32]) {
@@ -1094,6 +1183,15 @@ mod tests {
             found_owner.data.as_ref().unwrap()["newest"]["channel"],
             json!("stable")
         );
+        let hint = found_owner.hint.as_deref().unwrap();
+        assert!(
+            hint.contains("newest stable release"),
+            "unexpected hint: {hint}"
+        );
+        assert!(
+            !hint.contains("fleet's newest build"),
+            "hint must not claim an unimplemented fleet-set install action: {hint}"
+        );
 
         let found_observer = check_update_store(
             store.path(),
@@ -1181,6 +1279,17 @@ mod tests {
                 .unwrap()
                 .contains("sudo loginctl enable-linger me")
         );
+
+        // enabled + activating / reloading -> warning without a fix (restart in progress).
+        for state in ["activating", "reloading"] {
+            let raw = format!(
+                "LoadState=loaded\nUnitFileState=enabled\nActiveState={state}\nSubState=start\n"
+            );
+            let parsed = parse_serve_show(&raw).unwrap();
+            let check = check_serve_unit(&parsed, false, Some(true), Some("me"), true);
+            assert!(check.ok && check.warning && check.fix.is_none());
+            assert_eq!(check.data.as_ref().unwrap()["state"], json!(state));
+        }
 
         // enabled + failed -> ok: false + fix start_serve.
         let failed_raw =
