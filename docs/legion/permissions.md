@@ -523,8 +523,9 @@ Before writing to `audit.jsonl`, sensitive arguments and error messages are repl
   `cookie`, `authorization`, `api_key`, `apikey`, `private_key`, `access_key`, whole keys `auth`,
   `pass`, `pw`, `pwd`, `sshpass`, and endings `_key`, `_auth`, `_pass`, `_pwd`, matching `-` and
   `_` case-insensitively). Inside a string, those whole keys and endings, and the `--user` flag,
-  count when given a value with `=`: `DB_PASS=…`, `MYSQL_PWD=…`, `--pass=…`, `--user=me:…`
-  (`PWD=`, the shell's working directory, is kept).
+  count when given a value with `=`, spaces or quotes allowed before it: `DB_PASS=…`,
+  `DB_PASS = …`, `MYSQL_PWD=…`, `--pwd=…`, `--pass=…`, `--user=me:…` (the shell's own `PWD=`, its
+  working directory, is kept).
 - Argument values following secret flags (`-p`, `-u`, `--user`, `--password`, `--token`,
   `--api-key`, etc.), and a password written against the flag in the same word by a program
   that takes one so: `-phunter2` after the MySQL, MariaDB and MongoDB tools, `sshpass`, `7z` or

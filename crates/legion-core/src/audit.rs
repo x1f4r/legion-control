@@ -648,13 +648,14 @@ fn assigns_a_secret(text: &str) -> bool {
         })
     }) || text.match_indices('=').any(|(at, _)| {
         let key = text[..at]
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
             .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
             .next()
             .unwrap_or_default();
         let name = normalise(key.trim_start_matches('-'));
-        // `:` is left out, as `auth: failed` is how a message reads, and so is `PWD`, the shell's
-        // working directory.
-        name != "pwd"
+        // `:` is left out, as `auth: failed` is how a message reads, and so is the shell's own
+        // `PWD`, its working directory.
+        key != "PWD"
             && (SECRET_KEYS.contains(&name.as_str())
                 || SECRET_KEY_ENDINGS
                     .iter()
@@ -1004,6 +1005,31 @@ mod tests {
         ] {
             assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
             assert_eq!(redact_message(plain), json!(plain), "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_shell_s_own_pwd_is_kept_and_spaces_before_the_value_are_read() {
+        for secret in [
+            "tool --pwd=hunter2",
+            "tool -pwd=hunter2",
+            "pwd=hunter2",
+            "DB_PASS = hunter2",
+            r#""db_pass" = "hunter2""#,
+            "tool --pass =hunter2",
+        ] {
+            assert!(is_redacted(&recorded(json!(secret))), "{secret:?} was kept");
+            assert!(is_redacted(&redact_message(secret)), "{secret:?} was kept");
+        }
+        let kept = recorded(json!(["tool", "--pwd=hunter2"]));
+        assert!(is_redacted(&kept[1]), "{kept}");
+        for plain in [
+            "PWD=/home/me",
+            "cd /home/me && PWD=/home/me make",
+            "a = b",
+            "x == y",
+        ] {
+            assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
         }
     }
 
