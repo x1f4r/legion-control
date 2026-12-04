@@ -4,6 +4,8 @@
 
 #[path = "support/audio_fixtures.rs"]
 mod audio_fixtures;
+#[path = "support/picture_fixtures.rs"]
+mod picture_fixtures;
 
 use std::path::{Path, PathBuf};
 
@@ -3241,6 +3243,502 @@ async fn thumb_decodes_supported_formats_fit_modes_and_validates_args() {
         let err = f.call("fs.thumb", bad.clone()).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgs, "{bad}");
     }
+}
+
+/// Decodes one `fs.thumb` result into RGB pixels.
+fn thumb_pixels(item: &Value) -> image::RgbImage {
+    assert!(item.get("ok").is_some(), "expected a thumbnail, got {item}");
+    let content = item["ok"]["content"].as_str().unwrap();
+    image::load_from_memory(&BASE64.decode(content).unwrap())
+        .unwrap()
+        .to_rgb8()
+}
+
+#[tokio::test]
+async fn thumb_renders_tiff_heif_and_camera_raw_previews_upright() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    // (name, bytes, displayed width:height, expected corners after orientation)
+    /// File name, contents, displayed aspect ratio, and corner colours once shown.
+    type Case = (String, Vec<u8>, (u32, u32), [[u8; 3]; 4]);
+    let mut cases: Vec<Case> = vec![
+        (
+            "scan.tif".into(),
+            pf::tiff_rgb8(160, 120, None),
+            (4, 3),
+            pf::UPRIGHT,
+        ),
+        (
+            "turned.tiff".into(),
+            pf::tiff_rgb8(160, 120, Some(6)),
+            (3, 4),
+            pf::ROTATED_CW,
+        ),
+        (
+            "deep.tif".into(),
+            pf::tiff_rgb16(160, 120),
+            (4, 3),
+            pf::UPRIGHT,
+        ),
+        (
+            "rotated.heic".into(),
+            pf::fixture("quadrants-rotate90.heic"),
+            (3, 4),
+            pf::ROTATED_CW,
+        ),
+        (
+            "mirrored.heif".into(),
+            pf::fixture("quadrants-mirror.heic"),
+            (4, 3),
+            pf::MIRRORED,
+        ),
+        (
+            "grid.heic".into(),
+            pf::fixture("quadrants-grid-thumb.heic"),
+            (4, 3),
+            pf::UPRIGHT,
+        ),
+        (
+            "deep.heic".into(),
+            pf::fixture("quadrants-10bit-444.heic"),
+            (4, 3),
+            pf::UPRIGHT,
+        ),
+        (
+            "thumb-only.dng".into(),
+            pf::dng(None, 8),
+            (3, 4),
+            pf::ROTATED_CCW,
+        ),
+    ];
+    for (name, bytes) in pf::raw_set(320, 240) {
+        cases.push((name.into(), bytes, (3, 4), pf::ROTATED_CW));
+    }
+
+    let paths: Vec<String> = cases
+        .iter()
+        .map(|(name, bytes, _, _)| {
+            let path = f.work.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            f.p(&path)
+        })
+        .collect();
+    for (size, fit) in [(96, "cover"), (256, "contain")] {
+        let res = f
+            .call(
+                "fs.thumb",
+                json!({"paths": paths, "size": size, "fit": fit}),
+            )
+            .await
+            .unwrap();
+        for (i, (name, _, (aw, ah), corners)) in cases.iter().enumerate() {
+            let item = &res["results"][i];
+            let img = thumb_pixels(item);
+            let (w, h) = img.dimensions();
+            if fit == "cover" {
+                assert_eq!((w, h), (96, 96), "{name} at {size} {fit}: {item}");
+            } else {
+                // Contain keeps the displayed aspect ratio (small sources are not upscaled).
+                assert!(w.max(h) <= 256, "{name}: {w}x{h}");
+                assert_eq!(w * ah, h * aw, "{name} aspect at {size} {fit}: {w}x{h}");
+                if name.starts_with("camera.") {
+                    // The 320x240 preview covers the target, so a smaller thumbnail must not win.
+                    assert_eq!(w.max(h), 256, "{name} used a smaller rendering: {w}x{h}");
+                }
+            }
+            assert!(
+                pf::quadrants_match(pf::quadrants_of(&img), *corners),
+                "{name} at {size} {fit}: corners {:?}, expected {corners:?}",
+                pf::quadrants_of(&img)
+            );
+        }
+    }
+
+    // Transparent HEIC keeps its alpha and comes back as PNG.
+    let alpha = f.work.join("alpha.heic");
+    std::fs::write(&alpha, pf::fixture("alpha.heic")).unwrap();
+    let res = f
+        .call("fs.thumb", json!({"paths": [f.p(&alpha)], "size": 128}))
+        .await
+        .unwrap();
+    assert_eq!(res["results"][0]["ok"]["mime"], json!("image/png"), "{res}");
+
+    // Content decides, not the name: a TIFF called .jpg renders, a JPEG called .dng renders.
+    let tiff_as_jpg = f.work.join("misnamed.jpg");
+    std::fs::write(&tiff_as_jpg, pf::tiff_rgb8(64, 48, None)).unwrap();
+    let jpeg_as_dng = f.work.join("misnamed.dng");
+    std::fs::write(&jpeg_as_dng, pf::quadrant_jpeg(64, 48)).unwrap();
+    let res = f
+        .call(
+            "fs.thumb",
+            json!({"paths": [f.p(&tiff_as_jpg), f.p(&jpeg_as_dng)], "size": 96}),
+        )
+        .await
+        .unwrap();
+    assert!(res["results"][0].get("ok").is_some(), "{res}");
+    assert!(res["results"][1].get("ok").is_some(), "{res}");
+}
+
+#[tokio::test]
+async fn thumb_refuses_truncated_and_hostile_pictures_cleanly() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, bytes) in pf::raw_set(320, 240) {
+        // Cut inside the preview so the container still parses but the JPEG is short.
+        let mut cut = bytes.clone();
+        cut.truncate(bytes.len() * 2 / 3);
+        cases.push((format!("cut-{name}"), cut));
+        // Cut inside the header.
+        cases.push((
+            format!("head-{name}"),
+            bytes[..bytes.len().min(40)].to_vec(),
+        ));
+    }
+    for name in ["quadrants-grid-thumb.heic", "quadrants-rotate90.heic"] {
+        let bytes = pf::fixture(name);
+        cases.push((format!("cut-{name}"), bytes[..bytes.len() / 2].to_vec()));
+        let mut flipped = bytes.clone();
+        for b in flipped.iter_mut().skip(200).step_by(7) {
+            *b ^= 0xA5;
+        }
+        cases.push((format!("noise-{name}"), flipped));
+    }
+    let tiff = pf::tiff_rgb8(160, 120, None);
+    cases.push(("cut.tif".into(), tiff[..tiff.len() / 2].to_vec()));
+    for (name, bytes) in pf::hostile_set() {
+        cases.push((name.into(), bytes));
+    }
+    let good = f.work.join("good.dng");
+    std::fs::write(&good, pf::dng(Some((320, 240)), 1)).unwrap();
+
+    let mut paths: Vec<String> = vec![f.p(&good)];
+    for (name, bytes) in &cases {
+        let path = f.work.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(f.p(&path));
+    }
+    for chunk in paths.chunks(32) {
+        let started = std::time::Instant::now();
+        let res = f
+            .call("fs.thumb", json!({"paths": chunk, "size": 128}))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "hostile batch took {:?}",
+            started.elapsed()
+        );
+        for (i, item) in res["results"].as_array().unwrap().iter().enumerate() {
+            let path = &chunk[i];
+            if path.ends_with("good.dng") {
+                assert!(item.get("ok").is_some(), "{path}: {item}");
+                continue;
+            }
+            // Truncated previews may still decode partially (JPEG decoders fill the rest); what
+            // matters is a result or a clean error, never a panic or a hang.
+            if let Some(err) = item.get("error") {
+                let code = err["code"].as_str().unwrap();
+                assert!(
+                    ["failed", "unsupported", "conflict"].contains(&code),
+                    "{path}: unexpected {item}"
+                );
+                assert!(err["message"].as_str().is_some_and(|m| !m.is_empty()));
+            }
+        }
+    }
+
+    // Header-only and structurally hostile files never produce a picture.
+    let hostile = f.work.join("giant.tif");
+    let res = f
+        .call("fs.thumb", json!({"paths": [f.p(&hostile)], "size": 128}))
+        .await
+        .unwrap();
+    assert_eq!(res["results"][0]["error"]["code"], json!("failed"), "{res}");
+}
+
+/// True when `text` carries anything a decoder panic would add: the panic line, a source file or
+/// a dependency path.
+fn leaks_decoder_internals(text: &str) -> bool {
+    ["panicked", ".rs:", ".cargo", "registry", "/src/"]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
+#[tokio::test]
+async fn thumb_contains_decoder_panics_and_remembers_the_file() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    // `heic-rs` 0.1.5 overflows reading these sequence parameter sets; debug builds panic, release
+    // builds wrap and refuse the value.
+    let mut paths = Vec::new();
+    for name in [
+        "heic-sps-bit-depth-overflow.heic",
+        "heic-fuzz-panic-1.heic",
+        "heic-fuzz-panic-2.heic",
+    ] {
+        let path = f.work.join(name);
+        std::fs::write(&path, pf::fixture(&format!("hostile/{name}"))).unwrap();
+        paths.push(f.p(&path));
+    }
+    let first = f
+        .call("fs.thumb", json!({"paths": paths, "size": 128}))
+        .await
+        .unwrap();
+    for (i, item) in first["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            item["error"]["code"],
+            json!("failed"),
+            "{}: {item}",
+            paths[i]
+        );
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                item["error"]["details"]["reason"],
+                json!("undecodable"),
+                "{}: {item}",
+                paths[i]
+            );
+        }
+        assert!(!leaks_decoder_internals(&item.to_string()), "{item}");
+    }
+    if cfg!(debug_assertions) {
+        let cache = Paths::under(f.dir.path())
+            .with_home(&f.home)
+            .thumb_cache_dir();
+        let entries = std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".thumb"))
+            .count();
+        assert_eq!(entries, 3, "undecodable files are remembered as bad");
+        let second = f
+            .call("fs.thumb", json!({"paths": paths, "size": 128}))
+            .await
+            .unwrap();
+        assert_eq!(second["results"], first["results"]);
+    }
+}
+
+#[tokio::test]
+async fn thumb_refuses_planar_tiled_tiffs_before_decoding() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    // `tiff` 0.11.3 asserts on planar tiles in every build: a spec-valid file, and fuzzed ones.
+    let mut paths = Vec::new();
+    for name in [
+        "planar-tiled-rgb8.tif",
+        "tiff-fuzz-panic-1.tif",
+        "tiff-fuzz-worker-crash-1.tif",
+        "tiff-fuzz-worker-crash-2.tif",
+        "tiff-fuzz-mem-1.tif",
+        "tiff-fuzz-mem-2.tif",
+        "tiff-fuzz-mem-3.tif",
+        "tiff-fuzz-mem-4.tif",
+    ] {
+        let path = f.work.join(name);
+        std::fs::write(&path, pf::fixture(&format!("hostile/{name}"))).unwrap();
+        paths.push(f.p(&path));
+    }
+    let res = f
+        .call("fs.thumb", json!({"paths": paths, "size": 128}))
+        .await
+        .unwrap();
+    for (i, item) in res["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            item["error"]["code"],
+            json!("unsupported"),
+            "{}: {item}",
+            paths[i]
+        );
+        assert_eq!(
+            item["error"]["details"]["reason"],
+            json!("unsupported_feature"),
+            "{}: {item}",
+            paths[i]
+        );
+        assert!(
+            item["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("own plane of tiles"),
+            "{item}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn thumb_refuses_tiff_layouts_that_cannot_be_a_sane_picture() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
+    // Each made `tiff` allocate hundreds of MiB, or decode gigabytes, for a tiny picture.
+    let refused: [(&str, Vec<u8>, &str, &str, &str); 6] = [
+        (
+            "tile-padding.tif",
+            pf::tiff_tile_padding_bomb(),
+            "failed",
+            "malformed",
+            "declares 65535x16 tiles",
+        ),
+        (
+            "float-predictor.tif",
+            fixture("tiff-float-predictor-wide-tile.tif"),
+            "failed",
+            "malformed",
+            "declares 20000000x1 tiles",
+        ),
+        (
+            "strip-offsets.tif",
+            fixture("tiff-strip-offsets-prealloc.tif"),
+            "failed",
+            "malformed",
+            "lists 8000000 strips or tiles where its size implies 1",
+        ),
+        (
+            "photometric.tif",
+            fixture("tiff-fuzz-mem-5.tif"),
+            "failed",
+            "malformed",
+            "gives field 262 1441793 values",
+        ),
+        (
+            "samples.tif",
+            pf::tiff_ten_thousand_samples(),
+            "unsupported",
+            "unsupported_feature",
+            "has 10000 samples per pixel",
+        ),
+        // Not given to `tiff`, whose inner JPEG decoder knows no limits; its one strip is then
+        // tried as an embedded JPEG preview, whose frame size is checked first.
+        (
+            "jpeg.tif",
+            fixture("tiff-jpeg-compression.tif"),
+            "failed",
+            "too_large",
+            "16384x16384",
+        ),
+    ];
+    // Pictures the same rules must let through: tiles overhanging a 100x100 picture, and
+    // planar strips.
+    let accepted = [
+        ("tiles.tif", pf::tiff_tiled_rgb8(100, 100, 256)),
+        ("planar-strips.tif", pf::tiff_planar_strips_rgb8(128, 96)),
+        ("jpeg-strip.tif", pf::tiff_jpeg_strip(128, 96)),
+    ];
+    let mut paths = Vec::new();
+    for (name, bytes) in refused
+        .iter()
+        .map(|(name, bytes, ..)| (name, bytes))
+        .chain(accepted.iter().map(|(name, bytes)| (name, bytes)))
+    {
+        let path = f.work.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(f.p(&path));
+    }
+    let res = f
+        .call("fs.thumb", json!({"paths": paths, "size": 128}))
+        .await
+        .unwrap();
+    let results = res["results"].as_array().unwrap();
+    for ((name, _, code, reason, says), item) in refused.iter().zip(results) {
+        let error = &item["error"];
+        assert_eq!(error["code"], json!(code), "{name}: {item}");
+        assert_eq!(error["details"]["reason"], json!(reason), "{name}: {item}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(says), "{name}: {message}");
+        assert!(!leaks_decoder_internals(message), "{name}: {message}");
+    }
+    for ((name, _), item) in accepted.iter().zip(&results[refused.len()..]) {
+        let quads = pf::quadrants_of(&thumb_pixels(item));
+        assert!(pf::quadrants_match(quads, pf::UPRIGHT), "{name}: {quads:?}");
+    }
+}
+
+#[tokio::test]
+async fn thumb_refuses_heif_structures_that_cost_far_more_than_their_size() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
+    let cases: [(&str, Vec<u8>, &str); 4] = [
+        // 579 bytes whose extents take no space asked `heic-rs` for 120 MiB.
+        (
+            "iloc.heic",
+            fixture("heic-iloc-zero-width.heic"),
+            "splits an item into 65535 pieces that take no space",
+        ),
+        // 150,000 association entries: 750 KB that took 2.8 s to parse in a release build.
+        (
+            "ipma-large.heic",
+            pf::heic_ipma_entries(150_000),
+            "750083-byte item catalogue; this node reads at most 262144 bytes",
+        ),
+        // 50,000 entries fit a small catalogue but are still quadratic.
+        (
+            "ipma.heic",
+            pf::heic_ipma_entries(50_000),
+            "lists 50000 property associations",
+        ),
+        // A 16x16 `ispe` over parameter sets that code 16384x16384.
+        (
+            "sps.heic",
+            fixture("heic-ispe-sps-mismatch.heic"),
+            "codes 16384x16384 frames where its container declares 16x16",
+        ),
+    ];
+    let mut paths = Vec::new();
+    for (name, bytes, _) in &cases {
+        let path = f.work.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(f.p(&path));
+    }
+    let started = std::time::Instant::now();
+    let res = f
+        .call("fs.thumb", json!({"paths": paths, "size": 128}))
+        .await
+        .unwrap();
+    for ((name, _, says), item) in cases.iter().zip(res["results"].as_array().unwrap()) {
+        let error = &item["error"];
+        assert_eq!(error["code"], json!("failed"), "{name}: {item}");
+        assert_eq!(
+            error["details"]["reason"],
+            json!("malformed"),
+            "{name}: {item}"
+        );
+        assert_eq!(error["details"]["format"], json!("HEIF"), "{name}: {item}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(says), "{name}: {message}");
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn thumb_names_the_real_kind_of_a_preview_too_large_to_decode() {
+    use picture_fixtures as pf;
+
+    let f = Fixture::new();
+    let path = f.work.join("over-cap.arw");
+    let preview = pf::progressive_444_header_jpeg(9000, 9000);
+    std::fs::write(&path, pf::arw_around(&preview)).unwrap();
+    let res = f
+        .call("fs.thumb", json!({"paths": [f.p(&path)], "size": 256}))
+        .await
+        .unwrap();
+    let error = &res["results"][0]["error"];
+    assert_eq!(error["details"]["reason"], json!("too_large"), "{error}");
+    let kind = "progressive JPEG (4:4:4)";
+    assert_eq!(error["details"]["format"], json!(kind), "{error}");
+    assert!(error["message"].as_str().unwrap().contains(kind), "{error}");
 }
 
 #[tokio::test]

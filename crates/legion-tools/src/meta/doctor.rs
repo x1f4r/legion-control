@@ -73,10 +73,12 @@ pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec
         .as_deref()
         .and_then(|path| path.parent().map(Path::to_path_buf));
     let login_path = query_login_shell_path(ctx).await;
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
     checks.push(check_executable_on_path(
         exe_dir.as_deref(),
         login_path.as_deref(),
         cfg!(windows),
+        shell.as_deref(),
     ));
 
     #[cfg(target_os = "linux")]
@@ -88,13 +90,17 @@ pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec
     let ssh_path = find_program_on_env_path("ssh");
     checks.push(check_ssh_on_path(ssh_path.as_deref()));
 
+    let mut decoding_available = true;
     if crate::fs::worker_enabled() {
         let sandbox_report = crate::fs::probe_worker_sandbox(ctx.cancel_token().clone()).await;
-        checks.push(check_worker_sandbox(
-            &sandbox_report,
-            dev_unsandboxed_override_active(),
-        ));
+        let dev_override = dev_unsandboxed_override_active();
+        decoding_available = sandbox_report.available || dev_override;
+        checks.push(check_worker_sandbox(&sandbox_report, dev_override));
     }
+    checks.push(check_picture_previews(
+        decoding_available,
+        crate::fs::resolve_ffmpeg_path().as_deref(),
+    ));
 
     if let Some(pending) = crate::power::pending::pending(ctx.paths(), ctx.boot_id().as_deref()) {
         checks.push(check_pending_power(&pending));
@@ -253,6 +259,48 @@ pub fn check_worker_sandbox(report: &SandboxReport, dev_override: bool) -> Check
             "Run Legion on a kernel/OS that permits unprivileged sandboxing (Linux seccomp-BPF, macOS Seatbelt, or Windows AppContainer/Job Objects)."
                 .to_owned(),
         ),
+    }
+}
+
+/// Says which files `fs.thumb` can preview on this machine and which stay a generic icon, and
+/// why. Every picture decoder is built in and runs in the sandboxed decode worker, so only that
+/// sandbox and `ffmpeg` change the answer from one machine to the next. Video posters never go
+/// through the decode worker: `ffmpeg` runs as its own process under its own sandbox, so the
+/// check says so rather than implying the worker's heap cap covers videos.
+pub fn check_picture_previews(decoding_available: bool, ffmpeg: Option<&Path>) -> Check {
+    const NAME: &str = "picture previews";
+    const BUILT_IN: &str = "JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF, SRW and other TIFF-based raws) through the JPEG preview the camera embeds";
+    const ICON_ONLY: &str = "AVIF, JPEG XL, PSD and the less common image types, MRW and X3F raws, and raws without an embedded preview show an icon";
+    let (video, hint) = match ffmpeg {
+        Some(path) => (
+            format!(
+                "video posters use ffmpeg at {}, which runs outside the decode worker in its own sandbox",
+                path.display()
+            ),
+            None,
+        ),
+        None => (
+            "videos show an icon because ffmpeg is not on PATH".to_owned(),
+            Some("Install ffmpeg and put it on PATH to show video posters.".to_owned()),
+        ),
+    };
+    if !decoding_available {
+        return Check {
+            name: NAME.to_owned(),
+            ok: true,
+            warning: true,
+            detail: format!(
+                "Pictures and audio covers show generic icons: fs.thumb decodes none while the decode worker sandbox is unavailable; {video}."
+            ),
+            hint: Some("Fix the decode worker sandbox check above to turn previews on.".to_owned()),
+        };
+    }
+    Check {
+        name: NAME.to_owned(),
+        ok: true,
+        warning: false,
+        detail: format!("Previews {BUILT_IN}, with built-in decoders; {video}. {ICON_ONLY}."),
+        hint,
     }
 }
 
@@ -730,6 +778,7 @@ pub fn check_executable_on_path(
     exe_dir: Option<&Path>,
     login_path: Option<&str>,
     windows: bool,
+    shell: Option<&str>,
 ) -> Check {
     let Some(exe_dir) = exe_dir else {
         return Check {
@@ -753,7 +802,7 @@ pub fn check_executable_on_path(
                 "Could not read login shell PATH to verify whether {} is listed.",
                 exe_dir.display()
             ),
-            hint: Some(path_hint(exe_dir, windows)),
+            hint: Some(path_hint(exe_dir, windows, shell)),
         };
     };
 
@@ -790,7 +839,7 @@ pub fn check_executable_on_path(
             ok: true,
             warning: true,
             detail: format!("{} is not on PATH for login shells.", exe_dir.display()),
-            hint: Some(path_hint(exe_dir, windows)),
+            hint: Some(path_hint(exe_dir, windows, shell)),
         }
     }
 }
@@ -817,18 +866,24 @@ fn normalize_dir_str(raw: &str, windows: bool) -> String {
     }
 }
 
-fn path_hint(exe_dir: &Path, windows: bool) -> String {
+fn path_hint(exe_dir: &Path, windows: bool, shell: Option<&str>) -> String {
+    let dir = exe_dir.display();
     if windows {
-        format!(
-            "Add {} to your User or System PATH environment variable so shells and ssh sessions find `legion`.",
-            exe_dir.display()
-        )
-    } else {
-        format!(
-            "Add `export PATH=\"{}:$PATH\"` to your login shell profile (or install legion in a directory already on PATH such as ~/.local/bin).",
-            exe_dir.display()
-        )
+        return format!(
+            "Add {dir} to your User or System PATH environment variable so shells and ssh sessions find `legion`."
+        );
     }
+    let shell_name = shell
+        .map(Path::new)
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .unwrap_or("sh");
+    let line = match shell_name {
+        "fish" => format!("Run `fish_add_path {dir}` once"),
+        "csh" | "tcsh" => format!("Add `setenv PATH \"{dir}:$PATH\"` to ~/.cshrc"),
+        _ => format!("Add `export PATH=\"{dir}:$PATH\"` to your login shell profile"),
+    };
+    format!("{line} (or install legion in a directory already on PATH such as ~/.local/bin).")
 }
 
 /// Extracts the `$PATH` payload between [`PATH_MARKER`] sentinels from a login-shell probe.
@@ -852,16 +907,17 @@ async fn query_login_shell_path(ctx: &Ctx) -> Option<String> {
         .or_else(|| std::env::var("PATH").ok())
 }
 
-async fn query_login_shell_path_with_shell(
-    cancel: legion_core::CancellationToken,
-    shell: &str,
-) -> Option<String> {
+/// The program and arguments that print `$PATH` the way the user's shell sets it up.
+///
+/// csh and tcsh take `-l` only as their sole flag, so they run with `-c` alone: that still reads
+/// `~/.cshrc` (or `~/.tcshrc`), where csh users set `PATH`, and it is how sshd runs a command.
+fn login_path_probe(shell: &str) -> (&str, Vec<String>) {
     let shell_name = Path::new(shell)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("sh");
-
-    let (program, args): (&str, Vec<String>) = match shell_name {
+    let posix_print = format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\"");
+    match shell_name {
         "fish" => (
             shell,
             vec![
@@ -870,24 +926,16 @@ async fn query_login_shell_path_with_shell(
                 format!("printf '{PATH_MARKER}%s{PATH_MARKER}' (string join : $PATH)"),
             ],
         ),
-        "csh" | "tcsh" => (
-            "/bin/sh",
-            vec![
-                "-l".to_owned(),
-                "-c".to_owned(),
-                format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\""),
-            ],
-        ),
-        _ => (
-            shell,
-            vec![
-                "-l".to_owned(),
-                "-c".to_owned(),
-                format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\""),
-            ],
-        ),
-    };
+        "csh" | "tcsh" => (shell, vec!["-c".to_owned(), posix_print]),
+        _ => (shell, vec!["-l".to_owned(), "-c".to_owned(), posix_print]),
+    }
+}
 
+async fn query_login_shell_path_with_shell(
+    cancel: legion_core::CancellationToken,
+    shell: &str,
+) -> Option<String> {
+    let (program, args) = login_path_probe(shell);
     let spec = CommandSpec::argv(program, args);
     let options = RunOptions::new(spec)
         .c_locale()
@@ -1297,6 +1345,7 @@ mod tests {
             Some(Path::new("/home/me/.local/share/legion")),
             Some("/usr/bin:/home/me/.local/share/legion/:/bin"),
             false,
+            None,
         );
         assert!(on_unix.ok && !on_unix.warning && on_unix.hint.is_none());
 
@@ -1304,6 +1353,7 @@ mod tests {
             Some(Path::new("/home/me/.local/share/legion")),
             Some("/usr/bin:/bin"),
             false,
+            None,
         );
         assert!(missing_unix.ok && missing_unix.warning);
         assert!(
@@ -1317,6 +1367,7 @@ mod tests {
             Some(Path::new(r"C:\Users\me\AppData\Local\legion")),
             Some(r"C:\Windows\System32;c:\users\me\appdata\local\legion\"),
             true,
+            None,
         );
         assert!(on_windows.ok && !on_windows.warning);
 
@@ -1324,6 +1375,7 @@ mod tests {
             Some(Path::new(r"C:\Users\me\legion")),
             Some(r"C:\Windows\System32"),
             true,
+            None,
         );
         assert!(missing_windows.ok && missing_windows.warning && missing_windows.hint.is_some());
 
@@ -1334,6 +1386,20 @@ mod tests {
             Some("/usr/bin:/bin")
         );
         assert_eq!(extract_login_path("no markers here"), None);
+
+        let hint_for = |shell| {
+            check_executable_on_path(
+                Some(Path::new("/opt/legion")),
+                Some("/usr/bin"),
+                false,
+                Some(shell),
+            )
+            .hint
+            .unwrap()
+        };
+        assert!(hint_for("/bin/tcsh").contains("setenv PATH \"/opt/legion:$PATH\"` to ~/.cshrc"));
+        assert!(hint_for("/usr/bin/fish").contains("fish_add_path /opt/legion"));
+        assert!(hint_for("/bin/zsh").contains("export PATH=\"/opt/legion:$PATH\""));
     }
 
     #[test]
@@ -1372,6 +1438,44 @@ mod tests {
 
         let missing = check_ssh_on_path(None);
         assert!(missing.ok && missing.warning && missing.hint.is_some());
+    }
+
+    #[test]
+    fn picture_previews_check_names_formats_ffmpeg_and_the_sandbox() {
+        let full = check_picture_previews(true, Some(Path::new("/usr/bin/ffmpeg")));
+        assert!(full.ok && !full.warning && full.hint.is_none());
+        for format in [
+            "HEIC/HEIF",
+            "TIFF",
+            "DNG",
+            "CR3",
+            "RAF",
+            "/usr/bin/ffmpeg",
+            "AVIF",
+        ] {
+            assert!(full.detail.contains(format), "{format}: {}", full.detail);
+        }
+
+        let no_ffmpeg = check_picture_previews(true, None);
+        assert!(no_ffmpeg.ok && !no_ffmpeg.warning);
+        assert!(no_ffmpeg.detail.contains("ffmpeg is not on PATH"));
+        assert!(no_ffmpeg.hint.is_some_and(|h| h.contains("ffmpeg")));
+
+        assert!(
+            full.detail
+                .contains("ffmpeg at /usr/bin/ffmpeg, which runs outside the decode worker"),
+            "{}",
+            full.detail
+        );
+
+        let no_sandbox = check_picture_previews(false, Some(Path::new("/usr/bin/ffmpeg")));
+        assert!(no_sandbox.ok && no_sandbox.warning);
+        assert!(no_sandbox.detail.contains("generic icons"));
+        assert!(
+            no_sandbox.detail.contains("outside the decode worker"),
+            "videos do not depend on the decode worker: {}",
+            no_sandbox.detail
+        );
     }
 
     #[test]
@@ -1787,6 +1891,29 @@ deny = [\"effect:power\", \"effect:admin\"]
         assert!(!fail_check.ok && !fail_check.warning);
         assert!(fail_check.detail.contains("seccomp-bpf"));
         assert!(fail_check.hint.is_some());
+    }
+
+    #[test]
+    fn login_path_probe_runs_the_users_shell_with_flags_it_accepts() {
+        let (program, args) = login_path_probe("/usr/bin/tcsh");
+        assert_eq!(
+            program, "/usr/bin/tcsh",
+            "csh users set PATH in ~/.cshrc, which /bin/sh never reads"
+        );
+        assert_eq!(
+            args[0], "-c",
+            "csh and tcsh reject -l unless it is their only flag"
+        );
+        assert_eq!(args.len(), 2);
+        assert_eq!(login_path_probe("/bin/csh").1.len(), 2);
+
+        let (program, args) = login_path_probe("/bin/zsh");
+        assert_eq!(
+            (program, args[0].as_str(), args[1].as_str()),
+            ("/bin/zsh", "-l", "-c")
+        );
+        let (_, args) = login_path_probe("/usr/bin/fish");
+        assert!(args[2].contains("string join"));
     }
 
     #[cfg(unix)]

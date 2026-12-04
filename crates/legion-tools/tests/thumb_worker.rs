@@ -9,6 +9,8 @@
 
 #[path = "support/audio_fixtures.rs"]
 mod audio_fixtures;
+#[path = "support/picture_fixtures.rs"]
+mod picture_fixtures;
 
 use std::fs;
 use std::io::Write as _;
@@ -89,6 +91,11 @@ fn main() -> ExitCode {
         test_in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap().await;
         test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_uncached().await;
         test_property_hostile_bounds_through_real_worker().await;
+        test_container_pictures_through_real_worker().await;
+        test_decoder_panics_end_in_a_cached_clean_error().await;
+        test_cap_is_lowered_only_before_the_last_decode().await;
+        test_tiff_layout_bombs_end_before_the_decoder_allocates().await;
+        test_heif_catalogue_bombs_end_before_heic_rs_parses_them().await;
     });
 
     ExitCode::SUCCESS
@@ -3493,6 +3500,285 @@ impl Drop for SimulateSandboxGuard {
 
 /// Self-test child entrypoint invoked exclusively by `tests/thumb_worker.rs` (zero test code in
 /// the production `legion` binary).
+/// TIFF, HEIC and camera raw files through the sandboxed `--picture` worker: every layout renders
+/// upright, an expensive preview gets exactly one relaunch with a larger heap cap, a preview that
+/// lies to its decoder is stopped by the allocator cap and remembered as bad while its sibling
+/// succeeds, hostile structures fail cleanly, and the source size limits hold.
+async fn test_container_pictures_through_real_worker() {
+    use base64::Engine as _;
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let thumb = |paths: Vec<String>, size: u32, fit: &'static str| {
+        let node = &node;
+        async move {
+            node.call(Call::new(
+                Door::Cli,
+                "fs.thumb",
+                json!({"paths": paths, "size": size, "fit": fit}),
+            ))
+            .await
+            .unwrap()
+        }
+    };
+    let decode = |item: &serde_json::Value| -> image::RgbImage {
+        let content = item["ok"]["content"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected a thumbnail, got {item}"));
+        image::load_from_memory(
+            &base64::engine::general_purpose::STANDARD
+                .decode(content)
+                .unwrap(),
+        )
+        .unwrap()
+        .to_rgb8()
+    };
+
+    // 1. Every family renders upright through the real worker.
+    let mut cases: Vec<(String, Vec<u8>, [[u8; 3]; 4])> = vec![
+        (
+            "w-scan.tif".into(),
+            pf::tiff_rgb8(160, 120, Some(6)),
+            pf::ROTATED_CW,
+        ),
+        ("w-deep.tiff".into(), pf::tiff_rgb16(160, 120), pf::UPRIGHT),
+        (
+            "w-rotated.heic".into(),
+            pf::fixture("quadrants-rotate90.heic"),
+            pf::ROTATED_CW,
+        ),
+        (
+            "w-mirrored.heic".into(),
+            pf::fixture("quadrants-mirror.heic"),
+            pf::MIRRORED,
+        ),
+        (
+            "w-grid.heic".into(),
+            pf::fixture("quadrants-grid-thumb.heic"),
+            pf::UPRIGHT,
+        ),
+        (
+            "w-10bit.heic".into(),
+            pf::fixture("quadrants-10bit-444.heic"),
+            pf::UPRIGHT,
+        ),
+    ];
+    for (name, bytes) in pf::raw_set(640, 480) {
+        cases.push((format!("w-{name}"), bytes, pf::ROTATED_CW));
+    }
+    let paths: Vec<String> = cases
+        .iter()
+        .map(|(name, bytes, _)| {
+            let path = home.join(name);
+            fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    for (size, fit) in [(128, "cover"), (512, "contain")] {
+        let res = thumb(paths.clone(), size, fit).await;
+        for (i, (name, _, corners)) in cases.iter().enumerate() {
+            let img = decode(&res["results"][i]);
+            assert!(
+                pf::quadrants_match(pf::quadrants_of(&img), *corners),
+                "{name} at {size} {fit}: corners {:?}, expected {corners:?}",
+                pf::quadrants_of(&img)
+            );
+            if name.starts_with("w-camera.") && fit == "contain" {
+                // The 640x480 preview covers 512, so a smaller embedded thumbnail must not win.
+                let long_side = img.width().max(img.height());
+                assert_eq!(long_side, 512, "{name} used a smaller rendering");
+            }
+        }
+    }
+
+    // 2. A preview predicted to need more than the initial 112 MiB heap cap: the worker asks for a
+    //    larger cap and the second launch decodes it without any backstop firing.
+    let expensive = home.join("expensive.arw");
+    fs::write(
+        &expensive,
+        pf::arw_around(&pf::progressive_444_header_jpeg(4000, 3000)),
+    )
+    .unwrap();
+    legion_tools::fs::reset_peak_worker_rss_for_test();
+    let res = thumb(
+        vec![expensive.to_string_lossy().into_owned()],
+        256,
+        "contain",
+    )
+    .await;
+    let item = &res["results"][0];
+    assert!(
+        item["error"]["details"].get("enforced_by").is_none(),
+        "an honest expensive preview must not be killed: {item}"
+    );
+    let peak = legion_tools::fs::peak_worker_rss_for_test();
+    eprintln!(
+        "expensive raw preview: peak worker RSS {:.1} MiB, result {}",
+        peak as f64 / 1048576.0,
+        if item.get("ok").is_some() {
+            "ok"
+        } else {
+            "error"
+        }
+    );
+    // The armed cap, not the peak, proves the relaunch: Windows counts a smaller peak working set
+    // for the same decode (107.6 MiB where Linux sees more than 112 MiB).
+    let cap = legion_tools::fs::largest_picture_heap_cap_for_test();
+    assert!(
+        cap > 112 * 1024 * 1024,
+        "the relaunch must have armed a larger cap than 112 MiB (cap {cap}, peak {peak})"
+    );
+
+    // 3. Lies and limits. A preview built to make the header scan and the decoder disagree is
+    //    refused by the stricter frame scan before any decode, while its sibling succeeds; a
+    //    preview that honestly needs more than the 256 MiB decode cap is refused without a
+    //    relaunch; and the `--picture` worker arms its allocator cap, so a decode that outgrows
+    //    the cap it was started with ends with the cap's exit code.
+    let lying = home.join("lying.arw");
+    fs::write(&lying, pf::arw_around(&build_parser_diff_oom_jpeg())).unwrap();
+    let over_cap = home.join("over-cap.arw");
+    fs::write(
+        &over_cap,
+        pf::arw_around(&pf::progressive_444_header_jpeg(9000, 9000)),
+    )
+    .unwrap();
+    let sibling = home.join("sibling.nef");
+    fs::write(&sibling, pf::nef((320, 240), 1)).unwrap();
+    legion_tools::fs::reset_peak_worker_rss_for_test();
+    let res = thumb(
+        vec![
+            lying.to_string_lossy().into_owned(),
+            over_cap.to_string_lossy().into_owned(),
+            sibling.to_string_lossy().into_owned(),
+        ],
+        256,
+        "cover",
+    )
+    .await;
+    let r_lying = &res["results"][0];
+    assert_eq!(
+        r_lying["error"]["details"]["reason"],
+        json!("no_preview"),
+        "{r_lying}"
+    );
+    let r_over = &res["results"][1];
+    assert_eq!(
+        r_over["error"]["details"]["reason"],
+        json!("too_large"),
+        "{r_over}"
+    );
+    assert_eq!(
+        r_over["error"]["details"]["format"],
+        json!("progressive JPEG (4:4:4)"),
+        "{r_over}"
+    );
+    assert!(
+        res["results"][2].get("ok").is_some(),
+        "{}",
+        res["results"][2]
+    );
+    assert!(
+        legion_tools::fs::peak_worker_rss_for_test() < 112 * 1024 * 1024,
+        "refusals must not decode"
+    );
+
+    let wide_tiff = home.join("wide.tif");
+    fs::write(&wide_tiff, pf::tiff_rgb8(4000, 3000, None)).unwrap();
+    // Started the way the server starts it: on Windows the worker only checks that it is inside
+    // its AppContainer and refuses to read anything otherwise.
+    let reply = run_picture_worker_cli("tiff", &wide_tiff, 16 * 1024 * 1024, false).await;
+    assert_eq!(
+        reply.exit,
+        Some(legion_os::capped_alloc::CAP_EXCEEDED_EXIT_CODE),
+        "a 12 MP TIFF under a 16 MiB cap must stop at the allocator cap; status {:?}, error {:?}",
+        reply.status,
+        reply.error
+    );
+
+    // 4. Hostile and truncated structures end in clean errors within the limits.
+    let mut hostile: Vec<String> = Vec::new();
+    for (name, bytes) in pf::hostile_set() {
+        let path = home.join(format!("h-{name}"));
+        fs::write(&path, bytes).unwrap();
+        hostile.push(path.to_string_lossy().into_owned());
+    }
+    for name in ["quadrants-grid-thumb.heic", "quadrants-10bit-444.heic"] {
+        let bytes = pf::fixture(name);
+        let path = home.join(format!("h-cut-{name}"));
+        fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        hostile.push(path.to_string_lossy().into_owned());
+    }
+    let started = Instant::now();
+    let res = thumb(hostile.clone(), 128, "cover").await;
+    assert!(started.elapsed() < Duration::from_secs(30));
+    for (i, path) in hostile.iter().enumerate() {
+        let item = &res["results"][i];
+        let code = item["error"]["code"].as_str().unwrap_or("ok");
+        assert!(
+            ["failed", "unsupported"].contains(&code),
+            "{path}: expected a clean refusal, got {item}"
+        );
+        assert!(
+            item["error"]["details"].get("enforced_by").is_none(),
+            "{path}: structure checks, not backstops, must stop hostile files: {item}"
+        );
+    }
+
+    // 5. Raw files are read by position, so a 200 MiB raw (sparse here) is accepted while HEIC
+    //    keeps the 64 MiB whole-file limit and nothing passes 1 GiB.
+    let big_raw = home.join("big.nef");
+    {
+        let f = fs::File::create(&big_raw).unwrap();
+        (&f).write_all(&pf::nef((320, 240), 1)).unwrap();
+        f.set_len(200 * 1024 * 1024).unwrap();
+    }
+    let big_heic = home.join("big.heic");
+    {
+        let f = fs::File::create(&big_heic).unwrap();
+        (&f).write_all(&pf::fixture("quadrants-rotate90.heic"))
+            .unwrap();
+        f.set_len(65 * 1024 * 1024).unwrap();
+    }
+    let huge_raw = home.join("huge.dng");
+    {
+        let f = fs::File::create(&huge_raw).unwrap();
+        (&f).write_all(&pf::dng(Some((320, 240)), 1)).unwrap();
+        f.set_len(1024 * 1024 * 1024 + 1).unwrap();
+    }
+    let res = thumb(
+        vec![
+            big_raw.to_string_lossy().into_owned(),
+            big_heic.to_string_lossy().into_owned(),
+            huge_raw.to_string_lossy().into_owned(),
+        ],
+        128,
+        "cover",
+    )
+    .await;
+    assert!(
+        res["results"][0].get("ok").is_some(),
+        "{}",
+        res["results"][0]
+    );
+    for i in [1, 2] {
+        let item = &res["results"][i];
+        assert_eq!(item["error"]["code"], json!("failed"), "{item}");
+        assert!(
+            item["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("thumbnail source limit"),
+            "{item}"
+        );
+    }
+}
+
 fn run_sandbox_selftest(args: &[std::ffi::OsString]) -> ExitCode {
     let mode = args.first().and_then(|s| s.to_str()).unwrap_or("");
     let action = args.get(1).and_then(|s| s.to_str()).unwrap_or("");
@@ -4395,4 +4681,319 @@ async fn test_ffmpeg_sandbox_blocks_network_and_unauthorized_files() {
 
     drop(listener);
     eprintln!("FFMPEG_SANDBOX_PROOF PASSED");
+}
+
+/// What one direct `__thumb-worker --picture` run wrote and how it ended.
+struct PictureWorkerReply {
+    exit: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: String,
+    /// The reply frame's status byte (0 ok, 1 error, 4 needs a larger cap).
+    status: Option<u8>,
+    /// The error frame's body, when the status is 1.
+    error: Option<serde_json::Value>,
+}
+
+/// Runs this test binary's worker on `path` through the launcher the server uses, with the file
+/// on stdin and the worker sandbox applied.
+///
+/// Starting the worker any other way does not test the same thing everywhere: on Windows the
+/// worker only verifies that it runs inside its AppContainer and Job Object, so a plain child
+/// process replies with a sandbox error before it arms the heap cap or reads the file.
+async fn run_picture_worker_cli(
+    container: &str,
+    path: &std::path::Path,
+    heap_cap: u64,
+    allow_needs_cap: bool,
+) -> PictureWorkerReply {
+    let exe = std::env::current_exe().expect("current exe");
+    let args = [
+        "__thumb-worker",
+        "--picture",
+        container,
+        "256",
+        "contain",
+        &heap_cap.to_string(),
+        if allow_needs_cap { "1" } else { "0" },
+        "/x.pic",
+    ]
+    .map(std::ffi::OsString::from)
+    .to_vec();
+    let out = legion_os::run::run(
+        legion_os::run::RunOptions::new(legion_os::shell::CommandSpec::Argv {
+            program: exe.into_os_string(),
+            args,
+        })
+        .stdin_file(fs::File::open(path).unwrap())
+        .raw_stdout(true)
+        .capture_limit(16 * 1024 * 1024)
+        .timeout(Duration::from_secs(60))
+        .sandbox(legion_os::sandbox::SandboxPolicy::Worker),
+    )
+    .await
+    .expect("start the worker");
+    let stdout = out.stdout_bytes;
+    let body = match stdout.get(..4) {
+        Some(b"LGTB") => stdout.get(12..).unwrap_or_default(),
+        _ => &stdout[..],
+    };
+    let status = (body.get(..4) == Some(b"LGTW"))
+        .then(|| body.get(4).copied())
+        .flatten();
+    let error = (status == Some(1))
+        .then(|| {
+            let len = u32::from_le_bytes(body.get(5..9)?.try_into().ok()?) as usize;
+            serde_json::from_slice(body.get(9..9 + len)?).ok()
+        })
+        .flatten();
+    PictureWorkerReply {
+        exit: out.exit_code,
+        stderr: out.stderr.text.clone(),
+        status,
+        error,
+        stdout: stdout.clone(),
+    }
+}
+
+/// True when `text` carries anything a decoder panic would add: the panic line, a source file or
+/// a dependency path.
+fn leaks_decoder_internals(text: &str) -> bool {
+    ["panicked", ".rs:", ".cargo", "registry", "/src/"]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
+/// A decoder panic (an overflow inside `heic-rs`, which only debug builds check) ends in a clean
+/// `failed` error with a fixed message, nothing on stderr, and a bad-file record, both in the
+/// worker and through `fs.thumb`. A planar tiled TIFF, which made `tiff` assert in every build, is
+/// refused before it reaches the decoder.
+async fn test_decoder_panics_end_in_a_cached_clean_error() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let planar = home.join("planar.tif");
+    fs::write(&planar, pf::fixture("hostile/planar-tiled-rgb8.tif")).unwrap();
+    let sps = home.join("sps.heic");
+    fs::write(
+        &sps,
+        pf::fixture("hostile/heic-sps-bit-depth-overflow.heic"),
+    )
+    .unwrap();
+
+    let reply = run_picture_worker_cli("tiff", &planar, 112 * 1024 * 1024, true).await;
+    assert_eq!(
+        reply.exit,
+        Some(0),
+        "the worker must survive: {}",
+        reply.stderr
+    );
+    assert_eq!(
+        reply.status,
+        Some(1),
+        "{:?}",
+        String::from_utf8_lossy(&reply.stdout)
+    );
+    let error = reply.error.unwrap();
+    assert_eq!(
+        error["details"]["reason"],
+        json!("unsupported_feature"),
+        "{error}"
+    );
+    assert!(reply.stderr.is_empty(), "stderr: {}", reply.stderr);
+
+    let reply = run_picture_worker_cli("heif", &sps, 112 * 1024 * 1024, true).await;
+    assert_eq!(
+        reply.exit,
+        Some(0),
+        "the worker must survive: {}",
+        reply.stderr
+    );
+    assert_eq!(reply.status, Some(1));
+    let error = reply.error.unwrap();
+    if cfg!(debug_assertions) {
+        assert_eq!(error["details"]["reason"], json!("undecodable"), "{error}");
+    }
+    assert!(reply.stderr.is_empty(), "stderr: {}", reply.stderr);
+    assert!(!leaks_decoder_internals(&error.to_string()), "{error}");
+
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let call = |path: &std::path::Path| {
+        let node = &node;
+        let path = path.to_string_lossy().into_owned();
+        async move {
+            node.call(Call::new(
+                Door::Cli,
+                "fs.thumb",
+                json!({"paths": [path], "size": 256}),
+            ))
+            .await
+            .unwrap()
+        }
+    };
+    let first = call(&sps).await;
+    let item = &first["results"][0];
+    assert_eq!(item["error"]["code"], json!("failed"), "{item}");
+    assert!(!leaks_decoder_internals(&item.to_string()), "{item}");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            item["error"]["details"]["reason"],
+            json!("undecodable"),
+            "{item}"
+        );
+        let cache_dir = Paths::under(dir.path()).with_home(&home).thumb_cache_dir();
+        let entries = fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".thumb"))
+            .count();
+        assert_eq!(entries, 1, "an undecodable file is remembered as bad");
+        let second = call(&sps).await;
+        assert_eq!(second["results"][0], first["results"][0]);
+    }
+
+    let item = &call(&planar).await["results"][0];
+    assert_eq!(item["error"]["code"], json!("unsupported"), "{item}");
+}
+
+/// The worker lowers its heap cap to a decode's prediction only right before the last decode it
+/// can run. Lowering it earlier left a fallback, or a second check of the same picture, under a
+/// cap sized for something else, and valid files died at the allocator cap and were remembered
+/// as bad.
+async fn test_cap_is_lowered_only_before_the_last_decode() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        // IFD0 fails, then its 4000x3000 preview is decoded.
+        (
+            "unknown-compression.tif",
+            pf::tiff_broken_ifd0_with_large_preview(99),
+        ),
+        (
+            "short-strip.tif",
+            pf::tiff_broken_ifd0_with_large_preview(1),
+        ),
+        // The same bytes as a raw: preview first, no IFD0 fallback (it is not decodable).
+        (
+            "unknown-compression.dng",
+            pf::tiff_broken_ifd0_with_large_preview(99),
+        ),
+        // The decoder reads 6 bytes per pixel where IFD0's first reading suggested fewer.
+        (
+            "byte-fields.tif",
+            pf::tiff_rgb16_byte_typed_fields(2400, 1600),
+        ),
+        // The preview fails, then the 2000x1500 16-bit IFD0 picture is decoded.
+        (
+            "broken-preview.dng",
+            pf::dng_broken_preview_over_plain_picture(),
+        ),
+    ];
+    let mut paths = Vec::new();
+    for (name, bytes) in &cases {
+        let path = home.join(name);
+        fs::write(&path, bytes).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let res = node
+        .call(Call::new(
+            Door::Cli,
+            "fs.thumb",
+            json!({"paths": paths, "size": 256}),
+        ))
+        .await
+        .unwrap();
+    for (i, (name, _)) in cases.iter().enumerate() {
+        let item = &res["results"][i];
+        assert!(item.get("ok").is_some(), "{name}: {item}");
+    }
+}
+
+/// TIFF layouts that made `tiff` allocate hundreds of MiB, or decode gigabytes of tile padding,
+/// for a tiny picture are refused from the worker's own IFD parse: under the 112 MiB cap the
+/// server gives a first attempt, each ends in an error frame, never at the allocator cap.
+async fn test_tiff_layout_bombs_end_before_the_decoder_allocates() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
+    let cases = [
+        ("tile-padding", pf::tiff_tile_padding_bomb(), "malformed"),
+        (
+            "float-predictor",
+            fixture("tiff-float-predictor-wide-tile.tif"),
+            "malformed",
+        ),
+        (
+            "strip-offsets",
+            fixture("tiff-strip-offsets-prealloc.tif"),
+            "malformed",
+        ),
+        ("photometric", fixture("tiff-fuzz-mem-5.tif"), "malformed"),
+        (
+            "samples",
+            pf::tiff_ten_thousand_samples(),
+            "unsupported_feature",
+        ),
+        ("jpeg", fixture("tiff-jpeg-compression.tif"), "too_large"),
+    ];
+    for (name, bytes, reason) in cases {
+        let path = dir.path().join(format!("{name}.tif"));
+        fs::write(&path, bytes).unwrap();
+        let started = Instant::now();
+        let reply = run_picture_worker_cli("tiff", &path, 112 * 1024 * 1024, true).await;
+        assert_eq!(reply.exit, Some(0), "{name}: stderr {}", reply.stderr);
+        assert_eq!(reply.status, Some(1), "{name}: {:?}", reply.error);
+        let error = reply.error.unwrap();
+        assert_eq!(error["details"]["reason"], json!(reason), "{name}: {error}");
+        assert!(reply.stderr.is_empty(), "{name}: stderr {}", reply.stderr);
+        println!("  {name}: refused in {:?}", started.elapsed());
+    }
+}
+
+/// HEIF files that cost `heic-rs` far more than their size (zero-width extents, quadratic
+/// property associations, parameter sets that code a far larger frame than the container
+/// declares) are refused from the worker's own checks: under the 112 MiB cap of a first attempt,
+/// each ends in an error frame within a second, never at the allocator cap.
+async fn test_heif_catalogue_bombs_end_before_heic_rs_parses_them() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
+    let cases = [
+        ("iloc", fixture("heic-iloc-zero-width.heic")),
+        ("ipma-large", pf::heic_ipma_entries(150_000)),
+        ("ipma", pf::heic_ipma_entries(50_000)),
+        ("sps", fixture("heic-ispe-sps-mismatch.heic")),
+    ];
+    for (name, bytes) in cases {
+        let path = dir.path().join(format!("{name}.heic"));
+        fs::write(&path, bytes).unwrap();
+        let started = Instant::now();
+        let reply = run_picture_worker_cli("heif", &path, 112 * 1024 * 1024, true).await;
+        let elapsed = started.elapsed();
+        assert_eq!(reply.exit, Some(0), "{name}: stderr {}", reply.stderr);
+        assert_eq!(reply.status, Some(1), "{name}: {:?}", reply.error);
+        let error = reply.error.unwrap();
+        assert_eq!(
+            error["details"]["reason"],
+            json!("malformed"),
+            "{name}: {error}"
+        );
+        assert!(reply.stderr.is_empty(), "{name}: stderr {}", reply.stderr);
+        assert!(elapsed < Duration::from_secs(1), "{name}: {elapsed:?}");
+        println!("  {name}: refused in {elapsed:?}");
+    }
 }

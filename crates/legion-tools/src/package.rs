@@ -71,7 +71,7 @@ impl PackageManager {
     pub fn upgrade_hint(&self) -> String {
         match self {
             Self::Deb => "Upgrade the package with apt instead, for example: sudo apt-get install ./legion_<version>_<arch>.deb (or sudo apt update && sudo apt upgrade if installed from a repository).".to_owned(),
-            Self::Pacman => "Upgrade the package with pacman instead, for example: sudo pacman -Syu legion (or rebuild and run sudo pacman -U <package>.pkg.tar.zst).".to_owned(),
+            Self::Pacman => "Upgrade the package with pacman instead, for example: rebuild it and run sudo pacman -U <package>.pkg.tar.zst (or sudo pacman -Syu if it comes from a repository).".to_owned(),
             Self::Other(name) => format!(
                 "Upgrade legion through {name} instead of replacing the binary in place."
             ),
@@ -242,7 +242,10 @@ mod tests {
         assert_eq!(pacman_err.code, ErrorCode::Unsupported);
         assert_eq!(pacman_err.machine.as_deref(), Some("tower"));
         assert!(pacman_err.message.contains("pacman"));
-        assert!(pacman_err.hint.as_deref().unwrap().contains("pacman"));
+        // No repository carries legion, so the hint leads with installing a rebuilt package.
+        let pacman_hint = pacman_err.hint.as_deref().unwrap();
+        assert!(pacman_hint.contains("sudo pacman -U <package>.pkg.tar.zst"));
+        assert!(!pacman_hint.contains("pacman -Syu legion"));
         assert_eq!(pacman_err.details.as_ref().unwrap()["managed_by"], "pacman");
     }
 }

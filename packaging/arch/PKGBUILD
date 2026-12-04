@@ -10,6 +10,7 @@ depends=('glibc' 'libgcc')
 makedepends=('cargo')
 optdepends=(
   'openssh: connect to and manage remote machines'
+  'polkit: let the power tools ask logind before a restart, sleep or shutdown'
   'tailscale: discover peers and publish legion serve over a tailnet'
 )
 options=('!debug' '!lto')

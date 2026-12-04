@@ -43,6 +43,14 @@
 //!   drain the entire shared pool and all video slots first so they run strictly one at a time
 //!   with zero concurrent images or videos under an exclusive `min(768 MiB, max(256 MiB,
 //!   effective_ram / 4))` resident budget.
+//! - **TIFF, HEIC/HEIF and camera raw**: recognised from their first 64 bytes (never their name)
+//!   and handed to the worker's `--picture` mode, which walks the container itself (see
+//!   [`picture`](super::picture)): TIFF decodes IFD0 with the `image` crate, HEIC/HEIF decodes with
+//!   the pure-Rust `heic-rs` (its thumbnail item when that covers the requested size), and camera
+//!   raw files show the smallest embedded JPEG preview that covers it. The worker starts with a
+//!   112 MiB heap cap and, when its choice needs more, answers `NEEDS_CAP` so the node relaunches
+//!   it once with exactly that, reserved from the same pool. Raw files are read by position, so
+//!   they may be up to 1 GiB; HEIC/HEIF and TIFF decoded whole keep the 64 MiB source limit.
 //! - **JPEG scaled IDCT note**: `image 0.25.10` decodes JPEGs via `zune-jpeg 0.5.15`, which does
 //!   not expose reduced-resolution scaled IDCT (`1/2`, `1/4`, `1/8`; its internal `idct4x4` and
 //!   `idct_1x1` are sparse-block optimizations that still output full 8×8 blocks). To minimize
@@ -114,6 +122,11 @@ use tokio::task::JoinSet;
 use super::audio_tags::{
     AudioFormat, CoverExtractMode, audio_format_for_path, mp4_has_video_track, parse_audio,
 };
+use super::decode_guard::{guard_decode, is_undecodable};
+use super::picture::{
+    CapPolicy, PICTURE_INITIAL_HEAP_CAP_BYTES, PictureContainer, PictureRender, PictureRequest,
+    render_container_picture, sniff_picture_container,
+};
 use super::tags::find_folder_covers;
 use super::thumb_cache::{
     CachedThumb, ThumbCache, bad_cache_key, cache_key, tags_cache_key, temp_dir_in_cache,
@@ -124,9 +137,10 @@ use super::thumb_probe::{
     probe_image_profile, target_output_overhead_bytes, too_large_error,
 };
 use super::thumb_worker::{
-    AudioCoverWorkerOutcome, WorkerOutcome, compute_worker_limits, dev_unsandboxed_reply_details,
-    effective_decode_timeout, heap_cap_from_estimate, is_sandbox_unavailable_error,
-    minimal_system_env, run_audio_cover_worker, run_thumb_worker, worker_baseline_rss_bytes,
+    AudioCoverWorkerOutcome, PictureWorkerOutcome, WorkerOutcome, compute_worker_limits,
+    decode_timeout_error, dev_unsandboxed_reply_details, effective_decode_timeout,
+    heap_cap_from_estimate, is_sandbox_unavailable_error, minimal_system_env,
+    run_audio_cover_worker, run_picture_worker, run_thumb_worker, worker_baseline_rss_bytes,
     worker_enabled,
 };
 use super::{
@@ -363,7 +377,7 @@ pub(super) fn register(registry: &mut Registry) {
     registry.add(ThumbTool {
         spec: ToolSpec {
             name: "fs.thumb".to_owned(),
-            description: "Generate thumbnails for 1 to 32 image, audio or video paths on this node (size 96 to 1024; 64 MiB image source cap, 256 MiB estimated decode memory per image with EXIF/MPF preview fallback for larger JPEGs, audio embedded cover or folder cover fallback with 16 MiB tag cap, out-of-process OS-sandboxed memory-bounded workers, in-flight budget capped at min(512 MiB, effective RAM/8)), returning per-path base64 JPEG (or PNG when transparent) thumbnails or per-path errors in input order, cached in a 256 MiB LRU store in the state directory. Total base64 content in one reply is capped at 12 MiB; once adding the next path would exceed that budget, that path and every later path return retryable busy (details.reason = \"reply_budget\") so the caller can ask for them again.".to_owned(),
+            description: "Generate thumbnails for 1 to 32 image, audio or video paths on this node (size 96 to 1024; JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files through their embedded JPEG preview; 64 MiB source cap for pictures read whole, 1 GiB for camera raw, 256 MiB estimated decode memory per image with EXIF/MPF preview fallback for larger JPEGs, audio embedded cover or folder cover fallback with 16 MiB tag cap, out-of-process OS-sandboxed memory-bounded workers, in-flight budget capped at min(512 MiB, effective RAM/8)), returning per-path base64 JPEG (or PNG when transparent) thumbnails or per-path errors in input order, cached in a 256 MiB LRU store in the state directory. Total base64 content in one reply is capped at 12 MiB; once adding the next path would exceed that budget, that path and every later path return retryable busy (details.reason = \"reply_budget\") so the caller can ask for them again.".to_owned(),
             effect: Effect::Read,
             input_schema: input_schema::<ThumbArgs>(),
         },
@@ -832,7 +846,7 @@ async fn thumb_one(
                         category
                     ),
                 )
-                .with_hint("fs.thumb supports raster images (JPEG, PNG, GIF, WebP, BMP), audio covers (embedded or folder picture), and videos (when ffmpeg is on PATH)."),
+                .with_hint("fs.thumb supports pictures (JPEG, PNG, GIF, WebP, BMP, TIFF, HEIC/HEIF, and camera raw files through their embedded preview), audio covers (embedded or folder picture), and videos (when ffmpeg is on PATH)."),
             ))
         }
     }
@@ -934,7 +948,8 @@ fn prepare_audio_cover_open_once(
     })
 }
 
-async fn record_bad_audio_cover(
+/// Stores an expiring bad-file record when the file is unchanged since it was opened.
+async fn record_bad_thumb(
     cache: &ThumbCache,
     resolved: &Path,
     file: File,
@@ -1028,7 +1043,14 @@ async fn thumb_audio(
 
     if worker_enabled() {
         let mut requested_heap_cap = AUDIO_COVER_INITIAL_HEAP_CAP_BYTES;
+        let mut time = DecodeTimeBudget::new(decode_timeout);
         for attempt in 0..2u8 {
+            let Some(time_left) = time.left() else {
+                return Ok(ThumbOutcome::Error(decode_timeout_error(
+                    &resolved,
+                    decode_timeout,
+                )));
+            };
             let allow_needs_cap = attempt == 0;
             let budget = machine_in_flight_image_budget();
             let baseline = worker_baseline_rss_bytes();
@@ -1073,6 +1095,7 @@ async fn thumb_audio(
                 }
             };
 
+            let started = Instant::now();
             let worker_res = run_audio_cover_worker(
                 &resolved,
                 worker_file,
@@ -1083,10 +1106,11 @@ async fn thumb_audio(
                 allow_needs_cap,
                 rss_limit_bytes,
                 baseline_rss_bytes,
-                decode_timeout,
+                time_left,
                 cancel.clone(),
             )
             .await;
+            time.spend(started.elapsed());
             drop(permit);
 
             let worker_outcome = match worker_res {
@@ -1162,7 +1186,7 @@ async fn thumb_audio(
                         ),
                     )
                     .with_details(json!({"reason": "too_large"}));
-                    record_bad_audio_cover(cache, &resolved, file, open_stamp, bad_key, &err).await;
+                    record_bad_thumb(cache, &resolved, file, open_stamp, bad_key, &err).await;
                     return thumb_audio_folder_cover(
                         grant,
                         principal,
@@ -1179,7 +1203,7 @@ async fn thumb_audio(
                     if is_sandbox_unavailable_error(&err) {
                         return Ok(ThumbOutcome::Error(err));
                     }
-                    record_bad_audio_cover(cache, &resolved, file, open_stamp, bad_key, &err).await;
+                    record_bad_thumb(cache, &resolved, file, open_stamp, bad_key, &err).await;
                     return thumb_audio_folder_cover(
                         grant,
                         principal,
@@ -1199,11 +1223,12 @@ async fn thumb_audio(
                     if cpu_busy {
                         timeout_backoff().record_timeout(&bad_key);
                     }
-                    return Ok(ThumbOutcome::Error(error));
+                    return Ok(ThumbOutcome::Error(
+                        time.timed_out(error, &resolved, attempt),
+                    ));
                 }
                 AudioCoverWorkerOutcome::MemoryLimitExceeded { error } => {
-                    record_bad_audio_cover(cache, &resolved, file, open_stamp, bad_key, &error)
-                        .await;
+                    record_bad_thumb(cache, &resolved, file, open_stamp, bad_key, &error).await;
                     return thumb_audio_folder_cover(
                         grant,
                         principal,
@@ -1251,31 +1276,35 @@ async fn thumb_audio(
     let resolved_decode = resolved.clone();
     let mut handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let extracted = parse_audio(
-            &mut file,
-            open_stamp.size,
-            format,
-            CoverExtractMode::ExtractBytes,
-            &resolved_decode,
-        )?;
-        verify_post_read_stamp(&resolved_decode, &file, open_stamp)?;
-        match extracted.cover {
-            Some(cover_bytes) => {
-                let (decode_bytes, profile, override_orientation) =
-                    select_decode_source(&resolved_decode, cover_bytes)?;
-                let thumb = decode_and_render_image_checked(
-                    &resolved_decode,
-                    decode_bytes,
-                    profile,
-                    override_orientation,
-                    size,
-                    fit,
-                    &abort_worker,
-                )?;
-                Ok::<Result<CachedThumb, super::audio_tags::ParsedAudioTags>, ErrorBody>(Ok(thumb))
+        guard_decode(|| {
+            let extracted = parse_audio(
+                &mut file,
+                open_stamp.size,
+                format,
+                CoverExtractMode::ExtractBytes,
+                &resolved_decode,
+            )?;
+            verify_post_read_stamp(&resolved_decode, &file, open_stamp)?;
+            match extracted.cover {
+                Some(cover_bytes) => {
+                    let (decode_bytes, profile, override_orientation) =
+                        select_decode_source(&resolved_decode, cover_bytes)?;
+                    let thumb = decode_and_render_image_checked(
+                        &resolved_decode,
+                        decode_bytes,
+                        profile,
+                        override_orientation,
+                        size,
+                        fit,
+                        &abort_worker,
+                    )?;
+                    Ok::<Result<CachedThumb, super::audio_tags::ParsedAudioTags>, ErrorBody>(Ok(
+                        thumb,
+                    ))
+                }
+                None => Ok(Err(extracted.tags)),
             }
-            None => Ok(Err(extracted.tags)),
-        }
+        })
     });
 
     let sleep = tokio::time::sleep(decode_timeout);
@@ -1341,8 +1370,7 @@ async fn thumb_audio(
                 return Ok(ThumbOutcome::Error(err));
             }
             if let Some(check_file) = handle_check {
-                record_bad_audio_cover(cache, &resolved, check_file, open_stamp, bad_key, &err)
-                    .await;
+                record_bad_thumb(cache, &resolved, check_file, open_stamp, bad_key, &err).await;
             }
             thumb_audio_folder_cover(
                 grant,
@@ -1418,6 +1446,8 @@ async fn thumb_audio_folder_cover(
 enum ImagePrep {
     CacheHit(CachedThumb),
     CachedBad(ErrorBody),
+    /// A TIFF, camera raw or HEIF file: the worker walks the container and sizes its own heap cap.
+    Picture(PicturePrep),
     Ready {
         key: String,
         bad_key: String,
@@ -1463,6 +1493,10 @@ async fn thumb_image(
     ) = match prep {
         Ok(ImagePrep::CacheHit(hit)) => return Ok(ThumbOutcome::Ok(hit)),
         Ok(ImagePrep::CachedBad(err)) => return Ok(ThumbOutcome::Error(err)),
+        Ok(ImagePrep::Picture(prep)) => {
+            return thumb_container_picture(principal, cache, resolved, prep, size, fit, cancel)
+                .await;
+        }
         Ok(ImagePrep::Ready {
             key,
             bad_key,
@@ -1585,6 +1619,11 @@ async fn thumb_image(
                 })?;
                 Ok(ThumbOutcome::Ok(thumb))
             }
+            WorkerOutcome::Rejected(err) if is_undecodable(&err) => {
+                // The decoder gave up mid-way and will give up the same way next time.
+                record_bad_thumb(cache, &resolved, handle_check, open_stamp, bad_key, &err).await;
+                Ok(ThumbOutcome::Error(err))
+            }
             WorkerOutcome::Rejected(err) | WorkerOutcome::TransientFailure(err) => {
                 // External kills, crashes, and normal format rejections are NOT cached as bad.
                 Ok(ThumbOutcome::Error(err))
@@ -1617,20 +1656,26 @@ async fn thumb_image(
     let abort_flag = Arc::new(AtomicBool::new(false));
     let abort_worker = Arc::clone(&abort_flag);
     let resolved_decode = resolved.clone();
+    let handle_bad = match file.try_clone() {
+        Ok(cloned) => cloned,
+        Err(err) => return Ok(ThumbOutcome::Error(map_io_error("read", &resolved, err))),
+    };
     let mut handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let bytes = read_open_file_verified(&resolved_decode, &file, open_stamp)?;
-        let (decode_bytes, profile, override_orientation) =
-            select_decode_source(&resolved_decode, bytes)?;
-        decode_and_render_image_checked(
-            &resolved_decode,
-            decode_bytes,
-            profile,
-            override_orientation,
-            size,
-            fit,
-            &abort_worker,
-        )
+        guard_decode(|| {
+            let (decode_bytes, profile, override_orientation) =
+                select_decode_source(&resolved_decode, bytes)?;
+            decode_and_render_image_checked(
+                &resolved_decode,
+                decode_bytes,
+                profile,
+                override_orientation,
+                size,
+                fit,
+                &abort_worker,
+            )
+        })
     });
 
     let sleep = tokio::time::sleep(decode_timeout);
@@ -1680,6 +1725,314 @@ async fn thumb_image(
             Ok(ThumbOutcome::Ok(thumb))
         }
         Err(err) if err.code == ErrorCode::Cancelled => Err(err),
+        Err(err) if is_undecodable(&err) => {
+            record_bad_thumb(cache, &resolved, handle_bad, open_stamp, bad_key, &err).await;
+            Ok(ThumbOutcome::Error(err))
+        }
+        Err(err) => Ok(ThumbOutcome::Error(err)),
+    }
+}
+
+/// An opened TIFF, camera raw or HEIF file that missed both caches.
+struct PicturePrep {
+    key: String,
+    bad_key: String,
+    open_stamp: FileStamp,
+    file: File,
+    container: PictureContainer,
+}
+
+/// Reads the first bytes of an opened file to tell container pictures from the web formats, then
+/// rewinds it.
+fn sniff_open_file(path: &Path, file: &mut File) -> Result<Option<PictureContainer>, ErrorBody> {
+    let mut prefix = Vec::with_capacity(64);
+    file.take(64)
+        .read_to_end(&mut prefix)
+        .map_err(|err| map_io_error("read", path, err))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| map_io_error("seek", path, err))?;
+    Ok(sniff_picture_container(&prefix))
+}
+
+/// Re-checks the file after a successful decode and stores the thumbnail.
+async fn finish_picture_thumb(
+    cache: &ThumbCache,
+    resolved: &Path,
+    file: File,
+    open_stamp: FileStamp,
+    key: String,
+    thumb: CachedThumb,
+) -> Result<ThumbOutcome, ToolError> {
+    let resolved_check = resolved.to_path_buf();
+    let cache_put = cache.clone();
+    let stored = tokio::task::spawn_blocking(move || {
+        verify_post_read_stamp(&resolved_check, &file, open_stamp)?;
+        cache_put.put(&key, &thumb);
+        Ok::<CachedThumb, ErrorBody>(thumb)
+    })
+    .await
+    .map_err(|err| {
+        ErrorBody::new(
+            ErrorCode::Internal,
+            format!("fs.thumb cache write stopped unexpectedly: {err}."),
+        )
+    })?;
+    Ok(match stored {
+        Ok(thumb) => ThumbOutcome::Ok(thumb),
+        Err(err) => ThumbOutcome::Error(err),
+    })
+}
+
+/// Thumbnails a TIFF, camera raw or HEIF file in the sandboxed decode worker.
+///
+/// The worker starts with a 112 MiB heap cap, enough for most pictures and every screen-sized raw
+/// preview. When the picture it chooses needs more, it says how much, and the second launch arms
+/// exactly that (up to the 384 MiB worker maximum), reserved from the same fair in-flight pool as
+/// every other decode.
+async fn thumb_container_picture(
+    principal: &str,
+    cache: &ThumbCache,
+    resolved: PathBuf,
+    prep: PicturePrep,
+    size: u32,
+    fit: ThumbFit,
+    cancel: CancellationToken,
+) -> Result<ThumbOutcome, ToolError> {
+    let PicturePrep {
+        key,
+        bad_key,
+        open_stamp,
+        file,
+        container,
+    } = prep;
+    if let Some(remaining) = timeout_backoff().active_remaining(&bad_key) {
+        return Ok(ThumbOutcome::Error(
+            ErrorBody::new(
+                ErrorCode::Timeout,
+                format!(
+                    "Decoding {} timed out repeatedly and is in a temporary back-off ({} s remaining).",
+                    resolved.display(),
+                    remaining.as_secs().max(1)
+                ),
+            )
+            .with_hint(
+                "Timeouts are not cached permanently; retry after the short back-off expires.",
+            ),
+        ));
+    }
+    let decode_timeout = effective_decode_timeout(IMAGE_DECODE_TIMEOUT);
+    let busy = || {
+        ThumbOutcome::Error(
+            ErrorBody::new(
+                ErrorCode::Busy,
+                format!(
+                    "Timed out waiting for thumbnail decode capacity for {}.",
+                    resolved.display()
+                ),
+            )
+            .with_hint("Thumbnail decoding is busy on this node; retry fs.thumb shortly."),
+        )
+    };
+
+    if worker_enabled() {
+        let mut requested_heap_cap = PICTURE_INITIAL_HEAP_CAP_BYTES;
+        let mut time = DecodeTimeBudget::new(decode_timeout);
+        for attempt in 0..2u8 {
+            let Some(time_left) = time.left() else {
+                return Ok(ThumbOutcome::Error(decode_timeout_error(
+                    &resolved,
+                    decode_timeout,
+                )));
+            };
+            let (heap_cap_bytes, rss_limit_bytes, baseline_rss_bytes) = compute_worker_limits(
+                requested_heap_cap,
+                machine_in_flight_image_budget(),
+                worker_baseline_rss_bytes(),
+            );
+            let permit = match image_pool()
+                .acquire(principal, rss_limit_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+                .await
+            {
+                Ok(permit) => permit,
+                Err(AcquireError::Cancelled) => return Err(cancelled_error("fs.thumb")),
+                Err(AcquireError::TimedOut) => return Ok(busy()),
+            };
+            let worker_file = match file.try_clone() {
+                Ok(cloned) => cloned,
+                Err(err) => return Ok(ThumbOutcome::Error(map_io_error("read", &resolved, err))),
+            };
+            let started = Instant::now();
+            let worker_res = run_picture_worker(
+                &resolved,
+                worker_file,
+                container,
+                size,
+                fit,
+                heap_cap_bytes,
+                attempt == 0,
+                rss_limit_bytes,
+                baseline_rss_bytes,
+                time_left,
+                cancel.clone(),
+            )
+            .await;
+            time.spend(started.elapsed());
+            drop(permit);
+
+            let outcome = match worker_res {
+                Ok(outcome) => outcome,
+                Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
+                Err(err) => return Ok(ThumbOutcome::Error(err)),
+            };
+            match outcome {
+                PictureWorkerOutcome::Ok(thumb) => {
+                    return finish_picture_thumb(cache, &resolved, file, open_stamp, key, thumb)
+                        .await;
+                }
+                PictureWorkerOutcome::NeedsCap(needed) if attempt == 0 => {
+                    requested_heap_cap = needed;
+                }
+                PictureWorkerOutcome::NeedsCap(_) => {
+                    // A second launch armed exactly what the first asked for; asking again means
+                    // the file changed or lies, so treat it like a memory overrun.
+                    let error = ErrorBody::new(
+                        ErrorCode::Failed,
+                        format!(
+                            "{} exceeded the allowed thumbnail decode memory budget.",
+                            resolved.display()
+                        ),
+                    )
+                    .with_details(json!({"reason": "too_large"}));
+                    record_bad_thumb(cache, &resolved, file, open_stamp, bad_key, &error).await;
+                    return Ok(ThumbOutcome::Error(error));
+                }
+                PictureWorkerOutcome::Rejected(err) if is_undecodable(&err) => {
+                    // The decoder gave up mid-way and will give up the same way next time.
+                    record_bad_thumb(cache, &resolved, file, open_stamp, bad_key, &err).await;
+                    return Ok(ThumbOutcome::Error(err));
+                }
+                PictureWorkerOutcome::Rejected(err)
+                | PictureWorkerOutcome::TransientFailure(err) => {
+                    return Ok(ThumbOutcome::Error(err));
+                }
+                PictureWorkerOutcome::TimedOut { error, cpu_busy } => {
+                    if cpu_busy {
+                        timeout_backoff().record_timeout(&bad_key);
+                    }
+                    return Ok(ThumbOutcome::Error(
+                        time.timed_out(error, &resolved, attempt),
+                    ));
+                }
+                PictureWorkerOutcome::MemoryLimitExceeded { error } => {
+                    record_bad_thumb(cache, &resolved, file, open_stamp, bad_key, &error).await;
+                    return Ok(ThumbOutcome::Error(error));
+                }
+            }
+        }
+    }
+
+    // In-process fallback (standard unit/integration test binaries without `__thumb-worker`): no
+    // heap cap to size, so reserve the initial worker budget and decode under the abort flag.
+    let (_, reserve_bytes, _) = compute_worker_limits(
+        PICTURE_INITIAL_HEAP_CAP_BYTES,
+        machine_in_flight_image_budget(),
+        worker_baseline_rss_bytes(),
+    );
+    let permit = match image_pool()
+        .acquire(principal, reserve_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+        .await
+    {
+        Ok(permit) => permit,
+        Err(AcquireError::Cancelled) => return Err(cancelled_error("fs.thumb")),
+        Err(AcquireError::TimedOut) => return Ok(busy()),
+    };
+    let abort_flag = Arc::new(AtomicBool::new(false));
+    let abort_worker = Arc::clone(&abort_flag);
+    let resolved_decode = resolved.clone();
+    let handle_bad = match file.try_clone() {
+        Ok(cloned) => cloned,
+        Err(err) => return Ok(ThumbOutcome::Error(map_io_error("read", &resolved, err))),
+    };
+    let mut handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut file = file;
+        let request = PictureRequest {
+            label: &resolved_decode,
+            size,
+            fit,
+            policy: CapPolicy {
+                heap_cap: None,
+                allow_needs_cap: false,
+            },
+        };
+        let rendered = guard_decode(|| {
+            render_container_picture(
+                &mut file,
+                open_stamp.size,
+                container,
+                request,
+                &abort_worker,
+            )
+        })?;
+        verify_post_read_stamp(&resolved_decode, &file, open_stamp)?;
+        match rendered {
+            PictureRender::Thumb(thumb) => Ok(thumb),
+            PictureRender::NeedsCap(_) => Err(ErrorBody::new(
+                ErrorCode::Internal,
+                "An uncapped picture decode asked for a heap cap.",
+            )),
+        }
+    });
+
+    let sleep = tokio::time::sleep(decode_timeout);
+    tokio::pin!(sleep);
+    let outcome = tokio::select! {
+        joined = &mut handle => {
+            joined.map_err(|err| {
+                ErrorBody::new(
+                    ErrorCode::Internal,
+                    format!("fs.thumb picture decode stopped unexpectedly: {err}."),
+                )
+            })?
+        }
+        () = cancel.cancelled() => {
+            abort_flag.store(true, Ordering::Release);
+            return Err(cancelled_error("fs.thumb"));
+        }
+        () = &mut sleep => {
+            abort_flag.store(true, Ordering::Release);
+            Err(ErrorBody::new(
+                ErrorCode::Timeout,
+                format!(
+                    "Decoding a thumbnail for {} exceeded the {}-second time limit.",
+                    resolved.display(),
+                    decode_timeout.as_secs().max(1)
+                ),
+            )
+            .with_hint("The picture may be malformed or too expensive to decode quickly."))
+        }
+    };
+    match outcome {
+        Ok(thumb) => {
+            let cache_put = cache.clone();
+            let thumb = tokio::task::spawn_blocking(move || {
+                cache_put.put(&key, &thumb);
+                thumb
+            })
+            .await
+            .map_err(|err| {
+                ErrorBody::new(
+                    ErrorCode::Internal,
+                    format!("fs.thumb cache write stopped unexpectedly: {err}."),
+                )
+            })?;
+            Ok(ThumbOutcome::Ok(thumb))
+        }
+        Err(err) if err.code == ErrorCode::Cancelled => Err(err),
+        Err(err) if is_undecodable(&err) => {
+            record_bad_thumb(cache, &resolved, handle_bad, open_stamp, bad_key, &err).await;
+            Ok(ThumbOutcome::Error(err))
+        }
         Err(err) => Ok(ThumbOutcome::Error(err)),
     }
 }
@@ -1975,18 +2328,22 @@ where
             ),
         ));
     }
-    if open_stamp.size > MAX_SOURCE_BYTES {
+    // Only magic bytes decide the family here; the container itself is walked in the worker.
+    let container = sniff_open_file(path, &mut file)?;
+    let source_limit = container.map_or(MAX_SOURCE_BYTES, PictureContainer::max_source_bytes);
+    if open_stamp.size > source_limit {
+        let limit_mib = source_limit / (1024 * 1024);
         return Err(ErrorBody::new(
             ErrorCode::Failed,
             format!(
-                "{} is {} bytes, exceeding the 64 MiB thumbnail source limit.",
+                "{} is {} bytes, exceeding the {limit_mib} MiB thumbnail source limit.",
                 path.display(),
                 open_stamp.size
             ),
         )
-        .with_hint(
-            "Files larger than 64 MiB are not thumbnailed; open or download the file directly.",
-        ));
+        .with_hint(format!(
+            "Files larger than {limit_mib} MiB are not thumbnailed; open or download the file directly."
+        )));
     }
 
     let key = cache_key(
@@ -2010,6 +2367,15 @@ where
     );
     if let Some(bad) = cache.get_bad(&bad_key) {
         return Ok(ImagePrep::CachedBad(bad));
+    }
+    if let Some(container) = container {
+        return Ok(ImagePrep::Picture(PicturePrep {
+            key,
+            bad_key,
+            open_stamp,
+            file,
+            container,
+        }));
     }
 
     let peek = peek_image_file(path, &mut file, open_stamp.size)?;
@@ -2142,7 +2508,7 @@ pub(crate) fn decode_and_render_image_checked(
     let mut reader = ImageReader::with_format(Cursor::new(bytes), profile.format);
     reader.limits(image_limits());
 
-    let mut decoder = reader.into_decoder().map_err(|err| {
+    let decoder = reader.into_decoder().map_err(|err| {
         ErrorBody::new(
             ErrorCode::Failed,
             format!("Cannot decode {}: {err}.", path.display()),
@@ -2163,6 +2529,19 @@ pub(crate) fn decode_and_render_image_checked(
         ));
     }
 
+    render_from_decoder(path, decoder, override_orientation, target_size, fit, abort)
+}
+
+/// Decodes the picture `decoder` was opened on and renders its thumbnail. The caller has already
+/// checked the decoder's dimensions against the size it admitted.
+pub(crate) fn render_from_decoder(
+    path: &Path,
+    mut decoder: impl ImageDecoder,
+    override_orientation: Option<Orientation>,
+    target_size: u32,
+    fit: ThumbFit,
+    abort: &AtomicBool,
+) -> Result<CachedThumb, ErrorBody> {
     let orientation = override_orientation
         .unwrap_or_else(|| decoder.orientation().unwrap_or(Orientation::NoTransforms));
     let img = DynamicImage::from_decoder(decoder).map_err(|err| {
@@ -2173,6 +2552,19 @@ pub(crate) fn decode_and_render_image_checked(
         .with_hint("The image may be truncated, corrupted, or exceed memory limits.")
     })?;
 
+    render_decoded_image(path, img, orientation, target_size, fit, abort)
+}
+
+/// Downscales an already-decoded picture, applies its orientation, and encodes the thumbnail.
+/// Shared by every decoder so all formats resize, rotate and encode the same way.
+pub(crate) fn render_decoded_image(
+    path: &Path,
+    img: DynamicImage,
+    orientation: Orientation,
+    target_size: u32,
+    fit: ThumbFit,
+    abort: &AtomicBool,
+) -> Result<CachedThumb, ErrorBody> {
     if abort.load(Ordering::Acquire) {
         return Err(ErrorBody::new(
             ErrorCode::Timeout,
@@ -2818,7 +3210,8 @@ fn parse_mov_tkhd_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Resolves `ffmpeg`'s absolute path from the current `PATH` before clearing the child environment.
-fn resolve_ffmpeg_path() -> Option<PathBuf> {
+/// Finds `ffmpeg` on `PATH`, which video posters need.
+pub(crate) fn resolve_ffmpeg_path() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
     let names = ["ffmpeg.exe", "ffmpeg.cmd", "ffmpeg.bat", "ffmpeg"];
@@ -3506,6 +3899,39 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or(text).trim()
 }
 
+/// One decode's time limit, shared by the first worker launch and a relaunch under a larger heap
+/// cap, so asking for more memory never buys more time.
+#[derive(Clone, Copy, Debug)]
+struct DecodeTimeBudget {
+    limit: Duration,
+    left: Duration,
+}
+
+impl DecodeTimeBudget {
+    fn new(limit: Duration) -> Self {
+        Self { limit, left: limit }
+    }
+
+    /// What the next launch may run for, or `None` once the limit is spent.
+    fn left(self) -> Option<Duration> {
+        (!self.left.is_zero()).then_some(self.left)
+    }
+
+    fn spend(&mut self, elapsed: Duration) {
+        self.left = self.left.saturating_sub(elapsed);
+    }
+
+    /// The timeout error to report: a relaunch ran on what the first launch left, so its own
+    /// error would name a shorter limit than the one the decode had.
+    fn timed_out(self, error: ErrorBody, path: &Path, attempt: u8) -> ErrorBody {
+        if attempt == 0 {
+            error
+        } else {
+            decode_timeout_error(path, self.limit)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4096,6 +4522,39 @@ mod tests {
         let out_gray = resize_for_thumb(&DynamicImage::ImageLuma8(gray), 150, ThumbFit::Contain);
         assert_eq!((out_gray.width(), out_gray.height()), (150, 75));
         assert_eq!(out_gray.to_luma8().get_pixel(10, 10).0, [177]);
+    }
+
+    #[test]
+    fn a_heap_cap_relaunch_runs_on_the_time_the_first_launch_left() {
+        let mut time = DecodeTimeBudget::new(Duration::from_secs(10));
+        assert_eq!(time.left(), Some(Duration::from_secs(10)));
+        time.spend(Duration::from_millis(7_500));
+        assert_eq!(time.left(), Some(Duration::from_millis(2_500)));
+        time.spend(Duration::from_secs(3));
+        assert_eq!(
+            time.left(),
+            None,
+            "a spent limit must not launch the worker again"
+        );
+    }
+
+    #[test]
+    fn a_relaunch_that_times_out_names_the_whole_limit() {
+        let path = Path::new("/home/me/big.png");
+        let mut time = DecodeTimeBudget::new(Duration::from_secs(10));
+        time.spend(Duration::from_secs(6));
+        let shorter = decode_timeout_error(path, Duration::from_secs(4));
+        assert_eq!(
+            time.timed_out(shorter.clone(), path, 0).message,
+            shorter.message
+        );
+        let reported = time.timed_out(shorter, path, 1);
+        assert_eq!(reported.code, ErrorCode::Timeout);
+        assert!(
+            reported.message.contains("10-second"),
+            "{}",
+            reported.message
+        );
     }
 
     fn crc32_ieee(bytes: &[u8]) -> u32 {

@@ -38,13 +38,17 @@ sudo apt-get install ./legion_<ver>-1_amd64.deb
 
 The package installs `/usr/bin/legion`, the manual page (`man legion`), and an optional systemd user
 unit at `/usr/lib/systemd/user/legion-serve.service` (disabled by default; enable it with
-`systemctl --user enable --now legion-serve.service`). `apt-get` pulls in `openssh-client` by
+`systemctl --user enable --now legion-serve.service`, and also run
+`sudo loginctl enable-linger "$USER"` on a headless machine if you want it to start at boot before
+you log in). `apt-get` pulls in `openssh-client` by
 default via `Recommends`. Package-managed installations refuse `meta.update` and `fleet.install` so
 `apt` remains the single owner of `/usr/bin/legion`; upgrade by installing the newer `.deb` with
-`sudo apt-get install ./legion_<ver>-1_amd64.deb`. To remove, disable the user unit first if you
-enabled it (`systemctl --user disable --now legion-serve.service`), then run
-`sudo apt-get remove legion` (your configuration under `~/.config/legion` and state under
-`~/.local/state/legion` are kept).
+`sudo apt-get install ./legion_<ver>-1_amd64.deb`. An enabled user unit keeps running the old
+binary until it restarts, so restart it after an upgrade
+(`systemctl --user daemon-reload && systemctl --user restart legion-serve.service`). To remove,
+disable the user unit first if you enabled it (`systemctl --user disable --now
+legion-serve.service`), then run `sudo apt-get remove legion` (your configuration under
+`~/.config/legion` and state under `~/.local/state/legion` are kept).
 
 To install the **desktop app** on Debian 12/13 or Ubuntu 22.04/24.04/26.04, install `legion-app`
 alongside the node package with `apt-get` (or run the portable `.AppImage`, which self-updates from
@@ -55,6 +59,14 @@ sudo apt-get install ./legion-app_<ver>_amd64.deb
 # Remove with: sudo apt-get remove legion-app
 ```
 
+The `.AppImage` brings its own GTK and WebKitGTK but uses the system's graphics and font libraries
+(Mesa's EGL and GBM, X11 or Wayland, fontconfig and HarfBuzz), which every desktop install has; on a
+server or minimal install without them it stops with "libEGL.so.1: cannot open shared object file".
+It mounts itself with FUSE, so it also needs the `fusermount3` program from the `fuse3` package
+(desktop installs usually have it; `libfuse2` is not needed). Without it the AppImage stops with "No
+suitable fusermount binary found"; install `fuse3` (`sudo apt-get install fuse3`) or start it with
+`--appimage-extract-and-run`.
+
 ### Install on Arch
 
 Three `PKGBUILD` files live in `packaging/arch/`:
@@ -64,6 +76,21 @@ Three `PKGBUILD` files live in `packaging/arch/`:
   verifying `SHA256SUMS.sig` against the pinned Ed25519 release key and checking the binary's
   SHA-256 digest during `prepare()`)
 - `packaging/arch/legion-app/PKGBUILD` (`legion-app` — desktop app built from source)
+
+Building needs `base-devel` and a Rust toolchain. With `rustup`, run `rustup toolchain install`
+once inside the checkout to get the version pinned in `rust-toolchain.toml`:
+
+```sh
+sudo pacman -S --needed base-devel rustup
+rustup toolchain install
+```
+
+`makepkg -si` installs the remaining dependencies itself. `build-local.sh` runs `makepkg --nodeps`,
+so install the desktop app's dependencies first if you build `legion-app` with it:
+
+```sh
+sudo pacman -S --needed cairo dbus gdk-pixbuf2 glib2 gtk3 hicolor-icon-theme libsoup3 webkit2gtk-4.1
+```
 
 From a checkout:
 
@@ -82,13 +109,19 @@ sudo pacman -U target/packages/legion-app-*-x86_64.pkg.tar.zst
 ```
 
 `openssh` is an optional dependency of `legion` — install it with `sudo pacman -S openssh` if it is
-not already present so Legion can reach remote machines. If you prefer not to build `legion-app`
-from source, the Linux `.AppImage` also runs on Arch once `webkit2gtk-4.1` and `gtk3` are
-installed. To remove `legion`, disable the user unit first if you enabled it
+not already present so Legion can reach remote machines. As on Debian and Ubuntu, the packaged
+`legion-serve.service` user unit is disabled by default; enable it with
+`systemctl --user enable --now legion-serve.service` (plus `sudo loginctl enable-linger "$USER"` to
+start it at boot before any login). If you prefer not to build `legion-app`
+from source, the Linux `.AppImage` also runs on Arch: it brings its own GTK and WebKitGTK, uses the
+graphics and font libraries a desktop install already has, and needs `fuse3` (or `fuse2`) for the
+`fusermount` program it mounts itself with. To remove `legion`, disable the user unit first if you enabled it
 (`systemctl --user disable --now legion-serve.service`), then run `sudo pacman -R legion` (your
 configuration under `~/.config/legion` and state under `~/.local/state/legion` are kept). As with
 `.deb`, package-managed installations refuse `meta.update` and `fleet.install` and direct you to
-`pacman`. See `packaging/README.md` for full build and packaging details.
+`pacman`, and an enabled user unit needs
+`systemctl --user daemon-reload && systemctl --user restart legion-serve.service` after an upgrade
+to run the new binary. See `packaging/README.md` for full build and packaging details.
 
 ### Linux and macOS (installer script)
 
@@ -251,6 +284,8 @@ Files inside the configuration directory (all strict TOML — unknown keys are r
   `[serve]`, and `[devices]`. Machine-local; never synced.
 - `fleet.toml` — other machines this node can reach.
 - `policy.toml` — principals, roles, allow/deny rules, and path confinement.
+- `devices.toml` — paired devices, their keys and roles, and permanent removal tombstones.
+- `favorites.toml` — saved folders and files shown across controllers.
 - `projects.toml` — named projects, their per-machine directories, and tasks.
 - `tokens.toml` — BLAKE3 hashes of bearer tokens for `legion serve`. Machine-local; never synced.
 - `tools.d/*.toml` — user-defined extension tools.
@@ -264,6 +299,7 @@ Files inside the state directory:
   and `config.write`.
 - `dist/<version>/<target>/` — verified release binaries cached by `meta.update` and
   `fleet.install`.
+- `updates/<channel>/<sequence>/` — signed fleet update sets stored by `update.publish`.
 
 A missing configuration file means its empty default. A file that fails to parse fails the call
 that needed it, naming the file and line number, rather than falling back to a default that might

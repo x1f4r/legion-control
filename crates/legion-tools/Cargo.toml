@@ -25,6 +25,7 @@ ed25519-dalek.workspace = true
 gethostname.workspace = true
 getrandom.workspace = true
 globset.workspace = true
+heic-rs.workspace = true
 ignore.workspace = true
 image.workspace = true
 jiff.workspace = true
