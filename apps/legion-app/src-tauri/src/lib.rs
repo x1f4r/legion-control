@@ -637,6 +637,14 @@ pub fn run() {
         app.manage(store);
         app.manage(SharedBackend(backend));
         app.manage(SharedContentServer(content_server));
+        #[cfg(all(debug_assertions, not(any(target_os = "android", target_os = "ios"))))]
+        commands::start_open_check(
+            Arc::clone(&transfers),
+            app.state::<SharedDesktopTransferPlatform>()
+                .0
+                .open_externally_cache_dir()
+                .to_path_buf(),
+        );
         app.manage(SharedTransfers(transfers));
         app.manage(audio::SharedAudio(audio));
         app.manage(SharedUpdater(updater));

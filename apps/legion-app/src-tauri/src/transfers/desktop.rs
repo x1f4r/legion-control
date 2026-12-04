@@ -76,6 +76,12 @@ impl DesktopTransferPlatform {
         }
     }
 
+    /// Folder holding the copies opened in another app, for the debug-only CI open check.
+    #[cfg(debug_assertions)]
+    pub fn open_externally_cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
     /// Marks that the user closed the window while transfers are still active so the app hides and
     /// exits automatically once the queue drains.
     pub fn mark_hidden_for_drain(&self) {
