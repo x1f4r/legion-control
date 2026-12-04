@@ -79,11 +79,6 @@ impl DesktopTransferPlatform {
     pub fn clear_hidden_for_drain(&self) {
         self.hidden_while_draining.store(false, Ordering::SeqCst);
     }
-
-    /// Returns true while the window is hidden waiting for the transfer queue to finish.
-    pub fn is_hidden_for_drain(&self) -> bool {
-        self.hidden_while_draining.load(Ordering::SeqCst)
-    }
 }
 
 impl TransferPlatform for DesktopTransferPlatform {

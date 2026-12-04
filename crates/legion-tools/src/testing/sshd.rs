@@ -27,8 +27,6 @@ pub struct TestSshd {
     user: String,
     host_key_pub: PathBuf,
     host_key_line: String,
-    authorized_keys: PathBuf,
-    known_hosts: PathBuf,
     log_path: PathBuf,
     ssh_bin: PathBuf,
     ssh_keygen_bin: PathBuf,
@@ -141,7 +139,6 @@ impl TestSshd {
             let port = pick_free_loopback_port()?;
             let config_path = dir.path().join("sshd_config");
             let log_path = dir.path().join("sshd.log");
-            let known_hosts = dir.path().join("known_hosts");
 
             let config = render_sshd_config(
                 port,
@@ -153,13 +150,6 @@ impl TestSshd {
                 supports_no_penalties,
             );
             fs::write(&config_path, &config).map_err(|e| format!("write sshd_config: {e}"))?;
-            write_known_hosts(
-                &known_hosts,
-                "127.0.0.1",
-                port,
-                std::slice::from_ref(&host_key_line),
-            )
-            .map_err(|e| format!("write known_hosts: {e}"))?;
 
             let log_file =
                 fs::File::create(&log_path).map_err(|e| format!("create sshd.log: {e}"))?;
@@ -181,8 +171,6 @@ impl TestSshd {
                         user,
                         host_key_pub,
                         host_key_line,
-                        authorized_keys,
-                        known_hosts,
                         log_path,
                         ssh_bin,
                         ssh_keygen_bin,
@@ -225,16 +213,6 @@ impl TestSshd {
     /// Public host key line (`ssh-ed25519 AAAA...`) without comment.
     pub fn host_key_line(&self) -> &str {
         &self.host_key_line
-    }
-
-    /// Path to the `authorized_keys` file served by this `sshd`.
-    pub fn authorized_keys_path(&self) -> &Path {
-        &self.authorized_keys
-    }
-
-    /// Path to a pre-built `known_hosts` file pinning this `sshd`'s host key.
-    pub fn known_hosts_path(&self) -> &Path {
-        &self.known_hosts
     }
 
     /// Path to the temporary directory holding this `sshd`'s config, host key, and logs.

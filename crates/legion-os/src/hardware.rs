@@ -130,17 +130,6 @@ pub fn default_nvidia_gpu_command() -> CommandSpec {
     )
 }
 
-/// Default `nvidia-smi` invocation for compute process GPU memory.
-pub fn default_nvidia_compute_procs_command() -> CommandSpec {
-    CommandSpec::argv(
-        "nvidia-smi",
-        [
-            "--query-compute-apps=pid,used_gpu_memory",
-            "--format=csv,noheader,nounits",
-        ],
-    )
-}
-
 /// Default `nvidia-smi` invocation for combined compute and graphics process GPU memory.
 pub fn default_nvidia_pmon_procs_command() -> CommandSpec {
     CommandSpec::argv("nvidia-smi", ["pmon", "-c", "1", "-s", "m"])
@@ -246,25 +235,6 @@ pub fn merge_gpus(nvidia: Vec<Gpu>, drm: Vec<Gpu>) -> Vec<Gpu> {
         out.push(gpu);
     }
     out
-}
-
-/// Merge per-process GPU memory maps from compute-apps and pmon, keeping the larger reported
-/// figure per PID so a process listed in both is never double-counted.
-pub fn merge_gpu_process_memory(
-    mut compute: HashMap<u32, u64>,
-    pmon: HashMap<u32, u64>,
-) -> HashMap<u32, u64> {
-    for (pid, bytes) in pmon {
-        compute
-            .entry(pid)
-            .and_modify(|existing| {
-                if bytes > *existing {
-                    *existing = bytes;
-                }
-            })
-            .or_insert(bytes);
-    }
-    compute
 }
 
 /// Run a blocking probe on a dedicated detached thread (outside the Tokio blocking pool) guarded
@@ -996,32 +966,6 @@ pub fn parse_nvidia_gpus(text: &str) -> Vec<Gpu> {
         .collect()
 }
 
-/// Parse `nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits`,
-/// summing bytes per PID across GPUs.
-pub fn parse_nvidia_compute_procs(text: &str) -> HashMap<u32, u64> {
-    let mut out = HashMap::new();
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-        if fields.len() != 2 {
-            continue;
-        }
-        let Ok(pid) = fields[0].parse::<u32>() else {
-            continue;
-        };
-        let Ok(Some(mib)) = parse_nvidia_opt_u64(fields[1]) else {
-            continue;
-        };
-        if mib == 0 {
-            continue;
-        }
-        let bytes = mib.saturating_mul(MIB);
-        out.entry(pid)
-            .and_modify(|sum: &mut u64| *sum = sum.saturating_add(bytes))
-            .or_insert(bytes);
-    }
-    out
-}
-
 /// Parse `nvidia-smi pmon -c 1 -s m`, summing framebuffer memory (in bytes) per PID across GPUs.
 pub fn parse_nvidia_pmon_procs(text: &str) -> HashMap<u32, u64> {
     let mut out = HashMap::new();
@@ -1464,8 +1408,6 @@ mod tests {
         assert_eq!(gpus[1].temperature_c, None);
         assert_eq!(gpus[1].power_w, None);
 
-        let compute =
-            parse_nvidia_compute_procs("100, 4096\n100, 1024\n200, [N/A]\n300, 512, extra\nbad\n");
         let pmon = parse_nvidia_pmon_procs(
             "# gpu         pid   type     fb   ccpm    command\n\
              # Idx           #    C/G     MB     MB    name\n\
@@ -1474,13 +1416,10 @@ mod tests {
                  0         400    BAD    256      -    bogus\n\
                  0           -      -      -      -    -\n",
         );
-        let merged = merge_gpu_process_memory(compute, pmon);
-        // PID 100 sums 4096 + 1024 MiB from compute (> 4000 MiB from pmon).
-        assert_eq!(merged.get(&100), Some(&(5120 * MIB)));
-        assert_eq!(merged.get(&200), None);
-        // PID 300 is graphics-only, picked up from pmon (extra-column compute row dropped).
-        assert_eq!(merged.get(&300), Some(&(512 * MIB)));
-        assert_eq!(merged.get(&400), None);
+        assert_eq!(pmon.get(&100), Some(&(4000 * MIB)));
+        // PID 300 is graphics-only and still counted.
+        assert_eq!(pmon.get(&300), Some(&(512 * MIB)));
+        assert_eq!(pmon.get(&400), None);
     }
 
     #[test]
