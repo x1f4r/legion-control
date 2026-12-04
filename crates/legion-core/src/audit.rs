@@ -683,7 +683,8 @@ fn passes_a_secret_flag(text: &str) -> bool {
 /// It is split as a shell splits it, which needs no space around `;`, `|`, `&` or a line break:
 /// they end a word wherever they stand (`echo hi;mysql`), and outside quotes they end the command
 /// too. A backslash outside single quotes makes the next character an ordinary one (`\"`, `\;`).
-/// Quotes, and the `(`, `$(` or backticks of a group, are not part of a word.
+/// The `(`, `)` and backticks of a group or command substitution end a word as well, so a program
+/// glued to text before it is still found (`OUT=$(mysql`). Quotes are not part of a word.
 fn attaches_a_secret_flag(text: &str) -> bool {
     let mut attached = AttachedSecrets::default();
     let mut quote = None;
@@ -700,7 +701,7 @@ fn attaches_a_secret_flag(text: &str) -> bool {
             continue;
         }
         let separates = matches!(c, ';' | '|' | '&' | '\n');
-        if !(separates || c.is_whitespace()) {
+        if !(separates || matches!(c, '(' | ')' | '`') || c.is_whitespace()) {
             if matches!(c, '"' | '\'') {
                 quote = match quote {
                     None => Some(c),
@@ -1034,6 +1035,21 @@ mod tests {
             assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
         }
         for line in [r#"mysql -e "a\"b"; patch -p1"#, r"mysql -e 'a\'; patch -p1"] {
+            assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_substitution_glued_to_text_is_read() {
+        for line in [
+            r#"OUT=$(mysql -phunter2 -N -e "SELECT 1")"#,
+            "RES=$(curl -ume:hunter2 https://example.com)",
+            "OUT=`mysql -phunter2`",
+            r#"echo "res=$(mysql -phunter2)""#,
+        ] {
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+        }
+        for line in ["OUT=$(ls -la) && patch -p1", "echo $(date) -p1"] {
             assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
         }
     }
