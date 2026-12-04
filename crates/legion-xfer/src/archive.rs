@@ -1,14 +1,17 @@
 //! Tar stream packing and hardened atomic unpacking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File, FileTimes};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use legion_os::atomic::FileIdentity;
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, EntryType, Header};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{Error, Result, classify_io};
 use crate::file::{
@@ -326,8 +329,8 @@ fn unpack_impl<R, F, C, H>(
     if_exists: IfExists,
     filtered: bool,
     mut filter: F,
-    mut check_target: C,
-    mut expected_hash: H,
+    check_target: C,
+    expected_hash: H,
 ) -> Result<UnpackReport>
 where
     R: Read,
@@ -344,318 +347,326 @@ where
     let mut archive = Archive::new(reader);
     let entries = archive.entries()?;
 
-    let mut report = UnpackReport::default();
     let mut seen_lower: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut written_exact: BTreeSet<String> = BTreeSet::new();
-    let mut written_ancestors: BTreeSet<String> = BTreeSet::new();
     let mut written_symlinks: BTreeSet<String> = BTreeSet::new();
     let mut deferred_dirs: Vec<DeferredDir> = Vec::new();
-    // Batch parent directory syncs per unique touched directory rather than calling fsync after
-    // every small file, keeping durability before unpack returns while avoiding O(files) redundant
-    // directory syncs.
-    let mut dirs_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
+    // Each regular file is synced on another thread while the entries after it are read, and is
+    // renamed into place, in archive order, once its bytes are on disk.
+    let mut placing = Placing {
+        state_dir,
+        if_exists,
+        check_target,
+        expected_hash,
+        waiting: Waiting::default(),
+        report: UnpackReport::default(),
+        written_exact: BTreeSet::new(),
+        written_ancestors: BTreeSet::new(),
+        dirs_to_sync: BTreeSet::new(),
+    };
+    // Declared after `placing`, so it is dropped first, even in a panic.
+    let mut syncing = Syncing::default();
+    let mut copy_buf = vec![0u8; COPY_BUFFER_SIZE];
+    let walked = (|| -> Result<()> {
+        for item in entries {
+            let mut entry = item?;
+            let entry_type = entry.header().entry_type();
 
-    for item in entries {
-        let mut entry = item?;
-        let entry_type = entry.header().entry_type();
-
-        if matches!(entry_type, EntryType::XGlobalHeader | EntryType::XHeader) {
-            continue;
-        }
-
-        let raw_path = entry.path_bytes();
-        let parsed = parse_relative_path_bytes(raw_path.as_ref())?;
-        let Some((rel, segments)) = parsed else {
-            if entry_type == EntryType::Directory {
+            if matches!(entry_type, EntryType::XGlobalHeader | EntryType::XHeader) {
                 continue;
             }
-            return Err(Error::UnsafeArchiveEntry {
-                entry: String::from_utf8_lossy(raw_path.as_ref()).into_owned(),
-                reason: "non-directory entry targets archive root".to_string(),
-            });
-        };
 
-        let kind = match entry_type {
-            EntryType::Regular | EntryType::Continuous => EntryKind::File,
-            EntryType::Directory => EntryKind::Dir,
-            EntryType::Symlink => EntryKind::Symlink,
-            EntryType::Link => {
-                return Err(Error::UnsafeArchiveEntry {
-                    entry: rel,
-                    reason: "hard link entries are not allowed".to_string(),
-                });
-            }
-            other => {
-                return Err(Error::UnsafeArchiveEntry {
-                    entry: rel,
-                    reason: format!("unsupported archive entry type {other:?}"),
-                });
-            }
-        };
-
-        if filtered && has_ancestor_in(&segments, &written_symlinks) {
-            return Err(Error::UnsafeArchiveEntry {
-                entry: rel,
-                reason: "entry traverses a symlink created earlier in this archive".to_string(),
-            });
-        }
-
-        let effective_rel = resolve_effective_rel_path(root, &canonical_root, &segments, &rel)?;
-        if filtered && has_path_ancestor_in(&effective_rel, &written_symlinks) {
-            return Err(Error::UnsafeArchiveEntry {
-                entry: rel,
-                reason: "entry traverses a symlink created earlier in this archive".to_string(),
-            });
-        }
-
-        if filtered && !filter(&effective_rel, kind) {
-            let expected_size = entry.size();
-            let drained = io::copy(&mut entry, &mut io::sink())?;
-            if kind == EntryKind::File && drained != expected_size {
-                return Err(Error::Io {
-                    path: None,
-                    source: io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "truncated archive entry {rel:?}: expected {expected_size} bytes, got {drained}"
-                        ),
-                    ),
-                });
-            }
-            report.skipped.push(SkippedEntry {
-                path: effective_rel,
-                reason: "skipped by entry filter".to_string(),
-            });
-            continue;
-        }
-
-        // Detect case-only collisions against entries already seen in this archive.
-        let lower_key = rel.to_lowercase();
-        let collides_existing = seen_lower
-            .get(&lower_key)
-            .is_some_and(|existing| !existing.contains(&rel));
-        record_seen_with_ancestors(&mut seen_lower, &rel);
-
-        if collides_existing && case_insensitive {
-            report.skipped.push(SkippedEntry {
-                path: rel,
-                reason: "case collision with another entry on a case-insensitive filesystem"
-                    .to_string(),
-            });
-            continue;
-        }
-
-        let (parent, final_seg) =
-            ensure_safe_parent_dirs(root, &canonical_root, &segments, &rel, &mut dirs_to_sync)?;
-        let dest = parent.join(final_seg);
-
-        let mtime = entry_mtime(&mut entry);
-        // Strip setuid/setgid/sticky bits from untrusted archive headers.
-        let safe_mode = entry.header().mode().ok().map(|m| m & 0o777);
-
-        match kind {
-            EntryKind::Dir => {
-                match fs::symlink_metadata(&dest) {
-                    Ok(meta) if meta.file_type().is_dir() => {}
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        return Err(Error::UnsafeArchiveEntry {
-                            entry: rel,
-                            reason: "directory entry targets an existing symlink".to_string(),
-                        });
-                    }
-                    Ok(_) => {
-                        return Err(Error::Conflict {
-                            path: dest,
-                            reason: "non-directory exists at directory path".to_string(),
-                        });
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        fs::create_dir(&dest).map_err(|e| classify_io(&dest, e))?;
-                        dirs_to_sync.insert(parent.clone());
-                    }
-                    Err(err) => return Err(classify_io(&dest, err)),
+            let raw_path = entry.path_bytes();
+            let parsed = parse_relative_path_bytes(raw_path.as_ref())?;
+            let Some((rel, segments)) = parsed else {
+                if entry_type == EntryType::Directory {
+                    continue;
                 }
-                deferred_dirs.push(DeferredDir {
-                    segments,
-                    mtime,
-                    mode: safe_mode,
+                return Err(Error::UnsafeArchiveEntry {
+                    entry: String::from_utf8_lossy(raw_path.as_ref()).into_owned(),
+                    reason: "non-directory entry targets archive root".to_string(),
                 });
-                record_written(&mut written_exact, &mut written_ancestors, &rel);
-                report.dirs.push(rel);
-            }
-            EntryKind::File => {
-                if if_exists == IfExists::Replace
-                    && let Ok(meta) = fs::symlink_metadata(&dest)
-                    && meta.file_type().is_dir()
-                {
-                    return Err(Error::Conflict {
-                        path: dest,
-                        reason: "directory exists at file path".to_string(),
+            };
+
+            let kind = match entry_type {
+                EntryType::Regular | EntryType::Continuous => EntryKind::File,
+                EntryType::Directory => EntryKind::Dir,
+                EntryType::Symlink => EntryKind::Symlink,
+                EntryType::Link => {
+                    return Err(Error::UnsafeArchiveEntry {
+                        entry: rel,
+                        reason: "hard link entries are not allowed".to_string(),
                     });
                 }
+                other => {
+                    return Err(Error::UnsafeArchiveEntry {
+                        entry: rel,
+                        reason: format!("unsupported archive entry type {other:?}"),
+                    });
+                }
+            };
 
+            // Anything but another file beside the waiting ones sees them placed first, as if each
+            // had been placed before the next entry was read.
+            if !placing.waiting.admits(kind, &segments) {
+                placing.place_waiting(0)?;
+            }
+
+            if filtered && has_ancestor_in(&segments, &written_symlinks) {
+                return Err(Error::UnsafeArchiveEntry {
+                    entry: rel,
+                    reason: "entry traverses a symlink created earlier in this archive".to_string(),
+                });
+            }
+
+            let effective_rel = resolve_effective_rel_path(root, &canonical_root, &segments, &rel)?;
+            if filtered && has_path_ancestor_in(&effective_rel, &written_symlinks) {
+                return Err(Error::UnsafeArchiveEntry {
+                    entry: rel,
+                    reason: "entry traverses a symlink created earlier in this archive".to_string(),
+                });
+            }
+
+            if filtered && !filter(&effective_rel, kind) {
                 let expected_size = entry.size();
-                let (mut tmp_file, mut guard) = create_temp_file(&parent, state_dir)?;
-                let written = io::copy(&mut entry, &mut tmp_file)?;
-                if written != expected_size {
+                let drained = io::copy(&mut entry, &mut io::sink())?;
+                if kind == EntryKind::File && drained != expected_size {
                     return Err(Error::Io {
-                        path: Some(dest),
+                        path: None,
                         source: io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             format!(
-                                "truncated archive entry {rel:?}: expected {expected_size} bytes, got {written}"
+                                "truncated archive entry {rel:?}: expected {expected_size} bytes, got {drained}"
                             ),
                         ),
                     });
                 }
-                tmp_file.flush().map_err(|e| classify_io(guard.path(), e))?;
-                tmp_file
-                    .sync_all()
-                    .map_err(|e| classify_io(guard.path(), e))?;
-                drop(tmp_file);
-
-                // Re-read and verify the stored bytes on disk after `sync_all` whenever the plan
-                // supplied an expected hash (such as moves and checksum transfers), matching the
-                // single-file path so source removal is gated on verified on-disk storage.
-                if let Some(expected) = expected_hash(&rel) {
-                    let actual = hash_file(guard.path())?;
-                    if actual != expected {
-                        return Err(Error::HashMismatch {
-                            path: dest,
-                            expected,
-                            actual,
-                        });
-                    }
-                }
-
-                if let Some(mode) = safe_mode {
-                    platform::set_mode(guard.path(), mode)?;
-                }
-                if let Some(mtime) = mtime {
-                    fs::set_times(guard.path(), FileTimes::new().set_modified(mtime))
-                        .map_err(|e| classify_io(guard.path(), e))?;
-                }
-
-                match place_file_with_state(state_dir, guard.path(), &dest, if_exists, |cand| {
-                    check_target(cand, EntryKind::File)
-                })? {
-                    PlaceOutcome::Placed(chosen) => {
-                        guard.disarm();
-                        remove_stale_part_file(state_dir, &chosen);
-                        dirs_to_sync.insert(parent);
-
-                        let placed_rel = if chosen != dest
-                            && let Some(chosen_name) =
-                                chosen.file_name().and_then(|name| name.to_str())
-                        {
-                            let chosen_rel = replace_last_segment(&rel, chosen_name);
-                            record_written(&mut written_exact, &mut written_ancestors, &chosen_rel);
-                            report.renamed.push(RenamedEntry {
-                                from: rel.clone(),
-                                to: chosen_rel.clone(),
-                            });
-                            chosen_rel
-                        } else {
-                            record_written(&mut written_exact, &mut written_ancestors, &rel);
-                            rel.clone()
-                        };
-                        let placed_meta = fs::symlink_metadata(&chosen).ok();
-                        report.placed_meta.insert(
-                            placed_rel,
-                            PlacedFileMeta {
-                                file_id: platform::symlink_file_identity(&chosen).ok(),
-                                size: placed_meta.as_ref().map_or(written, fs::Metadata::len),
-                                mtime: placed_meta.as_ref().map(Timestamp::from_metadata),
-                            },
-                        );
-                        report.files.push(rel);
-                        report.bytes += written;
-                    }
-                    PlaceOutcome::Skipped => {
-                        // `guard` drops here and removes the temporary file.
-                        report.skipped_existing.push(rel);
-                    }
-                }
+                placing.report.skipped.push(SkippedEntry {
+                    path: effective_rel,
+                    reason: "skipped by entry filter".to_string(),
+                });
+                continue;
             }
-            EntryKind::Symlink => {
-                if written_exact.contains(&rel) || written_ancestors.contains(&rel) {
-                    return Err(Error::UnsafeArchiveEntry {
-                        entry: rel,
-                        reason: "symlink entry overwrites or shadows an already-written entry"
-                            .to_string(),
-                    });
-                }
 
-                let raw_target =
-                    entry
-                        .link_name_bytes()
-                        .ok_or_else(|| Error::UnsafeArchiveEntry {
-                            entry: rel.clone(),
-                            reason: "symlink entry missing link target".to_string(),
-                        })?;
-                if raw_target.contains(&0) {
-                    return Err(Error::UnsafeArchiveEntry {
-                        entry: rel,
-                        reason: "symlink target contains NUL byte".to_string(),
-                    });
-                }
-                let target_str = std::str::from_utf8(raw_target.as_ref()).map_err(|_| {
-                    Error::UnsafeArchiveEntry {
-                        entry: rel.clone(),
-                        reason: "symlink target is not valid UTF-8".to_string(),
-                    }
-                })?;
+            // Detect case-only collisions against entries already seen in this archive.
+            let lower_key = rel.to_lowercase();
+            let collides_existing = seen_lower
+                .get(&lower_key)
+                .is_some_and(|existing| !existing.contains(&rel));
+            record_seen_with_ancestors(&mut seen_lower, &rel);
 
-                if if_exists == IfExists::Replace
-                    && let Ok(meta) = fs::symlink_metadata(&dest)
-                    && meta.file_type().is_dir()
-                {
-                    return Err(Error::Conflict {
-                        path: dest,
-                        reason: "directory exists at symlink path".to_string(),
-                    });
-                }
+            if collides_existing && case_insensitive {
+                placing.report.skipped.push(SkippedEntry {
+                    path: rel,
+                    reason: "case collision with another entry on a case-insensitive filesystem"
+                        .to_string(),
+                });
+                continue;
+            }
 
-                match place_symlink(Path::new(target_str), &dest, if_exists, |cand| {
-                    check_target(cand, EntryKind::Symlink)
-                })? {
-                    SymlinkPlace::Placed(chosen) => {
-                        remove_stale_part_file(state_dir, &chosen);
-                        dirs_to_sync.insert(parent);
-                        if chosen != dest
-                            && let Some(chosen_name) =
-                                chosen.file_name().and_then(|name| name.to_str())
-                        {
-                            let chosen_rel = replace_last_segment(&rel, chosen_name);
-                            let effective_chosen =
-                                replace_last_segment(&effective_rel, chosen_name);
-                            record_written(&mut written_exact, &mut written_ancestors, &chosen_rel);
-                            written_symlinks.insert(chosen_rel.clone());
-                            written_symlinks.insert(effective_chosen);
-                            report.renamed.push(RenamedEntry {
-                                from: rel.clone(),
-                                to: chosen_rel,
+            let (parent, final_seg) = ensure_safe_parent_dirs(
+                root,
+                &canonical_root,
+                &segments,
+                &rel,
+                &mut placing.dirs_to_sync,
+            )?;
+            let dest = parent.join(final_seg);
+
+            let mtime = entry_mtime(&mut entry);
+            // Strip setuid/setgid/sticky bits from untrusted archive headers.
+            let safe_mode = entry.header().mode().ok().map(|m| m & 0o777);
+
+            match kind {
+                EntryKind::Dir => {
+                    match fs::symlink_metadata(&dest) {
+                        Ok(meta) if meta.file_type().is_dir() => {}
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(Error::UnsafeArchiveEntry {
+                                entry: rel,
+                                reason: "directory entry targets an existing symlink".to_string(),
                             });
-                        } else {
-                            record_written(&mut written_exact, &mut written_ancestors, &rel);
-                            written_symlinks.insert(rel.clone());
-                            written_symlinks.insert(effective_rel);
                         }
-                        report.symlinks.push(rel);
+                        Ok(_) => {
+                            return Err(Error::Conflict {
+                                path: dest,
+                                reason: "non-directory exists at directory path".to_string(),
+                            });
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            fs::create_dir(&dest).map_err(|e| classify_io(&dest, e))?;
+                            placing.dirs_to_sync.insert(parent.clone());
+                        }
+                        Err(err) => return Err(classify_io(&dest, err)),
                     }
-                    SymlinkPlace::SkippedExisting => {
-                        report.skipped_existing.push(rel);
-                    }
-                    SymlinkPlace::Unsupported => {
-                        report.skipped.push(SkippedEntry {
-                            path: rel,
-                            reason: "symlinks are skipped on Windows".to_string(),
+                    deferred_dirs.push(DeferredDir {
+                        segments,
+                        mtime,
+                        mode: safe_mode,
+                    });
+                    record_written(
+                        &mut placing.written_exact,
+                        &mut placing.written_ancestors,
+                        &rel,
+                    );
+                    placing.report.dirs.push(rel);
+                }
+                EntryKind::File => {
+                    if if_exists == IfExists::Replace
+                        && let Ok(meta) = fs::symlink_metadata(&dest)
+                        && meta.file_type().is_dir()
+                    {
+                        return Err(Error::Conflict {
+                            path: dest,
+                            reason: "directory exists at file path".to_string(),
                         });
+                    }
+
+                    let expected_size = entry.size();
+                    let (mut tmp_file, guard) = create_temp_file(&parent, state_dir)?;
+                    let mut written = 0u64;
+                    loop {
+                        let n = match entry.read(&mut copy_buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(err) => return Err(err.into()),
+                        };
+                        tmp_file.write_all(&copy_buf[..n])?;
+                        written += n as u64;
+                        // Files synced meanwhile are placed now rather than after this one.
+                        placing.place_synced()?;
+                    }
+                    if written != expected_size {
+                        return Err(Error::Io {
+                            path: Some(dest),
+                            source: io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                format!(
+                                    "truncated archive entry {rel:?}: expected {expected_size} bytes, got {written}"
+                                ),
+                            ),
+                        });
+                    }
+                    tmp_file.flush().map_err(|e| classify_io(guard.path(), e))?;
+                    let synced = syncing.start(tmp_file, placing.waiting.len());
+                    placing.waiting.push(
+                        &segments,
+                        WaitingFile {
+                            rel,
+                            dest,
+                            parent,
+                            guard,
+                            written,
+                            mode: safe_mode,
+                            mtime,
+                            synced,
+                            outcome: None,
+                        },
+                    );
+                    placing.place_synced()?;
+                    placing.place_waiting(SYNC_AHEAD)?;
+                }
+                EntryKind::Symlink => {
+                    if placing.written_exact.contains(&rel)
+                        || placing.written_ancestors.contains(&rel)
+                    {
+                        return Err(Error::UnsafeArchiveEntry {
+                            entry: rel,
+                            reason: "symlink entry overwrites or shadows an already-written entry"
+                                .to_string(),
+                        });
+                    }
+
+                    let raw_target =
+                        entry
+                            .link_name_bytes()
+                            .ok_or_else(|| Error::UnsafeArchiveEntry {
+                                entry: rel.clone(),
+                                reason: "symlink entry missing link target".to_string(),
+                            })?;
+                    if raw_target.contains(&0) {
+                        return Err(Error::UnsafeArchiveEntry {
+                            entry: rel,
+                            reason: "symlink target contains NUL byte".to_string(),
+                        });
+                    }
+                    let target_str = std::str::from_utf8(raw_target.as_ref()).map_err(|_| {
+                        Error::UnsafeArchiveEntry {
+                            entry: rel.clone(),
+                            reason: "symlink target is not valid UTF-8".to_string(),
+                        }
+                    })?;
+
+                    if if_exists == IfExists::Replace
+                        && let Ok(meta) = fs::symlink_metadata(&dest)
+                        && meta.file_type().is_dir()
+                    {
+                        return Err(Error::Conflict {
+                            path: dest,
+                            reason: "directory exists at symlink path".to_string(),
+                        });
+                    }
+
+                    match place_symlink(Path::new(target_str), &dest, if_exists, |cand| {
+                        (placing.check_target)(cand, EntryKind::Symlink)
+                    })? {
+                        SymlinkPlace::Placed(chosen) => {
+                            remove_stale_part_file(state_dir, &chosen);
+                            placing.dirs_to_sync.insert(parent);
+                            if chosen != dest
+                                && let Some(chosen_name) =
+                                    chosen.file_name().and_then(|name| name.to_str())
+                            {
+                                let chosen_rel = replace_last_segment(&rel, chosen_name);
+                                let effective_chosen =
+                                    replace_last_segment(&effective_rel, chosen_name);
+                                record_written(
+                                    &mut placing.written_exact,
+                                    &mut placing.written_ancestors,
+                                    &chosen_rel,
+                                );
+                                written_symlinks.insert(chosen_rel.clone());
+                                written_symlinks.insert(effective_chosen);
+                                placing.report.renamed.push(RenamedEntry {
+                                    from: rel.clone(),
+                                    to: chosen_rel,
+                                });
+                            } else {
+                                record_written(
+                                    &mut placing.written_exact,
+                                    &mut placing.written_ancestors,
+                                    &rel,
+                                );
+                                written_symlinks.insert(rel.clone());
+                                written_symlinks.insert(effective_rel);
+                            }
+                            placing.report.symlinks.push(rel);
+                        }
+                        SymlinkPlace::SkippedExisting => {
+                            placing.report.skipped_existing.push(rel);
+                        }
+                        SymlinkPlace::Unsupported => {
+                            placing.report.skipped.push(SkippedEntry {
+                                path: rel,
+                                reason: "symlinks are skipped on Windows".to_string(),
+                            });
+                        }
                     }
                 }
             }
         }
-    }
+        Ok(())
+    })();
+    // Files written before a failing entry are placed first, as they were before it was read; a
+    // failure to place one of them is the earlier failure and is the one returned.
+    let placed = placing.place_waiting(0);
+    drop(syncing);
+    placed.and(walked)?;
+    let Placing {
+        mut report,
+        dirs_to_sync,
+        ..
+    } = placing;
 
     // Sync each unique modified parent directory once before applying restrictive directory modes.
     for dir in dirs_to_sync {
@@ -919,6 +930,352 @@ where
                 source: None,
             })
         }
+    }
+}
+
+/// How many bytes an unpack moves from the archive into a file at a time.
+const COPY_BUFFER_SIZE: usize = 64 * 1024;
+
+/// The most written files an unpack lets wait for their bytes to reach the disk before it waits
+/// for the oldest. Each holds two open files: its own and its ownership record.
+const SYNC_AHEAD: usize = 16;
+
+/// The most threads one unpack syncs files on. A file system commits syncs that overlap together,
+/// so many small files reach the disk several times faster than one sync at a time allows.
+const SYNC_THREADS: usize = 8;
+
+/// A file written in full to its temporary sibling and handed to a sync thread. It is verified and
+/// placed once its bytes are on disk.
+struct WaitingFile {
+    rel: String,
+    dest: PathBuf,
+    parent: PathBuf,
+    guard: TempFileGuard,
+    written: u64,
+    mode: Option<u32>,
+    mtime: Option<SystemTime>,
+    synced: mpsc::Receiver<io::Result<()>>,
+    outcome: Option<io::Result<()>>,
+}
+
+impl WaitingFile {
+    /// Whether its sync has finished, without waiting for it.
+    fn is_synced(&mut self) -> bool {
+        if self.outcome.is_none() {
+            match self.synced.try_recv() {
+                Ok(outcome) => self.outcome = Some(outcome),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.outcome = Some(Err(sync_thread_gone()));
+                }
+            }
+        }
+        self.outcome.is_some()
+    }
+
+    /// Waits for its sync to finish and says how it went.
+    fn wait_synced(&mut self) -> io::Result<()> {
+        match self.outcome.take() {
+            Some(outcome) => outcome,
+            None => self
+                .synced
+                .recv()
+                .unwrap_or_else(|_| Err(sync_thread_gone())),
+        }
+    }
+}
+
+fn sync_thread_gone() -> io::Error {
+    io::Error::other("the thread syncing this file stopped before it finished")
+}
+
+/// Files waiting to be placed, oldest first. They share one directory and their names differ even
+/// ignoring case and Unicode normalization, so placing one cannot change how the next is checked
+/// or where it goes.
+#[derive(Default)]
+struct Waiting {
+    files: VecDeque<WaitingFile>,
+    dir: Vec<String>,
+    names: HashSet<String>,
+}
+
+impl Waiting {
+    fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Whether an entry of `kind` at `segments` may be written while these files wait: only a file
+    /// in the same directory under a name none of them has.
+    fn admits(&self, kind: EntryKind, segments: &[String]) -> bool {
+        if self.files.is_empty() {
+            return true;
+        }
+        let Some((name, dir)) = segments.split_last() else {
+            return false;
+        };
+        kind == EntryKind::File
+            && dir == self.dir.as_slice()
+            && !self.names.contains(&folded_name(name))
+    }
+
+    fn push(&mut self, segments: &[String], file: WaitingFile) {
+        if let Some((name, dir)) = segments.split_last() {
+            if self.files.is_empty() {
+                self.dir = dir.to_vec();
+            }
+            self.names.insert(folded_name(name));
+        }
+        self.files.push_back(file);
+    }
+
+    fn pop_front(&mut self) -> Option<WaitingFile> {
+        let file = self.files.pop_front()?;
+        let name = file.rel.rsplit('/').next().unwrap_or(&file.rel);
+        self.names.remove(&folded_name(name));
+        Some(file)
+    }
+
+    /// Drops every waiting file without placing it, each once its sync thread has closed it, so
+    /// its temporary file can be removed on every platform.
+    fn discard(&mut self) {
+        for mut file in self.files.drain(..) {
+            let _ = file.wait_synced();
+        }
+        self.names.clear();
+    }
+}
+
+/// `name` as any file system that ignores case or normalizes Unicode may take it.
+fn folded_name(name: &str) -> String {
+    let decomposed: String = name.nfd().collect();
+    decomposed.to_lowercase().nfd().collect()
+}
+
+/// What placing a file is checked against and adds to.
+struct Placing<'a, C, H> {
+    state_dir: &'a Path,
+    if_exists: IfExists,
+    check_target: C,
+    expected_hash: H,
+    waiting: Waiting,
+    report: UnpackReport,
+    written_exact: BTreeSet<String>,
+    written_ancestors: BTreeSet<String>,
+    /// Each directory a placed entry changed, synced once at the end rather than after every file.
+    dirs_to_sync: BTreeSet<PathBuf>,
+}
+
+impl<C, H> Placing<'_, C, H>
+where
+    C: FnMut(&Path, EntryKind) -> Result<()>,
+    H: FnMut(&str) -> Option<Hash>,
+{
+    /// Places, oldest first, the waiting files whose bytes are already on disk.
+    fn place_synced(&mut self) -> Result<()> {
+        while self
+            .waiting
+            .files
+            .front_mut()
+            .is_some_and(WaitingFile::is_synced)
+        {
+            self.place_next()?;
+        }
+        Ok(())
+    }
+
+    /// Places the oldest waiting files, waiting for their syncs, until at most `keep` wait.
+    fn place_waiting(&mut self, keep: usize) -> Result<()> {
+        while self.waiting.len() > keep {
+            self.place_next()?;
+        }
+        Ok(())
+    }
+
+    fn place_next(&mut self) -> Result<()> {
+        let Some(file) = self.waiting.pop_front() else {
+            return Ok(());
+        };
+        let placed = self.place(file);
+        if placed.is_err() {
+            // The files read after the one that failed would never have been read: none is placed.
+            self.waiting.discard();
+        }
+        placed
+    }
+
+    fn place(&mut self, mut file: WaitingFile) -> Result<()> {
+        file.wait_synced()
+            .map_err(|e| classify_io(file.guard.path(), e))?;
+        let WaitingFile {
+            rel,
+            dest,
+            parent,
+            mut guard,
+            written,
+            mode,
+            mtime,
+            ..
+        } = file;
+
+        // Re-read and verify the stored bytes on disk after `sync_all` whenever the plan supplied
+        // an expected hash (such as moves and checksum transfers), matching the single-file path
+        // so source removal is gated on verified on-disk storage.
+        if let Some(expected) = (self.expected_hash)(&rel) {
+            let actual = hash_file(guard.path())?;
+            if actual != expected {
+                return Err(Error::HashMismatch {
+                    path: dest,
+                    expected,
+                    actual,
+                });
+            }
+        }
+
+        if let Some(mode) = mode {
+            platform::set_mode(guard.path(), mode)?;
+        }
+        if let Some(mtime) = mtime {
+            fs::set_times(guard.path(), FileTimes::new().set_modified(mtime))
+                .map_err(|e| classify_io(guard.path(), e))?;
+        }
+
+        let check_target = &mut self.check_target;
+        match place_file_with_state(
+            self.state_dir,
+            guard.path(),
+            &dest,
+            self.if_exists,
+            |cand| check_target(cand, EntryKind::File),
+        )? {
+            PlaceOutcome::Placed(chosen) => {
+                guard.disarm();
+                remove_stale_part_file(self.state_dir, &chosen);
+                self.dirs_to_sync.insert(parent);
+
+                let placed_rel = if chosen != dest
+                    && let Some(chosen_name) = chosen.file_name().and_then(|name| name.to_str())
+                {
+                    let chosen_rel = replace_last_segment(&rel, chosen_name);
+                    record_written(
+                        &mut self.written_exact,
+                        &mut self.written_ancestors,
+                        &chosen_rel,
+                    );
+                    self.report.renamed.push(RenamedEntry {
+                        from: rel.clone(),
+                        to: chosen_rel.clone(),
+                    });
+                    chosen_rel
+                } else {
+                    record_written(&mut self.written_exact, &mut self.written_ancestors, &rel);
+                    rel.clone()
+                };
+                let placed_meta = fs::symlink_metadata(&chosen).ok();
+                self.report.placed_meta.insert(
+                    placed_rel,
+                    PlacedFileMeta {
+                        file_id: platform::symlink_file_identity(&chosen).ok(),
+                        size: placed_meta.as_ref().map_or(written, fs::Metadata::len),
+                        mtime: placed_meta.as_ref().map(Timestamp::from_metadata),
+                    },
+                );
+                self.report.files.push(rel);
+                self.report.bytes += written;
+            }
+            PlaceOutcome::Skipped => {
+                // `guard` drops here and removes the temporary file.
+                self.report.skipped_existing.push(rel);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A written file for a sync thread, and where to say how its sync went.
+struct SyncJob {
+    file: File,
+    done: mpsc::SyncSender<io::Result<()>>,
+}
+
+/// The threads syncing one unpack's files, started as the files waiting outnumber them.
+///
+/// Dropping it waits until they have synced and closed every file handed to them and ended, so
+/// none outlives the unpack. The unpack drops it before the files waiting to be placed, even when
+/// it unwinds from a panic, so no temporary file is removed while a sync thread still has it open.
+#[derive(Default)]
+struct Syncing {
+    jobs: Option<mpsc::Sender<SyncJob>>,
+    queue: Weak<Mutex<mpsc::Receiver<SyncJob>>>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for Syncing {
+    fn drop(&mut self) {
+        // With the queue closed, each thread ends once the files already handed over are synced.
+        self.jobs = None;
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Syncing {
+    /// Hands `file` to a sync thread and returns where the outcome arrives. Syncs on this thread
+    /// when no sync thread can be started.
+    fn start(&mut self, file: File, waiting: usize) -> mpsc::Receiver<io::Result<()>> {
+        let (done, outcome) = mpsc::sync_channel(1);
+        if self.threads.len() <= waiting && self.threads.len() < SYNC_THREADS {
+            self.add_thread();
+        }
+        let mut job = SyncJob { file, done };
+        if let Some(jobs) = &self.jobs {
+            match jobs.send(job) {
+                Ok(()) => return outcome,
+                Err(mpsc::SendError(back)) => job = back,
+            }
+        }
+        let SyncJob { file, done } = job;
+        let synced = file.sync_all();
+        drop(file);
+        let _ = done.send(synced);
+        outcome
+    }
+
+    fn add_thread(&mut self) {
+        let queue = match self.queue.upgrade() {
+            Some(queue) => queue,
+            None => {
+                let (jobs, queue) = mpsc::channel();
+                let queue = Arc::new(Mutex::new(queue));
+                self.jobs = Some(jobs);
+                self.queue = Arc::downgrade(&queue);
+                #[cfg(test)]
+                tests::LAST_SYNC_QUEUE.with(|last| *last.borrow_mut() = Arc::downgrade(&queue));
+                queue
+            }
+        };
+        let started = thread::Builder::new()
+            .name("legion-unpack-sync".to_owned())
+            .spawn(move || sync_files(&queue));
+        if let Ok(thread) = started {
+            self.threads.push(thread);
+        }
+    }
+}
+
+/// Syncs and closes the files handed over until the unpack that started this thread ends.
+fn sync_files(queue: &Mutex<mpsc::Receiver<SyncJob>>) {
+    loop {
+        let job = match queue.lock() {
+            Ok(queue) => queue.recv(),
+            Err(_) => return,
+        };
+        let Ok(SyncJob { file, done }) = job else {
+            return;
+        };
+        let synced = file.sync_all();
+        drop(file);
+        let _ = done.send(synced);
     }
 }
 
@@ -1236,9 +1593,18 @@ impl Drop for TempFileGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::io::Cursor;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
+
+    thread_local! {
+        /// The queue of the sync threads the latest unpack on this thread started. Each of them
+        /// holds it until it ends, so a test can tell whether one is left.
+        pub(super) static LAST_SYNC_QUEUE: RefCell<Weak<Mutex<mpsc::Receiver<SyncJob>>>> =
+            const { RefCell::new(Weak::new()) };
+    }
 
     /// Writes a raw tar header with an arbitrary path string (bypassing `tar::Builder` safety
     /// checks so hostile archives can be tested directly).
@@ -2053,5 +2419,295 @@ mod tests {
         assert!(matches!(err, Error::HashMismatch { .. }), "{err:?}");
         assert!(!dst_bad.path().join("data.bin").exists());
         assert_eq!(fs::read_dir(dst_bad.path()).unwrap().count(), 0);
+    }
+
+    /// A distinct payload for the `n`-th test file, long enough to need several reads.
+    fn numbered_payload(n: usize) -> Vec<u8> {
+        let mut data = vec![u8::try_from(n % 251).unwrap(); 20_000 + n * 37];
+        data[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        data
+    }
+
+    /// Names in `dir`, at any depth, that only an unfinished unpack leaves behind.
+    fn leftover_temps(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(entry.path());
+                } else if name.starts_with(".legion-unpack-") {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn unpack_places_many_files_in_archive_order_across_directories() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        fs::create_dir_all(src.path().join("sub/deeper")).unwrap();
+        let mut names = Vec::new();
+        for n in 0..90 {
+            let name = match n % 3 {
+                0 => format!("f{n:03}.bin"),
+                1 => format!("sub/f{n:03}.bin"),
+                _ => format!("sub/deeper/f{n:03}.bin"),
+            };
+            fs::write(src.path().join(&name), numbered_payload(n)).unwrap();
+            names.push(name);
+        }
+        // Runs of files in one directory, broken up by others and by directory entries.
+        let mut order: Vec<String> = Vec::new();
+        order.extend(names.iter().filter(|n| !n.contains('/')).take(20).cloned());
+        order.push("sub".to_owned());
+        order.extend(names.iter().filter(|n| n.starts_with("sub/f")).cloned());
+        order.extend(names.iter().filter(|n| !n.contains('/')).skip(20).cloned());
+        order.push("sub/deeper".to_owned());
+        order.extend(
+            names
+                .iter()
+                .filter(|n| n.starts_with("sub/deeper/"))
+                .cloned(),
+        );
+
+        let mut tar_bytes = Vec::new();
+        pack(src.path(), &order, &mut tar_bytes).unwrap();
+        let report = unpack(dst.path(), Cursor::new(tar_bytes)).unwrap();
+
+        let files: Vec<String> = order
+            .iter()
+            .filter(|n| n.ends_with(".bin"))
+            .cloned()
+            .collect();
+        assert_eq!(report.files, files, "placed in archive order");
+        assert_eq!(report.dirs, vec!["sub", "sub/deeper"]);
+        assert_eq!(report.placed_meta.len(), 90);
+        for (n, name) in names.iter().enumerate() {
+            assert_eq!(
+                fs::read(dst.path().join(name)).unwrap(),
+                numbered_payload(n),
+                "{name}"
+            );
+        }
+        assert_eq!(leftover_temps(dst.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn unpack_places_the_files_before_a_failing_entry_and_nothing_after_it() {
+        let dst = tempfile::tempdir().unwrap();
+        let payloads: Vec<Vec<u8>> = (0..24).map(numbered_payload).collect();
+        let names: Vec<String> = (0..24).map(|n| format!("f{n:02}.bin")).collect();
+        let mut entries: Vec<(&str, EntryType, &[u8], Option<&str>)> = names
+            .iter()
+            .zip(&payloads)
+            .map(|(name, data)| (name.as_str(), EntryType::Regular, data.as_slice(), None))
+            .collect();
+        entries.insert(20, ("../escape.bin", EntryType::Regular, b"x", None));
+        let err = unpack(dst.path(), Cursor::new(build_raw_tar(&entries))).unwrap_err();
+        assert!(matches!(err, Error::UnsafeArchiveEntry { .. }), "{err:?}");
+        for (n, name) in names.iter().enumerate() {
+            let path = dst.path().join(name);
+            if n < 20 {
+                assert_eq!(fs::read(&path).unwrap(), payloads[n], "{name}");
+            } else {
+                assert!(!path.exists(), "{name} follows the failing entry");
+            }
+        }
+        assert_eq!(leftover_temps(dst.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn unpack_places_the_files_before_a_truncated_one() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..12).map(|n| format!("f{n:02}.bin")).collect();
+        for (n, name) in names.iter().enumerate() {
+            fs::write(src.path().join(name), numbered_payload(n)).unwrap();
+        }
+        let mut tar_bytes = Vec::new();
+        pack(src.path(), &names, &mut tar_bytes).unwrap();
+        // Cut the stream inside the payload of the ninth file.
+        let mut cut = 0;
+        for n in 0..8 {
+            cut += 512 + numbered_payload(n).len().div_ceil(512) * 512;
+        }
+        tar_bytes.truncate(cut + 512 + 4096);
+
+        let err = unpack(dst.path(), Cursor::new(tar_bytes)).unwrap_err();
+        assert!(matches!(err, Error::Io { .. }), "{err:?}");
+        for (n, name) in names.iter().enumerate() {
+            let path = dst.path().join(name);
+            if n < 8 {
+                assert_eq!(fs::read(&path).unwrap(), numbered_payload(n), "{name}");
+            } else {
+                assert!(!path.exists(), "{name}");
+            }
+        }
+        assert_eq!(leftover_temps(dst.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn unpack_stops_at_a_file_it_cannot_place_and_places_none_after_it() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..30).map(|n| format!("f{n:02}.bin")).collect();
+        for (n, name) in names.iter().enumerate() {
+            fs::write(src.path().join(name), numbered_payload(n)).unwrap();
+        }
+        fs::write(dst.path().join("f05.bin"), b"already here").unwrap();
+        let mut tar_bytes = Vec::new();
+        pack(src.path(), &names, &mut tar_bytes).unwrap();
+
+        let err = unpack_with_options(
+            dst.path(),
+            Cursor::new(tar_bytes),
+            IfExists::Fail,
+            |_, _| true,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Exists { .. }), "{err:?}");
+        assert_eq!(
+            fs::read(dst.path().join("f05.bin")).unwrap(),
+            b"already here"
+        );
+        for (n, name) in names.iter().enumerate() {
+            let path = dst.path().join(name);
+            if n < 5 {
+                assert_eq!(fs::read(&path).unwrap(), numbered_payload(n), "{name}");
+            } else if n > 5 {
+                assert!(!path.exists(), "{name} follows the file that failed");
+            }
+        }
+        assert_eq!(leftover_temps(dst.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_panic_while_files_wait_leaves_no_temporary_file_open_file_or_sync_thread() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..12).map(|n| format!("f{n:02}.bin")).collect();
+        for (n, name) in names.iter().enumerate() {
+            fs::write(src.path().join(name), numbered_payload(n)).unwrap();
+        }
+        let mut tar_bytes = Vec::new();
+        pack(src.path(), &names, &mut tar_bytes).unwrap();
+
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            unpack_filtered(dst.path(), Cursor::new(tar_bytes), |rel, _| {
+                assert!(rel != "f10.bin", "a filter that panics part way");
+                true
+            })
+        }));
+        assert!(unwound.is_err());
+        assert!(
+            LAST_SYNC_QUEUE.with(|queue| queue.borrow().upgrade().is_none()),
+            "a sync thread outlived the unpack"
+        );
+        assert_eq!(leftover_temps(dst.path()), Vec::<PathBuf>::new());
+        #[cfg(target_os = "linux")]
+        for fd in fs::read_dir("/proc/self/fd").unwrap() {
+            if let Ok(target) = fs::read_link(fd.unwrap().path()) {
+                assert!(
+                    !target.starts_with(dst.path()),
+                    "{} is still open",
+                    target.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_refuses_a_file_under_a_file_written_just_before() {
+        let dst = tempfile::tempdir().unwrap();
+        let tar_bytes = build_raw_tar(&[
+            ("x", EntryType::Regular, b"a file", None),
+            ("x/y", EntryType::Regular, b"under it", None),
+        ]);
+        let err = unpack(dst.path(), Cursor::new(tar_bytes)).unwrap_err();
+        assert!(matches!(err, Error::Conflict { .. }), "{err:?}");
+        let x = dst.path().join("x");
+        assert!(fs::symlink_metadata(&x).unwrap().is_file());
+        assert_eq!(fs::read(&x).unwrap(), b"a file");
+        assert_eq!(leftover_temps(dst.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn unpack_numbers_renamed_files_as_if_placed_one_at_a_time() {
+        let dst = tempfile::tempdir().unwrap();
+        fs::write(dst.path().join("a.txt"), b"old").unwrap();
+        let tar_bytes = build_raw_tar(&[
+            ("a.txt", EntryType::Regular, b"first", None),
+            ("a (2).txt", EntryType::Regular, b"second", None),
+            ("b.txt", EntryType::Regular, b"third", None),
+        ]);
+        let report = unpack_with_options(
+            dst.path(),
+            Cursor::new(tar_bytes),
+            IfExists::Rename,
+            |_, _| true,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.files, vec!["a.txt", "a (2).txt", "b.txt"]);
+        assert_eq!(
+            report.renamed,
+            vec![
+                RenamedEntry {
+                    from: "a.txt".to_owned(),
+                    to: "a (2).txt".to_owned(),
+                },
+                RenamedEntry {
+                    from: "a (2).txt".to_owned(),
+                    to: "a (2) (2).txt".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(fs::read(dst.path().join("a.txt")).unwrap(), b"old");
+        assert_eq!(fs::read(dst.path().join("a (2).txt")).unwrap(), b"first");
+        assert_eq!(
+            fs::read(dst.path().join("a (2) (2).txt")).unwrap(),
+            b"second"
+        );
+        assert_eq!(fs::read(dst.path().join("b.txt")).unwrap(), b"third");
+    }
+
+    #[test]
+    fn only_files_beside_the_waiting_ones_under_other_names_may_overlap_them() {
+        let segments = |path: &str| -> Vec<String> { path.split('/').map(str::to_owned).collect() };
+        let mut waiting = Waiting::default();
+        assert!(waiting.admits(EntryKind::Dir, &segments("any")));
+        waiting.names.insert(folded_name("Caf\u{e9}.txt"));
+        waiting.dir = segments("sub");
+        // `admits` only looks at the names and the directory once something waits.
+        let (_done, synced) = mpsc::sync_channel(1);
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        waiting.files.push_back(WaitingFile {
+            rel: "sub/Caf\u{e9}.txt".to_owned(),
+            dest: PathBuf::new(),
+            parent: PathBuf::new(),
+            guard: TempFileGuard::new(temp.path().to_path_buf(), None),
+            written: 0,
+            mode: None,
+            mtime: None,
+            synced,
+            outcome: Some(Ok(())),
+        });
+        assert!(waiting.admits(EntryKind::File, &segments("sub/other.txt")));
+        assert!(!waiting.admits(EntryKind::File, &segments("other.txt")));
+        assert!(!waiting.admits(EntryKind::File, &segments("sub/deeper/other.txt")));
+        assert!(!waiting.admits(EntryKind::Dir, &segments("sub/other")));
+        assert!(!waiting.admits(EntryKind::Symlink, &segments("sub/other")));
+        assert!(!waiting.admits(EntryKind::File, &segments("sub/CAF\u{c9}.TXT")));
+        assert!(!waiting.admits(EntryKind::File, &segments("sub/Cafe\u{301}.txt")));
+        let placed = waiting.pop_front().unwrap();
+        assert_eq!(placed.rel, "sub/Caf\u{e9}.txt");
+        assert!(waiting.names.is_empty());
+        assert!(waiting.admits(EntryKind::Dir, &segments("any")));
     }
 }

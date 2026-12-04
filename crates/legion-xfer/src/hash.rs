@@ -2,19 +2,44 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::thread;
 
+use blake3::hazmat::{
+    ChainingValue, HasherExt, Mode, left_subtree_len, merge_subtrees_non_root, merge_subtrees_root,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Error, Result, classify_io};
+use crate::platform;
 
 /// Algorithm prefix carried by every formatted digest so future algorithms remain distinguishable.
 pub const PREFIX: &str = "blake3:";
 
 /// Fixed chunk size used for streaming file hashes to keep memory usage bounded.
 const STREAM_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Files at least this big are hashed on several threads at once; below it, starting them costs
+/// more than it saves.
+const PARALLEL_MIN_LEN: u64 = 16 * 1024 * 1024;
+
+/// The most bytes one thread hashes as a single piece: a whole subtree of the BLAKE3 tree, so the
+/// pieces' chaining values combine into exactly the digest of one pass.
+const PARALLEL_PIECE_LEN: u64 = 4 * 1024 * 1024;
+
+/// The most threads one file is hashed on.
+const PARALLEL_THREADS: usize = 8;
+
+/// Threads helping to hash big files right now, across every hash in the process.
+static HASH_HELPERS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many bytes each hashing thread reads at a time.
+const PARALLEL_BUFFER_SIZE: usize = 256 * 1024;
 
 /// A 256-bit BLAKE3 digest formatted on the wire as `blake3:<64 lowercase hex chars>`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,7 +189,7 @@ pub fn hash_reader<R: Read>(reader: &mut R) -> Result<(Hash, u64)> {
 /// Computes the BLAKE3 digest of a regular file on disk using constant memory without blocking on
 /// FIFOs or special files.
 pub fn hash_file(path: &Path) -> Result<Hash> {
-    let (mut file, _meta) =
+    let (mut file, meta) =
         legion_os::open_regular::open_regular_read(path).map_err(|err| match err {
             legion_os::open_regular::OpenRegularError::IsDirectory
             | legion_os::open_regular::OpenRegularError::NotRegularFile => Error::Conflict {
@@ -173,6 +198,21 @@ pub fn hash_file(path: &Path) -> Result<Hash> {
             },
             legion_os::open_regular::OpenRegularError::Io(io_err) => classify_io(path, io_err),
         })?;
+    if meta.len() >= PARALLEL_MIN_LEN {
+        let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let helpers = Helpers::take(&HASH_HELPERS, helper_budget(cores));
+        if helpers.0 > 0 {
+            match hash_in_pieces(&file, meta.len(), PARALLEL_PIECE_LEN, helpers.0 + 1) {
+                Ok(Some(hash)) => return Ok(hash),
+                // The file changed length while it was read: hash what it holds now in one pass.
+                Ok(None) => file.rewind().map_err(|e| classify_io(path, e))?,
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                    file.rewind().map_err(|e| classify_io(path, e))?;
+                }
+                Err(err) => return Err(classify_io(path, err)),
+            }
+        }
+    }
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
     loop {
@@ -183,6 +223,198 @@ pub fn hash_file(path: &Path) -> Result<Hash> {
         hasher.update(&buf[..n]);
     }
     Ok(Hash(hasher.finalize()))
+}
+
+/// How many threads may help hash big files at once, across the process, on a machine with
+/// `cores` cores. With the thread each hash runs on, a hash leaves one core to the rest of the
+/// node, and hashes running at once share the helpers rather than each starting their own.
+fn helper_budget(cores: usize) -> usize {
+    cores.saturating_sub(2).min(PARALLEL_THREADS - 1)
+}
+
+/// Helper threads one hash holds from a shared count, given back when it is dropped.
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    /// Takes the helpers `held` leaves free under `budget`, none if every one is taken.
+    fn take(held: &'a AtomicUsize, budget: usize) -> Self {
+        let mut taken = held.load(AtomicOrdering::Relaxed);
+        loop {
+            let free = budget.saturating_sub(taken);
+            if free == 0 {
+                return Self(0, held);
+            }
+            match held.compare_exchange_weak(
+                taken,
+                taken + free,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => return Self(free, held),
+                Err(now) => taken = now,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        self.1.fetch_sub(self.0, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Hashes the first `len` bytes of `file` on up to `threads` threads, `piece_len` bytes at most to
+/// a piece, giving the digest one pass over the same bytes gives. `None` when the file turns out
+/// not to be `len` bytes long, so its bytes are not the ones that were split up.
+///
+/// The pieces are the subtrees of the BLAKE3 tree no longer than `piece_len`, found by splitting
+/// the input the way BLAKE3 does; their chaining values are merged up that same tree.
+fn hash_in_pieces(
+    file: &File,
+    len: u64,
+    piece_len: u64,
+    threads: usize,
+) -> io::Result<Option<Hash>> {
+    // BLAKE3 splits only inputs longer than one chunk, so a piece is at least that long.
+    if len <= piece_len || piece_len < blake3::CHUNK_LEN as u64 {
+        return Ok(None);
+    }
+    let mut pieces = Vec::new();
+    split_into_pieces(0, len, piece_len, &mut pieces);
+
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let work = || hash_pieces(file, &pieces, &next, &stop);
+    let mut hashed: Vec<(usize, ChainingValue)> = Vec::with_capacity(pieces.len());
+    let outcome = thread::scope(|scope| -> io::Result<bool> {
+        let helpers: Vec<_> = (1..threads.min(pieces.len()))
+            .filter_map(|_| {
+                thread::Builder::new()
+                    .name("legion-hash".to_owned())
+                    .spawn_scoped(scope, work)
+                    .ok()
+            })
+            .collect();
+        // This thread takes pieces too, so the hash finishes even if no helper could start.
+        let mut whole = collect_pieces(work(), &mut hashed);
+        for helper in helpers {
+            let done = helper
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("a hashing thread stopped")));
+            whole = whole.and_then(|whole| Ok(collect_pieces(done, &mut hashed)? && whole));
+        }
+        whole
+    })?;
+    if !outcome || hashed.len() != pieces.len() {
+        return Ok(None);
+    }
+    // A byte past `len` means the file grew: the digest of the first `len` bytes is not its own.
+    let mut probe = [0u8; 1];
+    if read_at_retrying(file, &mut probe, len)? != 0 {
+        return Ok(None);
+    }
+
+    hashed.sort_unstable_by_key(|(index, _)| *index);
+    let mut values = hashed.into_iter().map(|(_, cv)| cv);
+    let left = left_subtree_len(len);
+    let left_cv = merge_pieces(left, piece_len, &mut values);
+    let right_cv = merge_pieces(len - left, piece_len, &mut values);
+    match (left_cv, right_cv) {
+        (Some(left_cv), Some(right_cv)) => Ok(Some(Hash(merge_subtrees_root(
+            &left_cv,
+            &right_cv,
+            Mode::Hash,
+        )))),
+        _ => Ok(None),
+    }
+}
+
+/// Adds one thread's pieces to `hashed`; `false` when that thread found the file shorter.
+fn collect_pieces(
+    done: io::Result<Option<Vec<(usize, ChainingValue)>>>,
+    hashed: &mut Vec<(usize, ChainingValue)>,
+) -> io::Result<bool> {
+    match done? {
+        Some(pieces) => {
+            hashed.extend(pieces);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// The subtrees, in order, that cover `len` bytes from `offset` with none longer than `piece_len`.
+fn split_into_pieces(offset: u64, len: u64, piece_len: u64, pieces: &mut Vec<(u64, u64)>) {
+    if len <= piece_len {
+        pieces.push((offset, len));
+        return;
+    }
+    let left = left_subtree_len(len);
+    split_into_pieces(offset, left, piece_len, pieces);
+    split_into_pieces(offset + left, len - left, piece_len, pieces);
+}
+
+/// The chaining value of the subtree of `len` bytes whose pieces come next in `values`.
+fn merge_pieces(
+    len: u64,
+    piece_len: u64,
+    values: &mut impl Iterator<Item = ChainingValue>,
+) -> Option<ChainingValue> {
+    if len <= piece_len {
+        return values.next();
+    }
+    let left = left_subtree_len(len);
+    let left_cv = merge_pieces(left, piece_len, values)?;
+    let right_cv = merge_pieces(len - left, piece_len, values)?;
+    Some(merge_subtrees_non_root(&left_cv, &right_cv, Mode::Hash))
+}
+
+/// Hashes pieces until none is left, returning each one's index and chaining value; `None` when
+/// a piece turned out to run past the end of the file.
+fn hash_pieces(
+    file: &File,
+    pieces: &[(u64, u64)],
+    next: &AtomicUsize,
+    stop: &AtomicBool,
+) -> io::Result<Option<Vec<(usize, ChainingValue)>>> {
+    let mut buf = vec![0u8; PARALLEL_BUFFER_SIZE];
+    let mut hashed = Vec::new();
+    while !stop.load(AtomicOrdering::Relaxed) {
+        let index = next.fetch_add(1, AtomicOrdering::Relaxed);
+        let Some(&(offset, len)) = pieces.get(index) else {
+            break;
+        };
+        let mut hasher = blake3::Hasher::new();
+        hasher.set_input_offset(offset);
+        let mut done = 0u64;
+        while done < len {
+            let want = usize::try_from(len - done).map_or(buf.len(), |left| left.min(buf.len()));
+            let n = match read_at_retrying(file, &mut buf[..want], offset + done) {
+                Ok(n) => n,
+                Err(err) => {
+                    stop.store(true, AtomicOrdering::Relaxed);
+                    return Err(err);
+                }
+            };
+            if n == 0 {
+                stop.store(true, AtomicOrdering::Relaxed);
+                return Ok(None);
+            }
+            hasher.update(&buf[..n]);
+            done += n as u64;
+        }
+        hashed.push((index, hasher.finalize_non_root()));
+    }
+    Ok(Some(hashed))
+}
+
+fn read_at_retrying(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    loop {
+        match platform::read_at(file, buf, offset) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
 }
 
 /// Pass-through [`Read`] wrapper that feeds every byte read into a running BLAKE3 digest.
@@ -317,6 +549,7 @@ impl<W: Write> Write for HashingWriter<W> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::Cursor;
 
     use super::*;
@@ -439,5 +672,114 @@ mod tests {
         assert_eq!(inner.buf, payload);
         assert_eq!(len, payload.len() as u64);
         assert_eq!(hash, hash_bytes(payload));
+    }
+
+    /// Bytes that differ from offset to offset, so a piece hashed at the wrong place shows.
+    fn varied_bytes(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_u32;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pieces_hash_to_the_one_pass_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        let chunk = 1024;
+        let lengths = [
+            chunk + 1,
+            2 * chunk - 1,
+            2 * chunk,
+            2 * chunk + 1,
+            3 * chunk,
+            4 * chunk,
+            5 * chunk + 17,
+            7 * chunk + 1,
+            64 * chunk,
+            64 * chunk + 1,
+            100_000,
+            (1 << 20) + 3,
+        ];
+        for len in lengths {
+            let data = varied_bytes(len);
+            fs::write(&path, &data).unwrap();
+            let file = File::open(&path).unwrap();
+            let expected = hash_bytes(&data);
+            for piece_len in [1024, 2048, 3000, 64 * 1024] {
+                if len as u64 <= piece_len {
+                    continue;
+                }
+                for threads in [1, 3, 8] {
+                    assert_eq!(
+                        hash_in_pieces(&file, len as u64, piece_len, threads).unwrap(),
+                        Some(expected),
+                        "len {len}, piece {piece_len}, threads {threads}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_length_it_was_split_by_is_not_hashed_in_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        fs::write(&path, varied_bytes(40_000)).unwrap();
+        let file = File::open(&path).unwrap();
+        // Shorter than expected: a piece runs past the end.
+        assert_eq!(hash_in_pieces(&file, 50_000, 4096, 4).unwrap(), None);
+        // Longer than expected: bytes follow the last piece.
+        assert_eq!(hash_in_pieces(&file, 30_000, 4096, 4).unwrap(), None);
+    }
+
+    #[test]
+    fn pieces_shorter_than_a_chunk_are_not_hashed_in_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        fs::write(&path, varied_bytes(40_000)).unwrap();
+        let file = File::open(&path).unwrap();
+        for piece_len in [0, 1, 512, blake3::CHUNK_LEN as u64 - 1] {
+            assert_eq!(hash_in_pieces(&file, 40_000, piece_len, 4).unwrap(), None);
+        }
+        assert_eq!(
+            hash_in_pieces(&file, 40_000, blake3::CHUNK_LEN as u64, 4).unwrap(),
+            Some(hash_bytes(&varied_bytes(40_000)))
+        );
+    }
+
+    #[test]
+    fn hashes_leave_a_core_free_and_share_their_helpers() {
+        assert_eq!(
+            [1, 2, 3, 4, 8, 9, 16, 64].map(helper_budget),
+            [0, 0, 1, 2, 6, 7, 7, 7]
+        );
+
+        let held = AtomicUsize::new(0);
+        let first = Helpers::take(&held, 2);
+        assert_eq!(first.0, 2);
+        assert_eq!(Helpers::take(&held, 2).0, 0);
+        drop(first);
+        let second = Helpers::take(&held, 1);
+        assert_eq!(second.0, 1);
+        let third = Helpers::take(&held, 3);
+        assert_eq!(third.0, 2);
+        drop((second, third));
+        assert_eq!(held.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    fn hash_file_hashes_a_big_file_in_pieces_to_the_same_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let len = usize::try_from(PARALLEL_MIN_LEN).unwrap() + 3 * 1024 * 1024 + 123;
+        let data = varied_bytes(len);
+        fs::write(&path, &data).unwrap();
+        assert_eq!(hash_file(&path).unwrap(), hash_bytes(&data));
     }
 }
