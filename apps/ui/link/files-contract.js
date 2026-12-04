@@ -118,10 +118,3 @@ export const DEVICE_TRANSFER_STATES = Object.freeze([
 ]);
 
 export const DEVICE_TRANSFER_ACTIONS = Object.freeze(['pause', 'resume', 'cancel']);
-
-/**
- * Checks whether a link implements the native/mock device transfer queue API.
- */
-export function hasDeviceTransferQueue(link) {
-  return Boolean(link && typeof link.transfers === 'function');
-}
