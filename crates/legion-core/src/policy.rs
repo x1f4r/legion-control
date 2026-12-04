@@ -1439,6 +1439,7 @@ impl Grant {
                 &program,
                 self.paths.home(),
                 home_resolved.as_ref(),
+                |link| std::fs::read_link(link),
             );
         }
         // Protect Windows OpenSSH's administrator authorized_keys and host keys under
@@ -1863,12 +1864,13 @@ const PROGRAM_LINK_HOPS: usize = 16;
 /// so is each symbolic link on the way that stands for a directory (`~/tools/bin -> ~/dotfiles/bin`,
 /// a version manager's `current -> 1.2.3`), so none can be moved aside, replaced or planted beside.
 /// A link that leads nowhere for a moment, as while an update replaces the program, still names the
-/// directory it leads to.
+/// directory it leads to. `read_link` reads where a link leads.
 fn push_program_secrets(
     places: &mut Vec<SecretPlace>,
     program: &Path,
     home: Option<&Path>,
     home_resolved: Option<&Resolved>,
+    read_link: impl Fn(&Path) -> io::Result<PathBuf>,
 ) {
     let resolve_any =
         |path: &Path| resolve_keeping_last(path).unwrap_or_else(|_| raw_fallback_resolved(path));
@@ -1877,7 +1879,8 @@ fn push_program_secrets(
         // Walked part by part up to the first link, `walked` holds no link, so `..` is its parent.
         let mut walked = PathBuf::new();
         let mut parts = spelt.components();
-        let mut leads_to = None;
+        // The parts after the first link, once one is found.
+        let mut after_link = None;
         while let Some(part) = parts.next() {
             match part {
                 Component::CurDir => continue,
@@ -1887,49 +1890,48 @@ fn push_program_secrets(
                 }
                 part => walked.push(part),
             }
-            let is_link = matches!(part, Component::Normal(_))
+            if matches!(part, Component::Normal(_))
                 && std::fs::symlink_metadata(&walked)
-                    .is_ok_and(|meta| meta.file_type().is_symlink());
-            if !is_link {
-                continue;
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                after_link = Some(parts.as_path());
+                break;
             }
-            let rest = parts.as_path();
-            if rest.as_os_str().is_empty() {
-                places.push(program_secret_place(
-                    resolve_any(&walked),
-                    home,
-                    home_resolved,
-                ));
-            } else {
-                let label = spelt_from_home(&walked, home, home_resolved);
-                places.push(SecretPlace {
-                    writes_only: true,
-                    ..build_secret_place(label, walked.clone(), resolve_any(&walked))
-                });
-            }
-            leads_to = std::fs::read_link(&walked).ok().map(|target| {
-                let target = walked
-                    .parent()
-                    .map_or(target.clone(), |dir| dir.join(&target));
-                if rest.as_os_str().is_empty() {
-                    target
-                } else {
-                    target.join(rest)
-                }
+        }
+        let Some(rest) = after_link else {
+            // No link on the way: this is the program itself.
+            places.push(program_secret_place(
+                resolve_any(&walked),
+                home,
+                home_resolved,
+            ));
+            return;
+        };
+        if rest.as_os_str().is_empty() {
+            places.push(program_secret_place(
+                resolve_any(&walked),
+                home,
+                home_resolved,
+            ));
+        } else {
+            let label = spelt_from_home(&walked, home, home_resolved);
+            places.push(SecretPlace {
+                writes_only: true,
+                ..build_secret_place(label, walked.clone(), resolve_any(&walked))
             });
-            break;
         }
-        match leads_to {
-            Some(target) => spelt = target,
-            None => {
-                places.push(program_secret_place(
-                    resolve_any(&walked),
-                    home,
-                    home_resolved,
-                ));
-                return;
-            }
-        }
+        // A link that cannot be read is kept as it is, and the walk ends there.
+        let Ok(target) = read_link(&walked) else {
+            return;
+        };
+        let target = walked
+            .parent()
+            .map_or(target.clone(), |dir| dir.join(&target));
+        spelt = if rest.as_os_str().is_empty() {
+            target
+        } else {
+            target.join(rest)
+        };
     }
 }
 
@@ -4549,6 +4551,37 @@ role = "wide"
                 .is_err()
         );
         assert!(wide.check_path("~/opt/notes.txt", Access::Write).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cannot_be_read_is_kept_alone() {
+        // The walk stops at a link it cannot read, without taking the directory holding the link
+        // (here all of `~/tools`) in its stead.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(dir.path()).unwrap().join("home");
+        let real = home.join("dotfiles").join("bin");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("legion"), "program").unwrap();
+        let tools = home.join("tools");
+        link(&real, &tools.join("bin"));
+        link(
+            &real.join("legion"),
+            &home.join(".local").join("bin").join("legion"),
+        );
+        let unreadable = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        for (program, kept) in [
+            (tools.join("bin").join("legion"), tools.join("bin")),
+            (
+                home.join(".local").join("bin").join("legion"),
+                home.join(".local").join("bin"),
+            ),
+        ] {
+            let mut places = Vec::new();
+            push_program_secrets(&mut places, &program, Some(&home), None, unreadable);
+            let raw: Vec<_> = places.iter().map(|place| place.raw_path.clone()).collect();
+            assert_eq!(raw, [kept], "{}", program.display());
+        }
     }
 
     #[test]
