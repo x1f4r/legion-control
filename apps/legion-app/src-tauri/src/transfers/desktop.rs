@@ -563,7 +563,16 @@ fn open_in_place_macos(path: &Path) -> Result<(), AppError> {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn open_in_place_linux(path: &Path) -> Result<(), AppError> {
-    let env = crate::child_env::build_sanitized_unix_env(std::env::vars_os(), None);
+    open_in_place_linux_with_env(path, std::env::vars_os())
+}
+
+/// [`open_in_place_linux`] with the app's environment passed in, so tests can poison it.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn open_in_place_linux_with_env<I>(path: &Path, raw_env: I) -> Result<(), AppError>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let env = crate::child_env::build_sanitized_unix_env(raw_env, None);
     let Some((launcher, cmd)) = linux_launcher(path, &env) else {
         return Err(AppError::new(
             ErrorCode::Unsupported,
@@ -601,7 +610,7 @@ fn open_in_place_linux(path: &Path) -> Result<(), AppError> {
 
 /// The first desktop launcher the `open` crate knows (`xdg-open`, `gio open`, `gnome-open`,
 /// `kde-open`, `wslview`) that exists on the sanitized `PATH`, as a command with the sanitized
-/// environment and the `C` locale.
+/// environment. The user's locale is kept: the app or file manager it starts inherits it.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn linux_launcher(
     path: &Path,
@@ -647,7 +656,11 @@ fn query_stdout(
     use std::process::Stdio;
 
     let mut cmd = sanitized_command(program, env);
-    cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    // Only this query runs in the C locale, so its output reads the same everywhere.
+    cmd.args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("legion-xdg-mime".to_owned())
@@ -663,14 +676,13 @@ fn query_stdout(
 }
 
 /// A command for `program` that inherits nothing from the app's own environment but the
-/// sanitized session variables, the sanitized `PATH`, and `LC_ALL=C` for locale-independent output.
+/// sanitized session variables (the user's `LANG` and `LC_*` among them) and the sanitized `PATH`.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn sanitized_command(program: &Path, env: &crate::child_env::SanitizedUnixEnv) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear()
         .envs(&env.session_vars)
-        .env("PATH", &env.relaunch_path)
-        .env("LC_ALL", "C");
+        .env("PATH", &env.relaunch_path);
     cmd
 }
 
@@ -1057,6 +1069,120 @@ mod tests {
             file_uri(Path::new("/home/me/-dash_~x.md")),
             "file:///home/me/-dash_~x.md"
         );
+    }
+
+    /// A folder for fake launchers next to the test binary: the sanitizer drops `PATH` entries
+    /// under the temporary folders, exactly as it should for an AppImage's own mount.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn scratch_outside_tmp() -> tempfile::TempDir {
+        let exe = std::env::current_exe().unwrap();
+        let base = exe.parent().unwrap();
+        assert!(
+            !base.starts_with("/tmp") && !base.starts_with(std::env::temp_dir()),
+            "the test binary must not live under a temporary folder: {}",
+            base.display()
+        );
+        tempfile::Builder::new()
+            .prefix("legion-launcher-test-")
+            .tempdir_in(base)
+            .unwrap()
+    }
+
+    /// Writes an executable shell script.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The review found that dropping the sanitizing survived every Rust test. A fake `xdg-open`
+    /// records what it gets from an app started with an AppImage's variables and a locale the
+    /// test process itself never has.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_launcher_gets_a_clean_environment_with_the_users_locale() {
+        let root = scratch_outside_tmp();
+        let dir = root.path();
+        let fake = dir.join("bin");
+        let appdir = dir.join("appdir");
+        let record = dir.join("record");
+        for d in [
+            &fake,
+            &appdir.join("usr/bin"),
+            &appdir.join("usr/lib"),
+            &record,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let record_s = record.display();
+        write_script(
+            &fake.join("xdg-open"),
+            &format!(
+                "/usr/bin/env > '{record_s}/open-env'\nprintf '%s\\n' \"$@\" > '{record_s}/open-argv'\nread code < '{record_s}/exit-code'\nexit \"$code\"\n"
+            ),
+        );
+        write_script(
+            &fake.join("xdg-mime"),
+            &format!(
+                "/usr/bin/env > '{record_s}/mime-env'\ncase \"$1 $2\" in\n  \"query filetype\") echo text/plain ;;\n  \"query default\") ;;\n  *) exit 1 ;;\nesac\n"
+            ),
+        );
+        let file = dir.join("Notes, draft 1.txt");
+        fs::write(&file, "hello").unwrap();
+        let appdir_s = appdir.display().to_string();
+        let raw_env = || {
+            [
+                ("PATH", format!("{appdir_s}/usr/bin:{}", fake.display())),
+                ("APPDIR", appdir_s.clone()),
+                ("APPIMAGE", format!("{appdir_s}/Legion.AppImage")),
+                ("LD_LIBRARY_PATH", format!("{appdir_s}/usr/lib")),
+                ("LD_PRELOAD", format!("{appdir_s}/usr/lib/libhook.so")),
+                ("XDG_DATA_DIRS", format!("{appdir_s}/usr/share:/usr/share")),
+                ("LANG", "eo.UTF-8".to_owned()),
+                ("LC_TIME", "eo.UTF-8".to_owned()),
+                ("HOME", "/home/me".to_owned()),
+            ]
+            .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)))
+        };
+        let read = |name: &str| fs::read_to_string(record.join(name)).unwrap_or_default();
+
+        fs::write(record.join("exit-code"), "0").unwrap();
+        open_in_place_linux_with_env(&file, raw_env()).unwrap();
+        assert_eq!(read("open-argv"), format!("{}\n", file.display()));
+        let env = read("open-env");
+        let leaked: Vec<&str> = env
+            .lines()
+            .filter(|l| {
+                l.contains(&appdir_s)
+                    || ["APPDIR=", "APPIMAGE=", "LD_LIBRARY_PATH=", "LD_PRELOAD="]
+                        .iter()
+                        .any(|k| l.starts_with(k))
+            })
+            .collect();
+        assert!(leaked.is_empty(), "the launcher inherited {leaked:?}");
+        let lines: Vec<&str> = env.lines().collect();
+        assert!(lines.contains(&"LANG=eo.UTF-8"), "{env}");
+        assert!(lines.contains(&"LC_TIME=eo.UTF-8"), "{env}");
+        assert!(
+            !env.lines().any(|l| l.starts_with("LC_ALL=")),
+            "the launched app keeps the user's locale: {env}"
+        );
+        assert!(
+            read("mime-env").is_empty(),
+            "a clean open asks xdg-mime nothing"
+        );
+
+        // A failed launch with no app for the type: only the xdg-mime query runs in the C locale.
+        fs::write(record.join("exit-code"), "4").unwrap();
+        let err = open_in_place_linux_with_env(&file, raw_env()).unwrap_err();
+        assert_eq!(err.details.unwrap()["reason"], "no_handler");
+        assert!(read("mime-env").lines().any(|l| l == "LC_ALL=C"));
+
+        // Any other failure is not taken for a missing app.
+        fs::write(record.join("exit-code"), "1").unwrap();
+        let err = open_in_place_linux_with_env(&file, raw_env()).unwrap_err();
+        assert_eq!(err.details.unwrap()["reason"], "launch_failed");
     }
 
     #[cfg(unix)]
