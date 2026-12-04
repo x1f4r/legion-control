@@ -28,8 +28,8 @@ use crate::backend::{
 use crate::commands::default_device_name;
 use crate::store::{AppStore, AppStoreData, StoredNodeMeta};
 
-/// Internal node key used for the implicit desktop local pipe (`legion rpc`).
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Internal node key used for the implicit desktop local pipe (`legion rpc`). Kept on every
+/// platform: the mobile apps refuse to pair or learn a machine under this name too.
 const LOCAL_NODE_ID: &str = crate::backend::LOCAL_PIPE_NODE;
 
 /// How long an observed answering relay stays preferred for door-level discovery reads.
