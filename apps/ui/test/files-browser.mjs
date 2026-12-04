@@ -1304,6 +1304,17 @@ browserTest(
       await viewer.getByRole('button', { name: 'Cancel' }).click();
       assert.deepEqual(await openCalls(), []);
 
+      tracker.setStep('Activity: show a finished download in its folder');
+      await page.goto(`${server.url}/?mock#/activity`, { waitUntil: 'domcontentloaded' });
+      const doneRow = '.swipe-row:has-text("Tickets.pdf")';
+      await page.locator(doneRow).waitFor();
+      await dispatchSwipe(page, doneRow, { startX: 600, startY: 10, endX: 400, endY: 12 });
+      await page.locator(`${doneRow} .swipe-action`, { hasText: 'Show in folder' }).click();
+      assert.deepEqual(
+        await page.evaluate(() => window.__LEGION_MOCK_SHOW_IN_FOLDER_CALLS__ || []),
+        [{ id: 'dt-done-1' }],
+      );
+
       await ctx.close();
       assert.deepEqual(pageErrors, [], `Uncaught page errors (local open): ${pageErrors.join('\n')}`);
       assert.deepEqual(consoleErrors, [], `Console/CSP errors (local open): ${consoleErrors.join('\n')}`);

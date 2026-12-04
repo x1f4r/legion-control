@@ -1377,6 +1377,7 @@ export function createMockFilesState({
       finished: isoAgo(3596),
       hash: 'blake3:88f12c09aa7b34e2c51d0e899a441f2c',
       canOpen: true,
+      canShowInFolder: true,
     },
     {
       id: 'dt-failed-1',
@@ -2606,6 +2607,15 @@ export function createMockFilesState({
             throw localOpenError('not_found', target);
           }
           recordMockCall('__LEGION_MOCK_REVEAL_CALLS__', { machine: target, path: norm });
+          return { ok: true };
+        },
+
+        async showTransferInFolder(id) {
+          const item = deviceTransfers.find((t) => t.id === id);
+          if (!item || item.state !== 'done') {
+            throw { code: 'invalid_state', message: 'This download is not finished yet.', hint: null, machine: null };
+          }
+          recordMockCall('__LEGION_MOCK_SHOW_IN_FOLDER_CALLS__', { id });
           return { ok: true };
         },
 
