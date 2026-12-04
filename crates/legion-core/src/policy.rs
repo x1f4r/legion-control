@@ -4277,7 +4277,12 @@ allow = ["effect:read", "effect:write", "effect:destroy"]
 role = "wide"
 "#,
         );
-        for recorded in [bin.join("legion"), bin.join("legion (deleted)")] {
+        let recorded = [
+            Some(bin.join("legion")),
+            // Only Linux names a running program that was replaced `legion (deleted)`.
+            cfg!(unix).then(|| bin.join("legion (deleted)")),
+        ];
+        for recorded in recorded.into_iter().flatten() {
             let paths = under(dir.path()).with_program(&recorded);
             assert_eq!(paths.program(), Some(bin.join("legion")));
             let wide = policy.grant("wide", &paths);
