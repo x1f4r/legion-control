@@ -71,6 +71,8 @@ enum RatchetAt {
     FirstRequest,
     /// At the first `get` past offset 0: a reopen or a continuation chunk.
     LaterWindow,
+    /// Once an upload's bytes are in, just before confirming it.
+    BeforeConfirming,
 }
 
 /// The shared state of one mock fleet.
@@ -284,7 +286,7 @@ async fn serve_relay_channel(
         let ratchet_now = match script.ratchet {
             Some(RatchetAt::FirstRequest) => true,
             Some(RatchetAt::LaterWindow) => offset > 0,
-            None => false,
+            Some(RatchetAt::BeforeConfirming) | None => false,
         } && !fleet.ratcheted.swap(true, Ordering::SeqCst);
         if ratchet_now {
             fleet.ratchet("pi");
@@ -303,6 +305,11 @@ async fn serve_relay_channel(
             let mut body = vec![0u8; usize::try_from(size).unwrap()];
             if reader.read_exact(&mut body).await.is_err() {
                 return;
+            }
+            if script.ratchet == Some(RatchetAt::BeforeConfirming)
+                && !fleet.ratcheted.swap(true, Ordering::SeqCst)
+            {
+                fleet.ratchet("pi");
             }
             let done = json!({ "ok": true, "size": size, "hash": hash });
             let _ = write_line(&mut server_w, &done).await;
@@ -990,6 +997,23 @@ async fn site_8_an_upload_confirmation_given_after_the_ratchet_engaged_is_droppe
     let mut put = link.open_put("pi", upload()).await.unwrap();
     put.write_all(b"data").await.unwrap();
     fleet.ratchet("pi");
+    let err = put.finish().await.unwrap_err();
+    assert_dropped(&err, "pi");
+    link.close().await;
+}
+
+#[tokio::test]
+async fn site_8_an_upload_confirmed_after_the_ratchet_engaged_while_finishing_is_dropped() {
+    let (link, _fleet) = Setup {
+        streams: RelayStreams {
+            ratchet: Some(RatchetAt::BeforeConfirming),
+            ..RelayStreams::default()
+        },
+        ..Setup::default()
+    }
+    .build();
+    let mut put = link.open_put("pi", upload()).await.unwrap();
+    put.write_all(b"data").await.unwrap();
     let err = put.finish().await.unwrap_err();
     assert_dropped(&err, "pi");
     link.close().await;
