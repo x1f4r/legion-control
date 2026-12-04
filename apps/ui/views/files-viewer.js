@@ -5,7 +5,12 @@
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { isSealRefusal, plainErrorMessage, sealRefusalFileCard } from '../lib/errors.js';
+import {
+  isNoHandler,
+  isSealRefusal,
+  plainErrorMessage,
+  sealRefusalFileCard,
+} from '../lib/errors.js';
 import {
   baseFileName,
   canOpenExternally,
@@ -801,6 +806,7 @@ export function FilesViewer({
               message: err.message,
               hint: err.hint || null,
               reason: err.reason || err.details?.reason || null,
+              details: err.details || null,
             }
           : {
               code: 'failed',
@@ -849,6 +855,7 @@ export function FilesViewer({
             code: err?.code || 'failed',
             message: err?.message || "Couldn't resume getting this file ready.",
             hint: err?.hint || null,
+            details: err?.details || null,
           },
         }));
       }
@@ -2178,14 +2185,14 @@ export function FilesViewer({
       const sealCard = isSealRefusal(err)
         ? sealRefusalFileCard(err, { machine, technical, deviceNoun })
         : null;
-      const isNoHandler = !sealCard && (err.reason === 'no_handler' || err.code === 'unsupported');
+      const noHandler = !sealCard && isNoHandler(err);
       const isDenied = err.code === 'denied';
       const errHeading = sealCard
         ? sealCard.heading
-        : isNoHandler
+        : noHandler
           ? `No app on this ${deviceNoun} can open this file`
           : "Couldn't open in another app";
-      const defaultErrBody = isNoHandler
+      const defaultErrBody = noHandler
         ? `No app on this ${deviceNoun} handles this file type.`
         : 'Try again, or download the file instead.';
       const errBody = sealCard
@@ -2197,7 +2204,7 @@ export function FilesViewer({
             .join(' · ')
         : '';
       const showDownload = Boolean(caps?.hasDownload);
-      const showTryAgain = allowExternalOpen && !isNoHandler && !isDenied;
+      const showTryAgain = allowExternalOpen && !noHandler && !isDenied;
       return html`
         <div class="said">
           <div class="viewer-said-icon" aria-hidden="true">
@@ -2642,12 +2649,12 @@ export function FilesViewer({
       const sealCard = isSealRefusal(err)
         ? sealRefusalFileCard(err, { machine, technical, deviceNoun })
         : null;
-      const isNoHandler = !sealCard && (err.reason === 'no_handler' || err.code === 'unsupported');
+      const noHandler = !sealCard && isNoHandler(err);
       const errMsg = sealCard
         ? sealCard.body
         : plainErrorMessage(
             err,
-            isNoHandler
+            noHandler
               ? `No app on this ${deviceNoun} can open this file type.`
               : "Couldn't open this file in another app.",
             { technical, deviceNoun },
@@ -2669,7 +2676,7 @@ export function FilesViewer({
                 ? html`
                     <button
                       type="button"
-                      class=${isNoHandler ? 'btn small primary' : 'btn small'}
+                      class=${noHandler ? 'btn small primary' : 'btn small'}
                       onClick=${handleDownloadClick}
                     >
                       Download

@@ -3,6 +3,8 @@ import test from 'node:test';
 import { createAppLink } from '../../link/app.js';
 import {
   formatErrorForDisplay,
+  isNoHandler,
+  isRouteError,
   isSealRefusal,
   marksContentUnsupported,
   plainErrorMessage,
@@ -183,4 +185,71 @@ test('an unsupported answer naming another machine marks only the machine asked'
       assert.equal(link.supportsContentFor('laptop'), true);
     },
   );
+});
+
+// A relay that failed before anything for studio was sent to it: its own word about one route.
+const RELAY_PROTOCOL_MISMATCH = {
+  code: 'unsupported',
+  message: 'tower speaks stream protocol 99, and this client speaks stream protocol 1.',
+  machine: 'tower',
+  details: { sent: false, relay: 'tower', remote_protocol: 99, local_protocol: 1 },
+};
+
+test('an unsupported answer about a route never marks the machine unable to serve content', async () => {
+  for (const err of [
+    RELAY_PROTOCOL_MISMATCH,
+    { code: 'unsupported', details: { relay: 'tower' } },
+    { code: 'unsupported', details: { sent: false } },
+    { code: 'unsupported', details: { reason: 'target_too_old', relay: 'tower' } },
+  ]) {
+    assert.equal(isRouteError(err), true, JSON.stringify(err));
+    assert.equal(marksContentUnsupported(err), false, JSON.stringify(err));
+  }
+  await withMockTauri(
+    async (cmd) => {
+      if (cmd === 'content_url') throw RELAY_PROTOCOL_MISMATCH;
+      throw new Error(`unexpected command ${cmd}`);
+    },
+    async () => {
+      const link = createAppLink();
+      await assert.rejects(() => link.contentUrl({ machine: 'studio', path: '/home/me/a.jpg' }));
+      assert.equal(link.supportsContentFor('studio'), true);
+      assert.equal(link.supportsContentFor('tower'), true);
+    },
+  );
+});
+
+test('opening in another app shows a seal refusal as one, never as a missing app', () => {
+  // The shape a failed external open has once the app keeps the error's details.
+  const opened = {
+    code: 'unsupported',
+    message: RELAY_TOO_OLD.message,
+    hint: RELAY_TOO_OLD.hint,
+    reason: 'seal_required',
+    details: RELAY_TOO_OLD.details,
+  };
+  assert.equal(isSealRefusal(opened), true);
+  assert.notEqual(sealRefusalFileCard(opened, { machine: 'studio' }), null);
+  assert.equal(isNoHandler(opened), false);
+
+  // An older record without details is not trusted as a refusal, yet never blames the apps either.
+  const flattened = { code: 'unsupported', message: 'Refused.', reason: 'seal_required' };
+  assert.equal(isSealRefusal(flattened), false);
+  assert.equal(isNoHandler(flattened), false);
+});
+
+test('a relay that is too old, or any relay failure, never reads as a missing app', () => {
+  for (const err of [
+    { code: 'unsupported', details: { reason: 'relay_too_old', relay: 'tower' } },
+    { code: 'unsupported', reason: 'relay_too_old' },
+    { code: 'unsupported', details: { reason: 'target_too_old' } },
+    RELAY_PROTOCOL_MISMATCH,
+    GATE_REFUSAL,
+  ]) {
+    assert.equal(isNoHandler(err), false, JSON.stringify(err));
+  }
+  assert.equal(isNoHandler({ code: 'unsupported', reason: 'no_handler' }), true);
+  assert.equal(isNoHandler({ code: 'unsupported', details: { reason: 'no_handler' } }), true);
+  assert.equal(isNoHandler({ code: 'unsupported', message: 'No app.' }), true);
+  assert.equal(isNoHandler({ code: 'failed', message: 'Copy failed.' }), false);
 });

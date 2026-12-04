@@ -99,15 +99,44 @@ export function isSealRefusal(error) {
   );
 }
 
+/** Reasons that describe the route to a machine, never the machine or this device. */
+const ROUTE_REASONS = new Set(['relay_too_old', 'target_too_old', 'seal_required']);
+
+/**
+ * Whether `error` is about the route to a machine rather than the machine itself or this device:
+ * a sealed-session refusal, a route reason (a relay or target too old to seal), an error that names
+ * a relay (`details.relay`), or one that failed before anything was sent (`details.sent: false`).
+ * Such an error says nothing about what the machine serves or what this device can open.
+ */
+export function isRouteError(error) {
+  const details = error?.details;
+  return (
+    isSealRefusal(error) ||
+    ROUTE_REASONS.has(details?.reason ?? error?.reason) ||
+    Boolean(details?.relay) ||
+    details?.sent === false
+  );
+}
+
 /**
  * Whether a failed content request says the machine itself cannot serve content, so the UI may
- * stop offering previews from it. A file too large to show inline, a relay that is too old, and a
- * sealed-session refusal all say something about one file or one route, never the machine.
+ * stop offering previews from it. A file too large to show inline says something about one file,
+ * and a route error (see `isRouteError`) about one route, never the machine.
  */
 export function marksContentUnsupported(error) {
   if (String(error?.code || '').toLowerCase() !== 'unsupported') return false;
-  const reason = error?.details?.reason;
-  return reason !== 'too_large_for_inline' && reason !== 'relay_too_old' && !isSealRefusal(error);
+  return error?.details?.reason !== 'too_large_for_inline' && !isRouteError(error);
+}
+
+/**
+ * Whether opening a file in another app failed because no app on this device handles it: the
+ * device says so (`no_handler`), or the open was `unsupported` for a reason that is not about the
+ * route. A sealed-session refusal or a relay's failure never reads as a missing app.
+ */
+export function isNoHandler(error) {
+  const reason = error?.reason ?? error?.details?.reason;
+  if (reason === 'no_handler') return true;
+  return String(error?.code || '').toLowerCase() === 'unsupported' && !isRouteError(error);
 }
 
 /**
