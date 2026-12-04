@@ -294,6 +294,10 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
 
 export function Sheet({ title, onClose, children }) {
   const sheetRef = useRef(null);
+  // The latest onClose, so a parent that re-renders (a screen refreshing underneath) never moves
+  // focus back to the sheet.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const prev = document.activeElement;
@@ -303,7 +307,7 @@ export function Sheet({ title, onClose, children }) {
     const onKey = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -313,10 +317,10 @@ export function Sheet({ title, onClose, children }) {
         prev.focus();
       }
     };
-  }, [onClose]);
+  }, []);
 
   function onScrimClick(e) {
-    if (e.target === e.currentTarget) onClose();
+    if (e.target === e.currentTarget) onCloseRef.current();
   }
 
   return html`
