@@ -6,7 +6,9 @@ import {
   formatErrorForDisplay,
   isNoHandler,
   isRouteError,
+  isLocal,
   isSealRefusal,
+  keepLocalMark,
   markLocal,
   marksContentUnsupported,
   plainErrorMessage,
@@ -278,7 +280,10 @@ test('a relay that is too old, or any relay failure, never reads as a missing ap
   assert.equal(isNoHandler({ code: 'failed', message: 'Copy failed.' }), false);
 });
 
-/** Runs `run` with `fetch` answering every request with `answer(url, init)`. */
+/**
+ * Runs `run` with `fetch` answering every request with `answer(url, init)`: a JSON `body`, or,
+ * given `events` (`[event, data]` pairs), a `text/event-stream` of them.
+ */
 async function withMockServer(answer, run) {
   const prev = {
     fetch: globalThis.fetch,
@@ -288,7 +293,28 @@ async function withMockServer(answer, run) {
   globalThis.localStorage = { getItem: () => 'test-token', setItem() {}, removeItem() {} };
   globalThis.window = { location: { origin: 'http://127.0.0.1:4433' } };
   globalThis.fetch = async (url, init) => {
-    const { status, body } = answer(url, init);
+    const { status, body, events } = answer(url, init);
+    if (events) {
+      const text = events
+        .map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+        .join('');
+      let read = false;
+      return {
+        ok: status < 400,
+        status,
+        headers: new Headers({ 'content-type': 'text/event-stream' }),
+        body: {
+          getReader: () => ({
+            async read() {
+              if (read) return { done: true, value: undefined };
+              read = true;
+              return { done: false, value: new TextEncoder().encode(text) };
+            },
+            async cancel() {},
+          }),
+        },
+      };
+    }
     return {
       ok: status < 400,
       status,
@@ -378,6 +404,53 @@ test('nothing a server answers over HTTP passes for this device seal refusal', a
       );
     },
   );
+});
+
+test('nothing a server streams passes for this device seal refusal', async () => {
+  const fanOut = {
+    results: { tower: { ok: { stdout: 'tower' } }, studio: { error: FORGED_REFUSAL } },
+  };
+  for (const [event, data, label] of [
+    ['result', fanOut, 'streamed fan-out'],
+    ['error', { results: { studio: { error: FORGED_REFUSAL } } }, 'streamed failed fan-out'],
+  ]) {
+    await withMockServer(
+      () => ({ status: 200, events: [['event', { line: 'working' }], [event, data]] }),
+      async () => {
+        const link = createHttpLink({ retryDelayMs: 0 });
+        const seen = [];
+        const onEvent = (e) => seen.push(e);
+        const answer = await link.call('exec.run', { argv: ['id'] }, { on: 'all', onEvent });
+        assert.deepEqual(seen, [{ line: 'working' }], label);
+        assertNoRefusalClaim(answer.results.studio.error, label);
+        assert.equal(isLocal(answer.results.studio.error), false, label);
+        assert.equal(answer.results.studio.error.details.relay, 'tower', label);
+      },
+    );
+  }
+  await withMockServer(
+    () => ({ status: 200, events: [['error', FORGED_REFUSAL]] }),
+    async () => {
+      const link = createHttpLink({ retryDelayMs: 0 });
+      await assert.rejects(
+        () => link.call('exec.run', {}, { on: 'studio', onEvent: () => {} }),
+        (err) => {
+          assertNoRefusalClaim(err, 'streamed error');
+          return true;
+        },
+      );
+    },
+  );
+});
+
+test('a copy of an error keeps this device mark only when the error has it', () => {
+  const copy = (error) =>
+    keepLocalMark(error, { code: error.code, message: error.message, details: error.details });
+  assert.equal(isSealRefusal(copy(own(RELAY_TOO_OLD))), true);
+  assert.equal(isLocal(copy(own(RELAY_TOO_OLD))), true);
+  // The same words without the mark, `local: true` included, stay someone else's.
+  assert.equal(isLocal(copy({ ...RELAY_TOO_OLD })), false);
+  assert.equal(isSealRefusal(copy({ ...RELAY_TOO_OLD })), false);
 });
 
 test('an error the app link reads twice keeps this device mark', async () => {
