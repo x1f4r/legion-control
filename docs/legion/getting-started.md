@@ -270,7 +270,8 @@ user lingering is enabled on Linux (so background jobs survive logout), policy r
 `exec` unexpectedly, and every machine in `fleet.toml` answers. Pass `only=health` for local health
 checks only without contacting any other machine (or `legion meta.doctor only=health --on all` for
 a fleet-wide check-up in one call), `only=setup` for setup notes only, or `quick=true` to skip
-pinging remote machines.
+pinging remote machines. See [Check-up (`meta.doctor`)](machines.md#check-up-metadoctor) for the
+full result format, check ids, structured `data` shapes, and `fix` kinds.
 
 ## Where files live
 
