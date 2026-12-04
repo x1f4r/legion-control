@@ -2356,17 +2356,39 @@ mod tests {
             max_time_per_favorite: Duration::from_millis(100),
             max_time_per_pass: Duration::from_secs(2),
         };
-        let _ = refresh_blocking_with_budget(&paths, "tower", tight);
-        let sc = load_sidecar(&paths);
+        // Slow runners (Windows lookups take ~150 ms) may not reach every entry in one pass, so
+        // run passes until both are settled. The unrelated trashed file must never count as the
+        // favourite's in any pass.
+        let mut sc = IdentitySidecar::default();
+        let mut first_report_gone: Option<String> = None;
+        for _ in 0..20 {
+            let _ = refresh_blocking_with_budget(&paths, "tower", tight);
+            sc = load_sidecar(&paths);
+            let other_gone = sc.entries.get(&other_id).and_then(|e| e.gone.clone());
+            assert_ne!(
+                other_gone.as_deref(),
+                Some("bin"),
+                "unrelated same-name file in trash must never be reported as gone=\"bin\""
+            );
+            let report_gone = sc.entries.get(&report_id).and_then(|e| e.gone.clone());
+            if first_report_gone.is_none() {
+                first_report_gone.clone_from(&report_gone);
+            }
+            if report_gone.as_deref() == Some("bin") && other_gone.as_deref() == Some("missing") {
+                break;
+            }
+        }
+        // The first verdict must already be `bin`: without the direct check, the budget-hit
+        // pass marks it missing first and only a later full scan finds the bin.
         assert_eq!(
-            sc.entries.get(&report_id).and_then(|e| e.gone.as_deref()),
+            first_report_gone.as_deref(),
             Some("bin"),
             "direct bin check must report gone=\"bin\" even when parent scan hits budget"
         );
         assert_eq!(
             sc.entries.get(&other_id).and_then(|e| e.gone.as_deref()),
             Some("missing"),
-            "unrelated same-name file in trash must never be reported as gone=\"bin\""
+            "a favourite moved out of scope is missing, not binned"
         );
     }
 
