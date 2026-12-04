@@ -33,25 +33,29 @@ guessed and never zero as a stand-in.
 - `battery`: `{percent, state, on_ac, time_left_s}` with `state` one of `charging`,
   `discharging`, `full`, `unknown`. Absent on a machine without a battery.
 - `unreported`: array of `{part, reason}` naming requested metrics that could not be reported
-  (`cpu.temperature`, `gpu.load`, `gpu.memory`, `gpu.temperature`, `fans`) and why (`not_exposed`,
-  `no_sensor`, `needs_vendor_tool`, `asleep`, `not_permitted`, `busy`, `timed_out`). Never emitted
-  for sections that were not asked for or for hardware that is simply absent (such as no battery).
+  (`cpu.temperature`, `gpu.load`, `gpu.memory`, `gpu.temperature`, `fans`, `disks`) and why
+  (`not_exposed`, `no_sensor`, `needs_vendor_tool`, `asleep`, `not_permitted`, `busy`,
+  `timed_out`). Never emitted for sections that were not asked for or for hardware that is simply
+  absent (such as no battery).
 
 Where they come from: Linux reads `/sys/class/hwmon` (CPU temperature, non-CPU/non-GPU
 temperatures, and chassis fans), `/sys/class/power_supply`, and `/sys/class/drm` (including AMD
 hwmon fans via `fan1_input` or `pwm1`/`pwm1_max`, shared-memory detection for integrated AMD/Intel
-GPUs, and runtime power state so `nvidia-smi` is skipped when every NVIDIA card is suspended), and
-asks `nvidia-smi` (including card `index` and `fan.speed`) when active NVIDIA hardware is present.
-macOS reads graphics accelerators through `/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator` (512 KiB
-capture limit; `memory_shared` is set only for Apple silicon and Intel integrated GPUs) and the
-battery through `pmset -g batt`; temperatures and fans there stay absent and are reported under
-`unreported` (`not_exposed`) rather than read through private interfaces. Windows reads the battery
-through `GetSystemPowerStatus` and NVIDIA cards through `nvidia-smi`; CPU temperature and chassis
-fans are reported under `unreported` (`not_exposed`).
+GPUs, and runtime power state so both `nvidia-smi` and `nvidia-smi pmon` run only when DRM finishes
+and shows at least one active, non-suspended NVIDIA card), and asks `nvidia-smi` (including card
+`index` and `fan.speed`) when active NVIDIA hardware is present. macOS reads graphics accelerators
+through `/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator` (512 KiB capture limit; `memory_shared` is
+set only for Apple silicon and Intel integrated GPUs) and the battery through `pmset -g batt`;
+temperatures and fans there stay absent and are reported under `unreported` (`not_exposed`) rather
+than read through private interfaces. Windows reads the battery through `GetSystemPowerStatus` and
+NVIDIA cards through `nvidia-smi`; CPU temperature and chassis fans are reported under `unreported`
+(`not_exposed`).
 
 Each source is a separate probe with its own one-second limit and single-flight guard (`ProbeSlot`),
 including disk listing (which falls back to local-only mounts on Linux if a FUSE or network mount
-does not answer in time). A probe that fails or is slow leaves its fields out (reporting `busy`
+does not answer in time). If a command child survives termination after a timeout (for example in
+kernel `D` state), its slot stays marked `timed_out` until the child exits so later polls do not
+pile up stuck processes. A probe that fails or is slow leaves its fields out (reporting `busy`
 when another call is already in flight or `timed_out` when it exceeds its limit); it never fails
 the call and never delays it past that limit. Probes run side by side, so `sys.info` stays as fast
 as its slowest single probe.
@@ -197,7 +201,7 @@ Top-level fields:
 | --- | --- | --- |
 | `config.dir`, `state.dir` | always | absent |
 | `config.<stem>`, `config.tools`, `config.tools.<stem>` | always (per registered config doc and `tools.d` source) | absent |
-| `disk` | always | `{disks: [{mount, total, available, level, holds_state}], timed_out?: true}` (`level` is `"ok"`, `"low"`, or `"full"`; read-only media and boot mounts are skipped unless holding the state directory; full state disk sets `ok: false`, other low/full disks or timed-out mount enumeration set `warning: true`) |
+| `disk` | always | `{disks: [{mount, total, available, level, holds_state}], timed_out?: true, busy?: true}` (`level` is `"ok"`, `"low"`, or `"full"`; read-only media and boot mounts are skipped unless holding the state directory; full state disk sets `ok: false`, other low/full disks, empty mount reads, or busy/timed-out mount enumeration set `warning: true`) |
 | `update` | always | `{development?: true, command?: string, newest?: {version, build, sequence, channel, published_at}}` (local-only check against verified signed sets in `<state_dir>/updates`; never touches the network) |
 | `clock` | always | `{synced: bool}` on Linux (via `adjtimex(2)` `maxerror < 16 s`, matching `timedatectl`); `{}` on macOS and Windows |
 | `serve` | Linux when `legion-serve.service` is installed | `{unit, enabled, active, state}` (`activating`/`reloading` is a warning without a fix; enabled and stopped/failed sets `ok: false` with fix `start_serve`; running with lingering disabled sets `warning: true`) |
