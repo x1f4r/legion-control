@@ -1,157 +1,395 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { createAttentionTracker } from '../attention.js';
 import {
-  buildOverviewMeters,
+  ATTENTION_LIVE_MS,
+  ATTENTION_PAUSE_MS,
+  FULL_TICK_EVERY,
+  TICK_PARTS,
+  TRACE_POINTS,
+  TRACE_WINDOW_MS,
+  allDiskRows,
+  attentionItems,
+  attentionMode,
+  backoffDelay,
+  buildOverviewRows,
+  buildTraceGeometry,
   createOverviewPoller,
+  createTraceStore,
+  describeUnreported,
+  diskDisplayName,
+  formatAttentionStrip,
+  formatNotReportedLine,
   formatOverviewStateLine,
+  formatPendingPower,
+  formatStaleLine,
+  formatUsedOfTotal,
   isOverviewBusy,
+  isStorageAlmostFull,
   machineAttentionLabel,
+  mergeSysInfo,
+  nextTimedOutStreaks,
+  overviewTickPlan,
+  programProtection,
+  protectionSentence,
   selectBusyPrograms,
+  stopConfirmText,
+  storageDisks,
 } from '../machine-monitor.js';
 
+/** A clock with timeouts and intervals that only move when a test advances it. */
 function createFakeClock(startMs = 1_000_000) {
   let nowMs = startMs;
   let nextId = 1;
-  const intervals = new Map();
+  const timers = new Map();
+
+  function add(fn, ms, repeat) {
+    const id = nextId++;
+    timers.set(id, { fn, ms: Math.max(0, ms), nextAt: nowMs + Math.max(0, ms), repeat });
+    return id;
+  }
 
   return {
     now: () => nowMs,
-    setInterval(fn, ms) {
-      const id = nextId++;
-      intervals.set(id, { fn, ms, nextAt: nowMs + ms });
-      return id;
-    },
-    clearInterval(id) {
-      intervals.delete(id);
-    },
+    setTimeout: (fn, ms) => add(fn, ms, false),
+    clearTimeout: (id) => timers.delete(id),
+    setInterval: (fn, ms) => add(fn, ms, true),
+    clearInterval: (id) => timers.delete(id),
+    pending: () => timers.size,
     async advance(ms) {
       const target = nowMs + ms;
       while (true) {
+        await flush();
         let soonest = null;
-        for (const item of intervals.values()) {
+        let soonestId = null;
+        for (const [id, item] of timers) {
           if (item.nextAt <= target && (!soonest || item.nextAt < soonest.nextAt)) {
             soonest = item;
+            soonestId = id;
           }
         }
         if (!soonest) break;
         nowMs = soonest.nextAt;
-        soonest.nextAt += soonest.ms;
+        if (soonest.repeat) soonest.nextAt += soonest.ms || 1;
+        else timers.delete(soonestId);
         soonest.fn();
-        await Promise.resolve();
-        await Promise.resolve();
+        await flush();
       }
       nowMs = target;
+      await flush();
     },
   };
 }
 
-test('overview state line marks Busy only when CPU or a GPU exceeds 60 percent', () => {
+async function flush() {
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+}
+
+const TOWER = {
+  node: 'tower',
+  uptime_s: 3 * 86400,
+  os: { family: 'linux', name: 'Ubuntu', version: '26.04' },
+  cpu: { model: 'Ryzen', cores: 32, usage_pct: 34, load: [1.2, 1.1, 1.0], temperature_c: 64 },
+  memory: { total: 64e9, used: 10e9, available: 54e9 },
+  disks: [
+    { mount: '/', total: 2.8e12, available: 0.71e12 },
+    { mount: '/mnt/Photos', total: 2e12, available: 38e9 },
+    { mount: '/mnt/Backup', total: 4e12, available: 1.2e12 },
+    { mount: '/mnt/Scratch', total: 1e12, available: 0.9e12 },
+  ],
+  gpus: [
+    {
+      id: 'nvidia:0',
+      name: 'RTX 4070',
+      vendor: 'nvidia',
+      memory_total: 16e9,
+      memory_used: 0.5e9,
+      utilization_pct: 12,
+      temperature_c: 41,
+      power_w: 24,
+      fan_pct: 30,
+    },
+  ],
+  sensors: { temperatures: [], fans: [{ chip: 'nct6798', label: 'CPU fan', rpm: 1150 }] },
+};
+
+const STUDIO = {
+  node: 'studio',
+  uptime_s: 86400,
+  os: { family: 'macos', name: 'macOS', version: '26' },
+  cpu: { cores: 12, usage_pct: 12 },
+  memory: { total: 32e9, used: 22e9, available: 10e9 },
+  disks: [{ mount: '/', total: 2e12, available: 140e9 }],
+  gpus: [{ id: 'apple:0', name: 'Apple M2 Pro', vendor: 'apple', memory_shared: true, memory_used: 0.8e9, utilization_pct: 26 }],
+  unreported: [
+    { part: 'cpu.temperature', reason: 'not_exposed' },
+    { part: 'fans', reason: 'not_exposed' },
+  ],
+};
+
+function lines(sys, opts) {
+  return buildOverviewRows(sys, opts).flatMap((b) => b.lines.map((l) => ({ ...l, block: b.id })));
+}
+
+function line(sys, id, opts) {
+  return lines(sys, opts).find((l) => l.id === id);
+}
+
+// ── State line and words ──────────────────────────────────────────────────────────────────────
+
+test('state line leads with Busy above 60 percent of the processor or a graphics card', () => {
   assert.equal(isOverviewBusy({ cpu: { usage_pct: 60 }, gpus: [{ utilization_pct: 60 }] }), false);
   assert.equal(isOverviewBusy({ cpu: { usage_pct: 61 }, gpus: [] }), true);
   assert.equal(isOverviewBusy({ cpu: { usage_pct: 10 }, gpus: [{ utilization_pct: 65 }] }), true);
-  assert.equal(
-    formatOverviewStateLine({ uptime_s: 3 * 86400, cpu: { usage_pct: 72 }, gpus: [] }),
-    'On for 3 days · Busy',
+  assert.equal(formatOverviewStateLine({ uptime_s: 3 * 86400, cpu: { usage_pct: 72 } }), 'Busy · on for 3 days');
+  assert.equal(formatOverviewStateLine({ uptime_s: 3 * 86400, cpu: { usage_pct: 12 } }), 'Idle · on for 3 days');
+  assert.equal(formatStaleLine(1_000_000 - 20_000, 1_000_000), 'Not answering · last update 20 s ago');
+});
+
+// ── Rows ──────────────────────────────────────────────────────────────────────────────────────
+
+test('a desktop draws processor and graphics traces, bars for capacity, and fans', () => {
+  const all = lines(TOWER);
+  assert.deepEqual(
+    all.map((l) => [l.id, l.kind, l.label, l.value]),
+    [
+      ['cpu', 'trace', 'Processor', '34% · 64 °C'],
+      ['memory', 'bar', 'Memory', '10 of 64 GB'],
+      ['gpu:nvidia:0:load', 'trace', 'Graphics', '12% · 41 °C'],
+      ['gpu:nvidia:0:memory', 'bar', 'Graphics memory', '0.5 of 16 GB'],
+      ['disk:/', 'bar', 'Storage', '710 GB free'],
+      ['disk:/mnt/Photos', 'bar', 'Photos', '38 GB free'],
+      ['disk:/mnt/Backup', 'bar', 'Backup', '1.2 TB free'],
+      ['disk:more', 'link', '1 more disk', ''],
+      ['fans', 'plain', 'Fans', '1,150 rpm'],
+    ],
   );
-  assert.equal(
-    formatOverviewStateLine({ uptime_s: 3 * 86400, cpu: { usage_pct: 12 }, gpus: [] }),
-    'On for 3 days · Idle',
+  assert.equal(line(TOWER, 'cpu').aria, 'Processor, 34 percent, 64 degrees');
+  assert.equal(line(TOWER, 'cpu').series, 'cpu');
+  assert.equal(line(TOWER, 'disk:/mnt/Photos').amber, true);
+  assert.equal(line(TOWER, 'disk:/mnt/Photos').strip, 'Storage almost full on Photos');
+  assert.equal(line(TOWER, 'disk:more').opens, 'disks');
+});
+
+test('plain mode never shows jargon; technical details add the raw names and figures', () => {
+  const jargon = /\b(CPU|RAM|VRAM|PID|process)\b/;
+  for (const l of lines(TOWER)) {
+    assert.doesNotMatch(`${l.label} ${l.value} ${l.aria || ''}`, jargon, l.id);
+    assert.equal(l.tech ?? null, null, `${l.id} has no technical text in plain mode`);
+  }
+  const tech = lines(TOWER, { technical: true });
+  const gpu = tech.find((l) => l.id === 'gpu:nvidia:0:load');
+  assert.equal(gpu.tech, '24 W · fan 30% · RTX 4070');
+  assert.equal(tech.find((l) => l.id === 'cpu').tech, 'load 1.2 · 32 cores');
+  assert.equal(tech.find((l) => l.id === 'disk:/mnt/Photos').tech, '/mnt/Photos');
+});
+
+test('a Mac shows shared graphics memory without a bar and names what it does not report', () => {
+  const mem = line(STUDIO, 'gpu:apple:0:memory');
+  assert.equal(mem.kind, 'plain');
+  assert.equal(mem.value, '0.8 GB · shared');
+  assert.equal(line(STUDIO, 'cpu').value, '12%');
+  assert.equal(line(STUDIO, 'fans'), undefined);
+  const items = describeUnreported(STUDIO, { machine: 'studio' });
+  assert.equal(formatNotReportedLine(items, 'studio'), 'Not reported by studio: processor temperature, fan speed');
+  assert.deepEqual(
+    items.map((i) => [i.title, i.sentence]),
+    [
+      ['Processor temperature', 'macOS does not share this with apps like Legion.'],
+      ['Fan speed', 'macOS does not share this with apps like Legion.'],
+    ],
   );
 });
 
-test('meters are omitted when optional values are absent', () => {
-  assert.deepEqual(buildOverviewMeters({}), []);
-  assert.deepEqual(
-    buildOverviewMeters({
-      os: { family: 'linux' },
-      uptime_s: 300,
-      gpus: [{ name: 'Intel GPU', vendor: 'intel' }],
-      disks: [],
-    }),
-    [],
-  );
+test('bars compare used and total in one unit', () => {
+  assert.equal(formatUsedOfTotal(0.5e9, 16e9), '0.5 of 16 GB');
+  assert.equal(formatUsedOfTotal(9.1e9, 16e9), '9.1 of 16 GB');
+  assert.equal(formatUsedOfTotal(21e9, 64e9), '21 of 64 GB');
+  assert.equal(formatUsedOfTotal(40e6, 16e9), '40 MB of 16 GB');
+});
 
-  const partial = buildOverviewMeters({
-    cpu: { usage_pct: 24, cores: 4 },
-    memory: { total: 8e9, used: 2e9 },
-  });
+test('a laptop adds battery, and short memory reads as what is left', () => {
+  const laptop = {
+    cpu: { cores: 8, usage_pct: 5 },
+    memory: { total: 16e9, used: 15.5e9, available: 0.5e9 },
+    battery: { percent: 82, state: 'discharging', on_ac: false, time_left_s: 3 * 3600 + 600 },
+    disks: [
+      { mount: 'C:\\', total: 512e9, available: 100e9 },
+      { mount: 'D:\\', total: 1e12, available: 400e9 },
+    ],
+  };
+  assert.equal(line(laptop, 'battery').value, '82% · 3 h 10 min left');
+  assert.equal(line(laptop, 'battery').amber, false);
+  assert.equal(line(laptop, 'memory').value, '500 MB left');
+  assert.equal(line(laptop, 'memory').amber, true);
   assert.deepEqual(
-    partial.map((m) => m.id),
+    lines(laptop)
+      .filter((l) => l.block === 'storage')
+      .map((l) => l.label),
+    ['Storage', 'D:'],
+  );
+  const low = { ...laptop, battery: { percent: 15, state: 'discharging', on_ac: false } };
+  assert.equal(line(low, 'battery').amber, true);
+  assert.equal(machineAttentionLabel(low), 'Battery low');
+  assert.equal(machineAttentionLabel({ battery: { percent: 10, state: 'charging', on_ac: true } }), null);
+});
+
+test('two cards are labelled by name, and a card with no figures is not drawn', () => {
+  const sys = {
+    cpu: { cores: 16, usage_pct: 80 },
+    gpus: [
+      { id: 'nvidia:0', name: 'RTX 4070', memory_total: 12e9, memory_used: 1e9, utilization_pct: 70 },
+      { id: 'drm:card1', name: 'Radeon 780M', memory_shared: true, memory_used: 0.5e9 },
+      { id: 'drm:card2', name: 'Silent card' },
+    ],
+  };
+  const all = lines(sys);
+  assert.equal(all.find((l) => l.id === 'gpu:nvidia:0:load').label, 'RTX 4070');
+  assert.equal(all.find((l) => l.id === 'gpu:drm:card1:memory').label, 'Radeon 780M memory');
+  assert.ok(!all.some((l) => l.id.startsWith('gpu:drm:card2')));
+  assert.equal(formatOverviewStateLine(sys), 'Busy');
+});
+
+test('nothing is drawn for values a machine does not report', () => {
+  assert.deepEqual(buildOverviewRows({}), []);
+  assert.deepEqual(buildOverviewRows({ cpu: { cores: 4 }, gpus: [{ name: 'Intel GPU' }], disks: [] }), []);
+  assert.deepEqual(
+    lines({ cpu: { usage_pct: 24, cores: 4 }, memory: { total: 8e9, used: 2e9 } }).map((l) => l.id),
     ['cpu', 'memory'],
   );
 });
 
-test('amber thresholds fire on storage under 5% free, 85 C or more, and battery <= 15% not charging', () => {
-  // Storage: 4% free -> amber; 5% free -> not amber.
-  const lowDisk = buildOverviewMeters({
-    disks: [{ mount: '/', total: 1000e9, available: 40e9 }],
-  });
-  assert.equal(lowDisk[0].id, 'storage');
-  assert.equal(lowDisk[0].amber, true);
-  assert.equal(lowDisk[0].detail, '40 GB free');
-  assert.equal(
-    machineAttentionLabel({ disks: [{ mount: '/', total: 1000e9, available: 40e9 }] }),
-    'Storage almost full',
-  );
-
-  const okDisk = buildOverviewMeters({
-    disks: [{ mount: '/', total: 1000e9, available: 50e9 }],
-  });
-  assert.equal(okDisk[0].amber, false);
-  assert.equal(
-    machineAttentionLabel({ disks: [{ mount: '/', total: 1000e9, available: 50e9 }] }),
-    null,
-  );
-
-  // Temperature: 85 C -> amber; 84.9 C -> not amber.
-  const hot = buildOverviewMeters({
-    cpu: { temperature_c: 70 },
-    gpus: [{ name: 'RTX', temperature_c: 85 }],
-  });
-  assert.equal(hot[0].id, 'temperature');
-  assert.equal(hot[0].amber, true);
-  assert.equal(hot[0].detail, '85 °C · graphics');
-  assert.equal(
-    machineAttentionLabel({ cpu: { temperature_c: 70 }, gpus: [{ name: 'RTX', temperature_c: 85 }] }),
-    'Running hot',
-  );
+test('hot parts, full storage and short memory make amber rows and the attention strip', () => {
+  const hot = { cpu: { usage_pct: 10, temperature_c: 85 }, memory: { total: 16e9, used: 15.5e9, available: 0.4e9 } };
+  assert.equal(line(hot, 'cpu').amber, true);
+  assert.equal(line({ cpu: { usage_pct: 10, temperature_c: 84.9 } }, 'cpu').amber, false);
   assert.equal(machineAttentionLabel({ cpu: { temperature_c: 84.9 } }), null);
-
-  // Battery: <= 15% discharging -> amber; <= 15% charging -> not amber; 16% discharging -> not amber.
-  const lowBatt = buildOverviewMeters({
-    battery: { percent: 15, state: 'discharging', on_ac: false, time_left_s: 1200 },
-  });
-  assert.equal(lowBatt[0].id, 'battery');
-  assert.equal(lowBatt[0].amber, true);
-  assert.equal(
-    machineAttentionLabel({ battery: { percent: 15, state: 'discharging', on_ac: false } }),
-    'Battery low',
-  );
-  assert.equal(
-    machineAttentionLabel({ battery: { percent: 10, state: 'charging', on_ac: true } }),
-    null,
-  );
-  assert.equal(
-    machineAttentionLabel({ battery: { percent: 16, state: 'discharging', on_ac: false } }),
-    null,
-  );
+  assert.equal(machineAttentionLabel({ gpus: [{ name: 'RTX', temperature_c: 85 }] }), 'Running hot');
+  const items = attentionItems(buildOverviewRows(hot));
+  assert.equal(formatAttentionStrip(items), 'Processor running hot and 1 more');
+  assert.equal(formatAttentionStrip(attentionItems(buildOverviewRows(TOWER))), 'Storage almost full on Photos');
+  assert.equal(formatAttentionStrip([]), null);
 });
 
-test('selectBusyPrograms filters by 5% whole CPU, 5% memory, or 256 MB GPU and caps at five', () => {
-  const sys = {
-    cpu: { cores: 32 },
-    memory: { total: 64e9 },
-    gpus: [{ name: 'RTX 4070', memory_total: 16e9 }],
+// ── Storage ───────────────────────────────────────────────────────────────────────────────────
+
+test('storage is almost full under 5 percent free, or under 2 GB on a disk that is also nearly full', () => {
+  assert.equal(isStorageAlmostFull({ mount: '/', total: 100e9, available: 4.9e9 }), true);
+  assert.equal(isStorageAlmostFull({ mount: '/', total: 100e9, available: 5.1e9 }), false);
+  assert.equal(isStorageAlmostFull({ mount: '/x', total: 100e9, available: 1.9 * 1024 ** 3 }), true);
+  // A small disk with under 2 GB but a fair share free is not "almost full".
+  assert.equal(isStorageAlmostFull({ mount: '/x', total: 8e9, available: 1.9 * 1024 ** 3 }), false);
+  assert.equal(isStorageAlmostFull({ mount: '/x', total: 0, available: 0 }), false);
+});
+
+test('disks are named from the mount, the system disk first, then the fullest', () => {
+  assert.equal(diskDisplayName('/'), null);
+  assert.equal(diskDisplayName('C:\\'), null);
+  assert.equal(diskDisplayName('D:\\'), 'D:');
+  assert.equal(diskDisplayName('/Volumes/Photos'), 'Photos');
+  assert.equal(diskDisplayName('/Volumes/Backup Drive'), 'Backup Drive');
+  assert.deepEqual(
+    storageDisks(TOWER.disks).map((d) => d.mount),
+    ['/', '/mnt/Photos', '/mnt/Backup', '/mnt/Scratch'],
+  );
+  const sheet = allDiskRows(TOWER);
+  assert.equal(sheet.length, 4);
+  assert.equal(sheet[1].value, '38 GB free of 2 TB');
+  assert.equal(sheet[1].amber, true);
+  const fiveDisks = { disks: [...TOWER.disks, { mount: '/mnt/Music', total: 1e12, available: 0.5e12 }] };
+  assert.equal(line(fiveDisks, 'disk:more').label, '2 more disks');
+});
+
+// ── Not reported ──────────────────────────────────────────────────────────────────────────────
+
+test('the not-reported line keeps the node order, lists three, then counts the rest', () => {
+  const nas = {
+    gpus: [{ id: 'nvidia:0', vendor: 'nvidia', name: 'GPU' }],
+    unreported: [
+      { part: 'cpu.temperature', reason: 'no_sensor' },
+      { part: 'gpu.load', reason: 'needs_vendor_tool' },
+      { part: 'gpu.memory', reason: 'needs_vendor_tool' },
+      { part: 'gpu.temperature', reason: 'asleep' },
+      { part: 'fans', reason: 'not_permitted' },
+    ],
   };
+  const items = describeUnreported(nas, { machine: 'nas' });
+  assert.equal(
+    formatNotReportedLine(items, 'nas'),
+    'Not reported by nas: processor temperature, graphics load, graphics memory and 2 more',
+  );
+  assert.deepEqual(
+    items.map((i) => i.sentence),
+    [
+      'nas has no sensor for this that Legion can read.',
+      "Install the graphics driver's tools on nas to see this.",
+      "Install the graphics driver's tools on nas to see this.",
+      'The graphics card is asleep to save power. Legion does not wake it just to look.',
+      'The account Legion uses on nas is not allowed to read this.',
+    ],
+  );
+  assert.equal(items[1].tech, 'nvidia-smi was not found.');
+  assert.equal(formatNotReportedLine([], 'nas'), null);
+  const win = { os: { family: 'windows' }, unreported: [{ part: 'fans', reason: 'not_exposed' }] };
+  assert.equal(describeUnreported(win, { machine: 'laptop' })[0].sentence, 'Windows does not share this with apps like Legion.');
+  const gpuFan = { gpus: [{ name: 'RTX', fan_pct: 30 }], unreported: [{ part: 'fans', reason: 'no_sensor' }] };
+  assert.equal(describeUnreported(gpuFan, { machine: 'tower' })[0].words, 'mainboard fans');
+});
+
+test('a timed-out part is listed only after three ticks in a row', () => {
+  const sys = { gpus: [{ name: 'RTX' }], unreported: [{ part: 'gpu.temperature', reason: 'timed_out' }] };
+  let streaks = null;
+  const counts = [];
+  for (let i = 0; i < 3; i += 1) {
+    streaks = nextTimedOutStreaks(streaks, sys.unreported, TICK_PARTS);
+    counts.push(describeUnreported(sys, { machine: 'tower', timedOutStreaks: streaks }).length);
+  }
+  assert.deepEqual(counts, [0, 0, 1]);
+  assert.equal(describeUnreported(sys, { machine: 'tower', timedOutStreaks: streaks })[0].sentence, 'This took too long to answer.');
+  // A tick that did not ask for graphics keeps the count; one that asked and got an answer resets it.
+  assert.equal(nextTimedOutStreaks(streaks, [], ['cpu']).get('gpu.temperature'), 3);
+  assert.equal(nextTimedOutStreaks(streaks, [], ['gpus']).get('gpu.temperature'), 0);
+});
+
+// ── Merging and pending power ─────────────────────────────────────────────────────────────────
+
+test('a partial reply replaces only the sections it was asked for', () => {
+  const tick = { node: 'tower', uptime_s: 3 * 86400 + 5, cpu: { cores: 32, usage_pct: 90 }, memory: TOWER.memory };
+  const merged = mergeSysInfo(TOWER, tick, TICK_PARTS);
+  assert.equal(merged.cpu.usage_pct, 90);
+  assert.equal(merged.uptime_s, 3 * 86400 + 5);
+  assert.deepEqual(merged.disks, TOWER.disks, 'disks stay from the last full reply');
+  assert.deepEqual(merged.os, TOWER.os);
+  assert.equal(merged.gpus, undefined, 'an asked section the reply left out is cleared');
+  assert.equal(merged.sensors, undefined);
+  const full = mergeSysInfo(TOWER, { node: 'tower', cpu: { usage_pct: 1 } }, null);
+  assert.equal(full.disks, undefined, 'a full reply replaces everything');
+});
+
+test('a pending restart reads as words with the time left', () => {
+  const since = new Date(1_000_000).toISOString();
+  assert.equal(
+    formatPendingPower({ action: 'restart', delay_s: 120, since }, { fetchedAt: 1_000_000, nowMs: 1_010_000 }),
+    'Restarting in 2 min',
+  );
+  assert.equal(formatPendingPower({ action: 'shutdown', in_s: 30 }, { fetchedAt: 0, nowMs: 0 }), 'Shutting down in 30 s');
+  assert.equal(formatPendingPower({ action: 'sleep' }, {}), 'Going to sleep soon');
+  assert.equal(formatPendingPower({ action: 'restart', in_s: 5 }, { fetchedAt: 0, nowMs: 9_000 }), 'Restarting now');
+});
+
+// ── Programs ──────────────────────────────────────────────────────────────────────────────────
+
+test('busy programs: 5 percent of the processor, 5 percent of memory, or 256 MB of graphics memory, five at most', () => {
+  const sys = { cpu: { cores: 32 }, memory: { total: 64e9 }, gpus: [{ name: 'RTX 4070', memory_total: 16e9 }] };
   const rows = [
-    { name: 'idle-daemon', user: 'me', count: 1, cpu_pct: 50, memory: 100e6, members: [] }, // 1.56% whole CPU -> excluded
-    { name: 'rustc', user: 'me', count: 12, cpu_pct: 1984, memory: 2e9, members: [{ pid: 10, start_time: '2026-11-25T05:00:00Z' }] }, // 62% whole CPU
-    { name: 'python3', user: 'me', count: 1, cpu_pct: 20, memory: 2e9, gpu_memory: 9.1e9, members: [] }, // 9.1 GB GPU
-    { name: 'chrome', user: 'me', count: 8, cpu_pct: 32, memory: 6.4e9, members: [] }, // 10% memory
-    { name: 'p4', user: 'me', count: 1, cpu_pct: 320, memory: 1e9, members: [] }, // 10% CPU
-    { name: 'p5', user: 'me', count: 1, cpu_pct: 256, memory: 1e9, members: [] }, // 8% CPU
-    { name: 'p6', user: 'me', count: 1, cpu_pct: 192, memory: 1e9, members: [] }, // 6% CPU
+    { name: 'idle-daemon', user: 'me', count: 1, cpu_pct: 50, memory: 100e6, members: [] },
+    { name: 'rustc', user: 'me', count: 12, cpu_pct: 1984, memory: 2e9, members: [{ pid: 10, start_time: '2026-11-25T05:00:00Z' }] },
+    { name: 'python3', user: 'me', count: 1, cpu_pct: 20, memory: 2e9, gpu_memory: 9.1e9, members: [] },
+    { name: 'chrome', user: 'me', count: 8, cpu_pct: 32, memory: 6.4e9, members: [] },
+    { name: 'p4', user: 'me', count: 1, cpu_pct: 320, memory: 1e9, members: [] },
+    { name: 'p5', user: 'me', count: 1, cpu_pct: 256, memory: 1e9, members: [] },
+    { name: 'p6', user: 'me', count: 1, cpu_pct: 192, memory: 1e9, members: [] },
   ];
   const picked = selectBusyPrograms(rows, sys);
   assert.equal(picked.length, 5);
@@ -160,55 +398,247 @@ test('selectBusyPrograms filters by 5% whole CPU, 5% memory, or 256 MB GPU and c
   assert.equal(picked[1].name, 'python3');
   assert.equal(picked[1].primaryText, '9.1 GB of graphics memory');
   assert.ok(!picked.some((p) => p.name === 'idle-daemon'));
+  assert.deepEqual(
+    selectBusyPrograms(rows, sys, { order: 'reply' }).map((p) => p.name),
+    ['rustc', 'python3', 'chrome', 'p4', 'p5'],
+  );
 });
 
-test('overview poller never overlaps in-flight calls, pauses when hidden, and dims after 15 seconds', async () => {
-  const clock = createFakeClock();
-  let visible = true;
-  let calls = 0;
-  let resolveCurrent = null;
-  const staleHistory = [];
+test('stop wording counts a group, and protected programs explain why', () => {
+  assert.deepEqual(stopConfirmText({ name: 'rustc', count: 12 }, 'tower'), {
+    question: 'Stop all 12 rustc programs on tower? Anything unsaved in them is lost.',
+    button: 'Stop all 12',
+  });
+  assert.deepEqual(stopConfirmText({ name: 'python3', count: 1 }, 'tower'), {
+    question: 'Stop python3 on tower? Anything unsaved in it is lost.',
+    button: 'Stop python3',
+  });
+  assert.equal(programProtection({ protected: 'system' }), 'system');
+  assert.equal(programProtection({ self: true }), 'self');
+  assert.equal(programProtection({ protected: 'unknown' }), null);
+  assert.equal(protectionSentence('self', { machine: 'tower' }).title, 'Legion cannot stop this program.');
+  assert.equal(
+    protectionSentence('system', { machine: 'tower' }).title,
+    'tower needs this program to run, so Legion will not stop it.',
+  );
+  assert.match(protectionSentence('other_user', { machine: 'tower', user: 'root' }).title, /another account \(root\)/);
+});
 
+// ── Traces ────────────────────────────────────────────────────────────────────────────────────
+
+test('traces keep 24 points from the last two minutes for the three latest machines', () => {
+  const store = createTraceStore();
+  for (let i = 0; i < 40; i += 1) store.push('tower', 'cpu', i * 5_000, i);
+  const kept = store.get('tower', 'cpu', 39 * 5_000);
+  assert.equal(kept.length, TRACE_POINTS);
+  assert.equal(kept[kept.length - 1].v, 39);
+  assert.ok(39 * 5_000 - kept[0].t <= TRACE_WINDOW_MS);
+  // Nothing new for three minutes: everything ages out.
+  assert.equal(store.get('tower', 'cpu', 39 * 5_000 + 180_000).length, 0);
+  // Out-of-order samples are ignored.
+  store.push('tower', 'cpu', 1_000, 5);
+  store.push('tower', 'cpu', 500, 9);
+  assert.equal(store.get('tower', 'cpu').length, 1);
+
+  for (const m of ['pi', 'nas', 'laptop']) store.push(m, 'cpu', 1_000, 1);
+  assert.deepEqual(store.machines(), ['pi', 'nas', 'laptop']);
+  store.touch('pi');
+  store.push('studio', 'cpu', 1_000, 1);
+  assert.deepEqual(store.machines(), ['laptop', 'pi', 'studio']);
+});
+
+test('trace geometry puts the newest sample at the right edge and never bridges a gap', () => {
+  assert.deepEqual(buildTraceGeometry([]), { lines: [], areas: [], dotY: null, baseline: true });
+  const one = buildTraceGeometry([{ t: 0, v: 50, gapMs: 15_000 }]);
+  assert.equal(one.baseline, true);
+  assert.equal(one.dotY, 14);
+  const samples = [0, 5, 10, 15, 40, 45].map((s, i) => ({ t: s * 1000, v: i * 10, gapMs: 15_000 }));
+  const geo = buildTraceGeometry(samples);
+  assert.equal(geo.lines.length, 2, 'the 25 s gap splits the line');
+  assert.equal(geo.baseline, false);
+  assert.match(geo.lines[1], /L100,/);
+  assert.equal(geo.dotY, buildTraceGeometry([{ t: 0, v: 50 }]).dotY - (50 - 50));
+  const full = buildTraceGeometry([
+    { t: 0, v: 100 },
+    { t: 5_000, v: 0 },
+  ]);
+  assert.match(full.lines[0], /,2L100,26$/, 'y runs from 0 to 100 percent inside the inset');
+});
+
+// ── Polling ───────────────────────────────────────────────────────────────────────────────────
+
+test('the tick plan asks for moving parts every 5 s, jobs every other tick, everything every minute', () => {
+  const first = overviewTickPlan(0);
+  assert.equal(first.full, true);
+  assert.equal(first.infoParts, null);
+  assert.equal(first.power, true);
+  const second = overviewTickPlan(1);
+  assert.deepEqual(second.infoParts, TICK_PARTS);
+  assert.ok(!second.infoParts.includes('disks'));
+  assert.ok(!second.infoParts.includes('os'));
+  assert.equal(second.jobs, false);
+  assert.equal(second.power, false);
+  assert.equal(overviewTickPlan(2).jobs, true);
+  assert.equal(overviewTickPlan(FULL_TICK_EVERY).full, true);
+  assert.equal(overviewTickPlan(5, { full: true }).infoParts, null);
+});
+
+test('attention modes and backoff follow the schedule', () => {
+  assert.equal(attentionMode(10_000, 0), 'live');
+  assert.equal(attentionMode(ATTENTION_LIVE_MS, 0), 'relaxed');
+  assert.equal(attentionMode(ATTENTION_PAUSE_MS, 0), 'paused');
+  assert.deepEqual([0, 1, 2, 3, 4, 9].map(backoffDelay), [0, 5_000, 10_000, 20_000, 30_000, 30_000]);
+});
+
+function makePoller(clock, opts = {}) {
+  const state = { visible: true, calls: [], resolvers: [], stale: [], modes: [], rechecks: 0, input: clock.now() };
   const poller = createOverviewPoller({
     clock,
-    isVisible: () => visible,
-    onStaleChange: (s) => staleHistory.push(s),
-    fetchTick() {
-      calls += 1;
-      return new Promise((resolve) => {
-        resolveCurrent = resolve;
-      });
+    isVisible: () => state.visible,
+    lastInputAt: () => state.input,
+    onStaleChange: (s) => state.stale.push(s),
+    onModeChange: (m) => state.modes.push(m),
+    onRepeatedFailure: () => {
+      state.rechecks += 1;
+    },
+    fetchTick(plan) {
+      state.calls.push({ at: clock.now(), plan });
+      if (opts.answer) return opts.answer(plan, state);
+      return new Promise((resolve) => state.resolvers.push(resolve));
     },
   });
+  return { poller, state };
+}
 
+test('the poller never overlaps, goes stale after 15 s, and asks nothing while hidden', async () => {
+  const clock = createFakeClock();
+  const { poller, state } = makePoller(clock);
   poller.start({ immediate: true });
-  assert.equal(calls, 1);
+  assert.equal(state.calls.length, 1);
+  assert.equal(state.calls[0].plan.full, true);
 
-  // Advance 16 seconds while the first call is still hanging: no overlapping ticks, becomes stale.
   await clock.advance(16_000);
-  assert.equal(calls, 1, 'must never start an overlapping tick while previous call is in flight');
+  assert.equal(state.calls.length, 1, 'no second tick while the first is out');
   assert.equal(poller.getState().stale, true);
 
-  // First call finally completes -> clears stale flag.
-  resolveCurrent(true);
-  await Promise.resolve();
-  await Promise.resolve();
+  state.resolvers.shift()(true);
+  await flush();
   assert.equal(poller.getState().stale, false);
 
-  // Hide the screen: clears both poll and stale timers and makes zero calls.
-  visible = false;
-  poller.onVisibilityChange();
-  assert.equal(poller.getState().timersRunning, false, 'hidden screen must stop poll and stale timers');
-  await clock.advance(20_000);
-  assert.equal(calls, 1, 'hidden screen must ask nothing');
+  // The next tick waits for the interval since the last one started, never sooner.
+  await clock.advance(1);
+  assert.equal(state.calls.length, 2);
+  state.resolvers.shift()(true);
+  await flush();
+  await clock.advance(5_000);
+  assert.equal(state.calls.length, 3);
+  assert.equal(state.calls[2].at - state.calls[1].at, 5_000, 'five seconds from one tick to the next');
+  assert.deepEqual(state.calls[2].plan.infoParts, TICK_PARTS);
+  state.resolvers.shift()(true);
+  await flush();
 
-  // Show again -> restarts timers and fetches immediately exactly once (no burst on duplicate events).
-  visible = true;
+  state.visible = false;
   poller.onVisibilityChange();
-  poller.onVisibilityChange();
-  assert.equal(poller.getState().timersRunning, true);
-  assert.equal(calls, 2);
+  assert.equal(poller.getState().timersRunning, false);
+  assert.equal(clock.pending(), 0, 'no timer is left running while hidden');
+  await clock.advance(120_000);
+  assert.equal(state.calls.length, 3, 'a hidden screen asks nothing');
 
+  state.visible = true;
+  poller.onVisibilityChange();
+  poller.onVisibilityChange();
+  assert.equal(state.calls.length, 4, 'coming back asks once, even when told twice');
   poller.stop();
-  assert.ok(staleHistory.includes(true));
+  assert.equal(clock.pending(), 0);
+});
+
+test('the poller relaxes after three idle minutes, pauses after fifteen, and wakes on input', async () => {
+  const clock = createFakeClock();
+  const { poller, state } = makePoller(clock, { answer: () => true });
+  poller.start({ immediate: true });
+  await clock.advance(ATTENTION_LIVE_MS);
+  const liveCalls = state.calls.length;
+  assert.equal(liveCalls, 1 + ATTENTION_LIVE_MS / 5_000);
+  assert.equal(poller.getState().mode, 'relaxed');
+
+  await clock.advance(60_000);
+  assert.equal(state.calls.length - liveCalls, 2, 'one tick every 30 s while relaxed');
+  assert.equal(poller.getState().stale, false);
+
+  await clock.advance(ATTENTION_PAUSE_MS);
+  assert.equal(poller.getState().mode, 'paused');
+  const pausedAt = state.calls.length;
+  await clock.advance(10 * 60_000);
+  assert.equal(state.calls.length, pausedAt, 'nothing is asked while paused');
+  assert.equal(poller.getState().stale, false, 'paused is not "not answering"');
+  assert.equal(clock.pending(), 0, 'no timer runs while paused');
+
+  state.input = clock.now();
+  poller.noteInput();
+  await flush();
+  assert.equal(state.calls.length, pausedAt + 1, 'input resumes with one tick at once');
+  assert.equal(poller.getState().mode, 'live');
+  assert.deepEqual(state.modes, ['relaxed', 'paused', 'live']);
+  poller.stop();
+});
+
+test('failures back off 5, 10, 20, 30 s, ask for a re-check after three, and reset on success', async () => {
+  const clock = createFakeClock();
+  let ok = false;
+  const { poller, state } = makePoller(clock, { answer: () => ok });
+  poller.start({ immediate: true });
+  await clock.advance(5_000 + 10_000 + 20_000 + 30_000 + 30_000);
+  const gaps = state.calls.slice(1).map((c, i) => c.at - state.calls[i].at);
+  assert.deepEqual(gaps, [5_000, 10_000, 20_000, 30_000, 30_000]);
+  assert.equal(state.rechecks, 1, 'the fleet is asked to re-check once, after the third failure');
+  assert.equal(poller.getState().stale, true);
+
+  ok = true;
+  await clock.advance(30_000);
+  assert.equal(poller.getState().failures, 0);
+  assert.equal(poller.getState().stale, false);
+  const n = state.calls.length;
+  await clock.advance(5_000);
+  assert.equal(state.calls.length, n + 1, 'back to every 5 s');
+  poller.stop();
+});
+
+test('a refresh asked for while a tick is out runs once, right after it', async () => {
+  const clock = createFakeClock();
+  const { poller, state } = makePoller(clock);
+  poller.start({ immediate: true });
+  poller.refreshNow({ full: false });
+  poller.refreshNow({ full: true });
+  assert.equal(state.calls.length, 1);
+  state.resolvers.shift()(true);
+  await flush();
+  assert.equal(state.calls.length, 2);
+  assert.equal(state.calls[1].plan.full, true, 'a queued full refresh wins over a plain one');
+  state.resolvers.shift()(true);
+  await flush();
+  assert.equal(state.calls.length, 2);
+  poller.stop();
+});
+
+test('the attention tracker records input with passive listeners and stops cleanly', () => {
+  const added = [];
+  const removed = [];
+  const target = {
+    addEventListener: (type, fn, opts) => added.push({ type, fn, opts }),
+    removeEventListener: (type, fn, opts) => removed.push({ type, fn, opts }),
+  };
+  let now = 100;
+  const tracker = createAttentionTracker({ target, now: () => now });
+  const seen = [];
+  tracker.subscribe((t) => seen.push(t));
+  tracker.start();
+  tracker.start();
+  assert.equal(added.length, 5, 'one listener per event, added once');
+  assert.ok(added.every((a) => a.opts.passive === true && a.opts.capture === true));
+  now = 250;
+  added[0].fn();
+  assert.equal(tracker.lastInputAt(), 250);
+  assert.deepEqual(seen, [250]);
+  tracker.stop();
+  assert.equal(removed.length, 5);
 });

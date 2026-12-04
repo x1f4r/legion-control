@@ -1,11 +1,12 @@
 // Shared UI primitives: meters, notices, sheets, copy button, QR code, swipe rows, and result viewer.
 
-import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { formatErrorForDisplay } from '../lib/errors.js';
 import { clampPct, formatElapsed, meterLevel, tokenizeCode } from '../lib/format.js';
 import { classifyRowSwipe } from '../lib/gestures.js';
 import { qrSvgData } from '../lib/qr.js';
+import { buildTraceGeometry, TRACE_WINDOW_MS } from '../lib/machine-monitor.js';
 import { classifyResult, fanOutEntries, isFanOut } from '../lib/result.js';
 
 // Renders text with single-backtick spans turned into inline <code> elements (text nodes only).
@@ -16,18 +17,62 @@ export function CodeText({ text }) {
   );
 }
 
-// Sets the --v custom property through CSSOM (allowed by strict style-src 'self' CSP).
-export function Meter({ value, level, className = '' }) {
+// Calls `fn` on the frame after the first paint, so a transition never runs on first paint.
+function useAfterFirstPaint(fn) {
+  useEffect(() => {
+    if (typeof requestAnimationFrame !== 'function') return undefined;
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(fn);
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      if (second) cancelAnimationFrame(second);
+    };
+  }, []);
+}
+
+// Sets the --v custom property through CSSOM (allowed by strict style-src 'self' CSP), before the
+// first paint so a bar never flashes empty. With `ease`, later changes slide (never the first).
+export function Meter({ value, level, className = '', ease = false }) {
   const ref = useRef(null);
   const pct = clampPct(value);
   const lvl = level !== undefined ? level : meterLevel(pct);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (ref.current) {
       ref.current.style.setProperty('--v', String(pct));
     }
   }, [pct]);
+  useAfterFirstPaint(() => {
+    if (ease && ref.current) ref.current.classList.add('ease');
+  });
   const cls = ['meter', lvl, className].filter(Boolean).join(' ');
   return html`<span ref=${ref} class=${cls}><i></i></span>`;
+}
+
+// Two minutes of activity as a line: newest at the right edge with a dot, 0 to 100 percent
+// upwards, gaps left open. The path is redrawn on each sample; only the dot eases.
+export function Trace({ samples, amber = false, windowMs = TRACE_WINDOW_MS }) {
+  const dotRef = useRef(null);
+  const geo = buildTraceGeometry(samples, { width: 100, height: 28, windowMs });
+  useLayoutEffect(() => {
+    if (dotRef.current && geo.dotY != null) {
+      dotRef.current.style.setProperty('--y', `${geo.dotY}px`);
+    }
+  }, [geo.dotY]);
+  useAfterFirstPaint(() => {
+    if (dotRef.current) dotRef.current.classList.add('ease');
+  });
+  return html`
+    <span class=${amber ? 'trace warn' : 'trace'} aria-hidden="true">
+      <svg viewBox="0 0 100 28" preserveAspectRatio="none" focusable="false">
+        ${geo.baseline ? html`<line class="trace-base" x1="0" y1="27.5" x2="100" y2="27.5" />` : null}
+        ${geo.areas.map((d, i) => html`<path key=${`a${i}`} class="trace-area" d=${d} />`)}
+        ${geo.lines.map((d, i) => html`<path key=${`l${i}`} class="trace-line" d=${d} />`)}
+      </svg>
+      ${geo.dotY != null ? html`<i ref=${dotRef} class="trace-dot"></i>` : null}
+    </span>
+  `;
 }
 
 // Inline progress bar for transfer and sync rows (uses CSSOM for --v to stay CSP-safe).
@@ -292,7 +337,7 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
   `;
 }
 
-export function Sheet({ title, onClose, children }) {
+export function Sheet({ title, onClose, children, className = '' }) {
   const sheetRef = useRef(null);
   // The latest onClose, so a parent that re-renders (a screen refreshing underneath) never moves
   // focus back to the sheet.
@@ -327,7 +372,7 @@ export function Sheet({ title, onClose, children }) {
     <div class="scrim" onClick=${onScrimClick}>
       <div
         ref=${sheetRef}
-        class="sheet"
+        class=${className ? `sheet ${className}` : 'sheet'}
         role="dialog"
         aria-modal="true"
         aria-labelledby="sheet-title"

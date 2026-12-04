@@ -1,59 +1,243 @@
 // Machine Overview: what the machine is doing now, the programs using it, and stopping them.
+//
+// It asks only while it is on screen: a tick every 5 s while someone uses the app, every 30 s
+// after three quiet minutes, and nothing after fifteen until the next click, key or touch.
 
-import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Meter, Notice, OlderMachineNote, Sheet } from './common.js';
+import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace } from './common.js';
 import { ActivityRow } from './activity.js';
 import {
   formatFriendlyRelativeTime,
   formatFriendlyUptime,
   formatMachineDetailSubtitle,
 } from '../lib/activity.js';
+import { createAttentionTracker } from '../lib/attention.js';
+import { formatBusyReasonLines, formatBytes, osLabel } from '../lib/format.js';
 import {
-  formatBusyReasonLines,
-  formatBytes,
-  osLabel,
-} from '../lib/format.js';
-import {
-  buildOverviewMeters,
+  ALL_PROGRAMS_LIMIT,
+  OVERVIEW_POLL_MS,
+  OVERVIEW_PROCS_LIMIT,
+  OVERVIEW_RELAXED_MS,
+  RUNNING_JOBS_LIMIT,
+  allDiskRows,
+  attentionItems,
+  buildOverviewRows,
   createOverviewPoller,
+  describeProgram,
+  describeUnreported,
+  formatAttentionStrip,
+  formatNotReportedLine,
   formatOverviewStateLine,
+  formatPendingPower,
+  formatStaleLine,
+  gpuSeriesKey,
   isOverviewBusy,
+  mergeSysInfo,
+  nextTimedOutStreaks,
+  overviewTraces,
+  programCells,
+  programFigure,
+  programKey,
+  protectionSentence,
   selectBusyPrograms,
+  stopConfirmText,
 } from '../lib/machine-monitor.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { routeHref } from '../lib/route.js';
+
+const ALL_SECTIONS = ['os', 'cpu', 'memory', 'disks', 'gpus', 'sensors', 'battery'];
+const TWO_COLUMN_MIN_PX = 680;
+const SORTS = [
+  { id: 'cpu', label: 'Processor' },
+  { id: 'memory', label: 'Memory' },
+  { id: 'gpu_memory', label: 'Graphics' },
+];
+const TABLE_COLUMNS = [
+  { id: 'cpu', label: 'Processor' },
+  { id: 'memory', label: 'Memory' },
+  { id: 'gpu_memory', label: 'Graphics mem' },
+];
 
 function targetFor(machineName, nodeName) {
   return machineName || nodeName || undefined;
 }
 
+function prefersReducedMotion() {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+}
+
+function isTouchDevice() {
+  return typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)')?.matches === true;
+}
+
+// ── What the screen may ask and offer on this machine ───────────────────────────────────────
+
+/**
+ * Per-machine permissions and features, from that machine's own answer (not the answering node's).
+ * Before the machine's tools are known, nothing is offered and nothing is denied.
+ */
+export function overviewAccess(capsStore, machineName, allowedSet = null) {
+  if (!capsStore) {
+    const has = (t) => (allowedSet ? allowedSet.has(t) : true);
+    return {
+      known: true,
+      info: has('sys.info'),
+      infoDenied: false,
+      procs: has('sys.procs'),
+      procsDenied: false,
+      groupProcs: true,
+      jobs: has('job.list'),
+      cancel: has('job.cancel'),
+      kill: has('sys.kill'),
+      killTargets: true,
+      power: has('power.status'),
+    };
+  }
+  const known = capsStore.isKnown(machineName);
+  const inCatalog = (t) => capsStore.hasToolInCatalog(machineName, t);
+  const may = (t) => capsStore.hasTool(machineName, t);
+  return {
+    known,
+    info: known && may('sys.info'),
+    infoDenied: known && inCatalog('sys.info') && !may('sys.info'),
+    procs: known && may('sys.procs'),
+    procsDenied: known && inCatalog('sys.procs') && !may('sys.procs'),
+    groupProcs: known && capsStore.acceptsArg(machineName, 'sys.procs', 'group'),
+    jobs: known && may('job.list'),
+    cancel: known && may('job.cancel'),
+    kill: known && may('sys.kill'),
+    killTargets: known && capsStore.acceptsArg(machineName, 'sys.kill', 'targets'),
+    power: known && may('power.status'),
+  };
+}
+
+/** Whether the Overview has a "Using it now" section (the program list or why it is absent). */
+export function overviewShowsPrograms(capsStore, machineName, allowedSet = null) {
+  const access = overviewAccess(capsStore, machineName, allowedSet);
+  return access.procsDenied || (access.procs && access.groupProcs);
+}
+
+// ── The state line on the wide label row ──────────────────────────────────────────────────────
+
+const statusByMachine = new Map(); // machine -> { stale, mode, lastFreshAt }
+const statusListeners = new Set();
+
+function publishStatus(machine, status) {
+  if (!machine) return;
+  if (status) statusByMachine.set(machine, status);
+  else statusByMachine.delete(machine);
+  for (const fn of statusListeners) fn(machine);
+}
+
+function useNow(enabled, everyMs = 1000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!enabled) return undefined;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), everyMs);
+    return () => clearInterval(id);
+  }, [enabled, everyMs]);
+  return now;
+}
+
+function stateLineFor(status, sys, now) {
+  if (status?.mode === 'paused') {
+    return { text: `Paused. ${isTouchDevice() ? 'Tap' : 'Click'} to update.`, live: true, busy: false };
+  }
+  if (status?.stale) return { text: formatStaleLine(status.lastFreshAt, now), live: true, busy: false };
+  return { text: formatOverviewStateLine(sys), live: false, busy: isOverviewBusy(sys) };
+}
+
+/** "Busy · on for 3 days" beside "Now" in the split view, or why the values are not fresh. */
+export function OverviewStateFact({ machine }) {
+  const name = machine?.name;
+  const [status, setStatus] = useState(() => statusByMachine.get(name) || null);
+  useEffect(() => {
+    setStatus(statusByMachine.get(name) || null);
+    const listener = (changed) => {
+      if (changed === name) setStatus(statusByMachine.get(name) || null);
+    };
+    statusListeners.add(listener);
+    return () => statusListeners.delete(listener);
+  }, [name]);
+  const now = useNow(Boolean(status?.stale) && status?.mode !== 'paused');
+  const line = stateLineFor(status, status?.sys || machine?.sys, now);
+  return html`
+    <span class="machine-state" role=${line.live ? 'status' : undefined}>
+      ${line.live ? null : html`<span class=${line.busy ? 'dot busy' : 'dot'} aria-hidden="true"></span>`}
+      <span>${line.text}</span>
+    </span>
+  `;
+}
+
+/** The split view's label row for the Overview: "Now" and its fact, and "Using it now" beside it. */
+export function OverviewLabelRow({ machine, capsStore = null, allowedSet = null }) {
+  const [, setRev] = useState(0);
+  useEffect(() => (capsStore ? capsStore.subscribe(() => setRev((n) => n + 1)) : undefined), [capsStore]);
+  const showPrograms = overviewShowsPrograms(capsStore, machine?.name, allowedSet);
+  return html`
+    <span class=${showPrograms ? 'ov-split-label has-programs' : 'ov-split-label'}>
+      <span class="ov-split-inner">
+        <span class="ov-split-now">
+          <span class="split-label-text">Now</span>
+          <${OverviewStateFact} machine=${machine} />
+        </span>
+        ${showPrograms ? html`<span class="ov-split-using split-label-text">Using it now</span>` : null}
+      </span>
+    </span>
+  `;
+}
+
 // ── Program detail and Stop / Force stop sheet ───────────────────────────────────────────────
 
-function ProgramSheet({ program, machine, on, link, capsStore = null, canKill, technical, onStopped, onClose }) {
-  const [step, setStep] = useState('detail'); // 'detail' | 'confirm' | 'stopping' | 'still_running' | 'refused'
+function ProgramSheet({
+  program,
+  machine,
+  on,
+  link,
+  capsStore = null,
+  canKill,
+  technical,
+  startAt = 'detail',
+  onStopped,
+  onClose,
+}) {
+  // 'detail' | 'confirm' | 'still_running' | 'refused'
+  const [step, setStep] = useState(startAt);
+  const [sending, setSending] = useState(false);
   const [stillTargets, setStillTargets] = useState([]);
   const [refusals, setRefusals] = useState([]);
   const [error, setError] = useState(null);
 
   if (!program) return null;
 
-  const isSelf = Boolean(program.self);
+  const protection = program.protection || null;
   const title = program.count > 1 ? `${program.name} × ${program.count}` : program.name;
   const members = Array.isArray(program.members) ? program.members : [];
   const pidList = members.map((m) => m.pid).filter((p) => Number.isFinite(p));
   const verifiedTargets = members
     .filter((m) => Number.isFinite(m.pid) && typeof m.start_time === 'string' && m.start_time)
     .map((m) => ({ pid: m.pid, start_time: m.start_time }));
+  const stoppable = !protection && canKill && (verifiedTargets.length > 0 || pidList.length > 0);
+  const confirm = stopConfirmText(program, machine.name);
+
+  function finishStopped() {
+    if (typeof link?.haptic === 'function') {
+      try {
+        link.haptic('tick');
+      } catch {
+        // Haptics are a courtesy.
+      }
+    }
+    if (onStopped) onStopped(program);
+    onClose();
+  }
 
   async function sendStop(targets, force) {
-    setStep('stopping');
+    setSending(true);
     setError(null);
-    setRefusals([]);
     try {
-      const args =
-        targets.length > 0
-          ? { targets, force }
-          : { pid: pidList[0], force };
+      const args = targets.length > 0 ? { targets, force } : { pid: pidList[0], force };
       const res = capsStore
         ? (await capsStore.call('sys.kill', args, { on })).value
         : await link.call('sys.kill', args, { on });
@@ -63,8 +247,7 @@ function ProgramSheet({ program, machine, on, link, capsStore = null, canKill, t
           setStillTargets(targets);
           setStep('still_running');
         } else {
-          if (onStopped) onStopped();
-          onClose();
+          finishStopped();
         }
         return;
       }
@@ -72,181 +255,379 @@ function ProgramSheet({ program, machine, on, link, capsStore = null, canKill, t
       const targetByPid = new Map(targets.map((t) => [t.pid, t]));
       const remaining = [];
       const refusedMsgs = [];
-      const seenMsg = new Set();
       for (const item of items) {
         if (item.status === 'still_running') {
           const matched = targetByPid.get(item.pid);
           if (matched) remaining.push(matched);
         } else if (item.status === 'refused') {
           const msg = item.message || 'This program could not be stopped.';
-          if (!seenMsg.has(msg)) {
-            seenMsg.add(msg);
-            refusedMsgs.push(msg);
-          }
+          if (!refusedMsgs.includes(msg)) refusedMsgs.push(msg);
         }
+        // stopped, gone and reused all mean nothing of this program is left to stop.
       }
 
+      setRefusals(refusedMsgs);
       if (remaining.length > 0) {
         setStillTargets(remaining);
-        setRefusals(refusedMsgs);
         setStep('still_running');
       } else if (refusedMsgs.length > 0) {
-        setRefusals(refusedMsgs);
         setStep('refused');
       } else {
-        if (onStopped) onStopped();
-        onClose();
+        finishStopped();
       }
     } catch (err) {
       setError(err);
-      setStep(force ? 'still_running' : 'detail');
+    } finally {
+      setSending(false);
     }
   }
 
+  const protectedNote = protection
+    ? protectionSentence(protection, { machine: machine.name, user: program.user || null })
+    : null;
+
+  if (step === 'confirm' && stoppable) {
+    return html`
+      <${Sheet} title=${title} onClose=${sending ? () => {} : onClose}>
+        <p>${confirm.question}</p>
+        ${error ? html`<${Notice} error=${error} />` : null}
+        <div class="actions">
+          <button type="button" class="btn" disabled=${sending} onClick=${() => setStep('detail')}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn danger full"
+            disabled=${sending}
+            onClick=${() => sendStop(verifiedTargets, false)}
+          >
+            ${sending ? 'Stopping…' : confirm.button}
+          </button>
+        </div>
+      <//>
+    `;
+  }
+
   return html`
-    <${Sheet} title=${title} onClose=${onClose}>
-      ${step === 'confirm'
+    <${Sheet} title=${title} onClose=${sending ? () => {} : onClose}>
+      <div class="list">
+        <dl class=${technical ? 'kv' : 'kv plain'}>
+          <dt>${technical ? 'cpu' : 'Processor'}</dt>
+          <dd>
+            ${technical
+              ? `${Math.round(program.wholeCpuPct)}% (${program.cpu_pct}% across cores)`
+              : `${Math.round(program.wholeCpuPct)}%`}
+          </dd>
+          <dt>${technical ? 'memory' : 'Memory'}</dt>
+          <dd>
+            ${formatBytes(program.memory)}
+            ${program.memPct >= 1 ? ` (${Math.round(program.memPct)}%)` : ''}
+          </dd>
+          ${program.gpuMemBytes > 0
+            ? html`
+                <dt>${technical ? 'gpu_memory' : 'Graphics memory'}</dt>
+                <dd>${formatBytes(program.gpuMemBytes)}</dd>
+              `
+            : null}
+          ${program.earliestStartTime
+            ? html`
+                <dt>${technical ? 'started' : 'Running since'}</dt>
+                <dd>${formatFriendlyRelativeTime(program.earliestStartTime)}</dd>
+              `
+            : null}
+          ${program.user
+            ? html`
+                <dt>${technical ? 'user' : 'Running as'}</dt>
+                <dd>${program.user}</dd>
+              `
+            : null}
+          ${technical && program.cmd
+            ? html`
+                <dt>command</dt>
+                <dd>${program.cmd}</dd>
+              `
+            : null}
+          ${technical && pidList.length > 0
+            ? html`
+                <dt>pids</dt>
+                <dd>
+                  ${pidList.join(', ')}
+                  ${program.more > 0 ? ` (+${program.more} more)` : ''}
+                </dd>
+              `
+            : null}
+          ${technical && protection
+            ? html`
+                <dt>protected</dt>
+                <dd>${protection}</dd>
+              `
+            : null}
+        </dl>
+      </div>
+
+      ${error ? html`<${Notice} error=${error} />` : null}
+
+      ${refusals.map(
+        (msg, idx) => html`
+          <div class="notice bad" key=${idx} role="status">
+            <strong>${msg}</strong>
+          </div>
+        `,
+      )}
+
+      ${step === 'still_running'
         ? html`
-            <p>Stop ${program.name} on ${machine.name}? Anything unsaved in it is lost.</p>
-            <div class="actions">
-              <button type="button" class="btn" onClick=${() => setStep('detail')}>Cancel</button>
-              <button
-                type="button"
-                class="btn danger full"
-                onClick=${() => sendStop(verifiedTargets, false)}
-              >
-                Stop ${program.name}
-              </button>
+            <div class="notice" role="status">
+              <strong>${program.name} is still running.</strong>
+              <span>It did not stop on its own. You can force it to stop now.</span>
             </div>
           `
-        : html`
-            <div class="list">
-              <dl class=${technical ? 'kv' : 'kv plain'}>
-                <dt>${technical ? 'cpu' : 'Processor'}</dt>
-                <dd>
-                  ${technical
-                    ? `${Math.round(program.wholeCpuPct)}% (${program.cpu_pct}% across cores)`
-                    : `${Math.round(program.wholeCpuPct)}%`}
-                </dd>
-                <dt>${technical ? 'memory' : 'Memory'}</dt>
-                <dd>
-                  ${formatBytes(program.memory)}
-                  ${program.memPct >= 1 ? ` (${Math.round(program.memPct)}%)` : ''}
-                </dd>
-                ${program.gpuMemBytes > 0
-                  ? html`
-                      <dt>${technical ? 'gpu_memory' : 'Graphics memory'}</dt>
-                      <dd>${formatBytes(program.gpuMemBytes)}</dd>
-                    `
-                  : null}
-                ${program.earliestStartTime
-                  ? html`
-                      <dt>${technical ? 'started' : 'Running since'}</dt>
-                      <dd>${formatFriendlyRelativeTime(program.earliestStartTime)}</dd>
-                    `
-                  : null}
-                ${program.user
-                  ? html`
-                      <dt>${technical ? 'user' : 'Running as'}</dt>
-                      <dd>${program.user}</dd>
-                    `
-                  : null}
-                ${technical && program.cmd
-                  ? html`
-                      <dt>command</dt>
-                      <dd>${program.cmd}</dd>
-                    `
-                  : null}
-                ${technical && pidList.length > 0
-                  ? html`
-                      <dt>pids</dt>
-                      <dd>
-                        ${pidList.join(', ')}
-                        ${program.more > 0 ? ` (+${program.more} more)` : ''}
-                      </dd>
-                    `
-                  : null}
-              </dl>
+        : null}
+
+      ${protectedNote
+        ? html`
+            <div class="notice neutral" role="status">
+              <strong>${protectedNote.title}</strong>
+              ${protectedNote.detail ? html`<span>${protectedNote.detail}</span>` : null}
             </div>
-
-            ${error ? html`<${Notice} error=${error} />` : null}
-
-            ${refusals.map(
-              (msg, idx) => html`
-                <div class="notice bad" key=${idx} role="status">
-                  <strong>${msg}</strong>
+            <div class="actions">
+              <button type="button" class="btn full" onClick=${onClose}>Close</button>
+            </div>
+          `
+        : !canKill
+          ? html`
+              <div class="notice neutral" role="status">
+                <strong>This device may not stop programs on ${machine.name}.</strong>
+              </div>
+              <div class="actions">
+                <button type="button" class="btn full" onClick=${onClose}>Close</button>
+              </div>
+            `
+          : step === 'still_running'
+            ? html`
+                <div class="actions">
+                  <button type="button" class="btn" disabled=${sending} onClick=${onClose}>Close</button>
+                  <button
+                    type="button"
+                    class="btn danger full"
+                    disabled=${sending}
+                    onClick=${() => sendStop(stillTargets, true)}
+                  >
+                    ${sending ? 'Stopping…' : 'Force stop'}
+                  </button>
                 </div>
-              `,
-            )}
-
-            ${step === 'still_running'
+              `
+            : step === 'refused'
               ? html`
-                  <div class="notice" role="status">
-                    <strong>${program.name} is still running.</strong>
-                    <span>It did not stop on its own. You can force it to stop now.</span>
-                  </div>
-                `
-              : null}
-
-            ${isSelf
-              ? html`
-                  <div class="notice neutral" role="status">
-                    <strong>Legion cannot stop this program.</strong>
-                    <span>Legion is running inside it.</span>
-                  </div>
                   <div class="actions">
                     <button type="button" class="btn full" onClick=${onClose}>Close</button>
                   </div>
                 `
-              : !canKill
-                ? html`
-                    <div class="notice neutral" role="status">
-                      <strong>Stopping programs is not allowed on this device.</strong>
-                    </div>
-                    <div class="actions">
-                      <button type="button" class="btn full" onClick=${onClose}>Close</button>
-                    </div>
-                  `
-                : step === 'still_running'
-                  ? html`
-                      <div class="actions">
-                        <button type="button" class="btn" onClick=${onClose}>Close</button>
-                        <button
-                          type="button"
-                          class="btn danger full"
-                          onClick=${() => sendStop(stillTargets, true)}
-                        >
-                          Force stop
-                        </button>
-                      </div>
-                    `
-                  : step === 'refused'
-                    ? html`
-                        <div class="actions">
-                          <button type="button" class="btn full" onClick=${onClose}>Close</button>
-                        </div>
-                      `
-                    : html`
-                        <div class="actions">
-                          <button
-                            type="button"
-                            class="btn"
-                            disabled=${step === 'stopping'}
-                            onClick=${onClose}
-                          >
-                            Close
-                          </button>
-                          <button
-                            type="button"
-                            class="btn danger full"
-                            disabled=${step === 'stopping' || (verifiedTargets.length === 0 && pidList.length === 0)}
-                            onClick=${() => setStep('confirm')}
-                          >
-                            ${step === 'stopping' ? 'Stopping…' : 'Stop'}
-                          </button>
-                        </div>
-                      `}
-          `}
+              : html`
+                  <div class="actions">
+                    <button type="button" class="btn" onClick=${onClose}>Close</button>
+                    <button
+                      type="button"
+                      class="btn danger full"
+                      disabled=${!stoppable}
+                      onClick=${() => setStep('confirm')}
+                    >
+                      Stop
+                    </button>
+                  </div>
+                `}
+    <//>
+  `;
+}
+
+// ── Sheets: all programs, every disk, what is not reported ──────────────────────────────────
+
+const SORT_KEYS = {
+  cpu: (p) => p.wholeCpuPct,
+  memory: (p) => p.memory || 0,
+  gpu_memory: (p) => p.gpuMemBytes || 0,
+};
+
+function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) {
+  // Until the node answers for a new sort, the rows already here are put in that order, so the
+  // list never blanks out.
+  const key = SORT_KEYS[sort] || SORT_KEYS.cpu;
+  const rows = Array.isArray(procs)
+    ? procs
+        .filter((r) => r && r.name)
+        .map((r) => describeProgram(r, sys))
+        .sort((a, b) => key(b) - key(a))
+    : null;
+  return html`
+    <${Sheet} title="All programs" className="tall ov-all-sheet" onClose=${onClose}>
+      ${sorts.length > 1
+        ? html`
+            <div class="seg ov-sort" role="group" aria-label="Sort by">
+              ${sorts.map(
+                (s) => html`
+                  <button
+                    type="button"
+                    key=${s.id}
+                    aria-pressed=${sort === s.id ? 'true' : 'false'}
+                    onClick=${() => onSort(s.id)}
+                  >
+                    ${s.label}
+                  </button>
+                `,
+              )}
+            </div>
+          `
+        : null}
+      <div class="list ov-all-list">
+        ${rows === null
+          ? html`
+              <div class="row off">
+                <span class="body"><span class="sub">Checking…</span></span>
+              </div>
+            `
+          : rows.length === 0
+            ? html`
+                <div class="row off">
+                  <span class="body"><span class="sub">Nothing is running.</span></span>
+                </div>
+              `
+            : rows.map(
+                (prog) => html`
+                  <button type="button" class="row" key=${programKey(prog)} onClick=${() => onOpen(prog)}>
+                    <span class="body">
+                      <span class="title">
+                        ${prog.name}
+                        ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+                      </span>
+                      <span class="sub">${programFigure(prog, sort)}</span>
+                    </span>
+                    <span class="chev" aria-hidden="true">›</span>
+                  </button>
+                `,
+              )}
+      </div>
+      <div class="actions">
+        <button type="button" class="btn full" onClick=${onClose}>Close</button>
+      </div>
+    <//>
+  `;
+}
+
+function DisksSheet({ machine, sys, technical, onClose }) {
+  const rows = allDiskRows(sys, { technical });
+  return html`
+    <${Sheet} title=${`Storage on ${machine.name}`} onClose=${onClose}>
+      <div class="list ov-rows">
+        ${rows.map(
+          (row) => html`
+            <div class="gauge" key=${row.id}>
+              <div class=${row.amber ? 'ov-line warn' : 'ov-line'} role="img" aria-label=${`${row.label}, ${row.value}`}>
+                <header>
+                  <span class="ov-label">${row.label}</span>
+                  <span class="ov-value">${row.value}</span>
+                </header>
+                <${Meter} value=${row.pct} level=${row.amber ? 'warn' : ''} />
+                ${row.tech ? html`<p class="ov-tech">${row.tech}</p>` : null}
+              </div>
+            </div>
+          `,
+        )}
+      </div>
+      <div class="actions">
+        <button type="button" class="btn full" onClick=${onClose}>Close</button>
+      </div>
+    <//>
+  `;
+}
+
+function NotReportedSheet({ machine, items, technical, onClose }) {
+  return html`
+    <${Sheet} title=${`What ${machine.name} does not report`} onClose=${onClose}>
+      <div class="list">
+        ${items.map(
+          (item) => html`
+            <div class="row ov-unreported-item" key=${item.part}>
+              <span class="body">
+                <span class="title">${item.title}</span>
+                <span class="sub wrap">${item.sentence}</span>
+                ${technical
+                  ? html`<span class="sub wrap mono">${[item.part, item.reason, item.tech].filter(Boolean).join(' · ')}</span>`
+                  : null}
+              </span>
+            </div>
+          `,
+        )}
+      </div>
+      <div class="actions">
+        <button type="button" class="btn full" onClick=${onClose}>Close</button>
+      </div>
+    <//>
+  `;
+}
+
+// ── Rows ──────────────────────────────────────────────────────────────────────────────────────
+
+function OverviewLine({ line, machineName, technical, onOpenDisks }) {
+  if (line.kind === 'link') {
+    return html`
+      <button type="button" class="ov-line ov-more" onClick=${onOpenDisks}>
+        <span class="ov-label">${line.label}</span>
+        <span class="chev" aria-hidden="true">›</span>
+      </button>
+    `;
+  }
+  const samples = line.series ? overviewTraces.get(machineName, line.series, Date.now()) : null;
+  return html`
+    <div
+      class=${line.amber ? 'ov-line warn' : 'ov-line'}
+      id=${`ov-line-${line.id}`}
+      role="img"
+      aria-label=${line.aria}
+    >
+      <header>
+        <span class="ov-label">
+          ${line.label}
+          ${technical && line.techLabel ? html` <span class="mono dim">${line.techLabel}</span>` : null}
+        </span>
+        <span class="ov-value">${line.value}</span>
+      </header>
+      ${line.kind === 'trace'
+        ? html`<${Trace} samples=${samples} amber=${line.amber} />`
+        : line.kind === 'bar'
+          ? html`<${Meter} value=${line.pct} level=${line.amber ? 'warn' : ''} ease=${true} />`
+          : null}
+      ${line.tech ? html`<p class="ov-tech">${line.tech}</p>` : null}
+    </div>
+  `;
+}
+
+function ProgramRow({ prog, cols, canSwipeStop, leaving, onOpen }) {
+  const cells = programCells(prog);
+  const row = html`
+    <button
+      type="button"
+      class=${leaving ? 'row ov-prog leaving' : 'row ov-prog'}
+      onClick=${() => onOpen(prog, 'detail')}
+    >
+      <span class="body">
+        <span class="title">
+          ${prog.name}
+          ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+        </span>
+        <span class="sub ov-prog-sub">${prog.primaryText}</span>
+      </span>
+      ${cols.map(
+        (col) => html`<span class="ov-cell" key=${col} data-col=${col}>${cells[col] ?? '--'}</span>`,
+      )}
+      <span class="chev" aria-hidden="true">›</span>
+    </button>
+  `;
+  if (!canSwipeStop) return row;
+  return html`
+    <${SwipeRow}
+      actions=${[{ label: 'Stop', tone: 'danger', onAction: () => onOpen(prog, 'confirm') }]}
+    >
+      ${row}
     <//>
   `;
 }
@@ -271,11 +652,33 @@ export function OverviewTab({
 }) {
   const [, setCapsRev] = useState(0);
   const [liveSys, setLiveSys] = useState(() => machine.sys || null);
-  const [liveProcs, setLiveProcs] = useState(null);
+  const [procsState, setProcsState] = useState(null); // { rows, sort, limit }
+  const [procsFailed, setProcsFailed] = useState(false);
+  const [liveJobs, setLiveJobs] = useState(null);
+  const [power, setPower] = useState(null); // { pending, fetchedAt }
+  const [infoError, setInfoError] = useState(null);
   const [stale, setStale] = useState(false);
-  const [selectedProgram, setSelectedProgram] = useState(null);
+  const [mode, setMode] = useState('live');
+  const [lastFreshAt, setLastFreshAt] = useState(0);
+  const [streaks, setStreaks] = useState(() => new Map());
+  const [selected, setSelected] = useState(null); // { prog, startAt }
+  const [allOpen, setAllOpen] = useState(false);
+  const [allSort, setAllSort] = useState('cpu');
+  const [tableSort, setTableSort] = useState('cpu');
+  const [sheet, setSheet] = useState(null); // 'disks' | 'unreported'
+  const [leaving, setLeaving] = useState(() => new Set());
+  const [twoCol, setTwoCol] = useState(false);
+  const [stripShown, setStripShown] = useState(false);
   const pollerRef = useRef(null);
+  const rootRef = useRef(null);
+  const liveSysRef = useRef(liveSys);
+  const streaksRef = useRef(streaks);
+  const modeRef = useRef('live');
+  const procsParamsRef = useRef({ limit: OVERVIEW_PROCS_LIMIT, sort: 'cpu' });
+  const firstPaintRef = useRef(true);
   const on = targetFor(machine.name, nodeInfo?.node);
+  const access = overviewAccess(capsStore, machine.name, allowedSet);
+  const pollable = access.info || (access.procs && access.groupProcs);
 
   useEffect(() => {
     if (!capsStore || !machine?.reachable || !machine?.name) return undefined;
@@ -285,81 +688,242 @@ export function OverviewTab({
   }, [capsStore, machine?.name, machine?.reachable]);
 
   useEffect(() => {
-    setLiveSys(machine.sys || null);
-  }, [machine.name, machine.sys]);
+    overviewTraces.touch(machine.name);
+  }, [machine.name]);
 
   useEffect(() => {
-    setLiveProcs(null);
-    setSelectedProgram(null);
+    const next = machine.sys ? mergeSysInfo(liveSysRef.current, machine.sys, null) : liveSysRef.current;
+    liveSysRef.current = next || null;
+    setLiveSys(next || null);
+  }, [machine.name, machine.sys]);
+
+  // What the program list asks for: the All programs sheet's sort and 30 rows while it is open,
+  // the table's sort on wide, otherwise the 12 busiest by processor.
+  useEffect(() => {
+    procsParamsRef.current = allOpen
+      ? { limit: ALL_PROGRAMS_LIMIT, sort: allSort }
+      : { limit: OVERVIEW_PROCS_LIMIT, sort: twoCol ? tableSort : 'cpu' };
+  }, [allOpen, allSort, tableSort, twoCol]);
+
+  // Two columns when the Overview is 680 px or wider (the CSS container query draws them; this
+  // only decides the program order and which sort the node is asked for).
+  const drawsRows = Boolean(machine.reachable) && !(machine.status === 'asking' || machine.asking);
+  useLayoutEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver !== 'function') return undefined;
+    const measure = () => setTwoCol(el.clientWidth >= TWO_COLUMN_MIN_PX);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [drawsRows]);
+
+  useEffect(() => {
+    setProcsState(null);
+    setProcsFailed(false);
+    setLiveJobs(null);
+    setPower(null);
+    setInfoError(null);
+    setSelected(null);
+    setAllOpen(false);
+    setSheet(null);
     setStale(false);
-    if (!machine.reachable || !link) return undefined;
+    setMode('live');
+    streaksRef.current = new Map();
+    setStreaks(streaksRef.current);
+    if (!machine.reachable || !link || !pollable) {
+      publishStatus(machine.name, null);
+      return undefined;
+    }
 
     let mounted = true;
+    const attention = createAttentionTracker();
+    attention.start();
+
+    const call = (tool, args, opts = {}) =>
+      capsStore
+        ? capsStore.call(tool, args, { on, ...opts })
+        : link.call(tool, args, { on, signal: opts.signal }).then((value) => ({ value, dropped: [] }));
+
     const poller = createOverviewPoller({
       isVisible: () => isForegroundVisible(link),
+      lastInputAt: () => attention.lastInputAt(),
       onStaleChange(nextStale) {
         if (mounted) setStale(nextStale);
       },
-      async fetchTick() {
+      onModeChange(nextMode) {
+        modeRef.current = nextMode;
+        if (mounted) setMode(nextMode);
+      },
+      onRepeatedFailure() {
+        if (typeof onRefreshFleet === 'function') onRefreshFleet();
+      },
+      async fetchTick(plan, { signal }) {
         if (capsStore && !capsStore.isKnown(machine.name)) {
-          await capsStore.ensure(machine.name).catch(() => null);
+          await capsStore.ensure(machine.name, { signal }).catch(() => null);
           if (!mounted) return false;
         }
-        const supportsGroupProcs = capsStore
-          ? capsStore.acceptsArg(machine.name, 'sys.procs', 'group')
-          : true;
+        const now = overviewAccess(capsStore, machine.name, allowedSet);
+        const tasks = [];
+        const kinds = [];
+        if (now.info) {
+          kinds.push('info');
+          tasks.push(
+            call('sys.info', plan.infoParts ? { parts: plan.infoParts } : {}, { optional: ['parts'], signal }),
+          );
+        }
+        const params = procsParamsRef.current;
+        if (now.procs && now.groupProcs) {
+          kinds.push('procs');
+          tasks.push(
+            call(
+              'sys.procs',
+              { group: true, limit: params.limit, sort: params.sort },
+              { optional: ['sort'], signal },
+            ),
+          );
+        }
+        if (plan.jobs && now.jobs) {
+          kinds.push('jobs');
+          tasks.push(call('job.list', { state: 'running', limit: RUNNING_JOBS_LIMIT }, { optional: ['limit'], signal }));
+        }
+        if (plan.power && now.power) {
+          kinds.push('power');
+          tasks.push(call('power.status', {}, { signal }));
+        }
+        if (tasks.length === 0) return false;
+        const settled = await Promise.allSettled(tasks);
+        if (!mounted || signal?.aborted) return false;
 
-        const infoCall = capsStore
-          ? capsStore.call('sys.info', {}, { on }).then((r) => r.value)
-          : link.call('sys.info', {}, { on });
-        const procsCall = supportsGroupProcs
-          ? capsStore
-            ? capsStore.call('sys.procs', { group: true, limit: 12 }, { on }).then((r) => r.value)
-            : link.call('sys.procs', { group: true, limit: 12 }, { on })
-          : Promise.resolve(null);
-
-        const [sysRes, procsRes] = await Promise.allSettled([infoCall, procsCall]);
-        if (!mounted) return false;
-        let gotAny = false;
-        if (sysRes.status === 'fulfilled' && sysRes.value) {
-          gotAny = true;
-          setLiveSys(sysRes.value);
-          if (typeof onUpdateMachineSys === 'function') {
-            onUpdateMachineSys(machine.name, sysRes.value);
+        let fresh = false;
+        const at = Date.now();
+        const gapMs = 3 * (modeRef.current === 'relaxed' ? OVERVIEW_RELAXED_MS : OVERVIEW_POLL_MS);
+        settled.forEach((res, i) => {
+          const kind = kinds[i];
+          if (kind === 'info') {
+            if (res.status === 'fulfilled' && res.value?.value) {
+              fresh = true;
+              const reply = res.value.value;
+              const asked = plan.infoParts && !(res.value.dropped || []).includes('parts') ? plan.infoParts : null;
+              const merged = mergeSysInfo(liveSysRef.current, reply, asked);
+              liveSysRef.current = merged;
+              streaksRef.current = nextTimedOutStreaks(streaksRef.current, reply.unreported, asked || ALL_SECTIONS);
+              if (Number.isFinite(reply.cpu?.usage_pct)) {
+                overviewTraces.push(machine.name, 'cpu', at, reply.cpu.usage_pct, gapMs);
+              }
+              (Array.isArray(reply.gpus) ? reply.gpus : []).forEach((gpu, idx) => {
+                if (Number.isFinite(gpu?.utilization_pct)) {
+                  overviewTraces.push(machine.name, gpuSeriesKey(gpu, idx), at, gpu.utilization_pct, gapMs);
+                }
+              });
+              setLiveSys(merged);
+              setStreaks(streaksRef.current);
+              setInfoError(null);
+              if (typeof onUpdateMachineSys === 'function') onUpdateMachineSys(machine.name, merged);
+            } else if (res.status === 'rejected' && res.reason?.code !== 'cancelled') {
+              setInfoError(res.reason);
+            }
+          } else if (kind === 'procs') {
+            if (res.status === 'fulfilled' && Array.isArray(res.value?.value?.procs)) {
+              fresh = true;
+              setProcsState({ rows: res.value.value.procs, sort: params.sort, limit: params.limit });
+              setProcsFailed(false);
+              setLeaving(new Set());
+            } else if (res.status === 'rejected') {
+              setProcsFailed(true);
+            }
+          } else if (kind === 'jobs') {
+            if (res.status === 'fulfilled' && Array.isArray(res.value?.value?.jobs)) {
+              setLiveJobs(res.value.value.jobs.filter((j) => j.state === 'running' || j.state === 'starting'));
+            }
+          } else if (kind === 'power') {
+            if (res.status === 'fulfilled' && res.value?.value) {
+              setPower({ pending: res.value.value.pending || null, fetchedAt: at });
+            }
           }
-        }
-        if (supportsGroupProcs && procsRes.status === 'fulfilled' && Array.isArray(procsRes.value?.procs)) {
-          gotAny = true;
-          setLiveProcs(procsRes.value.procs);
-        }
-        return gotAny;
+        });
+        if (fresh) setLastFreshAt(at);
+        return fresh;
       },
     });
     pollerRef.current = poller;
     poller.start({ immediate: true });
 
+    const unsubInput = attention.subscribe(() => poller.noteInput());
     const unsubVis = subscribeForegroundVisibility(link, () => poller.onVisibilityChange());
     return () => {
       mounted = false;
       poller.stop();
       pollerRef.current = null;
+      unsubInput();
       unsubVis();
+      attention.stop();
+      publishStatus(machine.name, null);
     };
-  }, [machine.name, machine.reachable, link, capsStore, on]);
+  }, [machine.name, machine.reachable, link, capsStore, on, pollable]);
+
+  useEffect(() => {
+    publishStatus(machine.name, { stale, mode, lastFreshAt, sys: liveSys });
+  }, [machine.name, stale, mode, lastFreshAt, liveSys]);
+
+  // The All programs sheet asks at once when it opens and when its sort changes.
+  useEffect(() => {
+    if (allOpen && pollerRef.current) pollerRef.current.refreshNow({ full: false });
+  }, [allOpen, allSort]);
+
+  useEffect(() => {
+    if (twoCol && pollerRef.current && procsState && procsState.sort !== tableSort) {
+      pollerRef.current.refreshNow({ full: false });
+    }
+  }, [tableSort]);
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function' || wide) return undefined;
     return onRegisterRefresh(async () => {
       await Promise.all([
-        pollerRef.current ? pollerRef.current.refreshNow() : Promise.resolve(),
+        pollerRef.current ? pollerRef.current.refreshNow({ full: true }) : Promise.resolve(),
         onRefreshFleet ? onRefreshFleet() : Promise.resolve(),
       ]);
     });
   }, [onRegisterRefresh, wide, onRefreshFleet, machine.name, machine.reachable]);
 
+  const sys = liveSys || machine.sys || null;
+  const blocks = machine.reachable ? buildOverviewRows(sys, { technical }) : [];
+  const strip = attentionItems(blocks);
+  const stripText = formatAttentionStrip(strip);
+
+  // The attention strip fades in when it appears later, never on the first paint.
+  useLayoutEffect(() => {
+    if (!stripText) {
+      setStripShown(false);
+      return;
+    }
+    if (firstPaintRef.current || prefersReducedMotion()) {
+      setStripShown(true);
+      return;
+    }
+    const id = requestAnimationFrame(() => setStripShown(true));
+    return () => cancelAnimationFrame(id);
+  }, [Boolean(stripText)]);
+
+  useEffect(() => {
+    firstPaintRef.current = false;
+  }, []);
+
+  const statusNow = useNow(stale && mode !== 'paused');
+
   if (machine.status === 'asking' || machine.asking) {
     return html`<div class="empty">Checking ${machine.name}…</div>`;
   }
+
+  const systemLine = (() => {
+    if (!sys?.os) return null;
+    const name = sys.os.name || (sys.os.family ? osLabel(sys.os.family) : null);
+    const plain = [name, sys.os.version].filter(Boolean).join(' ');
+    if (!technical) return plain || null;
+    return [plain, sys.os.kernel ? `kernel ${sys.os.kernel}` : null, sys.os.arch || null].filter(Boolean).join(' · ');
+  })();
+  const legionVersion = machine.version || null;
 
   if (!machine.reachable) {
     const sub = formatMachineDetailSubtitle(machine, Date.now(), { wakePending });
@@ -397,61 +961,304 @@ export function OverviewTab({
               </div>
             `
           : null}
+        ${systemLine || legionVersion
+          ? html`
+              <p class="label">About</p>
+              <div class="list">
+                <dl class=${technical ? 'kv' : 'kv plain'}>
+                  ${systemLine ? html`<dt>${technical ? 'system' : 'System'}</dt><dd>${systemLine}</dd>` : null}
+                  ${legionVersion ? html`<dt>${technical ? 'legion' : 'Legion'}</dt><dd>${legionVersion}</dd>` : null}
+                </dl>
+              </div>
+            `
+          : null}
       </div>
     `;
   }
 
-  const sys = liveSys || machine.sys;
-  const meters = buildOverviewMeters(sys, { technical });
-  const busyPrograms = selectBusyPrograms(liveProcs || [], sys);
-  const runningJobs = Array.isArray(machine.jobs) ? machine.jobs : [];
-  const canCancel = allowedSet ? allowedSet.has('job.cancel') : true;
-  const canKill = allowedSet ? allowedSet.has('sys.kill') : true;
-  const activeBusy = isOverviewBusy(sys);
-  const stateLine = formatOverviewStateLine(sys);
-
-  const busyReasonLines = formatBusyReasonLines(machine.busyReasons);
-  const busySummary = machine.busy
-    ? busyReasonLines.length > 0
-      ? null
-      : machine.runningJobs > 0
-        ? `${machine.runningJobs} ${machine.runningJobs === 1 ? 'thing' : 'things'} running`
-        : 'Busy'
-    : machine.busyState === 'unmonitored'
-      ? 'Not monitored'
-      : 'Idle';
-
-  const systemLine = [
-    sys?.os?.family ? osLabel(sys.os.family) : null,
-    technical ? sys?.os?.kernel || sys?.os?.version : sys?.os?.version || null,
-    technical && sys?.os?.arch ? `· ${sys.os.arch}` : null,
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .replace(' ·', ' ·');
-
   const capsEntry = capsStore && machine?.name ? capsStore.get(machine.name) : null;
   const missingFeatures = capsStore && machine?.name ? capsStore.missingFeatures(machine.name) : [];
-  const capsKnown = capsStore ? capsStore.isKnown(machine.name) : true;
-  const canGroupProcs = capsStore ? capsKnown && capsStore.acceptsArg(machine.name, 'sys.procs', 'group') : true;
-  const canKillTargets = capsStore ? capsKnown && capsStore.acceptsArg(machine.name, 'sys.kill', 'targets') : true;
+  const canKill = access.kill && access.killTargets;
+  const showPrograms = access.procsDenied || (access.procs && access.groupProcs);
+  const procRows = procsState?.rows || null;
+  const tableOrder = twoCol;
+  let busyPrograms = selectBusyPrograms(procRows || [], sys, { order: 'figure' });
+  if (tableOrder) {
+    const key = SORT_KEYS[tableSort] || SORT_KEYS.cpu;
+    busyPrograms = [...busyPrograms].sort((a, b) => key(b) - key(a));
+  }
+  const cols = TABLE_COLUMNS.filter(
+    (c) => c.id === 'cpu' || busyPrograms.some((p) => programCells(p)[c.id] !== null),
+  ).map((c) => c.id);
+  const gpuMemoryKnown =
+    (Array.isArray(sys?.gpus) && sys.gpus.some((g) => Number.isFinite(g?.memory_used))) ||
+    (procRows || []).some((r) => Number.isFinite(r?.gpu_memory) && r.gpu_memory > 0);
+  const sorts = SORTS.filter((s) => s.id !== 'gpu_memory' || gpuMemoryKnown);
 
-  const hasAboutRows =
-    Boolean(systemLine) ||
-    busyReasonLines.length > 0 ||
-    (technical && (sys?.uptime_s != null || Boolean(machine.version) || Boolean(busySummary)));
+  const snapshotJobs = Array.isArray(machine.jobs)
+    ? machine.jobs.filter((j) => j.state === 'running' || j.state === 'starting')
+    : [];
+  const jobsSource = !access.known ? snapshotJobs : access.jobs ? liveJobs ?? snapshotJobs : [];
+  const unreported = describeUnreported(sys, { machine: machine.name, timedOutStreaks: streaks });
+  const notReportedLine = formatNotReportedLine(unreported, machine.name);
+  const pendingText = power?.pending
+    ? formatPendingPower(power.pending, { fetchedAt: power.fetchedAt, nowMs: Date.now() })
+    : null;
+
+  const paused = mode === 'paused';
+  const showStale = stale && !paused;
+  const dimValues = showStale || paused ? ' stale-values' : '';
+  const busyReasonLines = formatBusyReasonLines(machine.busyReasons);
+  const uptime = Number.isFinite(sys?.uptime_s) ? formatFriendlyUptime(sys.uptime_s) : '';
+  const splitLabel = wide && hideWideChrome;
+  const statusLine = paused
+    ? `Paused. ${isTouchDevice() ? 'Tap' : 'Click'} to update.`
+    : showStale
+      ? formatStaleLine(lastFreshAt || null, statusNow)
+      : null;
+
+  function openProgram(prog, startAt = 'detail') {
+    setSelected({ prog, startAt });
+  }
+
+  function onProgramStopped(prog) {
+    setLeaving((prev) => new Set(prev).add(programKey(prog)));
+    pollerRef.current?.refreshNow({ full: true });
+  }
+
+  function jumpToAttention() {
+    const first = strip[0];
+    if (!first) return;
+    const el = rootRef.current?.querySelector(`#ov-line-${CSS.escape(first.id)}`);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+    if (!prefersReducedMotion()) {
+      el.classList.remove('pulse');
+      void el.offsetWidth;
+      el.classList.add('pulse');
+      el.addEventListener('animationend', () => el.classList.remove('pulse'), { once: true });
+    }
+  }
+
+  const nowSection = html`
+    ${statusLine && !splitLabel
+      ? html`<p class="ov-status" role="status">${statusLine}</p>`
+      : null}
+    ${stripText
+      ? html`
+          <button
+            type="button"
+            class=${stripShown ? 'ov-strip shown' : 'ov-strip'}
+            onClick=${jumpToAttention}
+          >
+            <span class="ov-strip-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" focusable="false">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7.6v5" />
+                <path d="M12 16.4h.01" />
+              </svg>
+            </span>
+            <span class="ov-strip-text">${stripText}</span>
+            <span class="chev" aria-hidden="true">›</span>
+          </button>
+        `
+      : null}
+    ${pendingText
+      ? html`
+          <a
+            class="ov-pending"
+            href=${routeHref({ section: 'machines', machine: machine.name, tab: 'power' })}
+          >
+            <span>${pendingText}</span>
+            <span class="chev" aria-hidden="true">›</span>
+          </a>
+        `
+      : null}
+    ${access.infoDenied
+      ? html`
+          <div class="notice neutral" role="status">
+            <strong>This device may not see how ${machine.name} is doing.</strong>
+            <span>Its role on ${machine.name} does not include system information.</span>
+          </div>
+        `
+      : blocks.length > 0
+        ? html`
+            ${!splitLabel ? html`<p class="label">Now</p>` : null}
+            <div class=${`list ov-rows${dimValues}`}>
+              ${blocks.map(
+                (block) => html`
+                  <div class="gauge ov-block" key=${block.id}>
+                    ${block.lines.map(
+                      (line) => html`
+                        <${OverviewLine}
+                          key=${line.id}
+                          line=${line}
+                          machineName=${machine.name}
+                          technical=${technical}
+                          onOpenDisks=${() => setSheet('disks')}
+                        />
+                      `,
+                    )}
+                  </div>
+                `,
+              )}
+            </div>
+            ${notReportedLine
+              ? html`
+                  <button type="button" class="ov-unreported" onClick=${() => setSheet('unreported')}>
+                    <span>${notReportedLine}</span>
+                    <span class="chev" aria-hidden="true">›</span>
+                  </button>
+                `
+              : null}
+          `
+        : infoError && !sys
+          ? html`<${Notice} error=${infoError} technical=${technical} />`
+          : !sys
+            ? html`
+                ${!splitLabel ? html`<p class="label">Now</p>` : null}
+                <div class="empty">Checking ${machine.name}…</div>
+              `
+            : null}
+  `;
+
+  const programsSection = showPrograms
+    ? html`
+        <p class="label ov-using-label">Using it now</p>
+        ${access.procsDenied
+          ? html`
+              <div class="list">
+                <div class="row off">
+                  <span class="body"><span class="sub">This device may not see what is running on ${machine.name}.</span></span>
+                </div>
+              </div>
+            `
+          : html`
+              <div class=${`list ov-programs${procsFailed || paused ? ' stale-values' : ''}`}>
+                ${procRows !== null && busyPrograms.length > 0
+                  ? html`
+                      <div class="ov-thead" role="presentation">
+                        <span class="ov-thead-name"></span>
+                        ${TABLE_COLUMNS.filter((c) => cols.includes(c.id)).map(
+                          (c) => html`
+                            <button
+                              type="button"
+                              key=${c.id}
+                              class="ov-th"
+                              data-col=${c.id}
+                              aria-sort=${tableSort === c.id ? 'descending' : 'none'}
+                              onClick=${() => setTableSort(c.id)}
+                            >
+                              ${c.label}
+                            </button>
+                          `,
+                        )}
+                        <span class="chev" aria-hidden="true"></span>
+                      </div>
+                    `
+                  : null}
+                ${procRows === null
+                  ? html`
+                      <div class="row off">
+                        <span class="body"><span class="sub">Checking…</span></span>
+                      </div>
+                    `
+                  : busyPrograms.length === 0
+                    ? html`
+                        <div class="row off">
+                          <span class="body"><span class="sub">Nothing much is running.</span></span>
+                        </div>
+                      `
+                    : busyPrograms.map(
+                        (prog) => html`
+                          <${ProgramRow}
+                            key=${programKey(prog)}
+                            prog=${prog}
+                            cols=${cols}
+                            leaving=${leaving.has(programKey(prog))}
+                            canSwipeStop=${!wide && canKill && !prog.protection}
+                            onOpen=${openProgram}
+                          />
+                        `,
+                      )}
+                ${procRows !== null
+                  ? html`
+                      <button type="button" class="row ov-all-row" onClick=${() => setAllOpen(true)}>
+                        <span class="body"><span class="title">All programs</span></span>
+                        <span class="chev" aria-hidden="true">›</span>
+                      </button>
+                    `
+                  : null}
+              </div>
+            `}
+      `
+    : null;
+
+  const jobsSection =
+    jobsSource.length > 0
+      ? html`
+          <p class="label">Running now</p>
+          <div class="list">
+            ${jobsSource.map(
+              (job) => html`
+                <${ActivityRow}
+                  key=${job.id}
+                  job=${{ ...job, machine: machine.name }}
+                  href=${routeHref({
+                    section: 'machines',
+                    machine: machine.name,
+                    tab: 'activity',
+                    jobId: job.id,
+                  })}
+                  includeMachine=${false}
+                  technical=${technical}
+                  canCancel=${access.cancel}
+                  onStop=${async (j) => {
+                    await onStopJob(j);
+                    pollerRef.current?.refreshNow({ full: true });
+                  }}
+                />
+              `,
+            )}
+          </div>
+        `
+      : null;
+
+  const aboutSection =
+    systemLine || legionVersion || uptime || busyReasonLines.length > 0
+      ? html`
+          <p class="label">About</p>
+          <div class="list">
+            <dl class=${technical ? 'kv' : 'kv plain'}>
+              ${systemLine ? html`<dt>${technical ? 'system' : 'System'}</dt><dd>${systemLine}</dd>` : null}
+              ${legionVersion
+                ? html`
+                    <dt>${technical ? 'legion' : 'Legion'}</dt>
+                    <dd>${technical && machine.build ? `${legionVersion} (${String(machine.build).slice(0, 12)})` : legionVersion}</dd>
+                  `
+                : null}
+              ${uptime ? html`<dt>${technical ? 'up' : 'On for'}</dt><dd>${uptime}</dd>` : null}
+              ${busyReasonLines.length > 0
+                ? html`
+                    <dt>${technical ? 'busy' : 'Busy'}</dt>
+                    <dd class="allows-lines">
+                      ${busyReasonLines.map((line, i) => html`<span key=${i}>${line}</span>`)}
+                    </dd>
+                  `
+                : null}
+            </dl>
+          </div>
+        `
+      : null;
+
+  const selectedProgram = selected
+    ? (procRows || [])
+        .map((r) => describeProgram(r, sys))
+        .find((p) => programKey(p) === programKey(selected.prog)) || selected.prog
+    : null;
 
   return html`
-    <div>
-      ${wide && !hideWideChrome
-        ? html`
-            <div class=${stale ? 'machine-state stale-values' : 'machine-state'}>
-              <span class=${activeBusy ? 'dot busy' : 'dot'} aria-hidden="true"></span>
-              <span>${stateLine}</span>
-            </div>
-          `
-        : null}
-
+    <div class="overview" ref=${rootRef}>
       ${missingFeatures.length > 0
         ? html`
             <${OlderMachineNote}
@@ -463,151 +1270,53 @@ export function OverviewTab({
             />
           `
         : null}
+      <div class="ov-wrap">
+        <div class=${showPrograms ? 'ov-grid has-programs' : 'ov-grid'}>
+          <div class="ov-col ov-col-now">${nowSection}</div>
+          <div class="ov-col ov-col-side">${programsSection}${jobsSection}${aboutSection}</div>
+        </div>
+      </div>
 
-      ${meters.length > 0
-        ? html`
-            ${!(wide && hideWideChrome && missingFeatures.length === 0)
-              ? html`<p class="label">Health</p>`
-              : null}
-            <div class=${stale ? 'list stale-values' : 'list'}>
-              ${meters.map(
-                (m) => html`
-                  <div class=${m.amber ? 'gauge warn' : 'gauge'} key=${m.id}>
-                    <header>
-                      <span>
-                        ${m.label}
-                        ${m.subLabel ? html` <span class="mono dim">${m.subLabel}</span>` : null}
-                      </span>
-                      <span>${m.detail}</span>
-                    </header>
-                    <${Meter} value=${m.pct} level=${m.amber ? 'warn' : ''} />
-                  </div>
-                `,
-              )}
-            </div>
-          `
-        : null}
-
-      ${canGroupProcs
-        ? html`
-            <p class="label">Using it now</p>
-            <div class=${stale ? 'list stale-values' : 'list'}>
-              ${liveProcs === null
-                ? html`
-                    <div class="row off">
-                      <span class="body"><span class="sub">Checking…</span></span>
-                    </div>
-                  `
-                : busyPrograms.length === 0
-                  ? html`
-                      <div class="row off">
-                        <span class="body"><span class="sub">Nothing much is running.</span></span>
-                      </div>
-                    `
-                  : busyPrograms.map(
-                      (prog) => html`
-                        <button
-                          type="button"
-                          class="row"
-                          key=${`${prog.name}:${prog.user || ''}`}
-                          onClick=${() => setSelectedProgram(prog)}
-                        >
-                          <span class="body">
-                            <span class="title">
-                              ${prog.name}
-                              ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
-                            </span>
-                            <span class="sub">${prog.primaryText}</span>
-                          </span>
-                          <span class="chev" aria-hidden="true">›</span>
-                        </button>
-                      `,
-                    )}
-            </div>
-          `
-        : null}
-      ${runningJobs.length > 0
-        ? html`
-            <p class="label">Running now</p>
-            <div class="list">
-              ${runningJobs.map(
-                (job) => html`
-                  <${ActivityRow}
-                    key=${job.id}
-                    job=${{ ...job, machine: machine.name }}
-                    href=${routeHref({
-                      section: 'machines',
-                      machine: machine.name,
-                      tab: 'activity',
-                      jobId: job.id,
-                    })}
-                    includeMachine=${false}
-                    technical=${technical}
-                    canCancel=${canCancel}
-                    onStop=${onStopJob}
-                  />
-                `,
-              )}
-            </div>
-          `
-        : null}
-
-      ${hasAboutRows
-        ? html`
-            <p class="label">About</p>
-            <div class="list">
-              <dl class=${technical ? 'kv' : 'kv plain'}>
-                ${systemLine
-                  ? html`
-                      <dt>${technical ? 'system' : 'System'}</dt>
-                      <dd>${systemLine}</dd>
-                    `
-                  : null}
-                ${technical && sys?.uptime_s != null
-                  ? html`
-                      <dt>up</dt>
-                      <dd>${formatFriendlyUptime(sys.uptime_s)}</dd>
-                    `
-                  : null}
-                ${technical && machine.version
-                  ? html`
-                      <dt>legion</dt>
-                      <dd>${machine.version}</dd>
-                    `
-                  : null}
-                ${busyReasonLines.length > 0
-                  ? html`
-                      <dt>${technical ? 'busy' : 'Busy'}</dt>
-                      <dd class="allows-lines">
-                        ${busyReasonLines.map((line, i) => html`<span key=${i}>${line}</span>`)}
-                      </dd>
-                    `
-                  : technical
-                    ? html`
-                        <dt>busy</dt>
-                        <dd>${busySummary}</dd>
-                      `
-                    : null}
-              </dl>
-            </div>
-          `
-        : null}
-
-      ${selectedProgram
+      ${selected
         ? html`
             <${ProgramSheet}
+              key=${programKey(selected.prog)}
               program=${selectedProgram}
               machine=${machine}
               on=${on}
               link=${link}
               capsStore=${capsStore}
-              canKill=${canKill && canKillTargets}
+              canKill=${canKill}
               technical=${technical}
-              onStopped=${() => pollerRef.current?.refreshNow()}
-              onClose=${() => setSelectedProgram(null)}
+              startAt=${selected.startAt}
+              onStopped=${onProgramStopped}
+              onClose=${() => setSelected(null)}
             />
           `
-        : null}
+        : allOpen
+          ? html`
+              <${AllProgramsSheet}
+                procs=${procsState ? procsState.rows : null}
+                sys=${sys}
+                sort=${allSort}
+                sorts=${sorts}
+                onSort=${setAllSort}
+                onOpen=${(prog) => openProgram(prog, 'detail')}
+                onClose=${() => setAllOpen(false)}
+              />
+            `
+          : sheet === 'disks'
+            ? html`<${DisksSheet} machine=${machine} sys=${sys} technical=${technical} onClose=${() => setSheet(null)} />`
+            : sheet === 'unreported'
+              ? html`
+                  <${NotReportedSheet}
+                    machine=${machine}
+                    items=${unreported}
+                    technical=${technical}
+                    onClose=${() => setSheet(null)}
+                  />
+                `
+              : null}
     </div>
   `;
 }
