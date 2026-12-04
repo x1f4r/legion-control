@@ -3136,6 +3136,114 @@ mod tests {
         Ok(())
     }
 
+    /// A `meta.whoami` over the local pipe that is still in flight when the pipe's epoch moves on
+    /// (unpair, re-pair, reset) must not name this computer when its answer finally arrives.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn a_whoami_answer_from_an_older_pipe_epoch_names_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use legion_link::proto::{HelloResult, PROTOCOL, Request, Response as ProtoResp, VERSION};
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir()?;
+        let store = AppStore::in_dir(dir.path());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (started_tx, release_rx) = (Arc::clone(&started), Arc::clone(&release));
+        let opener: legion_link::SessionOpener = Arc::new(move |entry, _, cancel| {
+            let (started_tx, release_rx) = (Arc::clone(&started_tx), Arc::clone(&release_rx));
+            Box::pin(async move {
+                let (client_in, mut server_out) = tokio::io::duplex(16 * 1024);
+                let (server_in, client_out) = tokio::io::duplex(16 * 1024);
+                let node = entry.node.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(server_in);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(req) = serde_json::from_str::<Request>(&line) else {
+                            break;
+                        };
+                        let reply = if req.method == "hello" {
+                            let hello = HelloResult {
+                                node: node.clone(),
+                                node_explicit: None,
+                                node_id: None,
+                                version: VERSION.to_owned(),
+                                build: None,
+                                protocol: PROTOCOL,
+                                os: "linux".to_owned(),
+                                arch: "x86_64".to_owned(),
+                                systems: vec![],
+                                system: None,
+                                boot_id: None,
+                            };
+                            ProtoResp::ok(req.id, serde_json::to_value(hello).unwrap_or_default())
+                        } else {
+                            started_tx.notify_one();
+                            release_rx.notified().await;
+                            ProtoResp::ok(req.id, serde_json::json!({ "node": "tower" }))
+                        };
+                        if let Ok(encoded) = serde_json::to_string(&reply) {
+                            let _ = server_out
+                                .write_all(format!("{encoded}\n").as_bytes())
+                                .await;
+                        }
+                        line.clear();
+                    }
+                });
+                legion_link::Session::open_io(
+                    client_in,
+                    client_out,
+                    &entry.node,
+                    None,
+                    Duration::from_secs(5),
+                    cancel,
+                )
+                .await
+            })
+        });
+        let backend = Arc::new(LinkBackend::with_opener(
+            store,
+            Some("/usr/bin/legion".to_owned()),
+            opener,
+        ));
+        let whoami = |backend: Arc<LinkBackend>| {
+            tokio::spawn(async move {
+                backend
+                    .call(
+                        CallRequest {
+                            id: None,
+                            tool: "meta.whoami".to_owned(),
+                            args: serde_json::json!({}),
+                            on: Some(serde_json::json!(LOCAL_NODE_ID)),
+                        },
+                        None,
+                    )
+                    .await
+            })
+        };
+
+        let stale = whoami(Arc::clone(&backend));
+        started.notified().await;
+        backend
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_fresh_epoch(LOCAL_NODE_ID);
+        release.notify_one();
+        assert_eq!(stale.await??["node"], "tower");
+        assert_eq!(attached_local_node(&backend), None);
+
+        // The same answer within one epoch does name this computer, so the check above is real.
+        let fresh = whoami(Arc::clone(&backend));
+        started.notified().await;
+        release.notify_one();
+        assert_eq!(fresh.await??["node"], "tower");
+        assert_eq!(attached_local_node(&backend).as_deref(), Some("tower"));
+        Ok(())
+    }
+
     /// Review repro (round 2): unpairing a stored `local` left the live link with no `local`
     /// entry at all, so files on this computer failed to open until the app restarted.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
