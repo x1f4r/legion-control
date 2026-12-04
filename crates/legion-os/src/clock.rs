@@ -1,24 +1,26 @@
 //! System clock synchronisation status.
 //!
-//! On Linux this reads the kernel's `adjtimex(2)` status flags directly without spawning any
-//! subprocess or requiring elevated privileges. On macOS and Windows it returns `None` so callers
+//! On Linux this reads the kernel's `adjtimex(2)` `maxerror` directly without spawning any
+//! subprocess or requiring elevated privileges, matching systemd's `ntp_synced()` rule (`maxerror`
+//! under 16 seconds) so time services such as `chrony` without `rtcsync` (which deliberately keep
+//! `STA_UNSYNC` set) are reported accurately. On macOS and Windows it returns `None` so callers
 //! rely on timestamp comparison instead.
 
-/// Linux `adjtimex(2)` return code indicating the clock is unsynchronised (`TIME_ERROR`).
-pub const LINUX_TIME_ERROR: i32 = 5;
+/// Maximum kernel `timex.maxerror` (in microseconds) considered synchronised (16 seconds),
+/// matching systemd's `timedatectl` / `ntp_synced()` threshold.
+pub const LINUX_MAX_ERROR_US: i64 = 16_000_000;
 
-/// Linux `timex.status` bit set when the kernel clock is unsynchronised (`STA_UNSYNC`).
-pub const LINUX_STA_UNSYNC: i32 = 0x0040;
-
-/// Classifies a Linux `adjtimex(2)` return value and `timex.status` bitfield.
+/// Classifies a Linux `adjtimex(2)` return value and `timex.maxerror` (in microseconds).
 ///
-/// Returns `None` on syscall error (`rc < 0`), `Some(false)` when either `TIME_ERROR` is returned
-/// or `STA_UNSYNC` is set, and `Some(true)` otherwise.
-pub fn classify_linux_adjtimex(rc: i32, status: i32) -> Option<bool> {
+/// Matches systemd's `ntp_synced()` check: returns `None` on syscall error (`rc < 0`), `Some(true)`
+/// when `maxerror` is below 16 seconds (`0 <= maxerror < 16_000_000`), and `Some(false)` otherwise.
+/// `STA_UNSYNC` and `TIME_ERROR` are intentionally ignored because `chrony` without `rtcsync` and
+/// hypervisor-synced guests keep `STA_UNSYNC` set while maintaining a small `maxerror`.
+pub fn classify_linux_adjtimex(rc: i32, maxerror_us: i64) -> Option<bool> {
     if rc < 0 {
         return None;
     }
-    Some(rc != LINUX_TIME_ERROR && (status & LINUX_STA_UNSYNC) == 0)
+    Some((0..LINUX_MAX_ERROR_US).contains(&maxerror_us))
 }
 
 /// Returns whether the operating system reports that the system clock is synchronised with a time
@@ -31,13 +33,13 @@ pub fn is_synchronized() -> Option<bool> {
     {
         // SAFETY: `libc::timex` is a plain C struct; zero-initialising it sets `modes = 0` so
         // `adjtimex` performs a read-only query of kernel clock state without modifying anything.
-        #[allow(unsafe_code)]
-        let (rc, status) = unsafe {
+        #[allow(unsafe_code, clippy::unnecessary_cast)]
+        let (rc, maxerror_us) = unsafe {
             let mut tx: libc::timex = std::mem::zeroed();
             let rc = libc::adjtimex(&mut tx);
-            (rc, tx.status)
+            (rc, tx.maxerror as i64)
         };
-        classify_linux_adjtimex(rc, status)
+        classify_linux_adjtimex(rc, maxerror_us)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -50,24 +52,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classify_linux_adjtimex_handles_synced_unsynced_and_error() {
+    fn classify_linux_adjtimex_uses_systemd_maxerror_threshold() {
         assert_eq!(classify_linux_adjtimex(0, 0), Some(true));
-        assert_eq!(classify_linux_adjtimex(0, 0x0001), Some(true));
+        assert_eq!(classify_linux_adjtimex(0, 883_000), Some(true));
         assert_eq!(
-            classify_linux_adjtimex(LINUX_TIME_ERROR, LINUX_STA_UNSYNC),
+            classify_linux_adjtimex(0, LINUX_MAX_ERROR_US - 1),
+            Some(true)
+        );
+        // chrony without rtcsync returns TIME_ERROR (5) with a small maxerror -> still synced.
+        assert_eq!(classify_linux_adjtimex(5, 250_000), Some(true));
+        // Unsynchronised kernel starts at maxerror = 16_000_000 us.
+        assert_eq!(classify_linux_adjtimex(5, LINUX_MAX_ERROR_US), Some(false));
+        assert_eq!(
+            classify_linux_adjtimex(0, LINUX_MAX_ERROR_US + 1),
             Some(false)
         );
-        assert_eq!(classify_linux_adjtimex(0, LINUX_STA_UNSYNC), Some(false));
-        assert_eq!(classify_linux_adjtimex(LINUX_TIME_ERROR, 0), Some(false));
+        assert_eq!(classify_linux_adjtimex(0, -1), Some(false));
         assert_eq!(classify_linux_adjtimex(-1, 0), None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_constants_match_libc() {
-        assert_eq!(LINUX_TIME_ERROR, libc::TIME_ERROR);
-        assert_eq!(LINUX_STA_UNSYNC, libc::STA_UNSYNC);
-        // Live call must succeed and return a boolean without panicking.
+    fn linux_live_adjtimex_succeeds() {
         assert!(is_synchronized().is_some());
     }
 }
