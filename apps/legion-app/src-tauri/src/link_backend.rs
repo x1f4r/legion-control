@@ -117,6 +117,9 @@ fn label_discovery_result(tool: &str, answering: &str, mut value: Value) -> Valu
 /// Returns `true` only in debug builds when the loopback test switch is explicitly enabled (either
 /// via `LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS=1` or an `allow-loopback-endpoints` marker file in the
 /// app data directory). Always returns `false` in release builds.
+/// How often the ratchet hook tries to save before leaving the save to the next state change.
+const RATCHET_SAVE_ATTEMPTS: usize = 2;
+
 /// Builds the live [`Link`] for `cfg` and has it persist its own config changes (the sealed
 /// ratchet) to `store` through `state`. Every [`Link`] the backend installs is built here, so none
 /// comes up without that hook.
@@ -160,8 +163,13 @@ fn runtime_link(
         if !changed {
             return;
         }
-        if persist.save(&updated).is_ok() {
-            guard.data = updated;
+        // The ratchet holds in memory first, so a failed save never leaves this copy unsealed
+        // while the live link is sealed; any later save carries it to disk too.
+        guard.data = updated;
+        for _ in 0..RATCHET_SAVE_ATTEMPTS {
+            if persist.save(&guard.data).is_ok() {
+                break;
+            }
         }
     }));
     link
@@ -2841,6 +2849,57 @@ mod tests {
         let restarted = LinkBackend::with_opener(store.clone(), None, fleet.opener());
         let guard = restarted.state.lock().unwrap_or_else(|p| p.into_inner());
         assert!(guard.link.config().node("studio").is_some_and(|n| n.sealed));
+        Ok(())
+    }
+
+    /// When the ratchet engages while the state file cannot be written, the in-memory state is
+    /// sealed anyway, so the next save that does go through carries the ratchet to disk.
+    #[tokio::test]
+    async fn a_ratchet_whose_save_fails_is_kept_in_memory_and_saved_later()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use legion_link::testing::{SealedFleet, TargetAuth};
+
+        let fleet = SealedFleet::new("studio", &["tower"], TargetAuth::Accept)?;
+        let dir = tempfile::tempdir()?;
+        let store = AppStore::in_dir(dir.path());
+        let backend = LinkBackend::with_opener(store.clone(), None, fleet.opener());
+        let key = DeviceKey::generate()?.to_openssh()?.to_string();
+        let tower = LinkNode::ssh("tower", fleet.ssh_target(), None);
+        let studio = LinkNode::learned("studio", fleet.ssh_target(), None, "tower");
+        let link = {
+            let mut guard = backend.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.data.link.device_key = Some(key.clone());
+            guard.data.link.upsert_node(tower.clone());
+            guard.data.link.upsert_node(studio.clone());
+            store.save(&guard.data)?;
+            guard.link.set_device_key(key)?;
+            guard.link.upsert_node(tower);
+            guard.link.upsert_node(studio);
+            guard.link.clone()
+        };
+
+        // A directory where the state file goes makes every save fail.
+        std::fs::remove_file(store.path())?;
+        std::fs::create_dir(store.path())?;
+        std::fs::write(store.path().join("keep"), b"")?;
+        let answer = tokio::time::timeout(
+            Duration::from_secs(30),
+            link.call_machine("studio", "meta.whoami", serde_json::json!({}), |_| {}),
+        )
+        .await;
+        std::fs::remove_dir_all(store.path())?;
+        assert_eq!(answer??.value["node"], serde_json::json!("studio"));
+        assert!(!store.path().exists(), "the save was expected to fail");
+        {
+            let guard = backend.state.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                guard.data.link.node("studio").is_some_and(|n| n.sealed),
+                "a failed save must not leave the in-memory state unsealed"
+            );
+        }
+
+        backend.select_node("tower".to_owned()).await?;
+        assert!(store.load()?.link.node("studio").is_some_and(|n| n.sealed));
         Ok(())
     }
 
