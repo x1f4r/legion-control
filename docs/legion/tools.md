@@ -308,7 +308,7 @@ Star (and optionally pin) a file or folder in the fleet-wide `favorites.toml` li
 
 Effect: `read`
 
-List fleet-wide starred and pinned files and folders from `favorites.toml`. Filter by `machine` or `pinned`. Returns `{id, machine, path, kind, category?, label?, pinned, added_at, added_by}` and, cheaply, `exists` for entries on this node. Omits entries outside the caller's `paths`.
+List fleet-wide starred and pinned files and folders from `favorites.toml`. Filter by `machine` or `pinned`. Returns `{id, machine, path, kind, category?, label?, pinned, added_at, added_by}` and, cheaply, `exists` and `gone?` (`bin`, `volume`, or `missing`) for entries on this node. Omits entries outside the caller's `paths`.
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
