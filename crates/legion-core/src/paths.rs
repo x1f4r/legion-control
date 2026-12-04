@@ -125,8 +125,8 @@ impl Paths {
         self
     }
 
-    /// The same directories, with `program` standing for the legion executable this node runs, as
-    /// a test names it instead of its own test binary.
+    /// The same directories, with `program` standing for the path recorded for the legion
+    /// executable this node runs, as a test names it instead of its own test binary.
     #[must_use]
     pub fn with_program(mut self, program: impl Into<PathBuf>) -> Paths {
         self.program = Some(program.into());
@@ -135,11 +135,13 @@ impl Paths {
 
     /// The legion executable this node runs, and that every forced `legion gate` command names:
     /// the one [`Paths::with_program`] gave, or the running executable as recorded at startup.
+    /// It is that path whether or not a file is there now, as while an update replaces it.
     pub fn program(&self) -> Option<PathBuf> {
-        match &self.program {
-            Some(program) => Some(program.clone()),
-            None => crate::exe::current_exe().ok(),
-        }
+        let recorded = match &self.program {
+            Some(program) => program.clone(),
+            None => crate::exe::recorded_exe()?,
+        };
+        Some(crate::exe::without_deleted_suffix(&recorded))
     }
 
     /// Where the configuration files live. It may not exist: every file then takes its default.

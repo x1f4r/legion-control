@@ -4152,6 +4152,38 @@ role = "bin"
         }
     }
 
+    #[test]
+    fn the_program_s_directory_stays_kept_while_the_program_is_away() {
+        // Mid-upgrade the program may be missing for a moment, and on Linux the running one is
+        // named `legion (deleted)` once a new binary is renamed over it. Its directory is easiest
+        // to plant in just then.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+
+[principals.wide]
+role = "wide"
+"#,
+        );
+        for recorded in [bin.join("legion"), bin.join("legion (deleted)")] {
+            let paths = under(dir.path()).with_program(&recorded);
+            assert_eq!(paths.program(), Some(bin.join("legion")));
+            let wide = policy.grant("wide", &paths);
+            assert!(wide.check_path("~/projects/a.txt", Access::Write).is_ok());
+            for path in ["~/.local/bin/legion", "~/.local/bin/git"] {
+                let error = wide.check_path(path, Access::Write).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied, "{path}");
+            }
+            assert!(wide.check_tree(&bin).is_err());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_program_run_through_a_symbolic_link_keeps_the_link_s_directory_too() {
