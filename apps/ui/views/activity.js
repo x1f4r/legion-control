@@ -28,6 +28,57 @@ function targetFor(machineName, nodeName) {
   return machineName || nodeName || undefined;
 }
 
+/**
+ * Reloads a job list every second while it shows a running transfer, so progress and the final
+ * state stay current. Stops while the app is suspended (hidden or in the background) and loads
+ * once on resume. `key` restarts the timer when the list's scope changes.
+ */
+export function useLiveTransferPolling(jobs, link, reload, key = '') {
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
+  const hasRunningTransferJob = useMemo(
+    () => Boolean(jobs?.some((j) => j.kind === 'transfer' && (j.state === 'running' || j.state === 'starting'))),
+    [jobs],
+  );
+
+  useEffect(() => {
+    if (!hasRunningTransferJob) return undefined;
+    let timer = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (timer === null && !link.isAppSuspended?.()) {
+        timer = window.setInterval(() => {
+          if (link.isAppSuspended?.()) {
+            stopTimer();
+            return;
+          }
+          reloadRef.current();
+        }, 1000);
+      }
+    };
+    startTimer();
+    const unsubSuspend =
+      typeof link?.onAppSuspend === 'function' ? link.onAppSuspend(() => stopTimer()) : () => {};
+    const unsubResume =
+      typeof link?.onAppResume === 'function'
+        ? link.onAppResume(() => {
+            startTimer();
+            reloadRef.current();
+          })
+        : () => {};
+    return () => {
+      unsubSuspend();
+      unsubResume();
+      stopTimer();
+    };
+  }, [hasRunningTransferJob, key, link]);
+}
+
 export function ActivityDetail({
   machineName,
   nodeName,
@@ -651,47 +702,7 @@ export function ActivityView({
   }, [jobsByMachine]);
 
   // Poll live transfer jobs while visible so progress bars stay up to date.
-  const hasRunningTransferJob = useMemo(
-    () => Boolean(jobs?.some((j) => j.kind === 'transfer' && (j.state === 'running' || j.state === 'starting'))),
-    [jobs],
-  );
-
-  useEffect(() => {
-    if (!hasRunningTransferJob) return undefined;
-    let timer = null;
-    const stopTimer = () => {
-      if (timer !== null) {
-        window.clearInterval(timer);
-        timer = null;
-      }
-    };
-    const startTimer = () => {
-      if (timer === null && !link.isAppSuspended?.()) {
-        timer = window.setInterval(() => {
-          if (link.isAppSuspended?.()) {
-            stopTimer();
-            return;
-          }
-          load(targetNames);
-        }, 1000);
-      }
-    };
-    startTimer();
-    const unsubSuspend =
-      typeof link?.onAppSuspend === 'function' ? link.onAppSuspend(() => stopTimer()) : () => {};
-    const unsubResume =
-      typeof link?.onAppResume === 'function'
-        ? link.onAppResume(() => {
-            startTimer();
-            load(targetNames);
-          })
-        : () => {};
-    return () => {
-      unsubSuspend();
-      unsubResume();
-      stopTimer();
-    };
-  }, [hasRunningTransferJob, targetKey, link]);
+  useLiveTransferPolling(jobs, link, () => load(targetNames), targetKey);
 
   async function handleStopJob(job) {
     setError(null);
