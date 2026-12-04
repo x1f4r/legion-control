@@ -296,7 +296,11 @@ impl Session {
                     if let Some(h) = handle.take() {
                         h.close(CLOSE_GRACE).await;
                     }
-                    return Err(OpenError::Unsupported(err.with_machine(machine)));
+                    // The refusal may carry the peer's own details; keep it from claiming
+                    // anything only this device may say, such as `details.sent`.
+                    return Err(OpenError::Unsupported(
+                        crate::strip_remote_sent(err).with_machine(machine),
+                    ));
                 }
                 Ok(Err(failure)) => {
                     drop(writer);

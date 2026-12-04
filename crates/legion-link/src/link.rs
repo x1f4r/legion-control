@@ -610,6 +610,9 @@ struct LinkInner {
     /// Sessions displaced by a config update while callers may still hold clones; reaped by
     /// `close_idle` once no caller holds a reference or in-flight call, or closed by `forget`.
     retired: Mutex<Vec<LiveSession>>,
+    /// Counts [`Link::note_resumed`] calls, so an open that straddles one can tell its session
+    /// may predate the suspend.
+    resume_epoch: std::sync::atomic::AtomicU64,
     active_calls: Mutex<HashMap<String, CancellationToken>>,
     /// Learned nodes that rejected our device key with `device_removed_or_unknown`; bypassed in
     /// favour of a relay until the recorded deadline.
@@ -838,6 +841,7 @@ impl Link {
                 pairing_nodes: Mutex::new(HashSet::new()),
                 slots: Mutex::new(HashMap::new()),
                 retired: Mutex::new(Vec::new()),
+                resume_epoch: std::sync::atomic::AtomicU64::new(0),
                 active_calls: Mutex::new(HashMap::new()),
                 unsynced_until: Mutex::new(HashMap::new()),
                 routes: Mutex::new(HashMap::new()),
@@ -2659,7 +2663,7 @@ impl Link {
         route_policy: ContentRoutePolicy,
         cancel: CancellationToken,
     ) -> Result<ContentStream, ErrorBody> {
-        self.open_content_inner(
+        self.open_content_across_sleep(
             machine,
             path,
             offset,
@@ -2684,7 +2688,7 @@ impl Link {
         length: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<ContentStream, ErrorBody> {
-        self.open_content_inner(
+        self.open_content_across_sleep(
             machine,
             path,
             offset,
@@ -3723,6 +3727,95 @@ impl Link {
         close_idle_inner(&self.inner).await;
     }
 
+    /// Opens content through [`Self::open_content_inner`], and once more on fresh sessions when
+    /// the first attempt failed after a `get` gave up on a deadline this process slept through (an
+    /// app frozen in the background while the `get` waited for its reply). A `get` changes nothing
+    /// on the node, so asking again is safe although the first request was written; any other
+    /// failure is returned as it is.
+    ///
+    /// Only this process can tell it slept: the signal comes from [`crate::suspend::watch`], never
+    /// from an error a peer could have shaped, and the second attempt is not watched, so a read is
+    /// retried at most once.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_content_across_sleep(
+        &self,
+        machine: &str,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        route_policy: ContentRoutePolicy,
+        cancel: CancellationToken,
+        park_pool: Option<Arc<ParkedStreamPool>>,
+    ) -> Result<ContentStream, ErrorBody> {
+        let (first, slept) = crate::suspend::watch(self.open_content_inner(
+            machine,
+            path,
+            offset,
+            length,
+            route_policy.clone(),
+            cancel.clone(),
+            park_pool.clone(),
+        ))
+        .await;
+        match first {
+            Err(_) if slept && !cancel.is_cancelled() => {
+                // Whatever was pooled before the sleep is suspect, not only the session that
+                // carried this request.
+                self.note_resumed();
+                self.open_content_inner(
+                    machine,
+                    path,
+                    offset,
+                    length,
+                    route_policy,
+                    cancel,
+                    park_pool,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    /// Stops handing out the sessions opened before this device was suspended, for example when an
+    /// app returns from the background. The operating system or the network may have dropped
+    /// their connections while nothing ran, and a request on such a connection would wait out its
+    /// whole timeout instead of failing fast, so the next request to each machine opens a fresh
+    /// session. Calls and streams still running on an old session finish on it, and the idle
+    /// reaper closes it once they are done.
+    ///
+    /// A session still being opened when this is called is handed to the request that asked for
+    /// it and then set aside too, since its connection may date from before the suspend.
+    ///
+    /// Does no I/O and starts no task, so it may be called from any thread, including a platform
+    /// lifecycle callback outside the async runtime, and arms no timer while the device is idle.
+    pub fn note_resumed(&self) {
+        // Counted before the pooled sessions are taken: see `install_or_retire`.
+        self.inner.resume_epoch.fetch_add(1, Ordering::SeqCst);
+        let slots: Vec<Arc<NodeSlot>> = self
+            .inner
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for slot in slots {
+            let old = slot
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(old) = old {
+                self.inner
+                    .retired
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(old);
+            }
+        }
+    }
+
     /// Closes every open session cleanly.
     pub async fn close(&self) {
         let slots: Vec<Arc<NodeSlot>> = {
@@ -3937,6 +4030,10 @@ impl Link {
                 .push(old);
         }
 
+        // Read only now that this request is sure to open a session: a resume counted before
+        // here predates the open and does not concern it, and one counted after is caught by
+        // `install_or_retire`.
+        let open_epoch = self.inner.resume_epoch.load(Ordering::SeqCst);
         let session = (self.inner.opener)(entry.clone(), device_key, cancel)
             .await
             .map_err(|err| mark_not_sent(classify_open_error(node, err)))?;
@@ -3971,10 +4068,7 @@ impl Link {
             in_flight: Arc::new(AtomicUsize::new(0)),
             stream_capabilities: Arc::new(Mutex::new(None)),
         };
-        *slot
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(live.clone());
+        self.install_or_retire(&slot, &live, open_epoch);
         Ok(live)
     }
 
@@ -3990,6 +4084,39 @@ impl Link {
                 current: Mutex::new(None),
             })
         }))
+    }
+
+    /// Pools `live`, just opened for `slot`, for later requests, unless the device was resumed
+    /// ([`Link::note_resumed`]) since its open began at `open_epoch`: its connection may then
+    /// date from before the suspend, so it is set aside instead. The request that opened it uses
+    /// it either way.
+    ///
+    /// The count is read and the session stored under `slot.current`'s lock, which
+    /// `note_resumed` takes only after counting. If this takes the lock first, the session is
+    /// pooled and `note_resumed` then sets it aside. If `note_resumed` takes it first, the lock's
+    /// release there and acquire here make its count happen before this read, which therefore
+    /// sees it. Rust's memory model guarantees that on ARM64 as on x86, however the CPU orders
+    /// plain stores; `SeqCst` on both sides is more than the lock needs, so the argument never
+    /// rests on the weakest ordering that happens to work.
+    fn install_or_retire(&self, slot: &NodeSlot, live: &LiveSession, open_epoch: u64) {
+        let set_aside = {
+            let mut current = slot
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.inner.resume_epoch.load(Ordering::SeqCst) == open_epoch {
+                current.replace(live.clone())
+            } else {
+                Some(live.clone())
+            }
+        };
+        if let Some(old) = set_aside {
+            self.inner
+                .retired
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(old);
+        }
     }
 
     fn ensure_reaper(&self) {
@@ -4058,9 +4185,13 @@ async fn close_idle_inner(inner: &LinkInner) {
         }
         *retired = keep;
     }
+    let mut closing = JoinSet::new();
     for session in to_close {
-        session.close().await;
+        closing.spawn(async move {
+            session.close().await;
+        });
     }
+    while closing.join_next().await.is_some() {}
 }
 
 async fn default_open_session(

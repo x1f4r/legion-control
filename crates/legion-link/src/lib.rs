@@ -250,6 +250,8 @@ pub use legion_proto as proto;
 /// Cancellation token re-exported from `tokio-util`.
 pub use tokio_util::sync::CancellationToken;
 
+mod suspend;
+
 #[cfg(test)]
 mod decode_tests {
     use super::*;
