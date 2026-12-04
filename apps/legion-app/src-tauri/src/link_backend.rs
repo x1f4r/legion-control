@@ -1617,6 +1617,17 @@ impl Backend for LinkBackend {
         })
     }
 
+    fn note_resumed(&self) {
+        let link = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.link.clone()
+        };
+        link.note_resumed();
+    }
+
     fn learn(&self) -> BoxFuture<'_, Result<LearnResult, AppError>> {
         Box::pin(async move {
             let _op = self.track_operation();
@@ -3405,7 +3416,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalidate_sessions_closes_cached_session_so_next_call_reconnects()
+    async fn invalidate_sessions_and_resuming_make_the_next_call_reconnect()
     -> Result<(), Box<dyn std::error::Error>> {
         use legion_link::proto::{HelloResult, PROTOCOL, Request, Response, method};
         use std::sync::Arc;
@@ -3515,6 +3526,24 @@ mod tests {
             )
             .await?;
         assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // Returning from the background sets the session aside without waiting for anything, so
+        // the next call opens a fresh one, which is reused in turn.
+        backend.note_resumed();
+        for _ in 0..2 {
+            backend
+                .call(
+                    CallRequest {
+                        id: None,
+                        tool: "sys.info".to_owned(),
+                        args: serde_json::json!({}),
+                        on: Some(Value::String("tower".to_owned())),
+                    },
+                    None,
+                )
+                .await?;
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
         Ok(())
     }
 

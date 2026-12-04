@@ -3723,6 +3723,40 @@ impl Link {
         close_idle_inner(&self.inner).await;
     }
 
+    /// Stops handing out the sessions opened before this device was suspended, for example when an
+    /// app returns from the background. The operating system or the network may have dropped
+    /// their connections while nothing ran, and a request on such a connection would wait out its
+    /// whole timeout instead of failing fast, so the next request to each machine opens a fresh
+    /// session. Calls and streams still running on an old session finish on it, and the idle
+    /// reaper closes it once they are done.
+    ///
+    /// Does no I/O and starts no task, so it may be called from any thread, including a platform
+    /// lifecycle callback outside the async runtime, and arms no timer while the device is idle.
+    pub fn note_resumed(&self) {
+        let slots: Vec<Arc<NodeSlot>> = self
+            .inner
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for slot in slots {
+            let old = slot
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(old) = old {
+                self.inner
+                    .retired
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(old);
+            }
+        }
+    }
+
     /// Closes every open session cleanly.
     pub async fn close(&self) {
         let slots: Vec<Arc<NodeSlot>> = {

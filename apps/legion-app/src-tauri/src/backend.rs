@@ -615,6 +615,11 @@ pub trait Backend: Send + Sync {
     /// Closes cached transport sessions so the next call opens a fresh connection.
     fn invalidate_sessions(&self) -> BoxFuture<'_, Result<(), AppError>>;
 
+    /// Called synchronously as the app returns from the background, before the interface can
+    /// make a request: stops reusing sessions opened before the app was suspended, since their
+    /// connections may have been dropped meanwhile. Does no I/O.
+    fn note_resumed(&self) {}
+
     /// Learns direct SSH endpoints for every answering machine in the fleet and persists them.
     fn learn(&self) -> BoxFuture<'_, Result<LearnResult, AppError>>;
 
