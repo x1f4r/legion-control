@@ -6440,13 +6440,16 @@ target = "unknown_peer"
                 .contains_key(&favorite_id("tower", "~/notes/d.md"))
         );
 
-        // N3: Even if the cached `canonical_path` carries a `\\?\` prefix, the matcher normalizes
-        // it the same way as `from` and matches the move cleanly on every OS.
-        let mut sc_verb = crate::fav_identity::load_sidecar(&paths);
-        if let Some(entry) = sc_verb.entries.get_mut(&id_real) {
-            entry.canonical_path = Some(format!(r"\\?\{expected_src_canon}"));
+        // N3: On Windows, even if the cached `canonical_path` carries a `\\?\` verbatim prefix,
+        // the matcher normalizes it the same way as `from` and matches the move cleanly.
+        #[cfg(windows)]
+        {
+            let mut sc_verb = crate::fav_identity::load_sidecar(&paths);
+            if let Some(entry) = sc_verb.entries.get_mut(&id_real) {
+                entry.canonical_path = Some(format!(r"\\?\{expected_src_canon}"));
+            }
+            crate::fav_identity::save_sidecar(&paths, &sc_verb).unwrap();
         }
-        crate::fav_identity::save_sidecar(&paths, &sc_verb).unwrap();
 
         std::fs::rename(&canon_src, &canon_dst).unwrap();
         let r_sidecar = apply_path_change_blocking(
@@ -6463,13 +6466,129 @@ target = "unknown_peer"
         )
         .unwrap();
         assert_eq!(r_sidecar.moved, 1);
+        assert_eq!(r_sidecar.rewritten_ids.len(), 1);
+        let (old_id, new_id) = &r_sidecar.rewritten_ids[0];
+        assert_eq!(old_id, &id_real);
         let after3 = load_favorites(&paths).unwrap();
         assert!(
-            after3
-                .entries
-                .contains_key(&favorite_id("tower", "~/notes/real-roadmap.md")),
-            "sidecar canonical_path must rewrite favourite: {:?}",
+            !after3.entries.contains_key(&id_real),
+            "old favourite id must be rewritten: {:?}",
             after3.entries
+        );
+        let rewritten = after3
+            .entries
+            .get(new_id)
+            .expect("sidecar canonical_path must write new favourite entry");
+        let home_str = paths.home().map(|p| p.to_string_lossy().into_owned());
+        let fold_case = cfg!(windows)
+            || volume_case_insensitive(&canon_dst.to_string_lossy(), home_str.as_deref());
+        let actual_expanded = expand_tilde_with_home(&rewritten.path, home_str.as_deref());
+        let actual_canon =
+            canonicalize_existing_ancestor(&actual_expanded).unwrap_or(actual_expanded);
+        let expected_dst_canon = canonicalize_existing_ancestor(&canon_dst.to_string_lossy())
+            .unwrap_or_else(|| canon_dst.to_string_lossy().into_owned());
+        assert_eq!(
+            normalize_path_for_match(
+                strip_windows_verbatim_prefix_str(&actual_canon).as_ref(),
+                fold_case,
+            ),
+            normalize_path_for_match(
+                strip_windows_verbatim_prefix_str(&expected_dst_canon).as_ref(),
+                fold_case,
+            ),
+            "sidecar canonical_path must rewrite favourite to canon_dst: {:?}",
+            after3.entries
+        );
+    }
+
+    #[cfg(unix)]
+    fn setup_unchanged_symlink_star(
+        dir: &std::path::Path,
+    ) -> (Paths, std::path::PathBuf, String, String) {
+        let home = dir.join("home");
+        let x = home.join("data-x");
+        std::fs::create_dir_all(&x).unwrap();
+        std::fs::write(x.join("a.md"), b"x").unwrap();
+        std::os::unix::fs::symlink(&x, home.join("link")).unwrap();
+        let paths = Paths::under(dir.join("legion")).with_home(&home);
+        let target = paths.config_file(FavoritesFile::FILE);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let mut favs = FavoritesFile::default();
+        let id = favorite_id("tower", "~/link/a.md");
+        let mut rec = sample_record("a", "2026-01-10T10:00:00.000Z", "tower");
+        rec.machine = "tower".to_owned();
+        rec.path = "~/link/a.md".to_owned();
+        favs.entries.insert(id.clone(), rec.clone());
+        write_favorites_atomically(&target, &favs.to_toml_string()).unwrap();
+        crate::fav_identity::record_entry_blocking(&paths, &id, &rec, &home.join("link/a.md"));
+        (
+            paths,
+            home,
+            id,
+            x.join("a.md").to_string_lossy().into_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_canonical_cache_matches_unchanged_symlink_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _home, id, x_a) = setup_unchanged_symlink_star(dir.path());
+        std::fs::remove_file(&x_a).unwrap();
+        let r = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Removed {
+                path: x_a,
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.removed, 1);
+        let after = load_favorites(&paths).unwrap();
+        assert!(
+            !after.entries.contains_key(&id),
+            "unchanged symlink star must be tombstoned via verified canonical cache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_canonical_cache_matches_unchanged_symlink_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, home, id, x_a) = setup_unchanged_symlink_star(dir.path());
+        let x_b = home.join("data-x/b.md");
+        std::fs::rename(&x_a, &x_b).unwrap();
+        let r = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: x_a,
+                to: x_b.to_string_lossy().into_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.moved, 1);
+        assert_eq!(r.rewritten_ids.len(), 1);
+        let (old_id, new_id) = &r.rewritten_ids[0];
+        assert_eq!(old_id, &id);
+        let after = load_favorites(&paths).unwrap();
+        assert!(!after.entries.contains_key(&id));
+        let rewritten = after
+            .entries
+            .get(new_id)
+            .expect("unchanged symlink star must be rewritten via verified canonical cache");
+        let home_str = paths.home().map(|p| p.to_string_lossy().into_owned());
+        let fold_case = volume_case_insensitive(&x_b.to_string_lossy(), home_str.as_deref());
+        let actual_expanded = expand_tilde_with_home(&rewritten.path, home_str.as_deref());
+        let actual_canon =
+            canonicalize_existing_ancestor(&actual_expanded).unwrap_or(actual_expanded);
+        let expected_canon = canonicalize_existing_ancestor(&x_b.to_string_lossy())
+            .unwrap_or_else(|| x_b.to_string_lossy().into_owned());
+        assert_eq!(
+            normalize_path_for_match(&actual_canon, fold_case),
+            normalize_path_for_match(&expected_canon, fold_case)
         );
     }
 

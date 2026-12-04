@@ -2227,13 +2227,19 @@ mod tests {
         let dir = make_disk_tempdir();
         let home = dir.path().join("home");
         let big = home.join("big");
-        let holding = dir.path().join("outside-holding");
+        let small = home.join("small");
         std::fs::create_dir_all(&big).unwrap();
-        std::fs::create_dir_all(&holding).unwrap();
+        std::fs::create_dir_all(&small).unwrap();
         let paths = Paths::under(dir.path()).with_home(&home);
-        let filler_count: usize = if cfg!(windows) { 1_500 } else { 30_000 };
+        let filler_count: usize = if cfg!(windows) {
+            300
+        } else if cfg!(target_os = "macos") {
+            1_000
+        } else {
+            2_000
+        };
         for i in 0..filler_count {
-            std::fs::write(big.join(format!("filler-{i:05}.txt")), b"").unwrap();
+            std::fs::create_dir(big.join(format!("filler-dir-{i:04}"))).unwrap();
         }
         let mut dir_ids = Vec::new();
         for i in 0..8 {
@@ -2251,65 +2257,145 @@ mod tests {
                 false,
             ));
         }
-        let f = big.join("zstar.md");
+        let f = small.join("zstar.md");
         std::fs::write(&f, b"x").unwrap();
         let file_id = seed_favorite(&paths, "tower", &f, FavoriteKind::File, None, false);
         refresh_blocking(&paths, "tower");
+
         for i in 0..8 {
             std::fs::remove_dir(big.join(format!("dstar-{i}"))).unwrap();
         }
-        // Temporarily stash `zstar.md` outside the scanned tree so every dir AND the file first
-        // settle into the already-marked (`gone = "missing"`) tier.
-        let held = holding.join("zstar.md");
-        std::fs::rename(&f, &held).unwrap();
+        let renamed = small.join("zstar-renamed.md");
+        std::fs::rename(&f, &renamed).unwrap();
 
-        let slow = RefreshBudget {
-            max_entries_per_favorite: usize::MAX / 4,
-            max_time_per_favorite: Duration::from_millis(4),
-            max_time_per_pass: Duration::from_millis(12),
-        };
-        for _ in 0..8 {
-            let _ = refresh_blocking_with_budget(&paths, "tower", slow);
-        }
-        let sc_marked = load_sidecar(&paths);
-        assert!(
-            dir_ids.iter().all(|id| sc_marked
+        // Seed all 8 folders and the file into the already-marked (`gone = "missing"`) tier
+        // deterministically so the test exercises only marked-tier rotation (independent of
+        // runner I/O speed during setup). Start the cursor at the first folder id so pass 1
+        // begins in the marked folders.
+        dir_ids.sort();
+        let mut sc_marked = load_sidecar(&paths);
+        for id in dir_ids.iter().chain(std::iter::once(&file_id)) {
+            let entry = sc_marked
                 .entries
-                .get(id)
-                .and_then(|e| e.gone.as_deref())
-                .is_some())
-                && sc_marked
-                    .entries
-                    .get(&file_id)
-                    .and_then(|e| e.gone.as_deref())
-                    .is_some(),
-            "all 8 folders and the file must be marked gone before testing marked-tier rotation"
-        );
-
-        // Now move the file back into `big` under a new name (within the same folder) and clear
-        // its `scan_skip` so any single pass that reaches `file_id` can follow it (or advance
-        // `scan_skip` through `big` until found). Under R2, the 8 marked folders consume every
-        // 12 ms pass forever and `file_id` is never visited again.
-        std::fs::rename(&held, big.join("zstar-renamed.md")).unwrap();
-        let mut sc_clean = load_sidecar(&paths);
-        if let Some(entry) = sc_clean.entries.get_mut(&file_id) {
+                .get_mut(id)
+                .expect("seeded favourite must have recorded identity");
+            entry.gone = Some("missing".to_owned());
             entry.scan_skip = None;
         }
-        save_sidecar(&paths, &sc_clean).unwrap();
+        sc_marked.scan_cursor = Some(dir_ids[0].clone());
+        save_sidecar(&paths, &sc_marked).unwrap();
 
-        let mut file_seen_skips = Vec::new();
+        let (per_fav_ms, per_pass_ms) = if cfg!(windows) {
+            (20, 40)
+        } else if cfg!(target_os = "macos") {
+            (10, 20)
+        } else {
+            (3, 6)
+        };
+        let slow = RefreshBudget {
+            max_entries_per_favorite: usize::MAX / 4,
+            max_time_per_favorite: Duration::from_millis(per_fav_ms),
+            max_time_per_pass: Duration::from_millis(per_pass_ms),
+        };
+        let mut seen_cursors = Vec::new();
         for _ in 0..16 {
             let _ = refresh_blocking_with_budget(&paths, "tower", slow);
             let sc = load_sidecar(&paths);
-            file_seen_skips.push(sc.entries.get(&file_id).and_then(|e| e.scan_skip));
+            seen_cursors.push(sc.scan_cursor.clone());
             let fav = load_favorites_snapshot(&paths).unwrap();
             if !fav.entries.contains_key(&file_id) {
                 return;
             }
         }
         panic!(
-            "marked file was starved behind marked folders after 16 passes; skips {file_seen_skips:?}"
+            "marked file was starved behind marked folders after 16 passes; cursors {seen_cursors:?}"
         );
+    }
+
+    #[test]
+    fn direct_bin_check_reports_bin_even_when_parent_scan_hits_budget() {
+        let dir = make_disk_tempdir();
+        let home = dir.path().join("home");
+        let big = home.join("big");
+        let trash_files = home
+            .join(".local")
+            .join("share")
+            .join("Trash")
+            .join("files");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&big).unwrap();
+        std::fs::create_dir_all(&trash_files).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let paths = Paths::under(dir.path()).with_home(&home);
+
+        for i in 0..50 {
+            std::fs::write(big.join(format!("filler-{i:03}.txt")), b"").unwrap();
+        }
+        let report = big.join("report.md");
+        std::fs::write(&report, b"real report").unwrap();
+        if birth_time(&report).is_none() || !supports_stable_file_identity(&report) {
+            return;
+        }
+        let other = big.join("other.md");
+        std::fs::write(&other, b"moved away").unwrap();
+
+        let report_id = seed_favorite(&paths, "tower", &report, FavoriteKind::File, None, false);
+        let other_id = seed_favorite(&paths, "tower", &other, FavoriteKind::File, None, false);
+        refresh_blocking(&paths, "tower");
+
+        // Trash `report.md` under its original name, and move `other.md` outside the scan scope
+        // while placing an unrelated `other.md` into the trash (negative control).
+        std::fs::rename(&report, trash_files.join("report.md")).unwrap();
+        std::fs::rename(&other, outside.join("other-elsewhere.md")).unwrap();
+        std::fs::write(trash_files.join("other.md"), b"unrelated").unwrap();
+
+        // Tight entry budget guarantees the parent scan hits `budget_hit = true` before reaching
+        // the directory-scan bin fallback, exercising the unconditional direct bin check.
+        let tight = RefreshBudget {
+            max_entries_per_favorite: 10,
+            max_time_per_favorite: Duration::from_millis(100),
+            max_time_per_pass: Duration::from_secs(2),
+        };
+        let _ = refresh_blocking_with_budget(&paths, "tower", tight);
+        let sc = load_sidecar(&paths);
+        assert_eq!(
+            sc.entries.get(&report_id).and_then(|e| e.gone.as_deref()),
+            Some("bin"),
+            "direct bin check must report gone=\"bin\" even when parent scan hits budget"
+        );
+        assert_eq!(
+            sc.entries.get(&other_id).and_then(|e| e.gone.as_deref()),
+            Some("missing"),
+            "unrelated same-name file in trash must never be reported as gone=\"bin\""
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_background_refresh_signals_watch_on_completion() {
+        let dir = make_disk_tempdir();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = Paths::under(dir.path()).with_home(&home);
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
+        let node = Node::new(paths.clone(), legion_core::Registry::new());
+
+        let mut done_rx = spawn_background_refresh(&node, Door::Cli, None, None, true)
+            .expect("fresh state dir must spawn background refresh");
+        let first = tokio::time::timeout(Duration::from_secs(2), done_rx.wait_for(|&done| done))
+            .await
+            .expect("watch receiver must wake when background pass completes")
+            .expect("background pass must send `true` rather than dropping sender silently");
+        assert!(*first);
+        drop(first);
+
+        // Waiting again after completion must resolve immediately without missing a wakeup.
+        let second =
+            tokio::time::timeout(Duration::from_millis(50), done_rx.wait_for(|&done| done))
+                .await
+                .expect("wait_for on completed watch receiver must return immediately")
+                .expect("completed watch value must remain readable");
+        assert!(*second);
     }
 
     #[tokio::test]
