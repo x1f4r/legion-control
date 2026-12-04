@@ -738,6 +738,121 @@ browserTest(
   },
 );
 
+browserTest(
+  'A machine\'s Activity tab shows a transfer that registers after the tab has loaded',
+  { timeout: 90_000 },
+  async (_t, tracker) => {
+    assert.ok(fs.existsSync(LEGION_BIN), `Release binary not found at ${LEGION_BIN}`);
+    const root = makeWorkRoot();
+    const fleet = setupTwoNodeAuditFleet(root);
+    const server = await startLegionServer(fleet.towerHome, fleet.towerUser);
+    tracker.setServerStderr(server.getStderr);
+    const browser = await launchBrowser();
+    const consoleErrors = [];
+    const pageErrors = [];
+
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1100, height: 720 }, colorScheme: 'dark' });
+      const page = tracker.attach(await ctx.newPage(), {
+        label: 'machine-activity-late-transfer',
+        collectConsole: consoleErrors,
+        collectPage: pageErrors,
+      });
+
+      tracker.setStep('connect');
+      await page.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await tracker.waitForLocator(page.locator('.split-left .split-label-fact', { hasText: /^2$/ }), 'fleet loaded');
+
+      // Hold the fs.transfer reply in the browser until Activity has finished its own load, so the
+      // job registers only after the list was read: the order a slow node or link produces.
+      let releaseTransfer;
+      const transferHeld = new Promise((resolve) => {
+        releaseTransfer = resolve;
+      });
+      let transferSeen = false;
+      await page.route('**/v1/call', async (route) => {
+        let tool = null;
+        try {
+          tool = JSON.parse(route.request().postData() || '{}').tool;
+        } catch {}
+        if (tool === 'fs.transfer') {
+          transferSeen = true;
+          await transferHeld;
+        }
+        await route.continue();
+      });
+
+      tracker.setStep('start a copy to pi from Files');
+      await page.goto(`${server.url}/#/files/tower/${encodeURIComponent(path.join(fleet.towerUser, 'docs'))}`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await page.locator('.list a.row', { hasText: 'transfer-sample.bin' }).click();
+      await tracker.waitForLocator(page.locator('.viewer'), 'transfer-sample.bin viewer');
+      await page.locator('.viewer-bar button', { hasText: 'Send to' }).click();
+      const sendSheet = page.locator('.sheet');
+      await tracker.waitForLocator(sendSheet, 'Send to sheet');
+      await sendSheet.getByRole('button', { name: 'Copy to pi' }).click();
+      await tracker.waitForLocator(sendSheet, 'Send to sheet closed', { state: 'hidden' });
+      await tracker.waitForCondition('fs.transfer request held in the browser', () => transferSeen, {
+        timeoutMs: 10_000,
+        intervalMs: 50,
+        page,
+      });
+      await page.locator('.viewer-top button[aria-label="Close"]').click();
+      await tracker.waitForLocator(page.locator('.viewer'), 'viewer closed after Send to', { state: 'detached' });
+
+      tracker.setStep("open tower's Activity tab before the transfer job exists");
+      await page.evaluate(() => {
+        window.location.hash = '#/machines/tower/activity';
+      });
+      await tracker.waitForLocator(
+        page.locator('main.main .empty', { hasText: 'Nothing has run on tower yet' }),
+        "tower's Activity tab loaded with no jobs yet",
+      );
+      assert.deepEqual(
+        readAuditEntries(fleet.auditPath).filter((e) => e.tool === 'fs.transfer'),
+        [],
+        'the transfer must not have reached the node before Activity loaded',
+      );
+
+      tracker.setStep("release the transfer and expect tower's Activity tab to list it");
+      const transferResponse = tracker.waitForResponse(
+        page,
+        (resp) => {
+          if (!resp.url().endsWith('/v1/call')) return false;
+          try {
+            return JSON.parse(resp.request().postData() || '{}').tool === 'fs.transfer';
+          } catch {
+            return false;
+          }
+        },
+        'fs.transfer reply',
+      );
+      releaseTransfer();
+      await transferResponse;
+      const transferRow = page
+        .locator('main.main .list a.row[href^="#/machines/tower/activity/"][aria-label*="transfer-sample.bin"]')
+        .first();
+      await tracker.waitForLocator(transferRow, "transfer row in tower's Activity tab after the job registered");
+      await tracker.waitForCondition(
+        'transfer row reports Finished',
+        async () => /\bFinished\b/.test(await transferRow.innerText()),
+        { timeoutMs: 20_000, intervalMs: 200, page },
+      );
+
+      await ctx.close();
+      assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('\n')}`);
+      assert.deepEqual(consoleErrors, [], `Console/CSP errors: ${consoleErrors.join('\n')}`);
+    } finally {
+      await browser.close();
+      await server.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
 const VIRTUAL_PNG_CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i += 1) {
