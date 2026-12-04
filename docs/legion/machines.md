@@ -140,7 +140,8 @@ meters, no dashes. The one exception is the wide program table, where "--" keeps
      Refusals are shown as the sentence the node gave. On a phone, swiping a row left reveals Stop,
      which opens the same question.
    - A program with `protected` says why instead of offering Stop ("tower needs this program to
-     run, so Legion will not stop it.").
+     run, so Legion will not stop it."). On Windows, `other_user` also covers a program run as
+     administrator under the same account, so the sentence there names both.
    - A device that may not stop programs on that machine sees "This device may not stop programs
      on tower." What a device may do is read per machine, since a role can differ between machines.
 6. **Running now.** Jobs started through Legion, from `job.list {state: "running"}` on the

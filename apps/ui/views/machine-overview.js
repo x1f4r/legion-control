@@ -199,6 +199,7 @@ function ProgramSheet({
   capsStore = null,
   canKill,
   technical,
+  osFamily = null,
   startAt = 'detail',
   onStopped,
   onClose,
@@ -284,7 +285,7 @@ function ProgramSheet({
   }
 
   const protectedNote = protection
-    ? protectionSentence(protection, { machine: machine.name, user: program.user || null })
+    ? protectionSentence(protection, { machine: machine.name, user: program.user || null, osFamily })
     : null;
 
   if (step === 'confirm' && stoppable) {
@@ -1291,6 +1292,7 @@ export function OverviewTab({
               capsStore=${capsStore}
               canKill=${canKill}
               technical=${technical}
+              osFamily=${sys?.os?.family || null}
               startAt=${selected.startAt}
               onStopped=${onProgramStopped}
               onClose=${() => setSelected(null)}

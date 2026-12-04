@@ -925,12 +925,19 @@ export function stopConfirmText(program, machine) {
 }
 
 /** The sheet's sentence for a program Legion will not stop. */
-export function protectionSentence(protection, { machine, user = null } = {}) {
+export function protectionSentence(protection, { machine, user = null, osFamily = null } = {}) {
   if (protection === 'self') {
     return { title: 'Legion cannot stop this program.', detail: 'Legion is running inside it.' };
   }
   if (protection === 'system') {
     return { title: `${machine} needs this program to run, so Legion will not stop it.`, detail: null };
+  }
+  if (protection === 'other_user' && osFamily === 'windows') {
+    // Windows also marks a program started "as administrator" this way, even under the same account.
+    return {
+      title: 'This program runs as administrator or under another account, so Legion is not allowed to stop it.',
+      detail: null,
+    };
   }
   if (protection === 'other_user') {
     return {

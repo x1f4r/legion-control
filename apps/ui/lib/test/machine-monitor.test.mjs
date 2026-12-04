@@ -472,6 +472,11 @@ test('stop wording counts a group, and protected programs explain why', () => {
     'tower needs this program to run, so Legion will not stop it.',
   );
   assert.match(protectionSentence('other_user', { machine: 'tower', user: 'root' }).title, /another account \(root\)/);
+  assert.equal(
+    protectionSentence('other_user', { machine: 'laptop', user: 'me', osFamily: 'windows' }).title,
+    'This program runs as administrator or under another account, so Legion is not allowed to stop it.',
+    'Windows marks an elevated program of the same account this way too',
+  );
 });
 
 // ── Traces ────────────────────────────────────────────────────────────────────────────────────
