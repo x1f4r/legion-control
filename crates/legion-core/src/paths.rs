@@ -17,6 +17,10 @@ pub struct Paths {
     explicit_home: Option<PathBuf>,
     /// The legion program this node runs, when a test names one; otherwise the running executable.
     program: Option<PathBuf>,
+    /// Where the system keeps applications' data for this account, when the environment moves it
+    /// from the default: what the Legion app keeps there is protected. It only ever adds a place
+    /// to protect, so it is read even where Legion's own directories ignore the environment.
+    app_data: Vec<PathBuf>,
 }
 
 impl Paths {
@@ -50,6 +54,7 @@ impl Paths {
         let var = |name: &str| std::env::var_os(name);
         let mut paths = Paths::under(root);
         paths.home = env_home(&var);
+        paths.app_data = moved_app_data(&var, paths.home.as_deref(), cfg!(windows));
         Ok(paths)
     }
 
@@ -80,10 +85,12 @@ impl Paths {
             .with_hint("Pass an absolute directory path to --state-dir."));
         }
         let var = |name: &str| std::env::var_os(name);
+        let home = env_home(&var);
         Ok(Paths {
             config,
             state,
-            home: env_home(&var),
+            app_data: moved_app_data(&var, home.as_deref(), cfg!(windows)),
+            home,
             explicit_home: None,
             program: None,
         })
@@ -109,6 +116,7 @@ impl Paths {
             home: None,
             explicit_home: Some(root),
             program: None,
+            app_data: Vec::new(),
         }
     }
 
@@ -142,6 +150,21 @@ impl Paths {
             None => crate::exe::recorded_exe()?,
         };
         Some(crate::exe::without_deleted_suffix(&recorded))
+    }
+
+    /// The same directories, with `dir` standing for application data the environment moved, as
+    /// a test names it.
+    #[must_use]
+    pub fn with_app_data_dir(mut self, dir: impl Into<PathBuf>) -> Paths {
+        self.app_data.push(dir.into());
+        self
+    }
+
+    /// Where the system keeps applications' data for this account, when the environment moves it
+    /// from the default the built-in secret locations name: `$XDG_DATA_HOME` on Linux, `%APPDATA%`
+    /// and `%LOCALAPPDATA%` on Windows.
+    pub fn app_data_dirs(&self) -> &[PathBuf] {
+        &self.app_data
     }
 
     /// Where the configuration files live. It may not exist: every file then takes its default.
@@ -196,6 +219,42 @@ fn home_variable(windows: bool) -> &'static str {
     if windows { "USERPROFILE" } else { "HOME" }
 }
 
+/// Application data directories the environment moves from where they are by default under the
+/// home directory: `$XDG_DATA_HOME` (absolute, as the XDG specification requires) on Linux, and the
+/// roaming and local application data on Windows. macOS keeps them in `~/Library` whatever the
+/// environment says.
+fn moved_app_data(
+    var: &dyn Fn(&str) -> Option<OsString>,
+    home: Option<&Path>,
+    windows: bool,
+) -> Vec<PathBuf> {
+    let defaults: &[(&str, &[&str])] = if windows {
+        &[
+            ("APPDATA", &["AppData", "Roaming"]),
+            ("LOCALAPPDATA", &["AppData", "Local"]),
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[]
+    } else {
+        &[("XDG_DATA_HOME", &[".local", "share"])]
+    };
+    defaults
+        .iter()
+        .filter_map(|(name, under_home)| {
+            let dir = var(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .filter(|dir| windows || dir.is_absolute())?;
+            let default = home.map(|home| {
+                under_home
+                    .iter()
+                    .fold(home.to_path_buf(), |path, part| path.join(part))
+            });
+            (default.as_deref() != Some(dir.as_path())).then_some(dir)
+        })
+        .collect()
+}
+
 /// The directories for an environment given as a lookup, so both platforms' rules can be tested on
 /// either.
 fn resolve(
@@ -217,6 +276,7 @@ fn resolve(
             .with_hint("Set LEGION_HOME to an absolute path.")
         })?;
         let mut paths = Paths::under(root);
+        paths.app_data = moved_app_data(var, home.as_deref(), windows);
         paths.home = home;
         return Ok(paths);
     }
@@ -245,6 +305,7 @@ fn resolve(
         (Some(config), Some(state)) => Ok(Paths {
             config,
             state,
+            app_data: moved_app_data(var, home.as_deref(), windows),
             home,
             explicit_home: None,
             program: None,
@@ -285,6 +346,7 @@ fn resolve_gate_default(
         (Some(config), Some(state)) => Ok(Paths {
             config,
             state,
+            app_data: moved_app_data(var, home.as_deref(), windows),
             home,
             explicit_home: None,
             program: None,
@@ -336,6 +398,7 @@ mod tests {
                 home: Some(PathBuf::from("/home/me")),
                 explicit_home: Some(root),
                 program: None,
+                app_data: Vec::new(),
             })
         );
     }
@@ -398,6 +461,46 @@ mod tests {
                     .as_path()
             )
         );
+    }
+
+    #[test]
+    fn application_data_moved_from_its_default_is_noted_for_the_legion_app() {
+        // Where the desktop app keeps its data: `$XDG_DATA_HOME` on Linux, the roaming and local
+        // application data on Windows.
+        #[cfg(unix)]
+        {
+            let home = Some(PathBuf::from("/home/me"));
+            let moved = resolve(&env(&[("XDG_DATA_HOME", "/data/me")]), home.clone(), false);
+            let expected: &[PathBuf] = if cfg!(target_os = "macos") {
+                &[]
+            } else {
+                &[PathBuf::from("/data/me")]
+            };
+            assert_eq!(moved.unwrap().app_data_dirs(), expected);
+            for unmoved in [
+                env(&[]),
+                env(&[("XDG_DATA_HOME", "/home/me/.local/share")]),
+                env(&[("XDG_DATA_HOME", "data")]),
+            ] {
+                let paths = resolve(&unmoved, home.clone(), false).unwrap();
+                assert!(paths.app_data_dirs().is_empty());
+            }
+        }
+        let vars = env(&[
+            ("APPDATA", r"D:\Profiles\me\Roaming"),
+            ("LOCALAPPDATA", r"D:\Profiles\me\Local"),
+        ]);
+        let moved = resolve(&vars, Some(PathBuf::from(r"C:\Users\me")), true).unwrap();
+        assert_eq!(
+            moved.app_data_dirs(),
+            [
+                PathBuf::from(r"D:\Profiles\me\Roaming"),
+                PathBuf::from(r"D:\Profiles\me\Local")
+            ]
+        );
+        let gate = resolve_gate_default(&vars, Some(PathBuf::from(r"C:\Users\me")), true).unwrap();
+        assert_eq!(gate.app_data_dirs(), moved.app_data_dirs());
+        assert!(Paths::under("/legion").app_data_dirs().is_empty());
     }
 
     #[test]

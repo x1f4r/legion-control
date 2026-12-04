@@ -1404,6 +1404,19 @@ impl Grant {
                 );
             }
         }
+        // The Legion app's data where the environment moves application data from the defaults
+        // the built-in locations name.
+        for dir in self.paths.app_data_dirs() {
+            let full = dir.join("com.x1f4r.legion");
+            let resolved = resolve(&full)
+                .or_else(|_| resolve_keeping_last(&full))
+                .unwrap_or_else(|_| raw_fallback_resolved(&full));
+            places.push(build_secret_place(
+                full.display().to_string(),
+                full,
+                resolved,
+            ));
+        }
         for extra in self.extra_secrets.iter() {
             let full = expand_tilde(Path::new(extra.as_str()), self.paths.home())
                 .unwrap_or_else(|_| PathBuf::from(extra.as_str()));
@@ -4163,6 +4176,47 @@ role = "bin"
                 program.display()
             );
         }
+    }
+
+    #[test]
+    fn the_legion_app_s_data_is_kept_where_the_environment_moves_it() {
+        // `$XDG_DATA_HOME` outside `~/.local/share`, or application data redirected off the
+        // profile on Windows: the app keeps its key there instead.
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let store = data.join("com.x1f4r.legion");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(data.join("other")).unwrap();
+        std::fs::write(store.join("legion-app.json"), "{\"device_key\":\"x\"}").unwrap();
+        std::fs::write(data.join("other").join("notes.txt"), "notes").unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write"]
+
+[principals.wide]
+role = "wide"
+"#,
+        );
+        let paths = under(dir.path()).with_app_data_dir(&data);
+        let wide = policy.grant("wide", &paths);
+        for access in [Access::Read, Access::Write] {
+            let error = wide
+                .check_path(store.join("legion-app.json"), access)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied, "{access:?}");
+        }
+        assert!(
+            wide.check_path(data.join("other").join("notes.txt"), Access::Write)
+                .is_ok()
+        );
+        assert_eq!(wide.protected(&store).unwrap(), Some(Place::Secret));
+        let owner = policy.grant("owner", &paths);
+        assert!(
+            owner
+                .check_path(store.join("legion-app.json"), Access::Read)
+                .is_ok()
+        );
     }
 
     #[test]

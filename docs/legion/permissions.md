@@ -121,7 +121,8 @@ role that does not allow `effect:admin`:
   `~/Library/Application Support/com.x1f4r.legion`, `~/AppData/Roaming/com.x1f4r.legion` and
   `~/AppData/Local/com.x1f4r.legion`, where the desktop app keeps this device's private key, its
   pairings, the host keys it pins, and its update floor. Reading the key would let a role log in
-  as this device wherever it is paired.
+  as this device wherever it is paired. When `$XDG_DATA_HOME`, `%APPDATA%` or `%LOCALAPPDATA%`
+  moves application data elsewhere, `com.x1f4r.legion` there is protected too.
 - **Legion's own program**: the directory the running `legion` executable is in, such as
   `~/.local/bin`. Every forced `legion gate` command runs that program, so a role that could
   replace it, or put another program beside it on the `PATH`, would run code as the account at the
