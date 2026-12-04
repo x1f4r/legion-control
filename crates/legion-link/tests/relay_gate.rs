@@ -1277,31 +1277,83 @@ fn a_tools_listing_on_a_list_or_all_lists_the_nodes_own_tools_without_on() {
 // The shape of the code: relay frames are built only where the gate writes them
 // ---------------------------------------------------------------------------------------------
 
-/// The crate's source without its unit-test modules or comment lines, file by file.
+/// Every `.rs` file under `dir`, however deep.
+fn rust_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, files);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+/// The crate's source without comment lines or `#[cfg(test)]` modules, file by file, named by
+/// their path under `src/`. Every file under `src/` is read, in any module directory, and code
+/// after a test module stays in.
 fn sources() -> Vec<(String, String)> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files: Vec<(String, String)> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = Vec::new();
+    rust_files(&root, &mut paths);
+    let mut files: Vec<(String, String)> = paths
+        .into_iter()
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap();
             let code: String = text
-                .split("\n#[cfg(test)]\nmod tests")
-                .next()
-                .unwrap()
                 .lines()
                 .filter(|line| !line.trim_start().starts_with("//"))
                 .map(|line| format!("{line}\n"))
                 .collect();
-            (
-                path.file_name().unwrap().to_string_lossy().into_owned(),
-                code,
-            )
+            let name = path
+                .strip_prefix(&root)
+                .unwrap()
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            (name, without_test_modules(&code))
         })
         .collect();
     files.sort();
+    assert!(
+        files.iter().any(|(name, _)| name == "link.rs"),
+        "the scan found no source under {}",
+        root.display()
+    );
     files
+}
+
+/// `code` without its inline `#[cfg(test)]` modules.
+fn without_test_modules(code: &str) -> String {
+    const MARK: &str = "#[cfg(test)]";
+    let mut kept = String::new();
+    let mut rest = code;
+    while let Some(at) = rest.find(MARK) {
+        let mut item = rest[at + MARK.len()..].trim_start();
+        // Other attributes may sit between the mark and the item.
+        while item.starts_with("#[") {
+            let close = closing(item, 1).unwrap();
+            item = item[close + 1..].trim_start();
+        }
+        let item_at = rest.len() - item.len();
+        let is_module = item.strip_prefix("mod ").is_some_and(|tail| {
+            tail.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                .trim_start()
+                .starts_with('{')
+        });
+        if is_module {
+            let open = item_at + item.find('{').unwrap();
+            let close = closing(rest, open).unwrap();
+            kept.push_str(&rest[..at]);
+            rest = &rest[close + 1..];
+        } else {
+            kept.push_str(&rest[..item_at]);
+            rest = &rest[item_at..];
+        }
+    }
+    kept.push_str(rest);
+    kept
 }
 
 /// Where each match of `needle` starts in `code`.
@@ -1313,23 +1365,31 @@ fn is_ident(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// The name of the innermost `fn` declared before `at`.
+/// The name of the innermost `fn` whose body holds `at`, or `(item)` outside any.
 fn enclosing_fn(code: &str, at: usize) -> String {
     let bytes = code.as_bytes();
     let mut end = at;
     while let Some(start) = code[..end].rfind("fn ") {
-        if start == 0 || !is_ident(bytes[start - 1]) {
-            let name: String = code[start + 3..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !name.is_empty() {
-                return name;
-            }
-        }
         end = start;
+        if start > 0 && is_ident(bytes[start - 1]) {
+            continue;
+        }
+        let name: String = code[start + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        // The body opens at the first `{` after the name, unless a `;` ends a bodiless one first.
+        let Some(open) = code[start..].find(['{', ';']).map(|n| start + n) else {
+            continue;
+        };
+        if !name.is_empty()
+            && bytes[open] == b'{'
+            && closing(code, open).is_none_or(|close| at < close)
+        {
+            return name;
+        }
     }
-    panic!("no function encloses byte {at}");
+    "(item)".to_owned()
 }
 
 /// `code` before `at` with trailing whitespace dropped.
@@ -1337,96 +1397,198 @@ fn before(code: &str, at: usize) -> &str {
     code[..at].trim_end()
 }
 
-/// The text between the bracket that opens at `open` and the one that closes it.
-fn bracketed(code: &str, open: usize) -> &str {
+/// Where the bracket opening at `open` (`(`, `[` or `{`) closes, skipping brackets inside string
+/// and character literals.
+fn closing(code: &str, open: usize) -> Option<usize> {
     let bytes = code.as_bytes();
-    let (left, right) = (bytes[open], if bytes[open] == b'(' { b')' } else { b'}' });
+    let (left, right) = match bytes[open] {
+        b'(' => (b'(', b')'),
+        b'[' => (b'[', b']'),
+        _ => (b'{', b'}'),
+    };
     let mut depth = 0usize;
-    for (offset, &byte) in bytes[open..].iter().enumerate() {
-        if byte == left {
-            depth += 1;
-        } else if byte == right {
-            depth -= 1;
-            if depth == 0 {
-                return &code[open + 1..open + offset];
+    let mut at = open;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => at = string_end(bytes, at, None),
+            b'r' if starts_raw_string(bytes, at) => {
+                let hashes = bytes[at + 1..].iter().take_while(|&&b| b == b'#').count();
+                at = string_end(bytes, at + 1 + hashes, Some(hashes));
             }
+            // A character literal such as '{' or '\'' (not a lifetime).
+            b'\'' if bytes.get(at + 2) == Some(&b'\'') => at += 2,
+            b'\'' if bytes.get(at + 1) == Some(&b'\\') => {
+                at += bytes[at + 3..]
+                    .iter()
+                    .position(|&b| b == b'\'')
+                    .map_or(0, |n| n + 3);
+            }
+            byte if byte == left => depth += 1,
+            byte if byte == right => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
         }
+        at += 1;
     }
-    panic!("unbalanced bracket at byte {open}");
+    None
 }
 
-/// The first argument in an argument list, up to its first top-level comma.
-fn first_argument(arguments: &str) -> &str {
-    let mut depth = 0i32;
-    for (at, byte) in arguments.bytes().enumerate() {
+/// Whether a raw string (`r"`, `r#"`, `br"` and so on) starts at the `r` at `at`.
+fn starts_raw_string(bytes: &[u8], at: usize) -> bool {
+    let prefix_ok = match at.checked_sub(1).map(|i| bytes[i]) {
+        None => true,
+        Some(b'b') => at < 2 || !is_ident(bytes[at - 2]),
+        Some(byte) => !is_ident(byte),
+    };
+    let hashes = bytes[at + 1..].iter().take_while(|&&b| b == b'#').count();
+    prefix_ok && bytes.get(at + 1 + hashes) == Some(&b'"')
+}
+
+/// Where the string literal whose opening quote is at `quote` ends. `raw` is the number of `#`s
+/// of a raw string, in which a backslash escapes nothing; the end is then the last of them.
+fn string_end(bytes: &[u8], quote: usize, raw: Option<usize>) -> usize {
+    let mut at = quote + 1;
+    while at < bytes.len() {
+        match (bytes[at], raw) {
+            (b'\\', None) => at += 1,
+            (b'"', None) => return at,
+            (b'"', Some(hashes))
+                if bytes.len() > at + hashes
+                    && bytes[at + 1..=at + hashes].iter().all(|&b| b == b'#') =>
+            {
+                return at + hashes;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    bytes.len()
+}
+
+/// The text between the bracket that opens at `open` and the one that closes it.
+fn bracketed(code: &str, open: usize) -> &str {
+    let close = closing(code, open).unwrap_or_else(|| panic!("unbalanced bracket at byte {open}"));
+    &code[open + 1..close]
+}
+
+/// The top-level items of a comma-separated list: a call's arguments or a struct literal's fields.
+fn arguments(list: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let (mut depth, mut start) = (0i32, 0);
+    for (at, byte) in list.bytes().enumerate() {
         match byte {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
-            b',' if depth == 0 => return arguments[..at].trim(),
+            b',' if depth == 0 => {
+                found.push(list[start..at].trim());
+                start = at + 1;
+            }
             _ => {}
         }
     }
-    arguments.trim()
+    if !list[start..].trim().is_empty() {
+        found.push(list[start..].trim());
+    }
+    found
 }
 
-/// Every place a stream relay envelope (`"op": "relay"`) is built, as `file::fn`.
-fn relay_envelopes() -> BTreeSet<String> {
+/// Every place a stream relay envelope (`"op": "relay"`) is built, as `file::fn`. An `"op"` whose
+/// value is not a string literal, and `"relay"` bound by `=` anywhere (a constant, a variable, a
+/// serde rename), count too, since either could build one out of sight.
+fn relay_envelopes(files: &[(String, String)]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    for (file, code) in sources() {
-        for at in positions(&code, "\"relay\"") {
-            let lead = before(&code, at);
-            let Some(lead) = lead.strip_suffix(':').or_else(|| lead.strip_suffix('=')) else {
-                continue;
-            };
-            let lead = lead.trim_end();
-            if lead.ends_with("\"op\"")
-                || (lead.ends_with("op")
-                    && !is_ident(lead.as_bytes()[lead.len().saturating_sub(3)]))
+    for (file, code) in files {
+        for at in positions(code, "\"relay\"") {
+            let lead = before(code, at);
+            let named_op = lead.strip_suffix(':').is_some_and(|key| {
+                let key = key.trim_end();
+                key.ends_with("\"op\"")
+                    || (key.ends_with("op")
+                        && !is_ident(key.as_bytes()[key.len().saturating_sub(3)]))
+            });
+            if named_op || lead.ends_with('=') {
+                found.insert(format!("{file}::{}", enclosing_fn(code, at)));
+            }
+        }
+        for at in positions(code, "\"op\"") {
+            let rest = code[at + "\"op\"".len()..].trim_start();
+            if let Some(value) = rest.strip_prefix(':')
+                && !value.trim_start().starts_with('"')
             {
-                found.insert(format!("{file}::{}", enclosing_fn(&code, at)));
+                found.insert(format!(
+                    "{file}::{} (op not a literal)",
+                    enclosing_fn(code, at)
+                ));
             }
         }
     }
     found
 }
 
-/// Every `CallParams` built with an `on` other than `None`, as `file::fn`.
-fn calls_built_with_on() -> BTreeSet<String> {
+/// Every `CallParams` built with an `on` other than `None`, or whose `on` is set after it is
+/// built, as `file::fn`.
+fn calls_built_with_on(files: &[(String, String)]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    for (file, code) in sources() {
-        for at in positions(&code, "CallParams {") {
-            let fields = bracketed(&code, at + "CallParams ".len());
-            let on = fields
-                .lines()
-                .map(str::trim)
-                .find_map(|line| {
-                    line.strip_prefix("on:")
-                        .map(|value| value.trim().trim_end_matches(',').to_owned())
-                        .or_else(|| (line == "on," || line == "on").then(|| "on".to_owned()))
+    for (file, code) in files {
+        for at in positions(code, "CallParams {") {
+            let fields = bracketed(code, at + "CallParams ".len());
+            let on = arguments(fields)
+                .into_iter()
+                .find_map(|field| {
+                    field
+                        .strip_prefix("on:")
+                        .map(|value| value.trim().to_owned())
+                        .or_else(|| (field == "on").then(|| "on".to_owned()))
                 })
                 .unwrap_or_else(|| "(not named)".to_owned());
             if on != "None" {
-                found.insert(format!("{file}::{}", enclosing_fn(&code, at)));
+                found.insert(format!("{file}::{}", enclosing_fn(code, at)));
+            }
+        }
+        for at in positions(code, ".on") {
+            let tail = &code[at + ".on".len()..];
+            if tail.as_bytes().first().is_some_and(|&b| is_ident(b)) {
+                continue;
+            }
+            let tail = tail.trim_start();
+            let assigned = tail.starts_with('=') && !tail.starts_with("==");
+            let mutated = [".replace(", ".insert(", ".get_or_insert", ".as_mut("]
+                .iter()
+                .any(|call| tail.starts_with(call));
+            if assigned || mutated || before(code, at).ends_with("&mut") {
+                found.insert(format!("{file}::{} (on set)", enclosing_fn(code, at)));
             }
         }
     }
     found
 }
 
-/// Every `Session::tools` asked with a target other than `None`, as `file::fn`.
-fn session_tools_with_on() -> BTreeSet<String> {
+/// Every JSON object built with an `"on"` key, as `file::fn`.
+fn json_built_with_on(files: &[(String, String)]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    for (file, code) in sources() {
-        for at in positions(&code, ".tools(") {
-            let receiver = before(&code, at);
-            let on_session = receiver.ends_with("session")
-                || (file == "session.rs" && receiver.ends_with("self"));
-            if !on_session {
-                continue;
+    for (file, code) in files {
+        for at in positions(code, "\"on\"") {
+            if code[at + "\"on\"".len()..].trim_start().starts_with(':') {
+                found.insert(format!("{file}::{}", enclosing_fn(code, at)));
             }
-            let arguments = bracketed(&code, at + ".tools".len());
-            if first_argument(arguments) != "None" {
-                found.insert(format!("{file}::{}", enclosing_fn(&code, at)));
+        }
+    }
+    found
+}
+
+/// Every `Session::tools` asked with a target other than `None`, as `file::fn`: any `.tools(`
+/// with `Session::tools`'s three arguments, whatever its receiver is called.
+fn session_tools_with_on(files: &[(String, String)]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for (file, code) in files {
+        for at in positions(code, ".tools(") {
+            let arguments = arguments(bracketed(code, at + ".tools".len()));
+            if arguments.len() == 3 && arguments[0] != "None" {
+                found.insert(format!("{file}::{}", enclosing_fn(code, at)));
             }
         }
     }
@@ -1436,7 +1598,7 @@ fn session_tools_with_on() -> BTreeSet<String> {
 #[test]
 fn relay_envelopes_are_built_only_where_the_gate_writes_them() {
     assert_eq!(
-        relay_envelopes(),
+        relay_envelopes(&sources()),
         BTreeSet::from([
             "content.rs::build_get_header".to_owned(),
             "link.rs::open_tunnel_io".to_owned(),
@@ -1448,15 +1610,77 @@ fn relay_envelopes_are_built_only_where_the_gate_writes_them() {
 #[test]
 fn a_call_names_other_machines_only_where_send_call_gates_it() {
     assert_eq!(
-        calls_built_with_on(),
+        calls_built_with_on(&sources()),
         BTreeSet::from(["link.rs::send_call".to_owned()])
+    );
+}
+
+/// Besides `CallParams`, a request names another machine only in a relay envelope or a tools
+/// listing, each written through the gate.
+#[test]
+fn a_request_names_another_machine_in_json_only_where_the_gate_writes_it() {
+    assert_eq!(
+        json_built_with_on(&sources()),
+        BTreeSet::from([
+            "content.rs::build_get_header".to_owned(),
+            "link.rs::open_tunnel_io".to_owned(),
+            "put.rs::build_put_header".to_owned(),
+            "session.rs::tools".to_owned(),
+        ])
     );
 }
 
 #[test]
 fn a_tools_listing_names_another_machine_only_where_link_tools_gates_it() {
     assert_eq!(
-        session_tools_with_on(),
+        session_tools_with_on(&sources()),
         BTreeSet::from(["link.rs::tools".to_owned()])
     );
+}
+
+/// The scan must see what it is meant to: code after a test module, brackets inside strings,
+/// and each way of building a relay envelope or naming another machine out of its usual sight.
+#[test]
+fn the_structural_scan_sees_what_it_is_meant_to() {
+    let code = r##"
+fn a() {}
+#[cfg(test)]
+#[allow(dead_code)]
+mod tests {
+    fn hidden() { let s = "}"; let c = '{'; let p = r"C:\}\"; let op = "relay"; }
+}
+const OP: &str = "relay";
+fn by_constant() { let header = json!({ "op": OP, "on": machine }); }
+fn set_later() { let mut params = CallParams { tool, on: None }; params.on = Some(target); }
+fn renamed_session(live: &Live) { let s = &live.session; s.tools(Some(target), cancel, None); }
+"##;
+    let kept = without_test_modules(code);
+    assert!(!kept.contains("fn hidden"), "{kept}");
+    assert!(kept.contains("fn renamed_session"), "{kept}");
+    let files = [("probe.rs".to_owned(), kept)];
+    assert_eq!(
+        relay_envelopes(&files),
+        BTreeSet::from([
+            "probe.rs::(item)".to_owned(),
+            "probe.rs::by_constant (op not a literal)".to_owned(),
+        ])
+    );
+    assert_eq!(
+        calls_built_with_on(&files),
+        BTreeSet::from(["probe.rs::set_later (on set)".to_owned()])
+    );
+    assert_eq!(
+        json_built_with_on(&files),
+        BTreeSet::from(["probe.rs::by_constant".to_owned()])
+    );
+    assert_eq!(
+        session_tools_with_on(&files),
+        BTreeSet::from(["probe.rs::renamed_session".to_owned()])
+    );
+    assert_eq!(
+        arguments("None, cancel, gate.as_ref()"),
+        ["None", "cancel", "gate.as_ref()"]
+    );
+    assert_eq!(arguments("f(a, b), c"), ["f(a, b)", "c"]);
+    assert_eq!(bracketed("x(\"(\", r#\")\"#, y)", 1), "\"(\", r#\")\"#, y");
 }
