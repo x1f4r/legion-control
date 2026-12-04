@@ -5,6 +5,9 @@
 //! the call fails at once with `denied`, puts nothing into the "not synced yet" backoff, and is not
 //! retried through another relay. Only a learned machine that was never sealed may still be
 //! waiting for its introducer to pass the device on.
+//!
+//! A sealed session whose open straddles the app's resume serves the request that opened it and
+//! is then set aside, like any other session opened across a suspend.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -159,5 +162,36 @@ async fn a_stream_moving_to_a_ratcheted_machine_that_refuses_the_device_tries_no
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
     assert_eq!(fleet.tunnels_via("pi"), 0, "another relay was tried");
     drop(stream);
+    link.close().await;
+}
+
+#[tokio::test]
+async fn a_sealed_session_opened_across_a_resume_serves_its_request_and_is_not_kept() {
+    let fleet = SealedFleet::new("studio", &["tower"], TargetAuth::Accept).unwrap();
+    let link = link_to(&fleet, true);
+    let resumed = link.clone();
+    fleet.on_next_tunnel(move || resumed.note_resumed());
+
+    let answer = link
+        .call_machine("studio", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(answer.value["node"], json!("studio"));
+    assert_eq!(fleet.tunnels_via("tower"), 1);
+
+    // The connection may date from before the suspend, so the next call opens its own.
+    link.call_machine("studio", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        fleet.tunnels_via("tower"),
+        2,
+        "a session opened across a resume was kept"
+    );
+    // With no resume in the way, that one is kept.
+    link.call_machine("studio", "meta.whoami", json!({}), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(fleet.tunnels_via("tower"), 2);
     link.close().await;
 }

@@ -6409,6 +6409,10 @@ impl Link {
             }
         }
 
+        // Read only now that this request is sure to open a sealed session, as in `get_or_open`: a
+        // resume counted after here may predate the session's connection, which
+        // `install_or_retire` then sets aside.
+        let open_epoch = self.inner.resume_epoch.load(Ordering::SeqCst);
         let (tunnel_io, tunnel_guard) = self.open_tunnel_io(relay, machine, cancel.clone()).await?;
         let device_key = crate::key::DeviceKey::from_openssh(&key_pem)
             .map_err(|err| SealOpenError::Fatal(mark_not_sent(err.with_machine(machine))))?;
@@ -6492,18 +6496,7 @@ impl Link {
             in_flight: Arc::new(AtomicUsize::new(0)),
             stream_capabilities: Arc::new(Mutex::new(None)),
         };
-        let displaced = slot
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .replace(live.clone());
-        if let Some(old) = displaced {
-            self.inner
-                .retired
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(old);
-        }
+        self.install_or_retire(&slot, &live, open_epoch);
         Ok(live)
     }
 

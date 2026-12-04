@@ -56,7 +56,11 @@ pub struct SealedFleet {
     host_key_line: String,
     tunnels: Mutex<HashMap<String, usize>>,
     target_calls: AtomicUsize,
+    on_next_tunnel: Mutex<Option<TunnelHook>>,
 }
+
+/// Runs once, as a relay accepts a tunnel and before it answers.
+type TunnelHook = Box<dyn FnOnce() + Send>;
 
 impl SealedFleet {
     /// A fleet whose `relays` can each open a tunnel to `target`.
@@ -73,6 +77,7 @@ impl SealedFleet {
             host_key_line,
             tunnels: Mutex::new(HashMap::new()),
             target_calls: AtomicUsize::new(0),
+            on_next_tunnel: Mutex::new(None),
         }))
     }
 
@@ -95,6 +100,15 @@ impl SealedFleet {
             .get(relay)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Runs `hook` when the next tunnel is accepted, before the relay answers it: in the middle
+    /// of a sealed session's open, for example to resume the app there.
+    pub fn on_next_tunnel(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .on_next_tunnel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
     }
 
     /// How many calls other than `hello` the target answered.
@@ -148,6 +162,14 @@ impl SealedFleet {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry(relay.to_owned())
             .or_insert(0) += 1;
+        let hook = self
+            .on_next_tunnel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
