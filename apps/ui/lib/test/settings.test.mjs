@@ -23,6 +23,7 @@ import {
   formatPairSyncNotice,
   isInviteOwnerStrength,
   isPairingId,
+  isReservedNameConnection,
   isRoleOwnerStrength,
   normalizeNodeRoles,
   normalizeSettings,
@@ -746,4 +747,16 @@ test('formatIncomingDeviceSubtitle highlights unconfirmed devices as Pairing not
     ),
     'View, edit, run commands and restart · paired 5m ago',
   );
+});
+
+test('isReservedNameConnection flags only a stored machine named local that the app marked', () => {
+  const stored = { node: 'local', via: 'ssh', principal: 'device:desktop', reserved_name: true };
+  assert.equal(isReservedNameConnection(stored), true);
+  // The phone apps never mark one: a machine called local is just a machine there.
+  assert.equal(isReservedNameConnection({ ...stored, reserved_name: undefined }), false);
+  // This computer's own connection is never the stored machine.
+  assert.equal(isReservedNameConnection({ ...stored, via: 'local' }), false);
+  assert.equal(isReservedNameConnection({ ...stored, isLocalComputer: true }), false);
+  assert.equal(isReservedNameConnection({ node: 'tower', via: 'ssh' }), false);
+  assert.equal(isReservedNameConnection(null), false);
 });

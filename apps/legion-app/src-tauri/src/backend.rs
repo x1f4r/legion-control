@@ -337,6 +337,11 @@ pub struct NodeLink {
     /// Pending host-key change warning requiring explicit user acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_changed: Option<IdentityChangedInfo>,
+    /// True in the desktop app for a stored machine named `local`, the name this computer's own
+    /// connection needs. While it is stored, this computer is not available, so the interface
+    /// asks to forget it. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reserved_name: bool,
 }
 
 /// One paired introducer's description inside a [`DisagreementView`].
@@ -872,6 +877,7 @@ mod tests {
                 route: "direct".to_owned(),
                 route_via: None,
                 identity_changed: None,
+                reserved_name: false,
             }],
             needs: None,
             repair: None,

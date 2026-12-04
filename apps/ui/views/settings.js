@@ -34,8 +34,10 @@ import {
   formatLearnRejectionTechnical,
   formatPairSyncNotice,
   isInviteOwnerStrength,
+  isReservedNameConnection,
   normalizeNodeRoles,
   parsePolicyForInvite,
+  RESERVED_NAME_HINT,
   summarizeInvitedDeviceFleet,
 } from '../lib/settings.js';
 
@@ -1089,8 +1091,32 @@ function PairedNodeSubpage({
     Boolean(idChanged?.user) &&
     idChanged.old_user !== idChanged.user;
 
+  const reservedName = isReservedNameConnection(node);
+
   return html`
     <div>
+      ${reservedName
+        ? html`
+            <div class="notice" role="status">
+              <strong>This machine uses the name kept for this computer</strong>
+              <span>${RESERVED_NAME_HINT}</span>
+              ${onForgetNode
+                ? html`
+                    <div class="actions">
+                      <button
+                        type="button"
+                        class="btn small danger"
+                        disabled=${busy}
+                        onClick=${() => onForgetNode(node.node)}
+                      >
+                        Forget connection
+                      </button>
+                    </div>
+                  `
+                : null}
+            </div>
+          `
+        : null}
       ${idChanged
         ? html`
             <div class="notice" role="status">
@@ -1239,7 +1265,7 @@ function PairedNodeSubpage({
       </div>
 
       <div class="actions">
-        ${!isActive && onSelectNode && !idChanged
+        ${!isActive && onSelectNode && !idChanged && !reservedName
           ? html`
               <button
                 type="button"
@@ -1251,7 +1277,7 @@ function PairedNodeSubpage({
               </button>
             `
           : null}
-        ${node.via !== 'local' && onForgetNode
+        ${node.via !== 'local' && !reservedName && onForgetNode
           ? html`
               <button
                 type="button"
@@ -1668,6 +1694,7 @@ function ConnectionsPage({
   const nodes = linkState?.nodes || [];
   const relayed = link.kind === 'app' ? buildRelayedConnections(linkState, snapshot) : [];
   const identityChangedNodes = nodes.filter((n) => Boolean(n.identity_changed));
+  const reservedNameNodes = nodes.filter(isReservedNameConnection);
   const disagreements = Array.isArray(linkState?.disagreements) ? linkState.disagreements : [];
   const syncBanner = formatPairSyncNotice(pairNotice, technical);
   const hasMakeSection = link.kind === 'app' || canInvite || canFleetAdd;
@@ -1727,6 +1754,28 @@ function ConnectionsPage({
           `
         : null}
 
+      ${reservedNameNodes.map(
+        (n) => html`
+          <div class="notice" key=${`reserved:${n.node}:${n.via}`} role="status">
+            <strong>A paired machine uses the name ${n.node}</strong>
+            <span>${RESERVED_NAME_HINT}</span>
+            <div class="actions">
+              <a
+                class="btn small primary"
+                href=${routeHref({
+                  section: 'settings',
+                  page: 'connections',
+                  sub: 'node',
+                  item: n.node,
+                })}
+              >
+                Review
+              </a>
+            </div>
+          </div>
+        `,
+      )}
+
       ${identityChangedNodes.map((n) => {
         const info = describeConnectionRoute(n, technical);
         return html`
@@ -1770,6 +1819,7 @@ function ConnectionsPage({
         !error &&
         !notice &&
         !syncBanner &&
+        reservedNameNodes.length === 0 &&
         identityChangedNodes.length === 0 &&
         disagreements.length === 0
       )
@@ -1780,13 +1830,12 @@ function ConnectionsPage({
             <div class="list">
               ${nodes.map((n, idx) => {
                 const routeInfo = describeConnectionRoute(n, technical);
-                const dotCls = routeInfo.isIdentityChanged
-                  ? 'dot busy'
-                  : idx === 0
-                    ? 'dot'
-                    : 'dot off';
-                const routeLine =
-                  routeInfo.kind === 'not_synced' && routeInfo.hint
+                const reserved = isReservedNameConnection(n);
+                const needsReview = routeInfo.isIdentityChanged || reserved;
+                const dotCls = needsReview ? 'dot busy' : idx === 0 ? 'dot' : 'dot off';
+                const routeLine = reserved
+                  ? 'Uses the name kept for this computer'
+                  : routeInfo.kind === 'not_synced' && routeInfo.hint
                     ? `${routeInfo.label} · ${routeInfo.hint}`
                     : routeInfo.label;
                 const sub = technical
@@ -1809,7 +1858,7 @@ function ConnectionsPage({
                       <span class="title mono">${n.node}</span>
                       <span class="sub wrap"><${CodeText} text=${sub} /></span>
                     </span>
-                    ${routeInfo.isIdentityChanged
+                    ${needsReview
                       ? html`<span class="btn small">Review</span>`
                       : html`<span class="chev" aria-hidden="true">›</span>`}
                   </a>

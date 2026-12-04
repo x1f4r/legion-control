@@ -580,6 +580,8 @@ export function createMockLink(mode = '') {
   const isPartial = flags.has('partial');
   const isPrimaryOffline = flags.has('aoff');
   const isDisagree = flags.has('disagree');
+  // The desktop app with a paired machine stored under `local`, the name kept for this computer.
+  const isReservedLocal = flags.has('reservedlocal');
   const isReject = flags.has('reject');
   const isAutoEnrol = flags.has('enrol');
   const isFirst = flags.has('first');
@@ -617,6 +619,7 @@ export function createMockLink(mode = '') {
     isMulti ||
     isRepair ||
     isFleet ||
+    isReservedLocal ||
     isUpdate ||
     isUpdated ||
     isUpdateDeb ||
@@ -628,7 +631,13 @@ export function createMockLink(mode = '') {
   let jobCounter = 10;
   let inviteCounter = 1;
   let activeNode = 'tower';
-  let pairedNodes = isFleet ? ['tower', 'pi', 'studio', 'mini'] : isMulti ? ['tower', 'pi'] : ['tower'];
+  let pairedNodes = isFleet
+    ? ['tower', 'pi', 'studio', 'mini']
+    : isMulti
+      ? ['tower', 'pi']
+      : isReservedLocal
+        ? ['tower', 'local']
+        : ['tower'];
   let miniIdentityChanged = isFleet;
   let towerIdentityChanged = isFleet && isPairedChange;
   let lastPaired = null;
@@ -1970,6 +1979,9 @@ export function createMockLink(mode = '') {
         protocol: 1,
         whoami,
       };
+      if (isReservedLocal && nodeName === 'local') {
+        base.reserved_name = true;
+      }
       if (isFleet) {
         if (nodeName === 'tower') {
           if (towerIdentityChanged) {

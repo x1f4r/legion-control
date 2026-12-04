@@ -2336,6 +2336,7 @@ fn build_app_state(state: &BackendState, store_path: &std::path::Path) -> AppSta
             route: "direct".to_owned(),
             route_via: None,
             identity_changed: None,
+            reserved_name: false,
         });
     }
 
@@ -2413,6 +2414,10 @@ fn build_app_state(state: &BackendState, store_path: &std::path::Path) -> AppSta
             Some(MachineRouteStatus::Relay { via }) => ("relay".to_owned(), Some(via.clone())),
             _ => ("direct".to_owned(), None),
         };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let reserved_name = entry.node == LOCAL_NODE_ID && state.local_program.is_some();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let reserved_name = false;
         nodes.push(NodeLink {
             node: entry.node.clone(),
             principal: entry.principal.clone().unwrap_or_else(|| {
@@ -2433,6 +2438,7 @@ fn build_app_state(state: &BackendState, store_path: &std::path::Path) -> AppSta
             route: route_kind,
             route_via,
             identity_changed,
+            reserved_name,
         });
     }
 
@@ -3142,6 +3148,14 @@ mod tests {
         data.link.upsert_node(sample_ssh_node("local"));
         store.save(&data)?;
         let backend = LinkBackend::with_local_program(store, Some("/usr/bin/legion".to_owned()));
+        let before = backend.state().await?;
+        assert!(
+            before
+                .nodes
+                .iter()
+                .any(|n| n.node == "local" && n.via == "ssh" && n.reserved_name),
+            "the stored `local` is flagged for the interface to offer forgetting it"
+        );
         let epoch_before = local_pipe_epoch(&backend).ok_or("the stored `local` has an epoch")?;
         // A name an older build could have taken from that machine's answers.
         backend
@@ -3175,6 +3189,7 @@ mod tests {
                 .iter()
                 .any(|n| n.node == "local" && n.via == "local")
         );
+        assert!(st.nodes.iter().all(|n| !n.reserved_name));
         Ok(())
     }
 
