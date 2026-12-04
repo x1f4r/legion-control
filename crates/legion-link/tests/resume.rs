@@ -593,6 +593,25 @@ async fn note_resumed_lets_a_running_read_finish_on_its_session() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn closing_idle_sessions_after_a_resume_spares_a_read_in_its_grace() {
+    let (machine, mut headers) = Machine::new(vec![Answer::OnRelease]);
+    let link = machine.link();
+
+    let open = probe(&link);
+    assert_eq!(headers.recv().await, Some(0));
+    suspend_for(76).await;
+
+    // What the app does as it comes back: set sessions aside, then close the idle ones.
+    link.note_resumed();
+    link.close_idle().await;
+    assert_eq!(machine.closes(), 0, "the session still carries the read");
+
+    machine.release.notify_one();
+    assert_eq!(open.await.unwrap().unwrap(), SIZE);
+    assert_eq!(machine.opens(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_open_straddling_a_resume_is_not_kept_for_later_requests() {
     let (machine, _headers) = Machine::with(vec![Answer::Now], false, true);
     let link = machine.link();

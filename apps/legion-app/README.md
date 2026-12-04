@@ -26,7 +26,8 @@ an internal `Backend` trait.
   refresh in the interface even when the web view never saw `visibilityState === 'hidden'`, with
   DOM `visibilitychange` kept as a second trigger. Rust also sets every pooled session aside at
   that moment, before the interface can ask for anything, so no request after a resume rides a
-  connection opened before the suspend; reads already running finish on theirs.
+  connection opened before the suspend. The interface's invalidation that follows closes only the
+  sessions nothing is using; reads already running finish on theirs, which are closed once idle.
 - **State safety, revocation, and unpairing:** If `legion-app.json` is damaged or written by a
   newer schema version, the app enters repair mode, refuses writes, and offers an explicit repair
   action that moves the file aside to `legion-app.json.damaged-<timestamp>` without deleting it. If
