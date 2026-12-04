@@ -8,7 +8,7 @@ use legion_core::proto::{Effect, ErrorBody, ErrorCode};
 use legion_core::{Access, CancellationToken, CreateKind, Ctx, Grant, Registry, ToolError};
 use legion_os::OsError;
 use legion_os::atomic::{
-    RenameNoReplaceError, WriteOptions, move_no_replace, replace_file, write_atomic_from_reader,
+    MoveNoReplaceError, WriteOptions, move_no_replace, replace_file, write_atomic_from_reader,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -196,17 +196,26 @@ fn move_path_with_hook(
     } else {
         match move_no_replace(from, to) {
             Ok(()) => Ok(()),
-            Err(RenameNoReplaceError::AlreadyExists) => return Err(move_target_exists(to)),
-            Err(RenameNoReplaceError::Io(error))
-                if error.kind() == io::ErrorKind::CrossesDevices =>
-            {
+            Err(MoveNoReplaceError::AlreadyExists) => return Err(move_target_exists(to)),
+            Err(MoveNoReplaceError::Changed) => {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "{} changed during the move, so both versions were kept: the earlier one is now at {}.",
+                        from.display(),
+                        to.display()
+                    ),
+                )
+                .with_hint("Keep the version you want and remove the other one."));
+            }
+            Err(MoveNoReplaceError::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {
                 Err(OsError::Io {
                     context: format!("cannot rename {} to {}", from.display(), to.display()),
                     source: error,
                 })
             }
-            Err(RenameNoReplaceError::Io(error)) => return Err(map_io_error("move", from, error)),
-            Err(RenameNoReplaceError::Unsupported) => {
+            Err(MoveNoReplaceError::Io(error)) => return Err(map_io_error("move", from, error)),
+            Err(MoveNoReplaceError::Unsupported) => {
                 // Only a file system with neither a no-replace rename nor hard links gets here
                 // (some FUSE and network mounts, FAT-family drives on macOS), and on Unix only for
                 // files: a folder claims `to` with an empty folder first. This look and the rename
