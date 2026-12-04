@@ -31,7 +31,8 @@ import {
 //   disks     - tower reports four disks, one of them almost full
 //   rejectparts - every node lists `parts` on sys.info but refuses it, as a node from before it did
 //
-// Tests can set window.__LEGION_MOCK_FAIL_TOOLS__ to a list of tool names that then fail, and call
+// Tests can set window.__LEGION_MOCK_FAIL_TOOLS__ to a list of tool names that then fail ("sys.info",
+// or "pi:sys.info" for one machine, "pi:tools" for its tool list), and call
 // window.__LEGION_MOCK_RESPAWN__(machine, name) to replace a program's processes with new ones.
 
 const isoAgo = (sec) => new Date(Date.now() - sec * 1000).toISOString();
@@ -1303,6 +1304,13 @@ export function createMockLink(mode = '') {
     fans: 'sensors',
   };
 
+  // window.__LEGION_MOCK_FAIL_TOOLS__ names tools that fail everywhere ("sys.info") or on one
+  // machine ("pi:sys.info"); "tools" stands for listing a machine's tools.
+  function mockFails(machine, tool) {
+    const failing = typeof window !== 'undefined' ? window.__LEGION_MOCK_FAIL_TOOLS__ : null;
+    return Array.isArray(failing) && (failing.includes(tool) || failing.includes(`${machine}:${tool}`));
+  }
+
   function mockSysInfo(name, m, args) {
     const parts = Array.isArray(args?.parts) ? args.parts : null;
     if (parts && isRejectParts) {
@@ -1372,8 +1380,7 @@ export function createMockLink(mode = '') {
       throw m.error;
     }
 
-    const failing = typeof window !== 'undefined' ? window.__LEGION_MOCK_FAIL_TOOLS__ : null;
-    if (Array.isArray(failing) && failing.includes(tool)) {
+    if (mockFails(name, tool)) {
       throw { code: 'failed', message: `${name} did not finish ${tool}.`, hint: null, machine: name };
     }
 
@@ -2288,6 +2295,9 @@ export function createMockLink(mode = '') {
       };
     }
     const target = options?.on || activeNode;
+    if (mockFails(target, 'tools')) {
+      throw { code: 'failed', message: `${target} did not list its tools.`, hint: null, machine: target };
+    }
     if (!machines[target] || !machines[target].reachable) {
       throw (
         machines[target]?.error || {

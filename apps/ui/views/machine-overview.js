@@ -12,6 +12,7 @@ import {
   formatMachineDetailSubtitle,
 } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
+import { isSealRefusal } from '../lib/errors.js';
 import { formatBusyReasonLines, formatBytes, osLabel } from '../lib/format.js';
 import {
   ALL_PROGRAMS_LIMIT,
@@ -686,6 +687,7 @@ export function OverviewTab({
   const [liveJobs, setLiveJobs] = useState(null);
   const [power, setPower] = useState(null); // { pending, fetchedAt }
   const [infoError, setInfoError] = useState(null);
+  const [capsError, setCapsError] = useState(null);
   const [stale, setStale] = useState(false);
   const [mode, setMode] = useState('live');
   const [catchingUp, setCatchingUp] = useState(false);
@@ -709,7 +711,9 @@ export function OverviewTab({
   const firstPaintRef = useRef(true);
   const on = targetFor(machine.name, nodeInfo?.node);
   const access = overviewAccess(capsStore, machine.name, allowedSet);
-  const pollable = access.info || (access.procs && access.groupProcs);
+  // Until the machine's tools are known the poller runs anyway: its ticks ask for them first, retry
+  // under backoff when that fails, and let cached values go stale instead of looking live.
+  const pollable = !access.known || access.info || (access.procs && access.groupProcs);
 
   useEffect(() => {
     if (!capsStore || !machine?.reachable || !machine?.name) return undefined;
@@ -758,6 +762,7 @@ export function OverviewTab({
     setLiveJobs(null);
     setPower(null);
     setInfoError(null);
+    setCapsError(null);
     setSelected(null);
     setAllOpen(false);
     setSheet(null);
@@ -798,8 +803,14 @@ export function OverviewTab({
       },
       async fetchTick(plan, { signal }) {
         if (capsStore && !capsStore.isKnown(machine.name)) {
-          await capsStore.ensure(machine.name, { signal }).catch(() => null);
+          try {
+            await capsStore.ensure(machine.name, { signal });
+          } catch (err) {
+            if (mounted && !signal?.aborted && err?.code !== 'cancelled') setCapsError(err);
+            return false;
+          }
           if (!mounted) return false;
+          setCapsError(null);
         }
         const now = overviewAccess(capsStore, machine.name, allowedSet);
         const tasks = [];
@@ -1047,6 +1058,8 @@ export function OverviewTab({
 
   const paused = mode === 'paused';
   const showStale = stale && !paused;
+  // A sealed connection refused is about the route, not the machine: say so even over cached values.
+  const sealError = [infoError, capsError].find((e) => e && isSealRefusal(e)) || null;
   // Paused, stale, or catching up after a pause: the values on screen are old until an answer comes.
   const dimValues = showStale || paused || catchingUp ? ' stale-values' : '';
   const busyReasonLines = formatBusyReasonLines(machine.busyReasons);
@@ -1115,6 +1128,7 @@ export function OverviewTab({
           </a>
         `
       : null}
+    ${sealError && sys ? html`<${Notice} error=${sealError} technical=${technical} />` : null}
     ${access.infoDenied
       ? html`
           <div class="notice neutral" role="status">
@@ -1153,8 +1167,8 @@ export function OverviewTab({
                 `
               : null}
           `
-        : infoError && !sys
-          ? html`<${Notice} error=${infoError} technical=${technical} />`
+        : (infoError || capsError) && !sys
+          ? html`<${Notice} error=${infoError || capsError} technical=${technical} />`
           : !sys
             ? html`
                 ${!splitLabel ? html`<p class="label">Now</p>` : null}

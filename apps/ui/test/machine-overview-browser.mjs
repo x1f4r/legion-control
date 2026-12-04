@@ -333,6 +333,31 @@ browserTest(
         await ctx.close();
       }
 
+      // ── 4b. A machine whose tool list cannot be read: cached values go stale, then recover ──
+      {
+        tracker.setStep('tool list fails');
+        const { ctx, page } = await openPage(browser, tracker, errors, { clock: true });
+        await page.addInitScript(() => {
+          window.__LEGION_MOCK_FAIL_TOOLS__ = ['pi:tools', 'pi:meta.whoami', 'pi:meta.tools'];
+        });
+        await page.goto(`${server.url}/?mock#/machines/pi`, { waitUntil: 'domcontentloaded' });
+        await tracker.waitForLocator(page.locator('.ov-rows'), 'pi rows from the fleet');
+        await advance(page, 25_000);
+        const status = page.locator('.ov-status', { hasText: /^Not answering/ });
+        await tracker.waitForLocator(status, 'cached values go stale');
+        assert.equal(await page.locator('.ov-rows.stale-values').count(), 1);
+
+        await page.evaluate(() => {
+          window.__LEGION_MOCK_FAIL_TOOLS__ = [];
+        });
+        await advance(page, 40_000);
+        await tracker.waitForLocator(status, 'recovered', { state: 'hidden' });
+        assert.equal(await page.locator('.ov-rows.stale-values').count(), 0);
+        const piInfo = (await machineCalls(page, 'pi')).filter((c) => c.tool === 'sys.info');
+        assert.ok(piInfo.some((c) => Array.isArray(c.args?.parts)), 'the Overview polls once the tools are known');
+        await ctx.close();
+      }
+
       // ── 5. Stopping programs: swipe, confirm wording, force stop, protected rows ─────────────
       {
         tracker.setStep('stop flow');
