@@ -847,9 +847,13 @@ export function createMusicController({
       // Media3 auto-advanced onto a sibling path that was renamed or deleted while the active
       // track kept playing uninterrupted; switch cleanly to the updated queue's next track, or
       // stop playback when repeat is off and the deleted track was the last in the queue.
-      const fallback = state.queue.next || (state.repeat === 'all' ? state.siblings[0] : null);
-      nativeQueueDirty = false;
+      const fallback =
+        state.queue.next ||
+        (state.repeat === 'folder' || state.repeat === 'one'
+          ? state.entry || state.siblings[0]
+          : null);
       if (fallback) {
+        nativeQueueDirty = false;
         const nextQueue = resolveMusicQueueState(state.siblings, fallback.path, {
           shuffle: state.shuffle,
           shuffledPaths: state.queue.shuffledPaths,
@@ -875,7 +879,11 @@ export function createMusicController({
         });
         return;
       }
-      nativeAudio.command('pause').catch(() => {});
+      // Keep `nativeQueueDirty` set so follow-up paused callbacks for the deleted path are not
+      // adopted and a later Play flushes the cleaned queue onto the current track.
+      if (raw.playing !== false || state.playing) {
+        nativeAudio.command('pause').catch(() => {});
+      }
       setState({ playing: false, mediaLoading: false }, { syncMedia: false });
       return;
     }
@@ -1237,6 +1245,17 @@ export function createMusicController({
   function play() {
     if (!state.loaded) return;
     if (usingNative) {
+      if (nativeQueueDirty) {
+        const positionSec =
+          state.duration > 0 && state.currentTime >= state.duration ? 0 : state.currentTime;
+        reloadNativeQueue(state.queue, {
+          positionSec,
+          autoPlay: true,
+          targetKey: fileKeyOf(state.machine, state.path),
+        });
+        setState({ playing: true }, { syncMedia: false });
+        return;
+      }
       nativeAudio.command('play').catch(() => {});
       setState({ playing: true }, { syncMedia: false });
       return;

@@ -263,6 +263,7 @@ test('music controller updates native Android Media3 queue with loadQueue + seek
     async command(name, payload) {
       commands.push({ name, payload });
     },
+    async setModes() {},
     async dismiss() {
       dismissed += 1;
     },
@@ -414,6 +415,77 @@ test('music controller updates native Android Media3 queue with loadQueue + seek
   assert.equal(loadCalls.length, 0, 'deleting last sibling with repeat off must not restart track 1');
   assert.equal(controller.getState().playing, false);
   assert.ok(commands.some((c) => c.name === 'pause'));
+
+  // Follow-up paused callback from Media3 still pointing at the deleted track must not adopt it,
+  // and tapping Play must reload the cleaned queue onto the current track rather than sending a
+  // bare 'play' command onto the deleted item (A1).
+  stateCb?.({
+    loaded: true,
+    machine: 'tower',
+    path: '/home/me/Music/02-final.mp3',
+    name: '02-final.mp3',
+    playing: false,
+    positionMs: 0,
+    durationMs: 180_000,
+  });
+  assert.equal(controller.getState().path, '/home/me/Music/01-intro.mp3');
+  loadCalls.length = 0;
+  commands.length = 0;
+  controller.play();
+  await Promise.resolve();
+  assert.equal(loadCalls.length, 1, 'Play after dirty stop must flush cleaned native queue');
+  assert.deepEqual(
+    loadCalls[0].tracks.map((t) => t.path),
+    ['/home/me/Music/01-intro.mp3'],
+  );
+  assert.equal(loadCalls[0].startIndex, 0);
+  assert.equal(loadCalls[0].autoPlay, true);
+  assert.equal(
+    commands.some((c) => c.name === 'play'),
+    false,
+    'Play after dirty stop must not send bare play onto the deleted track',
+  );
+
+  // 5. With repeat='folder' and only one track left after deleting the last sibling, auto-advance
+  //    onto the deleted path repeats the sole remaining track (A2).
+  controller.openTrack({
+    machine: 'tower',
+    path: track1.path,
+    entry: track1,
+    siblings: [track1, track2],
+    autoPlay: true,
+  });
+  controller.cycleRepeat(); // off -> folder
+  stateCb?.({
+    loaded: true,
+    machine: 'tower',
+    path: track1.path,
+    name: '01.mp3',
+    playing: true,
+    positionMs: 175_000,
+    durationMs: 180_000,
+    repeat: 'folder',
+  });
+  loadCalls.length = 0;
+  commands.length = 0;
+  controller.applyPathRemoved('tower', track2.path, false);
+  stateCb?.({
+    loaded: true,
+    machine: 'tower',
+    path: track2.path,
+    name: '02.mp3',
+    playing: true,
+    positionMs: 0,
+    durationMs: 180_000,
+    repeat: 'folder',
+  });
+  await Promise.resolve();
+  assert.equal(loadCalls.length, 1, 'repeat=folder with one remaining track must reload it');
+  assert.deepEqual(
+    loadCalls[0].tracks.map((t) => t.path),
+    [track1.path],
+  );
+  assert.equal(loadCalls[0].autoPlay, true);
 
   controller.dispose();
 });
