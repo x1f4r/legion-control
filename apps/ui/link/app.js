@@ -2644,6 +2644,37 @@ export function createAppLink() {
     };
   }
 
+  // On Android, other apps share files with Legion; the share screen takes them from here.
+  if (androidPlatform && Boolean(tauriCore())) {
+    const shareCall = (command, args) =>
+      invoke(command, args).catch((err) => {
+        throw formatError(err);
+      });
+    link.share = {
+      pending: () => shareCall('share_pending'),
+      send: ({ id, machine, dir } = {}) =>
+        shareCall('share_send', { id: id || '', machine: wireTargetFor(machine) || '', dir: dir || '' }),
+      discard: (id) => shareCall('share_discard', { id: id || '' }),
+      watch(listener) {
+        const ev = tauriEvent();
+        if (!ev || typeof listener !== 'function') return () => {};
+        let active = true;
+        let unlisten = null;
+        Promise.resolve(ev.listen('legion://share', () => active && listener()))
+          .then((fn) => {
+            if (active) unlisten = fn;
+            else if (typeof fn === 'function') Promise.resolve().then(fn).catch(() => {});
+          })
+          .catch(() => {});
+        return () => {
+          active = false;
+          if (typeof unlisten === 'function') Promise.resolve().then(unlisten).catch(() => {});
+        };
+      },
+      leave: () => window.__LEGION_ANDROID__?.leaveApp?.(),
+    };
+  }
+
   // On iOS/iPadOS, native file-picker uploads and open-in-another-app are not yet wired; omit
   // those methods so the interface hides unsupported actions instead of showing dead controls.
   if (!iosPlatform) {

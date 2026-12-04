@@ -84,6 +84,7 @@ import { MachinesView } from './views/machines.js';
 import { MiniPlayer } from './views/music-mini.js';
 import { ScrollContainer } from './views/scroll-container.js';
 import { SettingsView } from './views/settings.js';
+import { ShareFlow } from './views/share.js';
 import { StartView } from './views/start.js';
 
 function createSessionCache() {
@@ -3515,6 +3516,14 @@ function App() {
             />
           `
         : null}
+      <${ShareFlow}
+        link=${link}
+        machines=${!booting && !linkState?.ready ? [] : snapshot?.machines}
+        capsStore=${capsStore}
+        wakeController=${wakeController}
+        technical=${Boolean(settings.technical)}
+        deviceNoun=${deviceNoun}
+      />
       ${wakeUiState?.sheet
         ? html`
             <${WakeSheet}

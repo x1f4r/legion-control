@@ -1,0 +1,695 @@
+// Share to Legion: the screen that opens over the whole app when another app shares files with
+// Legion on Android. It takes the held share from `link.share`, lets the person pick a machine,
+// and follows the send in the device's transfer queue until it is done or needs them.
+
+import { Icon } from '../icons.js';
+import { recordRecentDestination } from '../lib/files-store.js';
+import { folderDisplayName, formatPathForDisplay } from '../lib/files.js';
+import { routeHref } from '../lib/route.js';
+import {
+  defaultShareFolder,
+  defaultShareMachine,
+  deriveSendState,
+  shareOrderSettled,
+  isProblemKind,
+  isSendingKind,
+  machineSubLine,
+  readShareMemory,
+  rememberShareDestination,
+  SHARE_WRITE_TOOL,
+  shareMachineRows,
+  shareSummaryLines,
+  shareSummaryNotes,
+  shareView,
+} from '../lib/share.js';
+import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { FileNameSingle } from './file-name.js';
+
+function storage() {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+const RETRYABLE = new Set(['unreachable', 'failed', 'partial', 'no_space']);
+
+/** True when a share hidden while sending has since stopped on a problem the person must see. */
+async function needsPerson(link, summary) {
+  if (typeof link.transfers !== 'function') return false;
+  try {
+    const transfers = await link.transfers();
+    return isProblemKind(deriveSendState({ summary, send: summary.sent, transfers }).kind);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Mounts the share screen when this link can receive shares (the Android app). Renders nothing
+ * until a share arrives. `wakeController` is accepted for "Wake and send".
+ */
+export function ShareFlow(props) {
+  if (!props?.link?.share) return null;
+  return html`<${ShareIntake} ...${props} />`;
+}
+
+function ShareIntake({ link, machines = null, capsStore = null, technical = false, deviceNoun = 'phone' }) {
+  const share = link.share;
+  const [summary, setSummary] = useState(null);
+  const [reading, setReading] = useState(false);
+  const shownRef = useRef(null);
+  const hiddenRef = useRef(new Map());
+  const pendingRef = useRef(null);
+
+  const show = useCallback((next) => {
+    shownRef.current = next?.id || null;
+    setSummary(next);
+    setReading(false);
+  }, []);
+
+  const takePending = useCallback(
+    (fromEvent) => {
+      if (fromEvent && !shownRef.current) setReading(true);
+      const flight = (async () => {
+        const next = await share.pending();
+        if (pendingRef.current !== flight) return;
+        if (!next) {
+          setReading(false);
+          return;
+        }
+        // A share the person hid stays hidden, unless it has since stopped on a problem.
+        const hiddenAs = hiddenRef.current.get(next.id);
+        if (hiddenAs && !fromEvent) {
+          setReading(false);
+          const again = hiddenAs === 'sending' && next.sent ? await needsPerson(link, next) : false;
+          if (!again || pendingRef.current !== flight) return;
+        }
+        hiddenRef.current.delete(next.id);
+        show(next);
+      })().catch(() => {
+        if (pendingRef.current === flight) setReading(false);
+      });
+      pendingRef.current = flight;
+    },
+    [link, share, show],
+  );
+
+  // Ask once at start (a cold start's share is already waiting), whenever a share arrives, and
+  // when Legion comes back to the screen.
+  useEffect(() => {
+    takePending(false);
+    const unwatch = typeof share.watch === 'function' ? share.watch(() => takePending(true)) : () => {};
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && !shownRef.current) takePending(false);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      unwatch();
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [share, takePending]);
+
+  // A tap on a finished batch's notification opens its folder.
+  useEffect(() => {
+    const onOpenFiles = (ev) => {
+      const machine = ev?.detail?.machine;
+      const dir = ev?.detail?.dir;
+      if (!machine || !dir) return;
+      window.location.hash = routeHref({ section: 'files', view: 'folder', machine, path: dir });
+    };
+    window.addEventListener('legion:open-files', onOpenFiles);
+    return () => window.removeEventListener('legion:open-files', onOpenFiles);
+  }, []);
+
+  const onClosed = useCallback((id, { hiddenAs = null } = {}) => {
+    if (id && hiddenAs) hiddenRef.current.set(id, hiddenAs);
+    shownRef.current = null;
+    setSummary(null);
+    setReading(false);
+  }, []);
+
+  if (!summary && !reading) return null;
+  return html`
+    <${ShareScreen}
+      key=${summary?.id || 'reading'}
+      link=${link}
+      summary=${summary}
+      machines=${machines}
+      capsStore=${capsStore}
+      technical=${technical}
+      deviceNoun=${deviceNoun}
+      onClosed=${onClosed}
+    />
+  `;
+}
+
+function useTransfers(link, active) {
+  const [list, setList] = useState([]);
+  useEffect(() => {
+    if (!active) return undefined;
+    let live = true;
+    if (typeof link.transfers === 'function') {
+      Promise.resolve(link.transfers())
+        .then((items) => {
+          if (live && Array.isArray(items)) setList(items);
+        })
+        .catch(() => {});
+    }
+    const off = typeof link.onTransferEvent === 'function' ? link.onTransferEvent((items) => live && setList(items)) : () => {};
+    return () => {
+      live = false;
+      off();
+    };
+  }, [link, active]);
+  return list;
+}
+
+function useCapsRevision(capsStore) {
+  const [rev, setRev] = useState(0);
+  useEffect(() => {
+    if (!capsStore || typeof capsStore.subscribe !== 'function') return undefined;
+    return capsStore.subscribe(() => setRev((r) => r + 1));
+  }, [capsStore]);
+  return rev;
+}
+
+function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun, onClosed }) {
+  const share = link.share;
+  const rootRef = useRef(null);
+  const headingRef = useRef(null);
+  const historyRef = useRef(false);
+  const closingRef = useRef(false);
+  const backRef = useRef(null);
+  const [memory] = useState(() => readShareMemory(storage()));
+  const [picked, setPicked] = useState(null);
+  const [frozenOrder, setFrozenOrder] = useState(null);
+  const [send, setSend] = useState(() => (summary?.sent ? { ...summary.sent, notifications: true } : null));
+  const [choosing, setChoosing] = useState(false);
+  const [sendError, setSendError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [whoami, setWhoami] = useState({});
+  const [announce, setAnnounce] = useState({ text: '', assertive: false });
+  const recordedRef = useRef(null);
+  const capsRev = useCapsRevision(capsStore);
+  const transfers = useTransfers(link, Boolean(send));
+
+  const capsFor = useCallback((name) => (capsStore && typeof capsStore.get === 'function' ? capsStore.get(name) : null), [capsStore]);
+  const machineList = Array.isArray(machines) ? machines : null;
+  const rows = useMemo(
+    () => shareMachineRows(machineList || [], capsFor, frozenOrder),
+    // capsRev re-reads each machine's role when the capabilities store learns it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [machineList, capsFor, frozenOrder, capsRev],
+  );
+
+  // Fix the order once the first status pass ends, so nothing moves under the finger.
+  useEffect(() => {
+    if (!frozenOrder && machineList && shareOrderSettled(machineList, capsFor)) {
+      setFrozenOrder(rows.map((r) => r.name));
+    }
+  }, [frozenOrder, machineList, rows, capsFor]);
+
+  // Learn each machine's role (fs.write or not) for the rows.
+  useEffect(() => {
+    if (!capsStore || typeof capsStore.ensure !== 'function' || !machineList) return;
+    for (const m of machineList) {
+      if (m?.name && !m.isLocalComputer && m.status !== 'offline') capsStore.ensure(m.name).catch(() => {});
+    }
+  }, [capsStore, machineList]);
+
+  const fallback = defaultShareMachine({ rows, memory, shortcutMachine: summary?.shortcutMachine || null });
+  const selected = picked && rows.some((r) => r.name === picked && r.available) ? picked : fallback;
+  const target = send && !choosing ? send.machine : selected;
+
+  // Role and allowed roots of the selected machine, for the default folder and refusal wording.
+  useEffect(() => {
+    if (!target || whoami[target] !== undefined || typeof link.call !== 'function') return;
+    setWhoami((prev) => ({ ...prev, [target]: null }));
+    link
+      .call('meta.whoami', {}, { on: target })
+      .then((res) => setWhoami((prev) => ({ ...prev, [target]: res || false })))
+      .catch(() => setWhoami((prev) => ({ ...prev, [target]: false })));
+  }, [link, target, whoami]);
+
+  const targetWhoami = whoami[target] || null;
+  const dir = send && !choosing ? send.dir : defaultShareFolder({ machine: selected, memory, whoami: targetWhoami });
+  const targetRow = rows.find((r) => r.name === target) || null;
+
+  // Which screen state applies.
+  let screen;
+  if (!summary) {
+    screen = { kind: 'reading' };
+  } else if (summary.kind !== 'files' || !(summary.count > 0)) {
+    screen = { kind: 'empty' };
+  } else if (send && !choosing) {
+    if (sendError) {
+      const code = String(sendError.code || '').toLowerCase();
+      screen = code === 'not_found' ? { kind: 'gone' } : { kind: 'failed', error: sendError, n: summary.count, k: 0 };
+    } else {
+      const caps = capsFor(send.machine);
+      const canWrite = caps?.known && caps.allowedSet ? caps.allowedSet.has(SHARE_WRITE_TOOL) : targetWhoami?.tools ? targetWhoami.tools.includes(SHARE_WRITE_TOOL) : null;
+      screen = deriveSendState({ summary, send, transfers, targetStatus: targetRow?.status || 'on', canWrite });
+    }
+  } else if (machineList && rows.length === 0) {
+    screen = { kind: 'no_machines' };
+  } else if (rows.length > 0 && rows.every((r) => !r.available)) {
+    screen = { kind: 'no_writable' };
+  } else {
+    screen = { kind: 'choose' };
+  }
+
+  const firstName = summary?.items?.[0]?.name || '';
+  const view = shareView(screen, {
+    machine: target || '',
+    dir,
+    deviceNoun,
+    technical,
+    role: targetWhoami?.role || '',
+    firstName,
+    notifications: send?.notifications,
+  });
+  const inStatus = Boolean(send && !choosing) || screen.kind === 'empty' || screen.kind === 'no_machines' || screen.kind === 'no_writable';
+
+  // A successful send remembers its machine and folder, here and for Files' Send to.
+  useEffect(() => {
+    if (screen.kind !== 'done' || !send || recordedRef.current === send.batch) return;
+    recordedRef.current = send.batch;
+    rememberShareDestination(storage(), send.machine, send.dir);
+    recordRecentDestination(storage(), send.machine, send.dir);
+  }, [screen.kind, send]);
+
+  // One announcement per state change; never every percent.
+  const announceKey = `${screen.kind}:${view.title}`;
+  useEffect(() => {
+    if (screen.kind === 'choose' || screen.kind === 'reading' || !view.announce) return;
+    setAnnounce({ text: view.announce, assertive: view.assertive });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [announceKey]);
+
+  // Pause a playing video; music keeps playing.
+  useEffect(() => {
+    for (const video of document.querySelectorAll('video')) {
+      try {
+        if (!video.paused) video.pause();
+      } catch {
+        // A video that refuses to pause is left alone.
+      }
+    }
+  }, []);
+
+  const finish = useCallback(
+    ({ leaveApp = false, hiddenAs = null, then = null } = {}) => {
+      if (historyRef.current && !closingRef.current && window.history.state?.legionShare) {
+        closingRef.current = true;
+        // Navigate only once the share's history entry is gone, or Back would undo it.
+        if (then) window.addEventListener('popstate', then, { once: true });
+        window.history.back();
+      } else if (then) {
+        then();
+      }
+      historyRef.current = false;
+      if (leaveApp && typeof share.leave === 'function') {
+        try {
+          share.leave();
+        } catch {
+          // Staying in Legion is the fallback.
+        }
+      }
+      onClosed(summary?.id || null, { hiddenAs });
+    },
+    [share, onClosed, summary],
+  );
+
+  const discard = useCallback(() => {
+    if (summary?.id) Promise.resolve(share.discard(summary.id)).catch(() => {});
+  }, [share, summary]);
+
+  const doSend = useCallback(
+    async (machine, folder) => {
+      if (!summary?.id || !machine || busy) return;
+      setBusy(true);
+      setSendError(null);
+      try {
+        const res = await share.send({ id: summary.id, machine, dir: folder });
+        setSend({
+          batch: res?.batch || '',
+          ids: Array.isArray(res?.ids) ? res.ids : [],
+          machine,
+          dir: folder,
+          notifications: res?.notifications !== false,
+        });
+      } catch (err) {
+        setSend({ batch: '', ids: [], machine, dir: folder, notifications: true });
+        setSendError(err || { code: 'failed' });
+      } finally {
+        setChoosing(false);
+        setBusy(false);
+      }
+    },
+    [share, summary, busy],
+  );
+
+  const resumePaused = useCallback(() => {
+    if (!send || typeof link.transferControl !== 'function') return;
+    const byId = new Map(transfers.map((t) => [t.id, t]));
+    for (const id of send.ids) {
+      if (byId.get(id)?.state === 'paused') Promise.resolve(link.transferControl(id, 'resume')).catch(() => {});
+    }
+  }, [link, send, transfers]);
+
+  const runAction = useCallback(
+    (action) => {
+      switch (action) {
+        case 'send':
+          doSend(selected, dir);
+          return;
+        case 'cancel': {
+          const k = screen.k || 0;
+          discard();
+          if (send && !choosing && isSendingKind(screen.kind) && k > 0) return;
+          finish({ leaveApp: true });
+          return;
+        }
+        case 'hide':
+          finish({ leaveApp: true, hiddenAs: isSendingKind(screen.kind) ? 'sending' : 'problem' });
+          return;
+        case 'done':
+        case 'close':
+          discard();
+          finish({ leaveApp: true });
+          return;
+        case 'show_files': {
+          const href = routeHref({ section: 'files', view: 'folder', machine: send?.machine, path: send?.dir });
+          discard();
+          finish({
+            then: () => {
+              window.location.hash = href;
+            },
+          });
+          return;
+        }
+        case 'retry':
+          if (screen.resumable) resumePaused();
+          else if (send) doSend(send.machine, send.dir);
+          return;
+        case 'resume':
+          resumePaused();
+          return;
+        case 'choose_machine':
+          setChoosing(true);
+          setSendError(null);
+          setPicked(null);
+          return;
+        case 'pair':
+          discard();
+          finish({ then: () => window.dispatchEvent(new CustomEvent('legion:open-pairing')) });
+          return;
+        default:
+      }
+    },
+    [doSend, selected, dir, screen, discard, send, choosing, finish, resumePaused],
+  );
+
+  backRef.current = () => runAction(view.back);
+
+  // One history entry, so Android Back answers: Cancel before sending, Hide while sending, Done.
+  useEffect(() => {
+    if (!window.history.state?.legionShare) window.history.pushState({ legionShare: true }, '');
+    historyRef.current = true;
+    const onPop = () => {
+      if (window.history.state?.legionShare) return;
+      if (closingRef.current) {
+        closingRef.current = false;
+        return;
+      }
+      if (!historyRef.current) return;
+      historyRef.current = false;
+      backRef.current?.();
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  useLayoutEffect(() => {
+    headingRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  // Focus stays inside; Escape is Back; Enter sends from the machine list.
+  const onKeyDown = useCallback(
+    (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        backRef.current?.();
+        return;
+      }
+      if (e.key === 'Enter' && screen.kind === 'choose' && !(e.target instanceof HTMLButtonElement && !e.target.closest('[role="radiogroup"]'))) {
+        e.preventDefault();
+        runAction('send');
+        return;
+      }
+      if (e.key !== 'Tab' || !rootRef.current) return;
+      const focusables = [...rootRef.current.querySelectorAll('button:not([disabled]), [tabindex="0"], [tabindex="-1"].share-title')].filter(
+        (el) => el.offsetParent !== null || el === document.activeElement,
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !rootRef.current.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    },
+    [screen.kind, runAction],
+  );
+
+  const lines = shareSummaryLines(summary);
+  const notes = screen.kind === 'empty' ? [] : shareSummaryNotes(summary);
+
+  return html`
+    <div class="share-layer" onKeyDown=${onKeyDown}>
+      <div
+        ref=${rootRef}
+        class="share"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="share-title"
+        data-state=${screen.kind}
+      >
+        <header class="share-head">
+          <button type="button" class="btn icon" aria-label=${view.closeLabel} onClick=${() => backRef.current?.()}>
+            <${Icon} name="back" />
+          </button>
+          <h1 id="share-title" class="share-title" tabindex="-1" ref=${headingRef}>Send to a machine</h1>
+        </header>
+        <div class="share-body">
+          <${ShareSummary} lines=${lines} />
+          ${notes.map((note) => html`<p class="share-note">${note}</p>`)}
+          ${screen.kind === 'reading'
+            ? null
+            : inStatus
+            ? html`<${StatusCard} kind=${screen.kind} view=${view} technical=${technical} />`
+            : html`
+                <${MachinePicker}
+                  rows=${rows}
+                  settled=${Boolean(frozenOrder)}
+                  selected=${selected}
+                  loading=${!machineList}
+                  deviceNoun=${deviceNoun}
+                  onPick=${(name) => {
+                    setPicked(name);
+                    if (!frozenOrder) setFrozenOrder(rows.map((r) => r.name));
+                  }}
+                />
+                <${FolderRow} dir=${dir} technical=${technical} />
+              `}
+        </div>
+        <footer class="share-bar">
+          ${view.bar.map(
+            (b) => html`
+              <button
+                type="button"
+                class=${['btn', b.primary ? 'primary' : ''].filter(Boolean).join(' ')}
+                disabled=${Boolean(b.disabled || (busy && (b.action === 'send' || b.action === 'retry')))}
+                onClick=${() => runAction(b.action)}
+              >
+                ${b.label}
+              </button>
+            `,
+          )}
+        </footer>
+        <div class="share-live" role=${announce.assertive ? 'alert' : 'status'} aria-live=${announce.assertive ? 'assertive' : 'polite'}>
+          ${announce.text}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function ShareSummary({ lines }) {
+  const nameRef = useRef(null);
+  const measureRef = useRef(null);
+  // The name slot is as wide as the whole name and shrinks only when the row is too narrow, so
+  // " and 2 more" follows the name and the middle cut never feeds back into its own width.
+  useLayoutEffect(() => {
+    const el = measureRef.current;
+    if (!el || !nameRef.current) return undefined;
+    const apply = () => {
+      const row = nameRef.current;
+      const w = el.getBoundingClientRect().width;
+      if (!row || !(w > 0)) return;
+      row.style.setProperty('--name-w', `${Math.ceil(w) + 2}px`);
+      // With large text, or when the cut would leave a few letters, "and 2 more" moves under the
+      // name instead of cutting it.
+      const more = row.querySelector('.share-more')?.getBoundingClientRect().width || 0;
+      const room = row.getBoundingClientRect().width - more;
+      const large = parseFloat(getComputedStyle(row).fontSize) >= 20;
+      row.toggleAttribute('data-wrap', more > 0 && room < w && (large || room < 120));
+    };
+    apply();
+    if (typeof ResizeObserver !== 'function') return undefined;
+    const ro = new ResizeObserver(apply);
+    ro.observe(el);
+    ro.observe(nameRef.current);
+    return () => ro.disconnect();
+  }, [lines?.name, lines?.more]);
+  if (!lines) return html`<div class="share-summary" aria-hidden="true"></div>`;
+  return html`
+    <div class="share-summary">
+      <span class="share-kind" aria-hidden="true">
+        ${lines.icon === 'link' ? html`<${Icon} name="link" />` : html`<${Icon} name=${lines.icon} />`}
+      </span>
+      <span class="share-summary-text">
+        <span class="share-summary-name" ref=${nameRef}>
+          <span class="share-measure" ref=${measureRef} aria-hidden="true">${lines.name}</span>
+          ${lines.plain
+            ? html`<span class="share-plain" dir="auto">${lines.name}</span>`
+            : html`<${FileNameSingle} name=${lines.name} lines=${1} />`}${lines.more ? html`<span class="share-more">${lines.more.trim()}</span>` : null}
+        </span>
+        ${lines.sub ? html`<span class="share-summary-sub">${lines.sub}</span>` : null}
+      </span>
+    </div>
+  `;
+}
+
+function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick }) {
+  const groupRef = useRef(null);
+  const onKeyDown = (e) => {
+    const keys = ['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', ' '];
+    if (!keys.includes(e.key)) return;
+    e.preventDefault();
+    const usable = rows.filter((r) => r.available);
+    if (usable.length === 0) return;
+    const current = e.target?.dataset?.machine || selected;
+    if (e.key === ' ') {
+      const row = rows.find((r) => r.name === current);
+      if (row?.available) onPick(row.name);
+      return;
+    }
+    const at = Math.max(0, usable.findIndex((r) => r.name === current));
+    const step = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : -1;
+    const next = usable[(at + step + usable.length) % usable.length];
+    onPick(next.name);
+    const el = groupRef.current?.querySelector(`[data-machine="${CSS.escape(next.name)}"]`);
+    el?.focus();
+  };
+  return html`
+    <h2 class="label share-label" id="share-to">To</h2>
+    <div
+      ref=${groupRef}
+      class="list share-machines"
+      role="radiogroup"
+      aria-labelledby="share-to"
+      data-settled=${settled ? '1' : undefined}
+      onKeyDown=${onKeyDown}
+    >
+      ${loading && rows.length === 0
+        ? html`<div class="share-machine placeholder" aria-hidden="true"><span class="share-machine-text"><span class="share-machine-sub">Checking…</span></span></div>`
+        : null}
+      ${rows.map((row) => {
+        const checked = row.name === selected;
+        const sub = machineSubLine(row.status, { deviceNoun });
+        const dot = row.dot === 'on' ? 'dot' : row.dot === 'checking' ? 'dot asking' : 'dot off';
+        return html`
+          <button
+            type="button"
+            role="radio"
+            class=${['share-machine', checked ? 'checked' : '', row.available ? '' : 'unavailable'].filter(Boolean).join(' ')}
+            aria-checked=${checked ? 'true' : 'false'}
+            aria-disabled=${row.available ? undefined : 'true'}
+            aria-label=${row.available ? undefined : `${row.name}, ${sub.toLowerCase()}`}
+            tabindex=${checked ? '0' : '-1'}
+            data-machine=${row.name}
+            onClick=${() => row.available && onPick(row.name)}
+          >
+            <span class="share-machine-lead" aria-hidden="true"><span class=${`share-machine-dot ${dot}`}></span></span>
+            <span class="share-machine-text">
+              <span class="share-machine-name">${row.name}</span>
+              <span class="share-machine-sub">${sub}</span>
+            </span>
+            ${row.available ? html`<span class="share-radio" aria-hidden="true"></span>` : null}
+          </button>
+        `;
+      })}
+    </div>
+  `;
+}
+
+function FolderRow({ dir, technical }) {
+  const name = folderDisplayName(dir, { technical: false });
+  const path = formatPathForDisplay(dir, { technical });
+  return html`
+    <h2 class="label share-label">Folder</h2>
+    <div class="list">
+      <div class="share-folder">
+        <span class="share-folder-icon" aria-hidden="true"><${Icon} name="files" /></span>
+        <span class="share-machine-text">
+          <span class="share-machine-name">${name}</span>
+          <span class=${technical ? 'share-machine-sub mono' : 'share-machine-sub'}>${path}</span>
+        </span>
+      </div>
+    </div>
+  `;
+}
+
+function ShareProgress({ progress }) {
+  const ref = useRef(null);
+  const pct = Math.max(0, Math.min(100, Number(progress.value) || 0));
+  useEffect(() => {
+    ref.current?.style.setProperty('--v', String(pct));
+  }, [pct]);
+  return html`
+    <span
+      ref=${ref}
+      class=${progress.quiet ? 'share-progress quiet' : 'share-progress'}
+      role="progressbar"
+      aria-valuemin="0"
+      aria-valuemax="100"
+      aria-valuenow=${Math.round(pct)}
+      aria-valuetext=${progress.valueText}
+    ><i></i></span>
+  `;
+}
+
+function StatusCard({ kind, view, technical }) {
+  const retryable = RETRYABLE.has(kind);
+  return html`
+    <div class=${`share-card tone-${view.tone}`} data-kind=${kind} data-retryable=${retryable ? '1' : undefined}>
+      <div class=${kind === 'done' ? 'share-card-inner with-icon' : 'share-card-inner'} key=${kind}>
+        ${kind === 'done'
+          ? html`<span class="share-check" aria-hidden="true"><${Icon} name="check" /></span>`
+          : null}
+        <p class="share-card-title">${view.title}</p>
+        ${view.progress ? html`<${ShareProgress} progress=${view.progress} />` : null}
+        ${view.sentence
+          ? html`<p class="share-card-line">${view.sentence}${technical && view.code ? html` <span class="mono dim">${view.code}</span>` : null}</p>`
+          : null}
+        ${view.detail ? html`<p class="share-card-detail">${view.detail}</p>` : null}
+      </div>
+    </div>
+  `;
+}
