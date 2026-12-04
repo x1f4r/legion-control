@@ -3,7 +3,9 @@
 //! `ShellExecuteExW` is called with `SEE_MASK_FLAG_NO_UI`, so Windows shows no error dialog of
 //! its own and the caller gets the real reason back. When no app is associated with the file
 //! type, the call is repeated with the `openas` verb so Windows shows its own "How do you want to
-//! open this file?" picker. The FFI lives here because `legion-app` forbids unsafe code.
+//! open this file?" picker. That call must show UI, so it leaves `SEE_MASK_FLAG_NO_UI` out, and
+//! `openas` is a context-menu verb, so it sets `SEE_MASK_INVOKEIDLIST`. The FFI lives here
+//! because `legion-app` forbids unsafe code.
 
 /// Why the Windows shell did not open a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +44,23 @@ const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_NO_ASSOCIATION: u32 = 1155;
 /// `ERROR_CANCELLED`.
 const ERROR_CANCELLED: u32 = 1223;
+
+/// `SEE_MASK_INVOKEIDLIST`: run the verb through the item's shell context menu.
+#[cfg(any(windows, test))]
+const SEE_MASK_INVOKEIDLIST: u32 = 0x0000_000C;
+/// `SEE_MASK_NOASYNC`: finish before returning, since the calling thread ends right after.
+#[cfg(any(windows, test))]
+const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+/// `SEE_MASK_FLAG_NO_UI`: no error dialog of the shell's own.
+#[cfg(any(windows, test))]
+const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
+
+/// Mask for the file type's default verb: no shell UI, so the caller learns the reason itself.
+#[cfg(any(windows, test))]
+const DEFAULT_VERB_MASK: u32 = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+/// Mask for the `openas` fallback: the picker is UI, and `openas` is a context-menu verb.
+#[cfg(any(windows, test))]
+const OPEN_AS_MASK: u32 = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC;
 
 impl ShellOpenError {
     /// Maps a Win32 error code from `ShellExecuteExW` to a reason a person can act on.
@@ -96,13 +115,11 @@ mod platform {
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
-    use windows::Win32::UI::Shell::{
-        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
-    };
+    use windows::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::{PCWSTR, w};
 
-    use super::{ShellOpenError, win32_code_from_hresult};
+    use super::{DEFAULT_VERB_MASK, OPEN_AS_MASK, ShellOpenError, win32_code_from_hresult};
 
     /// Runs the default verb, then `openas` when no app is associated, on the calling thread.
     #[allow(unsafe_code)]
@@ -111,8 +128,8 @@ mod platform {
         // `CoUninitialize` below only when it succeeded.
         let com =
             unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        let result = match execute(wide_path, PCWSTR::null()) {
-            Err(ShellOpenError::NoAssociation) => execute(wide_path, w!("openas")),
+        let result = match execute(wide_path, PCWSTR::null(), DEFAULT_VERB_MASK) {
+            Err(ShellOpenError::NoAssociation) => execute(wide_path, w!("openas"), OPEN_AS_MASK),
             other => other,
         };
         if com.is_ok() {
@@ -124,10 +141,10 @@ mod platform {
 
     /// One `ShellExecuteExW` call with `verb` (null selects the file type's default verb).
     #[allow(unsafe_code)]
-    fn execute(wide_path: &[u16], verb: PCWSTR) -> Result<(), ShellOpenError> {
+    fn execute(wide_path: &[u16], verb: PCWSTR, mask: u32) -> Result<(), ShellOpenError> {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
-            fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+            fMask: mask,
             lpVerb: verb,
             lpFile: PCWSTR(wide_path.as_ptr()),
             nShow: SW_SHOWNORMAL.0,
@@ -159,6 +176,26 @@ mod tests {
         assert_eq!(ShellOpenError::from_win32(1223), ShellOpenError::Cancelled);
         assert_eq!(ShellOpenError::from_win32(740), ShellOpenError::Other(740));
         assert_eq!(ShellOpenError::from_win32(0), ShellOpenError::Other(0));
+    }
+
+    #[test]
+    fn the_open_with_picker_may_show_ui_and_runs_as_a_context_menu_verb() {
+        assert_eq!(OPEN_AS_MASK & SEE_MASK_FLAG_NO_UI, 0, "the picker is UI");
+        assert_eq!(OPEN_AS_MASK & SEE_MASK_INVOKEIDLIST, SEE_MASK_INVOKEIDLIST);
+        assert_eq!(DEFAULT_VERB_MASK & SEE_MASK_FLAG_NO_UI, SEE_MASK_FLAG_NO_UI);
+        assert_eq!(DEFAULT_VERB_MASK & SEE_MASK_INVOKEIDLIST, 0);
+        for mask in [OPEN_AS_MASK, DEFAULT_VERB_MASK] {
+            assert_eq!(mask & SEE_MASK_NOASYNC, SEE_MASK_NOASYNC);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mask_values_match_the_windows_headers() {
+        use windows::Win32::UI::Shell as shell;
+        assert_eq!(SEE_MASK_INVOKEIDLIST, shell::SEE_MASK_INVOKEIDLIST);
+        assert_eq!(SEE_MASK_NOASYNC, shell::SEE_MASK_NOASYNC);
+        assert_eq!(SEE_MASK_FLAG_NO_UI, shell::SEE_MASK_FLAG_NO_UI);
     }
 
     #[test]
