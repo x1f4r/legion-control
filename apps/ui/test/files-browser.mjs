@@ -1366,6 +1366,13 @@ browserTest(
       await dispatchSwipe(page, doneRow, { startX: 600, startY: 10, endX: 400, endY: 12 });
       await page.locator(`${doneRow} .swipe-action`, { hasText: 'Show in folder' }).click();
       assert.equal((await showCalls()).length, 3);
+      // A download moved or deleted since says so in the same words as opening it.
+      await page.evaluate(() => {
+        window.__LEGION_MOCK_GONE_DOWNLOADS__ = ['dt-done-1'];
+      });
+      await inlineReveal.click();
+      await page.locator('.toast-banner', { hasText: /^No longer on this computer\./ }).waitFor();
+      assert.equal((await showCalls()).length, 4);
 
       await ctx.close();
       assert.deepEqual(pageErrors, [], `Uncaught page errors (local open): ${pageErrors.join('\n')}`);

@@ -2616,6 +2616,11 @@ export function createMockFilesState({
             throw { code: 'invalid_state', message: 'This download is not finished yet.', hint: null, machine: null };
           }
           recordMockCall('__LEGION_MOCK_SHOW_IN_FOLDER_CALLS__', { id });
+          // Tests set this to a list of ids whose downloaded file was since moved or deleted.
+          const gone = typeof window !== 'undefined' ? window.__LEGION_MOCK_GONE_DOWNLOADS__ : null;
+          if (Array.isArray(gone) && gone.includes(id)) {
+            throw { code: 'not_found', message: 'The downloaded file is no longer there.', hint: null, machine: null };
+          }
           return { ok: true };
         },
 

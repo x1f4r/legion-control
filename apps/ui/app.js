@@ -2235,10 +2235,12 @@ function App() {
         await link.showTransferInFolder(transfer.id);
       } catch (err) {
         showToast(
-          plainErrorMessage(err, "Couldn't show this download in its folder.", {
-            technical: Boolean(settingsRef.current?.technical),
-            deviceNoun,
-          }),
+          err?.code === 'not_found'
+            ? `No longer on this ${deviceNoun}.`
+            : plainErrorMessage(err, "Couldn't show this download in its folder.", {
+                technical: Boolean(settingsRef.current?.technical),
+                deviceNoun,
+              }),
         );
       }
     },
