@@ -524,7 +524,7 @@ pub enum RenameNoReplaceError {
 
 /// Atomically renames `from` to `to` only when `to` does not exist.
 ///
-/// Uses `renameat2(RENAME_NOREPLACE)` on Linux, `renamex_np(RENAME_EXCL)` on macOS, and
+/// Uses `renameat2(RENAME_NOREPLACE)` on Linux and Android, `renamex_np(RENAME_EXCL)` on macOS, and
 /// `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows. Never falls back to a replacing
 /// rename or hard links.
 pub fn rename_no_replace(
@@ -536,6 +536,214 @@ pub fn rename_no_replace(
         Err(ExclusiveRenameError::AlreadyExists) => Err(RenameNoReplaceError::AlreadyExists),
         Err(ExclusiveRenameError::Unsupported) => Err(RenameNoReplaceError::Unsupported),
         Err(ExclusiveRenameError::Io(err)) => Err(RenameNoReplaceError::Io(err)),
+    }
+}
+
+/// Why [`move_no_replace`] did not move.
+#[derive(Debug)]
+pub enum MoveNoReplaceError {
+    /// Something is at the destination. Nothing was changed.
+    AlreadyExists,
+    /// The source was replaced while it was being moved, so both were kept: what was moved is at
+    /// the destination, and what took its place is still at the source.
+    Changed,
+    /// The file system offers no way to move without replacing. Nothing was changed.
+    Unsupported,
+    /// Another I/O or permission error occurred.
+    Io(io::Error),
+}
+
+/// Moves `from` to `to` on one file system without ever replacing an entry at `to`.
+///
+/// Tries [`rename_no_replace`] first. Where the file system lacks it (on Unix only, for example
+/// some FUSE and network mounts), a file, symbolic link or other non-directory is moved by
+/// hard-linking it at `to` and then unlinking `from`, and a directory by claiming `to` with a new
+/// empty directory and renaming over that claim. The link fails if `to` exists, and a rename onto
+/// a directory fails unless it is empty, so the most this can ever replace is an empty directory.
+///
+/// Returns [`MoveNoReplaceError::AlreadyExists`] when `to` exists and was left untouched, and
+/// [`MoveNoReplaceError::Unsupported`] when the file system offers neither a no-replace rename
+/// nor hard links, leaving the choice to the caller. Moving between two file systems fails with
+/// an [`MoveNoReplaceError::Io`] error of kind [`io::ErrorKind::CrossesDevices`].
+pub fn move_no_replace(
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+) -> std::result::Result<(), MoveNoReplaceError> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    match rename_no_replace(from, to) {
+        Ok(()) => Ok(()),
+        Err(RenameNoReplaceError::AlreadyExists) => Err(MoveNoReplaceError::AlreadyExists),
+        Err(RenameNoReplaceError::Io(err)) => Err(MoveNoReplaceError::Io(err)),
+        Err(RenameNoReplaceError::Unsupported) => move_no_replace_fallback(from, to, || {}),
+    }
+}
+
+/// `between` runs once the new name exists and before the old one is let go, so a test can
+/// change things at exactly that moment.
+#[cfg(unix)]
+fn move_no_replace_fallback(
+    from: &Path,
+    to: &Path,
+    between: impl FnOnce(),
+) -> std::result::Result<(), MoveNoReplaceError> {
+    let meta = fs::symlink_metadata(from).map_err(MoveNoReplaceError::Io)?;
+    if meta.is_dir() {
+        move_dir_over_claim(from, &meta, to, between)
+    } else {
+        move_by_hard_link(from, to, between)
+    }
+}
+
+#[cfg(unix)]
+fn move_dir_over_claim(
+    from: &Path,
+    from_meta: &Metadata,
+    to: &Path,
+    between: impl FnOnce(),
+) -> std::result::Result<(), MoveNoReplaceError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let refused = |errno| Err(MoveNoReplaceError::Io(io::Error::from_raw_os_error(errno)));
+    let parent_of = |path: &Path| match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    // Refuse before claiming anything what the kernel's rename would refuse: a mount point is
+    // busy, another file system is a cross-device move, and a folder cannot go inside itself.
+    let from_parent = fs::metadata(parent_of(from)).map_err(MoveNoReplaceError::Io)?;
+    if from_meta.dev() != from_parent.dev() {
+        return refused(libc::EBUSY);
+    }
+    let to_parent_path = parent_of(to);
+    let to_parent = fs::metadata(&to_parent_path).map_err(MoveNoReplaceError::Io)?;
+    if from_meta.dev() != to_parent.dev() {
+        return refused(libc::EXDEV);
+    }
+    if let (Ok(from_real), Ok(to_parent_real)) =
+        (fs::canonicalize(from), fs::canonicalize(&to_parent_path))
+        && to_parent_real.starts_with(&from_real)
+    {
+        return refused(libc::EINVAL);
+    }
+
+    match fs::create_dir(to) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(MoveNoReplaceError::AlreadyExists);
+        }
+        Err(err) => return Err(MoveNoReplaceError::Io(err)),
+    }
+    let claim = symlink_claim_identity(to).map_err(MoveNoReplaceError::Io)?;
+    between();
+    let Err(err) = fs::rename(from, to) else {
+        return Ok(());
+    };
+    // Something was put into the claim, and the claim is someone else's to clear now.
+    let in_use = matches!(err.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST));
+    let ours =
+        !in_use && symlink_claim_identity(to).is_ok_and(|now| now.matches_unmodified(&claim));
+    if ours {
+        // A small window remains between that look and this removal, but `remove_dir` only ever
+        // removes an empty folder.
+        let _ = fs::remove_dir(to);
+        return Err(MoveNoReplaceError::Io(err));
+    }
+    if in_use || fs::symlink_metadata(to).is_ok() {
+        Err(MoveNoReplaceError::AlreadyExists)
+    } else {
+        Err(MoveNoReplaceError::Io(err))
+    }
+}
+
+#[cfg(unix)]
+fn move_by_hard_link(
+    from: &Path,
+    to: &Path,
+    between: impl FnOnce(),
+) -> std::result::Result<(), MoveNoReplaceError> {
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::hard_link(from, to) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(MoveNoReplaceError::AlreadyExists);
+        }
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+            return Err(MoveNoReplaceError::Io(err));
+        }
+        // EPERM is how Linux says that a file system has no hard links, or that
+        // `fs.protected_hardlinks` forbids this one.
+        Err(err) if is_hard_link_unsupported(&err) || err.raw_os_error() == Some(libc::EPERM) => {
+            return Err(MoveNoReplaceError::Unsupported);
+        }
+        Err(err) => return Err(MoveNoReplaceError::Io(err)),
+    }
+    between();
+    // Let go of the old name only while it still leads to the linked file and that file has a
+    // second name. A program may have saved a new file under the old name in the meantime, for
+    // example by renaming over it, and that file must stay. POSIX has no unlink by inode, so a
+    // small window remains between this look and the unlink.
+    let current = match fs::symlink_metadata(from) {
+        Ok(meta) => meta,
+        // Someone else already let go of the old name; the file is at `to` as asked.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(MoveNoReplaceError::Io(err)),
+    };
+    let still_linked = fs::symlink_metadata(to).is_ok_and(|linked| {
+        linked.dev() == current.dev() && linked.ino() == current.ino() && current.nlink() >= 2
+    });
+    if !still_linked {
+        if fs::symlink_metadata(to).is_err() {
+            // Something removed the new name, not the old one: the file stays where it was.
+            return Err(MoveNoReplaceError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{} was not moved: its new name {} was removed during the move, so it stayed where it was",
+                    from.display(),
+                    to.display()
+                ),
+            )));
+        }
+        return Err(MoveNoReplaceError::Changed);
+    }
+    // Both names lead to the file now, so a failure here loses nothing.
+    match fs::remove_file(from) {
+        Ok(()) => Ok(()),
+        // Someone else let go of the old name in the meantime; the file is at `to` as asked.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MoveNoReplaceError::Io(io::Error::new(
+            err.kind(),
+            format!(
+                "{} is now also at {}, but its old name could not be removed: {err}",
+                from.display(),
+                to.display()
+            ),
+        ))),
+    }
+}
+
+#[cfg(not(unix))]
+fn move_no_replace_fallback(
+    _from: &Path,
+    _to: &Path,
+    _between: impl FnOnce(),
+) -> std::result::Result<(), MoveNoReplaceError> {
+    Err(MoveNoReplaceError::Unsupported)
+}
+
+/// `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` refuses a directory in the way with
+/// ERROR_ACCESS_DENIED (5) rather than ERROR_ALREADY_EXISTS (183). When something is at the
+/// target, report it as there: a no-replace move cannot succeed then, so the error must neither be
+/// retried nor be taken for a permission problem.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_existing_target_error(
+    err: io::Error,
+    target_exists: impl FnOnce() -> bool,
+) -> io::Error {
+    if err.raw_os_error() == Some(5) && target_exists() {
+        io::Error::from_raw_os_error(183)
+    } else {
+        err
     }
 }
 
@@ -1375,5 +1583,303 @@ mod tests {
         write_atomic(&target, b"replaced-entry", opts).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"replaced-entry");
         assert_eq!(list_dir_names(dir.path()), vec!["cache.thumb"]);
+    }
+
+    fn taken(result: std::result::Result<(), MoveNoReplaceError>) -> bool {
+        matches!(result, Err(MoveNoReplaceError::AlreadyExists))
+    }
+
+    #[test]
+    fn move_no_replace_moves_files_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("report.txt");
+        fs::write(&file, b"report").unwrap();
+        let moved = dir.path().join("moved.txt");
+        move_no_replace(&file, &moved).unwrap();
+        assert!(fs::symlink_metadata(&file).is_err());
+        assert_eq!(fs::read(&moved).unwrap(), b"report");
+
+        let folder = dir.path().join("Holiday");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("beach.jpg"), b"beach").unwrap();
+        let moved_folder = dir.path().join("Archive");
+        move_no_replace(&folder, &moved_folder).unwrap();
+        assert!(fs::symlink_metadata(&folder).is_err());
+        assert_eq!(fs::read(moved_folder.join("beach.jpg")).unwrap(), b"beach");
+    }
+
+    #[test]
+    fn move_no_replace_leaves_an_existing_target_and_the_source_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("new.txt");
+        let to = dir.path().join("old.txt");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+        assert!(taken(move_no_replace(&from, &to)));
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+        assert_eq!(fs::read(&to).unwrap(), b"old");
+
+        // A folder never replaces another folder, not even an empty one.
+        let from_dir = dir.path().join("from-dir");
+        let empty_dir = dir.path().join("empty-dir");
+        fs::create_dir(&from_dir).unwrap();
+        fs::write(from_dir.join("kept.txt"), b"kept").unwrap();
+        fs::create_dir(&empty_dir).unwrap();
+        assert!(taken(move_no_replace(&from_dir, &empty_dir)));
+        assert_eq!(fs::read(from_dir.join("kept.txt")).unwrap(), b"kept");
+        assert!(fs::read_dir(&empty_dir).unwrap().next().is_none());
+
+        // A file never replaces a folder.
+        assert!(taken(move_no_replace(&from, &empty_dir)));
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+        assert!(fs::metadata(&empty_dir).unwrap().is_dir());
+    }
+
+    #[test]
+    fn windows_access_denied_with_something_at_the_target_reads_as_existing() {
+        let denied = || io::Error::from_raw_os_error(5);
+        let mapped = windows_existing_target_error(denied(), || true);
+        assert_eq!(mapped.raw_os_error(), Some(183));
+        assert!(!is_retryable_windows_replace_error(&mapped));
+        // A real refusal with nothing at the target stays what it was.
+        assert_eq!(
+            windows_existing_target_error(denied(), || false).raw_os_error(),
+            Some(5)
+        );
+        assert_eq!(
+            windows_existing_target_error(io::Error::from_raw_os_error(32), || true).raw_os_error(),
+            Some(32)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_no_replace_moves_a_symbolic_link_itself_and_counts_a_dangling_one_as_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"target").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let dangling = dir.path().join("dangling");
+        let nowhere = dir.path().join("nowhere");
+        std::os::unix::fs::symlink(&nowhere, &dangling).unwrap();
+
+        assert!(taken(move_no_replace(&link, &dangling)));
+        assert_eq!(fs::read_link(&dangling).unwrap(), nowhere);
+
+        let moved = dir.path().join("moved-link");
+        move_no_replace(&link, &moved).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(
+            fs::symlink_metadata(&moved)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&moved).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_no_replace_fallback_links_files_and_claims_folders_without_replacing() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // A file is linked at the new name and its old name removed: the same file, not a copy.
+        let from = dir.path().join("a.txt");
+        fs::write(&from, b"a").unwrap();
+        let inode = fs::metadata(&from).unwrap().ino();
+        let to = dir.path().join("b.txt");
+        move_no_replace_fallback(&from, &to, || {}).unwrap();
+        assert!(fs::symlink_metadata(&from).is_err());
+        assert_eq!(fs::metadata(&to).unwrap().ino(), inode);
+
+        // A file in the way is never replaced.
+        let other = dir.path().join("other.txt");
+        fs::write(&other, b"other").unwrap();
+        assert!(taken(move_no_replace_fallback(&to, &other, || {})));
+        assert_eq!(fs::read(&to).unwrap(), b"a");
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+
+        // A folder claims the new name with an empty folder and is renamed over the claim.
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inside.txt"), b"inside").unwrap();
+        let moved = dir.path().join("moved");
+        move_no_replace_fallback(&folder, &moved, || {}).unwrap();
+        assert!(fs::symlink_metadata(&folder).is_err());
+        assert_eq!(fs::read(moved.join("inside.txt")).unwrap(), b"inside");
+
+        // Neither an empty folder nor a file in the way is replaced, and no claim is left behind.
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(taken(move_no_replace_fallback(&moved, &empty, || {})));
+        assert!(taken(move_no_replace_fallback(&moved, &other, || {})));
+        assert_eq!(fs::read(moved.join("inside.txt")).unwrap(), b"inside");
+        assert!(fs::read_dir(&empty).unwrap().next().is_none());
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert_eq!(
+            list_dir_names(dir.path()),
+            vec!["b.txt", "empty", "moved", "other.txt"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_no_replace_fallback_moves_live_and_dangling_links_without_following_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"target").unwrap();
+        let live = dir.path().join("live");
+        std::os::unix::fs::symlink(&target, &live).unwrap();
+        let nowhere = dir.path().join("nowhere");
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(&nowhere, &dangling).unwrap();
+
+        // A link in the way, even a dangling one, is never replaced.
+        assert!(taken(move_no_replace_fallback(&live, &dangling, || {})));
+        assert_eq!(fs::read_link(&dangling).unwrap(), nowhere);
+        assert_eq!(fs::read_link(&live).unwrap(), target);
+
+        for (from, to, points_to) in [
+            (&live, dir.path().join("live-moved"), &target),
+            (&dangling, dir.path().join("dangling-moved"), &nowhere),
+        ] {
+            move_no_replace_fallback(from, &to, || {}).unwrap();
+            assert!(fs::symlink_metadata(from).is_err());
+            assert!(fs::symlink_metadata(&to).unwrap().file_type().is_symlink());
+            assert_eq!(&fs::read_link(&to).unwrap(), points_to);
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"target");
+        assert!(fs::symlink_metadata(&nowhere).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_no_replace_fallback_keeps_a_file_saved_over_the_source_during_the_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("notes.txt");
+        let to = dir.path().join("moved.txt");
+        fs::write(&from, b"before").unwrap();
+
+        // An editor saves by writing a new file and renaming it over the old name, just after the
+        // file was linked at the new name and before the old name is let go.
+        let result = move_no_replace_fallback(&from, &to, || {
+            let saved = dir.path().join(".notes.txt.swp");
+            fs::write(&saved, b"after").unwrap();
+            fs::rename(&saved, &from).unwrap();
+        });
+        assert!(
+            matches!(result, Err(MoveNoReplaceError::Changed)),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&from).unwrap(), b"after");
+        assert_eq!(fs::read(&to).unwrap(), b"before");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_no_replace_fallback_says_the_file_stayed_when_its_new_name_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("notes.txt");
+        let to = dir.path().join("moved.txt");
+        fs::write(&from, b"before").unwrap();
+
+        // Something removes the new name just after the link; the old name must stay, and the
+        // error must not claim a copy at the new name.
+        let result = move_no_replace_fallback(&from, &to, || fs::remove_file(&to).unwrap());
+        match &result {
+            Err(MoveNoReplaceError::Io(err)) => {
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+                assert!(err.to_string().contains("stayed where it was"), "{err}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(&from).unwrap(), b"before");
+        assert!(fs::symlink_metadata(&to).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_no_replace_fallback_is_done_when_the_old_name_is_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("notes.txt");
+        let to = dir.path().join("moved.txt");
+        fs::write(&from, b"before").unwrap();
+
+        let result = move_no_replace_fallback(&from, &to, || fs::remove_file(&from).unwrap());
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(fs::read(&to).unwrap(), b"before");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_no_replace_fallback_clears_only_its_own_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        let to = dir.path().join("claimed");
+        let away = dir.path().join("away");
+
+        // The folder goes away after the claim: the rename fails and the claim is cleared.
+        fs::create_dir(&folder).unwrap();
+        let result = move_no_replace_fallback(&folder, &to, || fs::rename(&folder, &away).unwrap());
+        assert!(
+            matches!(result, Err(MoveNoReplaceError::Io(_))),
+            "{result:?}"
+        );
+        assert!(fs::symlink_metadata(&to).is_err());
+
+        // Another program also swaps the claim for an empty folder of its own: that one stays.
+        fs::rename(&away, &folder).unwrap();
+        let result = move_no_replace_fallback(&folder, &to, || {
+            fs::rename(&folder, &away).unwrap();
+            fs::remove_dir(&to).unwrap();
+            fs::create_dir(dir.path().join("theirs")).unwrap();
+            fs::rename(dir.path().join("theirs"), &to).unwrap();
+        });
+        assert!(taken(result));
+        assert!(fs::metadata(&to).unwrap().is_dir());
+        assert!(fs::metadata(&away).unwrap().is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_no_replace_fallback_claims_nothing_for_a_folder_it_cannot_rename() {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let claimed = Cell::new(false);
+
+        // Into itself.
+        let inside = folder.join("sub");
+        let result = move_no_replace_fallback(&folder, &inside, || claimed.set(true));
+        assert!(
+            matches!(&result, Err(MoveNoReplaceError::Io(err)) if err.raw_os_error() == Some(libc::EINVAL)),
+            "{result:?}"
+        );
+        assert!(!claimed.get());
+        assert!(fs::symlink_metadata(&inside).is_err());
+
+        // Onto another file system, when this machine has a second one to try.
+        let shm = Path::new("/dev/shm");
+        if let (Ok(here), Ok(there)) = (fs::metadata(dir.path()), fs::metadata(shm)) {
+            use std::os::unix::fs::MetadataExt;
+            if here.dev() != there.dev() {
+                let elsewhere = tempfile::tempdir_in(shm).unwrap();
+                let to = elsewhere.path().join("folder");
+                let result = move_no_replace_fallback(&folder, &to, || claimed.set(true));
+                assert!(
+                    matches!(&result, Err(MoveNoReplaceError::Io(err)) if err.kind() == io::ErrorKind::CrossesDevices),
+                    "{result:?}"
+                );
+                assert!(!claimed.get());
+                assert!(fs::symlink_metadata(&to).is_err());
+            }
+        }
+        assert!(fs::metadata(&folder).unwrap().is_dir());
     }
 }
