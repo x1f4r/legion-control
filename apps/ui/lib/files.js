@@ -393,6 +393,31 @@ export function revealLabel(nav = typeof navigator === 'undefined' ? null : navi
 }
 
 /**
+ * What a viewer card says when it can't show a file and offers no app for it, matching the buttons
+ * the card shows: download it, or, for a file on this computer (nothing to download), open it from
+ * its folder. `verb` is what the card could not do here ("open", "play").
+ */
+export function viewerElsewhereSentence({
+  verb = 'open',
+  hasDownload = false,
+  canReveal = false,
+  deviceNoun = 'phone',
+  machine = '',
+  reveal = revealLabel(),
+} = {}) {
+  if (hasDownload) return `Download it to this ${deviceNoun} to ${verb} it.`;
+  if (canReveal) return `${reveal} to open it yourself.`;
+  return machine ? `Open it on ${machine} instead.` : 'Open it where it is instead.';
+}
+
+/** The line for a failed open in another app that came without a reason of its own. */
+export function viewerFailedOpenSentence({ hasDownload = false, canReveal = false } = {}) {
+  if (hasDownload) return 'Try again, or download the file instead.';
+  if (canReveal) return 'Try again, or open it from its folder.';
+  return 'Try again.';
+}
+
+/**
  * Resolves the effective category of a listing or search entry, using the server's `category`
  * when present and falling back to the client extension table for older nodes.
  */

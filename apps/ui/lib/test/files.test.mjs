@@ -40,6 +40,8 @@ import {
   THUMB_MAX_RETRIES,
   THUMB_RETRY_BASE_MS,
   toggleSelection,
+  viewerElsewhereSentence,
+  viewerFailedOpenSentence,
   viewerModeFromName,
 } from '../files.js';
 import { createThumbCache, thumbCacheKey } from '../thumb-cache.js';
@@ -1386,6 +1388,23 @@ test('A file on this computer offers Show in folder and never Download', () => {
   const phone = detectFileCapabilities({ tools, allowedSet, link: phoneLink, machine: 'studio' });
   assert.equal(phone.hasReveal, false);
   assert.equal(phone.hasDownload, true);
+});
+
+test('viewer cards point a file on this computer to its folder, never to a download', () => {
+  const local = { hasDownload: false, canReveal: true, deviceNoun: 'computer', machine: 'studio', reveal: 'Show in Finder' };
+  assert.equal(viewerElsewhereSentence(local), 'Show in Finder to open it yourself.');
+  assert.equal(viewerFailedOpenSentence(local), 'Try again, or open it from its folder.');
+  for (const sentence of [viewerElsewhereSentence(local), viewerFailedOpenSentence(local)]) {
+    assert.doesNotMatch(sentence, /download/i);
+  }
+  const remote = { hasDownload: true, canReveal: false, deviceNoun: 'phone', machine: 'tower' };
+  assert.equal(viewerElsewhereSentence(remote), 'Download it to this phone to open it.');
+  assert.equal(viewerElsewhereSentence({ ...remote, verb: 'play' }), 'Download it to this phone to play it.');
+  assert.equal(viewerFailedOpenSentence(remote), 'Try again, or download the file instead.');
+  // Neither a download nor a folder: no sentence names a button the card does not show.
+  const neither = { hasDownload: false, canReveal: false, deviceNoun: 'phone', machine: 'tower' };
+  assert.equal(viewerElsewhereSentence(neither), 'Open it on tower instead.');
+  assert.equal(viewerFailedOpenSentence(neither), 'Try again.');
 });
 
 test('revealLabel uses the platform file manager name', () => {

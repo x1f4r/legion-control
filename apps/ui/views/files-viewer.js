@@ -17,6 +17,8 @@ import {
   mimeFromName,
   plainCategoryLabel,
   revealLabel,
+  viewerElsewhereSentence,
+  viewerFailedOpenSentence,
   viewerModeFromName,
 } from '../lib/files.js';
 import { readTextWrapPreference, writeTextWrapPreference } from '../lib/files-store.js';
@@ -217,6 +219,12 @@ export function FilesViewer({
   const openElsewhereSentence = caps?.hasDownload
     ? 'Open it in another app that can, or download it first.'
     : 'Open it in another app that can.';
+  const getItSentence = viewerElsewhereSentence({
+    hasDownload: Boolean(caps?.hasDownload),
+    canReveal,
+    deviceNoun,
+    machine,
+  });
 
   const [chromeHidden, setChromeHidden] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -2248,7 +2256,7 @@ export function FilesViewer({
         : "Couldn't open in another app";
       const defaultErrBody = isNoHandler
         ? `No app on this ${deviceNoun} handles this file type.`
-        : 'Try again, or download the file instead.';
+        : viewerFailedOpenSentence({ hasDownload: Boolean(caps?.hasDownload), canReveal });
       const showReveal = canReveal && !isGone;
       // A file on this computer has nothing to download; its folder is the way forward.
       const errBody =
@@ -2448,7 +2456,7 @@ export function FilesViewer({
           ? caps?.hasDownload
             ? `Open it in another app, or download it to this ${deviceNoun}.`
             : 'Open it in another app.'
-          : `Download it to this ${deviceNoun} to open it.`,
+          : getItSentence,
         { hint: techHint },
       );
     }
@@ -2532,9 +2540,7 @@ export function FilesViewer({
         const fmt = ext ? `${ext.toUpperCase()} ` : '';
         return renderFallbackCard(
           `This ${deviceNoun} can't play ${fmt}video directly`,
-          allowExternalOpen
-            ? openElsewhereSentence
-            : `Download it to this ${deviceNoun} to open it.`,
+          allowExternalOpen ? openElsewhereSentence : getItSentence,
         );
       }
       if (mediaError) {
@@ -2569,9 +2575,7 @@ export function FilesViewer({
         const fmt = ext ? `${ext.toUpperCase()} ` : '';
         return renderFallbackCard(
           `This ${deviceNoun} can't play ${fmt}audio directly`,
-          allowExternalOpen
-            ? openElsewhereSentence
-            : `Download it to this ${deviceNoun} to open it.`,
+          allowExternalOpen ? openElsewhereSentence : getItSentence,
         );
       }
       if (mediaError) {
