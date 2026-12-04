@@ -411,6 +411,8 @@ enum OpenVerdict {
 /// Classifies a finished or still-running Linux launcher. `default_handler` is what
 /// `xdg-mime query default` printed for the file's type: `Some("")` is evidence that no app
 /// handles it, `None` means the question could not be answered, which is never taken as evidence.
+/// Only `xdg-open`'s "no tool for this" (3) and "the action failed" (4) can mean a missing app;
+/// any other exit is a failure of its own, whatever `xdg-mime` says.
 #[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn classify_linux_launch(
     exit_code: Option<i32>,
@@ -421,9 +423,18 @@ fn classify_linux_launch(
         return OpenVerdict::Opened;
     }
     match default_handler {
-        Some(handler) if handler.trim().is_empty() => OpenVerdict::NoHandler,
+        Some(handler) if is_no_handler_exit(exit_code) && handler.trim().is_empty() => {
+            OpenVerdict::NoHandler
+        }
         _ => OpenVerdict::Failed,
     }
+}
+
+/// `xdg-open`'s exit codes that can mean no app handles the type: 3 (a required tool was not
+/// found) and 4 (the action failed).
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn is_no_handler_exit(exit_code: Option<i32>) -> bool {
+    matches!(exit_code, Some(3 | 4))
 }
 
 /// Classifies `/usr/bin/open`: LaunchServices reports a missing handler as `-10814` or with "No
@@ -570,7 +581,9 @@ fn open_in_place_linux(path: &Path) -> Result<(), AppError> {
     if outcome.still_running || outcome.exit_code == Some(0) {
         return Ok(());
     }
-    let default_handler = xdg_default_handler(path, &env);
+    let default_handler = is_no_handler_exit(outcome.exit_code)
+        .then(|| xdg_default_handler(path, &env))
+        .flatten();
     match classify_linux_launch(
         outcome.exit_code,
         outcome.still_running,
@@ -953,8 +966,16 @@ mod tests {
         );
         assert_eq!(
             classify_linux_launch(None, false, Some("")),
-            OpenVerdict::NoHandler
+            OpenVerdict::Failed,
+            "a launcher stopped by a signal says nothing about handlers"
         );
+        for other in [1, 2, 5, 127] {
+            assert_eq!(
+                classify_linux_launch(Some(other), false, Some("")),
+                OpenVerdict::Failed,
+                "exit {other} is its own failure, whatever xdg-mime says"
+            );
+        }
     }
 
     #[test]
