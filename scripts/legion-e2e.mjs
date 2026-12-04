@@ -832,6 +832,64 @@ step('d8 legion cp --checksum sends a file whose size and time did not change', 
   check(read.content === 'BBBB\n', 'far does not have the new content', read);
 }, ['d5']);
 
+step('d9 favourites follow fs.move and external renames across near and far', async () => {
+  // 1. Star a file on far, rename it with fs.move on far, sync, and verify near sees the new path.
+  const planPath = `${farRoot}/fav-plan.md`;
+  const roadmapPath = `${farRoot}/fav-roadmap.md`;
+  ok('fs.write', { path: planPath, content: '# Plan\n' }, { on: 'far' });
+  ok('fav.add', { path: planPath, label: 'Plan', pinned: true }, { on: 'far' });
+  ok('fleet.sync', { direction: 'pull', documents: ['favorites.toml'] });
+  const mv = ok('fs.move', { from: planPath, to: roadmapPath }, { on: 'far' });
+  check(mv.favorites_moved === 1, 'fs.move on far did not rewrite the starred file', mv);
+  ok('fleet.sync', { direction: 'pull', documents: ['favorites.toml'] });
+  const nearList1 = ok('fav.list', { machine: 'far' });
+  const movedEntry = (nearList1.entries || []).find((e) => e.path === roadmapPath);
+  check(
+    Boolean(movedEntry) && movedEntry.pinned === true && movedEntry.label === 'Plan',
+    'near did not receive the rewritten favourite path after fs.move + sync',
+    nearList1,
+  );
+  check(
+    !(nearList1.entries || []).some((e) => e.path === planPath),
+    'old favourite path lingered on near after fs.move + sync',
+    nearList1,
+  );
+
+  // 2. Star a file on far from near, push, rename it outside Legion on far, and verify both nodes converge.
+  const extA = path.join(farRoot, 'fav-ext-a.md');
+  const extB = path.join(farRoot, 'fav-ext-b.md');
+  const extAStr = `${farRoot}/fav-ext-a.md`;
+  const extBStr = `${farRoot}/fav-ext-b.md`;
+  ok('fs.write', { path: extAStr, content: 'external rename\n' }, { on: 'far' });
+  ok('fav.add', { machine: 'far', path: extAStr, pinned: false });
+  ok('fleet.sync', { direction: 'push', documents: ['favorites.toml'] });
+  // Ensure far records the file's identity in its sidecar before the external rename.
+  ok('fav.list', { machine: 'far' }, { on: 'far' });
+  fs.renameSync(extA, extB);
+  let followedOnFar = false;
+  for (let i = 0; i < 10; i += 1) {
+    const farList = ok('fav.list', { machine: 'far' }, { on: 'far' });
+    if ((farList.entries || []).some((e) => e.path === extBStr)) {
+      followedOnFar = true;
+      break;
+    }
+    await sleep(100);
+  }
+  check(followedOnFar, 'far did not follow the external rename by identity');
+  ok('fleet.sync', { direction: 'pull', documents: ['favorites.toml'] });
+  const nearList2 = ok('fav.list', { machine: 'far' });
+  check(
+    (nearList2.entries || []).some((e) => e.path === extBStr),
+    'near did not converge to the followed favourite path after sync',
+    nearList2,
+  );
+  check(
+    !(nearList2.entries || []).some((e) => e.path === extAStr),
+    'old externally renamed favourite path lingered on near',
+    nearList2,
+  );
+}, ['d1']);
+
 // --- e. jobs -------------------------------------------------------------------------------------
 
 let printJob;
