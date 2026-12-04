@@ -3753,7 +3753,26 @@ fn rename_same_file<W: Write>(
             ),
         )));
     }
+    update_favorites_after_stream_rename(host, &from_path, &to_path, from_meta.is_dir());
     reply(output, &RenameDone { ok: true })
+}
+
+fn update_favorites_after_stream_rename(host: &Host, from: &Path, to: &Path, is_dir: bool) {
+    if let Err(err) = legion_tools::fav::apply_path_change_blocking(
+        &host.paths,
+        &host.name,
+        legion_tools::fav::PathChange::Moved {
+            from: from.to_string_lossy().into_owned(),
+            to: to.to_string_lossy().into_owned(),
+            is_dir,
+        },
+    ) {
+        let _ = writeln!(
+            io::stderr(),
+            "legion stream: failed to update favourites after rename: {}",
+            err.message
+        );
+    }
 }
 
 /// Default lease for stream `lock` calls before automatic expiry unless renewed (`renew\n`).
@@ -6208,5 +6227,67 @@ mod tests {
             revoke_abort.is_cancelled(),
             "reusable RevokeWatchdog did not cancel abort_on_revoke after policy revocation"
         );
+    }
+
+    #[test]
+    fn stream_rename_updates_favorites_and_tolerates_corrupt_favorites_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let paths = Paths::under(dir.path()).with_home(&home);
+        let host = Host::new(paths.clone(), "tower");
+
+        let old_path = home.join("Plan.md");
+        let new_path = home.join("plan.md");
+        fs::write(&old_path, b"notes").unwrap();
+
+        let t1 = "2026-01-10T10:00:00.000Z";
+        let old_str = old_path.to_string_lossy().into_owned();
+        let new_str = new_path.to_string_lossy().into_owned();
+        let old_id = legion_tools::fav::favorite_id("tower", &old_str);
+        let mut favs = legion_tools::fav::FavoritesFile::default();
+        favs.entries.insert(
+            old_id.clone(),
+            legion_tools::fav::FavoriteRecord {
+                machine: "tower".to_owned(),
+                path: old_str.clone(),
+                kind: legion_tools::fav::FavoriteKind::File,
+                label: Some("Plan".to_owned()),
+                pinned: true,
+                added_at: t1.to_owned(),
+                added_by: "owner".to_owned(),
+                updated_at: t1.to_owned(),
+                updated_on: "tower".to_owned(),
+                label_updated_at: t1.to_owned(),
+                label_updated_on: "tower".to_owned(),
+                pinned_updated_at: t1.to_owned(),
+                pinned_updated_on: "tower".to_owned(),
+            },
+        );
+        let fav_file = paths.config_file("favorites.toml");
+        fs::create_dir_all(fav_file.parent().unwrap()).unwrap();
+        fs::write(&fav_file, favs.to_toml_string()).unwrap();
+
+        // On case-insensitive filesystems exercise the full `rename_same_file` op; on
+        // case-sensitive filesystems exercise the same post-rename helper directly.
+        if probe_dir_name_behavior(&home).case_insensitive {
+            let grant = Grant::owner(&paths);
+            let mut out = Vec::new();
+            rename_same_file(&host, &grant, &old_str, &new_str, &mut out).unwrap();
+        } else {
+            update_favorites_after_stream_rename(&host, &old_path, &new_path, false);
+        }
+
+        let after_bytes = fs::read(&fav_file).unwrap();
+        let after = legion_tools::fav::parse_favorites_bytes(&fav_file, &after_bytes).unwrap();
+        let new_id = legion_tools::fav::favorite_id("tower", &new_str);
+        assert!(after.entries.contains_key(&new_id));
+        assert_eq!(after.entries[&new_id].path, new_str);
+        assert!(after.entries[&new_id].pinned);
+        assert_eq!(after.entries[&new_id].label.as_deref(), Some("Plan"));
+
+        // Corrupt favorites.toml must not panic or error out of the stream rename helper.
+        fs::write(&fav_file, b"[[[ broken").unwrap();
+        update_favorites_after_stream_rename(&host, &new_path, &old_path, false);
     }
 }

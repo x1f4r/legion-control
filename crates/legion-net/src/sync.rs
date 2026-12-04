@@ -42,10 +42,9 @@ use legion_tools::device::sessions::{
 };
 use legion_tools::ext::def::parse_toml as parse_extension_toml;
 use legion_tools::fav::{
-    FavoriteRecord, FavoriteTombstone, FavoritesFile, MAX_FAVORITES_BYTES,
-    apply_favorites_merge_blocking, build_time_floor, compact_favorites, effective_stamp,
-    favorite_id, favorites_size_limit_error, format_timestamp, merge_favorites,
-    parse_favorites_bytes, sanitize_received_favorites,
+    FavoriteRecord, FavoritesFile, MAX_FAVORITES_BYTES, apply_favorites_merge_blocking,
+    build_time_floor, compact_favorites, favorite_id, favorites_size_limit_error, merge_favorites,
+    parse_favorites_bytes, rewrite_favorite_incarnation, sanitize_received_favorites,
 };
 use legion_tools::proj::ProjectsFile;
 use legion_xfer::hash::{Hash, hash_bytes};
@@ -1774,43 +1773,20 @@ fn plan_favorites_migration(
             continue;
         }
 
-        // Advance past both the old entry's updated_at and any prior tombstone at `new_id` so the
-        // tombstone for `old_id` and the new live incarnation at `new_id` win cleanly across CRDT
-        // merges.
-        let mut stamp_ts = effective_stamp(now, Some(&old_rec.updated_at), floor);
-        if let Some(prev_tomb) = file.removed.remove(&new_id) {
-            stamp_ts = effective_stamp(stamp_ts, Some(&prev_tomb.removed_at), floor);
+        if let Some((migrated_id, _)) = rewrite_favorite_incarnation(
+            &mut file,
+            &old_id,
+            new_name,
+            old_rec.path.clone(),
+            new_name,
+            now,
+            floor,
+        ) {
+            moved.push(format!(
+                "favorites.{old_id} -> {migrated_id} ({old_name} -> {new_name}: {})",
+                old_rec.path
+            ));
         }
-        let stamp = format_timestamp(stamp_ts);
-
-        file.entries.remove(&old_id);
-        file.removed.insert(
-            old_id.clone(),
-            FavoriteTombstone {
-                removed_at: stamp.clone(),
-                removed_on: new_name.to_owned(),
-            },
-        );
-        let migrated = FavoriteRecord {
-            machine: new_name.to_owned(),
-            path: old_rec.path.clone(),
-            kind: old_rec.kind,
-            label: old_rec.label.clone(),
-            pinned: old_rec.pinned,
-            added_at: stamp.clone(),
-            added_by: old_rec.added_by.clone(),
-            updated_at: stamp.clone(),
-            updated_on: new_name.to_owned(),
-            label_updated_at: stamp.clone(),
-            label_updated_on: new_name.to_owned(),
-            pinned_updated_at: stamp,
-            pinned_updated_on: new_name.to_owned(),
-        };
-        file.entries.insert(new_id.clone(), migrated);
-        moved.push(format!(
-            "favorites.{old_id} -> {new_id} ({old_name} -> {new_name}: {})",
-            old_rec.path
-        ));
     }
 
     if !moved.is_empty() && is_symlink {
