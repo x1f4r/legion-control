@@ -365,7 +365,6 @@ mod tests {
         AppState, Backend, BoxFuture, CallId, CallRequest, CancelResult, LearnResult, RepairResult,
         UnpairResult,
     };
-    #[cfg(unix)]
     use crate::transfers::{PickedUploadFile, TransferError, TransferPlatform};
 
     /// This computer's node as the local-pipe tests see it: it answers from the real filesystem.
@@ -379,10 +378,12 @@ mod tests {
         stat_paths: Vec<String>,
     }
 
-    /// The node's path check: folders above resolved, the last component kept as given.
+    /// The node's path check: folders above resolved, the last component kept as given, and on
+    /// Windows the verbatim prefix left off, as the real node does for ordinary paths.
     fn checked_path(raw: &str) -> Option<PathBuf> {
         let given = Path::new(raw);
         let parent = fs::canonicalize(given.parent()?).ok()?;
+        let parent = PathBuf::from(shell_path_from_canonical(&parent.to_string_lossy()));
         Some(parent.join(given.file_name()?))
     }
 
@@ -643,7 +644,6 @@ mod tests {
     }
 
     /// Records what the platform layer was asked to open or reveal.
-    #[cfg(unix)]
     #[derive(Default)]
     struct RecordingPlatform {
         opened_in_place: Mutex<Vec<PathBuf>>,
@@ -653,7 +653,6 @@ mod tests {
         downloads_finalized: Mutex<usize>,
     }
 
-    #[cfg(unix)]
     impl TransferPlatform for RecordingPlatform {
         fn pick_upload_files(&self) -> BoxFuture<'_, Result<Vec<PickedUploadFile>, AppError>> {
             Box::pin(async { Ok(Vec::new()) })
@@ -715,10 +714,8 @@ mod tests {
     }
 
     /// Real files for the local-pipe tests: `home` holds them, `app` holds the app's own data
-    /// (queue file and open-externally cache). The tests build links with Unix symlinks.
-    /// Real files for the local-pipe tests: `home` holds them, `app` holds the app's own data
-    /// (queue file and open-externally cache). The tests build links with Unix symlinks.
-    #[cfg(unix)]
+    /// (queue file and open-externally cache). The parts that need links build them with Unix
+    /// symlinks and run on Unix only.
     struct LocalFixture {
         _root: tempfile::TempDir,
         home: PathBuf,
@@ -728,11 +725,12 @@ mod tests {
         mgr: Arc<TransferManager>,
     }
 
-    #[cfg(unix)]
     impl LocalFixture {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
-            let home = fs::canonicalize(root.path()).unwrap().join("home");
+            let canonical_root = fs::canonicalize(root.path()).unwrap();
+            let home = PathBuf::from(shell_path_from_canonical(&canonical_root.to_string_lossy()))
+                .join("home");
             let app = root.path().join("app");
             fs::create_dir_all(&home).unwrap();
             fs::create_dir_all(&app).unwrap();
@@ -770,7 +768,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn walk_files(dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -784,7 +781,6 @@ mod tests {
         out
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn local_file_opens_in_place_without_a_copy_or_activity_row() {
         let fx = LocalFixture::new();
@@ -841,36 +837,37 @@ mod tests {
         );
 
         // A link in a folder above the file resolves to the real location before the type check.
-        fs::create_dir_all(fx.home.join("real")).unwrap();
-        fx.write("real/trip.mkv", b"video");
-        std::os::unix::fs::symlink(fx.home.join("real"), fx.home.join("linked")).unwrap();
-        fx.mgr
-            .open_externally(
-                "studio".into(),
-                fx.home
-                    .join("linked/trip.mkv")
-                    .to_string_lossy()
-                    .into_owned(),
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            fx.platform.opened_in_place.lock().unwrap().last(),
-            Some(&fx.home.join("real").join("trip.mkv"))
-        );
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(fx.home.join("real")).unwrap();
+            fx.write("real/trip.mkv", b"video");
+            std::os::unix::fs::symlink(fx.home.join("real"), fx.home.join("linked")).unwrap();
+            fx.mgr
+                .open_externally(
+                    "studio".into(),
+                    fx.home
+                        .join("linked/trip.mkv")
+                        .to_string_lossy()
+                        .into_owned(),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                fx.platform.opened_in_place.lock().unwrap().last(),
+                Some(&fx.home.join("real").join("trip.mkv"))
+            );
+        }
         assert!(fx.mgr.list().is_empty());
         fx.mgr.shutdown();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn local_open_refuses_refused_types_links_to_them_and_folders() {
         let fx = LocalFixture::new();
         let run = fx.write("run.sh", b"#!/bin/sh\n");
-        std::os::unix::fs::symlink(fx.home.join("run.sh"), fx.home.join("notes.txt")).unwrap();
         fs::create_dir_all(fx.home.join("Docs")).unwrap();
         fs::create_dir_all(fx.home.join("Holiday.jpg")).unwrap();
 
@@ -888,26 +885,30 @@ mod tests {
         assert_eq!(err.hint.as_deref(), Some(REFUSED_OPEN_HINT));
 
         // A link named like a text file is judged by what it points at.
-        let err = fx
-            .mgr
-            .open_externally(
-                "studio".into(),
-                fx.home.join("notes.txt").to_string_lossy().into_owned(),
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::Denied);
-        assert_eq!(err.message, REFUSED_IN_PLACE_MESSAGE);
-        assert_eq!(err.hint.as_deref(), Some(REFUSED_OPEN_HINT));
-        let stats = fx.node.lock().unwrap().stat_paths.clone();
-        assert_eq!(
-            stats.last().map(String::as_str),
-            fx.home.join("run.sh").to_str(),
-            "the node checks the link's real target too"
-        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(fx.home.join("run.sh"), fx.home.join("notes.txt")).unwrap();
+            let err = fx
+                .mgr
+                .open_externally(
+                    "studio".into(),
+                    fx.home.join("notes.txt").to_string_lossy().into_owned(),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Denied);
+            assert_eq!(err.message, REFUSED_IN_PLACE_MESSAGE);
+            assert_eq!(err.hint.as_deref(), Some(REFUSED_OPEN_HINT));
+            let stats = fx.node.lock().unwrap().stat_paths.clone();
+            assert_eq!(
+                stats.last().map(String::as_str),
+                fx.home.join("run.sh").to_str(),
+                "the node checks the link's real target too"
+            );
+        }
 
         // A page-supplied name cannot launder the real file's type.
         let err = fx
@@ -961,13 +962,10 @@ mod tests {
         fx.mgr.shutdown();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn local_open_reports_node_and_platform_refusals_without_launching() {
         let fx = LocalFixture::new();
         let missing = fx.home.join("gone.md").to_string_lossy().into_owned();
-        std::os::unix::fs::symlink(fx.home.join("nowhere.txt"), fx.home.join("dangling.txt"))
-            .unwrap();
         let private = fx.write("private.md", b"secret");
         let unreadable = fx.write("locked.md", b"locked");
         let data = fx.write("export.pdf", b"%PDF");
@@ -985,22 +983,27 @@ mod tests {
         assert_eq!(err.code, ErrorCode::NotFound);
         assert_eq!(err.message, "This file is no longer there.");
 
-        let err = fx
-            .mgr
-            .open_externally(
-                "studio".into(),
-                fx.home.join("dangling.txt").to_string_lossy().into_owned(),
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.code,
-            ErrorCode::NotFound,
-            "a dangling link is not found"
-        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(fx.home.join("nowhere.txt"), fx.home.join("dangling.txt"))
+                .unwrap();
+            let err = fx
+                .mgr
+                .open_externally(
+                    "studio".into(),
+                    fx.home.join("dangling.txt").to_string_lossy().into_owned(),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::NotFound,
+                "a dangling link is not found"
+            );
+        }
 
         let err = fx
             .mgr
@@ -1044,13 +1047,11 @@ mod tests {
         fx.mgr.shutdown();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn reveal_local_shows_files_and_folders_on_this_computer_only() {
         let fx = LocalFixture::new();
         fs::create_dir_all(fx.home.join("Docs")).unwrap();
         let script = fx.write("setup.sh", b"#!/bin/sh\n");
-        std::os::unix::fs::symlink(fx.home.join("setup.sh"), fx.home.join("setup-link")).unwrap();
         let private = fx.write("private.md", b"secret");
         fx.node.lock().unwrap().stat_denied.insert(private.clone());
 
@@ -1067,17 +1068,9 @@ mod tests {
             .reveal_local("studio".into(), script.clone())
             .await
             .unwrap();
-        // A link is shown where it really points.
-        fx.mgr
-            .reveal_local(
-                "studio".into(),
-                fx.home.join("setup-link").to_string_lossy().into_owned(),
-            )
-            .await
-            .unwrap();
         assert_eq!(
             *fx.platform.shown_in_folder.lock().unwrap(),
-            vec![docs, script.clone(), script]
+            vec![docs, script]
         );
 
         let err = fx
@@ -1107,8 +1100,25 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NotFound);
-        assert_eq!(fx.platform.shown_in_folder.lock().unwrap().len(), 3);
+        assert_eq!(fx.platform.shown_in_folder.lock().unwrap().len(), 2);
         assert!(fx.platform.opened_in_place.lock().unwrap().is_empty());
+        fx.mgr.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reveal_local_shows_a_link_where_it_really_points() {
+        let fx = LocalFixture::new();
+        let script = fx.write("setup.sh", b"#!/bin/sh\n");
+        std::os::unix::fs::symlink(fx.home.join("setup.sh"), fx.home.join("setup-link")).unwrap();
+        fx.mgr
+            .reveal_local(
+                "studio".into(),
+                fx.home.join("setup-link").to_string_lossy().into_owned(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*fx.platform.shown_in_folder.lock().unwrap(), vec![script]);
         fx.mgr.shutdown();
     }
 
