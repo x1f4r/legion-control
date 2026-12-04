@@ -147,3 +147,90 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Lingering<S> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
+
+    use super::*;
+
+    /// A server side that holds the one slot of `slots`, lingering within `budget`, and the
+    /// client side that has already sent `sent` bytes the server never read.
+    async fn pair(
+        slots: &Arc<Semaphore>,
+        budget: usize,
+        sent: usize,
+    ) -> (Lingering<DuplexStream>, DuplexStream, CancellationToken) {
+        let (mut client, server) = duplex(64 * 1024);
+        client.write_all(&vec![b' '; sent]).await.unwrap();
+        let slot = Arc::clone(slots).try_acquire_owned().unwrap();
+        let closing = CancellationToken::new();
+        let server = Lingering::new(
+            server,
+            Some(slot),
+            Arc::new(Semaphore::new(budget)),
+            closing.clone(),
+        );
+        (server, client, closing)
+    }
+
+    #[tokio::test]
+    async fn lingers_until_the_client_closes_and_gives_its_slot_back() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (mut server, mut client, _) = pair(&slots, 1, 10_000).await;
+        let lingering = tokio::spawn(async move { server.shutdown().await });
+        // The client still sees the end of what the server wrote, as a close.
+        assert_eq!(client.read(&mut [0; 16]).await.unwrap(), 0);
+        // Lingering has handed the slot back and goes on reading what the client sends.
+        let _slot = Arc::clone(&slots).acquire_owned().await.unwrap();
+        client.write_all(&[b' '; 1000]).await.unwrap();
+        assert!(!lingering.is_finished());
+        drop(client);
+        lingering.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn closes_at_once_past_the_budget() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (mut server, _client, _) = pair(&slots, 0, 10_000).await;
+        server.shutdown().await.unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        drop(server);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn closes_at_once_when_the_server_stops() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (mut server, _client, closing) = pair(&slots, 1, 10_000).await;
+        closing.cancel();
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_on_a_client_that_neither_sends_nor_closes() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (mut server, _client, _) = pair(&slots, 1, 10_000).await;
+        let started = tokio::time::Instant::now();
+        server.shutdown().await.unwrap();
+        assert_eq!(started.elapsed(), LINGER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_on_a_client_that_never_stops_sending() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (mut server, mut client, _) = pair(&slots, 1, 0).await;
+        let sending = tokio::spawn(async move {
+            let piece = [b' '; 8192];
+            while client.write_all(&piece).await.is_ok() {}
+        });
+        let started = tokio::time::Instant::now();
+        server.shutdown().await.unwrap();
+        // The client kept the runtime busy, so paused time never moved: the byte budget ended it.
+        assert!(started.elapsed() < LINGER);
+        drop(server);
+        sending.await.unwrap();
+    }
+}
