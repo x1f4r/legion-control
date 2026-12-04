@@ -22,6 +22,7 @@ pub mod procid;
 pub mod run;
 pub mod sandbox;
 pub mod shell;
+pub mod shell_open;
 pub mod user;
 pub mod webview2;
 #[cfg(windows)]
