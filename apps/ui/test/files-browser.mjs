@@ -1775,6 +1775,7 @@ browserTest(
       const minted = [];
       const revoked = [];
       const externalOpens = [];
+      let towerOpens = 0;
       let ticketSeq = 0;
       const nowIso = new Date().toISOString();
       const toolsList = [
@@ -1867,6 +1868,19 @@ browserTest(
               return Promise.resolve({ request_count: 1, status: 200, stream_failed: false, ticket_live: true });
             }
             if (command === 'transfer_open_externally') {
+              if (payload.machine === 'tower') {
+                // First this device's own seal refusal, which the app flags as its own; then the
+                // same words without the flag, as any machine could write them.
+                towerOpens += 1;
+                return Promise.reject({
+                  code: 'unsupported',
+                  message: 'Refused to reach tower through an unsealed relay.',
+                  hint: null,
+                  machine: 'tower',
+                  details: { reason: 'seal_required', cause: 'relay_too_old', target: 'tower', relay: 'studio' },
+                  ...(towerOpens === 1 ? { local: true } : {}),
+                });
+              }
               externalOpens.push({ machine: payload.machine, path: payload.path });
               return Promise.resolve({ id: 'tr-ext-1', ok: true, opened_immediately: true });
             }
@@ -1955,6 +1969,22 @@ browserTest(
       .first()
       .click();
     await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).click();
+    await page.locator('.viewer-top button[aria-label="Close"]').click();
+    await page.locator('.viewer').waitFor({ state: 'hidden', timeout: 5_000 });
+
+    // On tower, the open meets a seal refusal. The viewer shows this device's own refusal as one,
+    // and the same words without the app's flag as a plain failure, never as a missing app.
+    await page.locator('.split-left a.row', { hasText: 'tower' }).click();
+    await page
+      .locator('.split-right a.cell[aria-label="notes.pdf"], .split-right a.row:has-text("notes.pdf")')
+      .first()
+      .click();
+    await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).click();
+    await page.locator('.viewer .said strong', { hasText: "Couldn't reach this file" }).waitFor({ timeout: 5_000 });
+    await page.locator('.viewer').getByRole('button', { name: 'Try again' }).click();
+    await page
+      .locator('.viewer .said strong', { hasText: "Couldn't open in another app" })
+      .waitFor({ timeout: 5_000 });
     await page.locator('.viewer-top button[aria-label="Close"]').click();
     await page.locator('.viewer').waitFor({ state: 'hidden', timeout: 5_000 });
 

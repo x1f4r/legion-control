@@ -4,9 +4,7 @@
 //! sessions lazily, reuses live sessions, reconnects once when a session died before sending a
 //! request, cancels in-flight calls by caller-chosen call id, and closes idle sessions.
 
-#[cfg(feature = "ssh")]
-use std::collections::HashSet;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -16,23 +14,28 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use legion_proto::{CallParams, ErrorBody, ErrorCode, Event, EventSink, Target};
+use legion_proto::{
+    CallParams, ErrorBody, ErrorCode, Event, EventSink, FanOut, MachineOutcome, Target,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "ssh")]
+use crate::content::{BoxStreamRead, BoxStreamWrite, CAP_STREAM_RELAY_TUNNEL, read_bounded_line};
 use crate::content::{
     CAP_STREAM_RELAY, CONTENT_STREAM_BUF_BYTES, ContentStream, ContentStreamOptions,
-    DEFAULT_MAX_PARKED_STREAMS, ParkedStreamPool, StreamOpenError, greet_raw_stream, handshake_get,
-    handshake_get_relayed,
+    DEFAULT_MAX_PARKED_STREAMS, ParkedStreamPool, StreamOpenError, greet_raw_stream,
+    handshake_get_relayed, handshake_get_with_route,
 };
 use crate::invite::{Enrolled, SshTarget, SshTimeouts};
 use crate::put::{
-    PUT_STREAM_BUF_BYTES, PutRequest, PutStream, handshake_put, handshake_put_relayed,
+    PUT_STREAM_BUF_BYTES, PutRequest, PutStream, handshake_put_relayed, handshake_put_with_route,
     validate_blake3_hash,
 };
+use crate::relay_gate::{Reach, RelayGate, gate_refusal};
 use crate::session::{CallError, Session};
 
 /// Default idle duration after which unused sessions are closed (matches `legion serve`).
@@ -84,6 +87,16 @@ pub struct RoutedValue {
     pub route: Route,
 }
 
+impl RoutedValue {
+    /// The node that answered for `machine`: the machine itself, or the relay that carried it.
+    fn answering(&self, machine: &str) -> String {
+        match &self.route {
+            Route::Direct => machine.to_owned(),
+            Route::Relay { via } => via.clone(),
+        }
+    }
+}
+
 /// Observed runtime reachability status for a machine known to [`Link`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -126,6 +139,49 @@ pub struct LinkConfig {
     /// with them directly or clears them explicitly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forgotten_nodes: Vec<String>,
+    /// Ratcheted machines whose entries were dropped with a forgotten introducer. Another
+    /// introducer may teach them again, and they come back ratcheted, so forgetting one
+    /// introducer never hands a machine back to unsealed relays. A record goes when the machine
+    /// is configured again (carrying the ratchet itself) or the user forgets it by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ratchet_memory: Vec<RatchetMemory>,
+}
+
+/// A ratcheted machine whose entry is gone, by name and pinned host keys: see
+/// [`LinkConfig::ratchet_memory`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RatchetMemory {
+    /// The machine's name when its entry was dropped.
+    pub node: String,
+    /// Its pinned host keys then, as `"<algo> <base64>"` without comments. Records saved before
+    /// keys were stored this way may still hold whole key lines; [`RatchetMemory::matches`] reads
+    /// both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_keys: Vec<String>,
+}
+
+impl RatchetMemory {
+    fn of(entry: &NodeLink) -> Self {
+        Self {
+            node: entry.node.clone(),
+            host_keys: entry
+                .target
+                .as_ref()
+                .map(|t| canonical_host_keys(&t.host_keys).into_iter().collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether `entry` is the remembered machine: the same name, or any of the same host keys.
+    /// Keys compare by algorithm and key alone, so a key line taught again with another comment,
+    /// or none, is still the same key.
+    fn matches(&self, entry: &NodeLink) -> bool {
+        self.node == entry.node
+            || entry.target.as_ref().is_some_and(|t| {
+                !canonical_host_keys(&t.host_keys)
+                    .is_disjoint(&canonical_host_keys(&self.host_keys))
+            })
+    }
 }
 
 impl fmt::Debug for LinkConfig {
@@ -137,6 +193,7 @@ impl fmt::Debug for LinkConfig {
             )
             .field("nodes", &self.nodes)
             .field("forgotten_nodes", &self.forgotten_nodes)
+            .field("ratchet_memory", &self.ratchet_memory)
             .finish()
     }
 }
@@ -144,11 +201,21 @@ impl fmt::Debug for LinkConfig {
 impl LinkConfig {
     /// Adds or replaces a node entry by name. Adding a directly paired node clears any prior
     /// forgotten marker for that machine.
-    pub fn upsert_node(&mut self, entry: NodeLink) {
+    ///
+    /// A machine in [`LinkConfig::ratchet_memory`] comes back ratcheted.
+    pub fn upsert_node(&mut self, mut entry: NodeLink) {
         if entry.origin == NodeOrigin::Paired {
             self.clear_forgotten(&entry.node);
         }
+        // Only an entry reached over SSH can be ratcheted; a local entry leaves the record for
+        // the machine it names.
+        if entry.target.is_some() {
+            self.recall_ratchet(&mut entry);
+        }
         if let Some(existing) = self.nodes.iter_mut().find(|n| n.node == entry.node) {
+            if entry.target.is_some() {
+                entry.sealed |= existing.sealed;
+            }
             *existing = entry;
         } else {
             self.nodes.push(entry);
@@ -164,7 +231,8 @@ impl LinkConfig {
 
     /// Forgets `node`, records it in [`LinkConfig::forgotten_nodes`] so `learn` will not re-add it
     /// automatically, drops any learned entries whose `learned_from` was `node` (without marking
-    /// those dependents forgotten so another paired introducer may re-learn them), and strips any
+    /// those dependents forgotten so another paired introducer may re-learn them, but remembering
+    /// any ratchet they had in [`LinkConfig::ratchet_memory`]), and strips any
     /// pending identity changes or conflicts that `node` reported on remaining paired or learned
     /// entries (promoting a remaining conflict from another introducer or clearing the change).
     ///
@@ -175,12 +243,18 @@ impl LinkConfig {
         if self.remove_node(node) {
             removed.push(node.to_owned());
         }
-        let dependents: Vec<String> = self
+        // Forgetting a machine by name forgets its ratchet too; its dependents keep theirs.
+        self.ratchet_memory.retain(|memory| memory.node != node);
+        let dependents: Vec<NodeLink> = self
             .nodes
             .iter()
             .filter(|n| n.origin == NodeOrigin::Learned && n.learned_from.as_deref() == Some(node))
-            .map(|n| n.node.clone())
+            .cloned()
             .collect();
+        for dependent in &dependents {
+            self.remember_ratchet(dependent);
+        }
+        let dependents: Vec<String> = dependents.into_iter().map(|n| n.node).collect();
         if !dependents.is_empty() {
             self.nodes.retain(|n| {
                 !(n.origin == NodeOrigin::Learned && n.learned_from.as_deref() == Some(node))
@@ -210,6 +284,33 @@ impl LinkConfig {
             self.forgotten_nodes.sort();
         }
         removed
+    }
+
+    /// Engages `entry`'s ratchet if [`LinkConfig::ratchet_memory`] remembers it, and drops the
+    /// record, since the entry now carries the ratchet itself.
+    pub(crate) fn recall_ratchet(&mut self, entry: &mut NodeLink) {
+        let before = self.ratchet_memory.len();
+        self.ratchet_memory.retain(|memory| !memory.matches(entry));
+        if self.ratchet_memory.len() != before {
+            entry.sealed = true;
+        }
+    }
+
+    /// Remembers that `entry`, about to be dropped, was ratcheted (see
+    /// [`LinkConfig::ratchet_memory`]). Holds at most [`MAX_CONFIGURED_NODES`] records, the
+    /// newest last.
+    fn remember_ratchet(&mut self, entry: &NodeLink) {
+        if !entry.sealed {
+            return;
+        }
+        self.ratchet_memory
+            .retain(|memory| memory.node != entry.node);
+        self.ratchet_memory.push(RatchetMemory::of(entry));
+        let excess = self
+            .ratchet_memory
+            .len()
+            .saturating_sub(MAX_CONFIGURED_NODES);
+        self.ratchet_memory.drain(..excess);
     }
 
     /// Clears a forgotten marker for `node` so it may be learned again.
@@ -477,6 +578,11 @@ pub struct NodeLink {
     /// already known machine. Old pins stay in `target` until accepted explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_changed: Option<PendingIdentityChange>,
+    /// `true` once this controller has completed at least one end-to-end encrypted ("sealed")
+    /// relayed session to this node. Once set, the controller refuses to fall back to the legacy
+    /// unsealed `relay` path for this node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
 }
 
 impl NodeLink {
@@ -490,6 +596,7 @@ impl NodeLink {
             origin: NodeOrigin::Paired,
             learned_from: None,
             identity_changed: None,
+            sealed: false,
         }
     }
 
@@ -508,6 +615,7 @@ impl NodeLink {
             origin: NodeOrigin::Learned,
             learned_from: Some(learned_from.into()),
             identity_changed: None,
+            sealed: false,
         }
     }
 
@@ -521,6 +629,7 @@ impl NodeLink {
             origin: NodeOrigin::Paired,
             learned_from: None,
             identity_changed: None,
+            sealed: false,
         }
     }
 
@@ -586,6 +695,10 @@ pub type SessionOpener = Arc<
         + Sync,
 >;
 
+/// Optional callback fired whenever [`Link`] updates persisted config state on its own (such as
+/// engaging a node's sealed-session ratchet after its first completed sealed session).
+pub type ConfigChangeHook = Arc<dyn Fn(LinkConfig) + Send + Sync>;
+
 /// High-level controller handle that manages lazy, reused, idle-reaped sessions to paired nodes.
 ///
 /// Cloning is cheap and shares the same session pool and active-call table.
@@ -598,6 +711,7 @@ struct LinkInner {
     config: Mutex<LinkConfig>,
     options: LinkOptions,
     opener: SessionOpener,
+    on_config_change: Mutex<Option<ConfigChangeHook>>,
     /// Serializes `pair`, `forget`, and `learn` mutations so device key generation, forgetting,
     /// and endpoint learning never race.
     mutation_lock: tokio::sync::Mutex<()>,
@@ -610,6 +724,9 @@ struct LinkInner {
     /// Sessions displaced by a config update while callers may still hold clones; reaped by
     /// `close_idle` once no caller holds a reference or in-flight call, or closed by `forget`.
     retired: Mutex<Vec<LiveSession>>,
+    /// Counts [`Link::note_resumed`] calls, so an open that straddles one can tell its session
+    /// may predate the suspend.
+    resume_epoch: std::sync::atomic::AtomicU64,
     active_calls: Mutex<HashMap<String, CancellationToken>>,
     /// Learned nodes that rejected our device key with `device_removed_or_unknown`; bypassed in
     /// favour of a relay until the recorded deadline.
@@ -633,12 +750,40 @@ struct NodeSlot {
 struct LiveSession {
     session: Arc<Session>,
     config_snapshot: NodeLink,
+    /// `None` for a direct session; `Some(relay)` for a sealed session running inside a relayed
+    /// `op: "tunnel"` through `relay`.
+    via: Option<String>,
     last_used: Arc<Mutex<Instant>>,
     in_flight: Arc<AtomicUsize>,
     stream_capabilities: Arc<Mutex<Option<Vec<String>>>>,
 }
 
 impl LiveSession {
+    fn route(&self) -> Route {
+        match &self.via {
+            None => Route::Direct,
+            Some(via) => Route::Relay { via: via.clone() },
+        }
+    }
+
+    fn route_status(&self) -> MachineRouteStatus {
+        match &self.via {
+            None => MachineRouteStatus::Direct,
+            Some(via) => MachineRouteStatus::Relay { via: via.clone() },
+        }
+    }
+
+    fn matches_content_policy(&self, policy: &ContentRoutePolicy) -> bool {
+        match policy {
+            ContentRoutePolicy::Any => true,
+            ContentRoutePolicy::DirectOnly => self.via.is_none(),
+            ContentRoutePolicy::RelayOnly(relay) => self.via.as_deref() == Some(relay.as_str()),
+            ContentRoutePolicy::DirectOrRelay(relay) => {
+                self.via.is_none() || self.via.as_deref() == Some(relay.as_str())
+            }
+        }
+    }
+
     fn touch(&self) {
         *self
             .last_used
@@ -833,11 +978,13 @@ impl Link {
                 config: Mutex::new(config),
                 options,
                 opener,
+                on_config_change: Mutex::new(None),
                 mutation_lock: tokio::sync::Mutex::new(()),
                 #[cfg(feature = "ssh")]
                 pairing_nodes: Mutex::new(HashSet::new()),
                 slots: Mutex::new(HashMap::new()),
                 retired: Mutex::new(Vec::new()),
+                resume_epoch: std::sync::atomic::AtomicU64::new(0),
                 active_calls: Mutex::new(HashMap::new()),
                 unsynced_until: Mutex::new(HashMap::new()),
                 routes: Mutex::new(HashMap::new()),
@@ -855,6 +1002,56 @@ impl Link {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Registers a hook called whenever [`Link`] updates persisted per-node state internally
+    /// (for example setting [`NodeLink::sealed`] after a node's first sealed relayed session).
+    pub fn set_on_config_change(&self, hook: ConfigChangeHook) {
+        *self
+            .inner
+            .on_config_change
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    /// Runs `f` with the configuration locked: the same lock [`Link::mark_node_sealed`] takes to
+    /// engage a ratchet, so nothing `f` reads can change until it returns. `f` must not block.
+    pub(crate) fn with_config_locked<T>(&self, f: impl FnOnce(&LinkConfig) -> T) -> T {
+        let cfg = self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&cfg)
+    }
+
+    #[cfg(any(feature = "ssh", test))]
+    pub(crate) fn mark_node_sealed(&self, machine: &str) {
+        let updated = {
+            let mut cfg = self
+                .inner
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = cfg.nodes.iter_mut().find(|n| n.node == machine) else {
+                return;
+            };
+            if entry.sealed {
+                return;
+            }
+            entry.sealed = true;
+            cfg.clone()
+        };
+        self.forget_unsealed_route_state(machine);
+        let hook = self
+            .inner
+            .on_config_change
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(updated);
+        }
     }
 
     /// Parses `invite_text`, ensures this [`Link`] has a device key (generating one on first use
@@ -1194,12 +1391,24 @@ impl Link {
 
     /// Adds or updates a node entry in the live config. If its connection details changed, any
     /// existing session to that node will be replaced on next use.
+    ///
+    /// Upserting a ratcheted entry over an unsealed one engages the ratchet the same way
+    /// [`Link::mark_node_sealed`] does.
     pub fn upsert_node(&self, entry: NodeLink) {
-        self.inner
-            .config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .upsert_node(entry);
+        let machine = entry.node.clone();
+        let became_sealed = {
+            let mut cfg = self
+                .inner
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let was_sealed = cfg.node(&machine).is_some_and(|n| n.sealed);
+            cfg.upsert_node(entry);
+            !was_sealed && cfg.node(&machine).is_some_and(|n| n.sealed)
+        };
+        if became_sealed {
+            self.forget_unsealed_route_state(&machine);
+        }
     }
 
     /// Closes any live or retired sessions for `node` (and any learned entries introduced by it),
@@ -1245,8 +1454,9 @@ impl Link {
         self.forget(node).await
     }
 
-    /// Learns direct SSH endpoints for every answering machine in the fleet by querying
-    /// `device.endpoint` with `on: "all"` across every reachable directly paired node.
+    /// Learns direct SSH endpoints for every answering machine in the fleet by asking every
+    /// reachable directly paired node for `device.endpoint` on all the machines it reaches (`on:
+    /// "all"` while nothing is ratcheted; split as `endpoints_via` describes once something is).
     ///
     /// Rules enforced before updating [`LinkConfig`]:
     /// - Only directly paired nodes (`NodeOrigin::Paired`) may act as introducers; learned nodes
@@ -1275,17 +1485,7 @@ impl Link {
         let mut batches: Vec<(String, Value)> = Vec::new();
         let mut last_err: Option<ErrorBody> = None;
         for candidate in paired_candidates {
-            match self
-                .call_inner(
-                    None,
-                    &candidate,
-                    "device.endpoint",
-                    json!({}),
-                    Some(json!("all")),
-                    |_| {},
-                )
-                .await
-            {
+            match self.endpoints_via(&candidate).await {
                 Ok(value) => batches.push((candidate, value)),
                 Err(err) => {
                     let retry = is_unsent_connect_error(&err);
@@ -1309,8 +1509,8 @@ impl Link {
         Ok(self.apply_learned_batches(batches))
     }
 
-    /// Calls `device.endpoint` with `on: "all"` over an authenticated session to directly paired
-    /// `introducer` and applies the learned endpoints to [`LinkConfig`].
+    /// Asks directly paired `introducer` for `device.endpoint` on every machine it reaches (see
+    /// `endpoints_via`) and applies the learned endpoints to [`LinkConfig`].
     ///
     /// Refuses learned nodes with `ErrorCode::Denied`.
     pub async fn learn_from(&self, introducer: &str) -> Result<LearnReport, ErrorBody> {
@@ -1336,17 +1536,51 @@ impl Link {
                 .with_machine(introducer));
             }
         }
-        let value = self
-            .call_inner(
-                None,
-                introducer,
-                "device.endpoint",
-                json!({}),
-                Some(json!("all")),
-                |_| {},
-            )
-            .await?;
+        let value = self.endpoints_via(introducer).await?;
         Ok(self.apply_learned_batches(vec![(introducer.to_owned(), value)]))
+    }
+
+    /// Asks `introducer` for `device.endpoint` on every machine its `on: "all"` covers, as a
+    /// fan-out answer.
+    ///
+    /// While nothing is ratcheted that is one `all` through the introducer. Once anything is, an
+    /// `all` through it would reach a ratcheted machine, so the [`RelayGate`] refuses it, and the
+    /// call is split as [`Link::call_any_with_id`] splits it, pinned to the introducer: each
+    /// ratcheted machine answers for itself over its own route and the introducer fans out to
+    /// the rest.
+    async fn endpoints_via(&self, introducer: &str) -> Result<Value, ErrorBody> {
+        const TOOL: &str = "device.endpoint";
+        self.ensure_reaper();
+        let cancel = CancellationToken::new();
+        if !self.has_sealed_nodes() {
+            match self
+                .call_with_cancel(
+                    introducer,
+                    TOOL,
+                    json!({}),
+                    Some(Target::All),
+                    cancel.clone(),
+                    &mut |_| {},
+                )
+                .await
+            {
+                Err(err) if self.refused_by_gate(&err) => {}
+                other => return other,
+            }
+        }
+        let split = self
+            .plan_sealed_split(vec![introducer.to_owned()], &Target::All, cancel.clone())
+            .await?;
+        self.call_split(
+            Some(introducer),
+            split,
+            TOOL,
+            json!({}),
+            cancel,
+            &mut |_| {},
+        )
+        .await
+        .map(|(_, value)| value)
     }
 
     /// Explicitly accepts a pending host-key or endpoint change recorded on learned node `node`,
@@ -1790,12 +2024,10 @@ impl Link {
                     }
                 }
                 let (introducer, new_target) = reports[0];
-                cfg.nodes.push(NodeLink::learned(
-                    machine.clone(),
-                    new_target.clone(),
-                    None,
-                    introducer,
-                ));
+                let mut learned =
+                    NodeLink::learned(machine.clone(), new_target.clone(), None, introducer);
+                cfg.recall_ratchet(&mut learned);
+                cfg.nodes.push(learned);
                 report.added.push(machine);
             }
         }
@@ -1855,15 +2087,30 @@ impl Link {
         })
     }
 
-    /// Lists tools offered by `node`, passing `on` through untouched when provided, and returns
-    /// the `ToolsResult` JSON object (`{"tools": [...]}`).
+    /// Lists tools offered by `node` and returns the `ToolsResult` JSON object
+    /// (`{"tools": [...]}`).
+    ///
+    /// The `tools` op answers for another machine only when `on` names exactly one, and lists the
+    /// answering node's own tools otherwise, so `on` is sent only then. That listing is a request
+    /// for the machine `on` names, so it is held to the send rule (see [`RelayGate`]): it is never
+    /// written to `node` once that machine's ratchet has engaged.
     pub async fn tools(&self, node: &str, on: Option<Value>) -> Result<Value, ErrorBody> {
         self.ensure_reaper();
-        let target = parse_optional_target(on)?;
+        let target = match parse_optional_target(on)?.as_ref().map(Reach::of) {
+            Some(Reach::One(machine)) => Some(Target::One(machine)),
+            Some(Reach::Listed(_) | Reach::All) | None => None,
+        };
+        let gate = target
+            .as_ref()
+            .map(|target| self.relay_gate(node, &Reach::of(target)));
         let cancel = CancellationToken::new();
         let live = self.get_or_open(node, cancel.clone()).await?;
         let _flight = live.acquire_flight();
-        let result = match live.session.tools(target.clone(), cancel.clone()).await {
+        let result = match live
+            .session
+            .tools(target.clone(), cancel.clone(), gate.as_ref())
+            .await
+        {
             Ok(tools) => Ok(tools),
             Err(CallError::NotWritten(_)) => {
                 self.invalidate_if_same(node, &live.session);
@@ -1871,7 +2118,7 @@ impl Link {
                 let _flight2 = fresh.acquire_flight();
                 fresh
                     .session
-                    .tools(target, cancel)
+                    .tools(target, cancel, gate.as_ref())
                     .await
                     .map_err(|err| self.handle_call_error(node, &fresh.session, err))
             }
@@ -1926,14 +2173,25 @@ impl Link {
     /// answering node otherwise (obeying the same `details.sent == false` failover rules as
     /// [`Link::call_machine`]).
     pub async fn tools_machine(&self, machine: &str) -> Result<RoutedValue, ErrorBody> {
+        // A refusal means `machine`'s ratchet engaged after the route was planned, and nothing
+        // was sent: plan once more from the configuration as it is now.
+        match self.tools_machine_once(machine).await {
+            Err(err) if self.refused_by_gate(&err) => self.tools_machine_once(machine).await,
+            other => other,
+        }
+    }
+
+    /// One pass of [`Link::tools_machine`]'s routing, from one configuration snapshot.
+    async fn tools_machine_once(&self, machine: &str) -> Result<RoutedValue, ErrorBody> {
         self.ensure_reaper();
-        let entry = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .node(machine)
-            .cloned();
+        let (entry, has_device_key) = {
+            let cfg = self
+                .inner
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (cfg.node(machine).cloned(), cfg.device_key.is_some())
+        };
 
         if let Some(ref e) = entry
             && e.local_program.is_some()
@@ -1947,11 +2205,38 @@ impl Link {
             });
         }
 
+        let cancel = CancellationToken::new();
+        if let Some(ref e) = entry
+            && let Some(live) = self.cached_sealed_session(machine, e, None)
+        {
+            match self.tools_on_live(&live, machine, cancel.clone()).await {
+                Ok(value) => {
+                    self.clear_unsynced(machine);
+                    self.record_route(machine, live.route_status());
+                    return Ok(RoutedValue {
+                        value,
+                        route: live.route(),
+                    });
+                }
+                Err(CallError::NotWritten(_)) => {
+                    self.invalidate_if_same(machine, &live.session);
+                }
+                Err(err) => {
+                    return Err(self.handle_call_error(machine, &live.session, err));
+                }
+            }
+        }
+
         let entry_is_learned = entry
             .as_ref()
             .is_some_and(|e| e.origin == NodeOrigin::Learned);
+        let entry_sealed = entry.as_ref().is_some_and(|e| e.sealed);
+        // Another call can complete a sealed session and engage the ratchet while this one runs,
+        // so every unsealed relay fallback reads it again instead of trusting the snapshot.
+        let sealed_now = || entry_sealed || self.is_node_sealed(machine);
         let entry_learned_from = entry.as_ref().and_then(|e| e.learned_from.clone());
-        let in_unsynced_backoff = entry_is_learned && self.is_in_unsynced_backoff(machine);
+        let in_unsynced_backoff =
+            entry_is_learned && !entry_sealed && self.is_in_unsynced_backoff(machine);
 
         let mut direct_err: Option<ErrorBody> = None;
         let mut learned_auth_err: Option<ErrorBody> = None;
@@ -1971,7 +2256,7 @@ impl Link {
                         return Err(err);
                     }
                     if is_device_removed_or_unknown(&err) {
-                        if entry_is_learned {
+                        if entry_is_learned && !entry_sealed {
                             self.mark_unsynced(machine);
                             learned_auth_err = Some(err);
                         } else {
@@ -1989,9 +2274,114 @@ impl Link {
         let relays = self.relay_candidates(machine, entry_learned_from.as_deref());
         let mut last_relay_err: Option<ErrorBody> = None;
         let mut relay_auth_err: Option<ErrorBody> = None;
+        let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
+        // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
+        let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
+        let mut seal_eligible = cfg!(feature = "ssh")
+            && entry.as_ref().is_some_and(|e| e.target.is_some())
+            && has_device_key
+            && (entry_sealed || (!in_unsynced_backoff && learned_auth_err.is_none()));
 
+        let last_planned_relay = relays.last().cloned();
         for relay in relays {
+            if seal_eligible && let Some(ref e) = entry {
+                match self
+                    .get_or_open_sealed(&relay, machine, e, cancel.clone())
+                    .await
+                {
+                    Ok(live) => match self.tools_on_live(&live, machine, cancel.clone()).await {
+                        Ok(value) => {
+                            self.clear_unsynced(machine);
+                            self.record_route(machine, live.route_status());
+                            return Ok(RoutedValue {
+                                value,
+                                route: live.route(),
+                            });
+                        }
+                        Err(CallError::NotWritten(err)) => {
+                            self.invalidate_if_same(machine, &live.session);
+                            last_relay_err = Some(mark_not_sent(err));
+                            continue;
+                        }
+                        Err(err) => {
+                            return Err(self.handle_call_error(machine, &live.session, err));
+                        }
+                    },
+                    Err(
+                        SealOpenError::UnsupportedRelay(err)
+                        | SealOpenError::UnsupportedTarget(err),
+                    ) => {
+                        if sealed_now() {
+                            if seal_unsupported_err.is_none() {
+                                seal_unsupported_err = Some((relay.clone(), err));
+                            }
+                            continue;
+                        }
+                        // Older relay or target on a node that has not yet completed a sealed
+                        // session: fall through to the legacy `relay` path on this relay.
+                    }
+                    Err(SealOpenError::OwnSshdUnreachable(err)) => {
+                        if sealed_now() {
+                            own_sshd_err.get_or_insert(err);
+                            continue;
+                        }
+                        // Pre-ratchet: target could not reach its own sshd; fall through to the
+                        // legacy `relay` path on this relay.
+                    }
+                    Err(SealOpenError::TargetAuthUnsynced(err)) => {
+                        self.mark_unsynced(machine);
+                        learned_auth_err = Some(err);
+                        seal_eligible = false;
+                        // Fall through to legacy `relay` path on this relay.
+                    }
+                    Err(SealOpenError::TargetIdentityFailed(err) | SealOpenError::Fatal(err)) => {
+                        return Err(err);
+                    }
+                    Err(SealOpenError::Denied(err)) => {
+                        // The relay's word, about a tunnel it was asked to open: it ends only
+                        // the attempt through this relay.
+                        let err = relay_refusal_for(machine, &relay, err);
+                        if sealed_now() {
+                            seal_unsupported_err.get_or_insert((relay.clone(), err));
+                        } else {
+                            last_relay_err = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(SealOpenError::UnknownMachine(err)) => {
+                        unknown_machine_err = Some(err);
+                        continue;
+                    }
+                    Err(SealOpenError::RelayAuthFailed(err)) => {
+                        let relay_is_learned = self.is_learned(&relay);
+                        if relay_is_learned {
+                            self.mark_unsynced(&relay);
+                        }
+                        if relay_auth_err.is_none() || !relay_is_learned {
+                            relay_auth_err = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(SealOpenError::Unreachable(err)) => {
+                        last_relay_err = Some(err);
+                        continue;
+                    }
+                    Err(SealOpenError::NotApplicable) => {}
+                }
+            }
+            if entry_sealed {
+                // Never an unsealed relay for a ratcheted machine: with no sealed route through
+                // this relay either, the answer is `seal_required`.
+                seal_unsupported_err
+                    .get_or_insert_with(|| (relay.clone(), no_sealed_route(machine, &relay)));
+                continue;
+            }
+            if self.is_node_sealed(machine) {
+                // The ratchet engaged since this route was planned: plan again, as after a gate
+                // refusal, so every relay is asked for a sealed route.
+                return Err(gate_refusal(machine, &relay));
+            }
             match self
                 .tools(&relay, Some(Value::String(machine.to_owned())))
                 .await
@@ -2005,20 +2395,25 @@ impl Link {
                     } else {
                         MachineRouteStatus::Relay { via: relay.clone() }
                     };
-                    self.record_route(machine, status);
+                    self.record_unsealed_route(machine, status);
                     return Ok(RoutedValue {
                         value,
                         route: Route::Relay { via: relay },
                     });
                 }
                 Err(err) => {
-                    if is_unknown_machine(&err) {
+                    // A refusal means the ratchet engaged since this route was planned; the
+                    // caller plans again. Cancelling ends every route.
+                    if self.refused_by_gate(&err) || err.code == ErrorCode::Cancelled {
+                        return Err(err);
+                    }
+                    if is_unknown_machine(&err) && failed_before_write_through(&err, &relay) {
                         unknown_machine_err = Some(err);
                         continue;
                     }
                     if !is_unsent(&err) {
                         if in_unsynced_backoff || learned_auth_err.is_some() {
-                            self.record_route(
+                            self.record_unsealed_route(
                                 machine,
                                 MachineRouteStatus::NotSyncedYet {
                                     introducer: entry_learned_from.clone(),
@@ -2036,13 +2431,20 @@ impl Link {
                         if relay_auth_err.is_none() || !relay_is_learned {
                             relay_auth_err = Some(err);
                         }
-                    } else if matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
-                        last_relay_err = Some(err);
                     } else {
-                        return Err(err);
+                        // Nothing for the machine was written to this relay, so its failure is
+                        // its own word and ends only the attempt through it.
+                        last_relay_err = Some(err);
                     }
                 }
             }
+        }
+
+        if let Some(relay) = last_planned_relay.as_deref()
+            && self.ratchet_engaged_since(machine, entry_sealed)
+        {
+            // The ratchet engaged while relays were tried without a seal: plan again.
+            return Err(gate_refusal(machine, relay));
         }
 
         if in_unsynced_backoff {
@@ -2071,7 +2473,21 @@ impl Link {
             self.clear_unsynced(machine);
             return Err(auth_err);
         }
-
+        if sealed_now()
+            && let Some((relay, unsupported_err)) = seal_unsupported_err
+        {
+            return Err(seal_required_error(
+                machine,
+                &relay,
+                unsupported_err,
+                direct_err.as_ref(),
+            ));
+        }
+        if sealed_now()
+            && let Some(err) = own_sshd_err
+        {
+            return Err(err);
+        }
         if let Some(err) = direct_err.or(last_relay_err) {
             return Err(err);
         }
@@ -2085,6 +2501,20 @@ impl Link {
     /// Intended for fleet-wide queries (`on: "all"`, `on: ["a", "b"]`) and door-level discovery
     /// calls (`fleet.list`, `fleet.ping`, `meta.whoami`, `meta.version`). Returns the name of the
     /// answering node and the tool's JSON result.
+    ///
+    /// A single machine in `on`, alone or as a list naming only it (however often), is called
+    /// through its own route, as [`Link::call_machine`] does, ratcheted or not.
+    ///
+    /// Once any machine's sealed ratchet is engaged, a fleet-wide query no longer lets the
+    /// answering node fan out to every machine: ratcheted machines are called one by one over
+    /// their own routes, concurrently, the rest go out as one fan-out as before, and the answers
+    /// are merged into the usual `{"results": {machine: {"ok"|"error": ...}}}` shape. A ratcheted
+    /// machine that cannot be reached over its own route gets its own error entry; it is never
+    /// handed to the answering node's fan-out. A machine whose ratchet engages after the plan was
+    /// made is caught by the [`RelayGate`] before the fan-out's first byte: nothing is sent, the
+    /// plan is made again, and each machine is sent at most once. The answering node's fan-out is
+    /// taken only for the machines it was sent: anything else it puts in its answer is dropped,
+    /// and a machine it leaves out gets an error entry.
     pub async fn call_any_with_id(
         &self,
         call_id: Option<String>,
@@ -2099,6 +2529,48 @@ impl Link {
         let target = parse_optional_target(on)?;
         let (cancel, _active_guard) = self.register_call_id(call_id)?;
 
+        if let Some(Reach::One(machine)) = target.as_ref().map(Reach::of) {
+            let routed = self
+                .call_machine_routed(&machine, tool, args, cancel, &mut events)
+                .await?;
+            return Ok((routed.answering(&machine), routed.value));
+        }
+        let Some(fan_out) = target else {
+            let candidates = self.any_node_candidates(preferred)?;
+            return self
+                .call_first_answering(candidates, tool, args, None, cancel, &mut events)
+                .await;
+        };
+        if !self.has_sealed_nodes() {
+            // Nothing was ratcheted a moment ago. A ratchet that engages before the fan-out's
+            // first byte makes the gate refuse it unsent, and the split below takes over.
+            let candidates = self.any_node_candidates(preferred)?;
+            match self
+                .call_first_answering(
+                    candidates,
+                    tool,
+                    args.clone(),
+                    Some(fan_out.clone()),
+                    cancel.clone(),
+                    &mut events,
+                )
+                .await
+            {
+                Err(err) if self.refused_by_gate(&err) => {}
+                other => return other,
+            }
+        }
+        let candidates = self.any_node_candidates(preferred)?;
+        let split = self
+            .plan_sealed_split(candidates, &fan_out, cancel.clone())
+            .await?;
+        self.call_split(preferred, split, tool, args, cancel, &mut events)
+            .await
+    }
+
+    /// Configured nodes in the order fleet-wide calls try them: `preferred` first, then paired,
+    /// then learned nodes, with learned nodes in unsynced backoff moved to the end.
+    fn any_node_candidates(&self, preferred: Option<&str>) -> Result<Vec<String>, ErrorBody> {
         let all_candidates = self.ordered_candidates(preferred);
         if all_candidates.is_empty() {
             return Err(
@@ -2106,8 +2578,6 @@ impl Link {
                     .with_hint("Pair with at least one machine first."),
             );
         }
-
-        // Prefer nodes not currently in unsynced backoff, keeping backed-off nodes as a final pass.
         let mut primary = Vec::new();
         let mut deferred = Vec::new();
         for c in all_candidates {
@@ -2118,11 +2588,27 @@ impl Link {
             }
         }
         primary.extend(deferred);
+        Ok(primary)
+    }
 
+    /// Sends one call with `target` to the first of `candidates` that answers, failing over only
+    /// while attempts provably never sent the request. Returns the answering node and its result.
+    ///
+    /// A [`RelayGate`] refusal ends the search: every other node would be refused the same
+    /// request, so the caller plans it again instead.
+    async fn call_first_answering(
+        &self,
+        candidates: Vec<String>,
+        tool: &str,
+        args: Value,
+        target: Option<Target>,
+        cancel: CancellationToken,
+        events: &mut impl FnMut(Value),
+    ) -> Result<(String, Value), ErrorBody> {
         let mut last_err: Option<ErrorBody> = None;
         let mut auth_err: Option<ErrorBody> = None;
 
-        for candidate in primary {
+        for candidate in candidates {
             match self
                 .call_with_cancel(
                     &candidate,
@@ -2130,7 +2616,7 @@ impl Link {
                     args.clone(),
                     target.clone(),
                     cancel.clone(),
-                    &mut events,
+                    events,
                 )
                 .await
             {
@@ -2140,7 +2626,7 @@ impl Link {
                     return Ok((candidate, value));
                 }
                 Err(err) => {
-                    if !is_unsent(&err) {
+                    if self.refused_by_gate(&err) || !is_unsent(&err) {
                         return Err(err);
                     }
                     if is_device_removed_or_unknown(&err) {
@@ -2153,11 +2639,14 @@ impl Link {
                         }
                         continue;
                     }
-                    if matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
-                        last_err = Some(err);
-                        continue;
+                    // Nothing was written to this node, so whatever it failed with is its own
+                    // word and ends only the attempt through it; only a cancel made here stops
+                    // the search.
+                    if err.code == ErrorCode::Cancelled && cancel.is_cancelled() {
+                        return Err(err);
                     }
-                    return Err(err);
+                    last_err = Some(err);
+                    continue;
                 }
             }
         }
@@ -2173,21 +2662,318 @@ impl Link {
         }))
     }
 
-    /// Lists tools through the first answering configured node, delegating single-machine `on`
-    /// targets to [`Link::tools_machine`]. Returns the answering node name and `ToolsResult` JSON.
+    /// Whether any configured node has an engaged sealed ratchet.
+    fn has_sealed_nodes(&self) -> bool {
+        self.inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .nodes
+            .iter()
+            .any(|n| n.sealed)
+    }
+
+    /// Decides how a fleet-wide call is divided once some machines have an engaged ratchet.
+    ///
+    /// A list is split locally. For `all` the machines are only known to the node that would fan
+    /// out, so this asks the first of `candidates` that answers which machines `all` covers there
+    /// (itself plus its `fleet.toml`, read with `fleet.list`) and adds every machine this device
+    /// has ratcheted, so a node that leaves one out of its list cannot keep it out of the call.
+    /// The rest then goes to that same node as an explicit list, so no other node's `all` can
+    /// reach a ratcheted machine.
+    async fn plan_sealed_split(
+        &self,
+        candidates: Vec<String>,
+        target: &Target,
+        cancel: CancellationToken,
+    ) -> Result<SealSplit, ErrorBody> {
+        let (machines, rest_via) = match target {
+            Target::One(machine) => (vec![machine.clone()], None),
+            Target::Many(names) => {
+                let mut seen = HashSet::new();
+                let unique: Vec<String> = names
+                    .iter()
+                    .filter(|name| seen.insert(name.as_str()))
+                    .cloned()
+                    .collect();
+                (unique, None)
+            }
+            Target::All => {
+                let (via, mut machines) = self.machines_all_covers(candidates, cancel).await?;
+                for ratcheted in self.sealed_node_names() {
+                    if !machines.contains(&ratcheted) {
+                        machines.push(ratcheted);
+                    }
+                }
+                (machines, Some(via))
+            }
+        };
+        let (sealed, rest) = machines
+            .into_iter()
+            .partition(|name| self.is_node_sealed(name));
+        Ok(SealSplit {
+            sealed,
+            rest,
+            rest_via,
+        })
+    }
+
+    /// Names of the configured nodes whose sealed ratchet is engaged.
+    fn sealed_node_names(&self) -> Vec<String> {
+        self.inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .nodes
+            .iter()
+            .filter(|n| n.sealed)
+            .map(|n| n.node.clone())
+            .collect()
+    }
+
+    /// Asks the first of `candidates` that answers which machines `on: "all"` covers there and
+    /// returns that node's configured name with the list: the node itself first, then its
+    /// `fleet.toml` machines.
+    async fn machines_all_covers(
+        &self,
+        candidates: Vec<String>,
+        cancel: CancellationToken,
+    ) -> Result<(String, Vec<String>), ErrorBody> {
+        let (via, listed) = self
+            .call_first_answering(
+                candidates,
+                "fleet.list",
+                json!({}),
+                None,
+                cancel.clone(),
+                &mut |_| {},
+            )
+            .await
+            .map_err(|mut err| {
+                err.message = format!(
+                    "Could not list the machines `on: \"all\"` covers, so ratcheted machines could not be kept off the unsealed fan-out: {}",
+                    err.message
+                );
+                err.with_hint("Name the machines in `on` instead of \"all\".")
+            })?;
+        let here = self
+            .get_or_open(&via, cancel)
+            .await?
+            .session
+            .info()
+            .hello
+            .node
+            .clone();
+        let mut machines = vec![here.clone()];
+        for name in listed
+            .get("machines")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get("name").and_then(Value::as_str))
+        {
+            if name != here && !machines.iter().any(|known| known == name) {
+                machines.push(name.to_owned());
+            }
+        }
+        Ok((via, machines))
+    }
+
+    /// Runs a split fleet-wide call: each ratcheted machine over its own route and the rest as one
+    /// fan-out, all at once, forwarding every event as it arrives. Each session stamps its events
+    /// with its own machine name, so a ratcheted machine's events carry that machine and the
+    /// fan-out's carry the node that ran it, as they always have.
+    ///
+    /// A rest machine whose ratchet engages after the split was planned makes the [`RelayGate`]
+    /// refuse the fan-out before its first byte. Nothing was sent, so every rest machine now
+    /// ratcheted moves to its own route and the fan-out is sent again without them; a machine
+    /// moves once, so each is sent at most once. The fan-out's answer is taken only for the
+    /// machines sent to it (see [`Link::keep_sent_machines`]). Returns the node that carried the
+    /// rest (else `preferred`) and the merged result, which holds an entry for every machine even
+    /// when none of them answered.
+    async fn call_split(
+        &self,
+        preferred: Option<&str>,
+        split: SealSplit,
+        tool: &str,
+        args: Value,
+        cancel: CancellationToken,
+        events: &mut impl FnMut(Value),
+    ) -> Result<(String, Value), ErrorBody> {
+        let fallback_answering = preferred
+            .map(str::to_owned)
+            .or_else(|| self.ordered_candidates(None).into_iter().next())
+            .unwrap_or_default();
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let mut own_calls = JoinSet::new();
+        let mut own_names = HashMap::new();
+        let spawn_own_route = |own_calls: &mut JoinSet<Result<RoutedValue, ErrorBody>>,
+                               own_names: &mut HashMap<tokio::task::Id, String>,
+                               machine: String| {
+            let link = self.clone();
+            let tool = tool.to_owned();
+            let args = args.clone();
+            let cancel = cancel.clone();
+            let tx = tx.clone();
+            let name = machine.clone();
+            let handle = own_calls.spawn(async move {
+                link.call_machine_routed(&machine, &tool, args, cancel, |event| {
+                    let _ = tx.send(event);
+                })
+                .await
+            });
+            own_names.insert(handle.id(), name);
+        };
+        for machine in split.sealed {
+            spawn_own_route(&mut own_calls, &mut own_names, machine);
+        }
+
+        let (moved_tx, mut moved_rx) = mpsc::unbounded_channel::<String>();
+        let rest_tx = tx.clone();
+        let rest_via = split.rest_via;
+        let rest_call = async {
+            let mut rest = split.rest;
+            loop {
+                if rest.is_empty() {
+                    return (rest, None);
+                }
+                let candidates = match &rest_via {
+                    Some(via) => vec![via.clone()],
+                    None => match self.any_node_candidates(preferred) {
+                        Ok(candidates) => candidates,
+                        Err(err) => return (rest, Some(Err(err))),
+                    },
+                };
+                let mut forward = |event: Value| {
+                    let _ = rest_tx.send(event);
+                };
+                let outcome = self
+                    .call_first_answering(
+                        candidates,
+                        tool,
+                        args.clone(),
+                        Some(Target::Many(rest.clone())),
+                        cancel.clone(),
+                        &mut forward,
+                    )
+                    .await;
+                match outcome {
+                    Err(err) if self.refused_by_gate(&err) => {
+                        let (now_sealed, still): (Vec<String>, Vec<String>) = rest
+                            .into_iter()
+                            .partition(|machine| self.is_node_sealed(machine));
+                        if now_sealed.is_empty() {
+                            return (still, Some(Err(err)));
+                        }
+                        for machine in now_sealed {
+                            let _ = moved_tx.send(machine);
+                        }
+                        rest = still;
+                    }
+                    other => return (rest, Some(other)),
+                }
+            }
+        };
+        let all_calls = async {
+            tokio::pin!(rest_call);
+            let (rest, rest_outcome) = loop {
+                tokio::select! {
+                    biased;
+                    Some(machine) = moved_rx.recv() => {
+                        spawn_own_route(&mut own_calls, &mut own_names, machine);
+                    }
+                    done = &mut rest_call => break done,
+                }
+            };
+            while let Ok(machine) = moved_rx.try_recv() {
+                spawn_own_route(&mut own_calls, &mut own_names, machine);
+            }
+            let mut own_outcomes = Vec::new();
+            while let Some(joined) = own_calls.join_next_with_id().await {
+                own_outcomes.push(match joined {
+                    Ok((id, outcome)) => (own_names.remove(&id).unwrap_or_default(), outcome),
+                    Err(join_err) => (
+                        own_names.remove(&join_err.id()).unwrap_or_default(),
+                        Err(ErrorBody::new(
+                            ErrorCode::Internal,
+                            "The call to this machine over its own route stopped before it finished.",
+                        )),
+                    ),
+                });
+            }
+            (rest, rest_outcome, own_outcomes)
+        };
+        let (rest, rest_outcome, own_outcomes) = {
+            tokio::pin!(all_calls);
+            loop {
+                tokio::select! {
+                    biased;
+                    done = &mut all_calls => break done,
+                    Some(event) = rx.recv() => events(event),
+                }
+            }
+        };
+        while let Ok(event) = rx.try_recv() {
+            events(event);
+        }
+
+        let mut results = BTreeMap::new();
+        let mut answering = None;
+        match rest_outcome {
+            None => {}
+            Some(Ok((node, value))) => {
+                // A lone rest machine's answer is bare, a longer rest's a fan-out already cut to
+                // the machines sent.
+                let entries = match rest.as_slice() {
+                    [machine] => BTreeMap::from([(machine.clone(), MachineOutcome::Ok(value))]),
+                    _ => match serde_json::from_value::<FanOut>(value) {
+                        Ok(fan_out) => self.keep_sent_machines(&node, &rest, fan_out),
+                        Err(_) => rest
+                            .iter()
+                            .map(|machine| {
+                                let err = not_a_fan_out_error(&node).with_machine(machine);
+                                (machine.clone(), MachineOutcome::Error(err))
+                            })
+                            .collect(),
+                    },
+                };
+                results.extend(entries);
+                answering = Some(node);
+            }
+            Some(Err(error)) => {
+                for machine in rest {
+                    let entry = with_machine_if_missing(error.clone(), &machine);
+                    results.insert(machine, MachineOutcome::Error(entry));
+                }
+            }
+        }
+        for (machine, outcome) in own_outcomes {
+            let outcome = match outcome {
+                Ok(routed) => MachineOutcome::Ok(routed.value),
+                Err(err) => MachineOutcome::Error(with_machine_if_missing(err, &machine)),
+            };
+            results.insert(machine, outcome);
+        }
+        // Even when nothing answered, every machine keeps its own entry: a ratcheted machine's
+        // refusal says something different from the rest's, and the caller asked for several.
+        let merged = fan_out_value(results)?;
+        Ok((answering.unwrap_or(fallback_answering), merged))
+    }
+
+    /// Lists tools through the first answering configured node, delegating an `on` that names one
+    /// machine, alone or in a list, to [`Link::tools_machine`]. Returns the answering node name and
+    /// `ToolsResult` JSON.
     pub async fn tools_any(
         &self,
         preferred: Option<&str>,
         on: Option<Value>,
     ) -> Result<(String, Value), ErrorBody> {
         let parsed = parse_optional_target(on.clone())?;
-        if let Some(Target::One(machine)) = parsed {
+        // A list naming one machine, however often, is that machine's own listing too.
+        if let Some(Reach::One(machine)) = parsed.as_ref().map(Reach::of) {
             let routed = self.tools_machine(&machine).await?;
-            let answering = match routed.route {
-                Route::Direct => machine,
-                Route::Relay { via } => via,
-            };
-            return Ok((answering, routed.value));
+            return Ok((routed.answering(&machine), routed.value));
         }
 
         let all_candidates = self.ordered_candidates(preferred);
@@ -2233,11 +3019,13 @@ impl Link {
                         }
                         continue;
                     }
-                    if matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
-                        last_err = Some(err);
-                        continue;
+                    // Nothing was written to this node, so whatever it failed with is its own
+                    // word and ends only the attempt through it; only a cancel stops the search.
+                    if err.code == ErrorCode::Cancelled {
+                        return Err(err);
                     }
-                    return Err(err);
+                    last_err = Some(err);
+                    continue;
                 }
             }
         }
@@ -2318,19 +3106,59 @@ impl Link {
         machine: &str,
         tool: &str,
         arguments: Value,
-        mut events: impl FnMut(Value),
+        events: impl FnMut(Value),
     ) -> Result<RoutedValue, ErrorBody> {
         self.ensure_reaper();
         let args = validate_call_args(arguments, machine)?;
         let (cancel, _active_guard) = self.register_call_id(call_id)?;
+        self.call_machine_routed(machine, tool, args, cancel, events)
+            .await
+    }
 
-        let entry = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .node(machine)
-            .cloned();
+    /// Routes one call to `machine`: its local pipe, a cached sealed session, direct, then through
+    /// relays (sealed where eligible, unsealed only while the ratchet is not engaged), under the
+    /// caller's `cancel` token.
+    ///
+    /// A [`RelayGate`] refusal means `machine`'s ratchet engaged after the route was planned, and
+    /// nothing was sent, so routing starts once more from the configuration as it is now, which
+    /// keeps to the machine's own route.
+    async fn call_machine_routed(
+        &self,
+        machine: &str,
+        tool: &str,
+        args: Value,
+        cancel: CancellationToken,
+        mut events: impl FnMut(Value),
+    ) -> Result<RoutedValue, ErrorBody> {
+        match self
+            .call_machine_routed_once(machine, tool, args.clone(), cancel.clone(), &mut events)
+            .await
+        {
+            Err(err) if self.refused_by_gate(&err) => {
+                self.call_machine_routed_once(machine, tool, args, cancel, &mut events)
+                    .await
+            }
+            other => other,
+        }
+    }
+
+    /// One pass of [`Link::call_machine_routed`]'s routing, from one configuration snapshot.
+    async fn call_machine_routed_once(
+        &self,
+        machine: &str,
+        tool: &str,
+        args: Value,
+        cancel: CancellationToken,
+        mut events: impl FnMut(Value),
+    ) -> Result<RoutedValue, ErrorBody> {
+        let (entry, has_device_key) = {
+            let cfg = self
+                .inner
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (cfg.node(machine).cloned(), cfg.device_key.is_some())
+        };
 
         // A local-only desktop pipe (e.g. `local`) cannot be relayed through remote SSH peers.
         if let Some(ref e) = entry
@@ -2347,11 +3175,40 @@ impl Link {
             });
         }
 
+        if let Some(ref e) = entry
+            && let Some(live) = self.cached_sealed_session(machine, e, None)
+        {
+            match self
+                .call_on_live(&live, tool, args.clone(), cancel.clone(), &mut events)
+                .await
+            {
+                Ok(value) => {
+                    self.clear_unsynced(machine);
+                    self.record_route(machine, live.route_status());
+                    return Ok(RoutedValue {
+                        value,
+                        route: live.route(),
+                    });
+                }
+                Err(CallError::NotWritten(_)) => {
+                    self.invalidate_if_same(machine, &live.session);
+                }
+                Err(err) => {
+                    return Err(self.handle_call_error(machine, &live.session, err));
+                }
+            }
+        }
+
         let entry_is_learned = entry
             .as_ref()
             .is_some_and(|e| e.origin == NodeOrigin::Learned);
+        let entry_sealed = entry.as_ref().is_some_and(|e| e.sealed);
+        // Another call can complete a sealed session and engage the ratchet while this one runs,
+        // so every unsealed relay fallback reads it again instead of trusting the snapshot.
+        let sealed_now = || entry_sealed || self.is_node_sealed(machine);
         let entry_learned_from = entry.as_ref().and_then(|e| e.learned_from.clone());
-        let in_unsynced_backoff = entry_is_learned && self.is_in_unsynced_backoff(machine);
+        let in_unsynced_backoff =
+            entry_is_learned && !entry_sealed && self.is_in_unsynced_backoff(machine);
 
         let mut direct_err: Option<ErrorBody> = None;
         let mut learned_auth_err: Option<ErrorBody> = None;
@@ -2381,7 +3238,7 @@ impl Link {
                         return Err(err);
                     }
                     if is_device_removed_or_unknown(&err) {
-                        if entry_is_learned {
+                        if entry_is_learned && !entry_sealed {
                             self.mark_unsynced(machine);
                             learned_auth_err = Some(err);
                         } else {
@@ -2399,9 +3256,112 @@ impl Link {
         let relays = self.relay_candidates(machine, entry_learned_from.as_deref());
         let mut last_relay_err: Option<ErrorBody> = None;
         let mut relay_auth_err: Option<ErrorBody> = None;
+        let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
+        // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
+        let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
+        let mut seal_eligible = cfg!(feature = "ssh")
+            && entry.as_ref().is_some_and(|e| e.target.is_some())
+            && has_device_key
+            && (entry_sealed || (!in_unsynced_backoff && learned_auth_err.is_none()));
 
+        let last_planned_relay = relays.last().cloned();
         for relay in relays {
+            if seal_eligible && let Some(ref e) = entry {
+                match self
+                    .get_or_open_sealed(&relay, machine, e, cancel.clone())
+                    .await
+                {
+                    Ok(live) => match self
+                        .call_on_live(&live, tool, args.clone(), cancel.clone(), &mut events)
+                        .await
+                    {
+                        Ok(value) => {
+                            self.clear_unsynced(machine);
+                            self.record_route(machine, live.route_status());
+                            return Ok(RoutedValue {
+                                value,
+                                route: live.route(),
+                            });
+                        }
+                        Err(CallError::NotWritten(err)) => {
+                            self.invalidate_if_same(machine, &live.session);
+                            last_relay_err = Some(mark_not_sent(err));
+                            continue;
+                        }
+                        Err(err) => {
+                            return Err(self.handle_call_error(machine, &live.session, err));
+                        }
+                    },
+                    Err(
+                        SealOpenError::UnsupportedRelay(err)
+                        | SealOpenError::UnsupportedTarget(err),
+                    ) => {
+                        if sealed_now() {
+                            if seal_unsupported_err.is_none() {
+                                seal_unsupported_err = Some((relay.clone(), err));
+                            }
+                            continue;
+                        }
+                    }
+                    Err(SealOpenError::OwnSshdUnreachable(err)) => {
+                        if sealed_now() {
+                            own_sshd_err.get_or_insert(err);
+                            continue;
+                        }
+                    }
+                    Err(SealOpenError::TargetAuthUnsynced(err)) => {
+                        self.mark_unsynced(machine);
+                        learned_auth_err = Some(err);
+                        seal_eligible = false;
+                    }
+                    Err(SealOpenError::TargetIdentityFailed(err) | SealOpenError::Fatal(err)) => {
+                        return Err(err);
+                    }
+                    Err(SealOpenError::Denied(err)) => {
+                        // The relay's word, about a tunnel it was asked to open: it ends only
+                        // the attempt through this relay.
+                        let err = relay_refusal_for(machine, &relay, err);
+                        if sealed_now() {
+                            seal_unsupported_err.get_or_insert((relay.clone(), err));
+                        } else {
+                            last_relay_err = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(SealOpenError::UnknownMachine(err)) => {
+                        unknown_machine_err = Some(err);
+                        continue;
+                    }
+                    Err(SealOpenError::RelayAuthFailed(err)) => {
+                        let relay_is_learned = self.is_learned(&relay);
+                        if relay_is_learned {
+                            self.mark_unsynced(&relay);
+                        }
+                        if relay_auth_err.is_none() || !relay_is_learned {
+                            relay_auth_err = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(SealOpenError::Unreachable(err)) => {
+                        last_relay_err = Some(err);
+                        continue;
+                    }
+                    Err(SealOpenError::NotApplicable) => {}
+                }
+            }
+            if entry_sealed {
+                // Never an unsealed relay for a ratcheted machine: with no sealed route through
+                // this relay either, the answer is `seal_required`.
+                seal_unsupported_err
+                    .get_or_insert_with(|| (relay.clone(), no_sealed_route(machine, &relay)));
+                continue;
+            }
+            if self.is_node_sealed(machine) {
+                // The ratchet engaged since this route was planned: plan again, as after a gate
+                // refusal, so every relay is asked for a sealed route.
+                return Err(gate_refusal(machine, &relay));
+            }
             match self
                 .call_with_cancel(
                     &relay,
@@ -2422,20 +3382,25 @@ impl Link {
                     } else {
                         MachineRouteStatus::Relay { via: relay.clone() }
                     };
-                    self.record_route(machine, status);
+                    self.record_unsealed_route(machine, status);
                     return Ok(RoutedValue {
                         value,
                         route: Route::Relay { via: relay },
                     });
                 }
                 Err(err) => {
-                    if is_unknown_machine(&err) {
+                    // A refusal means the ratchet engaged since this route was planned; the
+                    // caller plans again. Cancelling ends every route.
+                    if self.refused_by_gate(&err) || err.code == ErrorCode::Cancelled {
+                        return Err(err);
+                    }
+                    if is_unknown_machine(&err) && failed_before_write_through(&err, &relay) {
                         unknown_machine_err = Some(err);
                         continue;
                     }
                     if !is_unsent(&err) {
                         if in_unsynced_backoff || learned_auth_err.is_some() {
-                            self.record_route(
+                            self.record_unsealed_route(
                                 machine,
                                 MachineRouteStatus::NotSyncedYet {
                                     introducer: entry_learned_from.clone(),
@@ -2453,13 +3418,20 @@ impl Link {
                         if relay_auth_err.is_none() || !relay_is_learned {
                             relay_auth_err = Some(err);
                         }
-                    } else if matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
-                        last_relay_err = Some(err);
                     } else {
-                        return Err(err);
+                        // Nothing for the machine was written to this relay, so its failure is
+                        // its own word and ends only the attempt through it.
+                        last_relay_err = Some(err);
                     }
                 }
             }
+        }
+
+        if let Some(relay) = last_planned_relay.as_deref()
+            && self.ratchet_engaged_since(machine, entry_sealed)
+        {
+            // The ratchet engaged while relays were tried without a seal: plan again.
+            return Err(gate_refusal(machine, relay));
         }
 
         // If we skipped direct because of a previous unsynced backoff and no relay could be
@@ -2493,6 +3465,21 @@ impl Link {
         if let Some(auth_err) = relay_auth_err.or(learned_auth_err) {
             self.clear_unsynced(machine);
             return Err(auth_err);
+        }
+        if sealed_now()
+            && let Some((relay, unsupported_err)) = seal_unsupported_err
+        {
+            return Err(seal_required_error(
+                machine,
+                &relay,
+                unsupported_err,
+                direct_err.as_ref(),
+            ));
+        }
+        if sealed_now()
+            && let Some(err) = own_sshd_err
+        {
+            return Err(err);
         }
 
         if let Some(err) = direct_err.or(last_relay_err) {
@@ -2539,8 +3526,20 @@ impl Link {
         }
     }
 
+    /// Starts the unsynced backoff for `node`, unless `node` is ratcheted: a sealed machine is
+    /// never reached through an unsealed relay, so the backoff (which prefers one) does not apply,
+    /// and a call that saw the refusal before the ratchet engaged must not start it late. The
+    /// check runs under the configuration lock, the one [`Link::mark_node_sealed`] takes.
     fn mark_unsynced(&self, node: &str) {
         if self.inner.options.unsynced_backoff.is_zero() {
+            return;
+        }
+        let cfg = self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cfg.node(node).is_some_and(|n| n.sealed) {
             return;
         }
         self.inner
@@ -2561,12 +3560,53 @@ impl Link {
             .remove(node);
     }
 
+    /// Records the route a call to `machine` just took: direct, or a sealed session (whose
+    /// `Relay` status names the relay carrying its tunnel). For the legacy `relay` op use
+    /// [`Link::record_unsealed_route`].
     fn record_route(&self, machine: &str, status: MachineRouteStatus) {
         self.inner
             .routes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(machine.to_owned(), status);
+    }
+
+    /// Records a route that an unsealed relay answered for (`Relay` or `NotSyncedYet`), unless
+    /// `machine` is ratcheted. A call planned before the ratchet can finish after it; its late
+    /// report must not replace the route the ratchet left, so the check and the write both run
+    /// under the configuration lock, the one [`Link::mark_node_sealed`] takes.
+    fn record_unsealed_route(&self, machine: &str, status: MachineRouteStatus) {
+        let cfg = self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cfg.node(machine).is_some_and(|n| n.sealed) {
+            return;
+        }
+        self.inner
+            .routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(machine.to_owned(), status);
+    }
+
+    /// Drops what unsealed relays left behind for `machine` once its ratchet engages: the unsynced
+    /// backoff and a `Relay` or `NotSyncedYet` route. Whatever a sealed session records after this
+    /// stands.
+    fn forget_unsealed_route_state(&self, machine: &str) {
+        self.clear_unsynced(machine);
+        let mut routes = self
+            .inner
+            .routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(
+            routes.get(machine),
+            Some(MachineRouteStatus::Relay { .. } | MachineRouteStatus::NotSyncedYet { .. })
+        ) {
+            routes.remove(machine);
+        }
     }
 
     fn clear_route_state(&self, node: &str) {
@@ -2659,7 +3699,7 @@ impl Link {
         route_policy: ContentRoutePolicy,
         cancel: CancellationToken,
     ) -> Result<ContentStream, ErrorBody> {
-        self.open_content_inner(
+        self.open_content_across_sleep(
             machine,
             path,
             offset,
@@ -2684,7 +3724,7 @@ impl Link {
         length: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<ContentStream, ErrorBody> {
-        self.open_content_inner(
+        self.open_content_across_sleep(
             machine,
             path,
             offset,
@@ -2696,8 +3736,40 @@ impl Link {
         .await
     }
 
+    /// Routes one content open to `machine`. A [`RelayGate`] refusal means `machine`'s ratchet
+    /// engaged after the route was planned, and nothing was sent, so routing starts once more
+    /// from the configuration as it is now.
     #[allow(clippy::too_many_arguments)]
     async fn open_content_inner(
+        &self,
+        machine: &str,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        route_policy: ContentRoutePolicy,
+        cancel: CancellationToken,
+        park_pool: Option<Arc<ParkedStreamPool>>,
+    ) -> Result<ContentStream, ErrorBody> {
+        let once = || {
+            self.open_content_once(
+                machine,
+                path,
+                offset,
+                length,
+                route_policy.clone(),
+                cancel.clone(),
+                park_pool.clone(),
+            )
+        };
+        match once().await {
+            Err(err) if self.refused_by_gate(&err) => once().await,
+            other => other,
+        }
+    }
+
+    /// One pass of [`Link::open_content_inner`]'s routing, from one configuration snapshot.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_content_once(
         &self,
         machine: &str,
         path: &str,
@@ -2716,13 +3788,14 @@ impl Link {
             );
         }
 
-        let entry = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .node(machine)
-            .cloned();
+        let (entry, has_device_key) = {
+            let cfg = self
+                .inner
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (cfg.node(machine).cloned(), cfg.device_key.is_some())
+        };
 
         let allow_direct = !matches!(route_policy, ContentRoutePolicy::RelayOnly(_));
         let allow_relay = !matches!(route_policy, ContentRoutePolicy::DirectOnly);
@@ -2740,17 +3813,58 @@ impl Link {
             && e.target.is_none()
         {
             let stream = self
-                .open_content_direct(machine, path, offset, length, cancel, park_pool)
+                .open_content_direct(
+                    machine,
+                    path,
+                    offset,
+                    length,
+                    route_policy,
+                    cancel,
+                    park_pool,
+                )
                 .await?;
             self.record_route(machine, MachineRouteStatus::Direct);
             return Ok(stream);
         }
 
+        if let Some(ref e) = entry
+            && let Some(live) = self.cached_sealed_session(machine, e, Some(&route_policy))
+        {
+            match self
+                .open_content_on_live(
+                    &live,
+                    machine,
+                    path,
+                    offset,
+                    length,
+                    route_policy.clone(),
+                    cancel.clone(),
+                    park_pool.clone(),
+                )
+                .await
+            {
+                Ok(stream) => {
+                    self.clear_unsynced(machine);
+                    self.record_route(machine, live.route_status());
+                    return Ok(stream);
+                }
+                Err(StreamOpenOrHandshakeError::DeadSession) => {
+                    self.invalidate_if_same(machine, &live.session);
+                }
+                Err(StreamOpenOrHandshakeError::Error(err)) => return Err(err),
+            }
+        }
+
         let entry_is_learned = entry
             .as_ref()
             .is_some_and(|e| e.origin == NodeOrigin::Learned);
+        let entry_sealed = entry.as_ref().is_some_and(|e| e.sealed);
+        // Another call can complete a sealed session and engage the ratchet while this one runs,
+        // so every unsealed relay fallback reads it again instead of trusting the snapshot.
+        let sealed_now = || entry_sealed || self.is_node_sealed(machine);
         let entry_learned_from = entry.as_ref().and_then(|e| e.learned_from.clone());
-        let in_unsynced_backoff = entry_is_learned && self.is_in_unsynced_backoff(machine);
+        let in_unsynced_backoff =
+            entry_is_learned && !entry_sealed && self.is_in_unsynced_backoff(machine);
 
         let mut direct_err: Option<ErrorBody> = None;
         let mut learned_auth_err: Option<ErrorBody> = None;
@@ -2762,6 +3876,7 @@ impl Link {
                     path,
                     offset,
                     length,
+                    route_policy.clone(),
                     cancel.clone(),
                     park_pool.clone(),
                 )
@@ -2780,7 +3895,7 @@ impl Link {
                         return Err(err);
                     }
                     if is_device_removed_or_unknown(&err) {
-                        if entry_is_learned {
+                        if entry_is_learned && !entry_sealed {
                             self.mark_unsynced(machine);
                             learned_auth_err = Some(err);
                         } else {
@@ -2805,7 +3920,15 @@ impl Link {
             }
             if in_unsynced_backoff {
                 match self
-                    .open_content_direct(machine, path, offset, length, cancel, park_pool)
+                    .open_content_direct(
+                        machine,
+                        path,
+                        offset,
+                        length,
+                        route_policy,
+                        cancel,
+                        park_pool,
+                    )
                     .await
                 {
                     Ok(stream) => {
@@ -2838,9 +3961,122 @@ impl Link {
         let mut last_relay_err: Option<ErrorBody> = None;
         let mut relay_auth_err: Option<ErrorBody> = None;
         let mut old_relay_err: Option<ErrorBody> = None;
+        let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
+        // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
+        let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
+        let mut seal_eligible = cfg!(feature = "ssh")
+            && entry.as_ref().is_some_and(|e| e.target.is_some())
+            && has_device_key
+            && (entry_sealed || (!in_unsynced_backoff && learned_auth_err.is_none()));
 
+        let last_planned_relay = relays.last().cloned();
         for relay in relays {
+            if seal_eligible && let Some(ref e) = entry {
+                match self
+                    .get_or_open_sealed(&relay, machine, e, cancel.clone())
+                    .await
+                {
+                    Ok(live) => match self
+                        .open_content_on_live(
+                            &live,
+                            machine,
+                            path,
+                            offset,
+                            length,
+                            route_policy.clone(),
+                            cancel.clone(),
+                            park_pool.clone(),
+                        )
+                        .await
+                    {
+                        Ok(stream) => {
+                            self.clear_unsynced(machine);
+                            self.record_route(machine, live.route_status());
+                            return Ok(stream);
+                        }
+                        Err(StreamOpenOrHandshakeError::DeadSession) => {
+                            self.invalidate_if_same(machine, &live.session);
+                            last_relay_err = Some(mark_not_sent(
+                                ErrorBody::new(
+                                    ErrorCode::Unreachable,
+                                    format!("The sealed session to {machine} via {relay} closed before opening the stream."),
+                                )
+                                .with_machine(machine),
+                            ));
+                            continue;
+                        }
+                        Err(StreamOpenOrHandshakeError::Error(err)) => return Err(err),
+                    },
+                    Err(
+                        SealOpenError::UnsupportedRelay(err)
+                        | SealOpenError::UnsupportedTarget(err),
+                    ) => {
+                        if sealed_now() {
+                            if seal_unsupported_err.is_none() {
+                                seal_unsupported_err = Some((relay.clone(), err));
+                            }
+                            continue;
+                        }
+                    }
+                    Err(SealOpenError::OwnSshdUnreachable(err)) => {
+                        if sealed_now() {
+                            own_sshd_err.get_or_insert(err);
+                            continue;
+                        }
+                    }
+                    Err(SealOpenError::TargetAuthUnsynced(err)) => {
+                        self.mark_unsynced(machine);
+                        learned_auth_err = Some(err);
+                        seal_eligible = false;
+                    }
+                    Err(SealOpenError::TargetIdentityFailed(err) | SealOpenError::Fatal(err)) => {
+                        return Err(err);
+                    }
+                    Err(SealOpenError::Denied(err)) => {
+                        // The relay's word, about a tunnel it was asked to open: it ends only
+                        // the attempt through this relay.
+                        let err = relay_refusal_for(machine, &relay, err);
+                        if sealed_now() {
+                            seal_unsupported_err.get_or_insert((relay.clone(), err));
+                        } else {
+                            last_relay_err = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(SealOpenError::UnknownMachine(err)) => {
+                        unknown_machine_err = Some(err);
+                        continue;
+                    }
+                    Err(SealOpenError::RelayAuthFailed(err)) => {
+                        let relay_is_learned = self.is_learned(&relay);
+                        if relay_is_learned {
+                            self.mark_unsynced(&relay);
+                        }
+                        if relay_auth_err.is_none() || !relay_is_learned {
+                            relay_auth_err = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(SealOpenError::Unreachable(err)) => {
+                        last_relay_err = Some(err);
+                        continue;
+                    }
+                    Err(SealOpenError::NotApplicable) => {}
+                }
+            }
+            if entry_sealed {
+                // Never an unsealed relay for a ratcheted machine: with no sealed route through
+                // this relay either, the answer is `seal_required`.
+                seal_unsupported_err
+                    .get_or_insert_with(|| (relay.clone(), no_sealed_route(machine, &relay)));
+                continue;
+            }
+            if self.is_node_sealed(machine) {
+                // The ratchet engaged since this route was planned: plan again, as after a gate
+                // refusal, so every relay is asked for a sealed route.
+                return Err(gate_refusal(machine, &relay));
+            }
             match self
                 .open_content_via_relay(
                     &relay,
@@ -2848,6 +4084,7 @@ impl Link {
                     path,
                     offset,
                     length,
+                    route_policy.clone(),
                     cancel.clone(),
                     park_pool.clone(),
                 )
@@ -2862,23 +4099,28 @@ impl Link {
                     } else {
                         MachineRouteStatus::Relay { via: relay }
                     };
-                    self.record_route(machine, status);
+                    self.record_unsealed_route(machine, status);
                     return Ok(stream);
                 }
                 Err(err) => {
-                    if is_relay_too_old(&err) {
+                    // A refusal means the ratchet engaged since this route was planned; the
+                    // caller plans again. Cancelling ends every route.
+                    if self.refused_by_gate(&err) || err.code == ErrorCode::Cancelled {
+                        return Err(err);
+                    }
+                    if is_relay_too_old(&err) && failed_before_write_through(&err, &relay) {
                         if old_relay_err.is_none() {
                             old_relay_err = Some(err);
                         }
                         continue;
                     }
-                    if is_unknown_machine(&err) {
+                    if is_unknown_machine(&err) && failed_before_write_through(&err, &relay) {
                         unknown_machine_err = Some(err);
                         continue;
                     }
                     if !is_unsent(&err) {
                         if in_unsynced_backoff || learned_auth_err.is_some() {
-                            self.record_route(
+                            self.record_unsealed_route(
                                 machine,
                                 MachineRouteStatus::NotSyncedYet {
                                     introducer: entry_learned_from.clone(),
@@ -2896,18 +4138,33 @@ impl Link {
                         if relay_auth_err.is_none() || !relay_is_learned {
                             relay_auth_err = Some(err);
                         }
-                    } else if matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
-                        last_relay_err = Some(err);
                     } else {
-                        return Err(err);
+                        // Nothing for the machine was written to this relay, so its failure is
+                        // its own word and ends only the attempt through it.
+                        last_relay_err = Some(err);
                     }
                 }
             }
         }
 
+        if let Some(relay) = last_planned_relay.as_deref()
+            && self.ratchet_engaged_since(machine, entry_sealed)
+        {
+            // The ratchet engaged while relays were tried without a seal: plan again.
+            return Err(gate_refusal(machine, relay));
+        }
+
         if allow_direct && in_unsynced_backoff {
             match self
-                .open_content_direct(machine, path, offset, length, cancel, park_pool)
+                .open_content_direct(
+                    machine,
+                    path,
+                    offset,
+                    length,
+                    route_policy.clone(),
+                    cancel,
+                    park_pool,
+                )
                 .await
             {
                 Ok(stream) => {
@@ -2923,6 +4180,24 @@ impl Link {
                     }
                 }
             }
+        }
+
+        if sealed_now()
+            && relay_auth_err.is_none()
+            && let Some((relay, unsupported_err)) = seal_unsupported_err
+        {
+            return Err(seal_required_error(
+                machine,
+                &relay,
+                unsupported_err,
+                direct_err.as_ref(),
+            ));
+        }
+        if sealed_now()
+            && relay_auth_err.is_none()
+            && let Some(err) = own_sshd_err
+        {
+            return Err(err);
         }
 
         if let Some(relay) = pinned_relay
@@ -2975,7 +4250,7 @@ impl Link {
         if let Some(old_err) = old_relay_err {
             if in_unsynced_backoff || learned_auth_err.is_some() {
                 self.mark_unsynced(machine);
-                self.record_route(
+                self.record_unsealed_route(
                     machine,
                     MachineRouteStatus::NotSyncedYet {
                         introducer: entry_learned_from,
@@ -2983,6 +4258,7 @@ impl Link {
                     },
                 );
             } else if direct_err.is_some()
+                && !self.is_node_sealed(machine)
                 && let Some(relay_name) = old_err
                     .details
                     .as_ref()
@@ -2991,7 +4267,7 @@ impl Link {
                     .map(str::to_owned)
                     .or_else(|| old_err.machine.clone())
             {
-                self.record_route(machine, MachineRouteStatus::Relay { via: relay_name });
+                self.record_unsealed_route(machine, MachineRouteStatus::Relay { via: relay_name });
             }
             return attach_direct_error(old_err, learned_auth_err.as_ref().or(direct_err.as_ref()));
         }
@@ -3006,12 +4282,14 @@ impl Link {
         unknown_machine_error(machine)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn open_content_direct(
         &self,
         machine: &str,
         path: &str,
         offset: u64,
         length: Option<u64>,
+        route_policy: ContentRoutePolicy,
         cancel: CancellationToken,
         park_pool: Option<Arc<ParkedStreamPool>>,
     ) -> Result<ContentStream, ErrorBody> {
@@ -3024,10 +4302,21 @@ impl Link {
         let prev_guard = raw.guard.take();
         raw.guard = Some(Box::new((prev_guard, flight)));
 
+        let reopen_mode = if live.config_snapshot.local_program.is_some()
+            && live.config_snapshot.target.is_none()
+        {
+            StreamReopenMode::DirectPeer(machine.to_owned())
+        } else {
+            StreamReopenMode::RoutedMachine {
+                machine: machine.to_owned(),
+                route_policy,
+            }
+        };
         let reopener: Arc<dyn crate::content::StreamOpener> = Arc::new(LinkStreamOpener {
             link: self.clone(),
-            peer: machine.to_owned(),
+            mode: reopen_mode,
             window_policy: opener.window_policy(),
+            moved_to_machine: AtomicBool::new(false),
         });
 
         let cap_session = live.clone();
@@ -3035,10 +4324,11 @@ impl Link {
             cap_session.record_stream_capabilities(caps);
         };
 
-        handshake_get(
+        handshake_get_with_route(
             raw,
             Some(reopener),
             machine,
+            Route::Direct,
             path,
             offset,
             length,
@@ -3055,6 +4345,89 @@ impl Link {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn open_content_on_live(
+        &self,
+        live: &LiveSession,
+        machine: &str,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        route_policy: ContentRoutePolicy,
+        cancel: CancellationToken,
+        park_pool: Option<Arc<ParkedStreamPool>>,
+    ) -> Result<ContentStream, StreamOpenOrHandshakeError> {
+        let flight = live.acquire_flight();
+        let (mut raw, opener) = match self.open_stream_on(live, machine, cancel.clone()).await {
+            Ok(pair) => pair,
+            Err(StreamOpenError::DeadSession(_)) => {
+                drop(flight);
+                return Err(StreamOpenOrHandshakeError::DeadSession);
+            }
+            Err(StreamOpenError::ChannelRefused(body)) => {
+                drop(flight);
+                return Err(StreamOpenOrHandshakeError::Error(mark_not_sent(
+                    body.with_machine(machine),
+                )));
+            }
+            Err(StreamOpenError::Failed(body)) => {
+                drop(flight);
+                let body = body.with_machine(machine);
+                let body = if matches!(body.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
+                    mark_not_sent(body)
+                } else {
+                    body
+                };
+                return Err(StreamOpenOrHandshakeError::Error(body));
+            }
+        };
+        let prev_guard = raw.guard.take();
+        raw.guard = Some(Box::new((prev_guard, flight)));
+
+        let reopener: Arc<dyn crate::content::StreamOpener> = Arc::new(LinkStreamOpener {
+            link: self.clone(),
+            mode: StreamReopenMode::RoutedMachine {
+                machine: machine.to_owned(),
+                route_policy,
+            },
+            window_policy: opener.window_policy(),
+            moved_to_machine: AtomicBool::new(false),
+        });
+
+        let cap_session = live.clone();
+        let record_caps = move |caps: Vec<String>| {
+            cap_session.record_stream_capabilities(caps);
+        };
+
+        let as_principal = if live.via.is_some() {
+            None
+        } else {
+            live.config_snapshot.principal.as_deref()
+        };
+
+        handshake_get_with_route(
+            raw,
+            Some(reopener),
+            machine,
+            live.route(),
+            path,
+            offset,
+            length,
+            as_principal,
+            self.inner.options.ssh_timeouts.handshake,
+            cancel,
+            ContentStreamOptions {
+                park_pool,
+                ..ContentStreamOptions::default()
+            },
+            Some(&record_caps),
+        )
+        .await
+        .map_err(StreamOpenOrHandshakeError::Error)
+    }
+
+    /// Opens `path` on `machine` through the unsealed relay `relay`. The relay's `get` envelope,
+    /// and every later window's, is written through the [`RelayGate`] for `machine`.
+    #[allow(clippy::too_many_arguments)]
     async fn open_content_via_relay(
         &self,
         relay: &str,
@@ -3062,42 +4435,28 @@ impl Link {
         path: &str,
         offset: u64,
         length: Option<u64>,
+        route_policy: ContentRoutePolicy,
         cancel: CancellationToken,
         park_pool: Option<Arc<ParkedStreamPool>>,
     ) -> Result<ContentStream, ErrorBody> {
-        if self.stream_supports(relay, CAP_STREAM_RELAY) == Some(false) {
-            return Err(relay_too_old_error(relay, machine));
-        }
-        let (mut raw, opener, relay_live, flight) =
-            self.open_stream_on_peer(relay, cancel.clone()).await?;
-        let prev_guard = raw.guard.take();
-        raw.guard = Some(Box::new((prev_guard, flight)));
-
-        let greeted = greet_raw_stream(
-            raw,
-            relay,
-            CONTENT_STREAM_BUF_BYTES,
-            self.inner.options.ssh_timeouts.handshake,
-            &cancel,
-        )
-        .await?;
-        relay_live.record_stream_capabilities(greeted.capabilities.clone());
-        if !greeted.capabilities.iter().any(|c| c == CAP_STREAM_RELAY) {
-            greeted.cancel.cancel();
-            return Err(relay_too_old_error(relay, machine));
-        }
-
+        let (greeted, opener, relay_live) = self
+            .open_relay_stream(relay, machine, CONTENT_STREAM_BUF_BYTES, cancel.clone())
+            .await?;
         let reopener: Arc<dyn crate::content::StreamOpener> = Arc::new(LinkStreamOpener {
             link: self.clone(),
-            peer: relay.to_owned(),
+            mode: StreamReopenMode::RelayedOrSealed {
+                relay: relay.to_owned(),
+                machine: machine.to_owned(),
+                route_policy,
+            },
             window_policy: opener.window_policy(),
+            moved_to_machine: AtomicBool::new(false),
         });
-
         handshake_get_relayed(
             greeted,
-            Some(reopener),
+            reopener,
             machine,
-            relay,
+            self.relay_gate(relay, &Reach::One(machine.to_owned())),
             path,
             offset,
             length,
@@ -3110,6 +4469,59 @@ impl Link {
             },
         )
         .await
+    }
+
+    /// Opens and greets a stream channel to the unsealed relay `relay` for a request on behalf of
+    /// `machine`, and checks that the relay can pass streams along.
+    ///
+    /// Nothing for `machine` has been written yet, so every failure here is the relay's word: it
+    /// comes back unsent with `details.relay` (see [`crate::unsent_via`]) and ends only the
+    /// attempt through this relay. The returned stream holds the relay session's in-flight pin.
+    async fn open_relay_stream(
+        &self,
+        relay: &str,
+        machine: &str,
+        buf_bytes: usize,
+        cancel: CancellationToken,
+    ) -> Result<
+        (
+            crate::content::GreetedStream,
+            Arc<dyn crate::content::StreamOpener>,
+            LiveSession,
+        ),
+        ErrorBody,
+    > {
+        let opened = async {
+            if self.stream_supports(relay, CAP_STREAM_RELAY) == Some(false) {
+                return Err(relay_too_old_error(relay, machine));
+            }
+            let (mut raw, opener, relay_live, flight) =
+                self.open_stream_on_peer(relay, cancel.clone()).await?;
+            let prev_guard = raw.guard.take();
+            raw.guard = Some(Box::new((prev_guard, flight)));
+            let greeted = greet_raw_stream(
+                raw,
+                relay,
+                buf_bytes,
+                self.inner.options.ssh_timeouts.handshake,
+                &cancel,
+            )
+            .await?;
+            relay_live.record_stream_capabilities(greeted.capabilities.clone());
+            if !greeted.capabilities.iter().any(|c| c == CAP_STREAM_RELAY) {
+                greeted.cancel.cancel();
+                return Err(relay_too_old_error(relay, machine));
+            }
+            Ok((greeted, opener, relay_live))
+        }
+        .await;
+        opened.map_err(|err| {
+            if err.code == ErrorCode::Cancelled {
+                err
+            } else {
+                crate::unsent_via(err, relay)
+            }
+        })
     }
 
     /// Returns the stream capabilities observed on the live session to `machine`, or `None` if no
@@ -3156,6 +4568,9 @@ impl Link {
 
     /// Like [`Link::open_put`], aborting the open handshake or in-progress upload if `cancel`
     /// fires.
+    ///
+    /// A [`RelayGate`] refusal means `machine`'s ratchet engaged after the route was planned, and
+    /// nothing was sent, so routing starts once more from the configuration as it is now.
     pub async fn open_put_with_cancel(
         &self,
         machine: &str,
@@ -3171,14 +4586,32 @@ impl Link {
             );
         }
         validate_blake3_hash(&request.hash, machine)?;
+        match self
+            .open_put_once(machine, request.clone(), cancel.clone())
+            .await
+        {
+            Err(err) if self.refused_by_gate(&err) => {
+                self.open_put_once(machine, request, cancel).await
+            }
+            other => other,
+        }
+    }
 
-        let entry = self
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .node(machine)
-            .cloned();
+    /// One pass of [`Link::open_put_with_cancel`]'s routing, from one configuration snapshot.
+    async fn open_put_once(
+        &self,
+        machine: &str,
+        request: PutRequest,
+        cancel: CancellationToken,
+    ) -> Result<PutStream, ErrorBody> {
+        let (entry, has_device_key) = {
+            let cfg = self
+                .inner
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (cfg.node(machine).cloned(), cfg.device_key.is_some())
+        };
 
         // A local-only desktop pipe (e.g. `local`) cannot be relayed through remote SSH peers.
         if let Some(ref e) = entry
@@ -3190,11 +4623,35 @@ impl Link {
             return Ok(stream);
         }
 
+        if let Some(ref e) = entry
+            && let Some(live) = self.cached_sealed_session(machine, e, None)
+        {
+            match self
+                .open_put_on_live(&live, machine, &request, cancel.clone())
+                .await
+            {
+                Ok(stream) => {
+                    self.clear_unsynced(machine);
+                    self.record_route(machine, live.route_status());
+                    return Ok(stream);
+                }
+                Err(StreamOpenOrHandshakeError::DeadSession) => {
+                    self.invalidate_if_same(machine, &live.session);
+                }
+                Err(StreamOpenOrHandshakeError::Error(err)) => return Err(err),
+            }
+        }
+
         let entry_is_learned = entry
             .as_ref()
             .is_some_and(|e| e.origin == NodeOrigin::Learned);
+        let entry_sealed = entry.as_ref().is_some_and(|e| e.sealed);
+        // Another call can complete a sealed session and engage the ratchet while this one runs,
+        // so every unsealed relay fallback reads it again instead of trusting the snapshot.
+        let sealed_now = || entry_sealed || self.is_node_sealed(machine);
         let entry_learned_from = entry.as_ref().and_then(|e| e.learned_from.clone());
-        let in_unsynced_backoff = entry_is_learned && self.is_in_unsynced_backoff(machine);
+        let in_unsynced_backoff =
+            entry_is_learned && !entry_sealed && self.is_in_unsynced_backoff(machine);
 
         let mut direct_err: Option<ErrorBody> = None;
         let mut learned_auth_err: Option<ErrorBody> = None;
@@ -3214,7 +4671,7 @@ impl Link {
                         return Err(err);
                     }
                     if is_device_removed_or_unknown(&err) {
-                        if entry_is_learned {
+                        if entry_is_learned && !entry_sealed {
                             self.mark_unsynced(machine);
                             learned_auth_err = Some(err);
                         } else {
@@ -3233,9 +4690,113 @@ impl Link {
         let mut last_relay_err: Option<ErrorBody> = None;
         let mut relay_auth_err: Option<ErrorBody> = None;
         let mut old_relay_err: Option<ErrorBody> = None;
+        let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
+        // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
+        let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
+        let mut seal_eligible = cfg!(feature = "ssh")
+            && entry.as_ref().is_some_and(|e| e.target.is_some())
+            && has_device_key
+            && (entry_sealed || (!in_unsynced_backoff && learned_auth_err.is_none()));
 
+        let last_planned_relay = relays.last().cloned();
         for relay in relays {
+            if seal_eligible && let Some(ref e) = entry {
+                match self
+                    .get_or_open_sealed(&relay, machine, e, cancel.clone())
+                    .await
+                {
+                    Ok(live) => match self
+                        .open_put_on_live(&live, machine, &request, cancel.clone())
+                        .await
+                    {
+                        Ok(stream) => {
+                            self.clear_unsynced(machine);
+                            self.record_route(machine, live.route_status());
+                            return Ok(stream);
+                        }
+                        Err(StreamOpenOrHandshakeError::DeadSession) => {
+                            self.invalidate_if_same(machine, &live.session);
+                            last_relay_err = Some(mark_not_sent(
+                                ErrorBody::new(
+                                    ErrorCode::Unreachable,
+                                    format!("The sealed session to {machine} via {relay} closed before opening the upload."),
+                                )
+                                .with_machine(machine),
+                            ));
+                            continue;
+                        }
+                        Err(StreamOpenOrHandshakeError::Error(err)) => return Err(err),
+                    },
+                    Err(
+                        SealOpenError::UnsupportedRelay(err)
+                        | SealOpenError::UnsupportedTarget(err),
+                    ) => {
+                        if sealed_now() {
+                            if seal_unsupported_err.is_none() {
+                                seal_unsupported_err = Some((relay.clone(), err));
+                            }
+                            continue;
+                        }
+                    }
+                    Err(SealOpenError::OwnSshdUnreachable(err)) => {
+                        if sealed_now() {
+                            own_sshd_err.get_or_insert(err);
+                            continue;
+                        }
+                    }
+                    Err(SealOpenError::TargetAuthUnsynced(err)) => {
+                        self.mark_unsynced(machine);
+                        learned_auth_err = Some(err);
+                        seal_eligible = false;
+                    }
+                    Err(SealOpenError::TargetIdentityFailed(err) | SealOpenError::Fatal(err)) => {
+                        return Err(err);
+                    }
+                    Err(SealOpenError::Denied(err)) => {
+                        // The relay's word, about a tunnel it was asked to open: it ends only
+                        // the attempt through this relay.
+                        let err = relay_refusal_for(machine, &relay, err);
+                        if sealed_now() {
+                            seal_unsupported_err.get_or_insert((relay.clone(), err));
+                        } else {
+                            last_relay_err = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(SealOpenError::UnknownMachine(err)) => {
+                        unknown_machine_err = Some(err);
+                        continue;
+                    }
+                    Err(SealOpenError::RelayAuthFailed(err)) => {
+                        let relay_is_learned = self.is_learned(&relay);
+                        if relay_is_learned {
+                            self.mark_unsynced(&relay);
+                        }
+                        if relay_auth_err.is_none() || !relay_is_learned {
+                            relay_auth_err = Some(err);
+                        }
+                        continue;
+                    }
+                    Err(SealOpenError::Unreachable(err)) => {
+                        last_relay_err = Some(err);
+                        continue;
+                    }
+                    Err(SealOpenError::NotApplicable) => {}
+                }
+            }
+            if entry_sealed {
+                // Never an unsealed relay for a ratcheted machine: with no sealed route through
+                // this relay either, the answer is `seal_required`.
+                seal_unsupported_err
+                    .get_or_insert_with(|| (relay.clone(), no_sealed_route(machine, &relay)));
+                continue;
+            }
+            if self.is_node_sealed(machine) {
+                // The ratchet engaged since this route was planned: plan again, as after a gate
+                // refusal, so every relay is asked for a sealed route.
+                return Err(gate_refusal(machine, &relay));
+            }
             match self
                 .open_put_via_relay(&relay, machine, &request, cancel.clone())
                 .await
@@ -3249,23 +4810,28 @@ impl Link {
                     } else {
                         MachineRouteStatus::Relay { via: relay }
                     };
-                    self.record_route(machine, status);
+                    self.record_unsealed_route(machine, status);
                     return Ok(stream);
                 }
                 Err(err) => {
-                    if is_relay_too_old(&err) {
+                    // A refusal means the ratchet engaged since this route was planned; the
+                    // caller plans again. Cancelling ends every route.
+                    if self.refused_by_gate(&err) || err.code == ErrorCode::Cancelled {
+                        return Err(err);
+                    }
+                    if is_relay_too_old(&err) && failed_before_write_through(&err, &relay) {
                         if old_relay_err.is_none() {
                             old_relay_err = Some(err);
                         }
                         continue;
                     }
-                    if is_unknown_machine(&err) {
+                    if is_unknown_machine(&err) && failed_before_write_through(&err, &relay) {
                         unknown_machine_err = Some(err);
                         continue;
                     }
                     if !is_unsent(&err) {
                         if in_unsynced_backoff || learned_auth_err.is_some() {
-                            self.record_route(
+                            self.record_unsealed_route(
                                 machine,
                                 MachineRouteStatus::NotSyncedYet {
                                     introducer: entry_learned_from.clone(),
@@ -3283,13 +4849,20 @@ impl Link {
                         if relay_auth_err.is_none() || !relay_is_learned {
                             relay_auth_err = Some(err);
                         }
-                    } else if matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
-                        last_relay_err = Some(err);
                     } else {
-                        return Err(err);
+                        // Nothing for the machine was written to this relay, so its failure is
+                        // its own word and ends only the attempt through it.
+                        last_relay_err = Some(err);
                     }
                 }
             }
+        }
+
+        if let Some(relay) = last_planned_relay.as_deref()
+            && self.ratchet_engaged_since(machine, entry_sealed)
+        {
+            // The ratchet engaged while relays were tried without a seal: plan again.
+            return Err(gate_refusal(machine, relay));
         }
 
         if in_unsynced_backoff {
@@ -3307,6 +4880,24 @@ impl Link {
                     }
                 }
             }
+        }
+
+        if sealed_now()
+            && relay_auth_err.is_none()
+            && let Some((relay, unsupported_err)) = seal_unsupported_err
+        {
+            return Err(seal_required_error(
+                machine,
+                &relay,
+                unsupported_err,
+                direct_err.as_ref(),
+            ));
+        }
+        if sealed_now()
+            && relay_auth_err.is_none()
+            && let Some(err) = own_sshd_err
+        {
+            return Err(err);
         }
 
         Err(self.resolve_stream_fallback_error(
@@ -3336,9 +4927,10 @@ impl Link {
             cap_session.record_stream_capabilities(caps);
         };
 
-        let mut stream = handshake_put(
+        let mut stream = handshake_put_with_route(
             raw,
             machine,
+            Route::Direct,
             request,
             live.config_snapshot.principal.as_deref(),
             self.inner.options.ssh_timeouts.handshake,
@@ -3350,6 +4942,67 @@ impl Link {
         Ok(stream)
     }
 
+    async fn open_put_on_live(
+        &self,
+        live: &LiveSession,
+        machine: &str,
+        request: &PutRequest,
+        cancel: CancellationToken,
+    ) -> Result<PutStream, StreamOpenOrHandshakeError> {
+        let flight = live.acquire_flight();
+        let (raw, _opener) = match self.open_stream_on(live, machine, cancel.clone()).await {
+            Ok(pair) => pair,
+            Err(StreamOpenError::DeadSession(_)) => {
+                drop(flight);
+                return Err(StreamOpenOrHandshakeError::DeadSession);
+            }
+            Err(StreamOpenError::ChannelRefused(body)) => {
+                drop(flight);
+                return Err(StreamOpenOrHandshakeError::Error(mark_not_sent(
+                    body.with_machine(machine),
+                )));
+            }
+            Err(StreamOpenError::Failed(body)) => {
+                drop(flight);
+                let body = body.with_machine(machine);
+                let body = if matches!(body.code, ErrorCode::Unreachable | ErrorCode::Timeout) {
+                    mark_not_sent(body)
+                } else {
+                    body
+                };
+                return Err(StreamOpenOrHandshakeError::Error(body));
+            }
+        };
+
+        let cap_session = live.clone();
+        let record_caps = move |caps: Vec<String>| {
+            cap_session.record_stream_capabilities(caps);
+        };
+
+        let as_principal = if live.via.is_some() {
+            None
+        } else {
+            live.config_snapshot.principal.as_deref()
+        };
+
+        let mut stream = handshake_put_with_route(
+            raw,
+            machine,
+            live.route(),
+            request,
+            as_principal,
+            self.inner.options.ssh_timeouts.handshake,
+            cancel,
+            Some(&record_caps),
+        )
+        .await
+        .map_err(StreamOpenOrHandshakeError::Error)?;
+        stream.attach_flight(Box::new(flight));
+        Ok(stream)
+    }
+
+    /// Opens an upload to `machine` through the unsealed relay `relay`. The relay's `put`
+    /// envelope and every byte written to the upload go through the [`RelayGate`] for `machine`.
     async fn open_put_via_relay(
         &self,
         relay: &str,
@@ -3357,38 +5010,19 @@ impl Link {
         request: &PutRequest,
         cancel: CancellationToken,
     ) -> Result<PutStream, ErrorBody> {
-        if self.stream_supports(relay, CAP_STREAM_RELAY) == Some(false) {
-            return Err(relay_too_old_error(relay, machine));
-        }
-        let (raw, _opener, relay_live, flight) =
-            self.open_stream_on_peer(relay, cancel.clone()).await?;
-
-        let greeted = greet_raw_stream(
-            raw,
-            relay,
-            PUT_STREAM_BUF_BYTES,
-            self.inner.options.ssh_timeouts.handshake,
-            &cancel,
-        )
-        .await?;
-        relay_live.record_stream_capabilities(greeted.capabilities.clone());
-        if !greeted.capabilities.iter().any(|c| c == CAP_STREAM_RELAY) {
-            greeted.cancel.cancel();
-            return Err(relay_too_old_error(relay, machine));
-        }
-
-        let mut stream = handshake_put_relayed(
+        let (greeted, _opener, relay_live) = self
+            .open_relay_stream(relay, machine, PUT_STREAM_BUF_BYTES, cancel.clone())
+            .await?;
+        handshake_put_relayed(
             greeted,
             machine,
-            relay,
+            self.relay_gate(relay, &Reach::One(machine.to_owned())),
             request,
             relay_live.config_snapshot.principal.as_deref(),
             self.inner.options.ssh_timeouts.handshake,
             cancel,
         )
-        .await?;
-        stream.attach_flight(Box::new(flight));
-        Ok(stream)
+        .await
     }
 
     async fn open_stream_on_peer(
@@ -3541,6 +5175,394 @@ impl Link {
         let raw = opener.open_stream(cancel).await?;
         Ok((raw, opener))
     }
+
+    #[cfg(feature = "ssh")]
+    async fn open_tunnel_stream_on(
+        &self,
+        live: &LiveSession,
+        machine: &str,
+        cancel: CancellationToken,
+    ) -> Result<
+        (
+            crate::content::RawStream,
+            Arc<dyn crate::content::StreamOpener>,
+        ),
+        StreamOpenError,
+    > {
+        let Some(opener) = live.session.stream_opener() else {
+            return Err(StreamOpenError::Failed(
+                ErrorBody::new(
+                    ErrorCode::Unsupported,
+                    format!("The session to {machine} does not support opening tunnel streams."),
+                )
+                .with_hint("Use an SSH or local node transport.")
+                .with_machine(machine),
+            ));
+        };
+        let raw = opener.open_tunnel_stream(cancel).await?;
+        Ok((raw, opener))
+    }
+
+    #[cfg(feature = "ssh")]
+    async fn open_tunnel_stream_on_peer(
+        &self,
+        peer: &str,
+        cancel: CancellationToken,
+    ) -> Result<(crate::content::RawStream, LiveSession, InFlightGuard), ErrorBody> {
+        let live = self.get_or_open(peer, cancel.clone()).await?;
+        let flight = live.acquire_flight();
+        match self
+            .open_tunnel_stream_on(&live, peer, cancel.clone())
+            .await
+        {
+            Ok((raw, _)) => Ok((raw, live, flight)),
+            Err(StreamOpenError::DeadSession(_)) => {
+                drop(flight);
+                self.invalidate_if_same(peer, &live.session);
+                let fresh = self.get_or_open(peer, cancel.clone()).await?;
+                let flight2 = fresh.acquire_flight();
+                let (raw, _) = self
+                    .open_tunnel_stream_on(&fresh, peer, cancel)
+                    .await
+                    .map_err(|err| match err {
+                        StreamOpenError::DeadSession(body) | StreamOpenError::Failed(body) => {
+                            self.invalidate_if_same(peer, &fresh.session);
+                            mark_not_sent(body.with_machine(peer))
+                        }
+                        StreamOpenError::ChannelRefused(body) => {
+                            mark_not_sent(body.with_machine(peer))
+                        }
+                    })?;
+                Ok((raw, fresh, flight2))
+            }
+            Err(StreamOpenError::ChannelRefused(body))
+                if is_channel_refused_with_free_permits(&body)
+                    && self.try_claim_channel_refused_reconnect(peer) =>
+            {
+                drop(flight);
+                self.invalidate_if_same(peer, &live.session);
+                let fresh = self.get_or_open(peer, cancel.clone()).await?;
+                let flight2 = fresh.acquire_flight();
+                let (raw, _) = self
+                    .open_tunnel_stream_on(&fresh, peer, cancel)
+                    .await
+                    .map_err(|err| match err {
+                        StreamOpenError::DeadSession(body) | StreamOpenError::Failed(body) => {
+                            self.invalidate_if_same(peer, &fresh.session);
+                            mark_not_sent(body.with_machine(peer))
+                        }
+                        StreamOpenError::ChannelRefused(body) => {
+                            mark_not_sent(body.with_machine(peer))
+                        }
+                    })?;
+                Ok((raw, fresh, flight2))
+            }
+            Err(StreamOpenError::ChannelRefused(body)) => {
+                Err(mark_not_sent(body.with_machine(peer)))
+            }
+            Err(StreamOpenError::Failed(body)) => Err(mark_not_sent(body.with_machine(peer))),
+        }
+    }
+
+    async fn open_stream_for_routed_machine(
+        &self,
+        machine: &str,
+        route_policy: &ContentRoutePolicy,
+        cancel: CancellationToken,
+    ) -> Result<(crate::content::RawStream, InFlightGuard), StreamOpenError> {
+        let (entry, has_device_key) = {
+            let cfg = self
+                .inner
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (cfg.node(machine).cloned(), cfg.device_key.is_some())
+        };
+        let Some(entry) = entry else {
+            return Err(StreamOpenError::Failed(unknown_machine_error(machine)));
+        };
+
+        if let Some(live) = self.cached_sealed_session(machine, &entry, Some(route_policy)) {
+            let flight = live.acquire_flight();
+            match self.open_stream_on(&live, machine, cancel.clone()).await {
+                Ok((raw, _)) => return Ok((raw, flight)),
+                Err(StreamOpenError::DeadSession(_)) => {
+                    drop(flight);
+                    self.invalidate_if_same(machine, &live.session);
+                }
+                Err(StreamOpenError::ChannelRefused(body))
+                    if is_channel_refused_with_free_permits(&body)
+                        && self.try_claim_channel_refused_reconnect(machine) =>
+                {
+                    drop(flight);
+                    self.invalidate_if_same(machine, &live.session);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        let allow_direct = !matches!(route_policy, ContentRoutePolicy::RelayOnly(_));
+        let allow_relay = !matches!(route_policy, ContentRoutePolicy::DirectOnly);
+        let pinned_relay: Option<&str> = match route_policy {
+            ContentRoutePolicy::RelayOnly(relay) | ContentRoutePolicy::DirectOrRelay(relay) => {
+                Some(relay.as_str())
+            }
+            ContentRoutePolicy::Any | ContentRoutePolicy::DirectOnly => None,
+        };
+
+        // Another session can complete a seal and engage the ratchet while this one reopens, so
+        // the refusal and the final error read it again instead of trusting the snapshot.
+        let entry_sealed = entry.sealed;
+        let sealed_now = || entry_sealed || self.is_node_sealed(machine);
+        let mut direct_err: Option<ErrorBody> = None;
+        if allow_direct {
+            match self.get_or_open(machine, cancel.clone()).await {
+                Ok(live) => {
+                    let flight = live.acquire_flight();
+                    let (raw, _) = self.open_stream_on(&live, machine, cancel.clone()).await?;
+                    self.record_route(machine, MachineRouteStatus::Direct);
+                    return Ok((raw, flight));
+                }
+                Err(err) => {
+                    if !allow_relay
+                        || !is_unsent(&err)
+                        || !matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout)
+                    {
+                        return Err(StreamOpenError::Failed(err));
+                    }
+                    direct_err = Some(err);
+                }
+            }
+        }
+
+        let mut last_relay_err: Option<ErrorBody> = None;
+        // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
+        let mut own_sshd_err: Option<ErrorBody> = None;
+        let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
+        if allow_relay && cfg!(feature = "ssh") && entry.target.is_some() && has_device_key {
+            let relays: Vec<String> = match pinned_relay {
+                Some(relay) => {
+                    let configured = self
+                        .inner
+                        .config
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .node(relay)
+                        .is_some();
+                    if configured && relay != machine {
+                        vec![relay.to_owned()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                None => self.relay_candidates(machine, entry.learned_from.as_deref()),
+            };
+            for relay in relays {
+                match self
+                    .get_or_open_sealed(&relay, machine, &entry, cancel.clone())
+                    .await
+                {
+                    Ok(live) => {
+                        let flight = live.acquire_flight();
+                        match self.open_stream_on(&live, machine, cancel.clone()).await {
+                            Ok((raw, _)) => {
+                                self.record_route(machine, live.route_status());
+                                return Ok((raw, flight));
+                            }
+                            Err(StreamOpenError::DeadSession(body)) => {
+                                drop(flight);
+                                self.invalidate_if_same(machine, &live.session);
+                                last_relay_err = Some(body);
+                            }
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    Err(
+                        SealOpenError::UnsupportedRelay(err)
+                        | SealOpenError::UnsupportedTarget(err),
+                    ) => {
+                        seal_unsupported_err.get_or_insert((relay.clone(), err));
+                    }
+                    Err(SealOpenError::TargetIdentityFailed(err) | SealOpenError::Fatal(err)) => {
+                        return Err(StreamOpenError::Failed(err));
+                    }
+                    Err(SealOpenError::Denied(err)) => {
+                        // The relay's word: it ends only the attempt through this relay.
+                        let err = relay_refusal_for(machine, &relay, err);
+                        if sealed_now() {
+                            seal_unsupported_err.get_or_insert((relay.clone(), err));
+                        } else {
+                            last_relay_err = Some(err);
+                        }
+                    }
+                    Err(SealOpenError::OwnSshdUnreachable(err)) => {
+                        own_sshd_err.get_or_insert(err);
+                    }
+                    Err(
+                        SealOpenError::Unreachable(err)
+                        | SealOpenError::UnknownMachine(err)
+                        | SealOpenError::RelayAuthFailed(err)
+                        | SealOpenError::TargetAuthUnsynced(err),
+                    ) => {
+                        last_relay_err = Some(err);
+                    }
+                    Err(SealOpenError::NotApplicable) => {}
+                }
+            }
+        }
+
+        if sealed_now() {
+            if let Some((relay, unsupported_err)) = seal_unsupported_err {
+                return Err(StreamOpenError::Failed(seal_required_error(
+                    machine,
+                    &relay,
+                    unsupported_err,
+                    direct_err.as_ref(),
+                )));
+            }
+            if let Some(err) = own_sshd_err.take() {
+                return Err(StreamOpenError::Failed(err));
+            }
+        }
+        Err(StreamOpenError::Failed(
+            direct_err
+                .or(last_relay_err)
+                .or(own_sshd_err)
+                .unwrap_or_else(|| {
+                    ErrorBody::new(
+                        ErrorCode::Unreachable,
+                        format!("Could not reopen content stream to {machine}."),
+                    )
+                    .with_machine(machine)
+                }),
+        ))
+    }
+
+    /// Whether `machine`'s ratchet engaged after a router read its entry unsealed
+    /// (`entry_sealed` false): a plan that let unsealed relays in no longer holds, so the router
+    /// ends the pass with a [`RelayGate`] refusal and its caller plans once more.
+    fn ratchet_engaged_since(&self, machine: &str, entry_sealed: bool) -> bool {
+        !entry_sealed && self.is_node_sealed(machine)
+    }
+
+    fn is_node_sealed(&self, machine: &str) -> bool {
+        self.inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .node(machine)
+            .is_some_and(|n| n.sealed)
+    }
+
+    /// Checks the shape of what `node` answered for a call sent with `on` reaching `reach`.
+    ///
+    /// - No `on`, or one machine: the answer stands as it is.
+    /// - A list of several: the answer must be a fan-out, and is cut down to exactly the machines
+    ///   sent (see [`Link::keep_sent_machines`]); any other shape gets an error entry for every
+    ///   machine.
+    /// - `all`: only the node knows which machines that covers, so the answer must be a fan-out.
+    ///
+    /// Whether the call could be sent at all was settled before its first byte by the
+    /// [`RelayGate`]; an answer to a call that was sent is the answer of the route it went
+    /// through, whatever happened to a ratchet since.
+    fn check_fan_out_shape(
+        &self,
+        node: &str,
+        reach: Option<&Reach>,
+        result: Result<Value, ErrorBody>,
+    ) -> Result<Value, ErrorBody> {
+        let Ok(value) = result else {
+            return result;
+        };
+        match reach {
+            None | Some(Reach::One(_)) => Ok(value),
+            Some(Reach::Listed(sent)) => {
+                let results = match serde_json::from_value::<FanOut>(value) {
+                    Ok(fan_out) => self.keep_sent_machines(node, sent, fan_out),
+                    Err(_) => sent
+                        .iter()
+                        .map(|machine| {
+                            let err = not_a_fan_out_error(node).with_machine(machine);
+                            (machine.clone(), MachineOutcome::Error(err))
+                        })
+                        .collect(),
+                };
+                fan_out_value(results)
+            }
+            Some(Reach::All) => match serde_json::from_value::<FanOut>(value) {
+                Ok(fan_out) => fan_out_value(
+                    fan_out
+                        .results
+                        .into_iter()
+                        .map(|(machine, outcome)| (machine, peer_outcome(outcome)))
+                        .collect(),
+                ),
+                Err(_) => Err(not_a_fan_out_error(node).with_machine(node)),
+            },
+        }
+    }
+
+    /// Cuts `node`'s fan-out answer down to exactly the machines in `sent`.
+    ///
+    /// A relay answers for the machines it was asked about and for nothing else: a result for any
+    /// other machine is dropped. A machine in `sent` that the answer leaves out gets an error
+    /// entry, so the caller sees every machine it asked about exactly once.
+    fn keep_sent_machines(
+        &self,
+        node: &str,
+        sent: &[String],
+        fan_out: FanOut,
+    ) -> BTreeMap<String, MachineOutcome> {
+        let mut answers = fan_out.results;
+        sent.iter()
+            .map(|machine| {
+                let outcome = match answers.remove(machine) {
+                    Some(outcome) => peer_outcome(outcome),
+                    None => MachineOutcome::Error(
+                        ErrorBody::new(
+                            ErrorCode::Internal,
+                            format!("{node} answered the fan-out without a result for {machine}."),
+                        )
+                        .with_hint(format!("Call {machine} on its own to see how it is doing."))
+                        .with_machine(machine)
+                        .with_details(json!({ "reason": "missing_from_fan_out", "via": node })),
+                    ),
+                };
+                (machine.clone(), outcome)
+            })
+            .collect()
+    }
+}
+
+/// One machine's entry in a peer's fan-out answer, as this device passes it on: an error loses what
+/// only this device may say (see [`crate::strip_remote_sent`]), whichever way the fan-out was
+/// asked for, so no entry can claim it was never sent or was refused here.
+fn peer_outcome(outcome: MachineOutcome) -> MachineOutcome {
+    match outcome {
+        MachineOutcome::Error(err) => MachineOutcome::Error(crate::strip_remote_sent(err)),
+        ok => ok,
+    }
+}
+
+enum StreamOpenOrHandshakeError {
+    DeadSession,
+    Error(ErrorBody),
+}
+
+enum StreamReopenMode {
+    DirectPeer(String),
+    RoutedMachine {
+        machine: String,
+        route_policy: ContentRoutePolicy,
+    },
+    /// Stream initially opened over a legacy unsealed relay before `machine` had ratcheted.
+    /// Once `machine` becomes `sealed == true`, reopens transparently switch to `RoutedMachine`
+    /// (direct or sealed tunnel) instead of sending unsealed windows through `relay`.
+    RelayedOrSealed {
+        relay: String,
+        machine: String,
+        route_policy: ContentRoutePolicy,
+    },
 }
 
 fn is_channel_refused_with_free_permits(body: &ErrorBody) -> bool {
@@ -3553,16 +5575,34 @@ fn is_channel_refused_with_free_permits(body: &ErrorBody) -> bool {
 
 /// Session-backed [`crate::content::StreamOpener`] used by [`ContentStream`] when reopening a
 /// parked or idle-closed channel, transparently acquiring the current (or freshly reconnected)
-/// session for `peer` (either the direct target machine or the relay carrying it).
+/// session for `peer` (either the direct/sealed target machine or the legacy relay carrying it).
 struct LinkStreamOpener {
     link: Link,
-    peer: String,
+    mode: StreamReopenMode,
     window_policy: Option<crate::content::WindowPolicy>,
+    /// Set once a [`StreamReopenMode::RelayedOrSealed`] stream has moved to its machine's own
+    /// route. From then on its windows ask the machine directly, so every later reopen must go
+    /// to that machine too, even if it has meanwhile been forgotten and is no longer ratcheted:
+    /// reopening on the relay would send a direct read there and return the relay's own file.
+    moved_to_machine: AtomicBool,
 }
 
 impl crate::content::StreamOpener for LinkStreamOpener {
     fn window_policy(&self) -> Option<crate::content::WindowPolicy> {
         self.window_policy
+    }
+
+    /// `true` once a stream opened through an unsealed relay must leave it: the machine's ratchet
+    /// has engaged, or the stream has already moved to the machine's own route. Its next window
+    /// is then asked over that route.
+    fn should_upgrade_from_relay(&self) -> bool {
+        match &self.mode {
+            StreamReopenMode::RelayedOrSealed { relay, machine, .. } => {
+                self.moved_to_machine.load(Ordering::Acquire)
+                    || (machine != relay && self.link.is_node_sealed(machine))
+            }
+            StreamReopenMode::DirectPeer(_) | StreamReopenMode::RoutedMachine { .. } => false,
+        }
     }
 
     fn open_stream(
@@ -3571,13 +5611,54 @@ impl crate::content::StreamOpener for LinkStreamOpener {
     ) -> Pin<Box<dyn Future<Output = Result<crate::content::RawStream, StreamOpenError>> + Send + '_>>
     {
         Box::pin(async move {
-            let (mut raw, _, _, flight) = self
-                .link
-                .open_stream_with_recovery(&self.peer, cancel)
-                .await?;
+            let (raw, _) = self.open_stream_for_reopen(cancel).await?;
+            Ok(raw)
+        })
+    }
+
+    fn open_stream_for_reopen(
+        &self,
+        cancel: CancellationToken,
+    ) -> crate::content::ReopenedStreamFuture<'_> {
+        Box::pin(async move {
+            let (mut raw, flight, upgraded_to_direct) = match &self.mode {
+                StreamReopenMode::DirectPeer(peer) => {
+                    let (raw, _, _, flight) =
+                        self.link.open_stream_with_recovery(peer, cancel).await?;
+                    (raw, flight, false)
+                }
+                StreamReopenMode::RoutedMachine {
+                    machine,
+                    route_policy,
+                } => {
+                    let (raw, flight) = self
+                        .link
+                        .open_stream_for_routed_machine(machine, route_policy, cancel)
+                        .await?;
+                    (raw, flight, false)
+                }
+                StreamReopenMode::RelayedOrSealed {
+                    relay,
+                    machine,
+                    route_policy,
+                } => {
+                    if self.should_upgrade_from_relay() {
+                        self.moved_to_machine.store(true, Ordering::Release);
+                        let (raw, flight) = self
+                            .link
+                            .open_stream_for_routed_machine(machine, route_policy, cancel)
+                            .await?;
+                        (raw, flight, true)
+                    } else {
+                        let (raw, _, _, flight) =
+                            self.link.open_stream_with_recovery(relay, cancel).await?;
+                        (raw, flight, false)
+                    }
+                }
+            };
             let prev_guard = raw.guard.take();
             raw.guard = Some(Box::new((prev_guard, flight)));
-            Ok(raw)
+            Ok((raw, upgraded_to_direct))
         })
     }
 }
@@ -3647,6 +5728,12 @@ impl Link {
             .await
     }
 
+    /// Calls `tool` on `node` with `on: target` over `node`'s own direct session and checks the
+    /// shape of the answer (see [`Link::check_fan_out_shape`]).
+    ///
+    /// A call with `on` naming a ratcheted machine other than `node` is refused before its first
+    /// byte (see [`Link::send_call`]) and comes back unsent, so the caller can take that
+    /// machine's own route instead.
     async fn call_with_cancel(
         &self,
         node: &str,
@@ -3656,6 +5743,32 @@ impl Link {
         cancel: CancellationToken,
         events: &mut impl FnMut(Value),
     ) -> Result<Value, ErrorBody> {
+        let reach = target.as_ref().map(Reach::of);
+        let result = self
+            .send_call(node, tool, args, target, cancel, events)
+            .await;
+        self.check_fan_out_shape(node, reach.as_ref(), result)
+    }
+
+    /// Sends one call to `node` over its direct session, retrying once on a fresh session when the
+    /// first attempt was provably never written.
+    ///
+    /// This is the only place a call with `on` is built. Such a call goes to `node` on behalf of
+    /// the machines `on` reaches, so both attempts carry the [`RelayGate`] for them: once any of
+    /// them other than `node` has engaged its ratchet, the request is refused before its first
+    /// byte and the refusal comes back unsent, never retried here.
+    async fn send_call(
+        &self,
+        node: &str,
+        tool: &str,
+        args: Value,
+        target: Option<Target>,
+        cancel: CancellationToken,
+        events: &mut impl FnMut(Value),
+    ) -> Result<Value, ErrorBody> {
+        let gate = target
+            .as_ref()
+            .map(|target| self.relay_gate(node, &Reach::of(target)));
         let live = self.get_or_open(node, cancel.clone()).await?;
         let _flight = live.acquire_flight();
 
@@ -3668,7 +5781,13 @@ impl Link {
         };
 
         match self
-            .run_call_with_events(&live.session, params.clone(), cancel.clone(), events)
+            .run_call_with_events(
+                &live.session,
+                params.clone(),
+                cancel.clone(),
+                events,
+                gate.as_ref(),
+            )
             .await
         {
             Ok(value) => Ok(value),
@@ -3678,9 +5797,15 @@ impl Link {
                 let _flight2 = fresh.acquire_flight();
                 let mut retry_params = params;
                 retry_params.as_principal = fresh.config_snapshot.principal.clone();
-                self.run_call_with_events(&fresh.session, retry_params, cancel, events)
-                    .await
-                    .map_err(|err| self.handle_call_error(node, &fresh.session, err))
+                self.run_call_with_events(
+                    &fresh.session,
+                    retry_params,
+                    cancel,
+                    events,
+                    gate.as_ref(),
+                )
+                .await
+                .map_err(|err| self.handle_call_error(node, &fresh.session, err))
             }
             Err(err) => Err(self.handle_call_error(node, &live.session, err)),
         }
@@ -3692,6 +5817,7 @@ impl Link {
         params: CallParams,
         cancel: CancellationToken,
         events: &mut impl FnMut(Value),
+        gate: Option<&RelayGate>,
     ) -> Result<Value, CallError> {
         // An unbounded channel is used deliberately here: `EventSink`'s callback runs synchronously
         // on the session's shared reader task (blocking there would stall every multiplexed call on
@@ -3701,7 +5827,7 @@ impl Link {
         let sink = EventSink::with_events(move |event| {
             let _ = tx.send(event);
         });
-        let call_fut = session.call(params, cancel, sink);
+        let call_fut = session.call(params, cancel, sink, gate);
         tokio::pin!(call_fut);
         let outcome = loop {
             tokio::select! {
@@ -3723,6 +5849,95 @@ impl Link {
         close_idle_inner(&self.inner).await;
     }
 
+    /// Opens content through [`Self::open_content_inner`], and once more on fresh sessions when
+    /// the first attempt failed after a `get` gave up on a deadline this process slept through (an
+    /// app frozen in the background while the `get` waited for its reply). A `get` changes nothing
+    /// on the node, so asking again is safe although the first request was written; any other
+    /// failure is returned as it is.
+    ///
+    /// Only this process can tell it slept: the signal comes from [`crate::suspend::watch`], never
+    /// from an error a peer could have shaped, and the second attempt is not watched, so a read is
+    /// retried at most once.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_content_across_sleep(
+        &self,
+        machine: &str,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        route_policy: ContentRoutePolicy,
+        cancel: CancellationToken,
+        park_pool: Option<Arc<ParkedStreamPool>>,
+    ) -> Result<ContentStream, ErrorBody> {
+        let (first, slept) = crate::suspend::watch(self.open_content_inner(
+            machine,
+            path,
+            offset,
+            length,
+            route_policy.clone(),
+            cancel.clone(),
+            park_pool.clone(),
+        ))
+        .await;
+        match first {
+            Err(_) if slept && !cancel.is_cancelled() => {
+                // Whatever was pooled before the sleep is suspect, not only the session that
+                // carried this request.
+                self.note_resumed();
+                self.open_content_inner(
+                    machine,
+                    path,
+                    offset,
+                    length,
+                    route_policy,
+                    cancel,
+                    park_pool,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    /// Stops handing out the sessions opened before this device was suspended, for example when an
+    /// app returns from the background. The operating system or the network may have dropped
+    /// their connections while nothing ran, and a request on such a connection would wait out its
+    /// whole timeout instead of failing fast, so the next request to each machine opens a fresh
+    /// session. Calls and streams still running on an old session finish on it, and the idle
+    /// reaper closes it once they are done.
+    ///
+    /// A session still being opened when this is called is handed to the request that asked for
+    /// it and then set aside too, since its connection may date from before the suspend.
+    ///
+    /// Does no I/O and starts no task, so it may be called from any thread, including a platform
+    /// lifecycle callback outside the async runtime, and arms no timer while the device is idle.
+    pub fn note_resumed(&self) {
+        // Counted before the pooled sessions are taken: see `install_or_retire`.
+        self.inner.resume_epoch.fetch_add(1, Ordering::SeqCst);
+        let slots: Vec<Arc<NodeSlot>> = self
+            .inner
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for slot in slots {
+            let old = slot
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(old) = old {
+                self.inner
+                    .retired
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(old);
+            }
+        }
+    }
+
     /// Closes every open session cleanly.
     pub async fn close(&self) {
         let slots: Vec<Arc<NodeSlot>> = {
@@ -3741,7 +5956,10 @@ impl Link {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *list)
         };
-        let mut closing = JoinSet::new();
+        // Close sealed sessions before direct/relay sessions so inner SSH sessions can send a
+        // clean disconnect over their live tunnel before the underlying relay session tears down.
+        let mut sealed_closing = JoinSet::new();
+        let mut direct_sessions = Vec::new();
         for slot in slots {
             let live = slot
                 .current
@@ -3749,59 +5967,105 @@ impl Link {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
             if let Some(live) = live {
-                closing.spawn(async move {
-                    live.session.close().await;
-                });
+                if live.via.is_some() {
+                    sealed_closing.spawn(async move {
+                        live.session.close().await;
+                    });
+                } else {
+                    direct_sessions.push(live.session);
+                }
             }
         }
         for live in retired {
-            closing.spawn(async move {
-                live.session.close().await;
+            if live.via.is_some() {
+                sealed_closing.spawn(async move {
+                    live.session.close().await;
+                });
+            } else {
+                direct_sessions.push(live.session);
+            }
+        }
+        while sealed_closing.join_next().await.is_some() {}
+
+        let mut direct_closing = JoinSet::new();
+        for session in direct_sessions {
+            direct_closing.spawn(async move {
+                session.close().await;
             });
         }
-        while closing.join_next().await.is_some() {}
+        while direct_closing.join_next().await.is_some() {}
     }
 
     fn retire_node(&self, node: &str) {
-        let slot = self
+        let slots: Vec<(String, Arc<NodeSlot>)> = self
             .inner
             .slots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(node)
-            .cloned();
-        if let Some(slot) = slot {
-            let old = slot
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let mut to_retire = Vec::new();
+        for (slot_name, slot) in slots {
+            let mut guard = slot
                 .current
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            if let Some(old) = old {
-                self.inner
-                    .retired
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(old);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let should_retire = slot_name == node
+                || guard
+                    .as_ref()
+                    .is_some_and(|live| live.via.as_deref() == Some(node));
+            if should_retire && let Some(old) = guard.take() {
+                to_retire.push(old);
             }
+        }
+        if !to_retire.is_empty() {
+            self.inner
+                .retired
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(to_retire);
         }
     }
 
     async fn evict(&self, node: &str) {
-        let slot = self
-            .inner
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(node);
-        let mut to_close = Vec::new();
-        if let Some(slot) = slot {
+        let (own_slot, other_slots) = {
+            let mut map = self
+                .inner
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let own = map.remove(node);
+            let others: Vec<Arc<NodeSlot>> = map.values().cloned().collect();
+            (own, others)
+        };
+        let mut sealed_to_close = Vec::new();
+        let mut direct_to_close = Vec::new();
+        if let Some(slot) = own_slot {
             let live = slot
                 .current
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
             if let Some(live) = live {
-                to_close.push(live.session);
+                if live.via.is_some() {
+                    sealed_to_close.push(live.session);
+                } else {
+                    direct_to_close.push(live.session);
+                }
+            }
+        }
+        for slot in other_slots {
+            let mut guard = slot
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|live| live.via.as_deref() == Some(node))
+                && let Some(live) = guard.take()
+            {
+                sealed_to_close.push(live.session);
             }
         }
         {
@@ -3812,21 +6076,32 @@ impl Link {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut keep = Vec::new();
             for live in retired.drain(..) {
-                if live.config_snapshot.node == node {
-                    to_close.push(live.session);
+                if live.config_snapshot.node == node || live.via.as_deref() == Some(node) {
+                    if live.via.is_some() {
+                        sealed_to_close.push(live.session);
+                    } else {
+                        direct_to_close.push(live.session);
+                    }
                 } else {
                     keep.push(live);
                 }
             }
             *retired = keep;
         }
-        let mut closing = JoinSet::new();
-        for session in to_close {
-            closing.spawn(async move {
+        let mut closing_sealed = JoinSet::new();
+        for session in sealed_to_close {
+            closing_sealed.spawn(async move {
                 session.close().await;
             });
         }
-        while closing.join_next().await.is_some() {}
+        while closing_sealed.join_next().await.is_some() {}
+        let mut closing_direct = JoinSet::new();
+        for session in direct_to_close {
+            closing_direct.spawn(async move {
+                session.close().await;
+            });
+        }
+        while closing_direct.join_next().await.is_some() {}
     }
 
     fn invalidate_if_same(&self, node: &str, dead: &Arc<Session>) {
@@ -3862,7 +6137,85 @@ impl Link {
                 crate::strip_remote_sent(body)
             }
             CallError::Remote(body) => crate::strip_remote_sent(body),
+            // Made on this device: nothing was written and the session is healthy.
+            CallError::Refused(body) => body,
         }
+    }
+
+    fn cached_sealed_session(
+        &self,
+        node: &str,
+        entry: &NodeLink,
+        policy: Option<&ContentRoutePolicy>,
+    ) -> Option<LiveSession> {
+        let slot = self
+            .inner
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(node)
+            .cloned()?;
+        let guard = slot
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live = guard.as_ref()?;
+        if live.via.is_none()
+            || !live.session.is_alive()
+            || !live.config_snapshot.same_transport(entry)
+        {
+            return None;
+        }
+        if let Some(p) = policy
+            && !live.matches_content_policy(p)
+        {
+            return None;
+        }
+        live.touch();
+        Some(live.clone())
+    }
+
+    async fn tools_on_live(
+        &self,
+        live: &LiveSession,
+        machine: &str,
+        cancel: CancellationToken,
+    ) -> Result<Value, CallError> {
+        let _flight = live.acquire_flight();
+        let result = live.session.tools(None, cancel, None).await?;
+        serde_json::to_value(&result).map_err(|err| {
+            CallError::Remote(
+                ErrorBody::new(
+                    ErrorCode::Internal,
+                    format!("Could not serialize tools result: {err}."),
+                )
+                .with_machine(machine),
+            )
+        })
+    }
+
+    async fn call_on_live(
+        &self,
+        live: &LiveSession,
+        tool: &str,
+        args: Value,
+        cancel: CancellationToken,
+        events: &mut impl FnMut(Value),
+    ) -> Result<Value, CallError> {
+        let _flight = live.acquire_flight();
+        let params = CallParams {
+            tool: tool.to_owned(),
+            args,
+            as_principal: if live.via.is_some() {
+                None
+            } else {
+                live.config_snapshot.principal.clone()
+            },
+            on: None,
+            hops: 0,
+        };
+        self.run_call_with_events(&live.session, params, cancel, events, None)
+            .await
     }
 
     async fn get_or_open(
@@ -3893,6 +6246,7 @@ impl Link {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(live) = guard.as_ref()
+                && live.via.is_none()
                 && live.session.is_alive()
                 && live.config_snapshot.same_transport(&entry)
             {
@@ -3919,13 +6273,22 @@ impl Link {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(live) = guard.as_ref()
+                && live.via.is_none()
                 && live.session.is_alive()
                 && live.config_snapshot.same_transport(&entry)
             {
                 live.touch();
                 return Ok(live.clone());
             }
-            guard.take()
+            // Only discard an existing slot before dialing if it is dead or mismatched; preserve a
+            // live sealed session if a direct dial attempt fails.
+            if guard.as_ref().is_some_and(|live| {
+                !live.session.is_alive() || !live.config_snapshot.same_transport(&entry)
+            }) {
+                guard.take()
+            } else {
+                None
+            }
         };
         if let Some(old) = stale {
             // Do not close the displaced session while callers may still hold an `Arc<Session>`
@@ -3937,6 +6300,10 @@ impl Link {
                 .push(old);
         }
 
+        // Read only now that this request is sure to open a session: a resume counted before
+        // here predates the open and does not concern it, and one counted after is caught by
+        // `install_or_retire`.
+        let open_epoch = self.inner.resume_epoch.load(Ordering::SeqCst);
         let session = (self.inner.opener)(entry.clone(), device_key, cancel)
             .await
             .map_err(|err| mark_not_sent(classify_open_error(node, err)))?;
@@ -3967,15 +6334,400 @@ impl Link {
         let live = LiveSession {
             session: Arc::new(session),
             config_snapshot: entry,
+            via: None,
             last_used: Arc::new(Mutex::new(Instant::now())),
             in_flight: Arc::new(AtomicUsize::new(0)),
             stream_capabilities: Arc::new(Mutex::new(None)),
         };
-        *slot
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(live.clone());
+        self.install_or_retire(&slot, &live, open_epoch);
         Ok(live)
+    }
+
+    #[cfg(not(feature = "ssh"))]
+    async fn get_or_open_sealed(
+        &self,
+        _relay: &str,
+        _machine: &str,
+        _entry: &NodeLink,
+        _cancel: CancellationToken,
+    ) -> Result<LiveSession, SealOpenError> {
+        Err(SealOpenError::NotApplicable)
+    }
+
+    #[cfg(feature = "ssh")]
+    async fn get_or_open_sealed(
+        &self,
+        relay: &str,
+        machine: &str,
+        entry: &NodeLink,
+        cancel: CancellationToken,
+    ) -> Result<LiveSession, SealOpenError> {
+        let Some(target) = entry.target.as_ref() else {
+            return Err(SealOpenError::NotApplicable);
+        };
+        let key_pem = {
+            let cfg = self
+                .inner
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cfg.device_key.clone()
+        };
+        let Some(key_pem) = key_pem else {
+            return Err(SealOpenError::NotApplicable);
+        };
+
+        let slot = self.slot(machine);
+        let _open_guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(SealOpenError::Fatal(
+                    ErrorBody::new(
+                        ErrorCode::Cancelled,
+                        format!("Connecting to {machine} via {relay} was cancelled."),
+                    )
+                    .with_machine(machine),
+                ));
+            }
+            guard = slot.open_lock.lock() => guard,
+        };
+
+        // Another concurrent caller may have already established a live sealed session via this
+        // relay while we waited for `slot.open_lock`; reuse it so only one tunnel is opened.
+        {
+            let guard = slot
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(live) = guard.as_ref()
+                && live.session.is_alive()
+                && live.config_snapshot.same_transport(entry)
+                && live.via.as_deref() == Some(relay)
+            {
+                live.touch();
+                return Ok(live.clone());
+            }
+        }
+
+        // Read only now that this request is sure to open a sealed session, as in `get_or_open`: a
+        // resume counted after here may predate the session's connection, which
+        // `install_or_retire` then sets aside.
+        let open_epoch = self.inner.resume_epoch.load(Ordering::SeqCst);
+        let (tunnel_io, tunnel_guard) = self.open_tunnel_io(relay, machine, cancel.clone()).await?;
+        let device_key = crate::key::DeviceKey::from_openssh(&key_pem)
+            .map_err(|err| SealOpenError::Fatal(mark_not_sent(err.with_machine(machine))))?;
+
+        let retry_link = self.clone();
+        let retry_relay = relay.to_owned();
+        let retry_machine = machine.to_owned();
+        let retry_open = move |retry_cancel: CancellationToken| async move {
+            retry_link
+                .open_tunnel_io(&retry_relay, &retry_machine, retry_cancel)
+                .await
+                .map_err(SealOpenError::into_error)
+        };
+
+        let session = match crate::ssh::open_over_stream(
+            machine,
+            target,
+            &device_key,
+            crate::command::Subcommand::Rpc,
+            self.inner.options.ssh_timeouts,
+            tunnel_io,
+            tunnel_guard,
+            retry_open,
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(err) => {
+                let err = mark_not_sent(classify_open_error(machine, err));
+                if is_host_key_mismatch(&err) {
+                    return Err(target_identity_failed(err, relay));
+                }
+                if is_device_removed_or_unknown(&err) {
+                    if entry.origin == NodeOrigin::Learned && !entry.sealed {
+                        return Err(SealOpenError::TargetAuthUnsynced(err));
+                    }
+                    return Err(target_identity_failed(err, relay));
+                }
+                if err.code == ErrorCode::Cancelled && cancel.is_cancelled() {
+                    return Err(SealOpenError::Fatal(err));
+                }
+                // Anything else failed before the session's first request, inside a tunnel the
+                // relay carries, so it ends only the attempt through this relay.
+                return Err(SealOpenError::Unreachable(crate::unsent_via(err, relay)));
+            }
+        };
+
+        let actual = session.info().hello.node.clone();
+        if actual != entry.node {
+            session.close().await;
+            return Err(target_identity_failed(
+                ErrorBody::new(
+                    ErrorCode::Denied,
+                    format!(
+                        "Connected to {actual:?} when expecting {:?}.",
+                        entry.node
+                    ),
+                )
+                .with_hint(
+                    "Check that the endpoint points to the intended machine and has not been redirected.",
+                )
+                .with_machine(&entry.node)
+                .with_details(json!({
+                    "reason": crate::REASON_NODE_MISMATCH,
+                    "expected": entry.node,
+                    "actual": actual,
+                })),
+                relay,
+            ));
+        }
+
+        self.mark_node_sealed(machine);
+        let mut sealed_snapshot = entry.clone();
+        sealed_snapshot.sealed = true;
+        let live = LiveSession {
+            session: Arc::new(session),
+            config_snapshot: sealed_snapshot,
+            via: Some(relay.to_owned()),
+            last_used: Arc::new(Mutex::new(Instant::now())),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            stream_capabilities: Arc::new(Mutex::new(None)),
+        };
+        self.install_or_retire(&slot, &live, open_epoch);
+        Ok(live)
+    }
+
+    #[cfg(feature = "ssh")]
+    async fn open_tunnel_io(
+        &self,
+        relay: &str,
+        machine: &str,
+        cancel: CancellationToken,
+    ) -> Result<(TunnelIo, Box<dyn Send + Sync>), SealOpenError> {
+        use tokio::io::AsyncWriteExt;
+
+        const TUNNEL_HANDSHAKE_BUF_BYTES: usize = 64 * 1024;
+        const MAX_TUNNEL_READY_LINE: usize = 1024 * 1024;
+        const MAX_TUNNEL_BUSY_LINES: usize = 32;
+
+        if self.stream_supports(relay, CAP_STREAM_RELAY_TUNNEL) == Some(false) {
+            return Err(SealOpenError::UnsupportedRelay(relay_tunnel_too_old_error(
+                relay, machine,
+            )));
+        }
+
+        let (mut raw, relay_live, relay_flight) =
+            match self.open_tunnel_stream_on_peer(relay, cancel.clone()).await {
+                Ok(opened) => opened,
+                Err(err) => {
+                    return Err(relay_failure_before_tunnel_request(
+                        relay,
+                        machine,
+                        err,
+                        cancel.is_cancelled(),
+                    ));
+                }
+            };
+        let prev_guard = raw.guard.take();
+        raw.guard = Some(Box::new((prev_guard, relay_flight)));
+
+        let timeout = self.inner.options.ssh_timeouts.handshake;
+        let mut greeted = match greet_raw_stream(
+            raw,
+            relay,
+            TUNNEL_HANDSHAKE_BUF_BYTES,
+            timeout,
+            &cancel,
+        )
+        .await
+        {
+            Ok(greeted) => greeted,
+            Err(err) => {
+                return Err(relay_failure_before_tunnel_request(
+                    relay,
+                    machine,
+                    err,
+                    cancel.is_cancelled(),
+                ));
+            }
+        };
+        relay_live.record_stream_capabilities(greeted.capabilities.clone());
+        if !greeted
+            .capabilities
+            .iter()
+            .any(|c| c == CAP_STREAM_RELAY_TUNNEL)
+        {
+            greeted.cancel.cancel();
+            return Err(SealOpenError::UnsupportedRelay(relay_tunnel_too_old_error(
+                relay, machine,
+            )));
+        }
+
+        let mut envelope = json!({
+            "protocol": 1u32,
+            "op": "relay",
+            "on": machine,
+            "request": {
+                "protocol": 1u32,
+                "op": "tunnel",
+            },
+        });
+        if let Some(principal) = relay_live.config_snapshot.principal.as_deref() {
+            envelope["as"] = json!(principal);
+        }
+        let mut header_bytes = envelope.to_string().into_bytes();
+        header_bytes.push(b'\n');
+
+        let ready_fut = async {
+            greeted
+                .writer
+                .write_all(&header_bytes)
+                .await
+                .map_err(|err| {
+                    SealOpenError::Unreachable(crate::unsent_via(
+                        ErrorBody::new(
+                            ErrorCode::Unreachable,
+                            format!("Could not send tunnel request to {relay}: {err}."),
+                        )
+                        .with_machine(relay),
+                        relay,
+                    ))
+                })?;
+            greeted.writer.flush().await.map_err(|err| {
+                SealOpenError::Unreachable(crate::unsent_via(
+                    ErrorBody::new(
+                        ErrorCode::Unreachable,
+                        format!("Could not flush tunnel request to {relay}: {err}."),
+                    )
+                    .with_machine(relay),
+                    relay,
+                ))
+            })?;
+
+            let mut line = Vec::new();
+            let mut busy_count = 0usize;
+            loop {
+                line.clear();
+                let n = read_bounded_line(&mut greeted.reader, &mut line, MAX_TUNNEL_READY_LINE)
+                    .await
+                    .map_err(|err| {
+                        SealOpenError::Unreachable(crate::unsent_via(
+                            ErrorBody::new(
+                                ErrorCode::Unreachable,
+                                format!("Reading tunnel reply from {relay} failed: {err}."),
+                            )
+                            .with_machine(relay),
+                            relay,
+                        ))
+                    })?;
+                if n == 0 {
+                    let mut err = ErrorBody::new(
+                        ErrorCode::Unreachable,
+                        format!("The tunnel stream to {machine} via {relay} closed before ready."),
+                    )
+                    .with_machine(machine);
+                    if let Some(tail) = &greeted.stderr {
+                        let text = tail.text();
+                        if !text.is_empty() {
+                            err = err.with_hint(format!("Remote stderr: {text}"));
+                        }
+                    }
+                    return Err(SealOpenError::Unreachable(crate::unsent_via(err, relay)));
+                }
+                let Value::Object(fields) =
+                    serde_json::from_slice::<Value>(&line).map_err(|_| {
+                        SealOpenError::Unreachable(crate::unsent_via(
+                            ErrorBody::new(
+                                ErrorCode::Failed,
+                                format!("{relay} answered tunnel request with non-JSON output."),
+                            )
+                            .with_machine(relay),
+                            relay,
+                        ))
+                    })?
+                else {
+                    return Err(SealOpenError::Unreachable(crate::unsent_via(
+                        ErrorBody::new(
+                            ErrorCode::Failed,
+                            format!("{relay} answered tunnel request with a non-object JSON line."),
+                        )
+                        .with_machine(relay),
+                        relay,
+                    )));
+                };
+                if fields.len() == 1 && fields.get("busy") == Some(&Value::Bool(true)) {
+                    busy_count += 1;
+                    if busy_count > MAX_TUNNEL_BUSY_LINES {
+                        return Err(SealOpenError::Unreachable(crate::unsent_via(
+                            ErrorBody::new(
+                                ErrorCode::Timeout,
+                                format!(
+                                    "{relay} stayed busy while opening a sealed tunnel to {machine}."
+                                ),
+                            )
+                            .with_machine(relay), relay
+                        )));
+                    }
+                    continue;
+                }
+                if let Some(err_val) = fields.get("error") {
+                    let claim = crate::decode_remote_error(err_val, machine);
+                    return Err(relay_tunnel_reply_failure(relay, machine, &claim));
+                }
+                if fields.get("tunnel") == Some(&Value::Bool(true)) {
+                    return Ok(());
+                }
+                return Err(SealOpenError::Unreachable(crate::unsent_via(
+                    ErrorBody::new(
+                        ErrorCode::Failed,
+                        format!("{relay} answered tunnel request with an unexpected reply."),
+                    )
+                    .with_machine(relay),
+                    relay,
+                )));
+            }
+        };
+
+        let ready_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(SealOpenError::Fatal(
+                ErrorBody::new(
+                    ErrorCode::Cancelled,
+                    format!("Opening sealed tunnel to {machine} via {relay} was cancelled."),
+                )
+                .with_machine(machine),
+            )),
+            res = tokio::time::timeout(timeout, ready_fut) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(SealOpenError::Unreachable(crate::unsent_via(
+                    ErrorBody::new(
+                        ErrorCode::Timeout,
+                        format!(
+                            "Timed out waiting for {relay} to open a sealed tunnel to {machine} after {}s.",
+                            timeout.as_secs_f64()
+                        ),
+                    )
+                    .with_machine(relay), relay
+                ))),
+            },
+        };
+
+        if let Err(err) = ready_res {
+            greeted.cancel.cancel();
+            return Err(err);
+        }
+
+        let tunnel_io = TunnelIo {
+            reader: greeted.reader,
+            writer: greeted.writer,
+            diagnostics: greeted.stderr,
+        };
+        let tunnel_guard: Box<dyn Send + Sync> =
+            Box::new((greeted.guard, TunnelCancelGuard(greeted.cancel)));
+        Ok((tunnel_io, tunnel_guard))
     }
 
     fn slot(&self, node: &str) -> Arc<NodeSlot> {
@@ -3990,6 +6742,39 @@ impl Link {
                 current: Mutex::new(None),
             })
         }))
+    }
+
+    /// Pools `live`, just opened for `slot`, for later requests, unless the device was resumed
+    /// ([`Link::note_resumed`]) since its open began at `open_epoch`: its connection may then
+    /// date from before the suspend, so it is set aside instead. The request that opened it uses
+    /// it either way.
+    ///
+    /// The count is read and the session stored under `slot.current`'s lock, which
+    /// `note_resumed` takes only after counting. If this takes the lock first, the session is
+    /// pooled and `note_resumed` then sets it aside. If `note_resumed` takes it first, the lock's
+    /// release there and acquire here make its count happen before this read, which therefore
+    /// sees it. Rust's memory model guarantees that on ARM64 as on x86, however the CPU orders
+    /// plain stores; `SeqCst` on both sides is more than the lock needs, so the argument never
+    /// rests on the weakest ordering that happens to work.
+    fn install_or_retire(&self, slot: &NodeSlot, live: &LiveSession, open_epoch: u64) {
+        let set_aside = {
+            let mut current = slot
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.inner.resume_epoch.load(Ordering::SeqCst) == open_epoch {
+                current.replace(live.clone())
+            } else {
+                Some(live.clone())
+            }
+        };
+        if let Some(old) = set_aside {
+            self.inner
+                .retired
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(old);
+        }
     }
 
     fn ensure_reaper(&self) {
@@ -4058,9 +6843,13 @@ async fn close_idle_inner(inner: &LinkInner) {
         }
         *retired = keep;
     }
+    let mut closing = JoinSet::new();
     for session in to_close {
-        session.close().await;
+        closing.spawn(async move {
+            session.close().await;
+        });
     }
+    while closing.join_next().await.is_some() {}
 }
 
 async fn default_open_session(
@@ -4188,6 +6977,22 @@ fn is_unsent(err: &ErrorBody) -> bool {
         == Some(false)
 }
 
+/// Whether `err` is `relay`'s own failure from before anything for the target machine was
+/// written to it: marked unsent with `relay` in `details.relay`, which only this device sets
+/// (`crate::unsent_via`), since a remote error's `sent` is dropped on arrival. Only such a failure
+/// moves routing on to the next relay. Anything that comes back after the write, whatever it
+/// claims (a target tool's own `unknown_machine`, say), ends the call where it went, so a tool
+/// never runs twice.
+fn failed_before_write_through(err: &ErrorBody, relay: &str) -> bool {
+    is_unsent(err)
+        && err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("relay"))
+            .and_then(Value::as_str)
+            == Some(relay)
+}
+
 fn is_unsent_connect_error(err: &ErrorBody) -> bool {
     is_unsent(err) && matches!(err.code, ErrorCode::Unreachable | ErrorCode::Timeout)
 }
@@ -4238,6 +7043,362 @@ fn attach_direct_error(mut err: ErrorBody, direct: Option<&ErrorBody>) -> ErrorB
         err.details = Some(details);
     }
     err
+}
+
+/// `details.reason` of a relay's `busy` reply when the pairing already holds its tunnels there.
+#[cfg(feature = "ssh")]
+const REASON_TUNNEL_LIMIT: &str = "tunnel_limit";
+
+/// The target answered through the sealed tunnel `relay` carried, but not as the machine pinned
+/// here: its host key did not match, it refused this device's key, or it named itself as another
+/// machine. Unlike a relay's own failure, this ends routing: the tunnel may lead to an impostor,
+/// and trying the next relay would only offer it another chance (the exception to the relay's-word
+/// rule in `docs/legion/security.md`). Nothing was sent, and `details.relay` names the path that
+/// led there.
+#[cfg(feature = "ssh")]
+fn target_identity_failed(err: ErrorBody, relay: &str) -> SealOpenError {
+    SealOpenError::TargetIdentityFailed(crate::unsent_via(err, relay))
+}
+
+/// Sorts a relay's error reply to a tunnel request for `machine`.
+///
+/// The reply is the relay's word, and nothing for `machine` has been sent through it yet, so it
+/// ends only the attempt through `relay` (the relay's-word rule in `docs/legion/security.md`):
+/// whatever it says, routing goes on to the next relay. Its code and `details.reason` only pick one
+/// of a fixed set of errors written here, which name `machine`, carry `relay` in `details.relay`
+/// and are marked unsent. Nothing else of the reply (message, hint, machine, details) is kept, and
+/// none of these errors can stop routing.
+#[cfg(feature = "ssh")]
+fn relay_tunnel_reply_failure(relay: &str, machine: &str, claim: &ErrorBody) -> SealOpenError {
+    let reason = claim
+        .details
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str);
+    let ours = |code: ErrorCode, message: String, hint: String, reason: Option<&str>| {
+        let mut details = json!({ "target": machine });
+        if let Some(reason) = reason {
+            details["reason"] = json!(reason);
+        }
+        crate::unsent_via(
+            ErrorBody::new(code, message)
+                .with_hint(hint)
+                .with_machine(machine)
+                .with_details(details),
+            relay,
+        )
+    };
+    let elsewhere = format!("Try again, or reach {machine} directly or through another relay.");
+    match claim.code {
+        ErrorCode::Unsupported if reason == Some(crate::REASON_RELAY_TOO_OLD) => {
+            SealOpenError::UnsupportedRelay(relay_tunnel_too_old_error(relay, machine))
+        }
+        ErrorCode::Unsupported => SealOpenError::UnsupportedTarget(ours(
+            ErrorCode::Unsupported,
+            format!("{relay} says {machine} cannot take a sealed tunnel."),
+            format!("Check that {machine} runs a current legion build, or reach it directly."),
+            Some(crate::REASON_TARGET_TOO_OLD),
+        )),
+        ErrorCode::NotFound if reason == Some(crate::REASON_UNKNOWN_MACHINE) => {
+            SealOpenError::UnknownMachine(ours(
+                ErrorCode::NotFound,
+                format!("{relay} does not know a machine called {machine}."),
+                elsewhere,
+                Some(crate::REASON_UNKNOWN_MACHINE),
+            ))
+        }
+        ErrorCode::Unreachable | ErrorCode::Timeout
+            if reason == Some(crate::REASON_OWN_SSHD_UNREACHABLE) =>
+        {
+            SealOpenError::OwnSshdUnreachable(ours(
+                ErrorCode::Unreachable,
+                format!("{relay} says {machine} could not reach its own SSH server."),
+                format!("Check that sshd is running on {machine}, or reach it directly."),
+                Some(crate::REASON_OWN_SSHD_UNREACHABLE),
+            ))
+        }
+        ErrorCode::Unreachable | ErrorCode::Timeout => SealOpenError::Unreachable(ours(
+            claim.code,
+            format!("{relay} could not reach {machine} to open a sealed tunnel."),
+            elsewhere,
+            None,
+        )),
+        ErrorCode::Denied => SealOpenError::Denied(ours(
+            ErrorCode::Denied,
+            format!("{relay} refused to open a sealed tunnel to {machine}."),
+            elsewhere,
+            None,
+        )),
+        ErrorCode::Busy => SealOpenError::Unreachable(ours(
+            ErrorCode::Busy,
+            format!("{relay} was too busy to open a sealed tunnel to {machine}."),
+            format!("Wait for another tunnel through {relay} to close, or try another relay."),
+            (reason == Some(REASON_TUNNEL_LIMIT)).then_some(REASON_TUNNEL_LIMIT),
+        )),
+        // Any other code, including `cancelled`: only a cancel made on this device stops routing.
+        _ => SealOpenError::Unreachable(ours(
+            ErrorCode::Failed,
+            format!("{relay} could not open a sealed tunnel to {machine}."),
+            elsewhere,
+            None,
+        )),
+    }
+}
+
+/// Sorts a relay's failure to open or greet a channel for a sealed tunnel to `machine`, before the
+/// tunnel request was written to it.
+///
+/// Nothing for the target machine has reached the relay yet, so its failure is the relay's word
+/// and ends only the attempt through it (the relay's-word rule in `docs/legion/security.md`): a
+/// refusal or an `unsupported` becomes an error written here for `machine`, and anything else an
+/// unsent failure of this relay with `details.relay` set. Only a cancel made on this device
+/// (`cancelled`) stops routing. Our own standing with the relay (a removed device key, a changed
+/// host key) stays named after the relay.
+#[cfg(feature = "ssh")]
+fn relay_failure_before_tunnel_request(
+    relay: &str,
+    machine: &str,
+    err: ErrorBody,
+    cancelled: bool,
+) -> SealOpenError {
+    let reason = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str);
+    match err.code {
+        ErrorCode::Cancelled if cancelled => SealOpenError::Fatal(err),
+        ErrorCode::Unsupported => {
+            SealOpenError::UnsupportedRelay(relay_tunnel_too_old_error(relay, machine))
+        }
+        _ if is_device_removed_or_unknown(&err) => SealOpenError::RelayAuthFailed(err),
+        ErrorCode::Denied if reason != Some(crate::REASON_HOST_KEY_MISMATCH) => {
+            SealOpenError::Denied(crate::unsent_via(
+                ErrorBody::new(
+                    ErrorCode::Denied,
+                    format!("{relay} refused to open a sealed tunnel to {machine}."),
+                )
+                .with_hint(format!(
+                    "Try again, or reach {machine} directly or through another relay."
+                ))
+                .with_machine(machine)
+                .with_details(json!({ "target": machine })),
+                relay,
+            ))
+        }
+        _ => SealOpenError::Unreachable(crate::unsent_via(err, relay)),
+    }
+}
+
+#[cfg_attr(not(feature = "ssh"), allow(dead_code))]
+enum SealOpenError {
+    NotApplicable,
+    UnsupportedRelay(ErrorBody),
+    UnsupportedTarget(ErrorBody),
+    OwnSshdUnreachable(ErrorBody),
+    TargetAuthUnsynced(ErrorBody),
+    TargetIdentityFailed(ErrorBody),
+    RelayAuthFailed(ErrorBody),
+    UnknownMachine(ErrorBody),
+    Denied(ErrorBody),
+    Unreachable(ErrorBody),
+    Fatal(ErrorBody),
+}
+
+#[cfg(feature = "ssh")]
+impl SealOpenError {
+    fn into_error(self) -> ErrorBody {
+        match self {
+            SealOpenError::NotApplicable => ErrorBody::new(
+                ErrorCode::Unsupported,
+                "Sealed sessions require an SSH target and device key.",
+            ),
+            SealOpenError::UnsupportedRelay(err)
+            | SealOpenError::UnsupportedTarget(err)
+            | SealOpenError::OwnSshdUnreachable(err)
+            | SealOpenError::TargetAuthUnsynced(err)
+            | SealOpenError::TargetIdentityFailed(err)
+            | SealOpenError::RelayAuthFailed(err)
+            | SealOpenError::UnknownMachine(err)
+            | SealOpenError::Denied(err)
+            | SealOpenError::Unreachable(err)
+            | SealOpenError::Fatal(err) => err,
+        }
+    }
+}
+
+#[cfg(feature = "ssh")]
+struct TunnelCancelGuard(CancellationToken);
+
+#[cfg(feature = "ssh")]
+impl Drop for TunnelCancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Bidirectional async byte stream adapter over an already-greeted `legion stream` tunnel,
+/// keeping the `BufReader` intact so any SSH banner bytes buffered right after `{"tunnel":true}\n`
+/// are handed to `russh` without loss.
+#[cfg(feature = "ssh")]
+struct TunnelIo {
+    reader: tokio::io::BufReader<BoxStreamRead>,
+    writer: BoxStreamWrite,
+    diagnostics: Option<Arc<crate::stderr::StderrTail>>,
+}
+
+#[cfg(feature = "ssh")]
+impl crate::ssh::TunnelTransport for TunnelIo {
+    fn diagnostics(&self) -> Option<Arc<crate::stderr::StderrTail>> {
+        self.diagnostics.clone()
+    }
+}
+
+#[cfg(feature = "ssh")]
+impl tokio::io::AsyncRead for TunnelIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "ssh")]
+impl tokio::io::AsyncWrite for TunnelIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
+
+#[cfg(feature = "ssh")]
+fn is_host_key_mismatch(err: &ErrorBody) -> bool {
+    err.code == ErrorCode::Denied
+        && err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str)
+            == Some(crate::REASON_HOST_KEY_MISMATCH)
+}
+
+#[cfg(feature = "ssh")]
+fn relay_tunnel_too_old_error(relay: &str, target: &str) -> ErrorBody {
+    mark_not_sent(
+        ErrorBody::new(
+            ErrorCode::Unsupported,
+            format!("{relay} needs an update before it can relay sealed sessions to {target}."),
+        )
+        .with_hint(format!(
+            "Update legion on {relay} so it advertises `{CAP_STREAM_RELAY_TUNNEL}`."
+        ))
+        .with_machine(relay)
+        .with_details(json!({
+            "reason": crate::REASON_RELAY_TOO_OLD,
+            "relay": relay,
+            "target": target,
+        })),
+    )
+}
+
+/// The refusal for a ratcheted `target` that no relay could reach sealed, so it is not reached
+/// through an unsealed relay either. Nothing was sent to it. It carries a local tag, so the app
+/// can tell it from a peer's error ([`crate::relay_gate::is_local_seal_refusal`]). `relay` is the first relay that could
+/// not seal and `cause` its refusal, which only picks the wording and `details.cause` from a fixed
+/// set (`relay_too_old`, `target_too_old`, otherwise `unsupported`): a relay's own words never
+/// reach the error. It names `target`, never the relay or whatever machine the relay's error
+/// claims, and carries `relay` in `details.relay`.
+fn seal_required_error(
+    target: &str,
+    relay: &str,
+    cause: ErrorBody,
+    direct_err: Option<&ErrorBody>,
+) -> ErrorBody {
+    let cause_reason = match cause
+        .details
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str)
+    {
+        Some(crate::REASON_RELAY_TOO_OLD) => crate::REASON_RELAY_TOO_OLD,
+        Some(crate::REASON_TARGET_TOO_OLD) => crate::REASON_TARGET_TOO_OLD,
+        _ => "unsupported",
+    };
+
+    let (message, hint) = match cause_reason {
+        crate::REASON_RELAY_TOO_OLD => (
+            format!(
+                "Refused to connect to {target} through unsealed relay {relay}: {target} has already completed a sealed session, and {relay} is too old to seal."
+            ),
+            format!(
+                "Update legion on {relay} so it supports sealed tunnels, or reach {target} directly or through a newer relay."
+            ),
+        ),
+        crate::REASON_TARGET_TOO_OLD => (
+            format!(
+                "Refused to fall back to an unsealed relay for {target}: {target} has already completed a sealed session, but no relay could open a sealed tunnel to it."
+            ),
+            format!(
+                "Check that {target} is running a current legion build with `stream.tunnel` enabled, or connect directly."
+            ),
+        ),
+        _ => (
+            format!(
+                "Refused to fall back to an unsealed relay for {target}: {target} has already completed a sealed session, and no reachable relay can open a sealed tunnel."
+            ),
+            format!(
+                "Update legion on your relay machines (and {target}), or connect to {target} directly."
+            ),
+        ),
+    };
+
+    let err = ErrorBody::new(ErrorCode::Unsupported, message)
+        .with_hint(hint)
+        .with_machine(target)
+        .with_details(json!({
+            "reason": crate::REASON_SEAL_REQUIRED,
+            "cause": cause_reason,
+            "target": target,
+            "relay": relay,
+            crate::DETAIL_SENT: false,
+        }))
+        .with_local_tag(crate::relay_gate::SEAL_REQUIRED_TAG);
+    attach_direct_error(err, direct_err)
+}
+
+/// Why a relay gave a ratcheted `machine` no sealed route: no sealed tunnel could be asked of it
+/// (no pinned host keys or device key here). Only the cause of a `seal_required` error.
+fn no_sealed_route(machine: &str, relay: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Unsupported,
+        format!("No sealed tunnel to {machine} can be asked of {relay} from this device."),
+    )
+}
+
+/// A relay's refusal to open a sealed tunnel to `machine`. It is the relay's word only: it ends
+/// the attempt through `relay`, is reported for `machine` (never for whatever machine the
+/// relay's reply names) and carries the relay in `details.relay`.
+fn relay_refusal_for(machine: &str, relay: &str, err: ErrorBody) -> ErrorBody {
+    crate::unsent_via(err.with_machine(machine), relay)
 }
 
 fn relay_too_old_error(relay: &str, target: &str) -> ErrorBody {
@@ -4645,6 +7806,46 @@ fn classify_open_error(node: &str, mut err: ErrorBody) -> ErrorBody {
     .with_hint("Pair this device again with a fresh invite from `legion pair` on the node.")
     .with_machine(machine)
     .with_details(details)
+}
+
+/// How a fleet-wide call is divided once some of its machines have an engaged sealed ratchet.
+struct SealSplit {
+    /// Ratcheted machines, each called over its own sealed route.
+    sealed: Vec<String>,
+    /// Every other machine, sent together as one fan-out like before.
+    rest: Vec<String>,
+    /// For `on: "all"`, the node that listed the machines; only it may carry the rest.
+    rest_via: Option<String>,
+}
+
+/// The error for a fan-out call that `node` answered with something other than per-machine
+/// results, which only an answer for a single machine may be.
+fn not_a_fan_out_error(node: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Internal,
+        format!("{node} answered the fan-out without per-machine results."),
+    )
+    .with_hint("Name each machine on its own, or update legion on the answering node.")
+    .with_details(json!({ "reason": "not_a_fan_out", "via": node }))
+}
+
+/// Encodes per-machine results in the usual `{"results": {machine: {"ok"|"error": ...}}}` shape.
+fn fan_out_value(results: BTreeMap<String, MachineOutcome>) -> Result<Value, ErrorBody> {
+    serde_json::to_value(FanOut { results }).map_err(|err| {
+        ErrorBody::new(
+            ErrorCode::Internal,
+            format!("Could not encode the merged fan-out: {err}"),
+        )
+    })
+}
+
+/// Names `machine` on `err` unless it already names one.
+fn with_machine_if_missing(err: ErrorBody, machine: &str) -> ErrorBody {
+    if err.machine.is_some() {
+        err
+    } else {
+        err.with_machine(machine)
+    }
 }
 
 fn event_to_value(event: &Event) -> Value {
@@ -6170,6 +9371,543 @@ mod tests {
             }
         });
         (client_r, client_w)
+    }
+
+    fn endpoint_target(seed: u8) -> SshTarget {
+        SshTarget {
+            hosts: vec![format!("192.0.2.{seed}")],
+            port: 22,
+            user: "me".to_owned(),
+            host_keys: vec![test_host_key(seed)],
+        }
+    }
+
+    /// A sealed session completing for `pi` ends what unsealed relays left for it (the unsynced
+    /// backoff and a relayed route), and late reports from calls planned before it leave neither
+    /// behind.
+    #[tokio::test]
+    async fn a_completed_sealed_session_ends_the_unsealed_route_state() {
+        let opener: SessionOpener = Arc::new(|entry, _, _| {
+            Box::pin(async move {
+                Err(
+                    ErrorBody::new(ErrorCode::Unreachable, "Not reachable in this test.")
+                        .with_machine(&entry.node),
+                )
+            })
+        });
+        let mut cfg = LinkConfig::default();
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        cfg.upsert_node(NodeLink::learned("pi", endpoint_target(12), None, "tower"));
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+        let relayed = MachineRouteStatus::Relay {
+            via: "tower".to_owned(),
+        };
+
+        link.record_unsealed_route("pi", relayed.clone());
+        assert_eq!(link.route_status().get("pi"), Some(&relayed));
+        link.mark_unsynced("pi");
+        assert!(matches!(
+            link.route_status().get("pi"),
+            Some(MachineRouteStatus::NotSyncedYet { .. })
+        ));
+
+        link.mark_node_sealed("pi");
+        assert_eq!(
+            link.route_status().get("pi"),
+            Some(&MachineRouteStatus::Direct)
+        );
+
+        link.mark_unsynced("pi");
+        link.record_unsealed_route("pi", relayed);
+        assert_eq!(
+            link.route_status().get("pi"),
+            Some(&MachineRouteStatus::Direct)
+        );
+    }
+
+    /// The cause behind a `seal_required` only picks its wording and `details.cause` from a fixed
+    /// set, whatever it says; the refusal names the target and is this device's own.
+    #[test]
+    fn a_seal_required_cause_comes_from_a_fixed_set() {
+        for (reason, expected) in [
+            (Some("relay_too_old"), "relay_too_old"),
+            (Some("target_too_old"), "target_too_old"),
+            (Some("own_sshd_unreachable"), "unsupported"),
+            (Some("forged words"), "unsupported"),
+            (None, "unsupported"),
+        ] {
+            let mut cause =
+                ErrorBody::new(ErrorCode::Unsupported, "Forged message.").with_machine("laptop");
+            if let Some(reason) = reason {
+                cause = cause.with_details(json!({ "reason": reason }));
+            }
+            let err = seal_required_error("studio", "tower", cause, None);
+            let details = err.details.clone().unwrap_or_default();
+            assert_eq!(details["cause"], json!(expected), "{reason:?}");
+            assert_eq!(details["relay"], json!("tower"), "{reason:?}");
+            assert_eq!(err.machine.as_deref(), Some("studio"), "{reason:?}");
+            assert!(!err.message.contains("Forged"), "{err:?}");
+            assert!(crate::relay_gate::is_local_seal_refusal(&err), "{err:?}");
+        }
+    }
+
+    /// A relay whose `legion stream` greets with the tunnel capabilities and answers every tunnel
+    /// request with `reply` as its error.
+    #[cfg(feature = "ssh")]
+    struct TunnelReplyOpener {
+        reply: Value,
+    }
+
+    #[cfg(feature = "ssh")]
+    impl crate::content::StreamOpener for TunnelReplyOpener {
+        fn open_stream(
+            &self,
+            _cancel: CancellationToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<crate::content::RawStream, StreamOpenError>> + Send + '_,
+            >,
+        > {
+            let reply = self.reply.clone();
+            Box::pin(async move {
+                let (client_read, mut server_write) = tokio::io::duplex(4096);
+                let (server_read, client_write) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let greeting = json!({
+                        "protocol": 1,
+                        "capabilities": [CAP_STREAM_RELAY, CAP_STREAM_RELAY_TUNNEL],
+                    });
+                    let _ = server_write
+                        .write_all(format!("{greeting}\n").as_bytes())
+                        .await;
+                    let mut line = String::new();
+                    let _ = BufReader::new(server_read).read_line(&mut line).await;
+                    let _ = server_write
+                        .write_all(format!("{}\n", json!({ "error": reply })).as_bytes())
+                        .await;
+                });
+                Ok(crate::content::RawStream {
+                    reader: Box::new(client_read),
+                    writer: Box::new(client_write),
+                    stderr: None,
+                    cancel: CancellationToken::new(),
+                    park: None,
+                    guard: None,
+                })
+            })
+        }
+    }
+
+    #[cfg(feature = "ssh")]
+    struct TunnelReplyTransport(Arc<dyn crate::content::StreamOpener>);
+
+    #[cfg(feature = "ssh")]
+    impl crate::session::TransportHandle for TunnelReplyTransport {
+        fn collect_exit_info(
+            &mut self,
+            _wait_limit: Duration,
+        ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>> {
+            Box::pin(async { (Some(0), String::new()) })
+        }
+        fn close(self: Box<Self>, _grace: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async {})
+        }
+        fn stream_opener(&self) -> Option<Arc<dyn crate::content::StreamOpener>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    /// Reopens a content stream to `pi` (learned from `tower`, ratcheted when `sealed`) with no
+    /// direct route: `tower` and then `nas` answer its tunnel request with their `replies`.
+    /// `seal_on_direct` engages `pi`'s ratchet while its direct route is tried.
+    #[cfg(feature = "ssh")]
+    async fn reopen_through(
+        sealed: bool,
+        seal_on_direct: bool,
+        tower: Value,
+        nas: Value,
+    ) -> ErrorBody {
+        let link_cell: Arc<std::sync::OnceLock<Link>> = Arc::new(std::sync::OnceLock::new());
+        let opener_cell = Arc::clone(&link_cell);
+        let replies = Arc::new(BTreeMap::from([("tower", tower), ("nas", nas)]));
+        let opener: SessionOpener = Arc::new(move |entry, _, cancel| {
+            let link_cell = Arc::clone(&opener_cell);
+            let replies = Arc::clone(&replies);
+            Box::pin(async move {
+                if let Some(reply) = replies.get(entry.node.as_str()) {
+                    let (r, w) = spawn_endpoint_responder(
+                        entry.node.clone(),
+                        Arc::new(Mutex::new(Vec::new())),
+                    );
+                    let transport = TunnelReplyTransport(Arc::new(TunnelReplyOpener {
+                        reply: reply.clone(),
+                    }));
+                    return Session::open_transport(
+                        r,
+                        w,
+                        Box::new(transport),
+                        &entry.node,
+                        None,
+                        Duration::from_secs(5),
+                        cancel,
+                    )
+                    .await
+                    .map_err(|e| e.into_error());
+                }
+                if seal_on_direct && let Some(link) = link_cell.get() {
+                    let mut pi = link.config().node("pi").unwrap().clone();
+                    pi.sealed = true;
+                    link.upsert_node(pi);
+                }
+                Err(mark_not_sent(
+                    ErrorBody::new(ErrorCode::Unreachable, "No direct route.").with_machine("pi"),
+                ))
+            })
+        });
+        let key = crate::key::DeviceKey::generate().unwrap();
+        let mut cfg = LinkConfig {
+            device_key: Some(key.to_openssh().unwrap()),
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        cfg.upsert_node(NodeLink::ssh("nas", endpoint_target(11), None));
+        let mut pi = NodeLink::learned("pi", endpoint_target(12), None, "tower");
+        pi.sealed = sealed;
+        cfg.upsert_node(pi);
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+        let _ = link_cell.set(link.clone());
+        let err = match link
+            .open_stream_for_routed_machine(
+                "pi",
+                &ContentRoutePolicy::Any,
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Ok(_) => panic!("no route to pi should open"),
+            Err(StreamOpenError::Failed(err) | StreamOpenError::ChannelRefused(err)) => err,
+            Err(StreamOpenError::DeadSession(err)) => panic!("unexpected dead session: {err:?}"),
+        };
+        link.close().await;
+        err
+    }
+
+    /// A target that does not answer as the machine pinned here, through a relay's sealed tunnel,
+    /// ends routing, and the error says which relay the path went through.
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn a_target_identity_failure_names_the_relay_it_came_through() {
+        let mismatch = ErrorBody::new(ErrorCode::Denied, "Host key changed.")
+            .with_machine("pi")
+            .with_details(json!({ "reason": crate::REASON_HOST_KEY_MISMATCH }));
+        let SealOpenError::TargetIdentityFailed(err) = target_identity_failed(mismatch, "tower")
+        else {
+            panic!("a host key mismatch must end routing");
+        };
+        let details = err.details.unwrap();
+        assert_eq!(details["reason"], json!(crate::REASON_HOST_KEY_MISMATCH));
+        assert_eq!(details["relay"], json!("tower"));
+        assert_eq!(details[crate::DETAIL_SENT], json!(false));
+        assert_eq!(err.machine.as_deref(), Some("pi"));
+    }
+
+    /// The content reopen router weighs its errors the way the other routers do: the ratchet is
+    /// read live, the target's own refusal outranks a later relay's `unreachable`, the direct
+    /// route's failure outranks a relay's, and a `seal_required` carries the direct route's error,
+    /// never a relay's.
+    #[cfg(feature = "ssh")]
+    #[tokio::test]
+    async fn the_content_reopen_router_weighs_errors_like_the_other_routers() {
+        let unreachable = json!({ "code": "unreachable", "message": "Down." });
+        let own_sshd = json!({
+            "code": "unreachable",
+            "message": "Own sshd.",
+            "details": { "reason": crate::REASON_OWN_SSHD_UNREACHABLE },
+        });
+        let too_old = json!({
+            "code": "unsupported",
+            "message": "Old.",
+            "details": { "reason": crate::REASON_RELAY_TOO_OLD },
+        });
+        let denied = json!({ "code": "denied", "message": "No." });
+
+        // A ratcheted target that could not reach its own sshd through `tower` says so, though
+        // `nas` then fails plainly.
+        let err = reopen_through(true, false, own_sshd, unreachable.clone()).await;
+        assert_eq!(err.code, ErrorCode::Unreachable, "{err:?}");
+        assert!(err.message.contains("its own SSH server"), "{err:?}");
+        assert_eq!(
+            err.details.as_ref().unwrap()["relay"],
+            json!("tower"),
+            "{err:?}"
+        );
+
+        // `seal_required` names the relay that could not seal, and the direct route's error.
+        let err = reopen_through(true, false, too_old, unreachable.clone()).await;
+        assert!(crate::relay_gate::is_local_seal_refusal(&err), "{err:?}");
+        let details = err.details.clone().unwrap();
+        assert_eq!(
+            details["cause"],
+            json!(crate::REASON_RELAY_TOO_OLD),
+            "{err:?}"
+        );
+        assert_eq!(details["relay"], json!("tower"), "{err:?}");
+        assert_eq!(
+            details["direct_error"]["message"],
+            json!("No direct route."),
+            "{err:?}"
+        );
+        assert_eq!(
+            details["direct_error"]["details"].get("relay"),
+            None,
+            "{err:?}"
+        );
+
+        // Before the ratchet, the direct route's failure is the answer, as with a call, never a
+        // relay's that came after it.
+        let err = reopen_through(false, false, denied.clone(), unreachable.clone()).await;
+        assert_eq!(err.message, "No direct route.", "{err:?}");
+        assert_eq!(err.details.as_ref().unwrap().get("relay"), None, "{err:?}");
+
+        // The ratchet engages while the reopen runs: a relay's refusal then leaves no route, and
+        // the answer is `seal_required`, not a relay's own failure.
+        let err = reopen_through(false, true, denied, unreachable).await;
+        assert!(crate::relay_gate::is_local_seal_refusal(&err), "{err:?}");
+        assert_eq!(
+            err.details.as_ref().unwrap()["relay"],
+            json!("tower"),
+            "{err:?}"
+        );
+    }
+
+    /// `pi`, learned from `tower` and ratcheted, is dropped when `tower` is forgotten; whether
+    /// `hub` teaches it again or it is configured some other way, it comes back ratcheted.
+    #[tokio::test]
+    async fn forgetting_an_introducer_keeps_its_machines_ratchets() {
+        let pi = endpoint_target(12);
+        let replies = Arc::new(Mutex::new(vec![json!({
+            "results": {
+                "pi": {
+                    "ok": {
+                        "node": "pi",
+                        "hosts": pi.hosts.clone(),
+                        "port": 22,
+                        "user": "me",
+                        "host_keys": pi.host_keys.clone(),
+                    }
+                }
+            }
+        })]));
+        let opener: SessionOpener = Arc::new(move |entry, _, cancel| {
+            let replies = Arc::clone(&replies);
+            Box::pin(async move {
+                let (r, w) = spawn_endpoint_responder(entry.node.clone(), replies);
+                Session::open_io(r, w, &entry.node, None, Duration::from_secs(5), cancel).await
+            })
+        });
+        let mut cfg = LinkConfig {
+            device_key: Some("dummy-key".to_owned()),
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        cfg.upsert_node(NodeLink::ssh("hub", endpoint_target(11), None));
+        let mut learned = NodeLink::learned("pi", pi.clone(), None, "tower");
+        learned.sealed = true;
+        cfg.upsert_node(learned);
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+
+        assert!(link.forget("tower").await);
+        assert!(link.config().node("pi").is_none());
+        assert_eq!(
+            link.config().ratchet_memory,
+            vec![RatchetMemory {
+                node: "pi".to_owned(),
+                host_keys: canonical_host_keys(&pi.host_keys).into_iter().collect(),
+            }]
+        );
+
+        let report = link.learn_from("hub").await.unwrap();
+        assert_eq!(report.added, vec!["pi".to_owned()]);
+        let cfg = link.config();
+        let relearned = cfg.node("pi").unwrap();
+        assert_eq!(relearned.learned_from.as_deref(), Some("hub"));
+        assert!(relearned.sealed, "re-learning must keep the ratchet");
+        assert!(cfg.ratchet_memory.is_empty());
+        link.close().await;
+    }
+
+    #[test]
+    fn the_ratchet_memory_matches_by_name_or_host_key_and_ends_with_the_machine() {
+        let mut cfg = LinkConfig::default();
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        let mut pi = NodeLink::learned("pi", endpoint_target(12), None, "tower");
+        pi.sealed = true;
+        cfg.upsert_node(pi);
+        let unsealed = NodeLink::learned("nas", endpoint_target(13), None, "tower");
+        cfg.upsert_node(unsealed);
+
+        cfg.forget_node("tower");
+        assert_eq!(
+            cfg.ratchet_memory.len(),
+            1,
+            "only ratcheted machines are remembered"
+        );
+
+        // The same keys under another name are the same machine.
+        let mut renamed = NodeLink::learned("berry", endpoint_target(12), None, "hub");
+        renamed.target.as_mut().unwrap().hosts = vec!["192.0.2.99".to_owned()];
+        cfg.upsert_node(renamed);
+        assert!(cfg.node("berry").unwrap().sealed);
+        assert!(cfg.ratchet_memory.is_empty());
+
+        // The same name with other keys is still that machine.
+        cfg.upsert_node(NodeLink::ssh("hub", endpoint_target(11), None));
+        let mut pi = NodeLink::learned("pi", endpoint_target(14), None, "hub");
+        pi.sealed = true;
+        cfg.upsert_node(pi);
+        cfg.forget_node("hub");
+        cfg.upsert_node(NodeLink::learned("pi", endpoint_target(15), None, "tower"));
+        assert!(cfg.node("pi").unwrap().sealed);
+
+        // Forgetting the machine itself forgets its ratchet.
+        cfg.forget_node("pi");
+        assert!(cfg.ratchet_memory.iter().all(|m| m.node != "pi"));
+        cfg.clear_forgotten("pi");
+        cfg.upsert_node(NodeLink::learned("pi", endpoint_target(15), None, "tower"));
+        assert!(!cfg.node("pi").unwrap().sealed);
+    }
+
+    /// `pi`'s key line with `comment` in place of its own, or with none.
+    fn host_key_with_comment(seed: u8, comment: Option<&str>) -> String {
+        let line = test_host_key(seed);
+        let mut parts = line.split_whitespace();
+        let (algo, blob) = (parts.next().unwrap(), parts.next().unwrap());
+        comment.map_or_else(
+            || format!("{algo} {blob}"),
+            |c| format!("{algo} {blob} {c}"),
+        )
+    }
+
+    /// A remembered machine taught again under another name keeps its ratchet though its key
+    /// line comes back with another comment or none: only the algorithm and key say which key
+    /// it is.
+    #[tokio::test]
+    async fn the_ratchet_memory_knows_a_host_key_whatever_its_comment() {
+        let mut pi = endpoint_target(12);
+        pi.host_keys = vec![host_key_with_comment(12, Some("root@pi"))];
+        let taught = host_key_with_comment(12, Some("me@pi"));
+        let replies = Arc::new(Mutex::new(vec![json!({
+            "results": {
+                "berry": {
+                    "ok": {
+                        "node": "berry",
+                        "hosts": pi.hosts.clone(),
+                        "port": 22,
+                        "user": "me",
+                        "host_keys": [taught],
+                    }
+                }
+            }
+        })]));
+        let opener: SessionOpener = Arc::new(move |entry, _, cancel| {
+            let replies = Arc::clone(&replies);
+            Box::pin(async move {
+                let (r, w) = spawn_endpoint_responder(entry.node.clone(), replies);
+                Session::open_io(r, w, &entry.node, None, Duration::from_secs(5), cancel).await
+            })
+        });
+        let mut cfg = LinkConfig {
+            device_key: Some("dummy-key".to_owned()),
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        cfg.upsert_node(NodeLink::ssh("hub", endpoint_target(11), None));
+        let mut learned = NodeLink::learned("pi", pi.clone(), None, "tower");
+        learned.sealed = true;
+        cfg.upsert_node(learned);
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+
+        assert!(link.forget("tower").await);
+        let report = link.learn_from("hub").await.unwrap();
+        assert_eq!(report.added, vec!["berry".to_owned()]);
+        let cfg = link.config();
+        assert!(
+            cfg.node("berry").unwrap().sealed,
+            "the same key with another comment must keep the ratchet"
+        );
+        assert!(cfg.ratchet_memory.is_empty());
+        link.close().await;
+
+        // The same through `upsert_node`, with no comment at all.
+        let mut cfg = LinkConfig::default();
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        let mut learned = NodeLink::learned("pi", pi.clone(), None, "tower");
+        learned.sealed = true;
+        cfg.upsert_node(learned);
+        cfg.forget_node("tower");
+        let mut bare = endpoint_target(12);
+        bare.host_keys = vec![host_key_with_comment(12, None)];
+        cfg.upsert_node(NodeLink::learned("berry", bare, None, "hub"));
+        assert!(cfg.node("berry").unwrap().sealed);
+    }
+
+    /// A record saved before keys were stored without comments still matches the machine.
+    #[test]
+    fn a_ratchet_record_saved_with_whole_key_lines_still_matches() {
+        let mut cfg = LinkConfig {
+            ratchet_memory: vec![RatchetMemory {
+                node: "pi".to_owned(),
+                host_keys: vec![host_key_with_comment(12, Some("root@pi"))],
+            }],
+            ..LinkConfig::default()
+        };
+        let mut taught = endpoint_target(12);
+        taught.host_keys = vec![host_key_with_comment(12, Some("me@pi"))];
+        cfg.upsert_node(NodeLink::learned("berry", taught, None, "hub"));
+        assert!(cfg.node("berry").unwrap().sealed);
+        assert!(cfg.ratchet_memory.is_empty());
+    }
+
+    /// A local entry (no SSH target) is never ratcheted, so it neither takes on a remembered
+    /// ratchet nor spends the record that the machine of that name needs when it comes back.
+    #[test]
+    fn a_local_entry_leaves_the_ratchet_memory_alone() {
+        let mut cfg = LinkConfig::default();
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        let mut pi = NodeLink::learned("pi", endpoint_target(12), None, "tower");
+        pi.sealed = true;
+        cfg.upsert_node(pi);
+        cfg.forget_node("tower");
+        assert_eq!(cfg.ratchet_memory.len(), 1);
+
+        cfg.upsert_node(NodeLink::local("pi", "/usr/bin/legion"));
+        assert!(!cfg.node("pi").unwrap().sealed);
+        assert_eq!(cfg.ratchet_memory.len(), 1);
+
+        cfg.upsert_node(NodeLink::learned("pi", endpoint_target(12), None, "hub"));
+        assert!(cfg.node("pi").unwrap().sealed);
+        assert!(cfg.ratchet_memory.is_empty());
+    }
+
+    #[test]
+    fn the_ratchet_memory_stays_bounded() {
+        let mut cfg = LinkConfig::default();
+        for round in 0..(MAX_CONFIGURED_NODES + 5) {
+            let mut entry = NodeLink::learned(
+                format!("m{round}"),
+                endpoint_target((round % 200) as u8),
+                None,
+                "tower",
+            );
+            entry.sealed = true;
+            cfg.nodes.push(entry);
+            cfg.forget_node("tower");
+        }
+        assert_eq!(cfg.ratchet_memory.len(), MAX_CONFIGURED_NODES);
+        assert_eq!(
+            cfg.ratchet_memory.last().map(|m| m.node.as_str()),
+            Some(format!("m{}", MAX_CONFIGURED_NODES + 4).as_str())
+        );
     }
 
     #[tokio::test]
@@ -8015,6 +11753,7 @@ mod tests {
             device_key: None,
             nodes: vec![node_a, node_b, node_e, node_c, node_d, node_f],
             forgotten_nodes: Vec::new(),
+            ratchet_memory: Vec::new(),
         });
 
         link.forget("b").await;
@@ -8214,6 +11953,7 @@ mod tests {
                     ),
                 ],
                 forgotten_nodes: Vec::new(),
+                ratchet_memory: Vec::new(),
             },
             LinkOptions::default(),
             opener,
@@ -8322,6 +12062,7 @@ mod tests {
                     Some("device:phone".to_owned()),
                 )],
                 forgotten_nodes: Vec::new(),
+                ratchet_memory: Vec::new(),
             },
             LinkOptions::default(),
             opener,
@@ -8889,6 +12630,7 @@ mod tests {
                     Some("device:phone".to_owned()),
                 )],
                 forgotten_nodes: Vec::new(),
+                ratchet_memory: Vec::new(),
             },
             LinkOptions::default(),
             opener,
@@ -8944,16 +12686,18 @@ mod tests {
         assert_eq!(done.size, 4096);
         assert_eq!(*uploaded.lock().unwrap(), upload_bytes[1024..]);
 
-        // 2. Unknown machine through capable relay returns plain unknown-machine NotFound.
+        // 2. A machine the capable relay does not know: the request was written to the relay, so
+        //    its answer ends the open (no later relay is asked) and is reported as the relay's.
         let ghost_err = link
             .open_content("ghost", "~/a.txt", 0, None)
             .await
             .err()
             .unwrap();
         assert_eq!(ghost_err.code, ErrorCode::NotFound);
+        assert_eq!(ghost_err.machine.as_deref(), Some("tower"));
         assert_eq!(
             ghost_err.message,
-            "This device doesn't know a machine called ghost."
+            "No machine called `ghost` in fleet.toml."
         );
         assert_eq!(
             ghost_err.details.as_ref().and_then(|d| d.get("reason")),
@@ -9215,6 +12959,7 @@ mod tests {
                         studio,
                     ],
                     forgotten_nodes: Vec::new(),
+                    ratchet_memory: Vec::new(),
                 },
                 LinkOptions::default(),
                 Arc::clone(&opener),
@@ -9838,5 +13583,404 @@ mod tests {
             Some("device:phone2".to_owned())
         );
         link.close().await;
+    }
+
+    #[tokio::test]
+    async fn upsert_node_preserves_sealed_ratchet_across_repair_while_forget_resets_it() {
+        let target = crate::SshTarget {
+            hosts: vec!["192.0.2.10".to_owned()],
+            port: 22,
+            user: "me".to_owned(),
+            host_keys: vec![
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+                    .to_owned(),
+            ],
+        };
+        let mut cfg = LinkConfig::default();
+        let mut initial = NodeLink::ssh("studio", target.clone(), None);
+        initial.sealed = true;
+        cfg.upsert_node(initial);
+        assert!(cfg.node("studio").unwrap().sealed);
+
+        // In-place re-pair / upsert with `sealed: false` must preserve the ratchet.
+        let repaired = NodeLink::ssh("studio", target.clone(), None);
+        assert!(!repaired.sealed);
+        cfg.upsert_node(repaired);
+        assert!(
+            cfg.node("studio").unwrap().sealed,
+            "upsert_node on an SSH target must preserve existing.sealed"
+        );
+
+        // Forgetting the node clears the entry so a subsequent re-pair starts with sealed = false.
+        let link = Link::new(cfg);
+        link.forget("studio").await;
+        assert!(link.config().node("studio").is_none());
+        link.upsert_node(NodeLink::ssh("studio", target, None));
+        assert!(
+            !link.config().node("studio").unwrap().sealed,
+            "forget followed by re-pair must reset the sealed ratchet"
+        );
+    }
+
+    /// A `tower` relay that answers every unsealed relay call, tools listing and stream, counting
+    /// each in `relay_calls`, while `studio` cannot be reached directly. `on_studio_direct` runs on
+    /// each direct attempt to `studio`, before that attempt fails, and `on_relay_answer` each time
+    /// `tower` answers for another machine, before it answers.
+    fn unsealed_tower_opener(
+        relay_calls: Arc<AtomicUsize>,
+        on_studio_direct: Arc<dyn Fn() + Send + Sync>,
+        on_relay_answer: Arc<dyn Fn() + Send + Sync>,
+    ) -> SessionOpener {
+        Arc::new(move |entry, _, cancel| {
+            let calls = Arc::clone(&relay_calls);
+            let on_studio_direct = Arc::clone(&on_studio_direct);
+            let on_answer = Arc::clone(&on_relay_answer);
+            Box::pin(async move {
+                if entry.node == "studio" {
+                    on_studio_direct();
+                    return Err(ErrorBody::new(
+                        ErrorCode::Unreachable,
+                        "direct studio unreachable",
+                    )
+                    .with_machine("studio"));
+                }
+                // `tower` answers whatever reaches it, so no counted call means no route to a
+                // ratcheted `studio` went through it unsealed.
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                let (client_r, client_w) = tokio::io::split(client);
+                let (server_r, mut server_w) = tokio::io::split(server);
+                let node_name = entry.node.clone();
+                let calls_rpc = Arc::clone(&calls);
+                let on_answer_rpc = Arc::clone(&on_answer);
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(server_r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let resp = match req.method.as_str() {
+                            method::HELLO => Response::ok(
+                                req.id,
+                                json!({
+                                    "node": node_name,
+                                    "version": "0.1.0",
+                                    "protocol": 1,
+                                    "os": "linux",
+                                    "arch": "x86_64",
+                                    "systems": [],
+                                }),
+                            ),
+                            method::TOOLS | method::CALL => {
+                                calls_rpc.fetch_add(1, Ordering::SeqCst);
+                                on_answer_rpc();
+                                Response::ok(req.id, json!({"node": "studio", "tools": []}))
+                            }
+                            _ => Response::ok(req.id, json!({})),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        if server_w.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                struct CountingRelayHandle {
+                    calls: Arc<AtomicUsize>,
+                    on_answer: Arc<dyn Fn() + Send + Sync>,
+                }
+                struct CountingRelayStreamOpener {
+                    calls: Arc<AtomicUsize>,
+                    on_answer: Arc<dyn Fn() + Send + Sync>,
+                }
+                impl crate::content::StreamOpener for CountingRelayStreamOpener {
+                    fn open_stream(
+                        &self,
+                        _cancel: CancellationToken,
+                    ) -> Pin<
+                        Box<
+                            dyn Future<
+                                    Output = Result<
+                                        crate::content::RawStream,
+                                        crate::content::StreamOpenError,
+                                    >,
+                                > + Send
+                                + '_,
+                        >,
+                    > {
+                        let calls = Arc::clone(&self.calls);
+                        let on_answer = Arc::clone(&self.on_answer);
+                        Box::pin(async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            on_answer();
+                            let (c_r, mut s_w) = tokio::io::duplex(4096);
+                            let (mut s_r, c_w) = tokio::io::duplex(4096);
+                            tokio::spawn(async move {
+                                let _ = s_w
+                                    .write_all(
+                                        b"{\"protocol\":1,\"capabilities\":[\"stream.relay\"]}\n",
+                                    )
+                                    .await;
+                                let mut line = String::new();
+                                let mut br = BufReader::new(&mut s_r);
+                                if br.read_line(&mut line).await.is_ok() {
+                                    if line.contains("\"put\"") {
+                                        let _ = s_w.write_all(b"{\"offset\":0}\n").await;
+                                    } else {
+                                        let _ = s_w
+                                            .write_all(
+                                                b"{\"size\":4,\"offset\":0,\"length\":4,\"mtime\":{\"secs\":1,\"nanos\":0}}\nabcd",
+                                            )
+                                            .await;
+                                    }
+                                }
+                            });
+                            Ok(crate::content::RawStream {
+                                reader: Box::new(c_r),
+                                writer: Box::new(c_w),
+                                stderr: None,
+                                cancel: CancellationToken::new(),
+                                park: None,
+                                guard: None,
+                            })
+                        })
+                    }
+                }
+                impl crate::session::TransportHandle for CountingRelayHandle {
+                    fn collect_exit_info(
+                        &mut self,
+                        _wait_limit: Duration,
+                    ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>>
+                    {
+                        Box::pin(async { (Some(0), String::new()) })
+                    }
+                    fn close(
+                        self: Box<Self>,
+                        _grace: Duration,
+                    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                        Box::pin(async {})
+                    }
+                    fn stream_opener(&self) -> Option<Arc<dyn crate::content::StreamOpener>> {
+                        Some(Arc::new(CountingRelayStreamOpener {
+                            calls: Arc::clone(&self.calls),
+                            on_answer: Arc::clone(&self.on_answer),
+                        }))
+                    }
+                }
+
+                Session::open_transport(
+                    client_r,
+                    client_w,
+                    Box::new(CountingRelayHandle { calls, on_answer }),
+                    &entry.node,
+                    None,
+                    Duration::from_secs(5),
+                    cancel,
+                )
+                .await
+                .map_err(|err| err.into_error())
+            })
+        })
+    }
+
+    fn studio_entry(sealed: bool) -> NodeLink {
+        let mut studio = NodeLink::ssh(
+            "studio",
+            crate::SshTarget {
+                hosts: vec!["192.0.2.10".to_owned()],
+                port: 22,
+                user: "me".to_owned(),
+                host_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea".to_owned()],
+            },
+            None,
+        );
+        studio.sealed = sealed;
+        studio
+    }
+
+    #[tokio::test]
+    async fn ratcheted_node_without_device_key_never_falls_back_to_unsealed_relay() {
+        use crate::put::{PutIfExists, PutRequest};
+
+        let relay_calls = Arc::new(AtomicUsize::new(0));
+        let opener =
+            unsealed_tower_opener(Arc::clone(&relay_calls), Arc::new(|| {}), Arc::new(|| {}));
+
+        // No device key, so `seal_eligible == false` even though `studio.sealed == true` and the
+        // paired relay `tower` is reachable.
+        let mut cfg = LinkConfig {
+            device_key: None,
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::local("tower", "/usr/local/bin/legion"));
+        cfg.upsert_node(studio_entry(true));
+
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+
+        assert!(
+            link.call_machine("studio", "meta.whoami", json!({}), |_| {})
+                .await
+                .is_err(),
+            "ratcheted studio without device_key must not fall back to unsealed relay on call_machine"
+        );
+        assert!(
+            link.tools_machine("studio").await.is_err(),
+            "ratcheted studio without device_key must not fall back to unsealed relay on tools_machine"
+        );
+        assert!(
+            link.open_content("studio", "~/file.bin", 0, None)
+                .await
+                .is_err(),
+            "ratcheted studio without device_key must not fall back to unsealed relay on open_content"
+        );
+        assert!(
+            link.open_put(
+                "studio",
+                PutRequest {
+                    path: "~/file.bin".to_owned(),
+                    size: 4,
+                    hash: format!("blake3:{}", "0".repeat(64)),
+                    mode: None,
+                    mtime: None,
+                    if_exists: PutIfExists::Replace,
+                },
+            )
+            .await
+            .is_err(),
+            "ratcheted studio without device_key must not fall back to unsealed relay on open_put"
+        );
+        assert_eq!(
+            relay_calls.load(Ordering::SeqCst),
+            0,
+            "ratcheted node must never send a single unsealed relay request to tower"
+        );
+        link.close().await;
+    }
+
+    /// When the mock engages `studio`'s ratchet, as if another call had just completed a sealed
+    /// session to it.
+    #[derive(Clone, Copy)]
+    enum RatchetStudio {
+        /// During the failing direct attempt on `studio`.
+        OnDirectAttempt,
+        /// While `tower` answers for `studio` over the unsealed relay.
+        WhileRelayAnswers,
+    }
+
+    /// A link without a device key to the relay `tower` and to `studio`, not yet ratcheted, whose
+    /// ratchet engages `when`.
+    fn link_that_ratchets_studio(relay_calls: &Arc<AtomicUsize>, when: RatchetStudio) -> Link {
+        let cell: Arc<std::sync::OnceLock<Link>> = Arc::new(std::sync::OnceLock::new());
+        let ratchet: Arc<dyn Fn() + Send + Sync> = {
+            let cell = Arc::clone(&cell);
+            Arc::new(move || {
+                if let Some(link) = cell.get() {
+                    link.upsert_node(studio_entry(true));
+                }
+            })
+        };
+        let never: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let (on_direct, on_answer) = match when {
+            RatchetStudio::OnDirectAttempt => (ratchet, never),
+            RatchetStudio::WhileRelayAnswers => (never, ratchet),
+        };
+        let opener = unsealed_tower_opener(Arc::clone(relay_calls), on_direct, on_answer);
+        let mut cfg = LinkConfig {
+            device_key: None,
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::local("tower", "/usr/local/bin/legion"));
+        cfg.upsert_node(studio_entry(false));
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+        let _ = cell.set(link.clone());
+        link
+    }
+
+    /// Calls `studio`, lists its tools, reads from it and uploads to it, each on a fresh
+    /// [`link_that_ratchets_studio`], and returns how each route ended, by name.
+    async fn every_route_to_studio(
+        relay_calls: &Arc<AtomicUsize>,
+        when: RatchetStudio,
+    ) -> Vec<(&'static str, Result<(), ErrorBody>)> {
+        use crate::put::{PutIfExists, PutRequest};
+
+        let mut outcomes = Vec::new();
+        for route in ["call_machine", "tools_machine", "open_content", "open_put"] {
+            let link = link_that_ratchets_studio(relay_calls, when);
+            let outcome = match route {
+                "call_machine" => link
+                    .call_machine("studio", "meta.whoami", json!({}), |_| {})
+                    .await
+                    .map(drop),
+                "tools_machine" => link.tools_machine("studio").await.map(drop),
+                "open_content" => link
+                    .open_content("studio", "~/file.bin", 0, None)
+                    .await
+                    .map(drop),
+                _ => link
+                    .open_put(
+                        "studio",
+                        PutRequest {
+                            path: "~/file.bin".to_owned(),
+                            size: 4,
+                            hash: format!("blake3:{}", "0".repeat(64)),
+                            mode: None,
+                            mtime: None,
+                            if_exists: PutIfExists::Replace,
+                        },
+                    )
+                    .await
+                    .map(drop),
+            };
+            assert!(
+                link.config().node("studio").is_some_and(|n| n.sealed),
+                "{route}: studio never ratcheted"
+            );
+            link.close().await;
+            outcomes.push((route, outcome));
+        }
+        outcomes
+    }
+
+    /// The ratchet can engage while a call is already past its entry checks, as when another call
+    /// completes a sealed session to the same machine. Here `studio` ratchets during the failing
+    /// direct attempt, so every route must read the ratchet again and keep off the unsealed relay.
+    #[tokio::test]
+    async fn a_ratchet_engaged_during_the_call_keeps_every_route_off_the_unsealed_relay() {
+        let relay_calls = Arc::new(AtomicUsize::new(0));
+        for (route, outcome) in
+            every_route_to_studio(&relay_calls, RatchetStudio::OnDirectAttempt).await
+        {
+            assert!(outcome.is_err(), "{route} answered: {outcome:?}");
+        }
+        assert_eq!(relay_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Here `studio` ratchets while `tower` handles a request for it unsealed: a call or tools
+    /// listing already written to `tower` finishes there (the in-flight rule), while a stream
+    /// whose channel `tower` is still opening has written nothing yet, so its request is kept
+    /// from `tower` and the open fails unsent with `seal_required`, since `studio` has no route
+    /// of its own and no sealed one can be asked for without a device key.
+    #[tokio::test]
+    async fn a_ratchet_engaged_while_the_relay_answers_lets_only_written_requests_finish() {
+        let relay_calls = Arc::new(AtomicUsize::new(0));
+        for (route, outcome) in
+            every_route_to_studio(&relay_calls, RatchetStudio::WhileRelayAnswers).await
+        {
+            match route {
+                "call_machine" | "tools_machine" => {
+                    assert!(outcome.is_ok(), "{route}: {outcome:?}")
+                }
+                _ => {
+                    let err = outcome.expect_err(route);
+                    assert_eq!(err.machine.as_deref(), Some("studio"), "{route}: {err:?}");
+                    assert!(is_unsent(&err), "{route}: {err:?}");
+                    assert_eq!(
+                        err.details.as_ref().and_then(|d| d.get("reason")),
+                        Some(&json!(crate::REASON_SEAL_REQUIRED)),
+                        "{route}: {err:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(relay_calls.load(Ordering::SeqCst), 4);
     }
 }

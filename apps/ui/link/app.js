@@ -5,6 +5,7 @@ import {
   LOCAL_PIPE_CONNECTION,
   PENDING_LOCAL_MACHINE_NAME,
 } from '../lib/local-machine.js';
+import { isLocal, markLocal, marksContentUnsupported } from '../lib/errors.js';
 import { isFanOut } from '../lib/result.js';
 
 const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
@@ -39,15 +40,22 @@ function invoke(command, payload) {
   return core.invoke(command, payload);
 }
 
+/**
+ * A native command's error as the interface uses it. The app flags an error its own router wrote
+ * with `local: true`; that becomes this device's mark (see `markLocal`), which no machine's answer
+ * can carry, and the flag itself is not kept. An error read here once already keeps its mark when
+ * it is read again, as `state()` does with a failed call.
+ */
 function normalizeError(err) {
   if (err && typeof err === 'object' && typeof err.message === 'string') {
-    return {
+    const out = {
       code: err.code || 'failed',
       message: err.message,
       hint: err.hint || null,
       machine: err.machine || null,
       details: err.details || null,
     };
+    return err.local === true || isLocal(err) ? markLocal(out) : out;
   }
   return {
     code: 'failed',
@@ -371,7 +379,13 @@ export function createAppLink() {
   }
 
   function normalizeTransferItem(item) {
-    if (!hasLocalPipe || !item || typeof item !== 'object') return item;
+    if (!item || typeof item !== 'object') return item;
+    // The app flags a transfer's error as its own the same way as a command's (`local: true`).
+    for (const key of ['error', 'openError']) {
+      const err = item[key];
+      if (err && typeof err === 'object' && err.local === true) markLocal(err);
+    }
+    if (!hasLocalPipe) return item;
     if (item.machine === LOCAL_PIPE_CONNECTION) {
       return { ...item, machine: localDisplayName() };
     }
@@ -1835,16 +1849,10 @@ export function createAppLink() {
       return result;
     } catch (err) {
       const normalized = formatError(err);
-      if (
-        normalized.code === 'unsupported' &&
-        normalized.details?.reason !== 'too_large_for_inline' &&
-        normalized.details?.reason !== 'relay_too_old'
-      ) {
-        const target = machineKey(displayMachineFor(machine)) || machineKey(normalized.machine);
-        markContentUnsupported(target);
-        if (normalized.machine && machineKey(normalized.machine) !== target) {
-          markContentUnsupported(normalized.machine);
-        }
+      if (marksContentUnsupported(normalized)) {
+        // Only the machine asked: an error can name another machine (a relay, or whatever a
+        // relay claims), and that says nothing about what this machine serves.
+        markContentUnsupported(displayMachineFor(machine) || selectedNode);
       }
       throw normalized;
     }
@@ -1945,7 +1953,7 @@ export function createAppLink() {
 
   async function transferControl(id, action) {
     try {
-      return await invoke('transfer_control', { id, action });
+      return normalizeTransferItem(await invoke('transfer_control', { id, action }));
     } catch (err) {
       throw formatError(err);
     }

@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use legion_link::proto::Target;
@@ -112,6 +112,64 @@ fn label_discovery_result(tool: &str, answering: &str, mut value: Value) -> Valu
         }
     }
     value
+}
+
+/// How often the ratchet hook tries to save before leaving the save to the next state change.
+const RATCHET_SAVE_ATTEMPTS: usize = 2;
+
+/// Builds the live [`Link`] for `cfg` and has it persist its own config changes (the sealed
+/// ratchet) to `store` through `state`. Every [`Link`] the backend installs is built here, so none
+/// comes up without that hook.
+fn runtime_link(
+    store: &AppStore,
+    cfg: LinkConfig,
+    opener: Option<&legion_link::SessionOpener>,
+    state: Weak<Mutex<BackendState>>,
+) -> Link {
+    let options = LinkOptions {
+        allow_loopback_endpoints: allow_loopback_endpoints_for_store(store),
+        ..LinkOptions::default()
+    };
+    let link = match opener {
+        Some(custom) => Link::with_opener(cfg, options, Arc::clone(custom)),
+        None => Link::with_options(cfg, options),
+    };
+    let persist = store.clone();
+    link.set_on_config_change(Arc::new(move |live_cfg| {
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.store_error.is_some() {
+            return;
+        }
+        let mut updated = guard.data.clone();
+        let mut changed = false;
+        for node in &mut updated.link.nodes {
+            if !node.sealed
+                && live_cfg
+                    .node(&node.node)
+                    .is_some_and(|live_node| live_node.sealed)
+            {
+                node.sealed = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        // The ratchet holds in memory first, so a failed save never leaves this copy unsealed
+        // while the live link is sealed; any later save carries it to disk too.
+        guard.data = updated;
+        for _ in 0..RATCHET_SAVE_ATTEMPTS {
+            if persist.save(&guard.data).is_ok() {
+                break;
+            }
+        }
+    }));
+    link
 }
 
 /// Returns `true` only in debug builds when the loopback test switch is explicitly enabled (either
@@ -538,7 +596,7 @@ impl Drop for NodePairingGuard {
 /// Production backend implementation over [`legion_link::Link`].
 pub struct LinkBackend {
     store: AppStore,
-    state: Mutex<BackendState>,
+    state: Arc<Mutex<BackendState>>,
     /// Serializes pairing/unpairing/learning/identity-change mutations so device key generation
     /// and store writes never race.
     mutate_lock: AsyncMutex<()>,
@@ -556,6 +614,8 @@ pub struct LinkBackend {
     in_flight_ops: Arc<AtomicUsize>,
     /// Tracker for currently active passive non-streaming background refresh calls.
     bg_refreshes: Arc<BackgroundRefreshTracker>,
+    /// Custom session opener (tests only); every [`Link`] this backend builds uses it.
+    opener: Option<legion_link::SessionOpener>,
 }
 
 struct BackendState {
@@ -804,39 +864,34 @@ impl LinkBackend {
                 resolve_active_node(&data, local_program.as_deref()),
             )
         };
-        let link_options = LinkOptions {
-            allow_loopback_endpoints: allow_loopback_endpoints_for_store(&store),
-            ..LinkOptions::default()
-        };
-        let link = match opener {
-            Some(custom) => Link::with_opener(link_cfg, link_options, custom),
-            None => Link::with_options(link_cfg, link_options),
-        };
-
-        let mut state = BackendState {
-            data,
-            store_error,
-            local_program,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            attached_local_node: None,
-            active_node,
-            preferred_relay: None,
-            last_paired: None,
-            disagreements: Vec::new(),
-            learn_rejections: Vec::new(),
-            pairing_epochs: HashMap::new(),
-            fleet_pairing_epoch: 1,
-            learned_fleet_epochs: HashMap::new(),
-            next_pairing_epoch: 2,
-            link,
-        };
-        if state.store_error.is_none() {
-            state.sync_pairing_epochs();
-        }
+        let state_arc = Arc::new_cyclic(|weak_state| {
+            let link = runtime_link(&store, link_cfg, opener.as_ref(), weak_state.clone());
+            let mut state = BackendState {
+                data,
+                store_error,
+                local_program,
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                attached_local_node: None,
+                active_node,
+                preferred_relay: None,
+                last_paired: None,
+                disagreements: Vec::new(),
+                learn_rejections: Vec::new(),
+                pairing_epochs: HashMap::new(),
+                fleet_pairing_epoch: 1,
+                learned_fleet_epochs: HashMap::new(),
+                next_pairing_epoch: 2,
+                link,
+            };
+            if state.store_error.is_none() {
+                state.sync_pairing_epochs();
+            }
+            Mutex::new(state)
+        });
 
         Self {
             store,
-            state: Mutex::new(state),
+            state: state_arc,
             mutate_lock: AsyncMutex::new(()),
             next_call_seq: AtomicU64::new(1),
             active_pairs: Arc::new(Mutex::new(Vec::new())),
@@ -845,6 +900,7 @@ impl LinkBackend {
             pairing_nodes: Arc::new(Mutex::new(HashSet::new())),
             in_flight_ops: Arc::new(AtomicUsize::new(0)),
             bg_refreshes: Arc::new(BackgroundRefreshTracker::with_clock(drain_clock)),
+            opener,
         }
     }
 
@@ -1677,14 +1733,13 @@ impl Backend for LinkBackend {
                 let fresh = AppStoreData::default();
                 let runtime_cfg = build_runtime_config(&fresh.link, guard.local_program.as_deref());
                 let active = resolve_active_node(&fresh, guard.local_program.as_deref());
-                let link_options = LinkOptions {
-                    allow_loopback_endpoints: allow_loopback_endpoints_for_store(&self.store),
-                    ..LinkOptions::default()
-                };
-                let old = std::mem::replace(
-                    &mut guard.link,
-                    Link::with_options(runtime_cfg, link_options),
+                let link = runtime_link(
+                    &self.store,
+                    runtime_cfg,
+                    self.opener.as_ref(),
+                    Arc::downgrade(&self.state),
                 );
+                let old = std::mem::replace(&mut guard.link, link);
                 guard.data = fresh;
                 guard.store_error = None;
                 guard.active_node = active;
@@ -1723,6 +1778,32 @@ impl Backend for LinkBackend {
                 guard.link.clone()
             };
             link.close().await;
+            Ok(())
+        })
+    }
+
+    fn note_resumed(&self) {
+        let link = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.link.clone()
+        };
+        link.note_resumed();
+    }
+
+    fn retire_sessions(&self) -> BoxFuture<'_, Result<(), AppError>> {
+        Box::pin(async move {
+            let link = {
+                let guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.link.clone()
+            };
+            link.note_resumed();
+            link.close_idle().await;
             Ok(())
         })
     }
@@ -3459,6 +3540,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ratchet_engaged_after_a_repair_survives_a_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use legion_link::testing::{SealedFleet, TargetAuth};
+
+        let fleet = SealedFleet::new("studio", &["tower"], TargetAuth::Accept)?;
+        let dir = tempfile::tempdir()?;
+        let store = AppStore::in_dir(dir.path());
+        std::fs::write(store.path(), b"{ damaged")?;
+        let backend = LinkBackend::with_opener(store.clone(), None, fleet.opener());
+        backend.repair_store().await?;
+
+        // Pair `tower` and learn `studio` through it on the repaired backend.
+        let key = DeviceKey::generate()?.to_openssh()?.to_string();
+        let tower = LinkNode::ssh("tower", fleet.ssh_target(), None);
+        let studio = LinkNode::learned("studio", fleet.ssh_target(), None, "tower");
+        let link = {
+            let mut guard = backend.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.data.link.device_key = Some(key.clone());
+            guard.data.link.upsert_node(tower.clone());
+            guard.data.link.upsert_node(studio.clone());
+            store.save(&guard.data)?;
+            guard.link.set_device_key(key)?;
+            guard.link.upsert_node(tower);
+            guard.link.upsert_node(studio);
+            guard.link.clone()
+        };
+
+        // `studio` answers only over a sealed session through `tower`, which engages the ratchet.
+        let answer = tokio::time::timeout(
+            Duration::from_secs(30),
+            link.call_machine("studio", "meta.whoami", serde_json::json!({}), |_| {}),
+        )
+        .await??;
+        assert_eq!(answer.value["node"], serde_json::json!("studio"));
+        assert!(link.config().node("studio").is_some_and(|n| n.sealed));
+        drop(link);
+        drop(backend);
+
+        assert!(
+            store.load()?.link.node("studio").is_some_and(|n| n.sealed),
+            "the ratchet engaged after a repair was not saved"
+        );
+        let restarted = LinkBackend::with_opener(store.clone(), None, fleet.opener());
+        let guard = restarted.state.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(guard.link.config().node("studio").is_some_and(|n| n.sealed));
+        Ok(())
+    }
+
+    /// When the ratchet engages while the state file cannot be written, the in-memory state is
+    /// sealed anyway, so the next save that does go through carries the ratchet to disk.
+    #[tokio::test]
+    async fn a_ratchet_whose_save_fails_is_kept_in_memory_and_saved_later()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use legion_link::testing::{SealedFleet, TargetAuth};
+
+        let fleet = SealedFleet::new("studio", &["tower"], TargetAuth::Accept)?;
+        let dir = tempfile::tempdir()?;
+        let store = AppStore::in_dir(dir.path());
+        let backend = LinkBackend::with_opener(store.clone(), None, fleet.opener());
+        let key = DeviceKey::generate()?.to_openssh()?.to_string();
+        let tower = LinkNode::ssh("tower", fleet.ssh_target(), None);
+        let studio = LinkNode::learned("studio", fleet.ssh_target(), None, "tower");
+        let link = {
+            let mut guard = backend.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.data.link.device_key = Some(key.clone());
+            guard.data.link.upsert_node(tower.clone());
+            guard.data.link.upsert_node(studio.clone());
+            store.save(&guard.data)?;
+            guard.link.set_device_key(key)?;
+            guard.link.upsert_node(tower);
+            guard.link.upsert_node(studio);
+            guard.link.clone()
+        };
+
+        // A directory where the state file goes makes every save fail.
+        std::fs::remove_file(store.path())?;
+        std::fs::create_dir(store.path())?;
+        std::fs::write(store.path().join("keep"), b"")?;
+        let answer = tokio::time::timeout(
+            Duration::from_secs(30),
+            link.call_machine("studio", "meta.whoami", serde_json::json!({}), |_| {}),
+        )
+        .await;
+        std::fs::remove_dir_all(store.path())?;
+        assert_eq!(answer??.value["node"], serde_json::json!("studio"));
+        assert!(!store.path().exists(), "the save was expected to fail");
+        {
+            let guard = backend.state.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                guard.data.link.node("studio").is_some_and(|n| n.sealed),
+                "a failed save must not leave the in-memory state unsealed"
+            );
+        }
+
+        backend.select_node("tower".to_owned()).await?;
+        assert!(store.load()?.link.node("studio").is_some_and(|n| n.sealed));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn newer_schema_version_reports_repair_and_refuses_overwrite()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
@@ -4115,7 +4296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalidate_sessions_closes_cached_session_so_next_call_reconnects()
+    async fn invalidate_sessions_and_resuming_make_the_next_call_reconnect()
     -> Result<(), Box<dyn std::error::Error>> {
         use legion_link::proto::{HelloResult, PROTOCOL, Request, Response, method};
         use std::sync::Arc;
@@ -4225,6 +4406,270 @@ mod tests {
             )
             .await?;
         assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // Returning from the background sets the session aside without waiting for anything, so
+        // the next call opens a fresh one, which is reused in turn.
+        backend.note_resumed();
+        for _ in 0..2 {
+            backend
+                .call(
+                    CallRequest {
+                        id: None,
+                        tool: "sys.info".to_owned(),
+                        args: serde_json::json!({}),
+                        on: Some(Value::String("tower".to_owned())),
+                    },
+                    None,
+                )
+                .await?;
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    /// What the interface asks for as the app comes back must not close a session under a read it
+    /// still carries: the reply to that read may be waiting in the socket.
+    #[tokio::test]
+    async fn retiring_sessions_on_resume_lets_a_read_in_flight_finish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use legion_link::proto::{HelloResult, PROTOCOL, Request, Response, method};
+        use legion_link::{CancellationToken, RawStream, StreamOpenError, StreamOpener};
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::sync::{Notify, mpsc};
+
+        struct Transport {
+            streams: Arc<Streams>,
+            closes: Arc<AtomicUsize>,
+        }
+
+        impl legion_link::TransportHandle for Transport {
+            fn collect_exit_info(
+                &mut self,
+                _: Duration,
+            ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>> {
+                Box::pin(async { (Some(0), String::new()) })
+            }
+
+            fn close(self: Box<Self>, _: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {})
+            }
+
+            fn stream_opener(&self) -> Option<Arc<dyn StreamOpener>> {
+                Some(Arc::clone(&self.streams) as Arc<dyn StreamOpener>)
+            }
+        }
+
+        /// Answers each `get` once the test lets it go, and ends the channel when its session
+        /// is closed, as an SSH connection does.
+        struct Streams {
+            headers: mpsc::UnboundedSender<()>,
+            release: Arc<Notify>,
+            closed: Arc<Notify>,
+        }
+
+        impl StreamOpener for Streams {
+            fn open_stream(
+                &self,
+                _: CancellationToken,
+            ) -> Pin<Box<dyn Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>>
+            {
+                let headers = self.headers.clone();
+                let release = Arc::clone(&self.release);
+                let closed = Arc::clone(&self.closed);
+                Box::pin(async move {
+                    let (client_in, mut server_out) = tokio::io::duplex(16 * 1024);
+                    let (server_in, client_out) = tokio::io::duplex(16 * 1024);
+                    tokio::spawn(async move {
+                        let _ = server_out.write_all(b"{\"protocol\":1}\n").await;
+                        let mut reader = BufReader::new(server_in);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let _ = headers.send(());
+                        tokio::select! {
+                            () = release.notified() => {
+                                let ready = serde_json::json!({
+                                    "size": 1234,
+                                    "offset": 0,
+                                    "length": 0,
+                                    "mtime": { "secs": 1_700_000_000i64, "nanos": 0u32 },
+                                });
+                                let _ = server_out.write_all(format!("{ready}\n").as_bytes()).await;
+                            }
+                            () = closed.notified() => {}
+                        }
+                        let _ = server_out.shutdown().await;
+                    });
+                    Ok(RawStream {
+                        reader: Box::new(client_in),
+                        writer: Box::new(client_out),
+                        stderr: None,
+                        cancel: CancellationToken::new(),
+                        park: None,
+                        guard: None,
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let store = two_ssh_nodes_store(&dir)?;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let (headers_tx, mut headers) = mpsc::unbounded_channel();
+
+        let opener: legion_link::SessionOpener = {
+            let opens = Arc::clone(&opens);
+            let closes = Arc::clone(&closes);
+            let release = Arc::clone(&release);
+            Arc::new(move |entry, _, cancel| {
+                let opens = Arc::clone(&opens);
+                let closes = Arc::clone(&closes);
+                let release = Arc::clone(&release);
+                let headers_tx = headers_tx.clone();
+                Box::pin(async move {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    let node_name = entry.node.clone();
+                    let (client, server) = tokio::io::duplex(64 * 1024);
+                    let (client_r, client_w) = tokio::io::split(client);
+                    tokio::spawn(async move {
+                        let (server_r, mut server_w) = tokio::io::split(server);
+                        let mut lines = BufReader::new(server_r).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let Ok(req) = serde_json::from_str::<Request>(&line) else {
+                                break;
+                            };
+                            let reply = if req.method == method::HELLO {
+                                Response::ok(
+                                    req.id,
+                                    serde_json::to_value(HelloResult {
+                                        node: node_name.clone(),
+                                        node_explicit: None,
+                                        node_id: None,
+                                        version: "0.1.0".to_owned(),
+                                        build: None,
+                                        protocol: PROTOCOL,
+                                        os: "linux".to_owned(),
+                                        arch: "x86_64".to_owned(),
+                                        systems: Vec::new(),
+                                        system: None,
+                                        boot_id: None,
+                                    })
+                                    .unwrap_or(Value::Null),
+                                )
+                            } else {
+                                Response::ok(req.id, serde_json::json!({ "ok": true }))
+                            };
+                            let mut out = serde_json::to_string(&reply).unwrap_or_default();
+                            out.push('\n');
+                            if server_w.write_all(out.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let closed = Arc::new(Notify::new());
+                    let transport = Transport {
+                        streams: Arc::new(Streams {
+                            headers: headers_tx,
+                            release,
+                            closed: Arc::clone(&closed),
+                        }),
+                        closes: Arc::clone(&closes),
+                    };
+                    let session = legion_link::Session::open_transport(
+                        client_r,
+                        client_w,
+                        Box::new(ClosingTransport {
+                            inner: transport,
+                            closed,
+                        }),
+                        &entry.node,
+                        None,
+                        Duration::from_secs(5),
+                        cancel,
+                    )
+                    .await
+                    .map_err(legion_link::OpenError::into_error)?;
+                    Ok(session)
+                })
+            })
+        };
+
+        /// Ends the session's open channels when it is closed.
+        struct ClosingTransport {
+            inner: Transport,
+            closed: Arc<Notify>,
+        }
+
+        impl legion_link::TransportHandle for ClosingTransport {
+            fn collect_exit_info(
+                &mut self,
+                wait: Duration,
+            ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>> {
+                self.inner.collect_exit_info(wait)
+            }
+
+            fn close(self: Box<Self>, grace: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                self.closed.notify_waiters();
+                Box::new(self.inner).close(grace)
+            }
+
+            fn stream_opener(&self) -> Option<Arc<dyn StreamOpener>> {
+                self.inner.stream_opener()
+            }
+        }
+
+        let backend = LinkBackend::with_opener(store, None, opener);
+        let target = backend.content_target("tower")?;
+        let open = {
+            let link = target.link.clone();
+            let node = target.link_node.clone();
+            tokio::spawn(async move {
+                link.open_content(&node, "/home/me/Pictures/cat.png", 0, Some(0))
+                    .await
+                    .map(|stream| stream.size())
+            })
+        };
+        headers.recv().await.ok_or("the get never arrived")?;
+
+        // The app comes back: Rust sets sessions aside at once, then the interface asks for the
+        // rest of the resume work while the read still waits for its reply.
+        backend.note_resumed();
+        backend.retire_sessions().await?;
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "nothing closed under the read"
+        );
+
+        release.notify_one();
+        assert_eq!(open.await??, 1234, "the read takes its reply");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Later requests use a fresh session; setting sessions aside again closes both at once,
+        // since neither carries anything any more.
+        backend
+            .call(
+                CallRequest {
+                    id: None,
+                    tool: "sys.info".to_owned(),
+                    args: serde_json::json!({}),
+                    on: Some(Value::String("tower".to_owned())),
+                },
+                None,
+            )
+            .await?;
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        backend.retire_sessions().await?;
+        assert_eq!(closes.load(Ordering::SeqCst), 2);
         Ok(())
     }
 
@@ -5728,6 +6173,40 @@ mod tests {
         let on_disk = store.load()?;
         assert!(on_disk.link.node("tower").is_some());
         assert!(on_disk.link.node("pi").is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sealed_ratchet_persists_across_mutations_and_clears_on_unpair()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = AppStore::in_dir(dir.path());
+        let mut initial = AppStoreData::default();
+        initial.link.upsert_node(sample_ssh_node("tower"));
+        let mut studio = sample_ssh_node("studio");
+        studio.sealed = true;
+        initial.link.upsert_node(studio);
+        initial.current_node = Some("tower".to_owned());
+        store.save(&initial)?;
+
+        let backend = LinkBackend::with_local_program(store.clone(), None);
+        // Selecting another node must keep `studio.sealed == true` on disk and in live Link config.
+        backend.select_node("studio".to_owned()).await?;
+        assert!(
+            store.load()?.link.node("studio").is_some_and(|n| n.sealed),
+            "select_node must preserve sealed ratchet on disk"
+        );
+        {
+            let guard = backend.state.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                guard.link.config().node("studio").is_some_and(|n| n.sealed),
+                "live Link config must retain sealed ratchet"
+            );
+        }
+
+        // Unpairing `studio` removes the entry cleanly so re-adding starts unsealed.
+        backend.unpair("studio".to_owned()).await?;
+        assert!(store.load()?.link.node("studio").is_none());
         Ok(())
     }
 }

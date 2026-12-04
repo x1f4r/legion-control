@@ -31,12 +31,23 @@ use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::link::Route;
+use crate::relay_gate::{Frame, FrameWriteError, RelayGate};
 use crate::stderr::StderrTail;
+
+/// The largest window one `get` asks for over SSH, and over an unsealed relay whatever the opener
+/// asks: a stream through an unsealed relay sends a new request at least this often, so a ratchet
+/// that engages under it moves the stream to the machine's own route within one window.
+pub(crate) const SSH_STREAM_MAX_WINDOW: u64 = 4 * 1024 * 1024;
 
 /// Stream protocol version spoken by `legion stream`.
 const STREAM_PROTOCOL: u32 = 1;
 /// Stream capability advertised in a node's opening greeting when it supports `op: "relay"`.
 pub const CAP_STREAM_RELAY: &str = "stream.relay";
+/// Stream capability advertised in a node's opening greeting when it supports `op: "tunnel"`.
+pub const CAP_STREAM_TUNNEL: &str = "stream.tunnel";
+/// Stream capability advertised in a node's opening greeting when it supports relaying
+/// `op: "tunnel"` for end-to-end encrypted sessions.
+pub const CAP_STREAM_RELAY_TUNNEL: &str = "stream.relay.tunnel";
 /// Maximum reply line length accepted during the `get` handshake.
 const MAX_REPLY_LINE: usize = 1024 * 1024;
 /// Maximum `{"done": true}` trailer line length on a `keep_open` frame.
@@ -315,6 +326,11 @@ pub enum StreamOpenError {
     Failed(ErrorBody),
 }
 
+/// A reopened stream and whether it now connects straight to the target machine, as returned by
+/// [`StreamOpener::open_stream_for_reopen`].
+pub type ReopenedStreamFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(RawStream, bool), StreamOpenError>> + Send + 'a>>;
+
 /// Factory exposed by a [`TransportHandle`](crate::TransportHandle) to open independent
 /// `legion stream` channels over the same underlying connection or local binary.
 pub trait StreamOpener: Send + Sync + 'static {
@@ -329,6 +345,36 @@ pub trait StreamOpener: Send + Sync + 'static {
         &self,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>>;
+
+    /// Opens one fresh `legion stream` channel suitable for a raw bidirectional `tunnel` byte
+    /// pipe.
+    ///
+    /// Defaults to [`Self::open_stream`]; transports whose ordinary content streams enforce a
+    /// smaller pull-window abort cap (such as `russh`) override this with a non-blocking receive
+    /// queue sized for an inner multiplexed SSH session.
+    fn open_tunnel_stream(
+        &self,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>> {
+        self.open_stream(cancel)
+    }
+
+    /// Like [`Self::open_stream`], returning `(stream, direct_target)` where `direct_target` is
+    /// `true` when the reopened stream connects directly to the target machine (for example after
+    /// a pre-ratchet relayed stream upgrades to a sealed session) so the caller sends direct
+    /// `op: "get"` headers instead of `op: "relay"`.
+    fn open_stream_for_reopen(&self, cancel: CancellationToken) -> ReopenedStreamFuture<'_> {
+        Box::pin(async move {
+            let raw = self.open_stream(cancel).await?;
+            Ok((raw, false))
+        })
+    }
+
+    /// Returns `true` when a previously legacy-relayed stream should stop pipelining unsealed
+    /// windows on its old relay channel and reopen via [`Self::open_stream_for_reopen`].
+    fn should_upgrade_from_relay(&self) -> bool {
+        false
+    }
 }
 
 /// A raw `legion stream` channel whose opening `{"protocol": 1, "capabilities": [...]}` greeting
@@ -516,7 +562,8 @@ impl Drop for ActiveChunk {
 struct ChunkContinuation {
     opener: Arc<dyn StreamOpener>,
     machine: String,
-    relay_via: Option<String>,
+    /// The unsealed relay the chunks go through, while they do.
+    relay_gate: Option<RelayGate>,
     path: String,
     as_principal: Option<String>,
     timeout: Duration,
@@ -527,7 +574,7 @@ struct ChunkContinuation {
     expected_file_id: Option<u64>,
 }
 
-type NextChunkFuture = Pin<Box<dyn Future<Output = Result<ActiveChunk, io::Error>> + Send>>;
+type NextChunkFuture = Pin<Box<dyn Future<Output = Result<(ActiveChunk, bool), io::Error>> + Send>>;
 
 #[derive(Clone, Copy, Debug)]
 struct PendingWindow {
@@ -539,12 +586,14 @@ struct ReopenedKeepOpen {
     opened: OpenedChannel,
     validated: ValidatedGet,
     cursor_offset: u64,
+    upgraded_to_direct: bool,
 }
 
 type ReopenFuture = Pin<Box<dyn Future<Output = Result<ReopenedKeepOpen, io::Error>> + Send>>;
 
 struct ParkActivity {
-    started: Instant,
+    /// On tokio's clock, so the idle time follows a paused test clock as well as the wall clock.
+    started: tokio::time::Instant,
     last_poll_ms: AtomicU64,
     waiting_for_remote: AtomicBool,
     probe_pending: AtomicBool,
@@ -567,7 +616,7 @@ impl ParkActivity {
     ) -> Arc<Self> {
         let evicted = Arc::new(AtomicBool::new(false));
         let activity = Arc::new(Self {
-            started: Instant::now(),
+            started: tokio::time::Instant::now(),
             last_poll_ms: AtomicU64::new(0),
             waiting_for_remote: AtomicBool::new(false),
             probe_pending: AtomicBool::new(false),
@@ -746,8 +795,8 @@ enum KeepOpenPhase {
 
 struct KeepOpenState {
     live_channel: Arc<Mutex<LiveChannel>>,
-    pending_write: Vec<u8>,
-    pending_write_pos: usize,
+    /// The pipelined next window's `get`, until the channel has taken all of it.
+    pending: Option<Frame>,
     need_flush: bool,
     phase: KeepOpenPhase,
     in_flight: Option<PendingWindow>,
@@ -759,7 +808,8 @@ struct KeepOpenState {
     timeout: Duration,
     options: ContentStreamOptions,
     machine: String,
-    relay_via: Option<String>,
+    /// The unsealed relay the windows go through, while they do.
+    relay_gate: Option<RelayGate>,
     path: String,
     as_principal: Option<String>,
     expected_size: u64,
@@ -866,8 +916,7 @@ impl KeepOpenState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear_all();
-        self.pending_write.clear();
-        self.pending_write_pos = 0;
+        self.pending = None;
         self.need_flush = false;
         self.in_flight = None;
         self.progress_deadline = None;
@@ -876,7 +925,7 @@ impl KeepOpenState {
         let cursor_offset = self.logical_end.saturating_sub(total_remaining);
         let want = total_remaining.min(self.policy.initial_bytes);
         let machine = self.machine.clone();
-        let relay_via = self.relay_via.clone();
+        let relay_gate = self.relay_gate.clone();
         let path = self.path.clone();
         let as_principal = self.as_principal.clone();
         let timeout = self.timeout;
@@ -890,7 +939,7 @@ impl KeepOpenState {
             reopen_keep_open_channel(
                 opener,
                 machine,
-                relay_via,
+                relay_gate,
                 path,
                 cursor_offset,
                 want,
@@ -922,43 +971,52 @@ impl KeepOpenState {
             .writer = None;
     }
 
-    fn drive_pending_write(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+    /// Hands the pipelined window's `get` to the channel. Through an unsealed relay the
+    /// [`RelayGate`] is asked before its first byte, on every poll until one is taken; a refusal
+    /// drops the window, which was never sent, and the caller reopens the stream on the
+    /// machine's own route.
+    fn drive_pending_write(&mut self, cx: &mut Context<'_>) -> Result<(), WindowWriteError> {
         let mut live = self.live_channel.lock().unwrap_or_else(|p| p.into_inner());
         let Some(writer) = live.writer.as_mut() else {
-            self.pending_write.clear();
-            self.pending_write_pos = 0;
+            self.pending = None;
             self.need_flush = false;
             return Ok(());
         };
-        while self.pending_write_pos < self.pending_write.len() {
-            match Pin::new(&mut *writer)
-                .poll_write(cx, &self.pending_write[self.pending_write_pos..])
-            {
+        if let Some(frame) = self.pending.as_mut() {
+            match frame.poll_write_to(cx, writer) {
                 Poll::Pending => return Ok(()),
-                Poll::Ready(Err(err)) => return Err(err),
-                Poll::Ready(Ok(0)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "content stream stdin closed while sending next window header",
-                    ));
+                Poll::Ready(Ok(())) => self.pending = None,
+                Poll::Ready(Err(FrameWriteError::Refused(refusal))) => {
+                    self.pending = None;
+                    self.need_flush = false;
+                    self.in_flight = None;
+                    return Err(WindowWriteError::Refused(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        refusal.message,
+                    )));
                 }
-                Poll::Ready(Ok(n)) => {
-                    self.pending_write_pos += n;
+                Poll::Ready(Err(FrameWriteError::Io { error, .. })) => {
+                    return Err(WindowWriteError::Io(error));
                 }
             }
-        }
-        if !self.pending_write.is_empty() {
-            self.pending_write.clear();
-            self.pending_write_pos = 0;
         }
         if self.need_flush {
             match Pin::new(&mut *writer).poll_flush(cx) {
                 Poll::Pending => {}
-                Poll::Ready(Err(err)) => return Err(err),
+                Poll::Ready(Err(err)) => return Err(WindowWriteError::Io(err)),
                 Poll::Ready(Ok(())) => self.need_flush = false,
             }
         }
         Ok(())
+    }
+
+    /// Drops the channel's writer and the window it was about to ask for, so bytes already
+    /// buffered drain before the stream reopens.
+    fn drop_writer(&mut self) {
+        self.clear_writer();
+        self.pending = None;
+        self.need_flush = false;
+        self.in_flight = None;
     }
 
     fn enqueue_next_window(&mut self, elapsed: Duration) {
@@ -966,6 +1024,11 @@ impl KeepOpenState {
             || self.next_request_offset >= self.logical_end
             || !self.has_writer()
             || self.activity.is_parked()
+            || (self.relay_gate.is_some()
+                && self
+                    .opener
+                    .as_ref()
+                    .is_some_and(|o| o.should_upgrade_from_relay()))
         {
             return;
         }
@@ -985,15 +1048,14 @@ impl KeepOpenState {
         let want = (self.logical_end - offset).min(next_size);
         self.next_request_offset = offset.saturating_add(want);
 
-        let header = build_get_header(
+        self.pending = Some(build_get_header(
             &self.path,
             offset,
             Some(want),
             self.as_principal.as_deref(),
             true,
-            self.relay_via.as_ref().map(|_| self.machine.as_str()),
-        );
-        self.pending_write.extend_from_slice(&header);
+            self.relay_gate.as_ref(),
+        ));
         self.need_flush = true;
         self.in_flight = Some(PendingWindow {
             offset,
@@ -1009,6 +1071,13 @@ struct PerChunkState {
     machine: String,
     progress_timeout: Duration,
     progress_deadline: Option<Pin<Box<Sleep>>>,
+}
+
+/// Why the pipelined window's `get` was not written.
+enum WindowWriteError {
+    /// The relay gate kept it from the relay; nothing was written.
+    Refused(io::Error),
+    Io(io::Error),
 }
 
 enum StreamMode {
@@ -1184,6 +1253,10 @@ fn poll_keep_open(
                         state.options.idle_park_timeout,
                     );
                     state.activity.touch_ms();
+                    if reopened.upgraded_to_direct {
+                        state.relay_gate = None;
+                        state.as_principal = None;
+                    }
                     state.next_request_offset = reopened
                         .cursor_offset
                         .saturating_add(reopened.validated.length);
@@ -1244,21 +1317,28 @@ fn poll_keep_open(
             }
         }
 
-        if !state.activity.is_parked()
-            && state.has_writer()
-            && let Err(err) = state.drive_pending_write(cx)
-        {
-            if is_reopenable_io_error(&err) && *total_remaining > 0 {
-                // Drop writer so any already-buffered bytes drain first, or reopen immediately if
-                // we have no buffered data phase left.
-                state.clear_writer();
-                state.pending_write.clear();
-                state.pending_write_pos = 0;
-                state.need_flush = false;
-                state.in_flight = None;
-            } else {
-                state.fail_stream(total_remaining);
-                return Poll::Ready(Err(err));
+        if !state.activity.is_parked() && state.has_writer() {
+            match state.drive_pending_write(cx) {
+                Ok(()) => {}
+                Err(WindowWriteError::Refused(refused)) => {
+                    match state.begin_reopen(*total_remaining, refused) {
+                        Ok(()) => continue,
+                        Err(err) => {
+                            state.fail_stream(total_remaining);
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                }
+                Err(WindowWriteError::Io(err)) => {
+                    if is_reopenable_io_error(&err) && *total_remaining > 0 {
+                        // Drop writer so any already-buffered bytes drain first, or reopen
+                        // immediately if we have no buffered data phase left.
+                        state.drop_writer();
+                    } else {
+                        state.fail_stream(total_remaining);
+                        return Poll::Ready(Err(err));
+                    }
+                }
             }
         }
 
@@ -1362,16 +1442,24 @@ fn poll_keep_open(
                             && state.next_request_offset < state.logical_end
                         {
                             state.enqueue_next_window(elapsed);
-                            if let Err(err) = state.drive_pending_write(cx) {
-                                if is_reopenable_io_error(&err) {
-                                    state.clear_writer();
-                                    state.pending_write.clear();
-                                    state.pending_write_pos = 0;
-                                    state.need_flush = false;
-                                    state.in_flight = None;
-                                } else {
-                                    state.fail_stream(total_remaining);
-                                    return Poll::Ready(Err(err));
+                            match state.drive_pending_write(cx) {
+                                Ok(()) => {}
+                                Err(WindowWriteError::Refused(refused)) => {
+                                    // The bytes just read stand; the rest comes over the
+                                    // machine's own route from the next read on.
+                                    if let Err(err) = state.begin_reopen(*total_remaining, refused)
+                                    {
+                                        state.fail_stream(total_remaining);
+                                        return Poll::Ready(Err(err));
+                                    }
+                                }
+                                Err(WindowWriteError::Io(err)) => {
+                                    if is_reopenable_io_error(&err) {
+                                        state.drop_writer();
+                                    } else {
+                                        state.fail_stream(total_remaining);
+                                        return Poll::Ready(Err(err));
+                                    }
                                 }
                             }
                         }
@@ -1505,7 +1593,15 @@ fn poll_keep_open(
                             continue;
                         }
                         if state.in_flight.is_none() {
-                            if state.activity.is_parked() || !state.has_writer() {
+                            let upgrade_from_relay = state.relay_gate.is_some()
+                                && state
+                                    .opener
+                                    .as_ref()
+                                    .is_some_and(|o| o.should_upgrade_from_relay());
+                            if state.activity.is_parked()
+                                || !state.has_writer()
+                                || upgrade_from_relay
+                            {
                                 let fallback = io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
                                     "content stream channel closed before next window",
@@ -1519,8 +1615,9 @@ fn poll_keep_open(
                                 }
                             }
                             state.enqueue_next_window(Duration::ZERO);
-                            if let Err(err) = state.drive_pending_write(cx) {
-                                if is_reopenable_io_error(&err) {
+                            match state.drive_pending_write(cx) {
+                                Ok(()) => {}
+                                Err(WindowWriteError::Refused(err)) => {
                                     match state.begin_reopen(*total_remaining, err) {
                                         Ok(()) => continue,
                                         Err(e) => {
@@ -1529,8 +1626,19 @@ fn poll_keep_open(
                                         }
                                     }
                                 }
-                                state.fail_stream(total_remaining);
-                                return Poll::Ready(Err(err));
+                                Err(WindowWriteError::Io(err)) => {
+                                    if is_reopenable_io_error(&err) {
+                                        match state.begin_reopen(*total_remaining, err) {
+                                            Ok(()) => continue,
+                                            Err(e) => {
+                                                state.fail_stream(total_remaining);
+                                                return Poll::Ready(Err(e));
+                                            }
+                                        }
+                                    }
+                                    state.fail_stream(total_remaining);
+                                    return Poll::Ready(Err(err));
+                                }
                             }
                         }
                         let Some(expected) = state.in_flight.take() else {
@@ -1904,7 +2012,7 @@ fn poll_per_chunk(
             cont.next_offset = cont.next_offset.saturating_add(want);
             let opener = Arc::clone(&cont.opener);
             let machine = cont.machine.clone();
-            let relay_via = cont.relay_via.clone();
+            let relay_gate = cont.relay_gate.clone();
             let path = cont.path.clone();
             let as_principal = cont.as_principal.clone();
             let timeout = cont.timeout;
@@ -1917,7 +2025,7 @@ fn poll_per_chunk(
                 open_continuation_chunk(
                     opener,
                     machine,
-                    relay_via,
+                    relay_gate,
                     path,
                     next_offset,
                     want,
@@ -1940,8 +2048,12 @@ fn poll_per_chunk(
                     *total_remaining = 0;
                     return Poll::Ready(Err(err));
                 }
-                Poll::Ready(Ok(chunk)) => {
+                Poll::Ready(Ok((chunk, upgraded_to_direct))) => {
                     *next_chunk = None;
+                    if upgraded_to_direct && let Some(cont) = continuation.as_mut() {
+                        cont.relay_gate = None;
+                        cont.as_principal = None;
+                    }
                     let active_cancel = chunk.chunk_cancel.clone();
                     let master = cancel.clone();
                     tokio::spawn(async move {
@@ -2052,14 +2164,17 @@ fn validate_get_reply(
     })
 }
 
+/// The `get` for one window, as a frame for the stream's channel. Through an unsealed relay
+/// (`relay` is its gate) the `get` is wrapped in an `op: "relay"` envelope naming the machine, and
+/// the frame can only be written through the gate.
 fn build_get_header(
     path: &str,
     offset: u64,
     length: Option<u64>,
     as_principal: Option<&str>,
     keep_open: bool,
-    relay_on: Option<&str>,
-) -> Vec<u8> {
+    relay: Option<&RelayGate>,
+) -> Frame {
     let mut inner = json!({
         "protocol": STREAM_PROTOCOL,
         "op": "get",
@@ -2072,27 +2187,31 @@ fn build_get_header(
     if keep_open {
         inner["keep_open"] = json!(true);
     }
-    let header = match relay_on {
-        Some(target) => {
+    match relay {
+        Some(gate) => {
             let mut envelope = json!({
                 "protocol": STREAM_PROTOCOL,
                 "op": "relay",
-                "on": target,
+                "on": gate.on(),
                 "request": inner,
             });
             if let Some(principal) = as_principal {
                 envelope["as"] = json!(principal);
             }
-            envelope
+            gate.frame(line_bytes(&envelope))
         }
         None => {
             if let Some(principal) = as_principal {
                 inner["as"] = json!(principal);
             }
-            inner
+            Frame::direct(line_bytes(&inner))
         }
-    };
-    let mut bytes = header.to_string().into_bytes();
+    }
+}
+
+/// `value` as one JSON line.
+fn line_bytes(value: &Value) -> Vec<u8> {
+    let mut bytes = value.to_string().into_bytes();
     bytes.push(b'\n');
     bytes
 }
@@ -2104,17 +2223,20 @@ fn is_done_frame(line: &[u8]) -> bool {
     map.len() == 1 && map.get("done") == Some(&Value::Bool(true))
 }
 
-/// Runs the `legion stream` `get` handshake on `stream` and returns a positioned [`ContentStream`].
+/// Runs the `legion stream` `get` handshake on `stream` and returns a positioned [`ContentStream`]
+/// recording `reported_route` (`Route::Direct` for direct sessions or `Route::Relay { via }` for
+/// direct-framed `get` running inside a sealed relayed SSH session).
 ///
 /// When `opener` advertises a [`WindowPolicy`], the initial request asks for `keep_open: true`
 /// capped at `initial_bytes`. If the remote speaks `keep_open`, subsequent adaptive pull-based
 /// windows run over the same channel with one window of read-ahead; otherwise, older remotes fall
 /// back to per-window channels with exponential backoff on channel refusals.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn handshake_get(
+pub(crate) async fn handshake_get_with_route(
     stream: RawStream,
     opener: Option<Arc<dyn StreamOpener>>,
     machine: &str,
+    reported_route: Route,
     path: &str,
     offset: u64,
     length: Option<u64>,
@@ -2124,10 +2246,12 @@ pub(crate) async fn handshake_get(
     options: ContentStreamOptions,
     on_greeting_capabilities: Option<&(dyn Fn(Vec<String>) + Send + Sync)>,
 ) -> Result<ContentStream, ErrorBody> {
-    handshake_get_inner(
-        stream,
+    handshake_get_from_source(
+        StreamStart::Raw(stream),
         opener,
         machine,
+        None,
+        reported_route,
         path,
         offset,
         length,
@@ -2154,10 +2278,11 @@ pub(crate) async fn handshake_get_with_options(
     cancel: CancellationToken,
     options: ContentStreamOptions,
 ) -> Result<ContentStream, ErrorBody> {
-    handshake_get_inner(
+    handshake_get_with_route(
         stream,
         opener,
         machine,
+        Route::Direct,
         path,
         offset,
         length,
@@ -2170,14 +2295,17 @@ pub(crate) async fn handshake_get_with_options(
     .await
 }
 
-/// Runs the `legion stream` `get` handshake on an already-greeted relayed stream and returns a
-/// positioned [`ContentStream`] recording `Route::Relay { via }`.
+/// Runs the `legion stream` `get` handshake on an already-greeted stream to the unsealed relay
+/// `relay` guards and returns a positioned [`ContentStream`] recording `Route::Relay { via }`.
+/// Every `get` the stream sends through the relay, the first and each later window, is written
+/// through `relay`; `opener` reopens the stream, on the machine's own route once its ratchet has
+/// engaged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handshake_get_relayed(
     stream: GreetedStream,
-    opener: Option<Arc<dyn StreamOpener>>,
+    opener: Arc<dyn StreamOpener>,
     machine: &str,
-    relay_via: &str,
+    relay: RelayGate,
     path: &str,
     offset: u64,
     length: Option<u64>,
@@ -2186,11 +2314,13 @@ pub(crate) async fn handshake_get_relayed(
     cancel: CancellationToken,
     options: ContentStreamOptions,
 ) -> Result<ContentStream, ErrorBody> {
+    let via = relay.via().to_owned();
     handshake_get_from_source(
         StreamStart::Greeted(stream),
-        opener,
+        Some(opener),
         machine,
-        Some(relay_via),
+        Some(relay),
+        Route::Relay { via },
         path,
         offset,
         length,
@@ -2209,42 +2339,12 @@ enum StreamStart {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handshake_get_inner(
-    stream: RawStream,
-    opener: Option<Arc<dyn StreamOpener>>,
-    machine: &str,
-    path: &str,
-    offset: u64,
-    length: Option<u64>,
-    as_principal: Option<&str>,
-    timeout: Duration,
-    cancel: CancellationToken,
-    options: ContentStreamOptions,
-    on_greeting_capabilities: Option<&(dyn Fn(Vec<String>) + Send + Sync)>,
-) -> Result<ContentStream, ErrorBody> {
-    handshake_get_from_source(
-        StreamStart::Raw(stream),
-        opener,
-        machine,
-        None,
-        path,
-        offset,
-        length,
-        as_principal,
-        timeout,
-        cancel,
-        options,
-        on_greeting_capabilities,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn handshake_get_from_source(
     stream: StreamStart,
     opener: Option<Arc<dyn StreamOpener>>,
     machine: &str,
-    relay_via: Option<&str>,
+    relay: Option<RelayGate>,
+    route: Route,
     path: &str,
     offset: u64,
     length: Option<u64>,
@@ -2258,16 +2358,21 @@ async fn handshake_get_from_source(
         .as_ref()
         .and_then(|o| o.window_policy())
         .filter(|p| p.initial_bytes > 0 && p.max_bytes >= p.initial_bytes);
-    let first_request_len = match policy {
-        Some(p) => Some(length.map_or(p.initial_bytes, |n| n.min(p.initial_bytes))),
-        None => length,
+    // Through an unsealed relay a window is never longer than `SSH_STREAM_MAX_WINDOW`, so the
+    // stream asks again at least that often and a ratchet engaging under it takes effect.
+    let first_request_len = match (policy, &relay) {
+        (Some(p), _) => Some(length.map_or(p.initial_bytes, |n| n.min(p.initial_bytes))),
+        (None, Some(_)) => {
+            Some(length.map_or(SSH_STREAM_MAX_WINDOW, |n| n.min(SSH_STREAM_MAX_WINDOW)))
+        }
+        (None, None) => length,
     };
     let request_keep_open = policy.is_some();
 
     let (opened, validated) = open_one_chunk(
         stream,
         machine,
-        relay_via,
+        relay.as_ref(),
         path,
         offset,
         first_request_len,
@@ -2295,13 +2400,6 @@ async fn handshake_get_from_source(
         }
     });
 
-    let route = match relay_via {
-        Some(via) => Route::Relay {
-            via: via.to_owned(),
-        },
-        None => Route::Direct,
-    };
-
     let mode = if let Some(policy) = policy
         && validated.keep_open
     {
@@ -2321,8 +2419,7 @@ async fn handshake_get_from_source(
         );
         StreamMode::KeepOpen(Box::new(KeepOpenState {
             live_channel,
-            pending_write: Vec::new(),
-            pending_write_pos: 0,
+            pending: None,
             need_flush: false,
             phase: KeepOpenPhase::Data {
                 remaining: validated.length,
@@ -2337,7 +2434,7 @@ async fn handshake_get_from_source(
             timeout,
             options,
             machine: machine.to_owned(),
-            relay_via: relay_via.map(str::to_owned),
+            relay_gate: relay,
             path: path.to_owned(),
             as_principal: as_principal.map(str::to_owned),
             expected_size: validated.size,
@@ -2352,15 +2449,21 @@ async fn handshake_get_from_source(
         }))
     } else {
         let chunk = ActiveChunk::from_opened(opened, validated.length);
-        let continuation = match (opener, policy) {
-            (Some(opener), Some(p)) if validated.length < total_length => Some(ChunkContinuation {
+        let chunk_bytes = match (policy, &relay) {
+            _ if validated.length >= total_length => None,
+            (Some(p), _) => Some(p.max_bytes),
+            (None, Some(_)) => Some(SSH_STREAM_MAX_WINDOW),
+            (None, None) => None,
+        };
+        let continuation = match (opener, chunk_bytes) {
+            (Some(opener), Some(chunk_bytes)) => Some(ChunkContinuation {
                 opener,
                 machine: machine.to_owned(),
-                relay_via: relay_via.map(str::to_owned),
+                relay_gate: relay,
                 path: path.to_owned(),
                 as_principal: as_principal.map(str::to_owned),
                 timeout,
-                chunk_bytes: p.max_bytes,
+                chunk_bytes,
                 next_offset: validated.offset.saturating_add(validated.length),
                 expected_size: validated.size,
                 expected_mtime: validated.mtime,
@@ -2395,7 +2498,7 @@ async fn handshake_get_from_source(
 async fn reopen_keep_open_channel(
     opener: Arc<dyn StreamOpener>,
     machine: String,
-    relay_via: Option<String>,
+    relay_gate: Option<RelayGate>,
     path: String,
     cursor_offset: u64,
     length: u64,
@@ -2407,70 +2510,18 @@ async fn reopen_keep_open_channel(
     expected_file_id: Option<u64>,
     cancel: CancellationToken,
 ) -> Result<ReopenedKeepOpen, io::Error> {
-    let deadline = Instant::now() + timeout;
-    let mut backoff = CHANNEL_REFUSED_INITIAL_BACKOFF;
-    let raw = loop {
-        match opener.open_stream(cancel.clone()).await {
-            Ok(raw) => break raw,
-            Err(StreamOpenError::ChannelRefused(body)) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::Error::other(body.message));
-                }
-                let delay = backoff.min(remaining);
-                backoff = backoff.saturating_mul(2).min(CHANNEL_REFUSED_MAX_BACKOFF);
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "content stream was cancelled",
-                        ));
-                    }
-                    () = tokio::time::sleep(delay) => {}
-                }
-            }
-            Err(StreamOpenError::DeadSession(body) | StreamOpenError::Failed(body)) => {
-                let kind = match body.code {
-                    ErrorCode::Denied => io::ErrorKind::PermissionDenied,
-                    ErrorCode::NotFound => io::ErrorKind::NotFound,
-                    ErrorCode::Timeout => io::ErrorKind::TimedOut,
-                    ErrorCode::Cancelled => io::ErrorKind::Interrupted,
-                    _ => io::ErrorKind::Other,
-                };
-                return Err(io::Error::new(kind, body.message));
-            }
-        }
-    };
-
-    let start = if let Some(ref via) = relay_via {
-        let greeted = greet_raw_stream(raw, via, STREAM_BUF_BYTES, timeout, &cancel)
-            .await
-            .map_err(|err| io::Error::other(err.message))?;
-        if !greeted.capabilities.iter().any(|c| c == CAP_STREAM_RELAY) {
-            greeted.cancel.cancel();
-            return Err(io::Error::other(format!(
-                "{via} needs an update before it can pass files along from {machine}."
-            )));
-        }
-        StreamStart::Greeted(greeted)
-    } else {
-        StreamStart::Raw(raw)
-    };
-
-    let (opened, validated) = open_one_chunk(
-        start,
+    let window = open_window(
+        &opener,
         &machine,
-        relay_via.as_deref(),
+        relay_gate.as_ref(),
         &path,
         cursor_offset,
-        Some(length),
+        length,
         as_principal.as_deref(),
         true,
         timeout,
         max_busy_lines,
-        cancel,
-        None,
+        &cancel,
     )
     .await
     .map_err(|err| {
@@ -2484,11 +2535,11 @@ async fn reopen_keep_open_channel(
         io::Error::new(kind, err.message)
     })?;
 
-    if validated.size != expected_size
-        || validated.mtime != expected_mtime
-        || validated.file_id != expected_file_id
+    if window.validated.size != expected_size
+        || window.validated.mtime != expected_mtime
+        || window.validated.file_id != expected_file_id
     {
-        opened.channel_cancel.cancel();
+        window.opened.channel_cancel.cancel();
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "file changed on remote node while streaming",
@@ -2496,9 +2547,10 @@ async fn reopen_keep_open_channel(
     }
 
     Ok(ReopenedKeepOpen {
-        opened,
-        validated,
+        opened: window.opened,
+        validated: window.validated,
         cursor_offset,
+        upgraded_to_direct: window.upgraded_to_direct,
     })
 }
 
@@ -2506,7 +2558,7 @@ async fn reopen_keep_open_channel(
 async fn open_continuation_chunk(
     opener: Arc<dyn StreamOpener>,
     machine: String,
-    relay_via: Option<String>,
+    relay_gate: Option<RelayGate>,
     path: String,
     offset: u64,
     length: u64,
@@ -2516,24 +2568,163 @@ async fn open_continuation_chunk(
     expected_mtime: ContentTime,
     expected_file_id: Option<u64>,
     cancel: CancellationToken,
-) -> Result<ActiveChunk, io::Error> {
+) -> Result<(ActiveChunk, bool), io::Error> {
+    let window = open_window(
+        &opener,
+        &machine,
+        relay_gate.as_ref(),
+        &path,
+        offset,
+        length,
+        as_principal.as_deref(),
+        false,
+        timeout,
+        DEFAULT_MAX_BUSY_LINES,
+        &cancel,
+    )
+    .await
+    .map_err(|err| match err.code {
+        ErrorCode::Cancelled => io::Error::new(io::ErrorKind::Interrupted, err.message),
+        _ => io::Error::other(err.message),
+    })?;
+
+    if window.validated.size != expected_size
+        || window.validated.mtime != expected_mtime
+        || window.validated.file_id != expected_file_id
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file changed on remote node while streaming",
+        ));
+    }
+    Ok((
+        ActiveChunk::from_opened(window.opened, window.validated.length),
+        window.upgraded_to_direct,
+    ))
+}
+
+/// One window channel opened through a [`StreamOpener`] and positioned by its `get` handshake.
+struct OpenedWindow {
+    opened: OpenedChannel,
+    validated: ValidatedGet,
+    /// The channel goes straight to the machine now, no longer through the stream's relay.
+    upgraded_to_direct: bool,
+}
+
+/// Opens a fresh channel through `opener` and runs the `get` handshake for `length` bytes at
+/// `offset`, for every reopened `keep_open` channel and every continuation chunk.
+///
+/// While the stream goes through the unsealed relay `relay` guards, the opener reopens on the
+/// relay until the machine's ratchet engages and on the machine's own route from then on. A
+/// window whose relay leg fails (the channel, the greeting, the gate refusing its `get`, or the
+/// relay's answer) after the ratchet engaged is asked once more, which then goes over the
+/// machine's own route, so a relay cannot end the stream by failing once it may no longer carry
+/// it.
+#[allow(clippy::too_many_arguments)]
+async fn open_window(
+    opener: &Arc<dyn StreamOpener>,
+    machine: &str,
+    relay: Option<&RelayGate>,
+    path: &str,
+    offset: u64,
+    length: u64,
+    as_principal: Option<&str>,
+    keep_open: bool,
+    timeout: Duration,
+    max_busy_lines: usize,
+    cancel: &CancellationToken,
+) -> Result<OpenedWindow, ErrorBody> {
+    let mut asked_again = false;
+    loop {
+        let mut through_relay = relay.is_some() && !opener.should_upgrade_from_relay();
+        let answered = async {
+            let (raw, upgraded_to_direct) =
+                open_stream_for_window(opener, timeout, cancel).await?;
+            through_relay = relay.is_some() && !upgraded_to_direct;
+            let (gate, as_principal) = if upgraded_to_direct {
+                (None, None)
+            } else {
+                (relay, as_principal)
+            };
+            let start = match gate {
+                Some(gate) => {
+                    let via = gate.via();
+                    let greeted =
+                        greet_raw_stream(raw, via, STREAM_BUF_BYTES, timeout, cancel).await?;
+                    if !greeted.capabilities.iter().any(|c| c == CAP_STREAM_RELAY) {
+                        greeted.cancel.cancel();
+                        return Err(ErrorBody::new(
+                            ErrorCode::Unsupported,
+                            format!(
+                                "{via} needs an update before it can pass files along from {machine}."
+                            ),
+                        )
+                        .with_machine(via));
+                    }
+                    StreamStart::Greeted(greeted)
+                }
+                None => StreamStart::Raw(raw),
+            };
+            let (opened, validated) = open_one_chunk(
+                start,
+                machine,
+                gate,
+                path,
+                offset,
+                Some(length),
+                as_principal,
+                keep_open,
+                timeout,
+                max_busy_lines,
+                cancel.clone(),
+                None,
+            )
+            .await?;
+            Ok(OpenedWindow {
+                opened,
+                validated,
+                upgraded_to_direct,
+            })
+        }
+        .await;
+        match answered {
+            Err(err)
+                if !asked_again
+                    && through_relay
+                    && err.code != ErrorCode::Cancelled
+                    && opener.should_upgrade_from_relay() =>
+            {
+                asked_again = true;
+            }
+            answered => return answered,
+        }
+    }
+}
+
+/// Opens a fresh channel through `opener` for a window, retrying refused channels with backoff
+/// until `timeout`. Returns the channel and whether it goes straight to the machine.
+async fn open_stream_for_window(
+    opener: &Arc<dyn StreamOpener>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(RawStream, bool), ErrorBody> {
     let deadline = Instant::now() + timeout;
     let mut backoff = CHANNEL_REFUSED_INITIAL_BACKOFF;
-    let raw = loop {
-        match opener.open_stream(cancel.clone()).await {
-            Ok(raw) => break raw,
+    loop {
+        match opener.open_stream_for_reopen(cancel.clone()).await {
+            Ok(pair) => return Ok(pair),
             Err(StreamOpenError::ChannelRefused(body)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(io::Error::other(body.message));
+                    return Err(body);
                 }
                 let delay = backoff.min(remaining);
                 backoff = backoff.saturating_mul(2).min(CHANNEL_REFUSED_MAX_BACKOFF);
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
+                        return Err(ErrorBody::new(
+                            ErrorCode::Cancelled,
                             "content stream was cancelled",
                         ));
                     }
@@ -2541,58 +2732,17 @@ async fn open_continuation_chunk(
                 }
             }
             Err(StreamOpenError::DeadSession(body) | StreamOpenError::Failed(body)) => {
-                return Err(io::Error::other(body.message));
+                return Err(body);
             }
         }
-    };
-    let start = if let Some(ref via) = relay_via {
-        let greeted = greet_raw_stream(raw, via, STREAM_BUF_BYTES, timeout, &cancel)
-            .await
-            .map_err(|err| io::Error::other(err.message))?;
-        if !greeted.capabilities.iter().any(|c| c == CAP_STREAM_RELAY) {
-            greeted.cancel.cancel();
-            return Err(io::Error::other(format!(
-                "{via} needs an update before it can pass files along from {machine}."
-            )));
-        }
-        StreamStart::Greeted(greeted)
-    } else {
-        StreamStart::Raw(raw)
-    };
-    let (opened, validated) = open_one_chunk(
-        start,
-        &machine,
-        relay_via.as_deref(),
-        &path,
-        offset,
-        Some(length),
-        as_principal.as_deref(),
-        false,
-        timeout,
-        DEFAULT_MAX_BUSY_LINES,
-        cancel,
-        None,
-    )
-    .await
-    .map_err(|err| io::Error::other(err.message))?;
-
-    if validated.size != expected_size
-        || validated.mtime != expected_mtime
-        || validated.file_id != expected_file_id
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file changed on remote node while streaming",
-        ));
     }
-    Ok(ActiveChunk::from_opened(opened, validated.length))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn open_one_chunk(
     stream: StreamStart,
     machine: &str,
-    relay_via: Option<&str>,
+    relay: Option<&RelayGate>,
     path: &str,
     offset: u64,
     length: Option<u64>,
@@ -2625,21 +2775,24 @@ async fn open_one_chunk(
             ),
         };
 
-    let header_bytes = build_get_header(
-        path,
-        offset,
-        length,
-        as_principal,
-        keep_open,
-        relay_via.map(|_| machine),
-    );
-    let io_peer = relay_via.unwrap_or(machine);
+    let mut header = build_get_header(path, offset, length, as_principal, keep_open, relay);
+    let io_peer = relay.map_or(machine, RelayGate::via);
 
     let handshake = async {
-        writer
-            .write_all(&header_bytes)
+        header
+            .write_to(&mut writer)
             .await
-            .map_err(|err| stream_io_error(io_peer, "writing stream header", &err, &stderr))?;
+            .map_err(|err| match err {
+                FrameWriteError::Refused(refusal) => refusal,
+                FrameWriteError::Io { error, started } => {
+                    let err = stream_io_error(io_peer, "writing stream header", &error, &stderr);
+                    match relay {
+                        // Nothing reached the relay: its failure ends only this attempt.
+                        Some(gate) if !started => crate::unsent_via(err, gate.via()),
+                        _ => err,
+                    }
+                }
+            })?;
         writer
             .flush()
             .await
@@ -2665,13 +2818,16 @@ async fn open_one_chunk(
             )
             .with_machine(machine));
         }
-        res = tokio::time::timeout(timeout, handshake) => match res {
+        // A deadline this process slept through (a phone app frozen in the background) gets a
+        // short grace for the reply that may already be waiting, and is reported to the link so
+        // it can retry the read on a fresh session.
+        res = crate::suspend::timeout(timeout, handshake) => match res {
             Ok(Ok(ready)) => ready,
             Ok(Err(err)) => {
                 chunk_cancel.cancel();
                 return Err(err);
             }
-            Err(_) => {
+            Err(elapsed) => {
                 chunk_cancel.cancel();
                 let mut err = ErrorBody::new(
                     ErrorCode::Timeout,
@@ -2686,6 +2842,9 @@ async fn open_one_chunk(
                     if !text.is_empty() {
                         err = err.with_hint(format!("Remote stderr: {text}"));
                     }
+                }
+                if elapsed.slept {
+                    crate::suspend::note_slept();
                 }
                 return Err(err);
             }
@@ -2818,7 +2977,7 @@ async fn read_get_ready<R: AsyncRead + Unpin>(
     }
 }
 
-async fn read_bounded_line<R: AsyncRead + Unpin>(
+pub(crate) async fn read_bounded_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     out: &mut Vec<u8>,
     limit: usize,
@@ -4965,5 +5124,263 @@ mod tests {
         s3.read_to_end(&mut out3).await.unwrap();
         assert_eq!(out3, *payload);
         assert_eq!(session_opens.load(Ordering::SeqCst), 3);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Streams through an unsealed relay
+    // -----------------------------------------------------------------------------------------
+
+    /// The `get` headers channels were asked for, each with the node it went to.
+    type SeenRequests = Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>;
+
+    /// One `legion stream` channel on `node` serving `get` windows of `payload`, relayed or
+    /// direct, and logging each header it is sent. `after_first_ready` runs once, between the
+    /// first window's ready line and its bytes.
+    fn serve_get_channel(
+        node: &'static str,
+        payload: Arc<Vec<u8>>,
+        seen: SeenRequests,
+        mut after_first_ready: Option<Box<dyn FnOnce() + Send>>,
+    ) -> RawStream {
+        let (client_in, mut server_out) = tokio::io::duplex(256 * 1024);
+        let (server_in, client_out) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let greeting = b"{\"protocol\":1,\"capabilities\":[\"stream.relay\"]}\n";
+            if server_out.write_all(greeting).await.is_err() {
+                return;
+            }
+            let mut reader = BufReader::new(server_in);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let header: Value = serde_json::from_str(&line).unwrap();
+                seen.lock().unwrap().push((node, header.clone()));
+                let request = header.get("request").cloned().unwrap_or(header);
+                let keep_open = request["keep_open"].as_bool().unwrap_or(false);
+                let size = payload.len();
+                let offset = usize::try_from(request["offset"].as_u64().unwrap_or(0))
+                    .unwrap()
+                    .min(size);
+                let length = request["length"].as_u64().map_or(size - offset, |n| {
+                    usize::try_from(n).unwrap().min(size - offset)
+                });
+                let ready = json!({
+                    "size": size,
+                    "offset": offset,
+                    "length": length,
+                    "mtime": { "secs": 1_700_000_000i64, "nanos": 0u32 },
+                    "keep_open": keep_open,
+                });
+                if server_out
+                    .write_all(format!("{ready}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if let Some(hook) = after_first_ready.take() {
+                    hook();
+                }
+                if server_out
+                    .write_all(&payload[offset..offset + length])
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if !keep_open {
+                    break;
+                }
+                if server_out.write_all(b"{\"done\":true}\n").await.is_err() {
+                    break;
+                }
+                let _ = server_out.flush().await;
+            }
+            let _ = server_out.shutdown().await;
+        });
+        RawStream {
+            reader: Box::new(client_in),
+            writer: Box::new(client_out),
+            stderr: None,
+            cancel: CancellationToken::new(),
+            park: None,
+            guard: None,
+        }
+    }
+
+    /// Reopens a stream on `pi`'s own route, as a sealed session would, without ever reporting
+    /// the move ahead of a reopen. That stands in for a ratchet engaging between a stream's own
+    /// check and its gate's, so only the gate keeps the next window from the relay.
+    struct OwnRouteOnReopen {
+        policy: Option<WindowPolicy>,
+        payload: Arc<Vec<u8>>,
+        seen: SeenRequests,
+    }
+
+    impl StreamOpener for OwnRouteOnReopen {
+        fn window_policy(&self) -> Option<WindowPolicy> {
+            self.policy
+        }
+
+        fn open_stream(
+            &self,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>> {
+            let raw = serve_get_channel(
+                "pi",
+                Arc::clone(&self.payload),
+                Arc::clone(&self.seen),
+                None,
+            );
+            Box::pin(async move { Ok(raw) })
+        }
+
+        fn open_stream_for_reopen(&self, cancel: CancellationToken) -> ReopenedStreamFuture<'_> {
+            Box::pin(async move { Ok((self.open_stream(cancel).await?, true)) })
+        }
+    }
+
+    /// `tower`, paired, and `pi`, learned through it and not ratcheted. Neither is ever
+    /// connected to: the streams under test are handed their channels.
+    fn relay_link() -> Link {
+        let target = crate::SshTarget {
+            hosts: vec!["192.0.2.1".to_owned()],
+            port: 22,
+            user: "me".to_owned(),
+            host_keys: vec!["ssh-ed25519 AAAA".to_owned()],
+        };
+        let mut config = LinkConfig::default();
+        config.upsert_node(NodeLink::ssh("tower", target.clone(), None));
+        config.upsert_node(NodeLink::learned("pi", target, None, "tower"));
+        let opener: SessionOpener = Arc::new(|entry, _, _| {
+            Box::pin(async move {
+                Err(
+                    ErrorBody::new(ErrorCode::Unreachable, "Not reachable in this test.")
+                        .with_machine(&entry.node),
+                )
+            })
+        });
+        Link::with_opener(config, LinkOptions::default(), opener)
+    }
+
+    /// Opens `pi`'s file through the unsealed relay `tower` on the channel `relay`.
+    async fn open_relayed(
+        link: &Link,
+        opener: Arc<OwnRouteOnReopen>,
+        relay: RawStream,
+        length: Option<u64>,
+    ) -> ContentStream {
+        let cancel = CancellationToken::new();
+        let timeout = Duration::from_secs(5);
+        let greeted = greet_raw_stream(relay, "tower", STREAM_BUF_BYTES, timeout, &cancel)
+            .await
+            .unwrap();
+        let gate = link.relay_gate("tower", &crate::relay_gate::Reach::One("pi".to_owned()));
+        handshake_get_relayed(
+            greeted,
+            opener,
+            "pi",
+            gate,
+            "/home/me/notes.bin",
+            0,
+            length,
+            None,
+            timeout,
+            cancel,
+            ContentStreamOptions::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The node, offset and length of each `get` asked for, relayed or direct.
+    fn asked(seen: &SeenRequests) -> Vec<(&'static str, u64, Option<u64>)> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|(node, header)| {
+                let request = header.get("request").unwrap_or(header);
+                (
+                    *node,
+                    request["offset"].as_u64().unwrap(),
+                    request["length"].as_u64(),
+                )
+            })
+            .collect()
+    }
+
+    /// A ratchet engaging between a relayed window's ready line and its bytes keeps the next
+    /// window from the relay at the read that would have asked for it ahead: the bytes read
+    /// stand, and the rest comes over the machine's own route.
+    #[tokio::test]
+    async fn a_ratchet_under_a_relayed_window_moves_the_read_ahead_to_the_machines_own_route() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..64u8).collect());
+        let seen = SeenRequests::default();
+        let link = relay_link();
+        let ratchet = link.clone();
+        let relay = serve_get_channel(
+            "tower",
+            Arc::clone(&payload),
+            Arc::clone(&seen),
+            Some(Box::new(move || ratchet.mark_node_sealed("pi"))),
+        );
+        let opener = Arc::new(OwnRouteOnReopen {
+            policy: Some(WindowPolicy {
+                initial_bytes: 16,
+                max_bytes: 16,
+            }),
+            payload: Arc::clone(&payload),
+            seen: Arc::clone(&seen),
+        });
+        let mut stream = open_relayed(&link, opener, relay, None).await;
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, *payload);
+        let asked = asked(&seen);
+        assert_eq!(asked[0], ("tower", 0, Some(16)), "{asked:?}");
+        assert!(
+            asked[1..].iter().all(|(node, _, _)| *node == "pi"),
+            "{asked:?}"
+        );
+        assert_eq!(asked[1].1, 16, "{asked:?}");
+    }
+
+    /// Through an unsealed relay, a stream with no window policy still asks again at least every
+    /// [`SSH_STREAM_MAX_WINDOW`] bytes, however long a range it was opened for, so a ratchet
+    /// engaging under it takes effect by the next chunk.
+    #[tokio::test]
+    async fn a_relayed_stream_without_a_window_policy_asks_again_every_four_mib() {
+        let window = usize::try_from(SSH_STREAM_MAX_WINDOW).unwrap();
+        let payload: Arc<Vec<u8>> = Arc::new((0..window + 16).map(|i| (i % 251) as u8).collect());
+        for length in [None, Some(SSH_STREAM_MAX_WINDOW + 1024 * 1024)] {
+            let seen = SeenRequests::default();
+            let link = relay_link();
+            let relay = serve_get_channel("tower", Arc::clone(&payload), Arc::clone(&seen), None);
+            let opener = Arc::new(OwnRouteOnReopen {
+                policy: None,
+                payload: Arc::clone(&payload),
+                seen: Arc::clone(&seen),
+            });
+            let mut stream = open_relayed(&link, opener, relay, length).await;
+            let mut all = Vec::new();
+            stream.read_to_end(&mut all).await.unwrap();
+            assert_eq!(all.len(), payload.len(), "opened for {length:?}");
+            assert!(all == *payload, "opened for {length:?}");
+            let asked = asked(&seen);
+            assert_eq!(
+                asked[0],
+                ("tower", 0, Some(SSH_STREAM_MAX_WINDOW)),
+                "opened for {length:?}: {asked:?}"
+            );
+            assert_eq!(asked.len(), 2, "opened for {length:?}: {asked:?}");
+            assert_eq!(asked[1].0, "pi", "opened for {length:?}: {asked:?}");
+            assert_eq!(
+                asked[1].1, SSH_STREAM_MAX_WINDOW,
+                "opened for {length:?}: {asked:?}"
+            );
+        }
     }
 }

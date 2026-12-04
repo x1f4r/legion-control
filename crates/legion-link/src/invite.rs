@@ -930,6 +930,7 @@ mod enrol_client {
                 },
                 probe_cancel,
                 EventSink::discard(),
+                None,
             ),
         )
         .await;

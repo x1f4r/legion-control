@@ -633,8 +633,9 @@ pub async fn repair_store(
     Ok(result)
 }
 
-/// Closes cached sessions on mobile platforms after resuming from background or sleep so the next
-/// refresh opens fresh sockets instead of stalling on half-open TCP connections, and probes the
+/// Sets cached sessions aside on mobile platforms after resuming from background or sleep so the
+/// next refresh opens fresh sockets instead of stalling on half-open TCP connections, closing the
+/// idle ones at once and the rest once the calls and reads they carry finish, and probes the
 /// loopback content listener in case the OS reclaimed it while backgrounded.
 #[tauri::command]
 pub async fn invalidate_sessions(
@@ -646,7 +647,7 @@ pub async fn invalidate_sessions(
     {
         let _resume_guard = updater.0.track_external_operation();
         content.0.on_app_resumed();
-        backend.0.invalidate_sessions().await
+        backend.0.retire_sessions().await
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {

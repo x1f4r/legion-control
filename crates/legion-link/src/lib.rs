@@ -100,10 +100,13 @@ pub mod link;
 #[cfg(feature = "local")]
 pub mod local;
 pub mod put;
+pub mod relay_gate;
 pub mod session;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 pub mod stderr;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 /// Structured `details.reason` for a pinned host key mismatch (`code: "denied"`).
 pub const REASON_HOST_KEY_MISMATCH: &str = "host_key_mismatch";
@@ -126,9 +129,19 @@ pub const REASON_UNREACHABLE: &str = "unreachable";
 /// Structured `details.reason` when the remote side emits too much non-protocol output before
 /// answering `hello` (`code: "unreachable"`).
 pub const REASON_NON_PROTOCOL_OUTPUT: &str = "non_protocol_output";
-/// Structured `details.reason` when a relay node does not advertise `stream.relay` and needs an
-/// update before it can pass files along from another machine (`code: "unsupported"`).
+/// Structured `details.reason` when a relay node does not advertise `stream.relay` (or
+/// `stream.relay.tunnel` for sealed sessions) and needs an update (`code: "unsupported"`).
 pub const REASON_RELAY_TOO_OLD: &str = "relay_too_old";
+/// Structured `details.reason` when a target node does not advertise `stream.tunnel` and needs an
+/// update before it can accept sealed relayed sessions (`code: "unsupported"`).
+pub const REASON_TARGET_TOO_OLD: &str = "target_too_old";
+/// Structured `details.reason` when a node previously completed a sealed session and no reachable
+/// relay can open a sealed tunnel, so the client refuses to fall back to the legacy unsealed
+/// `relay` path (`code: "unsupported"`).
+pub const REASON_SEAL_REQUIRED: &str = "seal_required";
+/// Structured `details.reason` when a target node's `op: "tunnel"` cannot reach its own local
+/// `sshd` on loopback or any locally assigned advertised address (`code: "unreachable"`).
+pub const REASON_OWN_SSHD_UNREACHABLE: &str = "own_sshd_unreachable";
 /// Structured `details.reason` when neither this device nor its relay knows a machine by that name
 /// (`code: "not_found"`).
 pub const REASON_UNKNOWN_MACHINE: &str = "unknown_machine";
@@ -137,11 +150,18 @@ pub const REASON_UNKNOWN_MACHINE: &str = "unknown_machine";
 /// already written to the wire or when an error came back from the node.
 pub const DETAIL_SENT: &str = "sent";
 
-/// Removes any caller-reserved [`DETAIL_SENT`] key from an error received over the wire so a
-/// remote node can never spoof `details.sent = false` to trigger failover or retries.
+/// Removes what only this device may say from an error received over the wire: the
+/// [`DETAIL_SENT`] key, so a remote node can never spoof `details.sent = false` to trigger failover
+/// or retries, and a [`REASON_SEAL_REQUIRED`] reason with its `cause`, so a remote error never
+/// reads as this device's own sealed-session refusal (see
+/// [`relay_gate::is_local_seal_refusal`]).
 pub(crate) fn strip_remote_sent(mut err: legion_proto::ErrorBody) -> legion_proto::ErrorBody {
     if let Some(serde_json::Value::Object(ref mut obj)) = err.details {
         obj.remove(DETAIL_SENT);
+        if obj.get("reason").and_then(serde_json::Value::as_str) == Some(REASON_SEAL_REQUIRED) {
+            obj.remove("reason");
+            obj.remove("cause");
+        }
         if obj.is_empty() {
             err.details = None;
         }
@@ -162,6 +182,24 @@ pub(crate) fn mark_not_sent(mut err: legion_proto::ErrorBody) -> legion_proto::E
         });
     }
     err.details = Some(details);
+    err
+}
+
+/// Marks a failure of the relay `relay` that happened before any request for another machine was
+/// written to it: nothing was sent (`details.sent = false`), and `details.relay` names the relay.
+/// Under the relay's-word rule such a failure ends only the attempt through that relay.
+pub(crate) fn unsent_via(err: legion_proto::ErrorBody, relay: &str) -> legion_proto::ErrorBody {
+    let mut err = mark_not_sent(err);
+    if let Some(obj) = err
+        .details
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        obj.insert(
+            "relay".to_owned(),
+            serde_json::Value::String(relay.to_owned()),
+        );
+    }
     err
 }
 
@@ -218,8 +256,8 @@ pub(crate) fn decode_remote_error(
 
 pub use command::{RemoteOs, Subcommand, remote_command, validate_program};
 pub use content::{
-    CAP_STREAM_RELAY, ContentStream, ContentTime, DEFAULT_MAX_PARKED_STREAMS, RawStream,
-    StreamOpenError, StreamOpener,
+    CAP_STREAM_RELAY, CAP_STREAM_RELAY_TUNNEL, CAP_STREAM_TUNNEL, ContentStream, ContentTime,
+    DEFAULT_MAX_PARKED_STREAMS, RawStream, StreamOpenError, StreamOpener,
 };
 pub use invite::{
     DEFAULT_ENROL_TIMEOUT, Enrolled, FleetPushOutcome, INVITE_PREFIX, INVITE_VERSION, Invite,
@@ -230,14 +268,16 @@ pub use invite::{enrol, restore_pairing};
 #[cfg(feature = "ssh")]
 pub use key::DeviceKey;
 pub use link::{
-    ConflictingIdentityReport, ContentRoutePolicy, DEFAULT_CHANNEL_REFUSED_RECONNECT_COOLDOWN,
-    DEFAULT_IDLE_TIMEOUT, DEFAULT_UNSYNCED_BACKOFF, DisagreementReport, LearnDisagreement,
-    LearnRejection, LearnReport, Link, LinkConfig, LinkOptions, MAX_CONFIGURED_NODES,
-    MAX_ENDPOINT_FIELD_LEN, MAX_ENDPOINT_HOST_KEY_LEN, MAX_ENDPOINT_HOST_KEYS, MAX_ENDPOINT_HOSTS,
-    MachineRouteStatus, NodeLink, NodeOrigin, PendingIdentityChange, Route, RoutedValue,
-    SessionOpener, parse_optional_target, public_key_fingerprint,
+    ConfigChangeHook, ConflictingIdentityReport, ContentRoutePolicy,
+    DEFAULT_CHANNEL_REFUSED_RECONNECT_COOLDOWN, DEFAULT_IDLE_TIMEOUT, DEFAULT_UNSYNCED_BACKOFF,
+    DisagreementReport, LearnDisagreement, LearnRejection, LearnReport, Link, LinkConfig,
+    LinkOptions, MAX_CONFIGURED_NODES, MAX_ENDPOINT_FIELD_LEN, MAX_ENDPOINT_HOST_KEY_LEN,
+    MAX_ENDPOINT_HOST_KEYS, MAX_ENDPOINT_HOSTS, MachineRouteStatus, NodeLink, NodeOrigin,
+    PendingIdentityChange, RatchetMemory, Route, RoutedValue, SessionOpener, parse_optional_target,
+    public_key_fingerprint,
 };
 pub use put::{CAP_IF_EXISTS, PutIfExists, PutRequest, PutResult, PutStream};
+pub use relay_gate::is_local_seal_refusal;
 pub use session::{
     CallError, OpenError, Session, SessionInfo, TransportHandle, cancel_reply_timeout,
 };
@@ -249,6 +289,8 @@ pub use stderr::StderrTail;
 pub use legion_proto as proto;
 /// Cancellation token re-exported from `tokio-util`.
 pub use tokio_util::sync::CancellationToken;
+
+mod suspend;
 
 #[cfg(test)]
 mod decode_tests {
