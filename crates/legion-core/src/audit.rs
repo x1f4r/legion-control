@@ -381,10 +381,11 @@ const SECRET_WORDS: [&str; 12] = [
     "access_key",
 ];
 /// Keys that are a secret only when they are the whole key, after `-` is read as `_`: as part of a
-/// longer key they mean too many other things.
-const SECRET_KEYS: [&str; 4] = ["auth", "pass", "pw", "pwd"];
-/// Endings that make a key a secret, after `-` is read as `_`: `signing_key`, `basic_auth`.
-const SECRET_KEY_ENDINGS: [&str; 3] = ["_key", "_auth", "_pass"];
+/// longer key they mean too many other things. `SSHPASS` is the password `sshpass -e` reads.
+const SECRET_KEYS: [&str; 5] = ["auth", "pass", "pw", "pwd", "sshpass"];
+/// Endings that make a key a secret, after `-` is read as `_`: `signing_key`, `basic_auth`,
+/// `MYSQL_PWD`.
+const SECRET_KEY_ENDINGS: [&str; 4] = ["_key", "_auth", "_pass", "_pwd"];
 /// Flags whose value is a secret besides those named like a secret key: `-p` takes a password for
 /// `sshpass` and others, and `-u`/`--user` takes `user:password` for `curl`.
 const SECRET_FLAGS: [&str; 3] = ["p", "u", "user"];
@@ -609,15 +610,30 @@ fn has_a_token(text: &str) -> bool {
 }
 
 /// `password=…`, `password = …`, `"api-key": …`, `?access_token=…`: a secret's name followed by
-/// `=` or `:`, with spaces or quotes between.
+/// `=` or `:`, with spaces or quotes between. Or a key or flag that names a secret only as a whole
+/// or by how it ends, given a value with `=`: `DB_PASS=…`, `--pass=…`, `--user=me:…`.
 fn assigns_a_secret(text: &str) -> bool {
-    let text = normalise(text);
+    let lower = normalise(text);
     SECRET_WORDS.iter().any(|word| {
-        text.match_indices(word).any(|(at, _)| {
-            text[at + word.len()..]
+        lower.match_indices(word).any(|(at, _)| {
+            lower[at + word.len()..]
                 .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
                 .starts_with(['=', ':'])
         })
+    }) || text.match_indices('=').any(|(at, _)| {
+        let key = text[..at]
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+            .next()
+            .unwrap_or_default();
+        let name = normalise(key.trim_start_matches('-'));
+        // `:` is left out, as `auth: failed` is how a message reads, and so is `PWD`, the shell's
+        // working directory.
+        name != "pwd"
+            && (SECRET_KEYS.contains(&name.as_str())
+                || SECRET_KEY_ENDINGS
+                    .iter()
+                    .any(|ending| name.ends_with(ending))
+                || (key.starts_with('-') && SECRET_FLAGS.contains(&name.as_str())))
     })
 }
 
@@ -887,6 +903,56 @@ mod tests {
             redact_command(&words(&["sh", "-c", "mysql -phunter2 db"])),
             ["sh", "-c", REDACTED]
         );
+    }
+
+    #[test]
+    fn a_secret_assigned_to_a_key_or_flag_that_names_one_is_redacted() {
+        // Keys and flags that name a secret only as a whole, or by how they end, given a value
+        // with `=` inside a string: an argument list already redacts them one by one.
+        for secret in [
+            "curl --user=me:hunter2 https://example.com",
+            "tool --pass=hunter2",
+            "deploy --signing-key=abc",
+            "DB_PASS=hunter2 ./migrate",
+            "MYSQL_PWD=hunter2 mysql db",
+            "SSHPASS=hunter2 sshpass -e ssh tower",
+            "https://example.com/hook?auth=abc",
+            "sh -c 'curl --user=me:hunter2 https://example.com'",
+        ] {
+            assert!(is_redacted(&recorded(json!(secret))), "{secret:?} was kept");
+            assert!(is_redacted(&redact_message(secret)), "{secret:?} was kept");
+        }
+        let kept = recorded(json!(["curl", "--user=me:hunter2", "https://example.com"]));
+        assert!(is_redacted(&kept[1]), "{kept}");
+        let sshpass = ["env", "SSHPASS=hunter2", "sshpass", "-e", "ssh", "tower"];
+        let kept = recorded(json!(sshpass));
+        assert!(is_redacted(&kept[1]), "{kept}");
+        assert_eq!(kept[2], json!("sshpass"));
+        assert_eq!(
+            redact_command(&words(&sshpass)),
+            ["env", "SSHPASS=[redacted]", "sshpass", "-e", "ssh", "tower"]
+        );
+        assert_eq!(
+            redact_command(&words(&[
+                "sh",
+                "-c",
+                "curl --user=me:hunter2 https://example.com"
+            ])),
+            ["sh", "-c", REDACTED]
+        );
+        for plain in [
+            "user=me",
+            "PWD=/home/me",
+            "OLDPWD=/home/me",
+            "ssh -o PasswordAuthentication=no tower",
+            "auth: failed",
+            "monkey=1",
+            "a == b",
+            "https://example.com/docs?page=2",
+        ] {
+            assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
+            assert_eq!(redact_message(plain), json!(plain), "{plain:?}");
+        }
     }
 
     #[test]

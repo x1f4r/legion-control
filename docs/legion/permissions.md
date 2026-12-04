@@ -517,7 +517,10 @@ Before writing to `audit.jsonl`, sensitive arguments and error messages are repl
 - Environment maps (`env`): variable names are kept and every value is replaced by its byte length.
 - Keys naming a secret (`password`, `passwd`, `passphrase`, `secret`, `token`, `credential`,
   `cookie`, `authorization`, `api_key`, `apikey`, `private_key`, `access_key`, whole keys `auth`,
-  `pass`, `pw`, `pwd`, and endings `_key`, `_auth`, `_pass`, matching `-` and `_` case-insensitively).
+  `pass`, `pw`, `pwd`, `sshpass`, and endings `_key`, `_auth`, `_pass`, `_pwd`, matching `-` and
+  `_` case-insensitively). Inside a string, those whole keys and endings, and the `--user` flag,
+  count when given a value with `=`: `DB_PASS=…`, `MYSQL_PWD=…`, `--pass=…`, `--user=me:…`
+  (`PWD=`, the shell's working directory, is kept).
 - Argument values following secret flags (`-p`, `-u`, `--user`, `--password`, `--token`,
   `--api-key`, etc.), and a password written against the flag in the same word by a program
   that takes one so: `-phunter2` after the MySQL and MariaDB tools, `sshpass`, `7z` or `rar`, and
