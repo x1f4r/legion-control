@@ -1,10 +1,11 @@
 //! The IP addresses assigned to this machine's network interfaces.
 //!
 //! Read straight from the operating system's own interface table (`getifaddrs` on Unix,
-//! `GetAdaptersAddresses` on Windows), so an address is listed only while an interface holds it.
-//! Nothing is bound or sent to find out. Every kind of interface counts: loopback, Ethernet and
-//! Wi-Fi, and tunnel adapters without a hardware address (WireGuard, Wintun, a tailnet's TUN
-//! device), which a filter on hardware addresses would drop.
+//! `GetAdaptersAddresses` on Windows), so an address is listed only while an interface that is up
+//! holds it. Nothing is bound or sent to find out. Every kind of interface counts: loopback,
+//! Ethernet and Wi-Fi, and tunnel adapters without a hardware address (WireGuard, Wintun, a
+//! tailnet's TUN device), which a filter on hardware addresses would drop. An interface that is
+//! down keeps its addresses configured but reaches nothing with them, so they are left out.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -17,15 +18,34 @@ pub struct InterfaceAddr {
     pub prefix: u8,
 }
 
-/// Every address currently assigned to a network interface on this machine, loopback included.
+/// Every address currently assigned to a network interface that is up on this machine, loopback
+/// included.
 ///
 /// Returns an empty list when the interface table cannot be read; callers that use the list to
 /// allow something must then allow nothing.
 pub fn assigned_addresses() -> Vec<InterfaceAddr> {
-    let Some(mut out) = sys::read_interface_table() else {
+    let Some(table) = sys::read_interface_table() else {
         return Vec::new();
     };
-    out.retain(|held| !held.addr.is_unspecified() && !held.addr.is_multicast());
+    held_now(table)
+}
+
+/// One address the interface table lists, with whether its interface is up.
+#[derive(Clone, Copy, Debug)]
+struct TableEntry {
+    held: InterfaceAddr,
+    up: bool,
+}
+
+/// The addresses in `table` this machine holds now: on an interface that is up, and neither
+/// unspecified nor multicast. Sorted, without repeats.
+fn held_now(table: Vec<TableEntry>) -> Vec<InterfaceAddr> {
+    let mut out: Vec<InterfaceAddr> = table
+        .into_iter()
+        .filter(|entry| entry.up)
+        .map(|entry| entry.held)
+        .filter(|held| !held.addr.is_unspecified() && !held.addr.is_multicast())
+        .collect();
     out.sort_unstable();
     out.dedup();
     out
@@ -97,31 +117,56 @@ fn without_embedded_scope(addr: Ipv6Addr) -> Ipv6Addr {
 mod sys {
     use std::net::IpAddr;
 
-    use super::{InterfaceAddr, SOCKADDR_LEN, SockaddrBytes, host_prefix, prefix_of, v4_in, v6_in};
+    use super::{
+        InterfaceAddr, SOCKADDR_LEN, SockaddrBytes, TableEntry, host_prefix, prefix_of, v4_in,
+        v6_in,
+    };
 
-    /// Lists every IPv4 and IPv6 address in `getifaddrs`, or `None` when the call fails.
+    /// The list `getifaddrs` returned, freed exactly once when this goes out of scope, however the
+    /// walk over it ends.
+    struct IfAddrs(*mut libc::ifaddrs);
+
+    impl Drop for IfAddrs {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the pointer came from a successful `getifaddrs` and is freed only here.
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+
+    /// Lists every IPv4 and IPv6 address in `getifaddrs` with whether its interface is up
+    /// (`IFF_UP`), or `None` when the call fails.
     #[allow(unsafe_code)]
-    pub(super) fn read_interface_table() -> Option<Vec<InterfaceAddr>> {
+    pub(super) fn read_interface_table() -> Option<Vec<TableEntry>> {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         // SAFETY: `getifaddrs` points `head` at a list this function owns until `freeifaddrs`.
         if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
             return None;
         }
+        let list = IfAddrs(head);
         let mut out = Vec::new();
-        let mut cursor = head;
+        let mut cursor = list.0;
         while !cursor.is_null() {
-            // SAFETY: `cursor` is a node of the list above, which stays alive until `freeifaddrs`.
+            // SAFETY: `cursor` is a node of `list`, which stays alive until it is dropped.
             let entry = unsafe { &*cursor };
             // SAFETY: `ifa_addr` and `ifa_netmask` are null or point at socket addresses in that
             // list.
             if let Some(held) = unsafe { interface_addr(entry.ifa_addr, entry.ifa_netmask) } {
-                out.push(held);
+                out.push(TableEntry {
+                    held,
+                    up: is_up(entry.ifa_flags),
+                });
             }
             cursor = entry.ifa_next;
         }
-        // SAFETY: `head` came from `getifaddrs` above and is freed exactly once.
-        unsafe { libc::freeifaddrs(head) };
         Some(out)
+    }
+
+    /// Whether `getifaddrs` flags mark the interface up.
+    pub(super) fn is_up(flags: libc::c_uint) -> bool {
+        libc::c_uint::try_from(libc::IFF_UP).is_ok_and(|up| flags & up != 0)
     }
 
     /// Reads one `getifaddrs` entry's address and netmask.
@@ -248,28 +293,36 @@ mod sys {
         GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
         IP_ADAPTER_UNICAST_ADDRESS_LH,
     };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, AF_UNSPEC, IpDadStateDeprecated, IpDadStatePreferred,
     };
 
-    use super::{InterfaceAddr, SOCKADDR_LEN, SockaddrBytes, host_prefix, v4_in, v6_in};
+    use super::{
+        InterfaceAddr, SOCKADDR_LEN, SockaddrBytes, TableEntry, host_prefix, v4_in, v6_in,
+    };
 
     /// How many times to grow the buffer when adapters appear between the size query and the read.
     const ATTEMPTS: usize = 4;
 
-    /// Lists the unicast addresses of every adapter, or `None` when the table cannot be read.
+    /// Lists the unicast addresses of every adapter with whether the adapter is up
+    /// (`OperStatus` is `IfOperStatusUp`), or `None` when the table cannot be read.
     ///
     /// Every adapter counts, the loopback pseudo-interface and tunnel adapters without a hardware
     /// address included. An address still checking for duplicates, or found on another host
     /// (`DadState` other than preferred or deprecated), is left out: this machine does not hold it.
     #[allow(unsafe_code)]
-    pub(super) fn read_interface_table() -> Option<Vec<InterfaceAddr>> {
+    pub(super) fn read_interface_table() -> Option<Vec<TableEntry>> {
         let flags = GAA_FLAG_SKIP_ANYCAST
             | GAA_FLAG_SKIP_MULTICAST
             | GAA_FLAG_SKIP_DNS_SERVER
             | GAA_FLAG_SKIP_FRIENDLY_NAME;
         let mut size: u32 = 16 * 1024;
         for _ in 0..ATTEMPTS {
+            // A size of zero would hand the call a buffer it cannot write to.
+            if size == 0 {
+                return None;
+            }
             // Whole `u64`s keep the buffer aligned for the structures written into it.
             let mut buf = vec![0u64; usize::try_from(size).ok()?.div_ceil(8)];
             let first = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
@@ -298,13 +351,14 @@ mod sys {
             while !adapter.is_null() {
                 // SAFETY: the adapter list lives in `buf`, which outlives this loop.
                 let entry = unsafe { &*adapter };
+                let up = entry.OperStatus == IfOperStatusUp;
                 let mut unicast = entry.FirstUnicastAddress.cast_const();
                 while !unicast.is_null() {
                     // SAFETY: as above; the unicast list also lives in `buf`.
                     let held = unsafe { &*unicast };
                     // SAFETY: `held` is in the list `GetAdaptersAddresses` just wrote into `buf`.
                     if let Some(addr) = unsafe { unicast_addr(held) } {
-                        out.push(addr);
+                        out.push(TableEntry { held: addr, up });
                     }
                     unicast = held.Next.cast_const();
                 }
@@ -388,6 +442,46 @@ mod tests {
             addrs.iter().all(|a| a.prefix <= host_prefix(a.addr)),
             "{addrs:?}"
         );
+    }
+
+    #[test]
+    fn an_address_on_an_interface_that_is_down_is_not_held() {
+        let at = |addr: &str, prefix: u8, up: bool| TableEntry {
+            held: InterfaceAddr {
+                addr: addr.parse().unwrap(),
+                prefix,
+            },
+            up,
+        };
+        let table = vec![
+            at("192.0.2.7", 24, false),
+            at("127.0.0.1", 8, true),
+            at("100.64.0.9", 32, true),
+            at("198.51.100.4", 24, false),
+            at("2001:db8::7", 64, false),
+            at("100.64.0.9", 32, true),
+            at("0.0.0.0", 0, true),
+        ];
+        let held = held_now(table);
+        let want: Vec<InterfaceAddr> = [("100.64.0.9", 32), ("127.0.0.1", 8)]
+            .into_iter()
+            .map(|(addr, prefix)| InterfaceAddr {
+                addr: addr.parse().unwrap(),
+                prefix,
+            })
+            .collect();
+        assert_eq!(held, want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interface_flags_without_iff_up_are_down() {
+        let up = libc::c_uint::try_from(libc::IFF_UP).unwrap();
+        let loopback = libc::c_uint::try_from(libc::IFF_LOOPBACK).unwrap();
+        assert!(sys::is_up(up));
+        assert!(sys::is_up(up | loopback));
+        assert!(!sys::is_up(loopback));
+        assert!(!sys::is_up(0));
     }
 
     #[test]
