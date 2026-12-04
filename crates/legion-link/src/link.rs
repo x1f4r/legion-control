@@ -4185,9 +4185,13 @@ async fn close_idle_inner(inner: &LinkInner) {
         }
         *retired = keep;
     }
+    let mut closing = JoinSet::new();
     for session in to_close {
-        session.close().await;
+        closing.spawn(async move {
+            session.close().await;
+        });
     }
+    while closing.join_next().await.is_some() {}
 }
 
 async fn default_open_session(

@@ -62,6 +62,8 @@ struct Machine {
     hold_first_open: bool,
     opening: Arc<Notify>,
     open_release: Arc<Notify>,
+    /// How long closing each session takes, as an SSH connection may wait out its close grace.
+    close_takes: std::sync::Mutex<Duration>,
 }
 
 impl Machine {
@@ -88,6 +90,7 @@ impl Machine {
             hold_first_open,
             opening: Arc::new(Notify::new()),
             open_release: Arc::new(Notify::new()),
+            close_takes: std::sync::Mutex::new(Duration::ZERO),
         });
         (machine, seen)
     }
@@ -123,6 +126,7 @@ impl Machine {
                         puts: Arc::clone(&machine.puts),
                     })),
                     closes: Arc::clone(&machine.closes),
+                    close_takes: *machine.close_takes.lock().unwrap(),
                 };
                 let session = Session::open_transport(
                     client_in,
@@ -223,6 +227,7 @@ async fn serve_rpc(
 struct FakeTransport {
     streams: Option<Arc<dyn StreamOpener>>,
     closes: Arc<AtomicUsize>,
+    close_takes: Duration,
 }
 
 impl TransportHandle for FakeTransport {
@@ -235,7 +240,12 @@ impl TransportHandle for FakeTransport {
 
     fn close(self: Box<Self>, _: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         self.closes.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {})
+        let takes = self.close_takes;
+        Box::pin(async move {
+            if !takes.is_zero() {
+                tokio::time::sleep(takes).await;
+            }
+        })
     }
 
     fn stream_opener(&self) -> Option<Arc<dyn StreamOpener>> {
@@ -708,6 +718,26 @@ async fn requests_after_a_resume_never_get_a_session_opened_before_it() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn sessions_set_aside_on_resume_are_closed_side_by_side() {
+    let (machine, _headers) = Machine::new(vec![Answer::Now]);
+    *machine.close_takes.lock().unwrap() = Duration::from_millis(500);
+    let link = machine.link();
+    for _ in 0..3 {
+        probe(&link).await.unwrap().unwrap();
+        link.note_resumed();
+    }
+
+    let started = Instant::now();
+    link.close_idle().await;
+    assert_eq!(machine.closes(), 3);
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_millis(500),
+        "the app waits for the slowest close, not for each in turn"
+    );
+}
+
 /// Plays a node that refuses `hello` as `unsupported`, with details only this device may set.
 async fn refuse_hello(server_in: DuplexStream, mut server_out: DuplexStream) {
     let mut lines = BufReader::new(server_in).lines();
@@ -744,6 +774,7 @@ async fn a_peer_refusing_hello_cannot_claim_what_only_this_device_may_say() {
         Box::new(FakeTransport {
             streams: None,
             closes: Arc::new(AtomicUsize::new(0)),
+            close_takes: Duration::ZERO,
         }),
         "pi",
         None,
@@ -792,6 +823,7 @@ async fn a_peer_cannot_make_a_read_look_slept_and_set_other_sessions_aside() {
                     Box::new(FakeTransport {
                         streams: None,
                         closes: Arc::new(AtomicUsize::new(0)),
+                        close_takes: Duration::ZERO,
                     }),
                     &entry.node,
                     None,
@@ -917,6 +949,7 @@ async fn a_slept_get_leaves_no_trace_in_a_relay_error() {
                     Box::new(FakeTransport {
                         streams: Some(streams),
                         closes: Arc::new(AtomicUsize::new(0)),
+                        close_takes: Duration::ZERO,
                     }),
                     &entry.node,
                     None,
