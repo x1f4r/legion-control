@@ -1202,29 +1202,49 @@ export function buildTransferDestination(destDir, sourcePath) {
 
 /**
  * The toast for a Move or Copy within one machine, once the machine has answered. `attempted`
- * items were asked for and `done` of them succeeded; `error` is the first failure, put in the
- * app's plain words. A failure is never worded as success.
+ * names the items the machine was asked to move or copy, and `done` of them succeeded; `skipped`
+ * names items that were already in the folder, so nothing was asked for them. `error` is the
+ * first failure, put in the app's plain words. A failure, or nothing at all, never reads as
+ * success.
  */
 export function localSendResultToast({
   isMove,
-  what,
   folderName,
-  attempted,
-  done,
+  attempted = [],
+  skipped = [],
+  done = 0,
   error = null,
   technical = false,
   deviceNoun = 'device',
 }) {
   const past = isMove ? 'Moved' : 'Copied';
-  if (done >= attempted) {
-    return { message: `${past} ${what} to ${folderName}.`, tone: null };
+  const nameOf = (names) => (names.length === 1 ? names[0] : `${names.length} items`);
+  let alreadyThere = '';
+  if (skipped.length > 0 && attempted.length === 0) {
+    const which =
+      skipped.length === 1
+        ? `${skipped[0]} is`
+        : skipped.length === 2
+          ? 'Both items are'
+          : `All ${skipped.length} items are`;
+    alreadyThere = `${which} already in ${folderName}.`;
+  } else if (skipped.length > 0) {
+    alreadyThere =
+      skipped.length === 1
+        ? `${skipped[0]} was already there.`
+        : `${skipped.length} items were already there.`;
   }
-  const headline =
-    done === 0
-      ? `Could not ${isMove ? 'move' : 'copy'} ${what}.`
-      : `${past} ${done} of ${attempted} items to ${folderName}.`;
-  const reason = plainErrorMessage(error, '', { technical, deviceNoun });
-  return { message: reason ? `${headline} ${reason}` : headline, tone: 'error' };
+  if (attempted.length === 0) return { message: alreadyThere, tone: null };
+
+  const failed = done < attempted.length;
+  let headline = `${past} ${nameOf(attempted)} to ${folderName}.`;
+  if (failed && done === 0) headline = `Could not ${isMove ? 'move' : 'copy'} ${nameOf(attempted)}.`;
+  else if (failed) headline = `${past} ${done} of ${attempted.length} items to ${folderName}.`;
+  const reason = failed ? plainErrorMessage(error, '', { technical, deviceNoun }) : '';
+  return {
+    message: [headline, reason, alreadyThere].filter(Boolean).join(' '),
+    tone: failed ? 'error' : null,
+  };
 }
 
 const DEFAULT_VIRTUAL_ROW_HEIGHT = 56;

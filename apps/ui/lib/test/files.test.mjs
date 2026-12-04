@@ -1363,27 +1363,64 @@ test('localSendResultToast says Moved only for what moved and words a failure pl
     hint: 'Pass overwrite: true to replace it.',
     machine: 'tower',
   };
-  const base = { what: 'Tickets.pdf', folderName: 'Pictures' };
+  const toast = (args) => localSendResultToast({ isMove: true, folderName: 'Pictures', ...args });
 
-  assert.deepEqual(localSendResultToast({ ...base, isMove: true, attempted: 1, done: 1 }), {
+  assert.deepEqual(toast({ attempted: ['Tickets.pdf'], done: 1 }), {
     message: 'Moved Tickets.pdf to Pictures.',
     tone: null,
   });
-  assert.deepEqual(localSendResultToast({ ...base, isMove: true, attempted: 1, done: 0, error: taken }), {
+  assert.deepEqual(toast({ attempted: ['Tickets.pdf'], done: 0, error: taken }), {
     message: 'Could not move Tickets.pdf. Something with that name already exists.',
     tone: 'error',
   });
-  assert.deepEqual(
-    localSendResultToast({ isMove: true, what: '3 items', folderName: 'Pictures', attempted: 3, done: 2, error: taken }),
-    { message: 'Moved 2 of 3 items to Pictures. Something with that name already exists.', tone: 'error' },
-  );
-  assert.deepEqual(localSendResultToast({ ...base, isMove: false, attempted: 1, done: 0, error: taken }), {
-    message: 'Could not copy Tickets.pdf. Something with that name already exists.',
+  assert.deepEqual(toast({ attempted: ['a.jpg', 'b.jpg', 'c.jpg'], done: 2, error: taken }), {
+    message: 'Moved 2 of 3 items to Pictures. Something with that name already exists.',
     tone: 'error',
   });
+  assert.deepEqual(
+    localSendResultToast({ isMove: false, folderName: 'Pictures', attempted: ['Tickets.pdf'], done: 0, error: taken }),
+    { message: 'Could not copy Tickets.pdf. Something with that name already exists.', tone: 'error' },
+  );
   // Without a usable error the failure still never reads as success.
-  assert.deepEqual(localSendResultToast({ ...base, isMove: true, attempted: 1, done: 0 }), {
+  assert.deepEqual(toast({ attempted: ['Tickets.pdf'], done: 0 }), {
     message: 'Could not move Tickets.pdf.',
+    tone: 'error',
+  });
+});
+
+test('localSendResultToast never claims a move for items already in the folder', () => {
+  const toast = (args) => localSendResultToast({ isMove: true, folderName: 'Pictures', ...args });
+  const taken = { code: 'exists', message: '/home/me/Pictures/b.jpg already exists.', machine: 'tower' };
+
+  // Nothing was sent: say so calmly, never "Moved".
+  assert.deepEqual(toast({ skipped: ['Tickets.pdf'] }), {
+    message: 'Tickets.pdf is already in Pictures.',
+    tone: null,
+  });
+  assert.deepEqual(toast({ skipped: ['a.jpg', 'b.jpg'] }), {
+    message: 'Both items are already in Pictures.',
+    tone: null,
+  });
+  assert.deepEqual(
+    localSendResultToast({ isMove: false, folderName: 'Pictures', skipped: ['a.jpg', 'b.jpg', 'c.jpg'] }),
+    { message: 'All 3 items are already in Pictures.', tone: null },
+  );
+
+  // Counts cover only what was sent; the rest is named as already there.
+  assert.deepEqual(toast({ attempted: ['a.jpg', 'b.jpg'], skipped: ['c.jpg'], done: 2 }), {
+    message: 'Moved 2 items to Pictures. c.jpg was already there.',
+    tone: null,
+  });
+  assert.deepEqual(toast({ attempted: ['a.jpg'], skipped: ['b.jpg', 'c.jpg'], done: 1 }), {
+    message: 'Moved a.jpg to Pictures. 2 items were already there.',
+    tone: null,
+  });
+  assert.deepEqual(toast({ attempted: ['a.jpg', 'b.jpg'], skipped: ['c.jpg'], done: 1, error: taken }), {
+    message: 'Moved 1 of 2 items to Pictures. Something with that name already exists. c.jpg was already there.',
+    tone: 'error',
+  });
+  assert.deepEqual(toast({ attempted: ['a.jpg', 'b.jpg'], skipped: ['c.jpg'], done: 0, error: taken }), {
+    message: 'Could not move 2 items. Something with that name already exists. c.jpg was already there.',
     tone: 'error',
   });
 });

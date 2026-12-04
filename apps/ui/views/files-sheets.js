@@ -279,14 +279,19 @@ export function SendToSheet({
       const folderName = folderDisplayName(targetDir, { technical });
       const runLocal = async () => {
         const touchedSources = new Set();
-        let attempted = 0;
+        const attempted = [];
+        const skipped = [];
         let done = 0;
         let firstError = null;
         for (let idx = 0; idx < items.length; idx += 1) {
           const item = items[idx];
+          const itemName = item.name || baseFileName(item.path);
           const destPath = buildTransferDestination(targetDir, item.path);
-          if (destPath === item.path) continue;
-          attempted += 1;
+          if (destPath === item.path) {
+            skipped.push(itemName);
+            continue;
+          }
+          attempted.push(itemName);
           const callPromise = capsStore
             ? capsStore.call(toolName, { from: item.path, to: destPath }, { on: sourceMachine })
             : link.call(toolName, { from: item.path, to: destPath }, { on: sourceMachine });
@@ -332,9 +337,9 @@ export function SendToSheet({
           onLocalDone(
             localSendResultToast({
               isMove,
-              what,
               folderName,
               attempted,
+              skipped,
               done,
               error: firstError,
               technical,
