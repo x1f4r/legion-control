@@ -1313,6 +1313,16 @@ button.row:active {
   outline-offset: -5px;
 }
 
+/* Swiped open, the row's Show in folder action stands in for the button, so it is never shown
+   twice, and the row keeps the padding every other swiped row has. */
+.swipe-row:has(> .swipe-actions) > .transfer-reveal {
+  display: none;
+}
+
+.swipe-row:has(> .swipe-actions) > .row:has(+ .transfer-reveal) {
+  padding-right: var(--row-px);
+}
+
 @media (hover: hover) {
   .swipe-row > .transfer-reveal {
     color: var(--faint);

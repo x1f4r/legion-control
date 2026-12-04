@@ -1362,10 +1362,25 @@ browserTest(
       );
       await page.keyboard.press('Enter');
       assert.deepEqual(await showCalls(), [{ id: 'dt-done-1' }, { id: 'dt-done-1' }]);
-      // The swipe stays as a shortcut.
+      // The swipe stays as a shortcut. Swiped open, its action stands in for the button, so the
+      // row never shows Show in folder twice, and the row's text keeps its usual inset.
       await dispatchSwipe(page, doneRow, { startX: 600, startY: 10, endX: 400, endY: 12 });
-      await page.locator(`${doneRow} .swipe-action`, { hasText: 'Show in folder' }).click();
+      const swipeReveal = page.locator(`${doneRow} .swipe-action`, { hasText: 'Show in folder' });
+      await swipeReveal.waitFor();
+      await page.locator(`${doneRow} > .transfer-reveal`).waitFor({ state: 'hidden' });
+      assert.equal(
+        await page.locator(doneRow).getByRole('button', { name: 'Show in folder', exact: true }).count(),
+        1,
+        'one Show in folder while swiped open',
+      );
+      const swipedInset = await page
+        .locator(doneRow)
+        .locator('button.row')
+        .evaluate((row) => getComputedStyle(row).paddingRight);
+      assert.equal(swipedInset, '14px', 'the swiped row keeps the padding other swiped rows have');
+      await swipeReveal.click();
       assert.equal((await showCalls()).length, 3);
+      await inlineReveal.waitFor();
       // A download moved or deleted since says so in the same words as opening it.
       await page.evaluate(() => {
         window.__LEGION_MOCK_GONE_DOWNLOADS__ = ['dt-done-1'];
