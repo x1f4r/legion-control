@@ -64,7 +64,7 @@ use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::session::{SessionId, SessionManager};
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::Sleep;
@@ -103,6 +103,11 @@ const REFUSAL_DELAY: Duration = Duration::from_millis(200);
 /// How long shutting down waits for connections to close and calls to be recorded: the time a
 /// cancelled call has to stop, and a little more.
 const DRAIN: Duration = CANCEL_GRACE.saturating_add(Duration::from_secs(2));
+
+/// How long, and for how many bytes, [`linger`] reads what a client still sends after the last
+/// response on its connection.
+const LINGER: Duration = Duration::from_secs(2);
+const LINGER_BYTES: usize = MAX_BODY;
 
 /// How often an event stream with nothing to say says so, so that a client that went away is
 /// noticed, and its call cancelled, within this long.
@@ -450,19 +455,31 @@ impl HttpDoor {
                     .timer(TokioTimer::new())
                     .header_read_timeout(HEADER_TIMEOUT)
                     .max_buf_size(CONTENT_WRITE_SLICE);
-                let connection = builder.serve_connection(TokioIo::new(monitored), service);
-                tokio::pin!(connection);
-                tokio::select! {
+                let mut connection = builder.serve_connection(TokioIo::new(monitored), service);
+                let finished = tokio::select! {
                     biased;
                     () = conn_abort.cancelled() => {
                         // Drop `connection` immediately so `MonitoredTcpStream::drop` closes the
                         // TCP socket (SO_LINGER(0) RST on Linux/Windows; clean FIN on macOS/BSD)
                         // and drops the active content body, buffers, and remote pipe at once.
+                        false
                     }
-                    _ = connection.as_mut() => {}
+                    done = std::future::poll_fn(|cx| connection.poll_without_shutdown(cx)) => {
+                        done.is_ok()
+                    }
                     () = closing.cancelled() => {
-                        connection.as_mut().graceful_shutdown();
-                        let _ = connection.await;
+                        Pin::new(&mut connection).graceful_shutdown();
+                        let _ = (&mut connection).await;
+                        false
+                    }
+                };
+                if finished {
+                    let stream = connection.into_parts().io.into_inner();
+                    tokio::select! {
+                        biased;
+                        () = conn_abort.cancelled() => {}
+                        () = closing.cancelled() => {}
+                        () = linger(stream) => {}
                     }
                 }
             });
@@ -551,14 +568,35 @@ impl hyper::service::Service<axum::http::Request<hyper::body::Incoming>> for Inj
     type Error = <TowerToHyperService<axum::Router> as hyper::service::Service<
         axum::http::Request<hyper::body::Incoming>,
     >>::Error;
-    type Future = <TowerToHyperService<axum::Router> as hyper::service::Service<
-        axum::http::Request<hyper::body::Incoming>,
-    >>::Future;
+    /// Boxed so the connection is `Unpin`, which taking the socket back from it requires.
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn call(&self, mut req: axum::http::Request<hyper::body::Incoming>) -> Self::Future {
         req.extensions_mut().insert(self.flag.clone());
-        self.inner.call(req)
+        Box::pin(self.inner.call(req))
     }
+}
+
+/// Closes a connection whose last response is sent: the write side first, so the client sees the
+/// end of the reply, then, once the client stops sending or [`LINGER`] or [`LINGER_BYTES`] runs
+/// out, the socket. Closing straight away on a request body that was never read, as a refusal
+/// sent before the body leaves it, resets the connection, and Windows then discards the reply
+/// before the client reads it.
+async fn linger(mut stream: MonitoredTcpStream) {
+    if stream.shutdown().await.is_err() {
+        return;
+    }
+    let mut sink = vec![0; 16 * 1024];
+    let mut left = LINGER_BYTES;
+    let _ = tokio::time::timeout(LINGER, async {
+        while left > 0 {
+            match stream.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => left = left.saturating_sub(read),
+            }
+        }
+    })
+    .await;
 }
 
 /// Wraps a [`TcpStream`] to enforce a write-idle timeout, minimum sustained progress rate,
