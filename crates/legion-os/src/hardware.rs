@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::run::{RunOptions, run};
+use crate::run::{RunOptions, run, run_with_survivor};
 use crate::shell::CommandSpec;
 
 pub use linux::{
@@ -192,6 +192,9 @@ pub enum UnreportedPart {
     /// System fan speeds.
     #[serde(rename = "fans")]
     Fans,
+    /// Mounted disks / storage.
+    #[serde(rename = "disks")]
+    Disks,
 }
 
 /// Why a requested hardware metric was not reported.
@@ -334,6 +337,8 @@ struct ProbeSlots {
     sensors: ProbeSlot,
     #[cfg(any(target_os = "linux", windows))]
     nvidia_gpu: ProbeSlot,
+    #[cfg(any(target_os = "linux", windows))]
+    nvidia_pmon: ProbeSlot,
     #[cfg(target_os = "macos")]
     macos_gpu: ProbeSlot,
     #[cfg(any(target_os = "linux", windows))]
@@ -351,6 +356,8 @@ impl ProbeSlots {
             sensors: SENSORS_SLOT.clone(),
             #[cfg(any(target_os = "linux", windows))]
             nvidia_gpu: NVIDIA_GPU_SLOT.clone(),
+            #[cfg(any(target_os = "linux", windows))]
+            nvidia_pmon: NVIDIA_PMON_SLOT.clone(),
             #[cfg(target_os = "macos")]
             macos_gpu: MACOS_GPU_SLOT.clone(),
             #[cfg(any(target_os = "linux", windows))]
@@ -369,6 +376,8 @@ impl ProbeSlots {
             sensors: ProbeSlot::new(),
             #[cfg(any(target_os = "linux", windows))]
             nvidia_gpu: ProbeSlot::new(),
+            #[cfg(any(target_os = "linux", windows))]
+            nvidia_pmon: ProbeSlot::new(),
             #[cfg(target_os = "macos")]
             macos_gpu: ProbeSlot::new(),
             #[cfg(any(target_os = "linux", windows))]
@@ -548,7 +557,13 @@ async fn probe_gpus_for_os(
             ProbeOutcome::Busy => (LinuxDrmReport::default(), ProbeStatus::Busy),
             ProbeOutcome::TimedOut => (LinuxDrmReport::default(), ProbeStatus::TimedOut),
         };
-        let (nvidia_gpus, nvidia_status) = if drm.all_nvidia_asleep() {
+        // Run `nvidia-smi` only when the DRM read completed and showed at least one active
+        // (non-suspended) NVIDIA card. If DRM was busy/timed out, or showed no NVIDIA cards, or
+        // every NVIDIA card is runtime-suspended, skip `nvidia-smi` so polling never wakes a
+        // sleeping dGPU.
+        let has_active_nvidia =
+            drm_status == ProbeStatus::Done && drm.nvidia_cards > drm.asleep_nvidia_cards;
+        let (nvidia_gpus, nvidia_status) = if !has_active_nvidia {
             (Vec::new(), ProbeStatus::Done)
         } else {
             match run_probe_command_guarded_outcome(
@@ -874,6 +889,8 @@ static DRM_GPUS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 static SENSORS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(any(target_os = "linux", windows))]
 static NVIDIA_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+#[cfg(any(target_os = "linux", windows))]
+static NVIDIA_PMON_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(target_os = "macos")]
 static MACOS_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(any(target_os = "linux", windows))]
@@ -887,6 +904,73 @@ pub async fn probe_gpu_process_memory(cmd: CommandSpec, timeout: Duration) -> Ha
         .as_deref()
         .map(parse_nvidia_pmon_procs)
         .unwrap_or_default()
+}
+
+/// Probe per-process graphics memory (in bytes) with OS-aware single-flight guards.
+///
+/// On Linux, reads `/sys/class/drm` first and skips `nvidia-smi pmon` whenever DRM is busy/timed
+/// out, has no NVIDIA cards, or every NVIDIA card is runtime-suspended, so polling `sys.procs`
+/// never wakes a sleeping dGPU on a hybrid laptop. On macOS returns an empty map immediately.
+pub async fn probe_gpu_process_memory_for_os(
+    sys_root: PathBuf,
+    cmd: CommandSpec,
+    timeout: Duration,
+) -> HashMap<u32, u64> {
+    probe_gpu_process_memory_with_slots(sys_root, cmd, timeout, &ProbeSlots::global()).await
+}
+
+async fn probe_gpu_process_memory_with_slots(
+    sys_root: PathBuf,
+    cmd: CommandSpec,
+    timeout: Duration,
+    slots: &ProbeSlots,
+) -> HashMap<u32, u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let drm_outcome =
+            run_guarded_probe_outcome(&slots.drm_gpus, "drm-gpus", timeout, move || {
+                Some(read_linux_drm_report(&sys_root))
+            })
+            .await;
+        let has_active_nvidia = matches!(
+            drm_outcome,
+            ProbeOutcome::Done(Some(ref r)) if r.nvidia_cards > r.asleep_nvidia_cards
+        );
+        if !has_active_nvidia {
+            return HashMap::new();
+        }
+        match run_probe_command_guarded_outcome(
+            &slots.nvidia_pmon,
+            cmd,
+            timeout,
+            PROBE_CAPTURE_LIMIT,
+        )
+        .await
+        {
+            ProbeOutcome::Done(Some(text)) => parse_nvidia_pmon_procs(&text),
+            _ => HashMap::new(),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = sys_root;
+        match run_probe_command_guarded_outcome(
+            &slots.nvidia_pmon,
+            cmd,
+            timeout,
+            PROBE_CAPTURE_LIMIT,
+        )
+        .await
+        {
+            ProbeOutcome::Done(Some(text)) => parse_nvidia_pmon_procs(&text),
+            _ => HashMap::new(),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (sys_root, cmd, timeout, slots);
+        HashMap::new()
+    }
 }
 
 /// Merge GPU lists from `nvidia-smi` and `/sys/class/drm`, avoiding duplicate NVIDIA cards when
@@ -1146,24 +1230,51 @@ async fn run_probe_command_outcome_with_limit(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn hold_slot_until_exit<F>(slot: &ProbeSlot, guard: ProbeSlotGuard, waiter: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    slot.mark_timed_out();
+    tokio::spawn(async move {
+        let _guard = guard;
+        waiter.await;
+    });
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn run_probe_command_guarded_outcome(
     slot: &ProbeSlot,
     command: CommandSpec,
     timeout: Duration,
     capture_limit: usize,
 ) -> ProbeOutcome<Option<String>> {
-    let Some(_guard) = slot.try_acquire() else {
+    let Some(guard) = slot.try_acquire() else {
         return if slot.is_timed_out() {
             ProbeOutcome::TimedOut
         } else {
             ProbeOutcome::Busy
         };
     };
-    let outcome = run_probe_command_outcome_with_limit(command, timeout, capture_limit).await;
-    if matches!(outcome, ProbeOutcome::TimedOut) {
-        slot.mark_timed_out();
+    let options = RunOptions::new(command)
+        .c_locale()
+        .timeout(timeout)
+        .kill_grace(PROBE_KILL_GRACE)
+        .capture_limit(capture_limit);
+    match run_with_survivor(options).await {
+        Ok((_output, Some(mut surviving_child))) => {
+            // The child did not exit within `terminate_tree`'s post-kill wait (for example it is
+            // stuck in kernel uninterruptible sleep `D` state). Keep the slot marked busy and
+            // timed out until `wait()` actually reaps the child so subsequent polls return
+            // `TimedOut` immediately instead of piling up more stuck processes.
+            hold_slot_until_exit(slot, guard, async move {
+                let _ = surviving_child.inner_mut().wait().await;
+            });
+            ProbeOutcome::TimedOut
+        }
+        Ok((output, None)) if output.timed_out => ProbeOutcome::TimedOut,
+        Ok((output, None)) if output.success() => ProbeOutcome::Done(Some(output.stdout.text)),
+        _ => ProbeOutcome::Done(None),
     }
-    outcome
 }
 
 async fn run_probe_command(command: CommandSpec, timeout: Duration) -> Option<String> {
@@ -1466,6 +1577,175 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn busy_drm_slot_never_runs_nvidia_smi_on_hybrid_laptop() {
+        let dir = tempfile::tempdir().unwrap();
+        // Suspended NVIDIA dGPU under DRM.
+        write(dir.path(), "class/drm/card1/device/vendor", "0x10de\n");
+        write(
+            dir.path(),
+            "class/drm/card1/device/power/runtime_status",
+            "suspended\n",
+        );
+
+        let counter = dir.path().join("nvidia-smi-busy.log");
+        let nvidia_cmd = CommandSpec::argv(
+            "sh",
+            [
+                "-c",
+                &format!(
+                    "echo woke >> '{}' && printf '0, NVIDIA GeForce RTX 4060, 8192, 0, 0, 40, 5, 0\\n'",
+                    counter.display()
+                ),
+            ],
+        );
+
+        let slots = ProbeSlots::isolated();
+        let held = slots.drm_gpus.try_acquire().expect("drm slot must be free");
+        let snap = probe_selected_with_slots(
+            ProbeConfig {
+                sys_root: dir.path().to_path_buf(),
+                nvidia_gpu_cmd: nvidia_cmd,
+                macos_gpu_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
+                macos_battery_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
+                timeout: Duration::from_secs(2),
+            },
+            ProbeParts {
+                gpus: true,
+                ..ProbeParts::default()
+            },
+            slots.clone(),
+        )
+        .await;
+        drop(held);
+
+        assert!(
+            !counter.exists(),
+            "nvidia-smi must not run when the DRM probe slot is busy"
+        );
+        assert!(snap.gpus.is_empty());
+        assert_eq!(
+            snap.unreported,
+            vec![Unreported {
+                part: UnreportedPart::GpuLoad,
+                reason: UnreportedReason::Busy,
+            }]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_pmon_skips_when_nvidia_suspended_absent_or_drm_busy_and_runs_when_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("pmon-calls.log");
+        let pmon_cmd = CommandSpec::argv(
+            "sh",
+            [
+                "-c",
+                &format!(
+                    "echo call >> '{}' && printf '# gpu pid type fb ccpm command\\n0 4242 C+G 512 - python3\\n'",
+                    counter.display()
+                ),
+            ],
+        );
+        let slots = ProbeSlots::isolated();
+
+        // 1. No NVIDIA card under DRM -> skip pmon.
+        let empty = probe_gpu_process_memory_with_slots(
+            dir.path().to_path_buf(),
+            pmon_cmd.clone(),
+            Duration::from_secs(2),
+            &slots,
+        )
+        .await;
+        assert!(empty.is_empty());
+        assert!(
+            !counter.exists(),
+            "pmon must not run without an NVIDIA card"
+        );
+
+        // 2. Suspended NVIDIA card -> skip pmon.
+        write(dir.path(), "class/drm/card1/device/vendor", "0x10de\n");
+        write(
+            dir.path(),
+            "class/drm/card1/device/power/runtime_status",
+            "suspended\n",
+        );
+        let asleep = probe_gpu_process_memory_with_slots(
+            dir.path().to_path_buf(),
+            pmon_cmd.clone(),
+            Duration::from_secs(2),
+            &slots,
+        )
+        .await;
+        assert!(asleep.is_empty());
+        assert!(!counter.exists(), "pmon must not wake a suspended dGPU");
+
+        // 3. Active NVIDIA card, but DRM slot held (busy) -> skip pmon.
+        write(
+            dir.path(),
+            "class/drm/card1/device/power/runtime_status",
+            "active\n",
+        );
+        let held = slots.drm_gpus.try_acquire().unwrap();
+        let busy = probe_gpu_process_memory_with_slots(
+            dir.path().to_path_buf(),
+            pmon_cmd.clone(),
+            Duration::from_secs(2),
+            &slots,
+        )
+        .await;
+        drop(held);
+        assert!(busy.is_empty());
+        assert!(!counter.exists(), "pmon must not run when DRM slot is busy");
+
+        // 4. Active NVIDIA card and DRM slot free -> runs pmon once.
+        let active = probe_gpu_process_memory_with_slots(
+            dir.path().to_path_buf(),
+            pmon_cmd,
+            Duration::from_secs(2),
+            &slots,
+        )
+        .await;
+        assert_eq!(active.get(&4242), Some(&(512 * MIB)));
+        assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn surviving_command_keeps_probe_slot_timed_out_until_exit() {
+        let slot = ProbeSlot::new();
+        let guard = slot.try_acquire().unwrap();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
+
+        hold_slot_until_exit(&slot, guard, async move {
+            let _ = exit_rx.await;
+        });
+
+        // While the surviving child has not exited, the slot stays marked busy + timed_out and
+        // later command probes immediately return TimedOut without spawning anything.
+        assert!(slot.is_busy());
+        assert!(slot.is_timed_out());
+        let blocked = run_probe_command_guarded_outcome(
+            &slot,
+            CommandSpec::argv("legion-must-not-spawn", Vec::<&str>::new()),
+            Duration::from_secs(2),
+            PROBE_CAPTURE_LIMIT,
+        )
+        .await;
+        assert_eq!(blocked, ProbeOutcome::TimedOut);
+
+        // Once the child exits, both flags clear automatically.
+        let _ = exit_tx.send(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while slot.is_busy() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!slot.is_busy());
+        assert!(!slot.is_timed_out());
+    }
+
     #[tokio::test]
     async fn busy_probe_slot_reports_busy_not_timed_out_until_timeout_expires() {
         let slot = ProbeSlot::new();
@@ -1573,6 +1853,8 @@ mod tests {
     #[tokio::test]
     async fn probe_selected_only_runs_asked_parts_and_reports_timeout_without_delay() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        write(dir.path(), "class/drm/card0/device/vendor", "0x10de\n");
         let counter = dir.path().join("gpu-calls.log");
         let counting_gpu = CommandSpec::argv(
             "sh",
