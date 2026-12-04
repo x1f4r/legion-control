@@ -730,7 +730,17 @@ enum Outcome {
     Routed(Result<(Value, Route, Vec<Value>), ErrorBody>),
     Value(Result<Value, ErrorBody>),
     Bytes(Result<Vec<u8>, ErrorBody>),
-    Uploaded(Result<(), ErrorBody>),
+    /// An upload, and whether it failed opening (before its stream was handed back) or later.
+    Uploaded(Result<(), (UploadStage, ErrorBody)>),
+}
+
+/// Where an upload failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadStage {
+    /// Opening it, before any of its bytes were handed over.
+    Open,
+    /// Writing or finishing it.
+    Stream,
 }
 
 fn on_value(on: &str) -> Value {
@@ -751,7 +761,7 @@ async fn read_all(link: &Link, park: bool) -> Result<Vec<u8>, ErrorBody> {
     Ok(all)
 }
 
-async fn upload(link: &Link) -> Result<(), ErrorBody> {
+async fn upload(link: &Link) -> Result<(), (UploadStage, ErrorBody)> {
     let request = PutRequest {
         path: "/home/me/upload.bin".into(),
         size: UPLOAD.len() as u64,
@@ -761,11 +771,18 @@ async fn upload(link: &Link) -> Result<(), ErrorBody> {
         mtime: None,
         if_exists: PutIfExists::Replace,
     };
-    let mut put = link.open_put("pi", request).await?;
+    let mut put = link
+        .open_put("pi", request)
+        .await
+        .map_err(|err| (UploadStage::Open, err))?;
     if put.write_all(UPLOAD).await.is_err() {
-        return Err(put.read_error_after_write_failure().await.unwrap());
+        let err = put.read_error_after_write_failure().await.unwrap();
+        return Err((UploadStage::Stream, err));
     }
-    put.finish().await.map(drop)
+    put.finish()
+        .await
+        .map(drop)
+        .map_err(|err| (UploadStage::Stream, err))
 }
 
 impl Op {
@@ -936,9 +953,10 @@ fn check(op: Op, setup: Setup, run: &Run, context: &str) -> Answered {
             assert_route(answered, route, context);
             answered
         }
+        // Once `pi` ratchets it answers for itself, so a routed call kept from `tower` plans
+        // its route again and reaches `pi`: it never ends unsent.
         (Outcome::Routed(Err(err)), _) => {
-            assert!(is_unsent(err), "{context}: {err:?}");
-            Answered::Unsent
+            panic!("{context}: a routed call ended without an answer: {err:?}")
         }
         (Outcome::Value(Ok(answer)), Op::CallAny(_)) => {
             if answer["results"].get("tower").is_some() {
@@ -978,9 +996,9 @@ fn check(op: Op, setup: Setup, run: &Run, context: &str) -> Answered {
                 Answered::Relay
             }
         }
+        // The same holds for a read, whether it is opening or between windows.
         (Outcome::Bytes(Err(err)), Op::Read { .. }) => {
-            assert!(is_unsent(err), "{context}: {err:?}");
-            Answered::Unsent
+            panic!("{context}: a read ended without its bytes: {err:?}")
         }
         (Outcome::Bytes(Ok(bytes)), Op::Read { .. }) => {
             assert_eq!(
@@ -1003,7 +1021,12 @@ fn check(op: Op, setup: Setup, run: &Run, context: &str) -> Answered {
                 Answered::Relay
             }
         }
-        (Outcome::Uploaded(Err(err)), Op::Upload) => {
+        // An upload kept from `tower` while opening plans its route again too. One kept from
+        // `tower` mid-stream ends unsent, for its caller to resume over `pi`'s own route.
+        (Outcome::Uploaded(Err((UploadStage::Open, err))), Op::Upload) => {
+            panic!("{context}: an upload failed to open: {err:?}")
+        }
+        (Outcome::Uploaded(Err((UploadStage::Stream, err))), Op::Upload) => {
             assert!(is_unsent(err), "{context}: {err:?}");
             assert_eq!(run.pi_file, None, "{context}: {err:?}");
             Answered::Unsent
