@@ -365,5 +365,55 @@ test('music controller updates native Android Media3 queue with loadQueue + seek
   assert.equal(loadCalls[0].autoPlay, true);
   assert.deepEqual(commands, [{ name: 'seek', payload: { positionMs: 42_500 } }]);
 
+  // 3. Renaming the previous sibling while near start of track 2 + tapping prev() flushes loadQueue
+  //    onto the renamed previous track (kills UA4).
+  stateCb?.({
+    loaded: true,
+    machine: 'tower',
+    path: '/home/me/Music/02-final.mp3',
+    name: '02-final.mp3',
+    playing: true,
+    positionMs: 1_000,
+    durationMs: 180_000,
+  });
+  loadCalls.length = 0;
+  commands.length = 0;
+  controller.applyPathChange('tower', '/home/me/Music/01.mp3', '/home/me/Music/01-intro.mp3', false);
+  assert.equal(loadCalls.length, 0);
+  controller.prev();
+  await Promise.resolve();
+  assert.equal(loadCalls.length, 1);
+  assert.equal(loadCalls[0].startIndex, 0);
+  assert.equal(loadCalls[0].tracks[0].path, '/home/me/Music/01-intro.mp3');
+
+  // 4. Deleting the last sibling while track 1 plays (repeat off): if Media3 auto-advances onto
+  //    the deleted path, playback stops instead of restarting from track 1 (N-b & kills UA3).
+  stateCb?.({
+    loaded: true,
+    machine: 'tower',
+    path: '/home/me/Music/01-intro.mp3',
+    name: '01-intro.mp3',
+    playing: true,
+    positionMs: 175_000,
+    durationMs: 180_000,
+  });
+  loadCalls.length = 0;
+  commands.length = 0;
+  controller.applyPathRemoved('tower', '/home/me/Music/02-final.mp3', false);
+  assert.equal(loadCalls.length, 0);
+  stateCb?.({
+    loaded: true,
+    machine: 'tower',
+    path: '/home/me/Music/02-final.mp3',
+    name: '02-final.mp3',
+    playing: true,
+    positionMs: 0,
+    durationMs: 180_000,
+  });
+  await Promise.resolve();
+  assert.equal(loadCalls.length, 0, 'deleting last sibling with repeat off must not restart track 1');
+  assert.equal(controller.getState().playing, false);
+  assert.ok(commands.some((c) => c.name === 'pause'));
+
   controller.dispose();
 });

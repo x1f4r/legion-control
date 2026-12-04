@@ -845,8 +845,9 @@ export function createMusicController({
       !state.siblings.some((s) => s.path === nextPath)
     ) {
       // Media3 auto-advanced onto a sibling path that was renamed or deleted while the active
-      // track kept playing uninterrupted; switch cleanly to the updated queue's next track.
-      const fallback = state.queue.next || state.siblings[0];
+      // track kept playing uninterrupted; switch cleanly to the updated queue's next track, or
+      // stop playback when repeat is off and the deleted track was the last in the queue.
+      const fallback = state.queue.next || (state.repeat === 'all' ? state.siblings[0] : null);
       nativeQueueDirty = false;
       if (fallback) {
         const nextQueue = resolveMusicQueueState(state.siblings, fallback.path, {
@@ -874,6 +875,9 @@ export function createMusicController({
         });
         return;
       }
+      nativeAudio.command('pause').catch(() => {});
+      setState({ playing: false, mediaLoading: false }, { syncMedia: false });
+      return;
     }
     const hydratedSiblings =
       state.siblings.length > 0
@@ -1344,7 +1348,7 @@ export function createMusicController({
     if (usingNative) {
       if (nativeQueueDirty) {
         const decision = resolveMusicPrevAction(state.queue, state.currentTime);
-        if (decision.action === 'prev' && decision.entry) {
+        if (decision.action === 'previous' && decision.entry) {
           const target = decision.entry;
           const nextQueue = resolveMusicQueueState(state.siblings, target.path, {
             shuffle: state.shuffle,
