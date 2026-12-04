@@ -338,7 +338,7 @@ async fn serve_stream(
     pairing_id: Option<String>,
     shutdown: CancellationToken,
 ) -> ExitCode {
-    let host = Host::new(node.paths().clone(), node.name());
+    let host = Host::new(node.paths().clone(), node.name()).with_node(node.clone());
     let client_gone = CancellationToken::new();
     let watch_stop = CancellationToken::new();
     let client_watcher = if legion_os::pipe::stdout_is_peer_stream() {

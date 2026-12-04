@@ -182,6 +182,7 @@ fn greeting() -> Value {
 pub struct Host {
     paths: Paths,
     name: String,
+    node: Option<legion_core::Node>,
 }
 
 impl Host {
@@ -190,7 +191,15 @@ impl Host {
         Host {
             paths,
             name: name.into(),
+            node: None,
         }
+    }
+
+    /// Attaches the running [`legion_core::Node`] so stream operations that rewrite favourites
+    /// (such as case-only `rename`) can push the updated `favorites.toml` to the fleet.
+    pub fn with_node(mut self, node: legion_core::Node) -> Host {
+        self.node = Some(node);
+        self
     }
 
     /// The node's name.
@@ -201,6 +210,10 @@ impl Host {
     /// The node's directory layout.
     pub(crate) fn paths(&self) -> &Paths {
         &self.paths
+    }
+
+    pub(crate) fn node(&self) -> Option<&legion_core::Node> {
+        self.node.as_ref()
     }
 }
 
@@ -3620,6 +3633,17 @@ fn rename_same_file<W: Write>(
     to: &str,
     output: &mut W,
 ) -> Result<(), Failure> {
+    rename_same_file_with_behavior(host, grant, from, to, output, None)
+}
+
+fn rename_same_file_with_behavior<W: Write>(
+    host: &Host,
+    grant: &Grant,
+    from: &str,
+    to: &str,
+    output: &mut W,
+    behavior_override: Option<FsNameBehavior>,
+) -> Result<(), Failure> {
     // Authorised as `fs.move` and subjected to the exact same path, `paths`, and protected-tree
     // checks as `fs.move`.
     let (from_checked, to_checked) = legion_tools::fs::check_move_paths(grant, from, to)?;
@@ -3683,7 +3707,7 @@ fn rename_same_file<W: Write>(
     }
 
     let either_symlink = from_meta.file_type().is_symlink() || to_is_symlink;
-    let fs_behavior = probe_dir_name_behavior(from_parent);
+    let fs_behavior = behavior_override.unwrap_or_else(|| probe_dir_name_behavior(from_parent));
     let decision = classify_same_entry(
         Some(from_parent_id),
         Some(to_parent_id),
@@ -3753,12 +3777,19 @@ fn rename_same_file<W: Write>(
             ),
         )));
     }
-    update_favorites_after_stream_rename(host, &from_path, &to_path, from_meta.is_dir());
+    update_favorites_after_stream_rename(host, &from_path, &to_path, from, to, from_meta.is_dir());
     reply(output, &RenameDone { ok: true })
 }
 
-fn update_favorites_after_stream_rename(host: &Host, from: &Path, to: &Path, is_dir: bool) {
-    if let Err(err) = legion_tools::fav::apply_path_change_blocking(
+fn update_favorites_after_stream_rename(
+    host: &Host,
+    from: &Path,
+    to: &Path,
+    raw_from: &str,
+    raw_to: &str,
+    is_dir: bool,
+) {
+    let report = match legion_tools::fav::apply_path_change_with_aliases_blocking(
         &host.paths,
         &host.name,
         legion_tools::fav::PathChange::Moved {
@@ -3766,12 +3797,36 @@ fn update_favorites_after_stream_rename(host: &Host, from: &Path, to: &Path, is_
             to: to.to_string_lossy().into_owned(),
             is_dir,
         },
+        Some(legion_tools::fav::PathChange::Moved {
+            from: raw_from.to_owned(),
+            to: raw_to.to_owned(),
+            is_dir,
+        }),
     ) {
-        let _ = writeln!(
-            io::stderr(),
-            "legion stream: failed to update favourites after rename: {}",
-            err.message
-        );
+        Ok(report) => report,
+        Err(err) => {
+            let _ = writeln!(
+                io::stderr(),
+                "legion stream: failed to update favourites after rename: {}",
+                err.message
+            );
+            return;
+        }
+    };
+    if report.total_changed() == 0 {
+        return;
+    }
+    let Some(node) = host.node().cloned() else {
+        return;
+    };
+    let fut = legion_tools::fav::push_favorites_to_fleet(&node, Door::Stream, None, None);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.block_on(fut);
+    } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        rt.block_on(fut);
     }
 }
 
@@ -6231,11 +6286,58 @@ mod tests {
 
     #[test]
     fn stream_rename_updates_favorites_and_tolerates_corrupt_favorites_file() {
+        struct RecordingSyncTool {
+            spec: legion_core::proto::ToolSpec,
+            pushed: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        }
+        impl legion_core::Tool for RecordingSyncTool {
+            fn spec(&self) -> &legion_core::proto::ToolSpec {
+                &self.spec
+            }
+            fn call<'a>(
+                &'a self,
+                _ctx: &'a legion_core::Ctx,
+                args: serde_json::Value,
+            ) -> legion_core::BoxFuture<'a, Result<serde_json::Value, legion_core::ToolError>>
+            {
+                let pushed = Arc::clone(&self.pushed);
+                Box::pin(async move {
+                    pushed.lock().unwrap().push(args);
+                    Ok(serde_json::json!({
+                        "machines": {
+                            "pi": { "state": "ok" }
+                        }
+                    }))
+                })
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         fs::create_dir_all(&home).unwrap();
         let paths = Paths::under(dir.path()).with_home(&home);
-        let host = Host::new(paths.clone(), "tower");
+        fs::create_dir_all(paths.config_dir()).unwrap();
+        fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
+        fs::write(
+            paths.config_file("fleet.toml"),
+            "[machines.pi]\nconnector = \"ssh\"\ntarget = \"pi\"\n",
+        )
+        .unwrap();
+
+        let pushed_docs: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = legion_core::Registry::new();
+        registry.add(RecordingSyncTool {
+            spec: legion_core::proto::ToolSpec {
+                name: "fleet.sync".to_owned(),
+                description: "Test stub for fleet.sync.".to_owned(),
+                effect: legion_core::proto::Effect::Admin,
+                input_schema: legion_core::input_schema::<serde_json::Value>(),
+            },
+            pushed: Arc::clone(&pushed_docs),
+        });
+        let node = legion_core::Node::new(paths.clone(), registry);
+        let host = Host::new(paths.clone(), "tower").with_node(node);
 
         let old_path = home.join("Plan.md");
         let new_path = home.join("plan.md");
@@ -6268,14 +6370,27 @@ mod tests {
         fs::create_dir_all(fav_file.parent().unwrap()).unwrap();
         fs::write(&fav_file, favs.to_toml_string()).unwrap();
 
-        // On case-insensitive filesystems exercise the full `rename_same_file` op; on
-        // case-sensitive filesystems exercise the same post-rename helper directly.
-        if probe_dir_name_behavior(&home).case_insensitive {
-            let grant = Grant::owner(&paths);
-            let mut out = Vec::new();
+        let grant = Grant::owner(&paths);
+        let case_insensitive = probe_dir_name_behavior(&home).case_insensitive;
+        let mut out = Vec::new();
+        if case_insensitive {
             rename_same_file(&host, &grant, &old_str, &new_str, &mut out).unwrap();
         } else {
-            update_favorites_after_stream_rename(&host, &old_path, &new_path, false);
+            // On case-sensitive filesystems, hardlink the target so `from` and `to` share the same
+            // file identity, then exercise the real `rename_same_file_with_behavior` path directly.
+            fs::hard_link(&old_path, &new_path).unwrap();
+            rename_same_file_with_behavior(
+                &host,
+                &grant,
+                &old_str,
+                &new_str,
+                &mut out,
+                Some(FsNameBehavior {
+                    case_insensitive: true,
+                    unicode_normalizing: false,
+                }),
+            )
+            .unwrap();
         }
 
         let after_bytes = fs::read(&fav_file).unwrap();
@@ -6286,8 +6401,39 @@ mod tests {
         assert!(after.entries[&new_id].pinned);
         assert_eq!(after.entries[&new_id].label.as_deref(), Some("Plan"));
 
-        // Corrupt favorites.toml must not panic or error out of the stream rename helper.
+        let pushes = pushed_docs.lock().unwrap();
+        assert_eq!(
+            pushes.len(),
+            1,
+            "stream rename must push updated favourites to fleet, got {pushes:?}"
+        );
+        assert_eq!(pushes[0]["direction"], serde_json::json!("push"));
+        assert_eq!(
+            pushes[0]["documents"],
+            serde_json::json!(["favorites.toml"])
+        );
+        drop(pushes);
+
+        // Corrupt favorites.toml must not fail or panic during stream rename.
         fs::write(&fav_file, b"[[[ broken").unwrap();
-        update_favorites_after_stream_rename(&host, &new_path, &old_path, false);
+        let mut out2 = Vec::new();
+        if case_insensitive {
+            rename_same_file(&host, &grant, &new_str, &old_str, &mut out2).unwrap();
+        } else {
+            let _ = fs::remove_file(&old_path);
+            fs::hard_link(&new_path, &old_path).unwrap();
+            rename_same_file_with_behavior(
+                &host,
+                &grant,
+                &new_str,
+                &old_str,
+                &mut out2,
+                Some(FsNameBehavior {
+                    case_insensitive: true,
+                    unicode_normalizing: false,
+                }),
+            )
+            .unwrap();
+        }
     }
 }
