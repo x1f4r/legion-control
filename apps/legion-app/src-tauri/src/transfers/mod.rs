@@ -18,6 +18,7 @@ pub mod file_policy;
 #[cfg(target_os = "ios")]
 pub mod ios;
 mod local;
+pub mod share;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -42,6 +43,9 @@ use crate::backend::{AppError, Backend, BoxFuture, ContentTarget, ErrorCode};
 pub use crate::transfers::file_policy::{
     REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name, is_refused_open_file_name,
     mime_for_file_name, place_file_without_overwrite, sanitize_file_name, validate_child_in_dir,
+};
+pub use crate::transfers::share::{
+    BatchNotice, NativeShare, NativeShareItem, ShareKind, ShareSendResult, ShareSummary,
 };
 
 /// Default maximum concurrent transfers running at once.
@@ -149,6 +153,17 @@ pub enum PauseReason {
     FgsTimeout,
     /// Automatically paused after the peer stopped making transfer progress within the stall timeout.
     Stalled,
+}
+
+/// Which pass a running upload is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferPhase {
+    /// Reading the source once to learn its size and BLAKE3 digest (and, for a source Android
+    /// can only stream, keeping a copy) before any byte is sent.
+    Preparing,
+    /// Sending bytes to the machine.
+    Sending,
 }
 
 /// Action accepted by `transfer_control`.
@@ -278,6 +293,16 @@ pub struct DeviceTransfer {
     /// True when this download was initiated by "Open in another app" into the app cache.
     #[serde(rename = "openExternally", default, skip_serializing_if = "is_false")]
     pub open_externally: bool,
+    /// Batch this upload belongs to (one share, or one pick of several files). Members of a batch
+    /// post one completion notification together instead of one each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    /// Which pass a running upload is in. Only present while `state == Running`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<TransferPhase>,
+    /// Bytes read so far by the preparing pass. Only present while `phase == Preparing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_bytes: Option<u64>,
 }
 
 /// User-configurable queue settings persisted alongside the queue.
@@ -653,8 +678,36 @@ pub trait TransferPlatform: Send + Sync + 'static {
     /// hidden-window completion exit).
     fn on_queue_updated(&self, _summary: QueueNotificationSummary) {}
 
-    /// Called when a single transfer completes (drives Android completion notification).
+    /// Called when a single transfer completes (drives Android completion notification). Not
+    /// called for members of a batch; [`Self::on_batch_finished`] covers those.
     fn on_transfer_completed(&self, _transfer: &DeviceTransfer) {}
+
+    /// Called once when every member of a batch has ended (drives the one batch notification).
+    fn on_batch_finished(&self, _notice: &BatchNotice) {}
+
+    /// Hands over the share another app sent to Legion, if one is waiting (Android only). With
+    /// `wait`, a share still being read is waited for.
+    fn take_pending_share(
+        &self,
+        _wait: bool,
+    ) -> BoxFuture<'_, Result<Option<NativeShare>, AppError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Lets go of everything still held for share `share_id` (open files and staged copies).
+    fn release_share<'a>(&'a self, _share_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// True when this device shows Legion's notifications.
+    fn notifications_allowed(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+
+    /// What people call this device in sentences: "phone", or "tablet" on a tablet.
+    fn device_noun(&self) -> String {
+        "phone".to_owned()
+    }
 }
 
 /// Internal persisted record for one transfer.
@@ -809,6 +862,8 @@ pub struct TransferManager {
     scheduler_started: AtomicBool,
     shutdown_token: CancellationToken,
     id_salt: AtomicU64,
+    /// Shares held for sending, and the batches still running. Lock order: `state`, then this.
+    shares: Mutex<share::ShareRegistry>,
     #[cfg(test)]
     download_pause_once: Mutex<Option<Arc<DownloadPauseGate>>>,
 }
@@ -1047,6 +1102,7 @@ impl TransferManager {
             scheduler_started: AtomicBool::new(false),
             shutdown_token: CancellationToken::new(),
             id_salt: AtomicU64::new(salt),
+            shares: Mutex::new(share::ShareRegistry::default()),
             #[cfg(test)]
             download_pause_once: Mutex::new(None),
         });
@@ -1485,6 +1541,9 @@ impl TransferManager {
                 paused_reason,
                 open_error: None,
                 open_externally: open_after_done,
+                batch: None,
+                phase: None,
+                phase_bytes: None,
             },
             open_after_done,
             finalized_local_path: None,
@@ -1870,59 +1929,27 @@ impl TransferManager {
             let wifi_only = guard.settings.wifi_only_large;
             let threshold = guard.settings.large_threshold_bytes;
             let unmetered = self.platform.is_unmetered_wifi();
+            // Several files picked at once are one batch, so they post one notification together.
+            let batch = (picked.len() > 1).then(|| {
+                let salt = self.id_salt.load(Ordering::Relaxed) & 0xFFFF;
+                share::next_batch_id_locked(&mut guard, salt)
+            });
 
             for file in picked {
-                let safe_name = sanitize_file_name(&file.name);
                 let seq = guard.next_seq;
                 guard.next_seq = guard.next_seq.saturating_add(1);
                 let salt = self.id_salt.load(Ordering::Relaxed) & 0xFFFF;
                 let id = format!("tr-{salt:04x}-{seq}");
-                let remote_path = join_remote_path(&dir_trimmed, &safe_name);
-                let initial_state = if wifi_only && !unmetered && file.size >= threshold {
-                    TransferState::Paused
-                } else {
-                    TransferState::Queued
-                };
-                let paused_reason =
-                    (initial_state == TransferState::Paused).then_some(PauseReason::WifiOnly);
-                let mime = Some(mime_for_file_name(&safe_name).to_owned());
-                guard.items.push(TransferRecord {
-                    transfer: DeviceTransfer {
-                        id: id.clone(),
-                        direction: TransferDirection::Upload,
-                        machine: machine_trimmed.clone(),
-                        path: remote_path,
-                        name: safe_name,
-                        local_path: Some(file.local_path),
-                        mime,
-                        state: initial_state,
-                        bytes_done: 0,
-                        bytes_total: file.size,
-                        rate: None,
-                        error: None,
-                        created: created.clone(),
-                        finished: None,
-                        hash: None,
-                        can_open: false,
-                        can_show_in_folder: false,
-                        open_blocked_reason: None,
-                        paused_reason,
-                        open_error: None,
-                        open_externally: false,
-                    },
-                    open_after_done: false,
-                    finalized_local_path: None,
-                    finalized_hash: None,
-                    finalized_in_cache: false,
-                    remote_path_resolved: false,
-                    upload_started: false,
-                    remote_mtime_secs: None,
-                    remote_mtime_nanos: None,
-                    remote_file_id: None,
-                    pending_cleanup_paths: Vec::new(),
-                    cleanup_part: false,
-                    cached_open: false,
-                });
+                let wait_for_wifi = wifi_only && !unmetered && file.size >= threshold;
+                guard.items.push(new_upload_record(
+                    id.clone(),
+                    &machine_trimmed,
+                    &dir_trimmed,
+                    file,
+                    &created,
+                    wait_for_wifi,
+                    batch.clone(),
+                ));
                 ids.push(id);
             }
             prune_terminal_locked(&mut guard.items)
@@ -2489,7 +2516,7 @@ impl TransferManager {
     }
 
     fn broadcast_state_change(&self) {
-        let (snapshot, summary, watchers) = {
+        let (snapshot, summary, watchers, finished_batches) = {
             let mut guard = self
                 .state
                 .lock()
@@ -2504,10 +2531,14 @@ impl TransferManager {
                 .iter()
                 .map(|(&id, ch)| (id, ch.clone()))
                 .collect();
-            (snap, sum, watchers)
+            let finished = self.settle_batches_locked(&guard.items);
+            (snap, sum, watchers, finished)
         };
         self.platform.on_queue_updated(summary);
         self.send_to_watchers(&watchers, &snapshot);
+        for notice in &finished_batches {
+            self.platform.on_batch_finished(notice);
+        }
     }
 
     fn maybe_broadcast_progress(&self) {
@@ -2859,7 +2890,9 @@ impl TransferManager {
                         } else {
                             self.persist_locked_snapshot();
                             self.broadcast_state_change();
-                            self.platform.on_transfer_completed(&done);
+                            if done.batch.is_none() {
+                                self.platform.on_transfer_completed(&done);
+                            }
                         }
                         self.schedule_notify.notify_one();
                     }
@@ -2998,8 +3031,14 @@ impl TransferManager {
                             }
                             rec.finalized_hash = None;
                             rec.finalized_in_cache = false;
+                            // A shared file stays held after a failure so the share can be
+                            // retried or sent elsewhere; the share lets go of it later.
                             if rec.transfer.direction == TransferDirection::Upload {
-                                release_upload_uri = rec.transfer.local_path.clone();
+                                release_upload_uri = rec
+                                    .transfer
+                                    .local_path
+                                    .clone()
+                                    .filter(|p| !share::is_share_path(p));
                             }
                             pruned = prune_terminal_locked(&mut guard.items);
                         }
@@ -3657,7 +3696,7 @@ impl TransferManager {
         };
 
         // Compute exact source size and BLAKE3 digest in bounded 64 KiB chunks.
-        let (total_size, local_hash) = self.hash_upload_source(local_path, cancel).await?;
+        let (total_size, local_hash) = self.hash_upload_source(id, local_path, cancel).await?;
         self.update_upload_meta(id, total_size, &local_hash);
 
         if self.should_wifi_pause(total_size) {
@@ -4132,9 +4171,11 @@ impl TransferManager {
 
     async fn hash_upload_source(
         &self,
+        id: &str,
         local_path: &str,
         cancel: &CancellationToken,
     ) -> Result<(u64, String), WorkerStop> {
+        self.set_upload_phase(id, TransferPhase::Preparing, Some(0));
         let mut source = self
             .platform
             .open_upload_source(local_path)
@@ -4157,8 +4198,22 @@ impl TransferManager {
             }
             hasher.update(&buf[..n]);
             total = total.saturating_add(n as u64);
+            self.set_upload_phase(id, TransferPhase::Preparing, Some(total));
+            self.maybe_broadcast_progress();
         }
+        self.set_upload_phase(id, TransferPhase::Sending, None);
         Ok((total, format!("blake3:{}", hasher.finalize().to_hex())))
+    }
+
+    fn set_upload_phase(&self, id: &str, phase: TransferPhase, phase_bytes: Option<u64>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(rec) = guard.items.iter_mut().find(|r| r.transfer.id == id) {
+            rec.transfer.phase = Some(phase);
+            rec.transfer.phase_bytes = phase_bytes;
+        }
     }
 
     fn should_wifi_pause(&self, total_size: u64) -> bool {
@@ -4289,6 +4344,65 @@ impl TransferManager {
             }
         }
         self.persist_locked_snapshot();
+    }
+}
+
+/// Builds the queue record for one upload of `file` into `machine:dir`.
+fn new_upload_record(
+    id: String,
+    machine: &str,
+    dir: &str,
+    file: PickedUploadFile,
+    created: &str,
+    wait_for_wifi: bool,
+    batch: Option<String>,
+) -> TransferRecord {
+    let safe_name = sanitize_file_name(&file.name);
+    let remote_path = join_remote_path(dir, &safe_name);
+    let mime = Some(mime_for_file_name(&safe_name).to_owned());
+    TransferRecord {
+        transfer: DeviceTransfer {
+            id,
+            direction: TransferDirection::Upload,
+            machine: machine.to_owned(),
+            path: remote_path,
+            name: safe_name,
+            local_path: Some(file.local_path),
+            mime,
+            state: if wait_for_wifi {
+                TransferState::Paused
+            } else {
+                TransferState::Queued
+            },
+            bytes_done: 0,
+            bytes_total: file.size,
+            rate: None,
+            error: None,
+            created: created.to_owned(),
+            finished: None,
+            hash: None,
+            can_open: false,
+            can_show_in_folder: false,
+            open_blocked_reason: None,
+            paused_reason: wait_for_wifi.then_some(PauseReason::WifiOnly),
+            open_error: None,
+            open_externally: false,
+            batch,
+            phase: None,
+            phase_bytes: None,
+        },
+        open_after_done: false,
+        finalized_local_path: None,
+        finalized_hash: None,
+        finalized_in_cache: false,
+        remote_path_resolved: false,
+        upload_started: false,
+        remote_mtime_secs: None,
+        remote_mtime_nanos: None,
+        remote_file_id: None,
+        pending_cleanup_paths: Vec::new(),
+        cleanup_part: false,
+        cached_open: false,
     }
 }
 
@@ -4500,7 +4614,18 @@ fn local_file_mtime(path: &str) -> Option<ContentTime> {
 }
 
 fn snapshot_transfers(items: &[TransferRecord]) -> Vec<DeviceTransfer> {
-    items.iter().rev().map(|r| r.transfer.clone()).collect()
+    items
+        .iter()
+        .rev()
+        .map(|r| {
+            let mut t = r.transfer.clone();
+            if t.state != TransferState::Running {
+                t.phase = None;
+                t.phase_bytes = None;
+            }
+            t
+        })
+        .collect()
 }
 
 fn prune_terminal_locked(items: &mut Vec<TransferRecord>) -> Vec<TransferRecord> {
@@ -4559,18 +4684,21 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
     let bytes_total: u64 = focus.iter().map(|t| t.bytes_total).sum();
     let indeterminate = bytes_total == 0 || focus.iter().any(|t| t.bytes_total == 0);
 
+    let batch_title = share::batch_sending_title(items, &active);
     let (title, detail, primary_transfer_id) = if active.len() == 1 {
         let t = active[0];
         let heading = match t.direction {
             TransferDirection::Download => format!("Downloading {}", t.name),
-            TransferDirection::Upload => format!("Uploading {} to {}", t.name, t.machine),
+            TransferDirection::Upload => {
+                batch_title.unwrap_or_else(|| format!("Uploading {} to {}", t.name, t.machine))
+            }
         };
         let detail = format_progress_line(t.bytes_done, t.bytes_total);
         (heading, detail, Some(t.id.clone()))
     } else if active.len() > 1 {
         let detail = format_progress_line(bytes_done, bytes_total);
         (
-            format!("{} transfers in progress", active.len()),
+            batch_title.unwrap_or_else(|| format!("{} transfers in progress", active.len())),
             detail,
             None,
         )
@@ -4847,23 +4975,23 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MockRemoteState {
-        files: HashMap<String, Vec<u8>>,
-        uploaded: HashMap<String, Vec<u8>>,
+    pub(super) struct MockRemoteState {
+        pub(super) files: HashMap<String, Vec<u8>>,
+        pub(super) uploaded: HashMap<String, Vec<u8>>,
         partial_uploads: HashMap<String, Vec<u8>>,
         override_hash: HashMap<String, String>,
         per_chunk_delay_ms: u64,
         fail_first_gets: usize,
         stall_get: bool,
         stall_put: bool,
-        advertise_cap_if_exists: bool,
+        pub(super) advertise_cap_if_exists: bool,
         race_create_after_stat: std::collections::HashSet<String>,
         race_create_on_put_finish: std::collections::HashSet<String>,
         cancel_after_put_commit: bool,
         cancel_mid_put_once: bool,
         cancel_mid_put_no_progress: bool,
         cancel_mid_put_with_progress_remaining: usize,
-        drop_mid_put_no_progress: bool,
+        pub(super) drop_mid_put_no_progress: bool,
         stat_calls: AtomicUsize,
         put_requests: Mutex<Vec<Value>>,
         active_streams: AtomicUsize,
@@ -5257,14 +5385,14 @@ mod tests {
         }
     }
 
-    struct MockBackend {
+    pub(super) struct MockBackend {
         link: Link,
         /// The one machine transfers may target.
         machine: &'static str,
     }
 
     impl MockBackend {
-        fn new(remote: Arc<Mutex<MockRemoteState>>) -> Self {
+        pub(super) fn new(remote: Arc<Mutex<MockRemoteState>>) -> Self {
             Self::with_options(remote, LinkOptions::default(), None)
         }
 
@@ -6909,6 +7037,9 @@ mod tests {
                     paused_reason: None,
                     open_error: None,
                     open_externally: false,
+                    batch: None,
+                    phase: None,
+                    phase_bytes: None,
                 },
                 open_after_done: false,
                 finalized_local_path: None,
@@ -6946,6 +7077,9 @@ mod tests {
                     paused_reason: None,
                     open_error: None,
                     open_externally: false,
+                    batch: None,
+                    phase: None,
+                    phase_bytes: None,
                 },
                 open_after_done: false,
                 finalized_local_path: None,
@@ -6984,6 +7118,9 @@ mod tests {
                         paused_reason: None,
                         open_error: None,
                         open_externally: false,
+                        batch: None,
+                        phase: None,
+                        phase_bytes: None,
                     },
                     open_after_done: false,
                     finalized_local_path: None,
@@ -7055,6 +7192,9 @@ mod tests {
                 paused_reason: None,
                 open_error: None,
                 open_externally: false,
+                batch: None,
+                phase: None,
+                phase_bytes: None,
             },
             open_after_done: false,
             finalized_local_path: None,
