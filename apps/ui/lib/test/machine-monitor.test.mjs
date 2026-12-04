@@ -594,13 +594,14 @@ test('attention modes and backoff follow the schedule', () => {
 });
 
 function makePoller(clock, opts = {}) {
-  const state = { visible: true, calls: [], resolvers: [], stale: [], modes: [], rechecks: 0, input: clock.now() };
+  const state = { visible: true, calls: [], resolvers: [], stale: [], modes: [], catchUps: [], rechecks: 0, input: clock.now() };
   const poller = createOverviewPoller({
     clock,
     isVisible: () => state.visible,
     lastInputAt: () => state.input,
     onStaleChange: (s) => state.stale.push(s),
     onModeChange: (m) => state.modes.push(m),
+    onCatchUpChange: (v) => state.catchUps.push(v),
     onRepeatedFailure: () => {
       state.rechecks += 1;
     },
@@ -682,6 +683,63 @@ test('the poller relaxes after three idle minutes, pauses after fifteen, and wak
   assert.equal(state.calls.length, pausedAt + 1, 'input resumes with one tick at once');
   assert.equal(poller.getState().mode, 'live');
   assert.deepEqual(state.modes, ['relaxed', 'paused', 'live']);
+  poller.stop();
+});
+
+test('waking from a pause keeps old values dimmed until a full tick answers, and stale if it fails', async () => {
+  const clock = createFakeClock();
+  const { poller, state } = makePoller(clock);
+  poller.start({ immediate: true });
+  state.resolvers.shift()(true);
+  await flush();
+  const freshAt = poller.getState().lastFreshAt;
+  // Answer every tick until the screen pauses, then nothing for a while.
+  while (poller.getState().mode !== 'paused') {
+    await clock.advance(1_000);
+    while (state.resolvers.length > 0) state.resolvers.shift()(true);
+    await flush();
+  }
+  const lastAnswer = poller.getState().lastFreshAt;
+  assert.ok(lastAnswer > freshAt);
+  await clock.advance(5 * 60_000);
+
+  state.input = clock.now();
+  poller.noteInput();
+  const resume = state.calls[state.calls.length - 1];
+  assert.equal(resume.plan.full, true, 'waking asks for everything');
+  assert.equal(poller.getState().catchingUp, true);
+  assert.equal(poller.getState().lastFreshAt, lastAnswer, 'nothing counts as fresh before the answer');
+  await clock.advance(3_000);
+  assert.equal(poller.getState().stale, false, 'not "not answering" while the first answer is out');
+
+  state.resolvers.shift()(false);
+  await flush();
+  assert.equal(poller.getState().catchingUp, false);
+  assert.equal(poller.getState().stale, true, 'a failed wake shows stale at once');
+  assert.deepEqual(state.catchUps, [true, false]);
+  poller.stop();
+});
+
+test('coming back after a minute away asks for everything; a short glance away does not', async () => {
+  const clock = createFakeClock();
+  const { poller, state } = makePoller(clock, { answer: () => true });
+  poller.start({ immediate: true });
+  await clock.advance(5_000);
+  state.visible = false;
+  poller.onVisibilityChange();
+  await clock.advance(10_000);
+  state.visible = true;
+  poller.onVisibilityChange();
+  await flush();
+  assert.equal(state.calls[state.calls.length - 1].plan.full, false, 'ten seconds away: the usual tick');
+  assert.equal(poller.getState().catchingUp, false);
+
+  state.visible = false;
+  poller.onVisibilityChange();
+  await clock.advance(90_000);
+  state.visible = true;
+  poller.onVisibilityChange();
+  assert.equal(state.calls[state.calls.length - 1].plan.full, true, 'ninety seconds away: everything');
   poller.stop();
 });
 

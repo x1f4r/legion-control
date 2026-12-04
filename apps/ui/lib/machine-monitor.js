@@ -1135,11 +1135,16 @@ function defaultClock() {
  * without a fresh answer. Every timer comes from the injected clock, so tests are deterministic.
  *
  * `fetchTick(plan, {signal})` resolves to true (or `{ok: true}`) for a fresh answer.
+ *
+ * Coming back from a pause, or after being hidden long enough for the values to be old, the
+ * poller is "catching up" (`onCatchUpChange(true)`): one full tick runs at once, the values stay
+ * dimmed, and only its answer decides between fresh and stale. Nothing counts as fresh before then.
  */
 export function createOverviewPoller({
   fetchTick,
   onStaleChange,
   onModeChange,
+  onCatchUpChange,
   onRepeatedFailure,
   isVisible = () => (typeof document === 'undefined' ? true : document.visibilityState === 'visible'),
   lastInputAt = null,
@@ -1163,7 +1168,9 @@ export function createOverviewPoller({
   let stale = false;
   let mode = 'live';
   let queued = null; // null | 'tick' | 'full': asked for while a tick was out
-
+  let catchingUp = false;
+  let hiddenAt = null;
+  const fullEveryMs = pollMs * FULL_TICK_EVERY;
 
   function inputAt() {
     const fromTracker = typeof lastInputAt === 'function' ? lastInputAt() : -Infinity;
@@ -1186,13 +1193,25 @@ export function createOverviewPoller({
     if (typeof onStaleChange === 'function') onStaleChange(stale);
   }
 
+  function setCatchingUp(next) {
+    if (catchingUp === next) return;
+    catchingUp = next;
+    if (typeof onCatchUpChange === 'function') onCatchUpChange(catchingUp);
+  }
+
   function staleLimit() {
     return mode === 'relaxed' ? relaxedMs * 3 : staleMs;
   }
 
   function checkStale() {
     if (!active || !isVisible() || mode === 'paused') return;
+    // While the catch-up tick is out, its answer decides; old values are not "not answering" yet.
+    if (catchingUp && inFlight) return;
     setStale(c.now() - lastFreshAt > staleLimit());
+  }
+
+  function noteHidden() {
+    if (hiddenAt === null) hiddenAt = c.now();
   }
 
   function clearTick() {
@@ -1233,6 +1252,7 @@ export function createOverviewPoller({
     if (staleTimer === null) {
       staleTimer = c.setInterval(() => {
         if (!isVisible()) {
+          noteHidden();
           stopTimers();
           abortInFlight();
           return;
@@ -1261,6 +1281,7 @@ export function createOverviewPoller({
       tickTimer = null;
       if (!active) return;
       if (!isVisible()) {
+        noteHidden();
         stopTimers();
         return;
       }
@@ -1300,8 +1321,10 @@ export function createOverviewPoller({
       failures = 0;
       lastFreshAt = c.now();
       setStale(false);
+      setCatchingUp(false);
     } else {
       failures += 1;
+      setCatchingUp(false);
       checkStale();
       if (failures === FAILURES_BEFORE_RECHECK && typeof onRepeatedFailure === 'function') {
         onRepeatedFailure();
@@ -1336,6 +1359,7 @@ export function createOverviewPoller({
     inFlight = false;
     queued = null;
     stopTimers();
+    setCatchingUp(false);
   }
 
   /** Someone used the app: leave relaxed or paused at once. */
@@ -1347,8 +1371,9 @@ export function createOverviewPoller({
     setMode('live');
     if (!isVisible()) return;
     if (wasPaused) {
-      lastFreshAt = c.now();
-      runTick();
+      // The values are minutes old: keep them dimmed and ask for everything once.
+      setCatchingUp(true);
+      runTick({ full: true });
       return;
     }
     schedule();
@@ -1357,15 +1382,20 @@ export function createOverviewPoller({
   function onVisibilityChange() {
     if (!active) return;
     if (!isVisible()) {
+      noteHidden();
       stopTimers();
       abortInFlight();
       return;
     }
+    const away = hiddenAt === null ? 0 : c.now() - hiddenAt;
+    hiddenAt = null;
     if (tickTimer !== null || inFlight) return;
-    // Coming back counts as attention: run one tick now, then resume the schedule.
+    // Coming back counts as attention: run one tick now, then resume the schedule. After a long
+    // time away it asks for everything, and old values wait for that answer, dimmed.
     attentionAt = c.now();
     setMode('live');
-    runTick();
+    if (c.now() - lastFreshAt > staleLimit()) setCatchingUp(true);
+    runTick({ full: away >= fullEveryMs });
   }
 
   return {
@@ -1383,6 +1413,7 @@ export function createOverviewPoller({
         failures,
         tickIndex,
         lastFreshAt,
+        catchingUp,
         timersRunning: tickTimer !== null || staleTimer !== null,
       };
     },

@@ -275,9 +275,28 @@ browserTest(
         await page.locator('.ov-rows').click();
         await paused.waitFor({ state: 'hidden' });
         await page.waitForTimeout(200);
-        const resumed = (await machineCalls(page, 'tower', { local: true })).filter((c) => c.tool === 'sys.procs');
+        const resumedCalls = await machineCalls(page, 'tower', { local: true });
+        const resumed = resumedCalls.filter((c) => c.tool === 'sys.procs');
         assert.equal(resumed.length, 1, 'input resumes with exactly one tick');
+        const resumedInfo = resumedCalls.filter((c) => c.tool === 'sys.info');
+        assert.ok(
+          resumedInfo.length === 1 && !Array.isArray(resumedInfo[0].args?.parts),
+          'waking from a pause asks for everything',
+        );
         assert.equal(await page.locator('.ov-rows.stale-values').count(), 0);
+
+        // Waking when the machine does not answer: the old values stay dimmed and say so at once.
+        await advance(page, 16 * 60_000, 30_000);
+        await tracker.waitForLocator(paused, 'paused again');
+        await page.evaluate(() => {
+          window.__LEGION_MOCK_FAIL_TOOLS__ = ['sys.info', 'sys.procs', 'job.list', 'power.status'];
+        });
+        await page.locator('.ov-rows').click();
+        await tracker.waitForLocator(page.locator('.ov-status', { hasText: /^Not answering/ }), 'stale at once');
+        assert.equal(await page.locator('.ov-rows.stale-values').count(), 1, 'old values stay dimmed');
+        await page.evaluate(() => {
+          window.__LEGION_MOCK_FAIL_TOOLS__ = [];
+        });
         await ctx.close();
       }
 

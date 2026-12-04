@@ -169,6 +169,9 @@ is in front, the machine answers, and no earlier tick is outstanding.
   Values with no fresh answer for 15 seconds (90 while relaxed) are dimmed.
 - Hidden, suspended or left: timers stop and outstanding calls are aborted. Coming back asks once,
   then resumes the schedule.
+- Waking from a pause, or coming back after more than a minute away, asks for everything at once.
+  The old values stay dimmed until that answer arrives, and read "Not answering" at once if it
+  fails. Nothing counts as fresh before an answer.
 - Older nodes: `parts` and `sort` are left out for a machine whose tool list lacks them, and when a
   node refuses one with `invalid_args` the call is repeated without it and that is remembered for
   that machine.

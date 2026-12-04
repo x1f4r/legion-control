@@ -688,6 +688,7 @@ export function OverviewTab({
   const [infoError, setInfoError] = useState(null);
   const [stale, setStale] = useState(false);
   const [mode, setMode] = useState('live');
+  const [catchingUp, setCatchingUp] = useState(false);
   const [lastFreshAt, setLastFreshAt] = useState(0);
   const [streaks, setStreaks] = useState(() => new Map());
   const [selected, setSelected] = useState(null); // { prog, startAt }
@@ -762,6 +763,7 @@ export function OverviewTab({
     setSheet(null);
     setStale(false);
     setMode('live');
+    setCatchingUp(false);
     streaksRef.current = new Map();
     setStreaks(streaksRef.current);
     if (!machine.reachable || !link || !pollable) {
@@ -787,6 +789,9 @@ export function OverviewTab({
       onModeChange(nextMode) {
         modeRef.current = nextMode;
         if (mounted) setMode(nextMode);
+      },
+      onCatchUpChange(next) {
+        if (mounted) setCatchingUp(next);
       },
       onRepeatedFailure() {
         if (typeof onRefreshFleet === 'function') onRefreshFleet();
@@ -1042,7 +1047,8 @@ export function OverviewTab({
 
   const paused = mode === 'paused';
   const showStale = stale && !paused;
-  const dimValues = showStale || paused ? ' stale-values' : '';
+  // Paused, stale, or catching up after a pause: the values on screen are old until an answer comes.
+  const dimValues = showStale || paused || catchingUp ? ' stale-values' : '';
   const busyReasonLines = formatBusyReasonLines(machine.busyReasons);
   const uptime = Number.isFinite(sys?.uptime_s) ? formatFriendlyUptime(sys.uptime_s) : '';
   const splitLabel = wide && hideWideChrome;
@@ -1169,7 +1175,7 @@ export function OverviewTab({
               </div>
             `
           : html`
-              <div class=${`list ov-programs${procsFailed || paused ? ' stale-values' : ''}`}>
+              <div class=${`list ov-programs${procsFailed || paused || catchingUp ? ' stale-values' : ''}`}>
                 ${procRows !== null && busyPrograms.length > 0
                   ? html`
                       <div class="ov-thead" role="presentation">
