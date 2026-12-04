@@ -61,6 +61,8 @@ struct RelayStreams {
     forge_error: bool,
     /// Closes the channel after the first window, so the stream must reopen.
     close_after_first_window: bool,
+    /// Offers sealed tunnels, then refuses every request with an error that names `nas`.
+    refuse_tunnels_naming_nas: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -256,7 +258,11 @@ async fn serve_relay_channel(
     mut server_w: tokio::io::DuplexStream,
 ) {
     let script = fleet.streams;
-    let greeting = b"{\"protocol\":1,\"capabilities\":[\"stream.relay\"],\"ops\":[\"get\",\"put\",\"relay\"]}\n";
+    let greeting: &[u8] = if script.refuse_tunnels_naming_nas {
+        b"{\"protocol\":1,\"capabilities\":[\"stream.relay\",\"stream.relay.tunnel\"]}\n"
+    } else {
+        b"{\"protocol\":1,\"capabilities\":[\"stream.relay\"],\"ops\":[\"get\",\"put\",\"relay\"]}\n"
+    };
     if server_w.write_all(greeting).await.is_err() {
         return;
     }
@@ -264,6 +270,12 @@ async fn serve_relay_channel(
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        if script.refuse_tunnels_naming_nas {
+            let body =
+                ErrorBody::new(ErrorCode::Unsupported, "No tunnels here.").with_machine("nas");
+            let _ = write_line(&mut server_w, &json!({ "error": body })).await;
             return;
         }
         let header: Value = serde_json::from_str(&line).unwrap();
@@ -884,6 +896,7 @@ async fn read_through_a_relayed_reopen(keep_open: bool, forge_error: bool) -> (S
             ratchet: Some(RatchetAt::LaterWindow),
             forge_error,
             close_after_first_window: true,
+            ..RelayStreams::default()
         },
         ..Setup::default()
     }
@@ -991,5 +1004,54 @@ async fn site_8_an_upload_takes_no_more_bytes_through_the_relay_once_the_ratchet
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     let reported = put.read_error_after_write_failure().await.unwrap();
     assert_dropped(&reported, "pi");
+    link.close().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Not relay returns, but the same rule's edges
+// ---------------------------------------------------------------------------------------------
+
+fn assert_seal_refusal_for_studio(err: &ErrorBody) {
+    assert_eq!(err.code, ErrorCode::Unsupported, "{err:?}");
+    assert_eq!(err.machine.as_deref(), Some("studio"), "{err:?}");
+    let details = err.details.as_ref().unwrap();
+    assert_eq!(details["reason"], json!("seal_required"), "{err:?}");
+    assert_eq!(details["target"], json!("studio"), "{err:?}");
+    assert_eq!(details["relay"], json!("tower"), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_seal_refusal_names_the_ratcheted_machine_and_puts_the_relay_in_details() {
+    let (link, fleet) = Setup::default().build();
+    let err = link
+        .call_machine("studio", "exec.run", json!({ "argv": ["id"] }), |_| {})
+        .await
+        .unwrap_err();
+    assert_seal_refusal_for_studio(&err);
+    assert_eq!(
+        err.details.as_ref().unwrap()["cause"],
+        json!("relay_too_old")
+    );
+    assert_eq!(fleet.relay_calls.load(Ordering::SeqCst), 0);
+    link.close().await;
+}
+
+#[tokio::test]
+async fn a_seal_refusal_names_the_ratcheted_machine_whatever_the_relay_claims() {
+    let (link, fleet) = Setup {
+        streams: RelayStreams {
+            refuse_tunnels_naming_nas: true,
+            ..RelayStreams::default()
+        },
+        ..Setup::default()
+    }
+    .build();
+    let err = link
+        .call_machine("studio", "exec.run", json!({ "argv": ["id"] }), |_| {})
+        .await
+        .unwrap_err();
+    assert_seal_refusal_for_studio(&err);
+    assert!(!format!("{err:?}").contains("nas"), "{err:?}");
+    assert_eq!(fleet.relay_calls.load(Ordering::SeqCst), 0);
     link.close().await;
 }

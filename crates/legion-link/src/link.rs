@@ -2121,7 +2121,7 @@ impl Link {
         let relays = self.relay_candidates(machine, entry_learned_from.as_deref());
         let mut last_relay_err: Option<ErrorBody> = None;
         let mut relay_auth_err: Option<ErrorBody> = None;
-        let mut seal_unsupported_err: Option<ErrorBody> = None;
+        let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
         // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
         let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
@@ -2160,7 +2160,7 @@ impl Link {
                     ) => {
                         if sealed_now() {
                             if seal_unsupported_err.is_none() {
-                                seal_unsupported_err = Some(err);
+                                seal_unsupported_err = Some((relay.clone(), err));
                             }
                             continue;
                         }
@@ -2292,10 +2292,11 @@ impl Link {
             return Err(auth_err);
         }
         if sealed_now()
-            && let Some(unsupported_err) = seal_unsupported_err
+            && let Some((relay, unsupported_err)) = seal_unsupported_err
         {
             return Err(seal_required_error(
                 machine,
+                &relay,
                 unsupported_err,
                 direct_err.as_ref(),
             ));
@@ -3008,7 +3009,7 @@ impl Link {
         let relays = self.relay_candidates(machine, entry_learned_from.as_deref());
         let mut last_relay_err: Option<ErrorBody> = None;
         let mut relay_auth_err: Option<ErrorBody> = None;
-        let mut seal_unsupported_err: Option<ErrorBody> = None;
+        let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
         // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
         let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
@@ -3050,7 +3051,7 @@ impl Link {
                     ) => {
                         if sealed_now() {
                             if seal_unsupported_err.is_none() {
-                                seal_unsupported_err = Some(err);
+                                seal_unsupported_err = Some((relay.clone(), err));
                             }
                             continue;
                         }
@@ -3190,10 +3191,11 @@ impl Link {
             return Err(auth_err);
         }
         if sealed_now()
-            && let Some(unsupported_err) = seal_unsupported_err
+            && let Some((relay, unsupported_err)) = seal_unsupported_err
         {
             return Err(seal_required_error(
                 machine,
+                &relay,
                 unsupported_err,
                 direct_err.as_ref(),
             ));
@@ -3598,7 +3600,7 @@ impl Link {
         let mut last_relay_err: Option<ErrorBody> = None;
         let mut relay_auth_err: Option<ErrorBody> = None;
         let mut old_relay_err: Option<ErrorBody> = None;
-        let mut seal_unsupported_err: Option<ErrorBody> = None;
+        let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
         // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
         let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
@@ -3650,7 +3652,7 @@ impl Link {
                     ) => {
                         if sealed_now() {
                             if seal_unsupported_err.is_none() {
-                                seal_unsupported_err = Some(err);
+                                seal_unsupported_err = Some((relay.clone(), err));
                             }
                             continue;
                         }
@@ -3792,10 +3794,11 @@ impl Link {
 
         if sealed_now()
             && relay_auth_err.is_none()
-            && let Some(unsupported_err) = seal_unsupported_err
+            && let Some((relay, unsupported_err)) = seal_unsupported_err
         {
             return Err(seal_required_error(
                 machine,
+                &relay,
                 unsupported_err,
                 direct_err.as_ref(),
             ));
@@ -4243,7 +4246,7 @@ impl Link {
         let mut last_relay_err: Option<ErrorBody> = None;
         let mut relay_auth_err: Option<ErrorBody> = None;
         let mut old_relay_err: Option<ErrorBody> = None;
-        let mut seal_unsupported_err: Option<ErrorBody> = None;
+        let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
         // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
         let mut own_sshd_err: Option<ErrorBody> = None;
         let mut unknown_machine_err: Option<ErrorBody> = None;
@@ -4286,7 +4289,7 @@ impl Link {
                     ) => {
                         if sealed_now() {
                             if seal_unsupported_err.is_none() {
-                                seal_unsupported_err = Some(err);
+                                seal_unsupported_err = Some((relay.clone(), err));
                             }
                             continue;
                         }
@@ -4408,10 +4411,11 @@ impl Link {
 
         if sealed_now()
             && relay_auth_err.is_none()
-            && let Some(unsupported_err) = seal_unsupported_err
+            && let Some((relay, unsupported_err)) = seal_unsupported_err
         {
             return Err(seal_required_error(
                 machine,
+                &relay,
                 unsupported_err,
                 direct_err.as_ref(),
             ));
@@ -4897,7 +4901,7 @@ impl Link {
                 }
                 None => self.relay_candidates(machine, entry.learned_from.as_deref()),
             };
-            let mut seal_unsupported_err: Option<ErrorBody> = None;
+            let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
             for relay in relays {
                 match self
                     .get_or_open_sealed(&relay, machine, &entry, cancel.clone())
@@ -4923,7 +4927,7 @@ impl Link {
                         | SealOpenError::UnsupportedTarget(err),
                     ) => {
                         if seal_unsupported_err.is_none() {
-                            seal_unsupported_err = Some(err);
+                            seal_unsupported_err = Some((relay.clone(), err));
                         }
                     }
                     Err(
@@ -4944,10 +4948,11 @@ impl Link {
                 }
             }
             if entry.sealed
-                && let Some(unsupported_err) = seal_unsupported_err
+                && let Some((relay, unsupported_err)) = seal_unsupported_err
             {
                 return Err(StreamOpenError::Failed(seal_required_error(
                     machine,
+                    &relay,
                     unsupported_err,
                     last_err.as_ref(),
                 )));
@@ -6718,8 +6723,14 @@ fn relay_tunnel_too_old_error(relay: &str, target: &str) -> ErrorBody {
     )
 }
 
+/// The refusal for a ratcheted `target` that no relay could reach sealed, so it is not reached
+/// through an unsealed relay either. `relay` is the first relay that could not seal and `cause`
+/// its refusal, whose `details.reason` only picks the wording: the error names `target`, never
+/// the relay or whatever machine the relay's own error claims, and carries `relay` in
+/// `details.relay`, as [`ratcheted_in_flight_error`] does.
 fn seal_required_error(
     target: &str,
+    relay: &str,
     cause: ErrorBody,
     direct_err: Option<&ErrorBody>,
 ) -> ErrorBody {
@@ -6730,15 +6741,9 @@ fn seal_required_error(
         .and_then(Value::as_str)
         .unwrap_or("unsupported")
         .to_owned();
-    let relay_name = cause
-        .details
-        .as_ref()
-        .and_then(|d| d.get("relay"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
 
-    let (message, hint) = match (cause_reason.as_str(), relay_name.as_deref()) {
-        (crate::REASON_RELAY_TOO_OLD, Some(relay)) => (
+    let (message, hint) = match cause_reason.as_str() {
+        crate::REASON_RELAY_TOO_OLD => (
             format!(
                 "Refused to connect to {target} through unsealed relay {relay}: {target} has already completed a sealed session, and {relay} is too old to seal."
             ),
@@ -6746,7 +6751,7 @@ fn seal_required_error(
                 "Update legion on {relay} so it supports sealed tunnels, or reach {target} directly or through a newer relay."
             ),
         ),
-        (crate::REASON_TARGET_TOO_OLD, _) => (
+        crate::REASON_TARGET_TOO_OLD => (
             format!(
                 "Refused to fall back to an unsealed relay for {target}: {target} has already completed a sealed session, but no relay could open a sealed tunnel to it."
             ),
@@ -6764,20 +6769,15 @@ fn seal_required_error(
         ),
     };
 
-    let mut details = json!({
-        "reason": crate::REASON_SEAL_REQUIRED,
-        "cause": cause_reason,
-        "target": target,
-    });
-    if let Some(relay) = relay_name
-        && let Some(obj) = details.as_object_mut()
-    {
-        obj.insert("relay".to_owned(), json!(relay));
-    }
     let err = ErrorBody::new(ErrorCode::Unsupported, message)
         .with_hint(hint)
-        .with_machine(cause.machine.as_deref().unwrap_or(target))
-        .with_details(details);
+        .with_machine(target)
+        .with_details(json!({
+            "reason": crate::REASON_SEAL_REQUIRED,
+            "cause": cause_reason,
+            "target": target,
+            "relay": relay,
+        }));
     attach_direct_error(err, direct_err)
 }
 
