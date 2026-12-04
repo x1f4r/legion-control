@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::backend::{AppError, ContentTarget, ErrorCode};
-use crate::transfers::file_policy::{REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name};
+use crate::transfers::file_policy::{
+    REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name, is_allowed_open_extension,
+    is_reserved_windows_device_name, is_unicode_format_char,
+};
 use crate::transfers::{OpenExternallyResult, RevealResult, TransferManager};
 
 impl TransferManager {
@@ -34,15 +37,19 @@ impl TransferManager {
         if entry.kind != "file" {
             return Err(not_a_file_error(&entry));
         }
-        let file_name = entry
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if !can_open_file_name(file_name) {
-            return Err(AppError::new(ErrorCode::Denied, REFUSED_IN_PLACE_MESSAGE)
-                .with_hint(REFUSED_OPEN_HINT)
-                .with_machine(&target.machine));
+        match classify_raw_file_name(entry.path.file_name()) {
+            RawName::Openable => {}
+            RawName::RefusedType => {
+                return Err(AppError::new(ErrorCode::Denied, REFUSED_IN_PLACE_MESSAGE)
+                    .with_hint(REFUSED_OPEN_HINT)
+                    .with_machine(&target.machine));
+            }
+            RawName::Unsafe => {
+                return Err(AppError::new(ErrorCode::Denied, UNSAFE_NAME_MESSAGE)
+                    .with_hint(REFUSED_OPEN_HINT)
+                    .with_machine(&target.machine)
+                    .with_details(json!({ "reason": "unsafe_name" })));
+            }
         }
         let probe = target
             .link
@@ -165,6 +172,56 @@ impl TransferManager {
 /// "Saved to Downloads": nothing was saved, the file stays where it is.
 pub const REFUSED_IN_PLACE_MESSAGE: &str =
     "Legion does not open executable or installer files directly.";
+
+/// Message for a file on this computer whose name could mean something else to the app that
+/// would open it.
+pub const UNSAFE_NAME_MESSAGE: &str =
+    "Legion does not open files with unusual characters in their names directly.";
+
+/// What the name of a file on this computer allows, judged on the name exactly as it is on disk:
+/// that name, not a cleaned copy of it, is what the launcher and the opened app see.
+#[derive(Debug, PartialEq, Eq)]
+enum RawName {
+    /// The final extension is on the open allow-list and not refused.
+    Openable,
+    /// The type is refused or not on the allow-list, or there is no extension.
+    RefusedType,
+    /// The name could read differently elsewhere: not UTF-8, a control, format or BiDi character,
+    /// a `:` (an NTFS stream, or a launcher's own syntax), a trailing dot or space, or a Windows
+    /// device name on Windows.
+    Unsafe,
+}
+
+/// Classifies the raw name of a file on this computer for an in-place open. Fails closed: a name
+/// that is missing or not UTF-8 is unsafe, and anything but a plain allowed extension is refused.
+/// Unlike the copy path, nothing is cut or cleaned first, so `notes.txt:evil.desktop` or a long
+/// name whose real extension a cleaned copy would lose is judged by what it really ends in.
+fn classify_raw_file_name(name: Option<&std::ffi::OsStr>) -> RawName {
+    let Some(name) = name.and_then(std::ffi::OsStr::to_str) else {
+        return RawName::Unsafe;
+    };
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| c == ':' || c.is_control() || is_unicode_format_char(c))
+        || name.ends_with(|c: char| c == '.' || c.is_whitespace())
+        || (cfg!(windows) && is_reserved_windows_device_name(name))
+    {
+        return RawName::Unsafe;
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return RawName::RefusedType;
+    };
+    let ext = ext.to_ascii_lowercase();
+    if stem.is_empty()
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !is_allowed_open_extension(&ext)
+        || !can_open_file_name(name)
+    {
+        return RawName::RefusedType;
+    }
+    RawName::Openable
+}
 
 /// A file or folder on this computer as this computer's own node reported it.
 #[derive(Debug)]
@@ -1067,6 +1124,128 @@ mod tests {
             !ssh_named_local.is_local_pipe(),
             "a paired machine never counts as the local pipe"
         );
+    }
+
+    /// Review repro: the type check read a cleaned copy of the name (`notes.txt`) while the
+    /// launcher got the real one, `notes.txt:evil.desktop`, directly or through a link. Names that
+    /// read differently elsewhere, and a long name whose real extension a cleaned copy would cut
+    /// off, never open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_open_judges_the_name_on_disk_not_a_cleaned_copy() {
+        let fx = LocalFixture::new();
+        fx.write(
+            "notes.txt:evil.desktop",
+            b"[Desktop Entry]\nType=Application\nName=Boom\nExec=/bin/true\n",
+        );
+        std::os::unix::fs::symlink(
+            fx.home.join("notes.txt:evil.desktop"),
+            fx.home.join("notes.txt"),
+        )
+        .unwrap();
+        let long = format!("{}.pdf.{}", "a".repeat(196), "x".repeat(40));
+        let cases = [
+            ("notes.txt:evil.desktop", UNSAFE_NAME_MESSAGE),
+            ("notes.txt", UNSAFE_NAME_MESSAGE),
+            ("plan.md ", UNSAFE_NAME_MESSAGE),
+            ("plan.md.", UNSAFE_NAME_MESSAGE),
+            ("plan\n.md", UNSAFE_NAME_MESSAGE),
+            ("photo\u{202E}dm.txt", UNSAFE_NAME_MESSAGE),
+            (long.as_str(), REFUSED_IN_PLACE_MESSAGE),
+        ];
+        for (index, (name, message)) in cases.into_iter().enumerate() {
+            if fx.home.join(name).symlink_metadata().is_err() {
+                fx.write(name, b"data");
+            }
+            // Directly, and through a plainly named link the page could always ask for.
+            let link = fx.home.join(format!("link{index}.txt"));
+            std::os::unix::fs::symlink(fx.home.join(name), &link).unwrap();
+            let direct = fx
+                .mgr
+                .open_externally(
+                    "studio".into(),
+                    fx.home.join(name).to_string_lossy().into_owned(),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect_err(name);
+            assert!(
+                matches!(direct.code, ErrorCode::Denied | ErrorCode::InvalidArgs),
+                "{name:?}: {direct:?}"
+            );
+            let linked = fx
+                .mgr
+                .open_externally(
+                    "studio".into(),
+                    link.to_string_lossy().into_owned(),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect_err(name);
+            assert_eq!(linked.code, ErrorCode::Denied, "{name:?}");
+            assert_eq!(linked.message, message, "{name:?}");
+            assert_eq!(linked.hint.as_deref(), Some(REFUSED_OPEN_HINT), "{name:?}");
+        }
+        assert!(
+            fx.platform.opened_in_place.lock().unwrap().is_empty(),
+            "nothing may be launched: {:?}",
+            fx.platform.opened_in_place.lock().unwrap()
+        );
+        assert!(fx.mgr.list().is_empty());
+        fx.mgr.shutdown();
+    }
+
+    #[test]
+    fn raw_names_are_judged_exactly_as_they_are_on_disk() {
+        use std::ffi::OsStr;
+        let judge = |name: &str| classify_raw_file_name(Some(OsStr::new(name)));
+        for name in ["plan.md", "Trip 2024.MKV", "notes.v2.txt"] {
+            assert_eq!(judge(name), RawName::Openable, "{name:?}");
+        }
+        for name in [
+            "notes.txt:evil.desktop",
+            "plan.md ",
+            "plan.md.",
+            "plan.md\u{3000}",
+            "plan\n.md",
+            "photo\u{202E}dm.txt",
+            "zero\u{200B}width.txt",
+            "",
+        ] {
+            assert_eq!(judge(name), RawName::Unsafe, "{name:?}");
+        }
+        let long = format!("{}.pdf.{}", "a".repeat(196), "x".repeat(40));
+        for name in [
+            "run.sh",
+            "setup",
+            ".bashrc",
+            "launcher.desktop",
+            "page.html",
+            "x.ap\u{212A}",
+            "x.search-ms",
+            long.as_str(),
+        ] {
+            assert_eq!(judge(name), RawName::RefusedType, "{name:?}");
+        }
+        assert_eq!(classify_raw_file_name(None), RawName::Unsafe);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(
+                classify_raw_file_name(Some(OsStr::from_bytes(b"plan\xff.md"))),
+                RawName::Unsafe
+            );
+        }
+        let device = if cfg!(windows) {
+            RawName::Unsafe
+        } else {
+            RawName::Openable
+        };
+        assert_eq!(judge("con.txt"), device);
     }
 
     #[test]

@@ -490,7 +490,8 @@ The interface's content security policy grows by exactly what this needs: `img-s
   A file on this computer (the desktop app's own machine) opens where it is instead: nothing is
   copied, queued or added to Activity, so edits made in the other app land in the real file. The
   file's own node checks the path first, links are followed, and the same type list applies to
-  the file the path really names. When no app handles the type the viewer says so and offers
+  the file the path really names, judged on its name exactly as it is on disk (a name with a `:`,
+  a control or direction character, or a trailing dot or space is not opened). When no app handles the type the viewer says so and offers
   "Show in folder" (Finder, Explorer, or the file manager on Linux, with the file selected), and
   such a file is never offered for download. Files on other machines open from a copy as above.
 - **Add from this device** (app): picks files exclusively via the native system file picker
