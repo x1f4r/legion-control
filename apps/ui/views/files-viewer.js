@@ -5,7 +5,7 @@
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { plainErrorMessage } from '../lib/errors.js';
+import { plainErrorMessage, sealRefusalFileCard } from '../lib/errors.js';
 import {
   baseFileName,
   canOpenExternally,
@@ -2144,6 +2144,13 @@ export function FilesViewer({
         plainErrorMessage(withMachine, "You're not allowed to open this file.", { technical, deviceNoun }),
         { hideActions: true, hint: techHint },
       );
+    }
+    const sealCard = sealRefusalFileCard(err, { machine, technical, deviceNoun });
+    if (sealCard) {
+      return renderFallbackCard(sealCard.heading, sealCard.body, {
+        showRetry: true,
+        hint: techHint,
+      });
     }
     if (err.code === 'unsupported' || err.code === 'needs_newer_legion') {
       const heading =

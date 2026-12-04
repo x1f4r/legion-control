@@ -5,6 +5,7 @@ import {
   LOCAL_PIPE_CONNECTION,
   PENDING_LOCAL_MACHINE_NAME,
 } from '../lib/local-machine.js';
+import { marksContentUnsupported } from '../lib/errors.js';
 import { isFanOut } from '../lib/result.js';
 
 const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
@@ -1772,11 +1773,7 @@ export function createAppLink() {
       return result;
     } catch (err) {
       const normalized = formatError(err);
-      if (
-        normalized.code === 'unsupported' &&
-        normalized.details?.reason !== 'too_large_for_inline' &&
-        normalized.details?.reason !== 'relay_too_old'
-      ) {
+      if (marksContentUnsupported(normalized)) {
         const target = machineKey(displayMachineFor(machine)) || machineKey(normalized.machine);
         markContentUnsupported(target);
         if (normalized.machine && machineKey(normalized.machine) !== target) {

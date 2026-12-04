@@ -87,6 +87,75 @@ export function plainMessageForCode(code, { machine = null, deviceNoun = 'device
 }
 
 /**
+ * Whether `error` is a sealed-session refusal: the machine has completed a sealed session, so the
+ * app no longer reaches it through a relay that cannot seal (`details.reason: 'seal_required'`),
+ * including an answer dropped because that happened while the request was on its way
+ * (`details.cause: 'ratcheted_in_flight'`). The machine itself is fine; only the route is refused.
+ */
+export function isSealRefusal(error) {
+  return (
+    String(error?.code || '').toLowerCase() === 'unsupported' &&
+    (error?.details?.reason === 'seal_required' || error?.details?.cause === 'ratcheted_in_flight')
+  );
+}
+
+/**
+ * Whether a failed content request says the machine itself cannot serve content, so the UI may
+ * stop offering previews from it. A file too large to show inline, a relay that is too old, and a
+ * sealed-session refusal all say something about one file or one route, never the machine.
+ */
+export function marksContentUnsupported(error) {
+  if (String(error?.code || '').toLowerCase() !== 'unsupported') return false;
+  const reason = error?.details?.reason;
+  return reason !== 'too_large_for_inline' && reason !== 'relay_too_old' && !isSealRefusal(error);
+}
+
+/**
+ * What the file viewer shows when a file could not be read because of a sealed-session refusal:
+ * the machine serves the file and only the route was refused, so it never says the machine's
+ * Legion is too old to show it, and since reading changes nothing, it offers to try again. Returns
+ * `{ heading, body }`, or `null` for any other error.
+ */
+export function sealRefusalFileCard(
+  error,
+  { machine = null, technical = false, deviceNoun = 'device' } = {},
+) {
+  if (!isSealRefusal(error)) return null;
+  const target = error.details?.target || machine || sealRefusalTarget(error);
+  const body =
+    !technical && error.details?.cause === 'ratcheted_in_flight'
+      ? `${target} switched to a sealed connection while this file was loading. Try again.`
+      : plainErrorMessage(error, `Can't reach ${target} over a sealed connection right now.`, {
+          technical,
+          deviceNoun,
+        });
+  return { heading: "Couldn't reach this file", body };
+}
+
+/** The machine a sealed-session refusal is about: always its target, never the relay. */
+function sealRefusalTarget(error) {
+  return error?.details?.target || error?.machine || 'that machine';
+}
+
+/** A plain sentence for a sealed-session refusal. */
+function sealRefusalHeading(error) {
+  const target = sealRefusalTarget(error);
+  const relay = error?.details?.relay;
+  switch (error?.details?.cause) {
+    case 'ratcheted_in_flight':
+      return `${target} switched to a sealed connection while this was on its way, so its answer was set aside. It may already have run there; check before trying again.`;
+    case 'relay_too_old':
+      return relay
+        ? `${relay} needs an update before it can pass a sealed connection along to ${target}.`
+        : `The machine in between needs an update before it can pass a sealed connection along to ${target}.`;
+    case 'target_too_old':
+      return `${target} needs an update before it can be reached through another machine.`;
+    default:
+      return `${target} only takes sealed connections now, and no machine that could pass this along can open one yet.`;
+  }
+}
+
+/**
  * Formats an error (or explicit title/message/hint) for display according to Technical details mode.
  * Returns `{ heading, detail, machinePrefix, canRepair }`.
  */
@@ -108,7 +177,12 @@ export function formatErrorForDisplay({
 
   const rawHeading = title || (error ? error.message : message) || '';
   const rawDetail = hint !== undefined ? hint : (error ? error.hint : null);
-  const rawMachine = error?.machine ? String(error.machine) : '';
+  // A sealed-session refusal is about its target, whichever machine the error names.
+  const rawMachine = isSealRefusal(error)
+    ? String(sealRefusalTarget(error))
+    : error?.machine
+      ? String(error.machine)
+      : '';
 
   if (technical) {
     const techParts = [];
@@ -136,6 +210,15 @@ export function formatErrorForDisplay({
         detail: null,
         machinePrefix: '',
         canRepair,
+      };
+    }
+
+    if (isSealRefusal(error)) {
+      return {
+        heading: sealRefusalHeading(error),
+        detail: null,
+        machinePrefix: '',
+        canRepair: false,
       };
     }
 
