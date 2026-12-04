@@ -5,6 +5,7 @@
 // or unloads playback; dismissing the small player stops playback and revokes the stream.
 
 import { baseFileName, extractThumbMap, mimeFromName } from './files.js';
+import { pathMatchesTarget, rewriteMatchedPath } from './path-change.js';
 import {
   buildMediaQueue,
   clampVolume,
@@ -1717,6 +1718,119 @@ export function createMusicController({
     }
   }
 
+  function applyPathChange(machine, from, to, isDir = false, { matchMachine = null } = {}) {
+    const matches = typeof matchMachine === 'function' ? matchMachine : (c) => c === machine;
+    resumeStore.renamePath?.(machine, from, to, isDir, { matchMachine: matches });
+    if (!state.loaded || !matches(state.machine)) return false;
+
+    let siblingsChanged = false;
+    const nextSiblings = state.siblings.map((item) => {
+      const rewritten = rewriteMatchedPath(item.path, from, to, isDir);
+      if (!rewritten || rewritten === item.path) return item;
+      siblingsChanged = true;
+      return { ...item, path: rewritten, name: baseFileName(rewritten) || item.name };
+    });
+
+    const nextShuffled = Array.isArray(state.queue.shuffledPaths)
+      ? state.queue.shuffledPaths.map((p) => rewriteMatchedPath(p, from, to, isDir) || p)
+      : null;
+
+    const rewrittenCurrent = rewriteMatchedPath(state.path, from, to, isDir);
+    const currentChanged = Boolean(rewrittenCurrent && rewrittenCurrent !== state.path);
+
+    if (!currentChanged && !siblingsChanged) return false;
+
+    if (!currentChanged) {
+      const nextQueue = resolveMusicQueueState(nextSiblings, state.path, {
+        shuffle: state.shuffle,
+        shuffledPaths: nextShuffled,
+        repeat: state.repeat,
+      });
+      setState({ siblings: nextSiblings, queue: nextQueue });
+      return true;
+    }
+
+    // Android's Media3 service owns its native queue and has no in-place item replace bridge;
+    // keep the existing dismiss behaviour on Android only.
+    if (usingNative) {
+      dismiss();
+      return true;
+    }
+
+    let savedTime = state.currentTime;
+    if (audioEl && Number.isFinite(audioEl.currentTime) && audioEl.currentTime > 0) {
+      savedTime = audioEl.currentTime;
+    }
+    const wasPlaying = Boolean(state.playing || (audioEl && !audioEl.paused));
+    const nextPath = rewrittenCurrent;
+    const nextName = baseFileName(nextPath) || state.name;
+    const nextEntry = {
+      ...(state.entry || { kind: 'file' }),
+      path: nextPath,
+      name: nextName,
+    };
+    const nextQueue = resolveMusicQueueState(nextSiblings, nextPath, {
+      shuffle: state.shuffle,
+      shuffledPaths: nextShuffled,
+      repeat: state.repeat,
+    });
+    const nextKey = fileKeyOf(state.machine, nextPath);
+
+    if (loadAbort) loadAbort.abort();
+    if (metaAbort) metaAbort.abort();
+    revokeActiveMintedUrl();
+
+    playbackTrack = { key: nextKey, time: savedTime, wantPlay: wasPlaying };
+    pendingResume =
+      savedTime > 0 ? { key: nextKey, time: savedTime, play: wasPlaying, showChip: false } : null;
+    autoPlayTarget = wasPlaying ? { path: nextPath, play: true } : null;
+    recovery = { key: nextKey, lastAttemptAt: 0, inFlight: false };
+    windowHiddenPause = null;
+    resumedAppliedKey = nextKey;
+
+    setState({
+      path: nextPath,
+      name: nextName,
+      entry: nextEntry,
+      siblings: nextSiblings,
+      queue: nextQueue,
+      mediaUrl: null,
+      mediaLoading: true,
+      mediaError: null,
+      playing: wasPlaying,
+      currentTime: savedTime,
+    });
+
+    loadTrackMetadata(state.machine, nextPath, nextEntry, state.caps);
+    mintTrackUrl(state.machine, nextPath, state.caps);
+    return true;
+  }
+
+  function applyPathRemoved(machine, path, isDir = false, { matchMachine = null } = {}) {
+    const matches = typeof matchMachine === 'function' ? matchMachine : (c) => c === machine;
+    resumeStore.removePath?.(machine, path, isDir, { matchMachine: matches });
+    if (!state.loaded || !matches(state.machine)) return false;
+
+    if (pathMatchesTarget(state.path, path, isDir)) {
+      dismiss();
+      return true;
+    }
+
+    const nextSiblings = state.siblings.filter((item) => !pathMatchesTarget(item.path, path, isDir));
+    if (nextSiblings.length === state.siblings.length) return false;
+
+    const nextShuffled = Array.isArray(state.queue.shuffledPaths)
+      ? state.queue.shuffledPaths.filter((p) => !pathMatchesTarget(p, path, isDir))
+      : null;
+    const nextQueue = resolveMusicQueueState(nextSiblings, state.path, {
+      shuffle: state.shuffle,
+      shuffledPaths: nextShuffled,
+      repeat: state.repeat,
+    });
+    setState({ siblings: nextSiblings, queue: nextQueue });
+    return true;
+  }
+
   // Subscribe to desktop window-hide events: pause music in place and keep it resumable.
   if (typeof link?.onWindowHidden === 'function') {
     unsubWindowHidden = link.onWindowHidden(() => {
@@ -1869,6 +1983,8 @@ export function createMusicController({
     retry,
     dismiss,
     renameMachine,
+    applyPathChange,
+    applyPathRemoved,
     dispose,
   };
 }

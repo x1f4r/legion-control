@@ -1,5 +1,8 @@
 // Device-local Files preferences: recent opened files, recent Send-to destinations, view mode, and sort.
 
+import { baseFileName, categoryFromName } from './files.js';
+import { pathMatchesTarget, rewriteMatchedPath } from './path-change.js';
+
 const RECENT_FILES_KEY = 'legion.files.recent.v1';
 const RECENT_DIRS_KEY = 'legion.files.recentDirs.v1';
 const VIEW_MODE_KEY = 'legion.files.viewMode.v1';
@@ -127,4 +130,163 @@ export function readTextWrapPreference(storage) {
 
 export function writeTextWrapPreference(storage, wrap) {
   writeJson(storage, TEXT_WRAP_KEY, Boolean(wrap));
+}
+
+function defaultMachineMatcher(machine) {
+  return (candidate) => candidate === machine;
+}
+
+export function renamePathInRecents(storage, machine, from, to, isDir = false, { matchMachine = null } = {}) {
+  const matches = typeof matchMachine === 'function' ? matchMachine : defaultMachineMatcher(machine);
+  const list = readRecentFiles(storage);
+  if (list.length === 0) return false;
+  let changed = false;
+  const seen = new Set();
+  const next = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    let updated = item;
+    if (matches(item.machine)) {
+      const nextPath = rewriteMatchedPath(item.path, from, to, isDir);
+      if (nextPath && nextPath !== item.path) {
+        changed = true;
+        const isDirect = pathMatchesTarget(item.path, from, false);
+        const nextName = isDirect ? baseFileName(nextPath) || item.name : item.name;
+        const nextCategory = isDirect && item.kind !== 'dir' ? categoryFromName(nextPath) : item.category;
+        updated = {
+          ...item,
+          path: nextPath,
+          name: nextName,
+          category: nextCategory,
+        };
+      }
+    }
+    const dedupKey = `${updated.machine}\0${updated.path}`;
+    if (!seen.has(dedupKey)) {
+      seen.add(dedupKey);
+      next.push(updated);
+    } else {
+      changed = true;
+    }
+  }
+  if (changed) {
+    writeJson(storage, RECENT_FILES_KEY, next.slice(0, MAX_RECENT_FILES));
+  }
+  return changed;
+}
+
+export function removePathFromRecents(storage, machine, path, isDir = false, { matchMachine = null } = {}) {
+  const matches = typeof matchMachine === 'function' ? matchMachine : defaultMachineMatcher(machine);
+  const list = readRecentFiles(storage);
+  if (list.length === 0) return false;
+  const next = list.filter((item) => !(item && matches(item.machine) && pathMatchesTarget(item.path, path, isDir)));
+  if (next.length === list.length) return false;
+  writeJson(storage, RECENT_FILES_KEY, next);
+  return true;
+}
+
+export function renamePathInRecentDestinations(storage, machine, from, to, isDir = false, { matchMachine = null } = {}) {
+  const matches = typeof matchMachine === 'function' ? matchMachine : defaultMachineMatcher(machine);
+  const raw = readJson(storage, RECENT_DIRS_KEY, {});
+  if (!raw || typeof raw !== 'object') return false;
+  let changed = false;
+  const nextMap = { ...raw };
+  for (const key of Object.keys(raw)) {
+    if (!matches(key) || !Array.isArray(raw[key])) continue;
+    const seen = new Set();
+    const updatedList = [];
+    for (const dirPath of raw[key]) {
+      const rewritten = rewriteMatchedPath(dirPath, from, to, isDir);
+      const val = rewritten || dirPath;
+      if (rewritten && rewritten !== dirPath) changed = true;
+      if (!seen.has(val)) {
+        seen.add(val);
+        updatedList.push(val);
+      } else {
+        changed = true;
+      }
+    }
+    nextMap[key] = updatedList.slice(0, MAX_RECENT_DIRS_PER_MACHINE);
+  }
+  if (changed) {
+    writeJson(storage, RECENT_DIRS_KEY, nextMap);
+  }
+  return changed;
+}
+
+export function removePathFromRecentDestinations(storage, machine, path, isDir = false, { matchMachine = null } = {}) {
+  const matches = typeof matchMachine === 'function' ? matchMachine : defaultMachineMatcher(machine);
+  const raw = readJson(storage, RECENT_DIRS_KEY, {});
+  if (!raw || typeof raw !== 'object') return false;
+  let changed = false;
+  const nextMap = { ...raw };
+  for (const key of Object.keys(raw)) {
+    if (!matches(key) || !Array.isArray(raw[key])) continue;
+    const filtered = raw[key].filter((dirPath) => !pathMatchesTarget(dirPath, path, isDir));
+    if (filtered.length !== raw[key].length) {
+      changed = true;
+      nextMap[key] = filtered;
+    }
+  }
+  if (changed) {
+    writeJson(storage, RECENT_DIRS_KEY, nextMap);
+  }
+  return changed;
+}
+
+export function renamePathInViewModes(storage, machine, from, to, isDir = false, { matchMachine = null } = {}) {
+  const matches = typeof matchMachine === 'function' ? matchMachine : defaultMachineMatcher(machine);
+  const raw = readJson(storage, VIEW_MODE_KEY, {});
+  if (!raw || typeof raw !== 'object') return false;
+  let changed = false;
+  const next = {};
+  for (const key of Object.keys(raw)) {
+    const sep = key.indexOf('\0');
+    if (sep === -1) {
+      next[key] = raw[key];
+      continue;
+    }
+    const keyMachine = key.slice(0, sep);
+    const keyPath = key.slice(sep + 1);
+    if (matches(keyMachine)) {
+      const rewritten = rewriteMatchedPath(keyPath, from, to, isDir);
+      if (rewritten && rewritten !== keyPath) {
+        changed = true;
+        const destKey = `${keyMachine}\0${rewritten}`;
+        if (!Object.prototype.hasOwnProperty.call(next, destKey)) {
+          next[destKey] = raw[key];
+        }
+        continue;
+      }
+    }
+    next[key] = raw[key];
+  }
+  if (changed) {
+    writeJson(storage, VIEW_MODE_KEY, next);
+  }
+  return changed;
+}
+
+export function removePathFromViewModes(storage, machine, path, isDir = false, { matchMachine = null } = {}) {
+  const matches = typeof matchMachine === 'function' ? matchMachine : defaultMachineMatcher(machine);
+  const raw = readJson(storage, VIEW_MODE_KEY, {});
+  if (!raw || typeof raw !== 'object') return false;
+  let changed = false;
+  const next = {};
+  for (const key of Object.keys(raw)) {
+    const sep = key.indexOf('\0');
+    if (sep !== -1) {
+      const keyMachine = key.slice(0, sep);
+      const keyPath = key.slice(sep + 1);
+      if (matches(keyMachine) && pathMatchesTarget(keyPath, path, isDir)) {
+        changed = true;
+        continue;
+      }
+    }
+    next[key] = raw[key];
+  }
+  if (changed) {
+    writeJson(storage, VIEW_MODE_KEY, next);
+  }
+  return changed;
 }
