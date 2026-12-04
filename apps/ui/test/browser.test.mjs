@@ -27,6 +27,7 @@ import './files-browser.mjs';
 import './live-refresh-browser.mjs';
 import './long-names-browser.mjs';
 import './machine-browser.mjs';
+import './machine-overview-browser.mjs';
 import './player-background-browser.mjs';
 import './player-browser.mjs';
 import './player-pip-browser.mjs';
