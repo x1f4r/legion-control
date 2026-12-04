@@ -25,6 +25,7 @@ import {
   formatPendingPower,
   formatStaleLine,
   formatUsedOfTotal,
+  gpuDisplayName,
   isOverviewBusy,
   isStorageAlmostFull,
   machineAttentionLabel,
@@ -263,6 +264,27 @@ test('two cards are labelled by name, and a card with no figures is not drawn', 
   assert.equal(all.find((l) => l.id === 'gpu:drm:card1:memory').label, 'Radeon 780M memory');
   assert.ok(!all.some((l) => l.id.startsWith('gpu:drm:card2')));
   assert.equal(formatOverviewStateLine(sys), 'Busy');
+});
+
+test('built-in graphics the node names only by maker reads as built-in graphics, with no bar', () => {
+  const sys = {
+    gpus: [
+      { id: 'nvidia:0', name: 'NVIDIA GeForce RTX 5080', memory_total: 17e9, memory_used: 0.8e9, utilization_pct: 0 },
+      { id: 'drm:card1', name: 'AMD GPU', vendor: 'amd', memory_shared: true, memory_used: 31e6, utilization_pct: 0 },
+    ],
+  };
+  const all = lines(sys);
+  assert.equal(all.find((l) => l.id === 'gpu:drm:card1:load').label, 'Built-in graphics');
+  const mem = all.find((l) => l.id === 'gpu:drm:card1:memory');
+  assert.equal(mem.kind, 'plain');
+  assert.equal(mem.pct, undefined);
+  assert.match(mem.value, /· shared$/);
+  assert.equal(gpuDisplayName({ name: 'Intel GPU', memory_shared: true }, 1), 'Built-in graphics');
+  assert.equal(gpuDisplayName({ name: 'GPU', memory_shared: true }, 1), 'Built-in graphics');
+  assert.equal(gpuDisplayName({ memory_shared: true }, 1), 'Built-in graphics');
+  assert.equal(gpuDisplayName({ name: 'AMD Radeon 780M', memory_shared: true }, 1), 'AMD Radeon 780M', 'a real name stays');
+  assert.equal(gpuDisplayName({ name: 'NVIDIA GPU', memory_total: 8e9 }, 0), 'NVIDIA GPU', 'a separate card keeps its name');
+  assert.equal(gpuDisplayName({}, 1), 'Graphics 2');
 });
 
 test('nothing is drawn for values a machine does not report', () => {

@@ -109,9 +109,10 @@ meters, no dashes. The one exception is the wide program table, where "--" keeps
    - Processor: "34% · 64 °C" and a two-minute trace.
    - Memory: "10 of 64 GB" and a bar; "0.5 GB left" when under 5 percent is available.
    - Graphics: one block per card that reports any figure, labelled "Graphics", or by the card's
-     name when there are two or more. "12% · 41 °C" with a trace, then "Graphics memory" with
-     "0.5 of 16 GB" and a bar, or "0.8 GB · shared" without a bar for a card that uses system
-     memory.
+     name when there are two or more. A card that shares system memory and that the node can name
+     only by maker ("AMD GPU") is called "Built-in graphics"; a real model name ("Radeon 780M") is
+     kept. "12% · 41 °C" with a trace, then "Graphics memory" with "0.5 of 16 GB" and a bar, or
+     "0.8 GB · shared" without a bar for a card that uses system memory.
    - Storage: the system disk first ("Storage"), then the fullest; other disks are named by the
      last part of the mount ("Photos", "D:"). Three at most; "2 more disks" opens all of them.
    - Fans: "1,150 rpm", "3 fans · up to 1,150 rpm", or "stopped".

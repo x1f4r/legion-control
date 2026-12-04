@@ -262,6 +262,19 @@ function gpuHasMemory(gpu) {
   return Number.isFinite(gpu.memory_total) && gpu.memory_total > 0;
 }
 
+// What a node calls a card it can name only by maker ("AMD GPU", "Intel GPU", "GPU").
+const GENERIC_GPU_NAME = /^(?:[a-z]+ )?gpu$/i;
+
+/**
+ * The name a card is shown under when there are two or more. A card that shares the system's
+ * memory and has no real model name is the processor's built-in graphics, and reads as that.
+ */
+export function gpuDisplayName(gpu, idx) {
+  const raw = typeof gpu?.name === 'string' ? gpu.name.trim() : '';
+  if (gpu?.memory_shared === true && (!raw || GENERIC_GPU_NAME.test(raw))) return 'Built-in graphics';
+  return raw || `Graphics ${idx + 1}`;
+}
+
 /** A card is drawn only when it reports a figure: load, memory or temperature. */
 export function reportableGpus(sysInfo) {
   if (!Array.isArray(sysInfo?.gpus)) return [];
@@ -360,7 +373,7 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
   const multi = cards.length > 1;
   cards.forEach((gpu, idx) => {
     const key = gpuSeriesKey(gpu, idx);
-    const name = gpu.name || `Graphics ${idx + 1}`;
+    const name = gpuDisplayName(gpu, idx);
     const label = multi ? name : 'Graphics';
     const hasUtil = Number.isFinite(gpu.utilization_pct);
     const hasGpuTemp = Number.isFinite(gpu.temperature_c);
