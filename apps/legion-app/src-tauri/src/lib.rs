@@ -886,6 +886,9 @@ pub fn run() {
             ..
         } => {
             mobile_suspended.store(false, Ordering::Release);
+            if let Some(backend) = app_handle.try_state::<SharedBackend>() {
+                backend.0.note_resumed();
+            }
             if let Some(content) = app_handle.try_state::<SharedContentServer>() {
                 content.0.on_app_resumed();
             }
@@ -903,6 +906,9 @@ pub fn run() {
             // (`sceneDidBecomeActive`) without entering background, `WindowEvent::Resumed` does
             // not fire; still recover the listener and resume background-paused transfers.
             if mobile_suspended.swap(false, Ordering::AcqRel) {
+                if let Some(backend) = app_handle.try_state::<SharedBackend>() {
+                    backend.0.note_resumed();
+                }
                 if let Some(content) = app_handle.try_state::<SharedContentServer>() {
                     content.0.on_app_resumed();
                 }

@@ -1672,6 +1672,32 @@ impl Backend for LinkBackend {
         })
     }
 
+    fn note_resumed(&self) {
+        let link = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.link.clone()
+        };
+        link.note_resumed();
+    }
+
+    fn retire_sessions(&self) -> BoxFuture<'_, Result<(), AppError>> {
+        Box::pin(async move {
+            let link = {
+                let guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.link.clone()
+            };
+            link.note_resumed();
+            link.close_idle().await;
+            Ok(())
+        })
+    }
+
     fn learn(&self) -> BoxFuture<'_, Result<LearnResult, AppError>> {
         Box::pin(async move {
             let _op = self.track_operation();
@@ -3560,7 +3586,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalidate_sessions_closes_cached_session_so_next_call_reconnects()
+    async fn invalidate_sessions_and_resuming_make_the_next_call_reconnect()
     -> Result<(), Box<dyn std::error::Error>> {
         use legion_link::proto::{HelloResult, PROTOCOL, Request, Response, method};
         use std::sync::Arc;
@@ -3670,6 +3696,270 @@ mod tests {
             )
             .await?;
         assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        // Returning from the background sets the session aside without waiting for anything, so
+        // the next call opens a fresh one, which is reused in turn.
+        backend.note_resumed();
+        for _ in 0..2 {
+            backend
+                .call(
+                    CallRequest {
+                        id: None,
+                        tool: "sys.info".to_owned(),
+                        args: serde_json::json!({}),
+                        on: Some(Value::String("tower".to_owned())),
+                    },
+                    None,
+                )
+                .await?;
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    /// What the interface asks for as the app comes back must not close a session under a read it
+    /// still carries: the reply to that read may be waiting in the socket.
+    #[tokio::test]
+    async fn retiring_sessions_on_resume_lets_a_read_in_flight_finish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use legion_link::proto::{HelloResult, PROTOCOL, Request, Response, method};
+        use legion_link::{CancellationToken, RawStream, StreamOpenError, StreamOpener};
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::sync::{Notify, mpsc};
+
+        struct Transport {
+            streams: Arc<Streams>,
+            closes: Arc<AtomicUsize>,
+        }
+
+        impl legion_link::TransportHandle for Transport {
+            fn collect_exit_info(
+                &mut self,
+                _: Duration,
+            ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>> {
+                Box::pin(async { (Some(0), String::new()) })
+            }
+
+            fn close(self: Box<Self>, _: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {})
+            }
+
+            fn stream_opener(&self) -> Option<Arc<dyn StreamOpener>> {
+                Some(Arc::clone(&self.streams) as Arc<dyn StreamOpener>)
+            }
+        }
+
+        /// Answers each `get` once the test lets it go, and ends the channel when its session
+        /// is closed, as an SSH connection does.
+        struct Streams {
+            headers: mpsc::UnboundedSender<()>,
+            release: Arc<Notify>,
+            closed: Arc<Notify>,
+        }
+
+        impl StreamOpener for Streams {
+            fn open_stream(
+                &self,
+                _: CancellationToken,
+            ) -> Pin<Box<dyn Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>>
+            {
+                let headers = self.headers.clone();
+                let release = Arc::clone(&self.release);
+                let closed = Arc::clone(&self.closed);
+                Box::pin(async move {
+                    let (client_in, mut server_out) = tokio::io::duplex(16 * 1024);
+                    let (server_in, client_out) = tokio::io::duplex(16 * 1024);
+                    tokio::spawn(async move {
+                        let _ = server_out.write_all(b"{\"protocol\":1}\n").await;
+                        let mut reader = BufReader::new(server_in);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let _ = headers.send(());
+                        tokio::select! {
+                            () = release.notified() => {
+                                let ready = serde_json::json!({
+                                    "size": 1234,
+                                    "offset": 0,
+                                    "length": 0,
+                                    "mtime": { "secs": 1_700_000_000i64, "nanos": 0u32 },
+                                });
+                                let _ = server_out.write_all(format!("{ready}\n").as_bytes()).await;
+                            }
+                            () = closed.notified() => {}
+                        }
+                        let _ = server_out.shutdown().await;
+                    });
+                    Ok(RawStream {
+                        reader: Box::new(client_in),
+                        writer: Box::new(client_out),
+                        stderr: None,
+                        cancel: CancellationToken::new(),
+                        park: None,
+                        guard: None,
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let store = two_ssh_nodes_store(&dir)?;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let (headers_tx, mut headers) = mpsc::unbounded_channel();
+
+        let opener: legion_link::SessionOpener = {
+            let opens = Arc::clone(&opens);
+            let closes = Arc::clone(&closes);
+            let release = Arc::clone(&release);
+            Arc::new(move |entry, _, cancel| {
+                let opens = Arc::clone(&opens);
+                let closes = Arc::clone(&closes);
+                let release = Arc::clone(&release);
+                let headers_tx = headers_tx.clone();
+                Box::pin(async move {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    let node_name = entry.node.clone();
+                    let (client, server) = tokio::io::duplex(64 * 1024);
+                    let (client_r, client_w) = tokio::io::split(client);
+                    tokio::spawn(async move {
+                        let (server_r, mut server_w) = tokio::io::split(server);
+                        let mut lines = BufReader::new(server_r).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let Ok(req) = serde_json::from_str::<Request>(&line) else {
+                                break;
+                            };
+                            let reply = if req.method == method::HELLO {
+                                Response::ok(
+                                    req.id,
+                                    serde_json::to_value(HelloResult {
+                                        node: node_name.clone(),
+                                        node_explicit: None,
+                                        node_id: None,
+                                        version: "0.1.0".to_owned(),
+                                        build: None,
+                                        protocol: PROTOCOL,
+                                        os: "linux".to_owned(),
+                                        arch: "x86_64".to_owned(),
+                                        systems: Vec::new(),
+                                        system: None,
+                                        boot_id: None,
+                                    })
+                                    .unwrap_or(Value::Null),
+                                )
+                            } else {
+                                Response::ok(req.id, serde_json::json!({ "ok": true }))
+                            };
+                            let mut out = serde_json::to_string(&reply).unwrap_or_default();
+                            out.push('\n');
+                            if server_w.write_all(out.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let closed = Arc::new(Notify::new());
+                    let transport = Transport {
+                        streams: Arc::new(Streams {
+                            headers: headers_tx,
+                            release,
+                            closed: Arc::clone(&closed),
+                        }),
+                        closes: Arc::clone(&closes),
+                    };
+                    let session = legion_link::Session::open_transport(
+                        client_r,
+                        client_w,
+                        Box::new(ClosingTransport {
+                            inner: transport,
+                            closed,
+                        }),
+                        &entry.node,
+                        None,
+                        Duration::from_secs(5),
+                        cancel,
+                    )
+                    .await
+                    .map_err(legion_link::OpenError::into_error)?;
+                    Ok(session)
+                })
+            })
+        };
+
+        /// Ends the session's open channels when it is closed.
+        struct ClosingTransport {
+            inner: Transport,
+            closed: Arc<Notify>,
+        }
+
+        impl legion_link::TransportHandle for ClosingTransport {
+            fn collect_exit_info(
+                &mut self,
+                wait: Duration,
+            ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>> {
+                self.inner.collect_exit_info(wait)
+            }
+
+            fn close(self: Box<Self>, grace: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                self.closed.notify_waiters();
+                Box::new(self.inner).close(grace)
+            }
+
+            fn stream_opener(&self) -> Option<Arc<dyn StreamOpener>> {
+                self.inner.stream_opener()
+            }
+        }
+
+        let backend = LinkBackend::with_opener(store, None, opener);
+        let target = backend.content_target("tower")?;
+        let open = {
+            let link = target.link.clone();
+            let node = target.link_node.clone();
+            tokio::spawn(async move {
+                link.open_content(&node, "/home/me/Pictures/cat.png", 0, Some(0))
+                    .await
+                    .map(|stream| stream.size())
+            })
+        };
+        headers.recv().await.ok_or("the get never arrived")?;
+
+        // The app comes back: Rust sets sessions aside at once, then the interface asks for the
+        // rest of the resume work while the read still waits for its reply.
+        backend.note_resumed();
+        backend.retire_sessions().await?;
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "nothing closed under the read"
+        );
+
+        release.notify_one();
+        assert_eq!(open.await??, 1234, "the read takes its reply");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Later requests use a fresh session; setting sessions aside again closes both at once,
+        // since neither carries anything any more.
+        backend
+            .call(
+                CallRequest {
+                    id: None,
+                    tool: "sys.info".to_owned(),
+                    args: serde_json::json!({}),
+                    on: Some(Value::String("tower".to_owned())),
+                },
+                None,
+            )
+            .await?;
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        backend.retire_sessions().await?;
+        assert_eq!(closes.load(Ordering::SeqCst), 2);
         Ok(())
     }
 
