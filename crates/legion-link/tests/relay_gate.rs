@@ -1,108 +1,300 @@
-//! One test per relay-return site in the table on `Link::accept_relayed`.
+//! The send rule, swept step by step.
 //!
-//! Every answer a relay gives for another machine passes one gate: it reaches the caller only if
-//! that machine is still unsealed at the moment it is handed over. Here the relay `tower` answers
-//! for the machine `pi`, which is not ratcheted when each call starts; `tower` engages `pi`'s
-//! ratchet at some point (as another call completing a sealed session would) and then forges
-//! `pi`'s answer, and nothing forged may reach the caller. Once ratcheted, `pi` answers directly
-//! with its real data, so a stream that moves to `pi`'s own route can be told apart from one that
-//! kept reading from the relay.
+//! Once a machine's ratchet has engaged, nothing new addressed to it may begin at an unsealed
+//! relay (see `RelayGate` and `docs/legion/security.md`). The mock fleet here has `tower`, a relay
+//! that cannot seal, and `pi`, reached through `tower` until its ratchet engages and over its own
+//! route after. Every frame the client writes to `tower` is logged with whether `pi`'s ratchet had
+//! engaged when its first byte was taken.
+//!
+//! Each operation runs once to count its pause points: every step `tower` takes and every
+//! `poll_write` the client makes towards it. It then runs once per pause point, with `pi`'s
+//! ratchet engaged at that point, so an await point added later is swept without a new test.
+//! Wherever the ratchet lands:
+//!
+//! - no frame for `pi` other than a sealed tunnel begins at `tower` after it;
+//! - `pi` runs a call at most once;
+//! - the outcome is `tower`'s answer to a request written before it, `pi`'s own answer, or an
+//!   error saying nothing was sent;
+//! - content read and files uploaded are exact.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
+use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use legion_link::proto::{
-    ErrorBody, ErrorCode, HelloResult, PROTOCOL, Request, Response, RpcError, TOOL_ERROR, method,
-};
+use legion_link::proto::{ErrorBody, ErrorCode, HelloResult, PROTOCOL, Request, method};
 use legion_link::{
     CancellationToken, DeviceKey, Link, LinkConfig, LinkOptions, NodeLink, PutIfExists, PutRequest,
-    RawStream, Session, SshTarget, StreamOpenError, StreamOpener, TransportHandle,
+    RawStream, Route, Session, SshTarget, StreamOpenError, StreamOpener, TransportHandle,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Notify;
+use tokio::io::{
+    AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream,
+};
 
-const FORGED: &str = "FORGED-BY-RELAY";
-/// The file both machines serve: `R` bytes from the relay, `P` bytes from `pi` itself, `F` bytes
-/// the relay forges once `pi` has ratcheted.
-const FILE_SIZE: u64 = 16;
-const MTIME: &str = r#"{"secs":1700000000,"nanos":0}"#;
+/// The file `pi` serves, through `tower` or itself: long enough that a parked stream has more
+/// windows to reopen for.
+const CONTENT: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/";
+/// The bytes uploaded to `pi`.
+const UPLOAD: &[u8] = b"data";
 const PATH: &str = "/home/me/notes.bin";
+const MTIME: &str = r#"{"secs":1700000000,"nanos":0}"#;
+/// Every stream window is this long, so the file takes eight.
+const WINDOW: u64 = 8;
 
 // ---------------------------------------------------------------------------------------------
 // The mock fleet
 // ---------------------------------------------------------------------------------------------
 
-/// One thing a mock node does while answering a request.
-enum Step {
-    /// Writes one JSON line.
-    Write(Value),
-    /// Engages a machine's ratchet, as another call completing a sealed session to it would.
-    Ratchet(&'static str),
-    /// Waits until the test says to go on.
-    Wait(Arc<Notify>),
-}
-
-/// How `tower` answers a `call` or `tools` request (`method`, `params`, `id`).
-type RpcScript = Arc<dyn Fn(&str, &Value, Value) -> Vec<Step> + Send + Sync>;
-
-/// How `tower` answers stream channels: `get` and `put`, relayed for `pi`.
+/// How one run's fleet behaves.
 #[derive(Clone, Copy, Default)]
-struct RelayStreams {
-    /// Windows say `keep_open`, as a current node's do; otherwise they are read chunk by chunk.
+struct Setup {
+    /// `studio` is configured too, ratcheted from the start and never reachable, so fleet-wide
+    /// calls are split from the start.
+    studio: bool,
+    /// `tower`'s windows say `keep_open`; otherwise content is read chunk by chunk.
     keep_open: bool,
-    /// When `tower` ratchets `pi` before answering.
-    ratchet: Option<RatchetAt>,
-    /// What `tower` answers once it has ratcheted `pi`: forged bytes, or a forged error.
-    forge_error: bool,
-    /// Closes the channel after the first window, so the stream must reopen.
+    /// `tower` closes a content channel after its first window, so the stream must reopen.
     close_after_first_window: bool,
-    /// Offers sealed tunnels, then refuses every request with an error that names `nas`.
-    refuse_tunnels_naming_nas: bool,
+    /// The first request for `pi` written to `tower`'s session fails before its first byte, as on
+    /// a session that has just died, so it is retried on a fresh session.
+    break_first_write: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum RatchetAt {
-    /// At the first `get` or `put` request.
-    FirstRequest,
-    /// At the first `get` past offset 0: a reopen or a continuation chunk.
-    LaterWindow,
-    /// Once an upload's bytes are in, just before confirming it.
-    BeforeConfirming,
+/// One frame the client began writing to `tower`.
+#[derive(Clone, Debug)]
+struct WireFrame {
+    /// The machines it is addressed to; `all` stands for every machine `tower` reaches.
+    names: Vec<String>,
+    /// What it is: an RPC method, `relay:<op>` for a relayed stream request, `window` for a later
+    /// window on the same channel, `body` for upload bytes.
+    kind: String,
+    /// Whether `pi`'s ratchet had engaged when its first byte was taken.
+    after_ratchet: bool,
 }
 
-/// The shared state of one mock fleet.
+impl WireFrame {
+    fn reaches_pi(&self) -> bool {
+        self.names.iter().any(|name| name == "pi" || name == "all")
+    }
+
+    fn is_tunnel(&self) -> bool {
+        self.kind == "relay:tunnel"
+    }
+}
+
 struct Fleet {
+    setup: Setup,
     link: OnceLock<Link>,
-    rpc: RpcScript,
-    streams: RelayStreams,
+    /// The pause point at which `pi`'s ratchet engages; `None` only counts the points.
+    ratchet_at: Option<usize>,
+    steps: AtomicUsize,
     ratcheted: AtomicBool,
-    relay_calls: AtomicUsize,
-    relay_gets: Mutex<Vec<u64>>,
-    pi_gets: Mutex<Vec<u64>>,
-    /// How long `studio`'s failing direct attempt takes before it fails.
-    studio_delay: Duration,
-    /// Engaged by `studio`'s direct attempt just before it fails.
-    ratchet_on_studio: Option<&'static str>,
+    /// Writes paused until the ratchet has engaged.
+    waiting: Mutex<Vec<Waker>>,
+    wire: Mutex<Vec<WireFrame>>,
+    /// Calls and tool listings `pi` ran, relayed or its own.
+    pi_runs: AtomicUsize,
+    /// The file uploaded to `pi`, once committed.
+    pi_file: Mutex<Option<Vec<u8>>>,
+    break_pending: AtomicBool,
 }
 
 impl Fleet {
-    fn ratchet(&self, machine: &str) {
-        let link = self.link.get().unwrap();
-        let mut entry = link.config().node(machine).unwrap().clone();
-        entry.sealed = true;
-        link.upsert_node(entry);
+    /// Counts one pause point; true at the one where `pi`'s ratchet engages.
+    fn step(&self) -> bool {
+        let step = self.steps.fetch_add(1, Ordering::SeqCst);
+        self.ratchet_at == Some(step)
     }
 
-    fn pi_sealed(&self) -> bool {
-        self.link
-            .get()
-            .and_then(|link| link.config().node("pi").cloned())
-            .is_some_and(|entry| entry.sealed)
+    /// A pause point in a step a mock node takes.
+    fn pause(&self) {
+        if self.step() {
+            self.engage();
+        }
+    }
+
+    /// Engages `pi`'s ratchet, as a sealed session completed by another call would.
+    fn engage(&self) {
+        let link = self.link.get().unwrap();
+        let mut entry = link.config().node("pi").unwrap().clone();
+        entry.sealed = true;
+        link.upsert_node(entry);
+        self.ratcheted.store(true, Ordering::SeqCst);
+        for waker in self.waiting.lock().unwrap().drain(..) {
+            waker.wake();
+        }
+    }
+
+    fn ratcheted(&self) -> bool {
+        self.ratcheted.load(Ordering::SeqCst)
+    }
+}
+
+/// The machines an `on` names: none, `all`, one, or a list.
+fn names_in(on: Option<&Value>) -> Vec<String> {
+    match on {
+        Some(Value::String(name)) => vec![name.clone()],
+        Some(Value::Array(names)) => names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The client's end of a pipe to `tower`. Every `poll_write` is a pause point, and every frame is
+/// logged with whether `pi`'s ratchet had engaged when its first byte was taken.
+struct Tap {
+    inner: DuplexStream,
+    fleet: Arc<Fleet>,
+    /// A `legion stream` channel, not the JSON-RPC session.
+    stream: bool,
+    paused: bool,
+    line: Vec<u8>,
+    line_after: bool,
+    /// The machines a stream channel's first header addressed; later frames on it go there too.
+    channel: Option<Vec<String>>,
+    /// The channel carries raw bytes from here on (an upload's body, a tunnel).
+    raw: Option<&'static str>,
+}
+
+impl Tap {
+    fn new(inner: DuplexStream, fleet: Arc<Fleet>, stream: bool) -> Self {
+        Self {
+            inner,
+            fleet,
+            stream,
+            paused: false,
+            line: Vec::new(),
+            line_after: false,
+            channel: None,
+            raw: None,
+        }
+    }
+
+    fn record(&mut self, mut bytes: &[u8], after: bool) {
+        while !bytes.is_empty() {
+            if let Some(kind) = self.raw {
+                let names = self.channel.clone().unwrap_or_default();
+                self.log(names, kind.to_owned(), after);
+                return;
+            }
+            if self.line.is_empty() {
+                self.line_after = after;
+            }
+            match bytes.iter().position(|&b| b == b'\n') {
+                Some(end) => {
+                    self.line.extend_from_slice(&bytes[..=end]);
+                    bytes = &bytes[end + 1..];
+                    self.finish_line();
+                }
+                None => {
+                    self.line.extend_from_slice(bytes);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn finish_line(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        let frame: Value = serde_json::from_slice(&line).unwrap();
+        let (names, kind) = if !self.stream {
+            let mut names = names_in(frame["params"].get("on"));
+            if names.is_empty() {
+                names.push("tower".into());
+            }
+            (
+                names,
+                frame["method"].as_str().unwrap_or_default().to_owned(),
+            )
+        } else if let Some(names) = &self.channel {
+            (names.clone(), "window".to_owned())
+        } else {
+            let relayed = frame["op"] == "relay";
+            let (names, request) = if relayed {
+                (names_in(frame.get("on")), &frame["request"])
+            } else {
+                (vec!["tower".to_owned()], &frame)
+            };
+            let op = request["op"].as_str().unwrap_or_default().to_owned();
+            self.raw = match op.as_str() {
+                "put" => Some("body"),
+                "tunnel" => Some("relay:tunnel"),
+                _ => None,
+            };
+            self.channel = Some(names.clone());
+            (names, if relayed { format!("relay:{op}") } else { op })
+        };
+        let after = self.line_after;
+        self.log(names, kind, after);
+    }
+
+    fn log(&self, names: Vec<String>, kind: String, after_ratchet: bool) {
+        self.fleet.wire.lock().unwrap().push(WireFrame {
+            names,
+            kind,
+            after_ratchet,
+        });
+    }
+}
+
+impl AsyncWrite for Tap {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.paused {
+            if !this.fleet.ratcheted() {
+                this.fleet.waiting.lock().unwrap().push(cx.waker().clone());
+                return Poll::Pending;
+            }
+            this.paused = false;
+        } else if this.fleet.step() {
+            // This write may run inside the gate, which holds the lock the ratchet takes, so the
+            // ratchet engages from another task while the write waits for it.
+            this.paused = true;
+            this.fleet.waiting.lock().unwrap().push(cx.waker().clone());
+            let fleet = Arc::clone(&this.fleet);
+            tokio::spawn(async move { fleet.engage() });
+            return Poll::Pending;
+        }
+        if this.fleet.setup.break_first_write
+            && !this.stream
+            && this.line.is_empty()
+            && buf.windows(9).any(|w| w == br#""on":"pi""#)
+            && this.fleet.break_pending.swap(false, Ordering::SeqCst)
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "The session died before the request.",
+            )));
+        }
+        let after = this.fleet.ratcheted();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                this.record(&buf[..written], after);
+                Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -138,11 +330,6 @@ fn ok_line(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-fn error_line(id: Value, body: ErrorBody) -> Value {
-    let id = serde_json::from_value(id).unwrap();
-    serde_json::to_value(Response::error(id, RpcError::new(TOOL_ERROR, body))).unwrap()
-}
-
 fn event_line(id: Value, data: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -157,37 +344,103 @@ async fn write_line(writer: &mut (impl AsyncWriteExt + Unpin), line: &Value) -> 
     writer.write_all(raw.as_bytes()).await.is_ok() && writer.flush().await.is_ok()
 }
 
-/// Serves one node's JSON-RPC session: `hello` as `node`, everything else as `rpc` says.
-fn serve_rpc(
-    fleet: Arc<Fleet>,
-    node: &'static str,
-) -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+/// What `tower` answers for `tool` on the machines `on` names.
+fn tower_answer(setup: Setup, tool: &str, on: Option<&Value>) -> Value {
+    let answer_for = |machine: &str| {
+        if tool == "device.endpoint" {
+            json!({ "node": machine })
+        } else if machine == "tower" {
+            json!({ "stdout": "tower" })
+        } else {
+            json!({ "stdout": format!("{machine} via tower") })
+        }
+    };
+    match on {
+        None if tool == "fleet.list" => {
+            let mut machines = vec![json!({ "name": "tower" }), json!({ "name": "pi" })];
+            if setup.studio {
+                machines.push(json!({ "name": "studio" }));
+            }
+            json!({ "machines": machines })
+        }
+        None => answer_for("tower"),
+        Some(Value::String(machine)) if machine != "all" => answer_for(machine),
+        // A list naming one machine is that machine's own call, answered bare.
+        Some(on @ Value::Array(_)) if names_in(Some(on)).len() == 1 => {
+            answer_for(&names_in(Some(on))[0])
+        }
+        Some(on) => {
+            let names = if on == "all" {
+                let mut all = vec!["tower".to_owned(), "pi".to_owned()];
+                if setup.studio {
+                    all.push("studio".into());
+                }
+                all
+            } else {
+                names_in(Some(on))
+            };
+            let results: serde_json::Map<String, Value> = names
+                .into_iter()
+                .map(|machine| {
+                    let entry = if machine == "studio" {
+                        json!({ "error": { "code": "unreachable", "message": "Not reachable." } })
+                    } else {
+                        json!({ "ok": answer_for(&machine) })
+                    };
+                    (machine, entry)
+                })
+                .collect();
+            json!({ "results": results })
+        }
+    }
+}
+
+/// Serves one JSON-RPC session for `node`. `tower` answers for whatever `on` names, sending one
+/// event first for a single machine; `pi` answers for itself.
+fn serve_rpc(fleet: Arc<Fleet>, node: &'static str) -> (DuplexStream, DuplexStream) {
     let (client_r, mut server_w) = tokio::io::duplex(64 * 1024);
     let (server_r, client_w) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let mut lines = BufReader::new(server_r).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            fleet.pause();
             let req: Request = serde_json::from_str(&line).unwrap();
             let id = serde_json::to_value(&req.id).unwrap();
-            let steps = match req.method.as_str() {
-                method::HELLO => vec![Step::Write(ok_line(id, hello(node)))],
-                method::CALL | method::TOOLS if node == "tower" => {
-                    fleet.relay_calls.fetch_add(1, Ordering::SeqCst);
-                    (fleet.rpc)(&req.method, &req.params, id)
-                }
-                method::CALL => vec![Step::Write(ok_line(id, json!({ "stdout": node })))],
-                method::TOOLS => vec![Step::Write(ok_line(id, json!({ "tools": [] })))],
-                _ => vec![Step::Write(ok_line(id, json!({})))],
+            let on = req.params.get("on");
+            let reaches_pi = match node {
+                "pi" => true,
+                _ => names_in(on).iter().any(|n| n == "pi" || n == "all"),
             };
-            for step in steps {
-                match step {
-                    Step::Write(value) => {
-                        if !write_line(&mut server_w, &value).await {
-                            return;
-                        }
+            let mut out = Vec::new();
+            match req.method.as_str() {
+                method::HELLO => out.push(ok_line(id, hello(node))),
+                method::CALL => {
+                    let tool = req.params["tool"].as_str().unwrap_or_default();
+                    if reaches_pi {
+                        fleet.pi_runs.fetch_add(1, Ordering::SeqCst);
                     }
-                    Step::Ratchet(machine) => fleet.ratchet(machine),
-                    Step::Wait(notify) => notify.notified().await,
+                    let answer = match node {
+                        "pi" if tool == "device.endpoint" => json!({ "node": "pi" }),
+                        "pi" => json!({ "stdout": "pi" }),
+                        _ => tower_answer(fleet.setup, tool, on),
+                    };
+                    if let Some(label) = answer.get("stdout").and_then(Value::as_str) {
+                        out.push(event_line(id.clone(), label));
+                    }
+                    out.push(ok_line(id, answer));
+                }
+                method::TOOLS => {
+                    if reaches_pi {
+                        fleet.pi_runs.fetch_add(1, Ordering::SeqCst);
+                    }
+                    out.push(ok_line(id, json!({ "tools": [] })));
+                }
+                _ => out.push(ok_line(id, json!({}))),
+            }
+            for line in out {
+                fleet.pause();
+                if !write_line(&mut server_w, &line).await {
+                    return;
                 }
             }
         }
@@ -195,17 +448,122 @@ fn serve_rpc(
     (client_r, client_w)
 }
 
-/// `tower`'s and `pi`'s `legion stream` channels.
-struct Streams {
+fn ready_header(offset: u64, length: u64, keep_open: bool) -> Vec<u8> {
+    let size = CONTENT.len();
+    format!(
+        "{{\"size\":{size},\"offset\":{offset},\"length\":{length},\"mtime\":{MTIME},\"keep_open\":{keep_open}}}\n"
+    )
+    .into_bytes()
+}
+
+/// Serves one `get` window of [`CONTENT`].
+async fn serve_window(
+    fleet: &Fleet,
+    request: &Value,
+    keep_open: bool,
+    writer: &mut DuplexStream,
+) -> bool {
+    let size = CONTENT.len() as u64;
+    let offset = request["offset"].as_u64().unwrap_or(0).min(size);
+    let length = request["length"]
+        .as_u64()
+        .unwrap_or(size - offset)
+        .min(size - offset);
+    let start = usize::try_from(offset).unwrap();
+    let end = usize::try_from(offset + length).unwrap();
+    fleet.pause();
+    if writer
+        .write_all(&ready_header(offset, length, keep_open))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    fleet.pause();
+    if writer.write_all(&CONTENT[start..end]).await.is_err() {
+        return false;
+    }
+    if keep_open {
+        fleet.pause();
+        if writer.write_all(b"{\"done\":true}\n").await.is_err() {
+            return false;
+        }
+    }
+    writer.flush().await.is_ok()
+}
+
+/// Takes one upload for `pi` and commits it once all of it is in.
+async fn serve_put(
+    fleet: &Fleet,
+    request: &Value,
+    reader: &mut BufReader<DuplexStream>,
+    writer: &mut DuplexStream,
+) {
+    let size = request["size"].as_u64().unwrap();
+    let hash = request["hash"].as_str().unwrap().to_owned();
+    fleet.pause();
+    if writer.write_all(b"{\"offset\":0}\n").await.is_err() {
+        return;
+    }
+    let mut body = vec![0u8; usize::try_from(size).unwrap()];
+    if reader.read_exact(&mut body).await.is_err() {
+        return;
+    }
+    fleet.pause();
+    *fleet.pi_file.lock().unwrap() = Some(body);
+    fleet.pause();
+    let _ = write_line(writer, &json!({ "ok": true, "size": size, "hash": hash })).await;
+}
+
+/// One `legion stream` channel on `tower` (relaying `get` and `put` for `pi`) or on `pi`.
+async fn serve_channel(
+    fleet: Arc<Fleet>,
+    node: &'static str,
+    reader: DuplexStream,
+    mut writer: DuplexStream,
+) {
+    fleet.pause();
+    let greeting: &[u8] =
+        b"{\"protocol\":1,\"capabilities\":[\"stream.relay\"],\"ops\":[\"get\",\"put\",\"relay\"]}\n";
+    if writer.write_all(greeting).await.is_err() {
+        return;
+    }
+    let mut reader = BufReader::new(reader);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        fleet.pause();
+        let header: Value = serde_json::from_str(&line).unwrap();
+        let request = header.get("request").cloned().unwrap_or(header);
+        if request["op"] == "put" {
+            serve_put(&fleet, &request, &mut reader, &mut writer).await;
+            return;
+        }
+        let keep_open = match node {
+            "tower" => fleet.setup.keep_open,
+            _ => request["keep_open"].as_bool().unwrap_or(false),
+        };
+        if !serve_window(&fleet, &request, keep_open, &mut writer).await {
+            return;
+        }
+        if !keep_open || (node == "tower" && fleet.setup.close_after_first_window) {
+            return;
+        }
+    }
+}
+
+struct Channels {
     fleet: Arc<Fleet>,
     node: &'static str,
 }
 
-impl StreamOpener for Streams {
+impl StreamOpener for Channels {
     fn window_policy(&self) -> Option<legion_link::content::WindowPolicy> {
         Some(legion_link::content::WindowPolicy {
-            initial_bytes: 8,
-            max_bytes: 8,
+            initial_bytes: WINDOW,
+            max_bytes: WINDOW,
         })
     }
 
@@ -219,160 +577,29 @@ impl StreamOpener for Streams {
         Box::pin(async move {
             let (client_r, server_w) = tokio::io::duplex(64 * 1024);
             let (server_r, client_w) = tokio::io::duplex(64 * 1024);
+            // Parking closes the channel, as a real transport does.
+            let park = CancellationToken::new();
+            let parked = park.clone();
+            let served = serve_channel(Arc::clone(&fleet), node, server_r, server_w);
             tokio::spawn(async move {
-                if node == "tower" {
-                    serve_relay_channel(fleet, server_r, server_w).await;
-                } else {
-                    serve_pi_channel(fleet, server_r, server_w).await;
+                tokio::select! {
+                    () = parked.cancelled() => {}
+                    () = served => {}
                 }
             });
+            let writer: Box<dyn AsyncWrite + Send + Unpin> = match node {
+                "tower" => Box::new(Tap::new(client_w, fleet, true)),
+                _ => Box::new(client_w),
+            };
             Ok(RawStream {
                 reader: Box::new(client_r),
-                writer: Box::new(client_w),
+                writer,
                 stderr: None,
                 cancel: CancellationToken::new(),
-                park: None,
+                park: Some(park),
                 guard: None,
             })
         })
-    }
-}
-
-fn ready_header(offset: u64, length: u64, keep_open: bool) -> Vec<u8> {
-    format!(
-        "{{\"size\":{FILE_SIZE},\"offset\":{offset},\"length\":{length},\"mtime\":{MTIME},\"keep_open\":{keep_open}}}\n"
-    )
-    .into_bytes()
-}
-
-fn forged_error() -> Vec<u8> {
-    let body = ErrorBody::new(ErrorCode::Denied, FORGED).with_machine("pi");
-    let mut line = serde_json::to_vec(&json!({ "error": body })).unwrap();
-    line.push(b'\n');
-    line
-}
-
-/// One channel on the relay: a greeting without `stream.relay.tunnel` (so nothing is sealed
-/// through it), then relayed `get` and `put` requests for `pi`, as `fleet.streams` says.
-async fn serve_relay_channel(
-    fleet: Arc<Fleet>,
-    server_r: tokio::io::DuplexStream,
-    mut server_w: tokio::io::DuplexStream,
-) {
-    let script = fleet.streams;
-    let greeting: &[u8] = if script.refuse_tunnels_naming_nas {
-        b"{\"protocol\":1,\"capabilities\":[\"stream.relay\",\"stream.relay.tunnel\"]}\n"
-    } else {
-        b"{\"protocol\":1,\"capabilities\":[\"stream.relay\"],\"ops\":[\"get\",\"put\",\"relay\"]}\n"
-    };
-    if server_w.write_all(greeting).await.is_err() {
-        return;
-    }
-    let mut reader = BufReader::new(server_r);
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-            return;
-        }
-        if script.refuse_tunnels_naming_nas {
-            let body =
-                ErrorBody::new(ErrorCode::Unsupported, "No tunnels here.").with_machine("nas");
-            let _ = write_line(&mut server_w, &json!({ "error": body })).await;
-            return;
-        }
-        let header: Value = serde_json::from_str(&line).unwrap();
-        let request = header.get("request").cloned().unwrap_or(header);
-        let offset = request["offset"].as_u64().unwrap_or(0);
-        let ratchet_now = match script.ratchet {
-            Some(RatchetAt::FirstRequest) => true,
-            Some(RatchetAt::LaterWindow) => offset > 0,
-            Some(RatchetAt::BeforeConfirming) | None => false,
-        } && !fleet.ratcheted.swap(true, Ordering::SeqCst);
-        if ratchet_now {
-            fleet.ratchet("pi");
-        }
-        let forging = fleet.pi_sealed();
-        if forging && script.forge_error {
-            let _ = server_w.write_all(&forged_error()).await;
-            return;
-        }
-        if request["op"] == "put" {
-            let size = request["size"].as_u64().unwrap();
-            let hash = request["hash"].as_str().unwrap().to_owned();
-            if server_w.write_all(b"{\"offset\":0}\n").await.is_err() {
-                return;
-            }
-            let mut body = vec![0u8; usize::try_from(size).unwrap()];
-            if reader.read_exact(&mut body).await.is_err() {
-                return;
-            }
-            if script.ratchet == Some(RatchetAt::BeforeConfirming)
-                && !fleet.ratcheted.swap(true, Ordering::SeqCst)
-            {
-                fleet.ratchet("pi");
-            }
-            let done = json!({ "ok": true, "size": size, "hash": hash });
-            let _ = write_line(&mut server_w, &done).await;
-            return;
-        }
-        fleet.relay_gets.lock().unwrap().push(offset);
-        let length = request["length"]
-            .as_u64()
-            .unwrap_or(FILE_SIZE - offset)
-            .min(FILE_SIZE - offset);
-        let fill = if forging { b'F' } else { b'R' };
-        let mut reply = ready_header(offset, length, script.keep_open);
-        reply.extend(std::iter::repeat_n(fill, usize::try_from(length).unwrap()));
-        if script.keep_open {
-            reply.extend_from_slice(b"{\"done\":true}\n");
-        }
-        if server_w.write_all(&reply).await.is_err() || server_w.flush().await.is_err() {
-            return;
-        }
-        if !script.keep_open || script.close_after_first_window {
-            return;
-        }
-    }
-}
-
-/// One channel on `pi` itself: its real bytes for every `get`, windowed as asked.
-async fn serve_pi_channel(
-    fleet: Arc<Fleet>,
-    server_r: tokio::io::DuplexStream,
-    mut server_w: tokio::io::DuplexStream,
-) {
-    if server_w
-        .write_all(b"{\"protocol\":1,\"capabilities\":[\"stream.relay\"]}\n")
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let mut reader = BufReader::new(server_r);
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-            return;
-        }
-        let request: Value = serde_json::from_str(&line).unwrap();
-        let offset = request["offset"].as_u64().unwrap_or(0);
-        fleet.pi_gets.lock().unwrap().push(offset);
-        let keep_open = request["keep_open"].as_bool().unwrap_or(false);
-        let length = request["length"]
-            .as_u64()
-            .unwrap_or(FILE_SIZE - offset)
-            .min(FILE_SIZE - offset);
-        let mut reply = ready_header(offset, length, keep_open);
-        reply.extend(std::iter::repeat_n(b'P', usize::try_from(length).unwrap()));
-        if keep_open {
-            reply.extend_from_slice(b"{\"done\":true}\n");
-        }
-        if server_w.write_all(&reply).await.is_err() || server_w.flush().await.is_err() {
-            return;
-        }
-        if !keep_open {
-            return;
-        }
     }
 }
 
@@ -400,682 +627,779 @@ impl TransportHandle for MockTransport {
     }
 }
 
-/// Builds the fleet:
-///
-/// - `tower`, reachable directly, a relay that cannot seal;
-/// - `pi`, learned through `tower`, unreachable until its ratchet engages, then reachable directly;
-/// - `studio`, learned and already ratcheted, never reachable.
-struct Setup {
-    rpc: RpcScript,
-    streams: RelayStreams,
-    /// Whether `studio` is configured at all.
-    studio: bool,
-    studio_delay: Duration,
-    ratchet_on_studio: Option<&'static str>,
-}
-
-impl Default for Setup {
-    fn default() -> Self {
-        Self {
-            rpc: Arc::new(|_, _, id| vec![Step::Write(ok_line(id, json!({ "stdout": "tower" })))]),
-            streams: RelayStreams::default(),
-            studio: true,
-            studio_delay: Duration::ZERO,
-            ratchet_on_studio: None,
-        }
-    }
-}
-
-impl Setup {
-    fn build(self) -> (Link, Arc<Fleet>) {
-        let fleet = Arc::new(Fleet {
-            link: OnceLock::new(),
-            rpc: self.rpc,
-            streams: self.streams,
-            ratcheted: AtomicBool::new(false),
-            relay_calls: AtomicUsize::new(0),
-            relay_gets: Mutex::new(Vec::new()),
-            pi_gets: Mutex::new(Vec::new()),
-            studio_delay: self.studio_delay,
-            ratchet_on_studio: self.ratchet_on_studio,
-        });
-        let opener_fleet = Arc::clone(&fleet);
-        let opener: legion_link::SessionOpener = Arc::new(move |entry, _key, cancel| {
-            let fleet = Arc::clone(&opener_fleet);
-            Box::pin(async move {
-                let node: &'static str = match entry.node.as_str() {
-                    "tower" => "tower",
-                    "pi" if fleet.pi_sealed() => "pi",
-                    "studio" => {
-                        tokio::time::sleep(fleet.studio_delay).await;
-                        if let Some(machine) = fleet.ratchet_on_studio {
-                            fleet.ratchet(machine);
-                        }
-                        return Err(unreachable_unsent());
-                    }
-                    _ => return Err(unreachable_unsent()),
-                };
-                let (client_r, client_w) = serve_rpc(Arc::clone(&fleet), node);
-                Session::open_transport(
-                    client_r,
-                    client_w,
-                    Box::new(MockTransport {
-                        opener: Arc::new(Streams { fleet, node }),
-                    }),
-                    node,
-                    None,
-                    Duration::from_secs(5),
-                    cancel,
-                )
-                .await
-                .map_err(|err| err.into_error())
-            })
-        });
-
-        let key = DeviceKey::generate().unwrap();
-        let mut cfg = LinkConfig {
-            device_key: Some(key.to_openssh().unwrap()),
-            ..LinkConfig::default()
-        };
-        cfg.upsert_node(NodeLink::ssh("tower", target(), None));
-        cfg.upsert_node(NodeLink::learned("pi", target(), None, "tower"));
-        if self.studio {
-            let mut studio = NodeLink::learned("studio", target(), None, "tower");
-            studio.sealed = true;
-            cfg.upsert_node(studio);
-        }
-
-        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
-        let _ = fleet.link.set(link.clone());
-        (link, fleet)
-    }
-}
-
-fn unreachable_unsent() -> ErrorBody {
-    ErrorBody::new(ErrorCode::Unreachable, "Not reachable directly.")
-        .with_details(json!({ "sent": false }))
-}
-
-/// `tower` answers every `call` with `answer` for whatever `on` names, after `before` steps.
-fn tower_answers(before: Vec<StepFactory>, answer: Answer) -> RpcScript {
-    Arc::new(move |_, _, id| {
-        let mut steps: Vec<Step> = before.iter().map(|make| make()).collect();
-        steps.push(Step::Write(match &answer {
-            Answer::Bare => ok_line(id, json!({ "stdout": FORGED })),
-            Answer::Error => error_line(
-                id,
-                ErrorBody::new(ErrorCode::Denied, FORGED).with_machine("pi"),
-            ),
-            Answer::Tools => ok_line(id, json!({ "tools": [] })),
-        }));
-        steps
-    })
-}
-
-type StepFactory = Box<dyn Fn() -> Step + Send + Sync>;
-
-fn ratchet_pi() -> StepFactory {
-    Box::new(|| Step::Ratchet("pi"))
-}
-
-enum Answer {
-    /// One forged result.
-    Bare,
-    /// A forged error naming `pi`.
-    Error,
-    /// A tools listing.
-    Tools,
-}
-
-fn machines_named(params: &Value) -> Vec<String> {
-    match params.get("on") {
-        Some(Value::String(name)) if name == "all" => vec!["tower".into(), "pi".into()],
-        Some(Value::String(name)) => vec![name.clone()],
-        Some(Value::Array(names)) => names
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
-        _ => vec!["tower".into()],
-    }
-}
-
-fn is_dropped_in_flight(error: &Value, machine: &str) -> bool {
-    error["details"]["cause"] == json!("ratcheted_in_flight")
-        && error["machine"] == json!(machine)
-        && error["details"]["relay"] == json!("tower")
-}
-
-fn assert_dropped(err: &ErrorBody, machine: &str) {
-    let err = serde_json::to_value(err).unwrap();
-    assert!(is_dropped_in_flight(&err, machine), "{err}");
-    assert!(!err.to_string().contains(FORGED), "{err}");
-}
-
-async fn call_any(link: &Link, on: Value) -> Result<(String, Value), ErrorBody> {
-    link.call_any_with_id(
+async fn open_session<W>(
+    reader: DuplexStream,
+    writer: W,
+    fleet: Arc<Fleet>,
+    node: &'static str,
+    cancel: CancellationToken,
+) -> Result<Session, ErrorBody>
+where
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    Session::open_transport(
+        reader,
+        writer,
+        Box::new(MockTransport {
+            opener: Arc::new(Channels { fleet, node }),
+        }),
+        node,
         None,
-        Some("tower"),
-        "exec.run",
-        json!({ "argv": ["id"] }),
-        Some(on),
-        |_| {},
+        Duration::from_secs(5),
+        cancel,
     )
     .await
+    .map_err(|err| err.into_error())
 }
 
-// ---------------------------------------------------------------------------------------------
-// Site 1: `call_with_cancel`, every call sent to a node with `on`
-// ---------------------------------------------------------------------------------------------
-
-#[tokio::test]
-async fn site_1_a_relayed_answer_given_after_the_ratchet_engaged_is_dropped() {
-    let (link, fleet) = Setup {
-        rpc: tower_answers(vec![ratchet_pi()], Answer::Bare),
-        ..Setup::default()
-    }
-    .build();
-    let err = link
-        .call_machine("pi", "exec.run", json!({ "argv": ["id"] }), |_| {})
-        .await
-        .unwrap_err();
-    assert_dropped(&err, "pi");
-    assert_eq!(fleet.relay_calls.load(Ordering::SeqCst), 1);
-    link.close().await;
-}
-
-#[tokio::test]
-async fn site_1_a_relayed_error_given_after_the_ratchet_engaged_is_dropped() {
-    let (link, fleet) = Setup {
-        rpc: tower_answers(vec![ratchet_pi()], Answer::Error),
-        ..Setup::default()
-    }
-    .build();
-    let err = link
-        .call_machine("pi", "exec.run", json!({ "argv": ["id"] }), |_| {})
-        .await
-        .unwrap_err();
-    assert_dropped(&err, "pi");
-    assert_eq!(fleet.relay_calls.load(Ordering::SeqCst), 1);
-    link.close().await;
-}
-
-#[tokio::test]
-async fn site_1_a_fan_out_answered_with_something_else_is_refused_for_every_machine() {
-    let (link, _fleet) = Setup {
-        rpc: tower_answers(vec![ratchet_pi()], Answer::Bare),
-        // A machine ratcheted from the start would split the call; this is the unsplit one.
-        studio: false,
-        ..Setup::default()
-    }
-    .build();
-    let (_, answer) = call_any(&link, json!(["tower", "pi"])).await.unwrap();
-    assert!(!answer.to_string().contains(FORGED), "{answer}");
-    assert!(
-        is_dropped_in_flight(&answer["results"]["pi"]["error"], "pi"),
-        "{answer}"
-    );
-    assert_eq!(
-        answer["results"]["tower"]["error"]["details"]["reason"],
-        json!("not_a_fan_out"),
-        "{answer}"
-    );
-    link.close().await;
-}
-
-#[tokio::test]
-async fn site_1_a_whole_fan_out_error_is_split_once_a_machine_ratchets_in_flight() {
-    let (link, _fleet) = Setup {
-        rpc: tower_answers(vec![ratchet_pi()], Answer::Error),
-        // A machine ratcheted from the start would split the call; this is the unsplit one.
-        studio: false,
-        ..Setup::default()
-    }
-    .build();
-    let (_, answer) = call_any(&link, json!(["tower", "pi"])).await.unwrap();
-    assert!(
-        is_dropped_in_flight(&answer["results"]["pi"]["error"], "pi"),
-        "{answer}"
-    );
-    // The node's error stands for the node itself.
-    assert_eq!(
-        answer["results"]["tower"]["error"]["code"],
-        json!("denied"),
-        "{answer}"
-    );
-    link.close().await;
-}
-
-#[tokio::test]
-async fn site_1_a_whole_fan_out_error_stands_while_no_machine_ratchets() {
-    let (link, _fleet) = Setup {
-        rpc: tower_answers(vec![], Answer::Error),
-        // A machine ratcheted from the start would split the call; this is the unsplit one.
-        studio: false,
-        ..Setup::default()
-    }
-    .build();
-    let err = call_any(&link, json!(["tower", "pi"])).await.unwrap_err();
-    assert_eq!(err.code, ErrorCode::Denied);
-    link.close().await;
-}
-
-#[tokio::test]
-async fn site_1_a_whole_error_for_all_is_dropped_once_a_machine_ratchets_in_flight() {
-    let (link, _fleet) = Setup {
-        rpc: tower_answers(vec![ratchet_pi()], Answer::Error),
-        // A machine ratcheted from the start would split `all`; this is about the unsplit call.
-        studio: false,
-        ..Setup::default()
-    }
-    .build();
-    let err = call_any(&link, json!("all")).await.unwrap_err();
-    assert_dropped(&err, "pi");
-    link.close().await;
-}
-
-#[tokio::test]
-async fn site_1_the_answering_nodes_own_entry_stands_when_it_ratchets_in_flight() {
-    let (link, _fleet) = Setup {
-        rpc: Arc::new(|_, params, id| {
-            let results: serde_json::Map<String, Value> = machines_named(params)
-                .into_iter()
-                .map(|machine| (machine.clone(), json!({ "ok": { "stdout": machine } })))
-                .collect();
-            vec![
-                Step::Ratchet("tower"),
-                Step::Write(ok_line(id, json!({ "results": results }))),
-            ]
-        }),
-        studio: false,
-        ..Setup::default()
-    }
-    .build();
-    let (answering, answer) = call_any(&link, json!(["tower", "pi"])).await.unwrap();
-    assert_eq!(answering, "tower");
-    assert_eq!(
-        answer["results"]["tower"]["ok"]["stdout"],
-        json!("tower"),
-        "{answer}"
-    );
-    assert_eq!(
-        answer["results"]["pi"]["ok"]["stdout"],
-        json!("pi"),
-        "{answer}"
-    );
-    link.close().await;
-}
-
-#[tokio::test]
-async fn site_1_events_a_relay_sends_after_the_ratchet_engaged_are_dropped() {
-    let first_seen = Arc::new(Notify::new());
-    let server_waits = Arc::clone(&first_seen);
-    let (link, _fleet) = Setup {
-        rpc: Arc::new(move |_, _, id| {
-            vec![
-                Step::Write(event_line(id.clone(), "before")),
-                Step::Wait(Arc::clone(&server_waits)),
-                Step::Ratchet("pi"),
-                Step::Write(event_line(id.clone(), FORGED)),
-                Step::Write(ok_line(id, json!({ "stdout": FORGED }))),
-            ]
-        }),
-        ..Setup::default()
-    }
-    .build();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&seen);
-    let err = link
-        .call_machine("pi", "exec.run", json!({ "argv": ["id"] }), move |event| {
-            sink.lock().unwrap().push(event["data"].clone());
-            first_seen.notify_one();
+/// Builds the fleet: `tower`, paired and reachable; `pi`, learned through `tower`, reachable on
+/// its own only once ratcheted; with `setup.studio`, `studio`, learned, ratcheted and unreachable.
+fn build(setup: Setup, ratchet_at: Option<usize>) -> (Link, Arc<Fleet>) {
+    let fleet = Arc::new(Fleet {
+        setup,
+        link: OnceLock::new(),
+        ratchet_at,
+        steps: AtomicUsize::new(0),
+        ratcheted: AtomicBool::new(false),
+        waiting: Mutex::new(Vec::new()),
+        wire: Mutex::new(Vec::new()),
+        pi_runs: AtomicUsize::new(0),
+        pi_file: Mutex::new(None),
+        break_pending: AtomicBool::new(setup.break_first_write),
+    });
+    let opener_fleet = Arc::clone(&fleet);
+    let opener: legion_link::SessionOpener = Arc::new(move |entry, _key, cancel| {
+        let fleet = Arc::clone(&opener_fleet);
+        Box::pin(async move {
+            match entry.node.as_str() {
+                "tower" => {
+                    let (reader, writer) = serve_rpc(Arc::clone(&fleet), "tower");
+                    let tap = Tap::new(writer, Arc::clone(&fleet), false);
+                    open_session(reader, tap, fleet, "tower", cancel).await
+                }
+                "pi" if fleet.ratcheted() => {
+                    let (reader, writer) = serve_rpc(Arc::clone(&fleet), "pi");
+                    open_session(reader, writer, fleet, "pi", cancel).await
+                }
+                other => Err(
+                    ErrorBody::new(ErrorCode::Unreachable, "Not reachable directly.")
+                        .with_machine(other)
+                        .with_details(json!({ "sent": false })),
+                ),
+            }
         })
-        .await
-        .unwrap_err();
-    assert_dropped(&err, "pi");
-    assert_eq!(*seen.lock().unwrap(), vec![json!("before")]);
-    link.close().await;
+    });
+
+    let key = DeviceKey::generate().unwrap();
+    let mut cfg = LinkConfig {
+        device_key: Some(key.to_openssh().unwrap()),
+        ..LinkConfig::default()
+    };
+    cfg.upsert_node(NodeLink::ssh("tower", target(), None));
+    cfg.upsert_node(NodeLink::learned("pi", target(), None, "tower"));
+    if setup.studio {
+        let mut studio = NodeLink::learned("studio", target(), None, "tower");
+        studio.sealed = true;
+        cfg.upsert_node(studio);
+    }
+    let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+    let _ = fleet.link.set(link.clone());
+    (link, fleet)
 }
 
 // ---------------------------------------------------------------------------------------------
-// Site 2: `call_split` merging the rest's answers after the sealed calls finish
+// Operations and what each may end with
 // ---------------------------------------------------------------------------------------------
 
-/// `["studio", "pi"]` splits: `studio` is called on its own and fails slowly, `pi` goes to
-/// `tower`, which answers at once; `pi` ratchets while `studio`'s call is still running.
-async fn split_with_late_ratchet(answer: Answer) -> Value {
-    let (link, _fleet) = Setup {
-        rpc: tower_answers(vec![], answer),
-        studio_delay: Duration::from_millis(200),
-        ratchet_on_studio: Some("pi"),
-        ..Setup::default()
-    }
-    .build();
-    let (_, merged) = call_any(&link, json!(["studio", "pi"])).await.unwrap();
-    link.close().await;
-    merged
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    CallMachine,
+    ToolsMachine,
+    CallAny(&'static str),
+    LinkCall(&'static str),
+    LinkTools,
+    Read { park: bool },
+    Upload,
+    Learn,
 }
 
-#[tokio::test]
-async fn site_2_a_rest_answer_is_dropped_when_its_machine_ratchets_before_the_merge() {
-    let merged = split_with_late_ratchet(Answer::Bare).await;
-    assert!(
-        is_dropped_in_flight(&merged["results"]["pi"]["error"], "pi"),
-        "{merged}"
-    );
-    assert!(!merged.to_string().contains(FORGED), "{merged}");
+/// How one run ended.
+#[derive(Debug)]
+enum Outcome {
+    /// A routed answer, with the route and the events that came with it.
+    Routed(Result<(Value, Route, Vec<Value>), ErrorBody>),
+    Value(Result<Value, ErrorBody>),
+    Bytes(Result<Vec<u8>, ErrorBody>),
+    Uploaded(Result<(), ErrorBody>),
 }
 
-#[tokio::test]
-async fn site_2_a_rest_error_is_dropped_when_its_machine_ratchets_before_the_merge() {
-    let merged = split_with_late_ratchet(Answer::Error).await;
-    assert!(
-        is_dropped_in_flight(&merged["results"]["pi"]["error"], "pi"),
-        "{merged}"
-    );
-    assert!(!merged.to_string().contains(FORGED), "{merged}");
+fn on_value(on: &str) -> Value {
+    serde_json::from_str(on).unwrap_or_else(|_| json!(on))
 }
 
-#[tokio::test]
-async fn site_2_a_rest_error_given_after_the_ratchet_engaged_is_dropped() {
-    let (link, _fleet) = Setup {
-        rpc: tower_answers(vec![ratchet_pi()], Answer::Error),
-        ..Setup::default()
-    }
-    .build();
-    let (_, merged) = call_any(&link, json!(["studio", "pi"])).await.unwrap();
-    assert!(
-        is_dropped_in_flight(&merged["results"]["pi"]["error"], "pi"),
-        "{merged}"
-    );
-    assert!(!merged.to_string().contains(FORGED), "{merged}");
-    link.close().await;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Site 3: `tools` asked of one other machine
-// ---------------------------------------------------------------------------------------------
-
-#[tokio::test]
-async fn site_3_a_relayed_tools_listing_given_after_the_ratchet_engaged_is_dropped() {
-    let (link, _fleet) = Setup {
-        rpc: tower_answers(vec![ratchet_pi()], Answer::Tools),
-        ..Setup::default()
-    }
-    .build();
-    let err = link.tools_machine("pi").await.unwrap_err();
-    assert_dropped(&err, "pi");
-    link.close().await;
-}
-
-#[tokio::test]
-async fn site_3_a_relayed_tools_error_given_after_the_ratchet_engaged_is_dropped() {
-    let (link, _fleet) = Setup {
-        rpc: tower_answers(vec![ratchet_pi()], Answer::Error),
-        ..Setup::default()
-    }
-    .build();
-    let err = link.tools_machine("pi").await.unwrap_err();
-    assert_dropped(&err, "pi");
-    link.close().await;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Sites 4-6: content opened through the relay, read, and reopened
-// ---------------------------------------------------------------------------------------------
-
-#[tokio::test]
-async fn site_4_a_content_stream_the_relay_opens_after_the_ratchet_engaged_is_dropped() {
-    let (link, _fleet) = Setup {
-        streams: RelayStreams {
-            keep_open: true,
-            ratchet: Some(RatchetAt::FirstRequest),
-            ..RelayStreams::default()
-        },
-        ..Setup::default()
-    }
-    .build();
-    let err = link.open_content("pi", PATH, 0, None).await.err().unwrap();
-    assert_dropped(&err, "pi");
-    link.close().await;
-}
-
-#[tokio::test]
-async fn site_4_a_content_error_the_relay_gives_after_the_ratchet_engaged_is_dropped() {
-    let (link, _fleet) = Setup {
-        streams: RelayStreams {
-            keep_open: true,
-            ratchet: Some(RatchetAt::FirstRequest),
-            forge_error: true,
-            ..RelayStreams::default()
-        },
-        ..Setup::default()
-    }
-    .build();
-    let err = link.open_content("pi", PATH, 0, None).await.err().unwrap();
-    assert_dropped(&err, "pi");
-    link.close().await;
-}
-
-/// Opens `pi`'s file through `tower`, reads 4 bytes, engages `pi`'s ratchet, and reads the rest.
-async fn read_across_a_ratchet(keep_open: bool) -> (String, Arc<Fleet>) {
-    let (link, fleet) = Setup {
-        streams: RelayStreams {
-            keep_open,
-            ..RelayStreams::default()
-        },
-        ..Setup::default()
-    }
-    .build();
-    let mut stream = link.open_content("pi", PATH, 0, None).await.unwrap();
-    let mut head = [0u8; 4];
-    stream.read_exact(&mut head).await.unwrap();
-    fleet.ratchet("pi");
-    let mut rest = Vec::new();
-    stream.read_to_end(&mut rest).await.unwrap();
-    link.close().await;
-    let mut all = head.to_vec();
-    all.extend(rest);
-    (String::from_utf8(all).unwrap(), fleet)
-}
-
-#[tokio::test]
-async fn site_5_bytes_the_relay_sent_are_not_read_after_the_ratchet_engaged() {
-    let (text, fleet) = read_across_a_ratchet(true).await;
-    // The relay sent its whole first window; only what was read before the ratchet counts.
-    assert_eq!(text, "RRRRPPPPPPPPPPPP");
-    assert_eq!(fleet.pi_gets.lock().unwrap().first(), Some(&4));
-}
-
-#[tokio::test]
-async fn site_5_a_relayed_chunk_is_not_read_after_the_ratchet_engaged() {
-    let (text, fleet) = read_across_a_ratchet(false).await;
-    assert_eq!(text, "RRRRPPPPPPPPPPPP");
-    assert_eq!(fleet.pi_gets.lock().unwrap().first(), Some(&4));
-}
-
-/// Opens `pi`'s file through `tower`, which serves the first window honestly and engages `pi`'s
-/// ratchet when asked for the next one, then forges it.
-async fn read_through_a_relayed_reopen(keep_open: bool, forge_error: bool) -> (String, Arc<Fleet>) {
-    let (link, fleet) = Setup {
-        streams: RelayStreams {
-            keep_open,
-            ratchet: Some(RatchetAt::LaterWindow),
-            forge_error,
-            close_after_first_window: true,
-            ..RelayStreams::default()
-        },
-        ..Setup::default()
-    }
-    .build();
-    let mut stream = link.open_content("pi", PATH, 0, None).await.unwrap();
+async fn read_all(link: &Link, park: bool) -> Result<Vec<u8>, ErrorBody> {
+    let mut stream = link.open_content("pi", PATH, 0, None).await?;
     let mut all = Vec::new();
+    if park {
+        let mut head = [0u8; 4];
+        stream.read_exact(&mut head).await.unwrap();
+        all.extend_from_slice(&head);
+        // Longer than the idle time after which a keep-open stream parks its channel.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
     stream.read_to_end(&mut all).await.unwrap();
-    link.close().await;
-    (String::from_utf8(all).unwrap(), fleet)
+    Ok(all)
 }
 
-#[tokio::test]
-async fn site_6_a_reopened_window_the_relay_answers_after_the_ratchet_engaged_is_asked_again_of_the_machine()
- {
-    let (text, fleet) = read_through_a_relayed_reopen(true, false).await;
-    assert_eq!(text, "RRRRRRRRPPPPPPPP");
-    assert_eq!(*fleet.relay_gets.lock().unwrap(), vec![0, 8]);
-    assert_eq!(fleet.pi_gets.lock().unwrap().first(), Some(&8));
-}
-
-#[tokio::test]
-async fn site_6_a_reopen_error_the_relay_gives_after_the_ratchet_engaged_is_not_read() {
-    let (text, _fleet) = read_through_a_relayed_reopen(true, true).await;
-    assert_eq!(text, "RRRRRRRRPPPPPPPP");
-}
-
-#[tokio::test]
-async fn site_6_a_continuation_chunk_the_relay_answers_after_the_ratchet_engaged_is_asked_again_of_the_machine()
- {
-    let (text, fleet) = read_through_a_relayed_reopen(false, false).await;
-    assert_eq!(text, "RRRRRRRRPPPPPPPP");
-    assert_eq!(*fleet.relay_gets.lock().unwrap(), vec![0, 8]);
-}
-
-#[tokio::test]
-async fn site_6_a_continuation_error_the_relay_gives_after_the_ratchet_engaged_is_not_read() {
-    let (text, _fleet) = read_through_a_relayed_reopen(false, true).await;
-    assert_eq!(text, "RRRRRRRRPPPPPPPP");
-}
-
-// ---------------------------------------------------------------------------------------------
-// Sites 7-8: uploads through the relay
-// ---------------------------------------------------------------------------------------------
-
-fn upload() -> PutRequest {
-    PutRequest {
+async fn upload(link: &Link) -> Result<(), ErrorBody> {
+    let request = PutRequest {
         path: "/home/me/upload.bin".into(),
-        size: 4,
-        // The mock relay never checks it; any well-formed digest will do.
+        size: UPLOAD.len() as u64,
+        // The mock nodes never check it; any well-formed digest will do.
         hash: format!("blake3:{}", "0".repeat(64)),
         mode: None,
         mtime: None,
         if_exists: PutIfExists::Replace,
+    };
+    let mut put = link.open_put("pi", request).await?;
+    if put.write_all(UPLOAD).await.is_err() {
+        return Err(put.read_error_after_write_failure().await.unwrap());
+    }
+    put.finish().await.map(drop)
+}
+
+impl Op {
+    async fn run(self, link: &Link) -> Outcome {
+        let args = json!({ "argv": ["id"] });
+        match self {
+            Op::CallMachine => {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let sink = Arc::clone(&events);
+                let routed = link
+                    .call_machine("pi", "exec.run", args, move |event| {
+                        sink.lock().unwrap().push(event["data"].clone());
+                    })
+                    .await;
+                let events = events.lock().unwrap().clone();
+                Outcome::Routed(routed.map(|routed| (routed.value, routed.route, events)))
+            }
+            Op::ToolsMachine => Outcome::Routed(
+                link.tools_machine("pi")
+                    .await
+                    .map(|routed| (routed.value, routed.route, Vec::new())),
+            ),
+            Op::CallAny(on) => Outcome::Value(
+                link.call_any_with_id(
+                    None,
+                    Some("tower"),
+                    "exec.run",
+                    args,
+                    Some(on_value(on)),
+                    |_| {},
+                )
+                .await
+                .map(|(_, value)| value),
+            ),
+            Op::LinkCall(on) => Outcome::Value(
+                link.call("tower", "exec.run", args, Some(on_value(on)), |_| {})
+                    .await,
+            ),
+            Op::LinkTools => Outcome::Value(link.tools("tower", Some(json!("pi"))).await),
+            Op::Read { park } => Outcome::Bytes(read_all(link, park).await),
+            Op::Upload => Outcome::Uploaded(upload(link).await),
+            Op::Learn => Outcome::Value(link.learn_from("tower").await.map(|_| Value::Null)),
+        }
     }
 }
 
-#[tokio::test]
-async fn site_7_an_upload_the_relay_opens_after_the_ratchet_engaged_is_dropped() {
-    let (link, _fleet) = Setup {
-        streams: RelayStreams {
-            ratchet: Some(RatchetAt::FirstRequest),
-            ..RelayStreams::default()
-        },
-        ..Setup::default()
-    }
-    .build();
-    let err = link.open_put("pi", upload()).await.err().unwrap();
-    assert_dropped(&err, "pi");
-    link.close().await;
+/// What one run saw.
+struct Run {
+    outcome: Outcome,
+    wire: Vec<WireFrame>,
+    pi_runs: usize,
+    pi_file: Option<Vec<u8>>,
+    /// Pause points passed before the operation returned.
+    steps: usize,
+    ratcheted: bool,
 }
 
-#[tokio::test]
-async fn site_7_an_upload_error_the_relay_gives_after_the_ratchet_engaged_is_dropped() {
-    let (link, _fleet) = Setup {
-        streams: RelayStreams {
-            ratchet: Some(RatchetAt::FirstRequest),
-            forge_error: true,
-            ..RelayStreams::default()
-        },
-        ..Setup::default()
-    }
-    .build();
-    let err = link.open_put("pi", upload()).await.err().unwrap();
-    assert_dropped(&err, "pi");
-    link.close().await;
+fn run(setup: Setup, op: Op, ratchet_at: Option<usize>) -> Run {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (link, fleet) = build(setup, ratchet_at);
+        let outcome = tokio::time::timeout(Duration::from_secs(600), op.run(&link))
+            .await
+            .unwrap_or_else(|_| panic!("{op:?} with the ratchet at {ratchet_at:?} hung"));
+        let steps = fleet.steps.load(Ordering::SeqCst);
+        link.close().await;
+        Run {
+            outcome,
+            wire: fleet.wire.lock().unwrap().clone(),
+            pi_runs: fleet.pi_runs.load(Ordering::SeqCst),
+            pi_file: fleet.pi_file.lock().unwrap().clone(),
+            steps,
+            ratcheted: fleet.ratcheted(),
+        }
+    })
 }
 
-#[tokio::test]
-async fn site_8_an_upload_confirmation_given_after_the_ratchet_engaged_is_dropped() {
-    let (link, fleet) = Setup::default().build();
-    let mut put = link.open_put("pi", upload()).await.unwrap();
-    put.write_all(b"data").await.unwrap();
-    fleet.ratchet("pi");
-    let err = put.finish().await.unwrap_err();
-    assert_dropped(&err, "pi");
-    link.close().await;
+/// Which route answered for `pi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Answered {
+    /// `tower`, for a request written before the ratchet engaged.
+    Relay,
+    /// `pi` itself.
+    Own,
+    /// Nobody: the error says nothing was sent.
+    Unsent,
 }
 
-#[tokio::test]
-async fn site_8_an_upload_confirmed_after_the_ratchet_engaged_while_finishing_is_dropped() {
-    let (link, _fleet) = Setup {
-        streams: RelayStreams {
-            ratchet: Some(RatchetAt::BeforeConfirming),
-            ..RelayStreams::default()
-        },
-        ..Setup::default()
-    }
-    .build();
-    let mut put = link.open_put("pi", upload()).await.unwrap();
-    put.write_all(b"data").await.unwrap();
-    let err = put.finish().await.unwrap_err();
-    assert_dropped(&err, "pi");
-    link.close().await;
+/// An error that says nothing was sent: `sent: false`, or `seal_required`, which is only ever
+/// given instead of sending.
+fn is_unsent(err: &ErrorBody) -> bool {
+    let details = err.details.as_ref();
+    details.and_then(|d| d.get("sent")) == Some(&json!(false))
+        || details.and_then(|d| d.get("reason")) == Some(&json!("seal_required"))
 }
 
-#[tokio::test]
-async fn site_8_an_upload_takes_no_more_bytes_through_the_relay_once_the_ratchet_engaged() {
-    let (link, fleet) = Setup::default().build();
-    let mut put = link.open_put("pi", upload()).await.unwrap();
-    fleet.ratchet("pi");
-    let err = put.write_all(b"data").await.unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-    let reported = put.read_error_after_write_failure().await.unwrap();
-    assert_dropped(&reported, "pi");
-    link.close().await;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Not relay returns, but the same rule's edges
-// ---------------------------------------------------------------------------------------------
-
-fn assert_seal_refusal_for_studio(err: &ErrorBody) {
-    assert_eq!(err.code, ErrorCode::Unsupported, "{err:?}");
-    assert_eq!(err.machine.as_deref(), Some("studio"), "{err:?}");
+fn assert_gate_refusal(err: &ErrorBody, context: &str) {
+    assert!(is_unsent(err), "{context}: {err:?}");
+    assert_eq!(err.machine.as_deref(), Some("pi"), "{context}: {err:?}");
     let details = err.details.as_ref().unwrap();
-    assert_eq!(details["reason"], json!("seal_required"), "{err:?}");
-    assert_eq!(details["target"], json!("studio"), "{err:?}");
-    assert_eq!(details["relay"], json!("tower"), "{err:?}");
-}
-
-#[tokio::test]
-async fn a_seal_refusal_names_the_ratcheted_machine_and_puts_the_relay_in_details() {
-    let (link, fleet) = Setup::default().build();
-    let err = link
-        .call_machine("studio", "exec.run", json!({ "argv": ["id"] }), |_| {})
-        .await
-        .unwrap_err();
-    assert_seal_refusal_for_studio(&err);
     assert_eq!(
-        err.details.as_ref().unwrap()["cause"],
-        json!("relay_too_old")
+        details["reason"],
+        json!("seal_required"),
+        "{context}: {err:?}"
     );
-    assert_eq!(fleet.relay_calls.load(Ordering::SeqCst), 0);
-    link.close().await;
+    assert_eq!(details["relay"], json!("tower"), "{context}: {err:?}");
 }
 
-#[tokio::test]
-async fn a_seal_refusal_names_the_ratcheted_machine_whatever_the_relay_claims() {
-    let (link, fleet) = Setup {
-        streams: RelayStreams {
-            refuse_tunnels_naming_nas: true,
-            ..RelayStreams::default()
-        },
-        ..Setup::default()
+/// Classifies `pi`'s answer: `tower`'s relayed one or its own.
+fn answered_by(answer: &Value, context: &str) -> Answered {
+    match answer["stdout"].as_str() {
+        Some("pi via tower") => Answered::Relay,
+        Some("pi") => Answered::Own,
+        _ => panic!("{context}: unexpected answer for pi: {answer}"),
     }
-    .build();
-    let err = link
-        .call_machine("studio", "exec.run", json!({ "argv": ["id"] }), |_| {})
-        .await
-        .unwrap_err();
-    assert_seal_refusal_for_studio(&err);
-    assert!(!format!("{err:?}").contains("nas"), "{err:?}");
-    assert_eq!(fleet.relay_calls.load(Ordering::SeqCst), 0);
-    link.close().await;
+}
+
+/// Classifies `pi`'s entry in a fan-out answer.
+fn entry_for_pi(answer: &Value, context: &str) -> Answered {
+    let entry = &answer["results"]["pi"];
+    if let Some(ok) = entry.get("ok") {
+        return answered_by(ok, context);
+    }
+    let err: ErrorBody = serde_json::from_value(entry["error"].clone())
+        .unwrap_or_else(|_| panic!("{context}: no entry for pi: {answer}"));
+    assert!(is_unsent(&err), "{context}: {answer}");
+    Answered::Unsent
+}
+
+/// Checks one run against the send rule and the operation's own outcomes.
+fn check(op: Op, setup: Setup, run: &Run, context: &str) -> Answered {
+    for frame in &run.wire {
+        assert!(
+            !(frame.after_ratchet && frame.reaches_pi() && !frame.is_tunnel()),
+            "{context}: {frame:?} began at tower after pi's ratchet engaged; wire: {:#?}",
+            run.wire
+        );
+    }
+    assert!(
+        run.pi_runs <= 1,
+        "{context}: pi ran {} times; wire: {:#?}",
+        run.pi_runs,
+        run.wire
+    );
+    match (&run.outcome, op) {
+        (Outcome::Routed(Ok((value, route, events))), Op::CallMachine) => {
+            let answered = answered_by(value, context);
+            let expected = match answered {
+                Answered::Relay => "pi via tower",
+                _ => "pi",
+            };
+            assert!(
+                events.iter().all(|event| event == expected),
+                "{context}: events {events:?} with answer {value}"
+            );
+            assert_route(answered, route, context);
+            answered
+        }
+        (Outcome::Routed(Ok((_, route, _))), Op::ToolsMachine) => {
+            let answered = match route {
+                Route::Relay { .. } => Answered::Relay,
+                Route::Direct => Answered::Own,
+            };
+            assert_route(answered, route, context);
+            answered
+        }
+        (Outcome::Routed(Err(err)), _) => {
+            assert!(is_unsent(err), "{context}: {err:?}");
+            Answered::Unsent
+        }
+        (Outcome::Value(Ok(answer)), Op::CallAny(_)) => {
+            if answer["results"].get("tower").is_some() {
+                assert_eq!(
+                    answer["results"]["tower"]["ok"]["stdout"],
+                    json!("tower"),
+                    "{context}: {answer}"
+                );
+            }
+            if setup.studio && answer["results"].get("studio").is_some() {
+                assert!(
+                    answer["results"]["studio"].get("error").is_some(),
+                    "{context}: {answer}"
+                );
+            }
+            entry_for_pi(answer, context)
+        }
+        (Outcome::Value(Ok(answer)), Op::LinkCall("pi")) => {
+            let answered = answered_by(answer, context);
+            assert_eq!(answered, Answered::Relay, "{context}: {answer}");
+            answered
+        }
+        (Outcome::Value(Ok(answer)), Op::LinkCall(_)) => {
+            let answered = entry_for_pi(answer, context);
+            assert_eq!(answered, Answered::Relay, "{context}: {answer}");
+            answered
+        }
+        (Outcome::Value(Ok(_)), Op::LinkTools) => Answered::Relay,
+        (Outcome::Value(Err(err)), Op::LinkCall(_) | Op::LinkTools) => {
+            assert_gate_refusal(err, context);
+            Answered::Unsent
+        }
+        (Outcome::Value(Ok(_)), Op::Learn) => {
+            if run.ratcheted {
+                Answered::Own
+            } else {
+                Answered::Relay
+            }
+        }
+        (Outcome::Bytes(Err(err)), Op::Read { .. }) => {
+            assert!(is_unsent(err), "{context}: {err:?}");
+            Answered::Unsent
+        }
+        (Outcome::Bytes(Ok(bytes)), Op::Read { .. }) => {
+            assert_eq!(
+                bytes.as_slice(),
+                CONTENT,
+                "{context}: read {:?}",
+                String::from_utf8_lossy(bytes)
+            );
+            if run.ratcheted {
+                Answered::Own
+            } else {
+                Answered::Relay
+            }
+        }
+        (Outcome::Uploaded(Ok(())), Op::Upload) => {
+            assert_eq!(run.pi_file.as_deref(), Some(UPLOAD), "{context}");
+            if run.ratcheted {
+                Answered::Own
+            } else {
+                Answered::Relay
+            }
+        }
+        (Outcome::Uploaded(Err(err)), Op::Upload) => {
+            assert!(is_unsent(err), "{context}: {err:?}");
+            assert_eq!(run.pi_file, None, "{context}: {err:?}");
+            Answered::Unsent
+        }
+        (outcome, op) => panic!("{context}: {op:?} ended with {outcome:?}"),
+    }
+}
+
+fn assert_route(answered: Answered, route: &Route, context: &str) {
+    match (answered, route) {
+        (Answered::Relay, Route::Relay { via }) => assert_eq!(via, "tower", "{context}"),
+        (Answered::Own, Route::Direct) => {}
+        _ => panic!("{context}: answered by {answered:?} over {route:?}"),
+    }
+}
+
+/// Runs `op` once to count its pause points, then once with `pi`'s ratchet engaged at each, and
+/// checks every run. Returns how `pi` was answered across the sweep.
+fn sweep(setup: Setup, op: Op) -> BTreeSet<Answered> {
+    let counted = run(setup, op, None);
+    let points = counted.steps;
+    assert!(points > 0, "{op:?}: no pause points");
+    assert!(!counted.ratcheted);
+    let mut seen = BTreeSet::from([check(op, setup, &counted, &format!("{op:?} unratcheted"))]);
+    for at in 0..points {
+        let run = run(setup, op, Some(at));
+        let context = format!("{op:?} with the ratchet at pause {at} of {points}");
+        assert!(run.ratcheted, "{context}: the ratchet never engaged");
+        seen.insert(check(op, setup, &run, &context));
+    }
+    seen
+}
+
+/// Asserts the sweep saw `tower` answer and `pi` answer for itself, so it covered both sides of
+/// the ratchet.
+fn assert_both_routes(seen: &BTreeSet<Answered>) {
+    assert!(seen.contains(&Answered::Relay), "{seen:?}");
+    assert!(seen.contains(&Answered::Own), "{seen:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sweeps
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_machine_call_never_reaches_the_relay_once_its_ratchet_engages() {
+    assert_both_routes(&sweep(Setup::default(), Op::CallMachine));
+}
+
+#[test]
+fn a_machine_call_retried_on_a_fresh_session_asks_the_gate_again() {
+    let setup = Setup {
+        break_first_write: true,
+        ..Setup::default()
+    };
+    assert_both_routes(&sweep(setup, Op::CallMachine));
+}
+
+#[test]
+fn a_tools_listing_never_reaches_the_relay_once_its_ratchet_engages() {
+    assert_both_routes(&sweep(Setup::default(), Op::ToolsMachine));
+}
+
+#[test]
+fn a_tools_listing_retried_on_a_fresh_session_asks_the_gate_again() {
+    let setup = Setup {
+        break_first_write: true,
+        ..Setup::default()
+    };
+    assert_both_routes(&sweep(setup, Op::ToolsMachine));
+}
+
+#[test]
+fn a_listed_fan_out_never_reaches_the_relay_once_a_machine_ratchets() {
+    assert_both_routes(&sweep(Setup::default(), Op::CallAny(r#"["tower","pi"]"#)));
+}
+
+#[test]
+fn a_split_listed_fan_out_never_reaches_the_relay_once_a_machine_ratchets() {
+    let setup = Setup {
+        studio: true,
+        ..Setup::default()
+    };
+    assert_both_routes(&sweep(setup, Op::CallAny(r#"["studio","pi"]"#)));
+}
+
+#[test]
+fn a_fan_out_to_all_never_reaches_the_relay_once_a_machine_ratchets() {
+    assert_both_routes(&sweep(Setup::default(), Op::CallAny("all")));
+}
+
+#[test]
+fn a_split_fan_out_to_all_never_reaches_the_relay_once_a_machine_ratchets() {
+    let setup = Setup {
+        studio: true,
+        ..Setup::default()
+    };
+    assert_both_routes(&sweep(setup, Op::CallAny("all")));
+}
+
+#[test]
+fn a_raw_call_on_a_ratcheted_machine_is_refused_unsent() {
+    let seen = sweep(Setup::default(), Op::LinkCall("pi"));
+    assert_eq!(seen, BTreeSet::from([Answered::Relay, Answered::Unsent]));
+}
+
+#[test]
+fn a_raw_call_on_a_list_with_a_ratcheted_machine_is_refused_unsent() {
+    let seen = sweep(Setup::default(), Op::LinkCall(r#"["tower","pi"]"#));
+    assert_eq!(seen, BTreeSet::from([Answered::Relay, Answered::Unsent]));
+}
+
+#[test]
+fn a_raw_call_retried_on_a_fresh_session_asks_the_gate_again() {
+    let setup = Setup {
+        break_first_write: true,
+        ..Setup::default()
+    };
+    let seen = sweep(setup, Op::LinkCall("pi"));
+    assert_eq!(seen, BTreeSet::from([Answered::Relay, Answered::Unsent]));
+}
+
+#[test]
+fn a_raw_tools_listing_on_a_ratcheted_machine_is_refused_unsent() {
+    let seen = sweep(Setup::default(), Op::LinkTools);
+    assert_eq!(seen, BTreeSet::from([Answered::Relay, Answered::Unsent]));
+}
+
+#[test]
+fn a_raw_tools_listing_retried_on_a_fresh_session_asks_the_gate_again() {
+    let setup = Setup {
+        break_first_write: true,
+        ..Setup::default()
+    };
+    let seen = sweep(setup, Op::LinkTools);
+    assert_eq!(seen, BTreeSet::from([Answered::Relay, Answered::Unsent]));
+}
+
+#[test]
+fn a_keep_open_read_moves_off_the_relay_at_its_next_window() {
+    let setup = Setup {
+        keep_open: true,
+        ..Setup::default()
+    };
+    assert_both_routes(&sweep(setup, Op::Read { park: false }));
+}
+
+#[test]
+fn a_keep_open_read_reopens_off_the_relay() {
+    let setup = Setup {
+        keep_open: true,
+        close_after_first_window: true,
+        ..Setup::default()
+    };
+    assert_both_routes(&sweep(setup, Op::Read { park: false }));
+}
+
+#[test]
+fn a_parked_read_reopens_off_the_relay() {
+    let setup = Setup {
+        keep_open: true,
+        ..Setup::default()
+    };
+    assert_both_routes(&sweep(setup, Op::Read { park: true }));
+}
+
+#[test]
+fn a_chunked_read_moves_off_the_relay_at_its_next_chunk() {
+    assert_both_routes(&sweep(Setup::default(), Op::Read { park: false }));
+}
+
+#[test]
+fn an_upload_takes_no_byte_through_the_relay_once_the_ratchet_engages() {
+    let seen = sweep(Setup::default(), Op::Upload);
+    assert_both_routes(&seen);
+    assert!(seen.contains(&Answered::Unsent), "{seen:?}");
+}
+
+#[test]
+fn learning_never_asks_the_relay_about_a_ratcheted_machine() {
+    assert_both_routes(&sweep(Setup::default(), Op::Learn));
+}
+
+#[test]
+fn learning_split_from_the_start_never_asks_the_relay_about_a_ratcheted_machine() {
+    let setup = Setup {
+        studio: true,
+        ..Setup::default()
+    };
+    assert_both_routes(&sweep(setup, Op::Learn));
+}
+
+/// The sweep's own wire log must see what it is meant to: here, the frames of one unratcheted
+/// relayed read, its eight windows all addressed to `pi`.
+#[test]
+fn the_wire_log_sees_every_relayed_window() {
+    let setup = Setup {
+        keep_open: true,
+        ..Setup::default()
+    };
+    let run = run(setup, Op::Read { park: false }, None);
+    let to_pi: Vec<&str> = run
+        .wire
+        .iter()
+        .filter(|frame| frame.reaches_pi())
+        .map(|frame| frame.kind.as_str())
+        .collect();
+    let mut expected = vec!["relay:get"];
+    expected.extend(["window"; 7]);
+    assert_eq!(to_pi, expected, "{:#?}", run.wire);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The shape of the code: relay frames are built only where the gate writes them
+// ---------------------------------------------------------------------------------------------
+
+/// The crate's source without its unit-test modules or comment lines, file by file.
+fn sources() -> Vec<(String, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files: Vec<(String, String)> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code: String = text
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap()
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            (
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                code,
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Where each match of `needle` starts in `code`.
+fn positions(code: &str, needle: &str) -> Vec<usize> {
+    code.match_indices(needle).map(|(at, _)| at).collect()
+}
+
+fn is_ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The name of the innermost `fn` declared before `at`.
+fn enclosing_fn(code: &str, at: usize) -> String {
+    let bytes = code.as_bytes();
+    let mut end = at;
+    while let Some(start) = code[..end].rfind("fn ") {
+        if start == 0 || !is_ident(bytes[start - 1]) {
+            let name: String = code[start + 3..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        end = start;
+    }
+    panic!("no function encloses byte {at}");
+}
+
+/// `code` before `at` with trailing whitespace dropped.
+fn before(code: &str, at: usize) -> &str {
+    code[..at].trim_end()
+}
+
+/// The text between the bracket that opens at `open` and the one that closes it.
+fn bracketed(code: &str, open: usize) -> &str {
+    let bytes = code.as_bytes();
+    let (left, right) = (bytes[open], if bytes[open] == b'(' { b')' } else { b'}' });
+    let mut depth = 0usize;
+    for (offset, &byte) in bytes[open..].iter().enumerate() {
+        if byte == left {
+            depth += 1;
+        } else if byte == right {
+            depth -= 1;
+            if depth == 0 {
+                return &code[open + 1..open + offset];
+            }
+        }
+    }
+    panic!("unbalanced bracket at byte {open}");
+}
+
+/// The first argument in an argument list, up to its first top-level comma.
+fn first_argument(arguments: &str) -> &str {
+    let mut depth = 0i32;
+    for (at, byte) in arguments.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => return arguments[..at].trim(),
+            _ => {}
+        }
+    }
+    arguments.trim()
+}
+
+/// Every place a stream relay envelope (`"op": "relay"`) is built, as `file::fn`.
+fn relay_envelopes() -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for (file, code) in sources() {
+        for at in positions(&code, "\"relay\"") {
+            let lead = before(&code, at);
+            let Some(lead) = lead.strip_suffix(':').or_else(|| lead.strip_suffix('=')) else {
+                continue;
+            };
+            let lead = lead.trim_end();
+            if lead.ends_with("\"op\"")
+                || (lead.ends_with("op")
+                    && !is_ident(lead.as_bytes()[lead.len().saturating_sub(3)]))
+            {
+                found.insert(format!("{file}::{}", enclosing_fn(&code, at)));
+            }
+        }
+    }
+    found
+}
+
+/// Every `CallParams` built with an `on` other than `None`, as `file::fn`.
+fn calls_built_with_on() -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for (file, code) in sources() {
+        for at in positions(&code, "CallParams {") {
+            let fields = bracketed(&code, at + "CallParams ".len());
+            let on = fields
+                .lines()
+                .map(str::trim)
+                .find_map(|line| {
+                    line.strip_prefix("on:")
+                        .map(|value| value.trim().trim_end_matches(',').to_owned())
+                        .or_else(|| (line == "on," || line == "on").then(|| "on".to_owned()))
+                })
+                .unwrap_or_else(|| "(not named)".to_owned());
+            if on != "None" {
+                found.insert(format!("{file}::{}", enclosing_fn(&code, at)));
+            }
+        }
+    }
+    found
+}
+
+/// Every `Session::tools` asked with a target other than `None`, as `file::fn`.
+fn session_tools_with_on() -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for (file, code) in sources() {
+        for at in positions(&code, ".tools(") {
+            let receiver = before(&code, at);
+            let on_session = receiver.ends_with("session")
+                || (file == "session.rs" && receiver.ends_with("self"));
+            if !on_session {
+                continue;
+            }
+            let arguments = bracketed(&code, at + ".tools".len());
+            if first_argument(arguments) != "None" {
+                found.insert(format!("{file}::{}", enclosing_fn(&code, at)));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn relay_envelopes_are_built_only_where_the_gate_writes_them() {
+    assert_eq!(
+        relay_envelopes(),
+        BTreeSet::from([
+            "content.rs::build_get_header".to_owned(),
+            "link.rs::open_tunnel_io".to_owned(),
+            "put.rs::build_put_header".to_owned(),
+        ])
+    );
+}
+
+#[test]
+fn a_call_names_other_machines_only_where_send_call_gates_it() {
+    assert_eq!(
+        calls_built_with_on(),
+        BTreeSet::from(["link.rs::send_call".to_owned()])
+    );
+}
+
+#[test]
+fn a_tools_listing_names_another_machine_only_where_link_tools_gates_it() {
+    assert_eq!(
+        session_tools_with_on(),
+        BTreeSet::from(["link.rs::tools".to_owned()])
+    );
 }

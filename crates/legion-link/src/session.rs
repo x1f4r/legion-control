@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::relay_gate::{Frame, FrameWriteError, RelayGate};
 use crate::stderr::StderrTail;
 
 /// Maximum JSON-RPC line length accepted after handshake (matches `legion rpc`).
@@ -98,15 +99,20 @@ pub enum CallError {
     LostInFlight(ErrorBody),
     /// The remote node answered with an error (or the call was cancelled); the session is healthy.
     Remote(ErrorBody),
+    /// A [`RelayGate`] kept the request from an unsealed relay because a machine it reaches has
+    /// engaged its sealed ratchet. No byte was written and the session is healthy; retrying on
+    /// the same relay would be refused again, so the caller routes over that machine's own route.
+    Refused(ErrorBody),
 }
 
 impl CallError {
     /// Extracts the underlying [`ErrorBody`].
     pub fn into_error(self) -> ErrorBody {
         match self {
-            CallError::NotWritten(err) | CallError::LostInFlight(err) | CallError::Remote(err) => {
-                err
-            }
+            CallError::NotWritten(err)
+            | CallError::LostInFlight(err)
+            | CallError::Remote(err)
+            | CallError::Refused(err) => err,
         }
     }
 }
@@ -426,6 +432,7 @@ impl Session {
             cancel,
             EventSink::discard(),
             None,
+            None,
         );
         match tokio::time::timeout(timeout, fut).await {
             Ok(Ok(value)) => serde_json::from_value::<HelloResult>(value).map_err(|err| {
@@ -453,17 +460,28 @@ impl Session {
     }
 
     /// Lists the tools offered by the remote node (optionally forwarding `on` untouched).
+    ///
+    /// `gate` guards a listing sent to an unsealed relay on behalf of another machine (see
+    /// [`RelayGate`]); a refusal is [`CallError::Refused`].
     pub async fn tools(
         &self,
         on: Option<Target>,
         cancel: CancellationToken,
+        gate: Option<&RelayGate>,
     ) -> Result<ToolsResult, CallError> {
         let params = match on {
             Some(target) => json!({ "on": target }),
             None => json!({}),
         };
         let value = self
-            .request(method::TOOLS, params, cancel, EventSink::discard(), None)
+            .request(
+                method::TOOLS,
+                params,
+                cancel,
+                EventSink::discard(),
+                None,
+                gate,
+            )
             .await?;
         serde_json::from_value::<ToolsResult>(value).map_err(|err| {
             CallError::Remote(
@@ -478,11 +496,16 @@ impl Session {
 
     /// Runs one remote `call` on this session, forwarding events to `events` and sending `cancel`
     /// (then waiting boundedly for the remote reply) when `cancel` fires.
+    ///
+    /// `gate` guards a call sent to an unsealed relay on behalf of another machine (see
+    /// [`RelayGate`]): it is asked under the stdin lock, in the step that writes the request's
+    /// first byte, and a refusal is [`CallError::Refused`].
     pub async fn call(
         &self,
         params: CallParams,
         cancel: CancellationToken,
         events: EventSink,
+        gate: Option<&RelayGate>,
     ) -> Result<Value, CallError> {
         let relayed_target = params
             .on
@@ -504,6 +527,7 @@ impl Session {
             cancel,
             events,
             Some(cancel_timeout),
+            gate,
         )
         .await
         .map_err(|err| match err {
@@ -538,7 +562,7 @@ impl Session {
         if let Some(map) = cache.as_ref() {
             return Ok(map.get(tool).copied());
         }
-        let parsed = self.tools(None, cancel).await?;
+        let parsed = self.tools(None, cancel, None).await?;
         let map: HashMap<String, Effect> = parsed
             .tools
             .into_iter()
@@ -556,6 +580,7 @@ impl Session {
         cancel: CancellationToken,
         events: EventSink,
         cancel_reply_wait: Option<Duration>,
+        gate: Option<&RelayGate>,
     ) -> Result<Value, CallError> {
         if cancel.is_cancelled() {
             return Err(CallError::Remote(
@@ -635,9 +660,19 @@ impl Session {
             return Err(CallError::NotWritten(self.dead_session_error(false)));
         }
 
-        match write_line_tracking(writer.as_mut(), encoded.as_bytes()).await {
+        let mut frame = match gate {
+            Some(gate) => gate.frame(encoded.into_bytes()),
+            None => Frame::direct(encoded.into_bytes()),
+        };
+        match write_line_tracking(writer.as_mut(), &mut frame).await {
             WriteStatus::Written => {
                 drop(stdin_guard);
+            }
+            WriteStatus::Refused(refusal) => {
+                // Nothing was written, so the pipe is as healthy as before.
+                drop(stdin_guard);
+                drop(guard);
+                return Err(CallError::Refused(refusal));
             }
             WriteStatus::NeverWritten(io_err) => {
                 *stdin_guard = None;
@@ -834,34 +869,27 @@ impl Drop for PendingGuard {
 
 enum WriteStatus {
     Written,
+    Refused(ErrorBody),
     NeverWritten(io::Error),
     FailedAfterWrite(io::Error),
 }
 
+/// Writes one request line, telling apart a request the remote never saw from one it may have.
 async fn write_line_tracking<W: AsyncWrite + Unpin + ?Sized>(
     writer: &mut W,
-    bytes: &[u8],
+    frame: &mut Frame,
 ) -> WriteStatus {
-    let mut offset = 0;
-    while offset < bytes.len() {
-        match writer.write(&bytes[offset..]).await {
-            Ok(0) => {
-                let err = io::Error::new(io::ErrorKind::WriteZero, "pipe closed");
-                return if offset == 0 {
-                    WriteStatus::NeverWritten(err)
-                } else {
-                    WriteStatus::FailedAfterWrite(err)
-                };
-            }
-            Ok(n) => offset += n,
-            Err(err) => {
-                return if offset == 0 {
-                    WriteStatus::NeverWritten(err)
-                } else {
-                    WriteStatus::FailedAfterWrite(err)
-                };
-            }
-        }
+    match frame.write_to(writer).await {
+        Ok(()) => {}
+        Err(FrameWriteError::Refused(refusal)) => return WriteStatus::Refused(refusal),
+        Err(FrameWriteError::Io {
+            error,
+            started: false,
+        }) => return WriteStatus::NeverWritten(error),
+        Err(FrameWriteError::Io {
+            error,
+            started: true,
+        }) => return WriteStatus::FailedAfterWrite(error),
     }
     match writer.flush().await {
         Ok(()) => WriteStatus::Written,
@@ -1568,6 +1596,7 @@ mod tests {
                         .unwrap()
                         .push((event.kind, event.data, event.machine));
                 }),
+                None,
             )
             .await
         });
@@ -1585,6 +1614,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             )
             .await
             .unwrap();
@@ -1617,6 +1647,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             )
             .await
             .unwrap_err();
@@ -1693,6 +1724,7 @@ mod tests {
                 },
                 call_cancel,
                 EventSink::discard(),
+                None,
             )
             .await
         });
@@ -1753,6 +1785,7 @@ mod tests {
                 },
                 call_cancel,
                 EventSink::discard(),
+                None,
             )
             .await
         });
@@ -1840,6 +1873,7 @@ mod tests {
                 },
                 call_cancel,
                 EventSink::discard(),
+                None,
             )
             .await
         });
@@ -1925,6 +1959,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::with_events(move |ev| seen_clone.lock().unwrap().push(ev.machine)),
+                None,
             )
             .await
             .unwrap_err()
@@ -1949,6 +1984,7 @@ mod tests {
                     seen_relayed_clone.lock().unwrap().push(ev.machine);
                 })
                 .for_machine("c"),
+                None,
             )
             .await
             .unwrap_err()
@@ -2066,6 +2102,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             ),
         )
         .await
@@ -2092,6 +2129,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             ),
         )
         .await
@@ -2120,6 +2158,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             ),
         )
         .await
@@ -2207,6 +2246,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             ),
         )
         .await
@@ -2305,6 +2345,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             ),
         )
         .await

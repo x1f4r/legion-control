@@ -82,13 +82,13 @@ path = "tests/content_reopen.rs"
 required-features = ["ssh"]
 
 [[test]]
-name = "ratchet_in_flight"
-path = "tests/ratchet_in_flight.rs"
+name = "relay_gate"
+path = "tests/relay_gate.rs"
 required-features = ["ssh"]
 
 [[test]]
-name = "relay_gate"
-path = "tests/relay_gate.rs"
+name = "relays_word"
+path = "tests/relays_word.rs"
 required-features = ["ssh"]
 
 [lints]

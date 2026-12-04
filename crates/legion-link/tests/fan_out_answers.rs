@@ -65,8 +65,8 @@ fn link_with_compromised_relay() -> (Link, Arc<AtomicUsize>) {
 }
 
 /// Like [`link_with_compromised_relay`]. With `ratchet_mid_flight`, that machine is also configured,
-/// not yet ratcheted; the relay engages its ratchet while it answers a fan-out, then forges a
-/// result for it too.
+/// not yet ratcheted; the relay engages its ratchet while it answers a fan-out, then answers for
+/// it too.
 fn link_with_relay(ratchet_mid_flight: Option<&'static str>) -> (Link, Arc<AtomicUsize>) {
     let ratcheted_attempts = Arc::new(AtomicUsize::new(0));
     let attempts = Arc::clone(&ratcheted_attempts);
@@ -242,14 +242,17 @@ async fn a_split_list_drops_another_ratcheted_machine_the_relay_adds() {
     link.close().await;
 }
 
+/// A fan-out written before a machine's ratchet engaged finishes on the relay it was sent through
+/// (the in-flight rule): its answer for that machine stands, and the machine is not sent the call
+/// again over its own route.
 #[tokio::test]
-async fn a_machine_ratcheted_while_its_fan_out_is_in_flight_takes_no_answer_from_the_relay() {
-    let (link, _) = link_with_relay(Some("pi"));
+async fn a_machine_ratcheted_while_its_fan_out_is_in_flight_keeps_the_relays_answer() {
+    let (link, attempts) = link_with_relay(Some("pi"));
     let (_, answer) = fan_out(&link, json!(["tower", "pi"])).await;
     assert!(link.config().node("pi").unwrap().sealed);
-    assert_nothing_forged(&answer);
-    assert!(is_error_entry(&answer, "pi"), "{answer}");
+    assert_eq!(answer["results"]["pi"]["ok"]["stdout"], json!(FORGED));
     assert_eq!(answer["results"]["tower"]["ok"]["stdout"], json!("tower"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
     link.close().await;
 }
 

@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::content::{BoxStreamRead, BoxStreamWrite, ContentTime, GreetedStream, RawStream};
 use crate::link::Route;
+use crate::relay_gate::{Frame, FrameWriteError, RelayGate, poll_gated_write};
 use crate::stderr::StderrTail;
 
 /// Stream protocol version spoken by `legion stream`.
@@ -111,11 +112,6 @@ pub(crate) fn validate_blake3_hash(hash: &str, machine: &str) -> Result<(), Erro
     Ok(())
 }
 
-/// Says whether an upload carried by an unsealed relay may still hand anything back: `Err` with
-/// the refusal once the target's ratchet has engaged, from the link's one relay gate
-/// (`Link::accept_relayed`).
-pub(crate) type RelayRule = Arc<dyn Fn() -> Result<(), ErrorBody> + Send + Sync>;
-
 /// Async resumable file upload stream returned by [`Link::open_put`](crate::Link::open_put).
 ///
 /// After the `put` handshake completes, [`PutStream::offset`] reports how many bytes the target
@@ -144,9 +140,12 @@ pub struct PutStream {
     channel_cancel: CancellationToken,
     _guard: Option<Box<dyn Send + Sync>>,
     _flight: Option<Box<dyn Send + Sync>>,
-    /// Set when the upload goes through an unsealed relay, whose word for the target stops
-    /// counting once the target's ratchet engages.
-    relay_rule: Option<RelayRule>,
+    /// Set when the upload goes through an unsealed relay: every write asks it before handing
+    /// bytes to the channel, so no byte for the target reaches the relay once its ratchet has
+    /// engaged.
+    relay_gate: Option<RelayGate>,
+    /// The gate's refusal of a write, which closed the upload; reported as the write's error.
+    refused: Option<ErrorBody>,
 }
 
 impl PutStream {
@@ -184,6 +183,17 @@ impl PutStream {
         &self.route
     }
 
+    /// Whether the relay gate kept this upload's next bytes from the unsealed relay it was opened
+    /// through, because the target's ratchet engaged mid-upload.
+    ///
+    /// Nothing was written after that point and the target keeps the bytes it took as a partial
+    /// upload, so the caller can open the upload again, which goes over the machine's own route,
+    /// and resume from [`PutStream::offset`] there. Only this client's own gate sets it; nothing a
+    /// relay or the target sends can.
+    pub fn refused_by_gate(&self) -> bool {
+        self.refused.is_some()
+    }
+
     /// Cancels this upload stream and closes its underlying SSH channel or child process
     /// immediately.
     pub fn cancel(&self) {
@@ -195,12 +205,13 @@ impl PutStream {
     /// frame (such as `cancelled`, `denied`, or `exists`) before closing the stream.
     ///
     /// Uses a short bounded read timeout so a half-closed peer can never stall error handling.
+    ///
+    /// A write the relay gate refused reports that refusal (`seal_required`, nothing of it sent)
+    /// without reading anything from the relay.
     pub async fn read_error_after_write_failure(mut self) -> Option<ErrorBody> {
-        let found = self.read_error_unchecked().await;
-        self.relay_rule_refusal().or(found)
-    }
-
-    async fn read_error_unchecked(&mut self) -> Option<ErrorBody> {
+        if let Some(refusal) = self.refused.take() {
+            return Some(refusal);
+        }
         drop(self.writer.take());
         let wait = self.timeout.min(Duration::from_secs(2));
         let mut line = Vec::new();
@@ -234,36 +245,15 @@ impl PutStream {
         self._flight = Some(guard);
     }
 
-    /// Holds every write, the final confirmation and any error read after a failed write to
-    /// `rule`, for an upload carried by an unsealed relay.
-    pub(crate) fn hold_to_relay_rule(&mut self, rule: RelayRule) {
-        self.relay_rule = Some(rule);
-    }
-
-    /// The relay rule's refusal, if this upload goes through an unsealed relay and the target's
-    /// ratchet has engaged; the channel is closed then, so nothing more goes through the relay.
-    fn relay_rule_refusal(&self) -> Option<ErrorBody> {
-        let refusal = self.relay_rule.as_ref()?().err()?;
-        self.channel_cancel.cancel();
-        Some(refusal)
-    }
-
     /// Flushes the upload stream, signals EOF, and waits for the remote machine to verify the
     /// BLAKE3 hash and atomically rename the file into place.
     ///
-    /// Through an unsealed relay, the confirmation counts only while the target is unsealed.
+    /// The confirmation is the answer of the route the upload went through: once every byte was
+    /// written, the request is complete, whatever happened to a ratchet since.
     pub async fn finish(mut self) -> Result<PutResult, ErrorBody> {
-        if let Some(refusal) = self.relay_rule_refusal() {
+        if let Some(refusal) = self.refused.take() {
             return Err(refusal);
         }
-        let confirmed = self.finish_unchecked().await;
-        match self.relay_rule_refusal() {
-            Some(refusal) => Err(refusal),
-            None => confirmed,
-        }
-    }
-
-    async fn finish_unchecked(&mut self) -> Result<PutResult, ErrorBody> {
         if self.cancel.is_cancelled() {
             self.channel_cancel.cancel();
             return Err(ErrorBody::new(
@@ -388,10 +378,10 @@ impl AsyncWrite for PutStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Some(refusal) = self.relay_rule_refusal() {
+        if let Some(refusal) = &self.refused {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                refusal.message,
+                refusal.message.clone(),
             )));
         }
         if (buf.len() as u64) > self.remaining {
@@ -404,19 +394,28 @@ impl AsyncWrite for PutStream {
                 ),
             )));
         }
-        let Some(writer) = self.writer.as_mut() else {
+        let this = &mut *self;
+        let Some(writer) = this.writer.as_mut() else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "upload stream writer is already closed",
             )));
         };
-        match Pin::new(writer).poll_write(cx, buf) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(n)) => {
-                self.remaining = self.remaining.saturating_sub(n as u64);
+        match poll_gated_write(this.relay_gate.as_ref(), cx, writer, buf) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(Ok(n))) => {
+                this.remaining = this.remaining.saturating_sub(n as u64);
                 Poll::Ready(Ok(n))
             }
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Ok(Poll::Ready(Err(err))) => Poll::Ready(Err(err)),
+            Err(refusal) => {
+                // Nothing more goes through this relay: close the channel and keep the refusal
+                // for `read_error_after_write_failure`.
+                this.channel_cancel.cancel();
+                let err = io::Error::new(io::ErrorKind::PermissionDenied, refusal.message.clone());
+                this.refused = Some(refusal);
+                Poll::Ready(Err(err))
+            }
         }
     }
 
@@ -483,24 +482,24 @@ pub(crate) async fn handshake_put_with_route(
 }
 
 /// Runs the `legion stream` `put` handshake wrapped in `op: "relay"` on an already-greeted stream
-/// opened to `relay_via`.
+/// opened to the unsealed relay `relay` guards. The header and every byte written to the returned
+/// stream go through `relay`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handshake_put_relayed(
     stream: GreetedStream,
     machine: &str,
-    relay_via: &str,
+    relay: RelayGate,
     request: &PutRequest,
     as_principal: Option<&str>,
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<PutStream, ErrorBody> {
+    let via = relay.via().to_owned();
     handshake_put_from_source(
         PutStreamStart::Greeted(stream),
         machine,
-        Some(relay_via),
-        Route::Relay {
-            via: relay_via.to_owned(),
-        },
+        Some(relay),
+        Route::Relay { via },
         request,
         as_principal,
         timeout,
@@ -519,7 +518,7 @@ enum PutStreamStart {
 async fn handshake_put_from_source(
     stream: PutStreamStart,
     machine: &str,
-    relay_via: Option<&str>,
+    relay: Option<RelayGate>,
     route: Route,
     request: &PutRequest,
     as_principal: Option<&str>,
@@ -549,51 +548,23 @@ async fn handshake_put_from_source(
             ),
         };
 
-    let mut inner = json!({
-        "protocol": STREAM_PROTOCOL,
-        "op": "put",
-        "path": request.path,
-        "size": request.size,
-        "hash": request.hash,
-    });
-    if let Some(mode) = request.mode {
-        inner["mode"] = json!(mode);
-    }
-    if let Some(mtime) = request.mtime {
-        inner["mtime"] = json!({ "secs": mtime.secs, "nanos": mtime.nanos });
-    }
-    if request.if_exists == PutIfExists::Fail {
-        inner["if_exists"] = json!("fail");
-    }
-    let header = match relay_via {
-        Some(_) => {
-            let mut envelope = json!({
-                "protocol": STREAM_PROTOCOL,
-                "op": "relay",
-                "on": machine,
-                "request": inner,
-            });
-            if let Some(principal) = as_principal {
-                envelope["as"] = json!(principal);
-            }
-            envelope
-        }
-        None => {
-            if let Some(principal) = as_principal {
-                inner["as"] = json!(principal);
-            }
-            inner
-        }
-    };
-    let mut header_bytes = header.to_string().into_bytes();
-    header_bytes.push(b'\n');
-
-    let io_peer = relay_via.unwrap_or(machine);
+    let mut header = build_put_header(request, as_principal, relay.as_ref());
+    let io_peer = relay.as_ref().map_or(machine, RelayGate::via);
     let handshake = async {
-        writer
-            .write_all(&header_bytes)
+        header
+            .write_to(&mut writer)
             .await
-            .map_err(|err| put_io_error(io_peer, "writing stream put header", &err, &stderr))?;
+            .map_err(|err| match err {
+                FrameWriteError::Refused(refusal) => refusal,
+                FrameWriteError::Io { error, started } => {
+                    let err = put_io_error(io_peer, "writing stream put header", &error, &stderr);
+                    match &relay {
+                        // Nothing reached the relay: its failure ends only this attempt.
+                        Some(gate) if !started => crate::unsent_via(err, gate.via()),
+                        _ => err,
+                    }
+                }
+            })?;
         writer
             .flush()
             .await
@@ -658,7 +629,7 @@ async fn handshake_put_from_source(
         .with_machine(machine));
     }
 
-    let greeting_from_target = relay_via.is_none();
+    let greeting_from_target = relay.is_none();
 
     let stream_cancel = cancel.child_token();
     let active_cancel = channel_cancel.clone();
@@ -688,8 +659,60 @@ async fn handshake_put_from_source(
         channel_cancel,
         _guard: guard,
         _flight: None,
-        relay_rule: None,
+        relay_gate: relay,
+        refused: None,
     })
+}
+
+/// The `put` header for `request`, as a frame for the upload's channel. Through an unsealed relay
+/// (`relay` is its gate) the `put` is wrapped in an `op: "relay"` envelope naming the machine,
+/// and the frame can only be written through the gate.
+fn build_put_header(
+    request: &PutRequest,
+    as_principal: Option<&str>,
+    relay: Option<&RelayGate>,
+) -> Frame {
+    let mut inner = json!({
+        "protocol": STREAM_PROTOCOL,
+        "op": "put",
+        "path": request.path,
+        "size": request.size,
+        "hash": request.hash,
+    });
+    if let Some(mode) = request.mode {
+        inner["mode"] = json!(mode);
+    }
+    if let Some(mtime) = request.mtime {
+        inner["mtime"] = json!({ "secs": mtime.secs, "nanos": mtime.nanos });
+    }
+    if request.if_exists == PutIfExists::Fail {
+        inner["if_exists"] = json!("fail");
+    }
+    let line = |value: Value| {
+        let mut bytes = value.to_string().into_bytes();
+        bytes.push(b'\n');
+        bytes
+    };
+    match relay {
+        Some(gate) => {
+            let mut envelope = json!({
+                "protocol": STREAM_PROTOCOL,
+                "op": "relay",
+                "on": gate.on(),
+                "request": inner,
+            });
+            if let Some(principal) = as_principal {
+                envelope["as"] = json!(principal);
+            }
+            gate.frame(line(envelope))
+        }
+        None => {
+            if let Some(principal) = as_principal {
+                inner["as"] = json!(principal);
+            }
+            Frame::direct(line(inner))
+        }
+    }
 }
 
 async fn read_put_ready<R: AsyncRead + Unpin>(

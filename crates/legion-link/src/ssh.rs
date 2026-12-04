@@ -55,7 +55,7 @@ const MAX_CONCURRENT_SSH_STREAMS: usize = 8;
 const SSH_STREAM_INITIAL_WINDOW: u64 = 256 * 1024;
 
 /// Maximum adaptive pull-based window requested on an SSH `keep_open` `legion stream get` channel.
-const SSH_STREAM_MAX_WINDOW: u64 = 4 * 1024 * 1024;
+use crate::content::SSH_STREAM_MAX_WINDOW;
 
 /// Hard memory cap for one SSH stream channel's non-blocking receive buffer (current window plus
 /// one pipelined read-ahead window plus framing headroom).

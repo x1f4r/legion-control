@@ -100,6 +100,7 @@ pub mod link;
 #[cfg(feature = "local")]
 pub mod local;
 pub mod put;
+pub mod relay_gate;
 pub mod session;
 #[cfg(feature = "ssh")]
 pub mod ssh;
@@ -174,6 +175,24 @@ pub(crate) fn mark_not_sent(mut err: legion_proto::ErrorBody) -> legion_proto::E
         });
     }
     err.details = Some(details);
+    err
+}
+
+/// Marks a failure of the relay `relay` that happened before any request for another machine was
+/// written to it: nothing was sent (`details.sent = false`), and `details.relay` names the relay.
+/// Under the relay's-word rule such a failure ends only the attempt through that relay.
+pub(crate) fn unsent_via(err: legion_proto::ErrorBody, relay: &str) -> legion_proto::ErrorBody {
+    let mut err = mark_not_sent(err);
+    if let Some(obj) = err
+        .details
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        obj.insert(
+            "relay".to_owned(),
+            serde_json::Value::String(relay.to_owned()),
+        );
+    }
     err
 }
 
