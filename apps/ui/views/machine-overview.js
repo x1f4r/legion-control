@@ -856,14 +856,17 @@ export function OverviewTab({
         const settled = await Promise.allSettled(tasks);
         if (!mounted || signal?.aborted) return false;
 
-        let fresh = false;
+        // Fresh means the machine's own figures answered: when sys.info was asked, only its answer
+        // counts, so a program list that still arrives cannot make frozen rows look live.
+        let infoOk = false;
+        let procsOk = false;
         const at = Date.now();
         const gapMs = 3 * (modeRef.current === 'relaxed' ? OVERVIEW_RELAXED_MS : OVERVIEW_POLL_MS);
         settled.forEach((res, i) => {
           const kind = kinds[i];
           if (kind === 'info') {
             if (res.status === 'fulfilled' && res.value?.value) {
-              fresh = true;
+              infoOk = true;
               const reply = res.value.value;
               const asked = plan.infoParts && !(res.value.dropped || []).includes('parts') ? plan.infoParts : null;
               streaksRef.current = nextTimedOutStreaks(streaksRef.current, reply.unreported, asked || ALL_SECTIONS);
@@ -888,7 +891,7 @@ export function OverviewTab({
             }
           } else if (kind === 'procs') {
             if (res.status === 'fulfilled' && Array.isArray(res.value?.value?.procs)) {
-              fresh = true;
+              procsOk = true;
               setProcsState({ rows: res.value.value.procs, sort: params.sort, limit: params.limit });
               setProcsFailed(false);
               setLeaving(new Set());
@@ -905,6 +908,7 @@ export function OverviewTab({
             }
           }
         });
+        const fresh = kinds.includes('info') ? infoOk : procsOk;
         if (fresh) setLastFreshAt(at);
         return fresh;
       },

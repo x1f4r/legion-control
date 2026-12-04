@@ -338,6 +338,19 @@ browserTest(
         await advance(page, 30_000);
         await status.waitFor({ state: 'hidden' });
         assert.equal(await page.locator('.ov-rows.stale-values').count(), 0);
+
+        // Only the figures fail: a program list that still arrives does not keep the rows looking live.
+        await page.evaluate(() => {
+          window.__LEGION_MOCK_FAIL_TOOLS__ = ['sys.info'];
+        });
+        await advance(page, 20_000);
+        await tracker.waitForLocator(status, 'stale without sys.info');
+        assert.equal(await page.locator('.ov-rows.stale-values').count(), 1);
+        await page.evaluate(() => {
+          window.__LEGION_MOCK_FAIL_TOOLS__ = [];
+        });
+        await advance(page, 30_000);
+        await status.waitFor({ state: 'hidden' });
         await ctx.close();
       }
 
