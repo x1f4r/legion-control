@@ -805,7 +805,7 @@ mod tests {
     /// Only this device's own sealed-session refusal reaches the interface as one; a peer's error
     /// that copies its details does not.
     #[test]
-    fn only_a_local_seal_refusal_keeps_its_reason() {
+    fn only_a_local_seal_refusal_keeps_its_reason() -> Result<(), Box<dyn std::error::Error>> {
         let local = legion_link::testing::local_seal_refusal("studio", "tower");
         let shown = AppError::from(local.clone());
         assert_eq!(
@@ -817,11 +817,10 @@ mod tests {
             Some(&serde_json::json!("ratcheted"))
         );
 
-        let copied: ProtoErrorBody = serde_json::from_value(serde_json::to_value(&local).unwrap())
-            .expect("an error body round-trips");
+        let copied: ProtoErrorBody = serde_json::from_value(serde_json::to_value(&local)?)?;
         assert_eq!(copied.details, local.details);
         let shown = AppError::from(copied);
-        let details = shown.details.expect("the other details stay");
+        let details = shown.details.ok_or("the other details stay")?;
         assert!(details.get("reason").is_none(), "{details}");
         assert!(details.get("cause").is_none(), "{details}");
         assert_eq!(details["relay"], serde_json::json!("tower"));
@@ -829,6 +828,7 @@ mod tests {
         let bare = ProtoErrorBody::new(ProtoErrorCode::Unsupported, "copied")
             .with_details(serde_json::json!({ "reason": "seal_required" }));
         assert_eq!(AppError::from(bare).details, None);
+        Ok(())
     }
 
     #[test]
