@@ -419,3 +419,20 @@ test('only a command error the app flags as its own is this device seal refusal'
     },
   );
 });
+
+test('a machine naming a relay that needs an update speaks for itself, never for this device', () => {
+  // What survives from a remote target that blames an uninvolved relay.
+  const blame = {
+    code: 'unsupported',
+    message: 'Remote target message.',
+    machine: 'studio',
+    details: { reason: 'relay_too_old', relay: 'nas', target: 'laptop' },
+  };
+  const plain = formatErrorForDisplay({ error: blame, technical: false });
+  assert.equal(plain.heading, 'Remote target message.');
+  assert.equal(plain.machinePrefix, 'studio: ');
+  assert.doesNotMatch(`${plain.machinePrefix}${plain.heading}`, /nas|laptop/);
+  // It may still keep the interface from blaming studio's content or this device's apps.
+  assert.equal(marksContentUnsupported(blame), false);
+  assert.equal(isNoHandler(blame), false);
+});

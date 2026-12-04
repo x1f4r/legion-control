@@ -277,17 +277,6 @@ export function formatErrorForDisplay({
       };
     }
 
-    if (reason === 'relay_too_old') {
-      const relay = error.details?.relay || rawMachine || 'This machine';
-      const target = error.details?.target || 'that machine';
-      return {
-        heading: `${relay} needs an update before it can pass files along from ${target}.`,
-        detail: null,
-        machinePrefix: '',
-        canRepair: false,
-      };
-    }
-
     if (reason === 'unknown_machine') {
       const target = error.details?.target || rawMachine || 'that machine';
       return {

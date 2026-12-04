@@ -2305,13 +2305,13 @@ export function FilesViewer({
     const techHint = technicalErrorDetail(err);
     const withMachine = err.machine ? err : { ...err, machine };
     if (err.details?.reason === 'relay_too_old') {
-      const relay = err.details?.relay || err.machine || 'This machine';
-      const target = err.details?.target || machine;
+      // The error's own words say which machine needs the update; any machine on the path can
+      // send this, so the card names nobody on its say-so.
       return renderFallbackCard(
         "Couldn't reach this file",
         plainErrorMessage(
           withMachine,
-          `${relay} needs an update before it can pass files along from ${target}.`,
+          'A machine in between needs an update before it can pass this file along.',
           { technical, deviceNoun },
         ),
         { showRetry: true, hint: techHint },
