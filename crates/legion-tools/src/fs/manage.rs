@@ -1557,6 +1557,28 @@ mod tests {
             "beach"
         );
 
+        // An empty folder made at the destination in that moment is not replaced either.
+        let empty_to = archive.join("Empty");
+        let result = move_path_with_hook(
+            &folder,
+            &empty_to,
+            false,
+            true,
+            "owner",
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || fs::create_dir(&empty_to).unwrap(),
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Exists, "{err}");
+        assert!(fs::read_dir(&empty_to).unwrap().next().is_none());
+        assert_eq!(
+            fs::read_to_string(folder.join("beach.jpg")).unwrap(),
+            "beach"
+        );
+
         // With the name still free when the rename happens, the move goes ahead.
         let free = archive.join("report-2.txt");
         move_path_with_hook(
