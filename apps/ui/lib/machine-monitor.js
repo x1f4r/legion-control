@@ -917,9 +917,30 @@ export function programCells(prog) {
   };
 }
 
+/**
+ * What a Stop acts on, taken once when the question is asked so a refresh cannot change it: the
+ * program's name and size, and only the members whose start time is known, so a process id that
+ * was reused for something else is never hit.
+ */
+export function stopSnapshot(program) {
+  const members = Array.isArray(program?.members) ? program.members : [];
+  const targets = members
+    .filter((m) => Number.isFinite(m?.pid) && typeof m.start_time === 'string' && m.start_time)
+    .map((m) => ({ pid: m.pid, start_time: m.start_time }));
+  const count = Number.isFinite(program?.count) && program.count > 0 ? program.count : targets.length;
+  return { name: program?.name || '', count, targets };
+}
+
 /** The confirm step's sentence and button for stopping one program or a group of them. */
 export function stopConfirmText(program, machine) {
   const count = Number.isFinite(program?.count) && program.count > 1 ? program.count : 1;
+  const targeted = Array.isArray(program?.targets) ? program.targets.length : count;
+  if (targeted < count) {
+    return {
+      question: `Stop ${targeted} of the ${count} ${program.name} programs on ${machine}? Anything unsaved in them is lost.`,
+      button: `Stop ${targeted}`,
+    };
+  }
   if (count > 1) {
     return {
       question: `Stop all ${count} ${program.name} programs on ${machine}? Anything unsaved in them is lost.`,

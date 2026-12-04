@@ -31,7 +31,8 @@ import {
 //   disks     - tower reports four disks, one of them almost full
 //   rejectparts - every node lists `parts` on sys.info but refuses it, as a node from before it did
 //
-// Tests can set window.__LEGION_MOCK_FAIL_TOOLS__ to a list of tool names that then fail.
+// Tests can set window.__LEGION_MOCK_FAIL_TOOLS__ to a list of tool names that then fail, and call
+// window.__LEGION_MOCK_RESPAWN__(machine, name) to replace a program's processes with new ones.
 
 const isoAgo = (sec) => new Date(Date.now() - sec * 1000).toISOString();
 
@@ -2603,6 +2604,13 @@ export function createMockLink(mode = '') {
     window.__LEGION_MOCK_IMMERSIVE_CALLS__ = immersiveCalls;
     window.__LEGION_MOCK_KEEP_SCREEN_ON_CALLS__ = keepScreenOnCalls;
     window.__LEGION_MOCK_HAPTIC_CALLS__ = hapticCalls;
+    // Tests call this to make a program's processes exit and new ones with the same name start.
+    window.__LEGION_MOCK_RESPAWN__ = (machine, name) => {
+      const group = (machines[machine]?.procs || []).find((g) => g.name === name);
+      if (!group) return false;
+      group.members = (group.members || []).map((mem) => ({ pid: mem.pid + 1000, start_time: isoAgo(2) }));
+      return true;
+    };
     window.__LEGION_MOCK_TRIGGER_WINDOW_HIDDEN__ = () => {
       if (mockImmersiveActive) {
         mockImmersiveActive = false;

@@ -35,6 +35,7 @@ import {
   protectionSentence,
   selectBusyPrograms,
   stopConfirmText,
+  stopSnapshot,
   storageDisks,
   transientParts,
 } from '../machine-monitor.js';
@@ -486,6 +487,23 @@ test('stop wording counts a group, and protected programs explain why', () => {
     question: 'Stop python3 on tower? Anything unsaved in it is lost.',
     button: 'Stop python3',
   });
+  // Only members with a known start time are stopped, and the question says so when that is fewer.
+  const snap = stopSnapshot({
+    name: 'rustc',
+    count: 70,
+    members: [
+      { pid: 10, start_time: '2026-12-04T10:00:00Z' },
+      { pid: 11 },
+      { pid: 12, start_time: '' },
+      { pid: 13, start_time: '2026-12-04T10:00:01Z' },
+    ],
+  });
+  assert.deepEqual(snap.targets.map((t) => t.pid), [10, 13]);
+  assert.deepEqual(stopConfirmText(snap, 'tower'), {
+    question: 'Stop 2 of the 70 rustc programs on tower? Anything unsaved in them is lost.',
+    button: 'Stop 2',
+  });
+  assert.deepEqual(stopSnapshot({ name: 'x', count: 1, members: [{ pid: 4 }] }).targets, []);
   assert.equal(programProtection({ protected: 'system' }), 'system');
   assert.equal(programProtection({ self: true }), 'self');
   assert.equal(programProtection({ protected: 'unknown' }), null);

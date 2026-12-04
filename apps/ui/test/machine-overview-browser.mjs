@@ -382,6 +382,23 @@ browserTest(
         await sheet.waitFor({ state: 'hidden' });
         assert.equal(await page.locator('.swipe-row', { hasText: 'Xorg' }).count(), 0, 'no swipe on a protected row');
 
+        // A refresh while the question is open does not change what Stop acts on.
+        await page.locator('button.row', { hasText: 'rustc' }).click();
+        await sheet.getByRole('button', { name: 'Stop', exact: true }).click();
+        await sheet.getByRole('button', { name: 'Stop all 12' }).waitFor();
+        await resetCalls(page);
+        assert.equal(await page.evaluate(() => window.__LEGION_MOCK_RESPAWN__('tower', 'rustc')), true);
+        await page.waitForFunction(() => (window.__LEGION_MOCK_CALLS__ || []).some((c) => c.tool === 'sys.procs'));
+        await page.waitForTimeout(100);
+        await sheet.getByRole('button', { name: 'Stop all 12' }).click();
+        await sheet.waitFor({ state: 'hidden' });
+        const respawnKill = (await page.evaluate(() => window.__LEGION_MOCK_CALLS__ || [])).find((c) => c.tool === 'sys.kill');
+        assert.deepEqual(
+          respawnKill.args.targets.map((t) => t.pid),
+          Array.from({ length: 12 }, (_, i) => 3100 + i),
+          'only the programs that were there when Stop was asked',
+        );
+
         // All programs: thirty rows, sorted by the node; the Overview's own list pauses meanwhile.
         await resetCalls(page);
         await page.locator('button.ov-all-row').click();

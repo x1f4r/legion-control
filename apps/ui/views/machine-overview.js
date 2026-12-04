@@ -42,6 +42,7 @@ import {
   protectionSentence,
   selectBusyPrograms,
   stopConfirmText,
+  stopSnapshot,
 } from '../lib/machine-monitor.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { routeHref } from '../lib/route.js';
@@ -206,6 +207,8 @@ function ProgramSheet({
 }) {
   // 'detail' | 'confirm' | 'still_running' | 'refused'
   const [step, setStep] = useState(startAt);
+  // What Stop acts on is fixed when the question is asked; a refresh only updates the figures.
+  const [asked, setAsked] = useState(() => (startAt === 'confirm' ? stopSnapshot(program) : null));
   const [sending, setSending] = useState(false);
   const [stillTargets, setStillTargets] = useState([]);
   const [refusals, setRefusals] = useState([]);
@@ -214,14 +217,18 @@ function ProgramSheet({
   if (!program) return null;
 
   const protection = program.protection || null;
-  const title = program.count > 1 ? `${program.name} × ${program.count}` : program.name;
+  const shown = asked || program;
+  const title = shown.count > 1 ? `${shown.name} × ${shown.count}` : shown.name;
   const members = Array.isArray(program.members) ? program.members : [];
   const pidList = members.map((m) => m.pid).filter((p) => Number.isFinite(p));
-  const verifiedTargets = members
-    .filter((m) => Number.isFinite(m.pid) && typeof m.start_time === 'string' && m.start_time)
-    .map((m) => ({ pid: m.pid, start_time: m.start_time }));
-  const stoppable = !protection && canKill && (verifiedTargets.length > 0 || pidList.length > 0);
-  const confirm = stopConfirmText(program, machine.name);
+  const liveTargets = stopSnapshot(program).targets;
+  const unverified = !protection && canKill && liveTargets.length === 0;
+  const stoppable = !protection && canKill && (asked ? asked.targets.length > 0 : liveTargets.length > 0);
+
+  function askToStop() {
+    setAsked(stopSnapshot(program));
+    setStep('confirm');
+  }
 
   function finishStopped() {
     if (typeof link?.haptic === 'function') {
@@ -238,8 +245,9 @@ function ProgramSheet({
   async function sendStop(targets, force) {
     setSending(true);
     setError(null);
+    if (targets.length === 0) return;
     try {
-      const args = targets.length > 0 ? { targets, force } : { pid: pidList[0], force };
+      const args = { targets, force };
       const res = capsStore
         ? (await capsStore.call('sys.kill', args, { on })).value
         : await link.call('sys.kill', args, { on });
@@ -288,20 +296,29 @@ function ProgramSheet({
     ? protectionSentence(protection, { machine: machine.name, user: program.user || null, osFamily })
     : null;
 
-  if (step === 'confirm' && stoppable) {
+  if (step === 'confirm' && stoppable && asked) {
+    const confirm = stopConfirmText(asked, machine.name);
     return html`
       <${Sheet} title=${title} onClose=${sending ? () => {} : onClose}>
         <p>${confirm.question}</p>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
-          <button type="button" class="btn" disabled=${sending} onClick=${() => setStep('detail')}>
+          <button
+            type="button"
+            class="btn"
+            disabled=${sending}
+            onClick=${() => {
+              setAsked(null);
+              setStep('detail');
+            }}
+          >
             Cancel
           </button>
           <button
             type="button"
             class="btn danger full"
             disabled=${sending}
-            onClick=${() => sendStop(verifiedTargets, false)}
+            onClick=${() => sendStop(asked.targets, false)}
           >
             ${sending ? 'Stopping…' : confirm.button}
           </button>
@@ -405,6 +422,16 @@ function ProgramSheet({
                 <button type="button" class="btn full" onClick=${onClose}>Close</button>
               </div>
             `
+          : unverified && step !== 'still_running'
+            ? html`
+                <div class="notice neutral" role="status">
+                  <strong>Legion cannot stop this program from here.</strong>
+                  <span>${machine.name} did not say when it started, so Legion cannot be sure it would stop the right one.</span>
+                </div>
+                <div class="actions">
+                  <button type="button" class="btn full" onClick=${onClose}>Close</button>
+                </div>
+              `
           : step === 'still_running'
             ? html`
                 <div class="actions">
@@ -432,7 +459,7 @@ function ProgramSheet({
                       type="button"
                       class="btn danger full"
                       disabled=${!stoppable}
-                      onClick=${() => setStep('confirm')}
+                      onClick=${askToStop}
                     >
                       Stop
                     </button>
@@ -1184,7 +1211,7 @@ export function OverviewTab({
                             prog=${prog}
                             cols=${cols}
                             leaving=${leaving.has(programKey(prog))}
-                            canSwipeStop=${!wide && canKill && !prog.protection}
+                            canSwipeStop=${!wide && canKill && !prog.protection && stopSnapshot(prog).targets.length > 0}
                             onOpen=${openProgram}
                           />
                         `,
