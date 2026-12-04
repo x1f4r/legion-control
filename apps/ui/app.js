@@ -3187,6 +3187,7 @@ function App() {
                           capsStore=${capsStore}
                           folderChanges=${folderChanges}
                           onObserveTransferJobs=${observeTransferJobs}
+                          transferStartSeq=${transferStartSeq}
                           onRegisterRefresh=${registerScreenRefresh}
                           nodeInfo=${nodeInfo}
                           tools=${tools}

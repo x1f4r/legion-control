@@ -2,7 +2,7 @@
 
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Meter, Notice, OlderMachineNote, Sheet } from './common.js';
-import { ActivityDetail, ActivityGroups, ActivityRow } from './activity.js';
+import { ActivityDetail, ActivityGroups, ActivityRow, useLiveTransferPolling } from './activity.js';
 import { MachineFilesBrowser } from './files.js';
 import { plainDenyReason } from '../lib/actions.js';
 import {
@@ -966,6 +966,7 @@ function MachineActivityTab({
   technical,
   jobId,
   onObserveTransferJobs = null,
+  transferStartSeq = 0,
   onRegisterRefresh = null,
   onRefreshFleet,
 }) {
@@ -994,9 +995,13 @@ function MachineActivityTab({
     }
   }
 
+  // `transferStartSeq` moves when this interface starts a transfer, so a job that registers after
+  // this list loaded still shows up.
   useEffect(() => {
     load();
-  }, [machine.name, machine.reachable, jobId]);
+  }, [machine.name, machine.reachable, jobId, transferStartSeq]);
+
+  useLiveTransferPolling(jobId ? null : jobs, link, load, machine.name);
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function' || jobId) return undefined;
@@ -1738,6 +1743,7 @@ export function MachineDetail({
   capsStore = null,
   folderChanges = null,
   onObserveTransferJobs = null,
+  transferStartSeq = 0,
   onRegisterRefresh = null,
   nodeInfo,
   tools,
@@ -1914,6 +1920,7 @@ export function MachineDetail({
                       technical=${technical}
                       jobId=${jobId}
                       onObserveTransferJobs=${onObserveTransferJobs}
+                      transferStartSeq=${transferStartSeq}
                       onRegisterRefresh=${onRegisterRefresh}
                       onRefreshFleet=${onRefreshFleet}
                     />
