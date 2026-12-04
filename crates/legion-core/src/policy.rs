@@ -1861,8 +1861,9 @@ const PROGRAM_LINK_HOPS: usize = 16;
 /// Keeps Legion's own program from being changed by roles without `effect:admin`, following it link
 /// by link as the system does when `authorized_keys` runs it. The directory of each path that
 /// reaches it is kept (`~/.local/bin`, and `~/opt/legion` that `~/.local/bin/legion` leads to), and
-/// so is each symbolic link on the way that stands for a directory (`~/tools/bin -> ~/dotfiles/bin`,
-/// a version manager's `current -> 1.2.3`), so none can be moved aside, replaced or planted beside.
+/// so is each link on the way ([`is_link`]) that stands for a directory (`~/tools/bin ->
+/// ~/dotfiles/bin`, a version manager's `current -> 1.2.3`, a junction on Windows), so none can be
+/// moved aside, replaced or planted beside.
 /// A link that leads nowhere for a moment, as while an update replaces the program, still names the
 /// directory it leads to. `read_link` reads where a link leads.
 fn push_program_secrets(
@@ -1891,8 +1892,7 @@ fn push_program_secrets(
                 part => walked.push(part),
             }
             if matches!(part, Component::Normal(_))
-                && std::fs::symlink_metadata(&walked)
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                && std::fs::symlink_metadata(&walked).is_ok_and(|meta| is_link(&walked, &meta))
             {
                 after_link = Some(parts.as_path());
                 break;
@@ -2530,7 +2530,28 @@ fn resolve(path: &Path) -> Result<Resolved, Unresolved> {
     }
 }
 
-/// [`resolve`] for every part but the last, which is resolved too unless it is a symbolic link.
+/// Whether `path`, looked at without following it (`meta`), leads somewhere else: a symbolic link,
+/// or on Windows any reparse point whose target can be read, such as the directory junctions Scoop,
+/// nvm-windows, Volta and fnm make for `current`. Rust reports junctions as symbolic links, but
+/// this does not rest on that.
+fn is_link(path: &Path, meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && std::fs::read_link(path).is_ok()
+        {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    meta.file_type().is_symlink()
+}
+
+/// [`resolve`] for every part but the last, which is resolved too unless it is a link
+/// ([`is_link`]).
 fn resolve_keeping_last(path: &Path) -> Result<Resolved, Unresolved> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return resolve(path);
@@ -2542,7 +2563,7 @@ fn resolve_keeping_last(path: &Path) -> Result<Resolved, Unresolved> {
     }
     let last = resolved.existing.join(name);
     match std::fs::symlink_metadata(&last) {
-        Ok(meta) if meta.file_type().is_symlink() => resolved.link = Some(name.to_owned()),
+        Ok(meta) if is_link(&last, &meta) => resolved.link = Some(name.to_owned()),
         // Resolved like the rest, so it is spelt as it is on disk.
         Ok(_) => resolved = resolve(&last)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -4439,7 +4460,6 @@ role = "home"
     }
 
     /// A policy with one role that may write anywhere, `wide`.
-    #[cfg(unix)]
     fn wide_policy() -> Policy {
         policy(
             r#"
@@ -4458,7 +4478,20 @@ role = "wide"
         std::os::unix::fs::symlink(target, at).unwrap();
     }
 
-    #[cfg(unix)]
+    /// Makes a directory junction at `at` to `target`, as `mklink /J` does.
+    #[cfg(windows)]
+    fn junction(target: &Path, at: &Path) {
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(at)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
     fn refused_write(grant: &Grant, path: &str) {
         let error = grant.check_path(path, Access::Write).unwrap_err();
         assert_eq!(error.code, ErrorCode::Denied, "{path}");
@@ -4551,6 +4584,49 @@ role = "wide"
                 .is_err()
         );
         assert!(wide.check_path("~/opt/notes.txt", Access::Write).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_on_the_way_to_the_program_is_kept_as_a_link() {
+        // Scoop, nvm-windows, Volta and fnm make `current` a directory junction to the version in
+        // use, which needs no right to make symbolic links.
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir
+            .path()
+            .join("home")
+            .join("scoop")
+            .join("apps")
+            .join("legion");
+        let version = app.join("1.2.3");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join("legion.exe"), "program").unwrap();
+        let current = app.join("current");
+        junction(&version, &current);
+        let meta = std::fs::symlink_metadata(&current).unwrap();
+        assert!(is_link(&current, &meta));
+        assert_eq!(
+            resolve_keeping_last(&current).unwrap().link,
+            Some(OsString::from("current"))
+        );
+        let paths = under(dir.path()).with_program(current.join("legion.exe"));
+        let wide = wide_policy().grant("wide", &paths);
+        for path in [
+            "~/scoop/apps/legion/current",
+            "~/scoop/apps/legion/current/git.exe",
+            "~/scoop/apps/legion/1.2.3/git.exe",
+        ] {
+            refused_write(&wide, path);
+        }
+        assert!(wide.check_tree(&app).is_err());
+        assert!(
+            wide.check_path("~/scoop/apps/legion/notes.txt", Access::Write)
+                .is_ok()
+        );
+        assert!(
+            wide.check_path("~/scoop/apps/legion/current/legion.exe", Access::Read)
+                .is_ok()
+        );
     }
 
     #[cfg(unix)]

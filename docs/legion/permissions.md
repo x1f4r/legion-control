@@ -130,7 +130,8 @@ role that does not allow `effect:admin`:
   (`/opt/homebrew/bin/legion` leading into the Cellar), the link's directory is protected as well
   as the program's, hop by hop along a chain of links, even while an update leaves a link leading
   nowhere for a moment. A linked directory on the way (`~/tools/bin -> ~/dotfiles/bin`, or a
-  version manager's `current -> 1.2.3`) is protected as a link, so it cannot be moved or replaced,
+  version manager's `current -> 1.2.3`, a directory junction on Windows) is protected as a link,
+  so it cannot be moved or replaced,
   while what is beside it stays open. When a program or link sits in the home directory itself, or
   in a directory holding it, only that file is protected. The path is the one recorded when Legion started, so the protection
   holds while an update replaces the program. Only changes are refused here: roles may still read
