@@ -11,6 +11,7 @@ import {
   joinFilePath,
   parentFilePath,
   plainCategoryLabel,
+  revealLabel,
 } from '../lib/files.js';
 import {
   readRecentDestinations,
@@ -824,6 +825,7 @@ export function ItemSheet({
   onStartSelect = null,
   onSendTo = null,
   onDownload = null,
+  onReveal = null,
   onToggleStar = null,
   onTogglePin = null,
   onRename = null,
@@ -906,6 +908,21 @@ export function ItemSheet({
                 }}
               >
                 <span class="body"><span class="title">Download to this ${deviceNoun}</span></span>
+              </button>
+            `
+          : null}
+
+        ${onReveal
+          ? html`
+              <button
+                type="button"
+                class="row"
+                onClick=${() => {
+                  onClose();
+                  onReveal(entry);
+                }}
+              >
+                <span class="body"><span class="title">${revealLabel()}</span></span>
               </button>
             `
           : null}

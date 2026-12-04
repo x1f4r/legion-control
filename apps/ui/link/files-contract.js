@@ -33,12 +33,12 @@
  * @property {number} bytes_done - Bytes transferred so far.
  * @property {number} bytes_total - Total file size in bytes.
  * @property {number | null} [rate] - Current transfer speed in bytes/second.
- * @property {{ code?: string, message: string, hint?: string, reason?: string } | string | null} [error] - Reason when failed.
+ * @property {{ code?: string, message: string, hint?: string, reason?: string, details?: object } | string | null} [error] - Reason when failed.
  * @property {string} created - ISO-8601 creation timestamp.
  * @property {string | null} [finished] - ISO-8601 completion timestamp when terminal.
  * @property {string | null} [hash] - Verified BLAKE3 hash (shown in technical mode).
  * @property {boolean} [canOpen] - Whether tapping the finished row opens the local file.
- * @property {{ code?: string, message: string, hint?: string, reason?: string } | null} [openError] - Error if opening externally failed after finishing.
+ * @property {{ code?: string, message: string, hint?: string, reason?: string, details?: object } | null} [openError] - Error if opening externally failed after finishing.
  * @property {boolean} [openExternally] - True when started by "Open in another app" into the cache.
  *
  * @typedef {Object} ContentUrlStatus
@@ -118,10 +118,3 @@ export const DEVICE_TRANSFER_STATES = Object.freeze([
 ]);
 
 export const DEVICE_TRANSFER_ACTIONS = Object.freeze(['pause', 'resume', 'cancel']);
-
-/**
- * Checks whether a link implements the native/mock device transfer queue API.
- */
-export function hasDeviceTransferQueue(link) {
-  return Boolean(link && typeof link.transfers === 'function');
-}

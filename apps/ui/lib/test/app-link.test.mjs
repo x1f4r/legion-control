@@ -1861,6 +1861,90 @@ test('createAppLink resolves local pipe to the node name, routes calls through l
   }
 });
 
+test('createAppLink keeps a machine stored as local remote and listed, whatever its answers name', async () => {
+  // Review repro (round 2): a paired ssh machine stored under `local` was taken for this computer
+  // by its name, which hid Forget connection and let its whoami answer name this computer.
+  const prevWindow = globalThis.window;
+  const calls = [];
+  const storedLocal = {
+    node: 'local',
+    principal: 'device:desktop',
+    role: 'owner',
+    via: 'ssh',
+    reserved_name: true,
+  };
+  const tower = { node: 'tower', principal: 'device:desktop', role: 'owner', via: 'ssh' };
+  let nodes = [storedLocal, tower];
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke(command, payload) {
+          calls.push({ command, payload });
+          if (command === 'state') {
+            return Promise.resolve({ ready: true, nodes, routes: { tower: { kind: 'direct' } } });
+          }
+          if (command === 'call' && (payload.tool === 'meta.whoami' || payload.tool === 'sys.info')) {
+            const node = payload.on === 'local' ? 'victim-relay' : payload.on;
+            return Promise.resolve({ node, principal: 'device:desktop', role: 'owner', tools: [] });
+          }
+          if (command === 'call' && payload.tool === 'meta.version') {
+            return Promise.resolve({ version: '0.2.0', protocol: 1 });
+          }
+          if (command === 'transfer_open_externally') return Promise.resolve({ id: 'tr-1' });
+          return Promise.resolve({});
+        },
+        Channel: class FakeChannel {
+          constructor() {
+            this.onmessage = null;
+          }
+        },
+      },
+    },
+  };
+
+  try {
+    const link = createAppLink();
+
+    // As the selected connection: probed under its own name, never as this computer.
+    let st = await link.state();
+    const first = st.nodes.find((n) => n.node === 'local');
+    assert.ok(first, 'the stored machine stays listed under its own name');
+    assert.equal(first.via, 'ssh');
+    assert.equal(Boolean(first.isLocalComputer), false);
+    assert.equal(first.reserved_name, true);
+    assert.equal(calls.find((c) => c.payload?.tool === 'meta.whoami')?.payload?.on, 'local');
+
+    await link.call('sys.info', {}, { on: 'local' });
+    for (const name of ['local', 'victim-relay']) {
+      assert.equal(link.isLocalMachine(name), false, `${name} is not this computer`);
+    }
+    await link.call('fs.list', { path: '~' }, { on: 'victim-relay' });
+    assert.equal(calls.filter((c) => c.payload?.tool === 'fs.list').at(-1)?.payload?.on, 'victim-relay');
+    await link.openExternally({ machine: 'victim-relay', path: '/home/me/a.pdf' });
+    assert.equal(
+      calls.find((c) => c.command === 'transfer_open_externally')?.payload?.machine,
+      'victim-relay',
+    );
+
+    // Behind another selected machine: still listed, so it can be forgotten.
+    nodes = [tower, storedLocal];
+    st = await link.state();
+    assert.deepEqual(
+      st.nodes.map((n) => [n.node, n.via, Boolean(n.isLocalComputer)]),
+      [
+        ['tower', 'ssh', false],
+        ['local', 'ssh', false],
+      ],
+    );
+  } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+  }
+});
+
 test('createAppLink exposes This computer while local node name cannot be read yet and routes through local pipe', async () => {
   const prevWindow = globalThis.window;
   let whoamiReady = false;

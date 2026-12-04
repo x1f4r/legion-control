@@ -332,6 +332,19 @@ reader. On SSH connections:
 - **Misbehaving-remote bounds**: active remote reads enforce a 30-second per-window progress
   timeout (armed only while waiting on a live channel, never while parked) and a cap of 32
   consecutive `{"busy": true}` lines.
+- **Suspend and resume**: a phone app is frozen in the background while the clock runs on, so a
+  `get` waiting for its reply at that moment finds its deadline long past when the app comes back,
+  possibly with the reply already in the socket. A deadline that fires 2 seconds or more after it
+  was due therefore grants the `get` another 2 seconds; if it still has no answer, the link sets
+  its sessions aside and asks once more, once, on a fresh connection, which is safe because a
+  `get` changes nothing. Only the device's own clock can start that retry, never anything in an
+  error a peer sent, and calls and uploads are never sent again. A deadline reached while the app
+  ran fails as before, without a retry; so does one that fires less than 2 seconds late, as after a
+  10 to 12 second freeze. A busy machine that stalls for 2 seconds or more can cost one grace and
+  one extra `get`. `Link::note_resumed`, which the app calls as it returns from the background,
+  sets pooled sessions aside without any I/O, including one still being opened at that moment, so
+  later requests open fresh connections; the old ones close once their running reads finish.
+  Nothing runs while the app is suspended.
 
 It follows the routing rules calls follow: it names its machine and never goes somewhere else.
 
@@ -487,6 +500,13 @@ The interface's content security policy grows by exactly what this needs: `img-s
   scoped solely to `cache/open-externally/`). Executables, installers, scripts, shortcuts, disk
   images and macro documents are never opened directly by Legion; finished rows offer "Show in
   folder" instead, and tapping their completion notification on Android opens Downloads.
+  A file on this computer (the desktop app's own machine) opens where it is instead: nothing is
+  copied, queued or added to Activity, so edits made in the other app land in the real file. The
+  file's own node checks the path first, links are followed, and the same type list applies to
+  the file the path really names, judged on its name exactly as it is on disk (a name with a `:`,
+  a control or direction character, or a trailing dot or space is not opened). When no app handles the type the viewer says so and offers
+  "Show in folder" (Finder, Explorer, or the file manager on Linux, with the file selected), and
+  such a file is never offered for download. Files on other machines open from a copy as above.
 - **Add from this device** (app): picks files exclusively via the native system file picker
   (`ACTION_OPEN_DOCUMENT` with persistable read URI grants released on completion/failure/cancel on
   Android; native file dialog on desktop) and issues session-only opaque upload handles so the web

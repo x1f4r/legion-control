@@ -507,6 +507,7 @@ jobs:
             --no-defaults \
             --forbid LEGION_APP_READY_FILE \
             --forbid LEGION_APP_MEDIA_CHECK_FILE \
+            --forbid LEGION_APP_OPEN_CHECK \
             --forbid LEGION_APP_TEST_QUIT_CONFIRM \
             --forbid LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS \
             --forbid LEGION_CONTENT_LOG \
@@ -598,6 +599,98 @@ jobs:
           APP_PID=""
           cat "$RUNNER_TEMP/legion-linux.log" || true
           [ "$FOUND" -eq 1 ] && [ "$MEDIA_OK" -eq 1 ]
+      - name: Open a file on this computer in place from the Linux debug app under Xvfb
+        run: |
+          set -euo pipefail
+          MEDIA_WORK="$RUNNER_TEMP/linux-media"
+          OPEN_WORK="$RUNNER_TEMP/linux-open"
+          rm -rf "$OPEN_WORK"
+          mkdir -p "$OPEN_WORK/fake" "$OPEN_WORK/files" "$OPEN_WORK/appdir/usr/bin" \
+            "$OPEN_WORK/appdir/usr/lib" "$OPEN_WORK/appdir/usr/share"
+          TARGET="$OPEN_WORK/files/Notes, draft 1.txt"
+          printf 'hello\n' > "$TARGET"
+          # The fake launcher records what it was asked to open and the environment it got, then
+          # exits with the code in exit-code. The fake xdg-mime knows the type but no app for it.
+          cat > "$OPEN_WORK/fake/xdg-open" <<EOF
+          #!/bin/sh
+          printf '%s\n' "\$@" > '$OPEN_WORK/argv'
+          env > '$OPEN_WORK/env'
+          exit "\$(cat '$OPEN_WORK/exit-code')"
+          EOF
+          cat > "$OPEN_WORK/fake/xdg-mime" <<'EOF'
+          #!/bin/sh
+          case "$1 $2" in
+            "query filetype") echo text/plain ;;
+            "query default") ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 755 "$OPEN_WORK/fake/xdg-open" "$OPEN_WORK/fake/xdg-mime"
+
+          APP_PID=""
+          stop_app() {
+            if [ -n "$APP_PID" ]; then
+              kill -TERM -- "-$APP_PID" 2>/dev/null || kill "$APP_PID" 2>/dev/null || true
+              sleep 1
+              kill -KILL -- "-$APP_PID" 2>/dev/null || kill -9 "$APP_PID" 2>/dev/null || true
+              wait "$APP_PID" 2>/dev/null || true
+              APP_PID=""
+            fi
+          }
+          trap stop_app EXIT
+          # Runs the debug app with the variables an AppImage sets, so the launcher's environment
+          # shows whether they leak.
+          run_open_check() {
+            rm -f "$OPEN_WORK/result.json" "$OPEN_WORK/argv" "$OPEN_WORK/env"
+            APPDIR="$OPEN_WORK/appdir" \
+            LD_LIBRARY_PATH="$OPEN_WORK/appdir/usr/lib" \
+            XDG_DATA_DIRS="$OPEN_WORK/appdir/usr/share:/usr/local/share:/usr/share" \
+            PATH="$OPEN_WORK/appdir/usr/bin:$OPEN_WORK/fake:$MEDIA_WORK/bin:$PATH" \
+            LEGION_HOME="$MEDIA_WORK/node" \
+            LEGION_APP_OPEN_CHECK="$TARGET" \
+            LEGION_APP_OPEN_CHECK_FILE="$OPEN_WORK/result.json" \
+            WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+            WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+            setsid dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
+              apps/legion-app/src-tauri/target/debug/legion-app \
+              >"$OPEN_WORK/app.log" 2>&1 &
+            APP_PID=$!
+            for i in $(seq 1 60); do
+              if [ -f "$OPEN_WORK/result.json" ]; then
+                echo "Open check finished after ${i}s"
+                break
+              fi
+              sleep 1
+            done
+            stop_app
+            cat "$OPEN_WORK/app.log" || true
+            cat "$OPEN_WORK/result.json"
+          }
+
+          # 1) The launcher succeeds: the file opens where it is, with no copy, and the launcher
+          # gets the original path and none of the AppImage variables.
+          echo 0 > "$OPEN_WORK/exit-code"
+          run_open_check
+          node -e '
+          const fs = require("node:fs");
+          const [work, target] = process.argv.slice(1);
+          const r = JSON.parse(fs.readFileSync(`${work}/result.json`, "utf8"));
+          if (!r.ok || r.result?.inPlace !== true || r.cacheFiles !== 0) throw new Error(`not opened in place: ${JSON.stringify(r)}`);
+          const argv = fs.readFileSync(`${work}/argv`, "utf8");
+          if (argv !== `${target}\n`) throw new Error(`launcher got ${JSON.stringify(argv)}`);
+          const env = fs.readFileSync(`${work}/env`, "utf8").split("\n");
+          const leaked = env.filter((line) => line.includes(`${work}/appdir`) || /^(APPDIR|APPIMAGE|LD_LIBRARY_PATH|LD_PRELOAD|LEGION_APP_OPEN_CHECK\w*)=/.test(line));
+          if (leaked.length) throw new Error(`launcher inherited ${JSON.stringify(leaked)}`);
+          ' "$OPEN_WORK" "$TARGET"
+
+          # 2) The launcher fails and no app handles the type: the error says so.
+          echo 4 > "$OPEN_WORK/exit-code"
+          run_open_check
+          node -e '
+          const fs = require("node:fs");
+          const r = JSON.parse(fs.readFileSync(`${process.argv[1]}/result.json`, "utf8"));
+          if (r.ok || r.error?.details?.reason !== "no_handler" || r.cacheFiles !== 0) throw new Error(`expected no_handler: ${JSON.stringify(r)}`);
+          ' "$OPEN_WORK"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: legion-linux-bundles
@@ -1257,6 +1350,7 @@ jobs:
             --no-defaults \
             --forbid LEGION_APP_READY_FILE \
             --forbid LEGION_APP_MEDIA_CHECK_FILE \
+            --forbid LEGION_APP_OPEN_CHECK \
             --forbid LEGION_APP_TEST_QUIT_CONFIRM \
             --forbid LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS \
             --forbid LEGION_CONTENT_LOG \
@@ -1814,6 +1908,7 @@ jobs:
           node scripts/check-binary-paths.mjs $exe.FullName --no-defaults `
             --forbid LEGION_APP_READY_FILE `
             --forbid LEGION_APP_MEDIA_CHECK_FILE `
+            --forbid LEGION_APP_OPEN_CHECK `
             --forbid LEGION_APP_TEST_QUIT_CONFIRM `
             --forbid LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS `
             --forbid LEGION_CONTENT_LOG `

@@ -592,10 +592,9 @@ async fn act(
                     name,
                 )
                 .await;
-                return Err(ErrorBody {
-                    message: format!("{} {after}", error.message),
-                    ..error
-                });
+                let mut error = error;
+                error.message = format!("{} {after}", error.message);
+                return Err(error);
             }
         },
     };

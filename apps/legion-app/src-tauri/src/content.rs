@@ -928,14 +928,6 @@ impl AppContentServer {
             .collect()
     }
 
-    /// Clears all recorded request diagnostics.
-    pub fn clear_request_log(&self) {
-        self.request_log
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-
     /// Returns the observed HTTP status, content type, mid-stream failure flag, and ticket
     /// liveness for `raw_url` without exposing any secret ticket identifier.
     pub fn content_status_for_url(&self, raw_url: &str) -> ContentUrlStatus {
@@ -2865,6 +2857,7 @@ mod tests {
                 principal: "phone".to_owned(),
                 holder: self.holder.clone(),
                 learned_identity: None,
+                local_pipe: false,
             })
         }
         fn is_pairing_holder_live(&self, holder: &str) -> bool {
@@ -4324,6 +4317,7 @@ mod tests {
                     principal: "device:phone".to_owned(),
                     holder,
                     learned_identity,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _holder: &str) -> bool {
@@ -5859,6 +5853,7 @@ mod tests {
                     principal: "device:phone".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _holder: &str) -> bool {
@@ -6341,6 +6336,7 @@ mod tests {
                     principal: "phone".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _holder: &str) -> bool {
@@ -6733,6 +6729,7 @@ mod tests {
                     principal: "device:phone".to_owned(),
                     holder: st.studio_holder,
                     learned_identity: st.studio_learned,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, holder: &str) -> bool {
@@ -7354,6 +7351,7 @@ mod tests {
                         principal: "device:phone".to_owned(),
                         holder: format!("pairing:{}:1", entry.node),
                         learned_identity,
+                        local_pipe: false,
                     });
                 }
                 Ok(ContentTarget {
@@ -7363,6 +7361,7 @@ mod tests {
                     principal: "device:phone".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, holder: &str) -> bool {
@@ -8465,6 +8464,7 @@ mod tests {
                         principal: "local".to_owned(),
                         holder: "pairing:local:1".to_owned(),
                         learned_identity: None,
+                        local_pipe: true,
                     });
                 }
                 Ok(ContentTarget {
@@ -8474,6 +8474,7 @@ mod tests {
                     principal: "device:desktop".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, holder: &str) -> bool {

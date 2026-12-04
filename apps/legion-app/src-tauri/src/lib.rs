@@ -2,6 +2,8 @@
 
 pub mod audio;
 pub mod backend;
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+pub mod child_env;
 pub mod commands;
 pub mod content;
 pub mod keep_screen_on;
@@ -635,6 +637,14 @@ pub fn run() {
         app.manage(store);
         app.manage(SharedBackend(backend));
         app.manage(SharedContentServer(content_server));
+        #[cfg(all(debug_assertions, not(any(target_os = "android", target_os = "ios"))))]
+        commands::start_open_check(
+            Arc::clone(&transfers),
+            app.state::<SharedDesktopTransferPlatform>()
+                .0
+                .open_externally_cache_dir()
+                .to_path_buf(),
+        );
         app.manage(SharedTransfers(transfers));
         app.manage(audio::SharedAudio(audio));
         app.manage(SharedUpdater(updater));
@@ -775,6 +785,7 @@ pub fn run() {
         commands::debug_set_window_fullscreen,
         commands::audio_debug_trace,
         commands::transfer_upload_test_files,
+        commands::reveal_local_file,
     ));
 
     #[cfg(all(
@@ -787,13 +798,14 @@ pub fn run() {
         commands::media_check_report,
         commands::debug_set_window_fullscreen,
         commands::audio_debug_trace,
+        commands::reveal_local_file,
     ));
 
     #[cfg(all(
         not(any(target_os = "android", target_os = "ios")),
         not(debug_assertions)
     ))]
-    let builder = builder.invoke_handler(legion_invoke_handler!());
+    let builder = builder.invoke_handler(legion_invoke_handler!(commands::reveal_local_file));
 
     #[allow(clippy::expect_used)]
     // Fatal startup failure before any UI can render; Tauri applications terminate here.
@@ -886,6 +898,9 @@ pub fn run() {
             ..
         } => {
             mobile_suspended.store(false, Ordering::Release);
+            if let Some(backend) = app_handle.try_state::<SharedBackend>() {
+                backend.0.note_resumed();
+            }
             if let Some(content) = app_handle.try_state::<SharedContentServer>() {
                 content.0.on_app_resumed();
             }
@@ -903,6 +918,9 @@ pub fn run() {
             // (`sceneDidBecomeActive`) without entering background, `WindowEvent::Resumed` does
             // not fire; still recover the listener and resume background-paused transfers.
             if mobile_suspended.swap(false, Ordering::AcqRel) {
+                if let Some(backend) = app_handle.try_state::<SharedBackend>() {
+                    backend.0.note_resumed();
+                }
                 if let Some(content) = app_handle.try_state::<SharedContentServer>() {
                     content.0.on_app_resumed();
                 }

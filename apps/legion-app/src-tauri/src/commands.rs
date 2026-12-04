@@ -22,6 +22,8 @@ use crate::backend::{
     RepairResult, UnpairResult,
 };
 use crate::content::{ContentUrlResult, ContentUrlStatus, SharedContentServer};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::transfers::RevealResult;
 #[cfg(all(debug_assertions, feature = "test-upload-paths"))]
 use crate::transfers::UploadFileInput;
 use crate::transfers::{
@@ -45,6 +47,16 @@ pub const READY_FILE_ENV: &str = "LEGION_APP_READY_FILE";
 /// Compiled ONLY in debug builds so release binaries ship with zero test hooks.
 #[cfg(debug_assertions)]
 pub const MEDIA_CHECK_FILE_ENV: &str = "LEGION_APP_MEDIA_CHECK_FILE";
+
+/// Optional environment variable naming a file on this computer that the CI open-in-place check
+/// opens once the local node answers. Compiled ONLY in debug desktop builds.
+#[cfg(all(debug_assertions, not(any(target_os = "android", target_os = "ios"))))]
+pub const OPEN_CHECK_ENV: &str = "LEGION_APP_OPEN_CHECK";
+
+/// Optional environment variable naming the file the CI open-in-place check writes its JSON
+/// result to. Compiled ONLY in debug desktop builds.
+#[cfg(all(debug_assertions, not(any(target_os = "android", target_os = "ios"))))]
+pub const OPEN_CHECK_FILE_ENV: &str = "LEGION_APP_OPEN_CHECK_FILE";
 
 /// Log line emitted when the opt-in CI content-media smoke check decodes both image and video.
 #[cfg(debug_assertions)]
@@ -621,8 +633,9 @@ pub async fn repair_store(
     Ok(result)
 }
 
-/// Closes cached sessions on mobile platforms after resuming from background or sleep so the next
-/// refresh opens fresh sockets instead of stalling on half-open TCP connections, and probes the
+/// Sets cached sessions aside on mobile platforms after resuming from background or sleep so the
+/// next refresh opens fresh sockets instead of stalling on half-open TCP connections, closing the
+/// idle ones at once and the rest once the calls and reads they carry finish, and probes the
 /// loopback content listener in case the OS reclaimed it while backgrounded.
 #[tauri::command]
 pub async fn invalidate_sessions(
@@ -634,7 +647,7 @@ pub async fn invalidate_sessions(
     {
         let _resume_guard = updater.0.track_external_operation();
         content.0.on_app_resumed();
-        backend.0.invalidate_sessions().await
+        backend.0.retire_sessions().await
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -841,8 +854,9 @@ pub async fn transfer_upload_test_files(
         .await
 }
 
-/// Opens `machine:path` in another app: opens an unchanged cached copy immediately when present,
-/// or enqueues a resumable cache download that launches the system chooser once verified.
+/// Opens `machine:path` in another app. A file on this computer opens where it is; a file on
+/// another machine opens from an unchanged cached copy immediately when present, or from a
+/// resumable cache download that launches the system chooser once verified.
 #[tauri::command]
 pub async fn transfer_open_externally(
     transfers: State<'_, SharedTransfers>,
@@ -897,6 +911,19 @@ pub async fn show_transfer_in_folder(
 ) -> Result<OpenTransferResult, AppError> {
     validate_label_size("Transfer id", &id)?;
     transfers.0.show_transfer_in_folder(&id).await
+}
+
+/// Shows a file or folder on this computer in the file manager with the item selected. Only the
+/// local machine qualifies; files on other machines have no folder here. Desktop only.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+pub async fn reveal_local_file(
+    transfers: State<'_, SharedTransfers>,
+    machine: String,
+    path: String,
+) -> Result<RevealResult, AppError> {
+    validate_label_size("Machine name", &machine)?;
+    transfers.0.reveal_local(machine, path).await
 }
 
 /// Subscribes `on_event` to throttled live snapshots of the transfer queue and returns the
@@ -1213,6 +1240,82 @@ pub fn media_check_report(app: tauri::AppHandle, report: MediaCheckReport) -> Re
     }
 
     Ok(())
+}
+
+/// Starts the opt-in CI open-in-place check when [`OPEN_CHECK_ENV`] and [`OPEN_CHECK_FILE_ENV`]
+/// are both set: once the local node answers, opens that path on this computer the way the viewer
+/// does and writes `{ ok, result | error, cacheFiles }` to the result file, where `cacheFiles`
+/// counts the files in the open-externally cache. Compiled ONLY in debug desktop builds.
+#[cfg(all(debug_assertions, not(any(target_os = "android", target_os = "ios"))))]
+pub fn start_open_check(
+    transfers: Arc<crate::transfers::TransferManager>,
+    cache_dir: std::path::PathBuf,
+) {
+    let read = |key: &str| std::env::var_os(key).filter(|value| !value.is_empty());
+    let (Some(path), Some(out)) = (read(OPEN_CHECK_ENV), read(OPEN_CHECK_FILE_ENV)) else {
+        return;
+    };
+    let path = path.to_string_lossy().into_owned();
+    let out = std::path::PathBuf::from(out);
+    tauri::async_runtime::spawn(async move {
+        let mut outcome = Err(AppError::new(
+            ErrorCode::Timeout,
+            "The local node never answered.",
+        ));
+        for _ in 0..60 {
+            outcome = transfers
+                .open_externally("local".to_owned(), path.clone(), None, None, None)
+                .await;
+            match &outcome {
+                Err(err)
+                    if matches!(
+                        err.code,
+                        ErrorCode::Unreachable | ErrorCode::Timeout | ErrorCode::Busy
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                _ => break,
+            }
+        }
+        let cache_files = count_files(&cache_dir);
+        let report = match &outcome {
+            Ok(result) => {
+                serde_json::json!({ "ok": true, "result": result, "cacheFiles": cache_files })
+            }
+            Err(error) => {
+                serde_json::json!({ "ok": false, "error": error, "cacheFiles": cache_files })
+            }
+        };
+        let tmp_path = out.with_extension("tmp");
+        let written =
+            fs::write(&tmp_path, format!("{report}\n")).and_then(|()| fs::rename(&tmp_path, &out));
+        println!(
+            "legion-app: open check {} ({report}){}",
+            if outcome.is_ok() { "ok" } else { "failed" },
+            written
+                .err()
+                .map(|err| format!("; could not write the result: {err}"))
+                .unwrap_or_default()
+        );
+        let _ = std::io::stdout().flush();
+    });
+}
+
+/// Counts the regular files under `dir`, following no links; a missing directory counts as empty.
+#[cfg(all(debug_assertions, not(any(target_os = "android", target_os = "ios"))))]
+fn count_files(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => count_files(&entry.path()),
+            Ok(kind) if kind.is_file() => 1,
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Signals that the web interface has mounted and painted its initial view.

@@ -2,6 +2,7 @@
 // download/upload queue rows with progress, pause/resume/cancel, and tap-to-open finished downloads.
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { Icon } from '../icons.js';
 import { Notice, ProgressBar, SwipeRow } from './common.js';
 import { FileName, FileNameList } from './file-name.js';
 import { SplitView } from './split-view.js';
@@ -20,6 +21,7 @@ import {
   transferProgressPct,
 } from '../lib/activity.js';
 import { callWithTimeout, DETAIL_TIMEOUT_MS } from '../lib/fleet.js';
+import { revealLabel } from '../lib/files.js';
 import { formatBytes } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { routeHref } from '../lib/route.js';
@@ -393,7 +395,32 @@ export function ActivityRow({
   return rowEl;
 }
 
-export function DeviceTransferRow({
+export function DeviceTransferRow({ onShowInFolder = null, ...props }) {
+  const { transfer } = props;
+  const row = html`<${DeviceTransferRowContent} ...${props} />`;
+  // A finished download can be shown in its folder (desktop app): a button at the end of the
+  // row, with the same swipe the other rows use as a shortcut.
+  if (
+    transfer.state === 'done' &&
+    transfer.direction === 'download' &&
+    transfer.canShowInFolder &&
+    onShowInFolder
+  ) {
+    const label = revealLabel();
+    const reveal = () => onShowInFolder(transfer);
+    return html`
+      <${SwipeRow} actions=${[{ label, tone: 'neutral', onAction: reveal }]}>
+        ${row}
+        <button type="button" class="btn icon transfer-reveal" aria-label=${label} title=${label} onClick=${reveal}>
+          <${Icon} name="files" />
+        </button>
+      <//>
+    `;
+  }
+  return row;
+}
+
+function DeviceTransferRowContent({
   transfer,
   deviceNoun = 'phone',
   technical = false,
@@ -502,6 +529,7 @@ export function ActivityGroups({
   onStopJob,
   onControlTransfer,
   onOpenTransfer,
+  onShowTransferInFolder = null,
   emptyText = 'Nothing has run yet. Things you start here or on a machine appear in this list.',
 }) {
   const combined = useMemo(() => {
@@ -570,6 +598,7 @@ export function ActivityGroups({
                       afterTitle=${nextTitle}
                       onControl=${onControlTransfer}
                       onOpen=${onOpenTransfer}
+                      onShowInFolder=${onShowTransferInFolder}
                     />
                   `;
                 }
@@ -611,6 +640,7 @@ export function ActivityView({
   transferStartSeq = 0,
   onRegisterRefresh = null,
   onOpenTransfer,
+  onShowTransferInFolder = null,
   onRefreshFleet,
 }) {
   const [jobsByMachine, setJobsByMachine] = useState(null);
@@ -786,6 +816,7 @@ export function ActivityView({
         onStopJob=${handleStopJob}
         onControlTransfer=${handleControlTransfer}
         onOpenTransfer=${onOpenTransfer}
+        onShowTransferInFolder=${onShowTransferInFolder}
       />
     </section>
   `;

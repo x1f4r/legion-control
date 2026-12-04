@@ -158,26 +158,6 @@ impl ResolvedCommand {
     pub fn program_display(&self) -> String {
         self.program.to_string_lossy().into_owned()
     }
-
-    /// Build a [`std::process::Command`] pre-populated with this program, arguments, and env removals.
-    pub fn to_std_command(&self) -> std::process::Command {
-        let mut cmd = std::process::Command::new(&self.program);
-        cmd.args(&self.args);
-        for key in &self.env_remove {
-            cmd.env_remove(key);
-        }
-        cmd
-    }
-
-    /// Build a [`tokio::process::Command`] pre-populated with this program, arguments, and env removals.
-    pub fn to_tokio_command(&self) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new(&self.program);
-        cmd.args(&self.args);
-        for key in &self.env_remove {
-            cmd.env_remove(key);
-        }
-        cmd
-    }
 }
 
 /// Lower a [`CommandSpec`] into a concrete [`ResolvedCommand`] for the current platform.
@@ -212,20 +192,6 @@ where
             .into_iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
     );
-}
-
-/// Set `LC_ALL=C` and `LANG=C` directly on a [`std::process::Command`].
-pub fn apply_c_locale_std(command: &mut std::process::Command) {
-    for (key, value) in C_LOCALE_ENV {
-        command.env(key, value);
-    }
-}
-
-/// Set `LC_ALL=C` and `LANG=C` directly on a [`tokio::process::Command`].
-pub fn apply_c_locale_tokio(command: &mut tokio::process::Command) {
-    for (key, value) in C_LOCALE_ENV {
-        command.env(key, value);
-    }
 }
 
 #[cfg(any(unix, windows))]

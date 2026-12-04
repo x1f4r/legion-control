@@ -5,6 +5,7 @@ import {
   LOCAL_PIPE_CONNECTION,
   PENDING_LOCAL_MACHINE_NAME,
 } from '../lib/local-machine.js';
+import { isLocal, markLocal, marksContentUnsupported } from '../lib/errors.js';
 import { isFanOut } from '../lib/result.js';
 
 const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
@@ -39,15 +40,22 @@ function invoke(command, payload) {
   return core.invoke(command, payload);
 }
 
+/**
+ * A native command's error as the interface uses it. The app flags an error its own router wrote
+ * with `local: true`; that becomes this device's mark (see `markLocal`), which no machine's answer
+ * can carry, and the flag itself is not kept. An error read here once already keeps its mark when
+ * it is read again, as `state()` does with a failed call.
+ */
 function normalizeError(err) {
   if (err && typeof err === 'object' && typeof err.message === 'string') {
-    return {
+    const out = {
       code: err.code || 'failed',
       message: err.message,
       hint: err.hint || null,
       machine: err.machine || null,
       details: err.details || null,
     };
+    return err.local === true || isLocal(err) ? markLocal(out) : out;
   }
   return {
     code: 'failed',
@@ -371,7 +379,13 @@ export function createAppLink() {
   }
 
   function normalizeTransferItem(item) {
-    if (!hasLocalPipe || !item || typeof item !== 'object') return item;
+    if (!item || typeof item !== 'object') return item;
+    // The app flags a transfer's error as its own the same way as a command's (`local: true`).
+    for (const key of ['error', 'openError']) {
+      const err = item[key];
+      if (err && typeof err === 'object' && err.local === true) markLocal(err);
+    }
+    if (!hasLocalPipe) return item;
     if (item.machine === LOCAL_PIPE_CONNECTION) {
       return { ...item, machine: localDisplayName() };
     }
@@ -433,9 +447,9 @@ export function createAppLink() {
 
   function normalizeBackendState(raw) {
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.nodes)) return raw;
-    const rawHasLocal = raw.nodes.some(
-      (n) => n && (n.via === LOCAL_PIPE_CONNECTION || n.node === LOCAL_PIPE_CONNECTION),
-    );
+    // Only the backend's own local pipe entry is this computer. A machine stored under the name
+    // `local` is listed with its real connection (`ssh`) and stays a remote machine.
+    const rawHasLocal = raw.nodes.some((n) => n && n.via === LOCAL_PIPE_CONNECTION);
     if (rawHasLocal) hasLocalPipe = true;
     if (!hasLocalPipe) return raw;
 
@@ -468,8 +482,7 @@ export function createAppLink() {
 
     for (const entry of raw.nodes) {
       if (!entry || typeof entry !== 'object') continue;
-      const isLocalEntry =
-        entry.via === LOCAL_PIPE_CONNECTION || entry.node === LOCAL_PIPE_CONNECTION;
+      const isLocalEntry = entry.via === LOCAL_PIPE_CONNECTION;
       const nodeName = isLocalEntry ? display : entry.node;
       if (!nodeName) continue;
       const normalizedEntry = isLocalEntry
@@ -1316,6 +1329,12 @@ export function createAppLink() {
     }
   }
 
+  // The pipe's own entry before it took this computer's name. A machine stored under the name
+  // `local` is listed with its real connection and stays in the list, so it can be forgotten.
+  function isRawLocalPipeEntry(n) {
+    return n?.node === LOCAL_PIPE_CONNECTION && n?.via === LOCAL_PIPE_CONNECTION;
+  }
+
   async function state() {
     try {
       const base = await rawState();
@@ -1324,11 +1343,7 @@ export function createAppLink() {
         return base;
       }
 
-      if (
-        base.nodes.some(
-          (n) => n && (n.via === LOCAL_PIPE_CONNECTION || n.node === LOCAL_PIPE_CONNECTION),
-        )
-      ) {
+      if (base.nodes.some((n) => n && n.via === LOCAL_PIPE_CONNECTION)) {
         hasLocalPipe = true;
       }
 
@@ -1336,8 +1351,7 @@ export function createAppLink() {
 
       const primary = base.nodes[0];
       const rawTargetNode = primary.node;
-      const primaryIsLocalPipe =
-        primary.via === LOCAL_PIPE_CONNECTION || rawTargetNode === LOCAL_PIPE_CONNECTION;
+      const primaryIsLocalPipe = primary.via === LOCAL_PIPE_CONNECTION;
       const probeTarget = primaryIsLocalPipe ? LOCAL_PIPE_CONNECTION : rawTargetNode;
       selectedNode = machineKey(primaryIsLocalPipe ? localDisplayName() : rawTargetNode);
 
@@ -1414,7 +1428,7 @@ export function createAppLink() {
               (n) =>
                 n.node !== resolvedNodeName &&
                 n.node !== rawTargetNode &&
-                n.node !== LOCAL_PIPE_CONNECTION,
+                !isRawLocalPipeEntry(n),
             ),
           ],
         };
@@ -1464,7 +1478,7 @@ export function createAppLink() {
           (n) =>
             n.node !== resolvedNodeName &&
             n.node !== rawTargetNode &&
-            n.node !== LOCAL_PIPE_CONNECTION,
+            !isRawLocalPipeEntry(n),
         );
         return {
           ...normalizedBase,
@@ -1835,16 +1849,10 @@ export function createAppLink() {
       return result;
     } catch (err) {
       const normalized = formatError(err);
-      if (
-        normalized.code === 'unsupported' &&
-        normalized.details?.reason !== 'too_large_for_inline' &&
-        normalized.details?.reason !== 'relay_too_old'
-      ) {
-        const target = machineKey(displayMachineFor(machine)) || machineKey(normalized.machine);
-        markContentUnsupported(target);
-        if (normalized.machine && machineKey(normalized.machine) !== target) {
-          markContentUnsupported(normalized.machine);
-        }
+      if (marksContentUnsupported(normalized)) {
+        // Only the machine asked: an error can name another machine (a relay, or whatever a
+        // relay claims), and that says nothing about what this machine serves.
+        markContentUnsupported(displayMachineFor(machine) || selectedNode);
       }
       throw normalized;
     }
@@ -1920,6 +1928,20 @@ export function createAppLink() {
     }
   }
 
+  // Shows a file or folder on this computer in the file manager with the item selected. Desktop
+  // only: files on other machines have no folder here.
+  async function revealLocalFile(req = {}) {
+    const { machine, path } = req || {};
+    try {
+      return await invoke('reveal_local_file', {
+        machine: wireTargetFor(machine) || '',
+        path: path || '',
+      });
+    } catch (err) {
+      throw formatError(err);
+    }
+  }
+
   async function transfers() {
     try {
       const list = await invoke('transfers');
@@ -1931,7 +1953,7 @@ export function createAppLink() {
 
   async function transferControl(id, action) {
     try {
-      return await invoke('transfer_control', { id, action });
+      return normalizeTransferItem(await invoke('transfer_control', { id, action }));
     } catch (err) {
       throw formatError(err);
     }
@@ -2334,6 +2356,7 @@ export function createAppLink() {
     supportsContentFor,
     onContentSupportChange,
     getLocalMachineName: () => localPipeNode,
+    isLocalMachine: (name) => isLocalTargetName(name),
     setLocalMachineName: (name) => noteLocalNodeName(name),
     state,
     tools,
@@ -2627,6 +2650,9 @@ export function createAppLink() {
     link.pickUploads = pickUploads;
     link.upload = upload;
     link.openExternally = openExternally;
+  }
+  if (!iosPlatform && !androidPlatform) {
+    link.revealLocalFile = revealLocalFile;
   }
 
   return link;

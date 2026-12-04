@@ -16,12 +16,14 @@ pub mod fs_kind;
 pub mod hardware;
 pub mod lock;
 pub mod mem_limit;
+pub mod net_addr;
 pub mod open_regular;
 pub mod pipe;
 pub mod procid;
 pub mod run;
 pub mod sandbox;
 pub mod shell;
+pub mod shell_open;
 pub mod user;
 pub mod webview2;
 #[cfg(windows)]

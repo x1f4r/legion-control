@@ -13,6 +13,9 @@ default = []
 ssh = ["dep:russh", "dep:getrandom", "tokio/net"]
 # Desktop-only child-process pipe (`legion rpc` over stdio).
 local = ["tokio/process"]
+# In-process fakes for tests in this crate and its embedders: relays that open sealed tunnels to an
+# in-process SSH target (`legion_link::testing`). Never enabled in a shipped build.
+testing = ["ssh"]
 # Optional JSON Schema derives for shared wire/command enums used by legion-net.
 schemars = ["dep:schemars"]
 
@@ -51,6 +54,46 @@ required-features = ["ssh"]
 [[test]]
 name = "fleet_routes"
 path = "tests/fleet_routes.rs"
+required-features = ["ssh"]
+
+[[test]]
+name = "sealed_sessions"
+path = "tests/sealed_sessions.rs"
+required-features = ["ssh"]
+
+[[test]]
+name = "sealed_auth"
+path = "tests/sealed_auth.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "ssh_bridge"
+path = "tests/ssh_bridge.rs"
+required-features = ["ssh"]
+
+[[test]]
+name = "fan_out_answers"
+path = "tests/fan_out_answers.rs"
+required-features = ["ssh"]
+
+[[test]]
+name = "content_reopen"
+path = "tests/content_reopen.rs"
+required-features = ["ssh"]
+
+[[test]]
+name = "relay_gate"
+path = "tests/relay_gate.rs"
+required-features = ["ssh"]
+
+[[test]]
+name = "relays_word"
+path = "tests/relays_word.rs"
+required-features = ["ssh"]
+
+[[test]]
+name = "ratchet_route_state"
+path = "tests/ratchet_route_state.rs"
 required-features = ["ssh"]
 
 [lints]

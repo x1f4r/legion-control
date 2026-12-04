@@ -1015,6 +1015,20 @@ browserTest(
     );
     await assertNoToolNames(p, 'conflicting identity-changed page plain');
 
+    // A paired machine stored under `local` (the name kept for this computer) is flagged on the
+    // list and offers one Forget connection, inside its notice.
+    await p.goto(`${server.url}/?mock=reservedlocal#/settings/connections`, { waitUntil: 'domcontentloaded' });
+    await p.getByText('A paired machine uses the name local').waitFor();
+    await p.locator('a.row', { hasText: 'Uses the name kept for this computer' }).getByText('Review').waitFor();
+    await p.locator('.notice', { hasText: 'A paired machine uses the name local' }).getByRole('link', { name: 'Review' }).click();
+    const reservedNotice = p.locator('.notice', { hasText: 'This machine uses the name kept for this computer' });
+    await reservedNotice.waitFor();
+    assert.equal(await p.getByRole('button', { name: 'Forget connection' }).count(), 1);
+    await reservedNotice.getByRole('button', { name: 'Forget connection' }).click();
+    await p.locator('.sheet').getByRole('button', { name: 'Forget connection' }).click();
+    await p.getByText('A paired machine uses the name local').waitFor({ state: 'hidden' });
+    await assertNoToolNames(p, 'reserved-name connection plain');
+
     // 3. Technical mode shows the exact fleet.sync hint for unsynced machines.
     await p.goto(`${server.url}/?mock=fleet,tech#/settings/connections`, { waitUntil: 'domcontentloaded' });
     await p.locator('a.row', { hasText: 'studio' }).getByText('legion fleet.sync').waitFor();

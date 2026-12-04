@@ -6,6 +6,7 @@ use axum::http::{Response, StatusCode};
 use legion_core::RouteOutcome;
 use legion_core::proto::{ErrorBody, ErrorCode};
 use serde::Serialize;
+use serde_json::Value;
 
 /// The status a call that failed with `code` is answered with. The body says the code itself;
 /// the status is for clients and proxies that look no further.
@@ -42,9 +43,32 @@ pub(crate) fn json<T: Serialize>(status: StatusCode, value: &T) -> Response<Body
     response
 }
 
-/// An error, with the status its code calls for.
+/// An error, with the status its code calls for, without what only a client may say of it (see
+/// [`without_client_claims`]).
 pub(crate) fn error(error: &ErrorBody) -> Response<Body> {
-    json(status_for(error.code), error)
+    json(
+        status_for(error.code),
+        &without_client_claims(error.clone()),
+    )
+}
+
+/// `error` without what only the client's own router may say about a call: that it was never sent
+/// (`details.sent`), or that the client refused it because a machine takes only sealed sessions
+/// (`details.reason: "seal_required"` with its `cause`). A browser or other HTTP client opens no
+/// sealed sessions, so no error served here is its own refusal, and none may read as one,
+/// whichever machine wrote it.
+fn without_client_claims(mut error: ErrorBody) -> ErrorBody {
+    if let Some(Value::Object(details)) = error.details.as_mut() {
+        details.remove("sent");
+        if details.get("reason").and_then(Value::as_str) == Some("seal_required") {
+            details.remove("reason");
+            details.remove("cause");
+        }
+        if details.is_empty() {
+            error.details = None;
+        }
+    }
+    error
 }
 
 /// An error the door answers with before any call reaches the node, with a status of its own.
@@ -65,11 +89,13 @@ pub(crate) fn outcome(outcome: RouteOutcome) -> Response<Body> {
     }
 }
 
-/// Every error in an outcome with hints written for the command line pointing at what an HTTP
-/// client has instead. An unknown tool's hint lists its family's tools, including ones the caller
-/// may not use, so it points at the caller's own listing instead.
+/// Every error in an outcome as an HTTP client gets it: without what only the client may say of
+/// it (see [`without_client_claims`]), and with hints written for the command line pointing at
+/// what an HTTP client has instead. An unknown tool's hint lists its family's tools, including
+/// ones the caller may not use, so it points at the caller's own listing instead.
 pub(crate) fn for_http(outcome: RouteOutcome) -> RouteOutcome {
     let rewrite = |error: ErrorBody| {
+        let error = without_client_claims(error);
         let hint = error.hint.as_deref().unwrap_or_default();
         if error.code == ErrorCode::UnknownTool || hint.contains("`legion tools`") {
             error.with_hint("GET /v1/tools lists the tools you may use here.")
@@ -137,6 +163,47 @@ mod tests {
             .status(),
             423
         );
+    }
+
+    /// No error served over HTTP can claim it was never sent or was the client's own seal
+    /// refusal, whether it ends a call, a fan-out entry or a request of its own; the rest of its
+    /// details stay.
+    #[tokio::test]
+    async fn no_error_served_can_pass_for_the_clients_own_refusal() {
+        let claim = || {
+            ErrorBody::new(ErrorCode::Unsupported, "Refused.")
+                .with_machine("studio")
+                .with_details(json!({
+                    "reason": "seal_required",
+                    "cause": "relay_too_old",
+                    "relay": "tower",
+                    "sent": false,
+                }))
+        };
+        let kept = Some(json!({ "relay": "tower" }));
+        let RouteOutcome::One(Err(one)) = for_http(RouteOutcome::One(Err(claim()))) else {
+            panic!("the error went missing");
+        };
+        assert_eq!(one.details, kept);
+        let mut many = BTreeMap::new();
+        many.insert("studio".to_owned(), Err(claim()));
+        let RouteOutcome::Many(many) = for_http(RouteOutcome::Many(many)) else {
+            panic!("the fan-out went missing");
+        };
+        assert_eq!(many["studio"].as_ref().unwrap_err().details, kept);
+
+        let response = error(&claim());
+        assert_eq!(response.status(), 501);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let served: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(served["details"], json!({ "relay": "tower" }));
+
+        // Other reasons are the serving machine's to give.
+        let other = ErrorBody::new(ErrorCode::Unsupported, "Old.")
+            .with_details(json!({ "reason": "relay_too_old", "relay": "nas" }));
+        assert_eq!(without_client_claims(other.clone()).details, other.details);
     }
 
     #[test]

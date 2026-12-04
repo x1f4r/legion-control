@@ -113,10 +113,11 @@ JSON carries control, never bulk bytes. File content beyond what `fs.read` allow
 (1 MiB) moves over a second pipe, `legion stream`. Its first line on stdin is one JSON object
 carrying `protocol` (starting at 1), `op`, optional `as`, and the operation's fields; raw bytes
 follow in the direction the operation needs. The node's first line on stdout, before any reply or
-refusal, is `{"protocol": 1, "capabilities": ["if_exists", "rename", "stream.relay"]}` (older nodes
+refusal, is `{"protocol": 1, "capabilities": ["if_exists", "rename", "stream.relay", "stream.tunnel", "stream.relay.tunnel"]}` (older nodes
 emit `{"protocol": 1}` without `capabilities`) so both ends agree on the protocol version and
 optional stream capabilities before bulk bytes move (waiting up to 60 seconds for the handshake and
-first reply, and 120 seconds between messages or chunks). While an operation works on something long
+first reply, and 120 seconds between messages or chunks, except active `tunnel` pipes which have no
+idle timeout). While an operation works on something long
 it writes `{"busy": true}` every 10 seconds where a reply line is awaited:
 
 | `op` | Header | Then |
@@ -129,11 +130,119 @@ it writes `{"busy": true}` every 10 seconds where a reply line is awaited:
 | `unpack` | `{protocol, op, root, entries: [{path, kind, size?, hash?, target?}]}` | `{ready}` on stdout; a tar stream on stdin (only the planned `entries` are accepted, verified before replacing the destination); `{ok, files, …}` when done |
 | `delete` | `{protocol, op, root, names: […]}` | `{removed, skipped}` on stdout |
 | `relay` | `{protocol, op, on, request, as?, hops?}` | forwards the inner direct stream `request` to fleet machine `on` (serving locally when `on` names this node); the relay checks the caller's principal against its own policy without checking paths, then passes that principal on so the target enforces its own policy and path confinement; bounded buffers, hop cap, heartbeat pass-through, and audit logs on both nodes |
+| `tunnel` | `{protocol, op, as}` | accepts no destination fields; connects only to this node's own `sshd` (see below), replies `{"tunnel": true}` on stdout, then copies raw bytes bidirectionally with bounded buffers, live revocation checks, and no idle timeout |
 
-They are the same permission-checked operations as the `fs.*` tools (`fs.read` for `manifest`,
-`stat`, `get` and `pack`; `fs.write` for `put` and `unpack`; `fs.remove` for `delete`), audited
-with door `stream`. Using a distinct `relay` operation ensures older nodes that do not advertise
-`stream.relay` reject it with `unsupported` rather than misreading a relayed header as local.
+The file operations are the same permission-checked operations as the `fs.*` tools (`fs.read` for
+`manifest`, `stat`, `get` and `pack`; `fs.write` for `put` and `unpack`; `fs.remove` for `delete`),
+audited with door `stream`. A `tunnel` grants no access on its own, as everything inside the pipe
+is authenticated by the target's `sshd` against the caller's own key and forced command; the rules
+below decide only who may open one and where it may lead:
+
+- **Who may open one.** A tunnel is always wrapped in `relay`, and which rule applies follows from
+  how the session reached the machine, never from the request's own fields such as `hops`. A
+  session through `legion gate` is always a first hop at a relay: it needs a live, unrevoked
+  device pairing (`--pairing`) whose principal is not `nobody`, so a hand-written restricted key
+  without one cannot relay a tunnel at any hop count. Any other SSH session is taken as a relay
+  forwarding a device: it must delegate and carry the device's principal in `as`
+  (`tunnel_requires_delegate`, `tunnel_requires_relay`). The target applies that rule to every
+  login but a paired device's own, so a fleet machine that logs in through a restricted key pinned
+  to `owner` can still end a chain. HTTP tokens, a relayed
+  tunnel request carrying no `as` from a session that is not a paired device, and a `relay` that
+  names the relay itself are refused with `denied` (`details.reason` `tunnel_requires_pairing` or
+  `tunnel_self`); a bare `tunnel` from a paired device is refused with `tunnel_requires_relay`.
+  The owner's own OpenSSH login looks the same as a fleet relay here (see `security.md`, TM-5.1).
+- **How many.** Each pairing holds at most 4 open tunnels on its first relay, counted in that
+  relay's device-session registry; a fifth is refused with `busy` (`details.reason =
+  "tunnel_limit"`) until one closes.
+- **Where it leads.** The target dials its own `sshd` on its advertised port at `127.0.0.1`, then
+  `::1`, then at the addresses its advertised hosts resolve to, but only those this machine's
+  network interfaces hold while they are up, read from the operating system's interface table
+  (`getifaddrs`, `GetAdaptersAddresses`). An IPv4-mapped IPv6 address is read as the IPv4 address it carries;
+  loopback addresses count across a listed loopback network (`127.0.0.1/8`), so `ListenAddress
+  127.0.0.2` works; unspecified, multicast, broadcast and IPv4-compatible IPv6 addresses never
+  count. Neither a caller nor a name that resolves elsewhere can point it at another machine. When
+  nothing answers it refuses with `unreachable` and `details.reason = "own_sshd_unreachable"`.
+
+Using distinct `relay` and `tunnel` operations and greeting capabilities (`stream.relay`,
+`stream.tunnel`, `stream.relay.tunnel`) ensures older nodes fail cleanly with `unsupported` rather
+than misreading a header. When a controller app (`legion-link`) cannot reach a known node directly,
+it opens a relayed `tunnel` and runs its in-process SSH session end-to-end inside it against the
+target's pinned host keys. Until that node's first sealed session completes, it falls back to the
+legacy `relay` path on the same relay when the relay or target answers `unsupported` or
+`own_sshd_unreachable`. Once one completes, the app persists that per-node ratchet in its own state
+and never reaches the node through unsealed `relay` again: it tries other relays, then fails. A
+content stream opened through `relay` before the ratchet reopens through the sealed session on its
+next window, and from then on stays with that machine: if the machine is forgotten, its next window
+fails with `not_found` rather than going back to the relay. A reopen weighs its failures the way a
+call does: it reads the ratchet afresh after each attempt, a target that cannot reach its own `sshd`
+outranks a later relay's failure once the machine is ratcheted, and only a failure of the direct
+route is reported as one. A call to one machine always goes through that machine's own route. A call
+to several machines (`on: "all"` or a list) is split once any machine is ratcheted: each ratcheted
+machine is called over its own sealed session, concurrently, and only the rest goes to the answering
+node as one fan-out (for `all`, the machines that node's `fleet.list` names, plus itself, and every
+ratcheted machine whether that list names it or not). The answering node's reply is cut down to
+exactly the machines sent to it: an answer for any other machine is dropped, and a machine it leaves
+out gets an error entry. The answers merge into the usual `{"results": {machine: {"ok"|"error":
+…}}}`, and a ratcheted machine that cannot be sealed gets its own error entry, which names that
+machine and puts the relay in `details.relay`. The ratchet governs what the app sends next, not what
+is already on the wire. Every unsealed relay frame (a call or tools request, a content stream's
+header and each window it asks for, a reopen, an upload's header and every byte of its body) is
+written through one gate, `RelayGate`, built only by `Link::relay_gate(via, reach)`. The gate takes
+the lock that sets the ratchet and, while holding it, either refuses or hands the frame's first
+bytes to the transport; once the first byte is accepted the frame is finished. It refuses when any
+machine the frame reaches other than the relay itself is ratcheted (for `on: "all"`, any ratcheted
+machine but the relay). The relay envelope builders return a frame whose only write path is the
+gate, so a new call site cannot write one ungated. A refusal (`unsupported`, `details.reason =
+"seal_required"`, `details.cause = "ratcheted"`, `details.sent = false`) means nothing was sent:
+single-machine routing restarts once from a fresh view of the ratchet, a fan-out re-plans its split
+and resends at most once per machine, and the caller never sees the refusal unless the machine's own
+route fails too. A refusal, and the `seal_required` a router returns, is known by a tag this process
+sets and that never crosses the wire, so no peer's error passes for one whatever its details say.
+Errors read from peers also lose `details.sent` and any `seal_required` reason with its `cause` on
+arrival (so do the per-machine entries of a fan-out answer, for a list and for `on: "all"`), and a
+peer's hello refusal keeps only its list of protocol versions. The HTTP door strips the same claims
+from every error it serves, and its client strips them again. The interface shows a seal refusal
+only when the app marks the error as this device's own: the app sets that mark from the tag when it
+hands an error over, and JSON cannot carry it, so no tool result, fan-out entry or HTTP reply wears
+it. A route claim in an error (`details.relay`, `details.sent`, `relay_too_old`, `target_too_old`)
+only stops the interface from concluding that a machine lacks an app or cannot serve content; it
+never makes the interface name a machine to blame, and such an error is shown in its own words. A
+ratchet that engages while a route is being planned ends that plan the same way: the router plans
+once more from the ratcheted view, and when no sealed route is left the call fails with
+`seal_required` (`details.cause = "relay_too_old"` when the only relay left cannot tunnel). Engaging
+the ratchet clears the machine's unsynced backoff and any relayed route recorded for it, and a call
+through an unsealed relay that finishes later records neither. A request written before the ratchet
+engaged finishes on its relay and is reported as that relay's answer. A content stream moves to the
+machine's own route at its next window; a relayed window is capped at 4 MiB when the opener sets no
+size, so that move comes soon. An upload's next write is refused, and the transfer layer reopens
+once to resume over the machine's own route from the offset the machine confirms.
+
+Until a request is written to a relay, any failure there ends only that attempt, and so does every
+reply the relay gives to a tunnel request. Whatever the relay says (`denied`, `unsupported`,
+`unknown_machine`, `own_sshd_unreachable`, `unreachable`, `timeout` or anything else), the app
+writes its own error from a fixed set: it names the target (or the relay, for this device's own
+standing there, such as a removed key), puts the relay in `details.relay`, is marked unsent, and
+routing tries the next route. None of the relay's message, hint or details is kept, and only a
+cancel made on this device stops routing. The one exception is the target answering through the
+tunnel but failing its identity check (a host key that does not match, a refusal of this device's
+key, or another machine's name): routing stops with that error, which names the relay in
+`details.relay`. The tunnel may lead to an impostor, so the app fails closed rather than offer it
+another route, at the cost of reaching that machine while the relay stays in its path. A call that
+any node may answer moves past a node that failed before the request was written in the same way.
+Once a request has been written, whatever comes back ends the call where it went, so a tool never
+runs twice: an `unknown_machine` moves routing on only when it is unsent and names the relay it came
+from. A final `seal_required` names the target and maps its `details.cause` to `relay_too_old`,
+`target_too_old` or `unsupported`, never a string the relay sent.
+
+Forgetting an introducer drops the machines learned from it, but the device remembers which of them
+were ratcheted, by name and pinned host keys (`LinkConfig::ratchet_memory`, at most 64 records, kept
+in the app's own state and never in a synced file). Keys are kept and compared as key type and key,
+without the comment, so a record saved with whole key lines still matches. A machine learned again
+under either comes back ratcheted; an entry with no SSH target, such as this device's own, leaves
+the memory alone. Forgetting the machine itself forgets its ratchet. The app holds a new ratchet in
+memory before saving it, so a failed save never leaves an unsealed copy that a later save would
+write back; the next save carries it to disk.
+
 Hashes are BLAKE3, written `blake3:<hex>`.
 
 The remote command line is therefore always one of two fixed strings, `legion rpc` or

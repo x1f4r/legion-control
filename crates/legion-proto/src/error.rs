@@ -101,6 +101,10 @@ impl FromStr for ErrorCode {
 ///
 /// Deserialization is forward-tolerant: an unrecognized `code` string from a newer peer decodes as
 /// [`ErrorCode::Failed`] while preserving the original string under `details.unknown_code`.
+///
+/// An error can also carry a local tag ([`ErrorBody::with_local_tag`]) that says which part of
+/// this process made it. The tag is never written to the wire and never read from it, so an error
+/// a peer sent can never carry one, whatever its `details` say.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ErrorBody {
     /// The code an agent branches on.
@@ -116,6 +120,9 @@ pub struct ErrorBody {
     /// Anything structured a caller may want to act on, such as the line a file failed to parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// Which part of this process made the error, if it says so; see [`ErrorBody::local_tag`].
+    #[serde(skip)]
+    local_tag: Option<&'static str>,
 }
 
 impl<'de> Deserialize<'de> for ErrorBody {
@@ -165,6 +172,7 @@ impl<'de> Deserialize<'de> for ErrorBody {
             hint: raw.hint,
             machine: raw.machine,
             details,
+            local_tag: None,
         })
     }
 }
@@ -178,6 +186,7 @@ impl ErrorBody {
             hint: None,
             machine: None,
             details: None,
+            local_tag: None,
         }
     }
 
@@ -200,6 +209,20 @@ impl ErrorBody {
     pub fn with_details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self
+    }
+
+    /// Marks the error as made by the part of this process that `tag` names, so that part can
+    /// recognise its own errors later. Only code in this process can set it: the tag is skipped
+    /// when the error is serialized and is never set when one is deserialized.
+    #[must_use]
+    pub fn with_local_tag(mut self, tag: &'static str) -> Self {
+        self.local_tag = Some(tag);
+        self
+    }
+
+    /// The tag [`ErrorBody::with_local_tag`] set, if any. An error read from a peer has none.
+    pub fn local_tag(&self) -> Option<&'static str> {
+        self.local_tag
     }
 }
 
