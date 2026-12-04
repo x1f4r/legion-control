@@ -2719,7 +2719,7 @@ button.row:active {
   transition: transform 120ms ease, background-color 120ms ease, color 120ms ease;
 }
 
-.bar4 button:active:not([disabled]) {
+.bar4 button:active:not([disabled]):not([aria-busy='true']) {
   transform: scale(0.97);
   background-color: var(--press-surface);
   transition-duration: 0ms;
@@ -2750,6 +2750,25 @@ button.row:active {
 .bar4 button[disabled] {
   opacity: 0.45;
   cursor: default;
+}
+
+.bar4 button[aria-busy='true'] {
+  cursor: progress;
+}
+
+/* Two labels in one cell: the hidden one keeps the button's size while the other shows, so a
+   label change ("Open in…" to "Opening…") never moves anything. */
+.busy-label {
+  display: inline-grid;
+}
+
+.busy-label > span {
+  grid-area: 1 / 1;
+  text-align: center;
+}
+
+.busy-label > .off {
+  visibility: hidden;
 }
 
 /* Kind filters above the search box: they scroll sideways and never wrap. */
@@ -4330,7 +4349,7 @@ button.row:active {
   color: #fff;
 }
 
-.viewer-bar .bar4 button:active:not([disabled]) {
+.viewer-bar .bar4 button:active:not([disabled]):not([aria-busy='true']) {
   background-color: rgb(255 255 255 / 0.16);
 }
 

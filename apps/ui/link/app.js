@@ -1920,6 +1920,20 @@ export function createAppLink() {
     }
   }
 
+  // Shows a file or folder on this computer in the file manager with the item selected. Desktop
+  // only: files on other machines have no folder here.
+  async function revealLocalFile(req = {}) {
+    const { machine, path } = req || {};
+    try {
+      return await invoke('reveal_local_file', {
+        machine: wireTargetFor(machine) || '',
+        path: path || '',
+      });
+    } catch (err) {
+      throw formatError(err);
+    }
+  }
+
   async function transfers() {
     try {
       const list = await invoke('transfers');
@@ -2334,6 +2348,7 @@ export function createAppLink() {
     supportsContentFor,
     onContentSupportChange,
     getLocalMachineName: () => localPipeNode,
+    isLocalMachine: (name) => isLocalTargetName(name),
     setLocalMachineName: (name) => noteLocalNodeName(name),
     state,
     tools,
@@ -2627,6 +2642,9 @@ export function createAppLink() {
     link.pickUploads = pickUploads;
     link.upload = upload;
     link.openExternally = openExternally;
+  }
+  if (!iosPlatform && !androidPlatform) {
+    link.revealLocalFile = revealLocalFile;
   }
 
   return link;

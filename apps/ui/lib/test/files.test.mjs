@@ -28,6 +28,7 @@ import {
   mimeFromName,
   parentFilePath,
   plainCategoryLabel,
+  revealLabel,
   selectAllEntries,
   selectionSummary,
   shouldDefaultToGrid,
@@ -1353,4 +1354,50 @@ test('computeVirtualWindow and computeVirtualGridWindow bound rendered slices an
   });
   assert.equal(gridEnd.endIndex, 5000);
   assert.equal(gridEnd.bottomPad, 0);
+});
+
+test('A file on this computer offers Show in folder and never Download', () => {
+  const tools = [
+    { name: 'fs.list', effect: 'read', input_schema: { properties: { path: {}, offset: {} } } },
+    { name: 'fs.read', effect: 'read', input_schema: { properties: { path: {} } } },
+  ];
+  const allowedSet = new Set(tools.map((t) => t.name));
+  const desktopLink = {
+    kind: 'app',
+    supportsContentFor: () => true,
+    contentUrl: async () => ({ url: '' }),
+    download: async () => ({ id: '1' }),
+    openExternally: async () => ({ ok: true }),
+    revealLocalFile: async () => ({ ok: true }),
+    isLocalMachine: (name) => name === 'studio',
+  };
+
+  const local = detectFileCapabilities({ tools, allowedSet, link: desktopLink, machine: 'studio' });
+  assert.equal(local.hasDownload, false, 'a file already here has nothing to download');
+  assert.equal(local.hasReveal, true);
+  assert.equal(local.hasOpenExternally, true);
+
+  const remote = detectFileCapabilities({ tools, allowedSet, link: desktopLink, machine: 'tower' });
+  assert.equal(remote.hasDownload, true, 'files on other machines download as before');
+  assert.equal(remote.hasOpenExternally, true);
+
+  // Phones and the browser have no revealLocalFile and no local machine.
+  const { revealLocalFile: _reveal, isLocalMachine: _local, ...phoneLink } = desktopLink;
+  const phone = detectFileCapabilities({ tools, allowedSet, link: phoneLink, machine: 'studio' });
+  assert.equal(phone.hasReveal, false);
+  assert.equal(phone.hasDownload, true);
+});
+
+test('revealLabel uses the platform file manager name', () => {
+  assert.equal(revealLabel({ platform: 'MacIntel' }), 'Show in Finder');
+  assert.equal(revealLabel({ userAgentData: { platform: 'macOS' }, platform: '' }), 'Show in Finder');
+  assert.equal(revealLabel({ platform: 'Win32' }), 'Show in Explorer');
+  assert.equal(revealLabel({ userAgentData: { platform: 'Windows' } }), 'Show in Explorer');
+  assert.equal(revealLabel({ platform: 'Linux x86_64' }), 'Show in folder');
+  assert.equal(
+    revealLabel({ platform: '', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }),
+    'Show in Explorer',
+  );
+  assert.equal(revealLabel({ platform: '', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5)' }), 'Show in Finder');
+  assert.equal(revealLabel(null), 'Show in folder');
 });

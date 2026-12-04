@@ -380,6 +380,19 @@ export function canOpenExternally(entryOrName) {
 }
 
 /**
+ * The platform's own words for showing an item in the file manager: "Show in Finder" on macOS,
+ * "Show in Explorer" on Windows and "Show in folder" everywhere else. `nav` is the browser's
+ * `navigator` unless a test passes its own.
+ */
+export function revealLabel(nav = typeof navigator === 'undefined' ? null : navigator) {
+  const platform = String(nav?.userAgentData?.platform || nav?.platform || '').toLowerCase();
+  const agent = platform ? '' : String(nav?.userAgent || '').toLowerCase();
+  if (platform.startsWith('mac') || agent.includes('mac os x')) return 'Show in Finder';
+  if (platform.startsWith('win') || agent.includes('windows')) return 'Show in Explorer';
+  return 'Show in folder';
+}
+
+/**
  * Resolves the effective category of a listing or search entry, using the server's `category`
  * when present and falling back to the client extension table for older nodes.
  */

@@ -1190,6 +1190,130 @@ browserTest(
   }
 });
 
+browserTest(
+  'Files viewer: a file on this computer opens in place, shows in its folder, and is never downloaded; other machines keep the copy flow',
+  { timeout: 90_000 },
+  async (_t, tracker) => {
+    const server = await startStaticUiServer();
+    const browser = await launchBrowser();
+    const consoleErrors = [];
+    const pageErrors = [];
+
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 760, height: 860 }, colorScheme: 'dark' });
+      const page = tracker.attach(await ctx.newPage(), {
+        label: 'local-open',
+        collectConsole: consoleErrors,
+        collectPage: pageErrors,
+      });
+      const viewer = page.locator('.viewer');
+      const openCalls = () => page.evaluate(() => window.__LEGION_MOCK_OPEN_IN_PLACE_CALLS__ || []);
+      const revealCalls = () => page.evaluate(() => window.__LEGION_MOCK_REVEAL_CALLS__ || []);
+      const openTrack = async () => {
+        await page.locator('.list a.row', { hasText: 'legacy-track.wma' }).click();
+        await viewer.getByRole('button', { name: 'Open in another app' }).waitFor();
+      };
+      const closeViewer = async () => {
+        await page.locator('.viewer-top button[aria-label="Close"]').click();
+        await viewer.waitFor({ state: 'hidden' });
+      };
+
+      tracker.setStep('local file: in place, no download');
+      await page.goto(`${server.url}/?mock=formats,local=tower#/files/tower//home/me/Formats`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await page.locator('header.top h1', { hasText: 'Formats' }).waitFor();
+      await openTrack();
+      assert.equal(await viewer.locator('button', { hasText: /Download/ }).count(), 0, 'no Download for a local file');
+      await viewer.getByRole('button', { name: 'Show in folder' }).waitFor();
+      const barOpen = page.locator('.viewer-bar .bar4 button', { hasText: 'Open in' });
+      assert.equal(await barOpen.locator('use').getAttribute('href'), '#i-open-external');
+      const widthBefore = (await barOpen.boundingBox()).width;
+
+      // Pressing twice opens once; the label reads "Opening…" with no progress card or banner.
+      await barOpen.click();
+      await barOpen.click();
+      const opening = page.locator('.viewer-bar .bar4').getByRole('button', { name: 'Opening…' });
+      await opening.waitFor();
+      assert.equal((await opening.boundingBox()).width, widthBefore, 'the busy label keeps the button size');
+      assert.equal(await page.locator('.viewer-open-progress, .viewer-open-banner').count(), 0);
+      await page.locator('.viewer-bar .bar4').getByRole('button', { name: 'Open in…' }).waitFor();
+      assert.deepEqual(await openCalls(), [{ machine: 'tower', path: '/home/me/Formats/legacy-track.wma' }]);
+      assert.equal(await page.locator('.viewer-open-progress, .viewer-open-banner').count(), 0);
+
+      // More: the reveal row sits under the actions; no Download row.
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      const sheet = page.locator('.sheet');
+      await sheet.waitFor();
+      assert.equal(await sheet.locator('button', { hasText: /Download to this/ }).count(), 0);
+      await sheet.getByRole('button', { name: 'Show in folder' }).click();
+      await sheet.waitFor({ state: 'hidden' });
+      assert.deepEqual(await revealCalls(), [{ machine: 'tower', path: '/home/me/Formats/legacy-track.wma' }]);
+
+      tracker.setStep('local file: no app, failure, gone');
+      await page.evaluate(() => window.__LEGION_MOCK__.setLocalOpenOutcome('no_handler'));
+      await viewer.getByRole('button', { name: 'Open in another app' }).click();
+      await viewer.getByText('No app on this computer can open this file', { exact: true }).waitFor();
+      await viewer.getByText('Show in folder to choose an app yourself.', { exact: true }).waitFor();
+      const noAppReveal = viewer.getByRole('button', { name: 'Show in folder' });
+      assert.match(await noAppReveal.getAttribute('class'), /\bprimary\b/, 'reveal is the primary action');
+      assert.equal(await viewer.getByRole('button', { name: 'Try again' }).count(), 0);
+      await noAppReveal.click();
+      assert.equal((await revealCalls()).length, 2);
+      await viewer.getByRole('button', { name: 'Back' }).click();
+
+      await page.evaluate(() => window.__LEGION_MOCK__.setLocalOpenOutcome('failed'));
+      await viewer.getByRole('button', { name: 'Open in another app' }).click();
+      await viewer.getByText("Couldn't open in another app").waitFor();
+      await viewer.getByText("This computer couldn't start an app for this file.").waitFor();
+      assert.match(await viewer.getByRole('button', { name: 'Try again' }).getAttribute('class'), /\bprimary\b/);
+      assert.doesNotMatch(
+        await viewer.getByRole('button', { name: 'Show in folder' }).getAttribute('class'),
+        /\bprimary\b/,
+      );
+      await viewer.getByRole('button', { name: 'Back' }).click();
+
+      await page.evaluate(() => window.__LEGION_MOCK__.setLocalOpenOutcome('not_found'));
+      await viewer.getByRole('button', { name: 'Open in another app' }).click();
+      await viewer.getByText('This file is no longer there.').waitFor();
+      assert.equal(await viewer.getByRole('button', { name: 'Try again' }).count(), 0);
+      assert.equal(await viewer.getByRole('button', { name: 'Show in folder' }).count(), 0);
+      await viewer.getByRole('button', { name: 'Back' }).click();
+      await closeViewer();
+
+      // Nothing was copied: Activity has no row for the file.
+      await page.goto(`${server.url}/?mock=formats,local=tower#/activity`, { waitUntil: 'domcontentloaded' });
+      await page.locator('main.main .list').first().waitFor();
+      assert.equal(await page.locator('main.main .row', { hasText: 'legacy-track.wma' }).count(), 0);
+
+      tracker.setStep('other machine: copy flow unchanged');
+      await page.goto(`${server.url}/?mock=formats,local=studio#/files/tower//home/me/Formats`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await page.locator('header.top h1', { hasText: 'Formats' }).waitFor();
+      await openTrack();
+      await viewer.getByRole('button', { name: /Download to this/ }).waitFor();
+      assert.equal(await viewer.getByRole('button', { name: 'Show in folder' }).count(), 0);
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      await page.locator('.sheet').waitFor();
+      assert.equal(await page.locator('.sheet').getByRole('button', { name: 'Show in folder' }).count(), 0);
+      await page.locator('.scrim').click({ position: { x: 10, y: 10 } });
+      await page.locator('.sheet').waitFor({ state: 'hidden' });
+      await viewer.getByRole('button', { name: 'Open in another app' }).click();
+      await viewer.getByText(/Getting it ready…/).waitFor();
+      await viewer.getByRole('button', { name: 'Cancel' }).click();
+      assert.deepEqual(await openCalls(), []);
+
+      await ctx.close();
+      assert.deepEqual(pageErrors, [], `Uncaught page errors (local open): ${pageErrors.join('\n')}`);
+      assert.deepEqual(consoleErrors, [], `Console/CSP errors (local open): ${consoleErrors.join('\n')}`);
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  },
+);
+
 async function maybeOldShot(page, name) {
   if (!OLD_SHOTS_DIR) return;
   fs.mkdirSync(OLD_SHOTS_DIR, { recursive: true });
