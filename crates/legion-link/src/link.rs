@@ -5306,7 +5306,11 @@ impl Link {
             ContentRoutePolicy::Any | ContentRoutePolicy::DirectOnly => None,
         };
 
-        let mut last_err: Option<ErrorBody> = None;
+        // Another session can complete a seal and engage the ratchet while this one reopens, so
+        // the refusal and the final error read it again instead of trusting the snapshot.
+        let entry_sealed = entry.sealed;
+        let sealed_now = || entry_sealed || self.is_node_sealed(machine);
+        let mut direct_err: Option<ErrorBody> = None;
         if allow_direct {
             match self.get_or_open(machine, cancel.clone()).await {
                 Ok(live) => {
@@ -5322,11 +5326,15 @@ impl Link {
                     {
                         return Err(StreamOpenError::Failed(err));
                     }
-                    last_err = Some(err);
+                    direct_err = Some(err);
                 }
             }
         }
 
+        let mut last_relay_err: Option<ErrorBody> = None;
+        // A ratcheted target's own refusal outranks a later relay's plain `unreachable`.
+        let mut own_sshd_err: Option<ErrorBody> = None;
+        let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
         if allow_relay && cfg!(feature = "ssh") && entry.target.is_some() && has_device_key {
             let relays: Vec<String> = match pinned_relay {
                 Some(relay) => {
@@ -5345,7 +5353,6 @@ impl Link {
                 }
                 None => self.relay_candidates(machine, entry.learned_from.as_deref()),
             };
-            let mut seal_unsupported_err: Option<(String, ErrorBody)> = None;
             for relay in relays {
                 match self
                     .get_or_open_sealed(&relay, machine, &entry, cancel.clone())
@@ -5361,7 +5368,7 @@ impl Link {
                             Err(StreamOpenError::DeadSession(body)) => {
                                 drop(flight);
                                 self.invalidate_if_same(machine, &live.session);
-                                last_err = Some(body);
+                                last_relay_err = Some(body);
                             }
                             Err(other) => return Err(other),
                         }
@@ -5370,9 +5377,7 @@ impl Link {
                         SealOpenError::UnsupportedRelay(err)
                         | SealOpenError::UnsupportedTarget(err),
                     ) => {
-                        if seal_unsupported_err.is_none() {
-                            seal_unsupported_err = Some((relay.clone(), err));
-                        }
+                        seal_unsupported_err.get_or_insert((relay.clone(), err));
                     }
                     Err(SealOpenError::TargetIdentityFailed(err) | SealOpenError::Fatal(err)) => {
                         return Err(StreamOpenError::Failed(err));
@@ -5380,43 +5385,53 @@ impl Link {
                     Err(SealOpenError::Denied(err)) => {
                         // The relay's word: it ends only the attempt through this relay.
                         let err = relay_refusal_for(machine, &relay, err);
-                        if entry.sealed {
+                        if sealed_now() {
                             seal_unsupported_err.get_or_insert((relay.clone(), err));
                         } else {
-                            last_err = Some(err);
+                            last_relay_err = Some(err);
                         }
+                    }
+                    Err(SealOpenError::OwnSshdUnreachable(err)) => {
+                        own_sshd_err.get_or_insert(err);
                     }
                     Err(
                         SealOpenError::Unreachable(err)
-                        | SealOpenError::OwnSshdUnreachable(err)
                         | SealOpenError::UnknownMachine(err)
                         | SealOpenError::RelayAuthFailed(err)
                         | SealOpenError::TargetAuthUnsynced(err),
                     ) => {
-                        last_err = Some(err);
+                        last_relay_err = Some(err);
                     }
                     Err(SealOpenError::NotApplicable) => {}
                 }
             }
-            if entry.sealed
-                && let Some((relay, unsupported_err)) = seal_unsupported_err
-            {
+        }
+
+        if sealed_now() {
+            if let Some((relay, unsupported_err)) = seal_unsupported_err {
                 return Err(StreamOpenError::Failed(seal_required_error(
                     machine,
                     &relay,
                     unsupported_err,
-                    last_err.as_ref(),
+                    direct_err.as_ref(),
                 )));
             }
+            if let Some(err) = own_sshd_err.take() {
+                return Err(StreamOpenError::Failed(err));
+            }
         }
-
-        Err(StreamOpenError::Failed(last_err.unwrap_or_else(|| {
-            ErrorBody::new(
-                ErrorCode::Unreachable,
-                format!("Could not reopen content stream to {machine}."),
-            )
-            .with_machine(machine)
-        })))
+        Err(StreamOpenError::Failed(
+            direct_err
+                .or(last_relay_err)
+                .or(own_sshd_err)
+                .unwrap_or_else(|| {
+                    ErrorBody::new(
+                        ErrorCode::Unreachable,
+                        format!("Could not reopen content stream to {machine}."),
+                    )
+                    .with_machine(machine)
+                }),
+        ))
     }
 
     /// Whether `machine`'s ratchet engaged after a router read its entry unsealed
@@ -9306,6 +9321,209 @@ mod tests {
             assert!(!err.message.contains("Forged"), "{err:?}");
             assert!(crate::relay_gate::is_local_seal_refusal(&err), "{err:?}");
         }
+    }
+
+    /// A relay whose `legion stream` greets with the tunnel capabilities and answers every tunnel
+    /// request with `reply` as its error.
+    #[cfg(feature = "ssh")]
+    struct TunnelReplyOpener {
+        reply: Value,
+    }
+
+    #[cfg(feature = "ssh")]
+    impl crate::content::StreamOpener for TunnelReplyOpener {
+        fn open_stream(
+            &self,
+            _cancel: CancellationToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<crate::content::RawStream, StreamOpenError>> + Send + '_,
+            >,
+        > {
+            let reply = self.reply.clone();
+            Box::pin(async move {
+                let (client_read, mut server_write) = tokio::io::duplex(4096);
+                let (server_read, client_write) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let greeting = json!({
+                        "protocol": 1,
+                        "capabilities": [CAP_STREAM_RELAY, CAP_STREAM_RELAY_TUNNEL],
+                    });
+                    let _ = server_write
+                        .write_all(format!("{greeting}\n").as_bytes())
+                        .await;
+                    let mut line = String::new();
+                    let _ = BufReader::new(server_read).read_line(&mut line).await;
+                    let _ = server_write
+                        .write_all(format!("{}\n", json!({ "error": reply })).as_bytes())
+                        .await;
+                });
+                Ok(crate::content::RawStream {
+                    reader: Box::new(client_read),
+                    writer: Box::new(client_write),
+                    stderr: None,
+                    cancel: CancellationToken::new(),
+                    park: None,
+                    guard: None,
+                })
+            })
+        }
+    }
+
+    #[cfg(feature = "ssh")]
+    struct TunnelReplyTransport(Arc<dyn crate::content::StreamOpener>);
+
+    #[cfg(feature = "ssh")]
+    impl crate::session::TransportHandle for TunnelReplyTransport {
+        fn collect_exit_info(
+            &mut self,
+            _wait_limit: Duration,
+        ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>> {
+            Box::pin(async { (Some(0), String::new()) })
+        }
+        fn close(self: Box<Self>, _grace: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async {})
+        }
+        fn stream_opener(&self) -> Option<Arc<dyn crate::content::StreamOpener>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    /// Reopens a content stream to `pi` (learned from `tower`, ratcheted when `sealed`) with no
+    /// direct route: `tower` and then `nas` answer its tunnel request with their `replies`.
+    /// `seal_on_direct` engages `pi`'s ratchet while its direct route is tried.
+    #[cfg(feature = "ssh")]
+    async fn reopen_through(
+        sealed: bool,
+        seal_on_direct: bool,
+        tower: Value,
+        nas: Value,
+    ) -> ErrorBody {
+        let link_cell: Arc<std::sync::OnceLock<Link>> = Arc::new(std::sync::OnceLock::new());
+        let opener_cell = Arc::clone(&link_cell);
+        let replies = Arc::new(BTreeMap::from([("tower", tower), ("nas", nas)]));
+        let opener: SessionOpener = Arc::new(move |entry, _, cancel| {
+            let link_cell = Arc::clone(&opener_cell);
+            let replies = Arc::clone(&replies);
+            Box::pin(async move {
+                if let Some(reply) = replies.get(entry.node.as_str()) {
+                    let (r, w) = spawn_endpoint_responder(
+                        entry.node.clone(),
+                        Arc::new(Mutex::new(Vec::new())),
+                    );
+                    let transport = TunnelReplyTransport(Arc::new(TunnelReplyOpener {
+                        reply: reply.clone(),
+                    }));
+                    return Session::open_transport(
+                        r,
+                        w,
+                        Box::new(transport),
+                        &entry.node,
+                        None,
+                        Duration::from_secs(5),
+                        cancel,
+                    )
+                    .await
+                    .map_err(|e| e.into_error());
+                }
+                if seal_on_direct && let Some(link) = link_cell.get() {
+                    let mut pi = link.config().node("pi").unwrap().clone();
+                    pi.sealed = true;
+                    link.upsert_node(pi);
+                }
+                Err(mark_not_sent(
+                    ErrorBody::new(ErrorCode::Unreachable, "No direct route.").with_machine("pi"),
+                ))
+            })
+        });
+        let key = crate::key::DeviceKey::generate().unwrap();
+        let mut cfg = LinkConfig {
+            device_key: Some(key.to_openssh().unwrap()),
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        cfg.upsert_node(NodeLink::ssh("nas", endpoint_target(11), None));
+        let mut pi = NodeLink::learned("pi", endpoint_target(12), None, "tower");
+        pi.sealed = sealed;
+        cfg.upsert_node(pi);
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+        let _ = link_cell.set(link.clone());
+        let err = match link
+            .open_stream_for_routed_machine(
+                "pi",
+                &ContentRoutePolicy::Any,
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Ok(_) => panic!("no route to pi should open"),
+            Err(StreamOpenError::Failed(err) | StreamOpenError::ChannelRefused(err)) => err,
+            Err(StreamOpenError::DeadSession(err)) => panic!("unexpected dead session: {err:?}"),
+        };
+        link.close().await;
+        err
+    }
+
+    /// The content reopen router weighs its errors the way the other routers do: the ratchet is
+    /// read live, the target's own refusal outranks a later relay's `unreachable`, and a
+    /// `seal_required` carries the direct route's error, never a relay's.
+    #[cfg(feature = "ssh")]
+    #[tokio::test]
+    async fn the_content_reopen_router_weighs_errors_like_the_other_routers() {
+        let unreachable = json!({ "code": "unreachable", "message": "Down." });
+        let own_sshd = json!({
+            "code": "unreachable",
+            "message": "Own sshd.",
+            "details": { "reason": crate::REASON_OWN_SSHD_UNREACHABLE },
+        });
+        let too_old = json!({
+            "code": "unsupported",
+            "message": "Old.",
+            "details": { "reason": crate::REASON_RELAY_TOO_OLD },
+        });
+        let denied = json!({ "code": "denied", "message": "No." });
+
+        // A ratcheted target that could not reach its own sshd through `tower` says so, though
+        // `nas` then fails plainly.
+        let err = reopen_through(true, false, own_sshd, unreachable.clone()).await;
+        assert_eq!(err.code, ErrorCode::Unreachable, "{err:?}");
+        assert!(err.message.contains("its own SSH server"), "{err:?}");
+        assert_eq!(
+            err.details.as_ref().unwrap()["relay"],
+            json!("tower"),
+            "{err:?}"
+        );
+
+        // `seal_required` names the relay that could not seal, and the direct route's error.
+        let err = reopen_through(true, false, too_old, unreachable.clone()).await;
+        assert!(crate::relay_gate::is_local_seal_refusal(&err), "{err:?}");
+        let details = err.details.clone().unwrap();
+        assert_eq!(
+            details["cause"],
+            json!(crate::REASON_RELAY_TOO_OLD),
+            "{err:?}"
+        );
+        assert_eq!(details["relay"], json!("tower"), "{err:?}");
+        assert_eq!(
+            details["direct_error"]["message"],
+            json!("No direct route."),
+            "{err:?}"
+        );
+        assert_eq!(
+            details["direct_error"]["details"].get("relay"),
+            None,
+            "{err:?}"
+        );
+
+        // The ratchet engages while the reopen runs: a relay's refusal then leaves no route, and
+        // the answer is `seal_required`, not a relay's own failure.
+        let err = reopen_through(false, true, denied, unreachable).await;
+        assert!(crate::relay_gate::is_local_seal_refusal(&err), "{err:?}");
+        assert_eq!(
+            err.details.as_ref().unwrap()["relay"],
+            json!("tower"),
+            "{err:?}"
+        );
     }
 
     /// `pi`, learned from `tower` and ratcheted, is dropped when `tower` is forgotten; whether
