@@ -851,15 +851,34 @@ fn resolve_missing_favorite(
         }
     }
 
-    // 3. Check standard OS bin folders within the remaining budget so trashed files on Linux are
-    //    reported as `gone: "bin"` rather than plain `"missing"`.
+    // 3. Check standard OS bin folders so trashed files on Linux are reported as `gone: "bin"`
+    //    rather than plain `"missing"`. Always try the O(1) direct filename check in each bin
+    //    folder even if the parent scan hit the time budget (guards against huge parent folders or
+    //    brief scheduler stalls misclassifying a trashed file as plain missing for 60 s).
+    let bin_dirs = candidate_bin_dirs(home, stored.mount_point.as_deref());
+    if let Some(name) = local_path.file_name() {
+        for bin_dir in &bin_dirs {
+            if !bin_dir.is_dir() {
+                continue;
+            }
+            if verify_candidate(
+                &bin_dir.join(name),
+                want_index,
+                want_birth,
+                stored.kind,
+                None,
+            ) {
+                return Resolution::InBin;
+            }
+        }
+    }
     if !budget_hit {
-        for bin_dir in candidate_bin_dirs(home, stored.mount_point.as_deref()) {
+        for bin_dir in &bin_dirs {
             if !bin_dir.is_dir() {
                 continue;
             }
             match scan_dir_for_identity(
-                &bin_dir,
+                bin_dir,
                 want_index,
                 want_birth,
                 stored.kind,
@@ -1289,16 +1308,17 @@ struct PassScheduler {
     in_flight: bool,
     completed_passes: u64,
     last_completed: Option<Instant>,
-    done_notify: Arc<tokio::sync::Notify>,
+    done_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl PassScheduler {
     fn new() -> Self {
+        let (_tx, done_rx) = tokio::sync::watch::channel(true);
         Self {
             in_flight: false,
             completed_passes: 0,
             last_completed: None,
-            done_notify: Arc::new(tokio::sync::Notify::new()),
+            done_rx,
         }
     }
 }
@@ -1336,7 +1356,7 @@ pub fn spawn_background_refresh(
     device: Option<String>,
     credential_expires: Option<jiff::Timestamp>,
     force_if_stale: bool,
-) -> Option<Arc<tokio::sync::Notify>> {
+) -> Option<tokio::sync::watch::Receiver<bool>> {
     let sched = scheduler_for(node.paths().state_dir());
     let debounce = if force_if_stale {
         NEWLY_MISSING_DEBOUNCE
@@ -1344,10 +1364,10 @@ pub fn spawn_background_refresh(
         REFRESH_DEBOUNCE
     };
     let (disk_debounced, _) = persisted_debounce_active(node.paths(), debounce);
-    let notify = {
+    let (done_tx, done_rx) = {
         let mut guard = sched.lock().unwrap_or_else(|p| p.into_inner());
         if guard.in_flight {
-            return Some(Arc::clone(&guard.done_notify));
+            return Some(guard.done_rx.clone());
         }
         if disk_debounced {
             return None;
@@ -1357,14 +1377,14 @@ pub fn spawn_background_refresh(
         {
             return None;
         }
+        let (tx, rx) = tokio::sync::watch::channel(false);
         guard.in_flight = true;
-        guard.done_notify = Arc::new(tokio::sync::Notify::new());
-        Arc::clone(&guard.done_notify)
+        guard.done_rx = rx.clone();
+        (tx, rx)
     };
 
     let node_cloned = node.clone();
     let sched_cloned = Arc::clone(&sched);
-    let notify_cloned = Arc::clone(&notify);
     tokio::spawn(async move {
         let paths = node_cloned.paths().clone();
         let node_name = node_cloned.name();
@@ -1378,14 +1398,14 @@ pub fn spawn_background_refresh(
             guard.completed_passes = guard.completed_passes.saturating_add(1);
             guard.last_completed = Some(Instant::now());
         }
-        notify_cloned.notify_waiters();
+        let _ = done_tx.send(true);
 
         if report.followed > 0 {
             let _ = push_favorites_to_fleet(&node_cloned, door, device, credential_expires).await;
         }
     });
 
-    Some(notify)
+    Some(done_rx)
 }
 
 /// Triggers an asynchronous identity refresh pass at node startup.
@@ -1427,7 +1447,7 @@ pub async fn maybe_refresh_for_list(
     if disk_debounced {
         return false;
     }
-    let Some(notify) = spawn_background_refresh(
+    let Some(mut done_rx) = spawn_background_refresh(
         node,
         door,
         device,
@@ -1437,7 +1457,7 @@ pub async fn maybe_refresh_for_list(
         return false;
     };
     if never_ran_on_state_dir || has_newly_missing_local {
-        let _ = tokio::time::timeout(FIRST_PASS_LIST_WAIT, notify.notified()).await;
+        let _ = tokio::time::timeout(FIRST_PASS_LIST_WAIT, done_rx.wait_for(|&done| done)).await;
         return true;
     }
     false
@@ -2327,9 +2347,9 @@ mod tests {
             spawn_background_refresh(&node, Door::Cli, None, None, false).is_none(),
             "routine pass within 60 s must stay debounced"
         );
-        let notify = spawn_background_refresh(&node, Door::Cli, None, None, true)
+        let mut done_rx = spawn_background_refresh(&node, Door::Cli, None, None, true)
             .expect("post-merge pass past 250 ms must spawn");
-        let _ = tokio::time::timeout(Duration::from_secs(2), notify.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.wait_for(|&done| done)).await;
     }
 
     #[test]

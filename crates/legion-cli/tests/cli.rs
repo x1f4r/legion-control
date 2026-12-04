@@ -552,7 +552,11 @@ fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
     let trashed = bin_dir.join("roadmap.md");
     std::fs::rename(&roadmap, &trashed).unwrap();
 
+    // Wait past the persisted newly-missing debounce (250 ms) stamped by the follow pass above,
+    // then verify `fav.list` reports `gone: "bin"` without following into trash.
+    std::thread::sleep(std::time::Duration::from_millis(260));
     let mut saw_bin = false;
+    let mut last_entries = Vec::new();
     for _ in 0..20 {
         let listed = home.run(&["fav.list"]);
         assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
@@ -564,10 +568,11 @@ fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
             saw_bin = true;
             break;
         }
+        last_entries = entries;
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert!(
         saw_bin,
-        "expected fav.list to report gone=\"bin\" without following into trash"
+        "expected fav.list to report gone=\"bin\" without following into trash; last entries: {last_entries:?}"
     );
 }
