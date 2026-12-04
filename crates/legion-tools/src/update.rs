@@ -379,19 +379,7 @@ pub fn dist_cache_binary(paths: &Paths, version: &str, target: &str) -> PathBuf 
 /// Returns a verified local path to the release binary for `(version, target)`, using the cache
 /// under `<state_dir>/dist/<version>/<target>/` only when a valid signed `SHA256SUMS` +
 /// `SHA256SUMS.sig` sits beside it, or downloading and verifying both the Ed25519 signature and
-/// SHA-256 checksum through `fetcher`.
-pub async fn resolve_release_binary(
-    paths: &Paths,
-    fetcher: &dyn ReleaseFetcher,
-    version: &str,
-    target: &str,
-    cancel: CancellationToken,
-) -> Result<PathBuf, ErrorBody> {
-    resolve_release_binary_with_key(paths, fetcher, version, target, &RELEASE_PUBLIC_KEY, cancel)
-        .await
-}
-
-/// Like [`resolve_release_binary`], parameterized on the Ed25519 public key for cross-crate tests.
+/// SHA-256 checksum against `public_key` through `fetcher`.
 #[doc(hidden)]
 pub async fn resolve_release_binary_with_key(
     paths: &Paths,

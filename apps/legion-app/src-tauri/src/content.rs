@@ -928,14 +928,6 @@ impl AppContentServer {
             .collect()
     }
 
-    /// Clears all recorded request diagnostics.
-    pub fn clear_request_log(&self) {
-        self.request_log
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-
     /// Returns the observed HTTP status, content type, mid-stream failure flag, and ticket
     /// liveness for `raw_url` without exposing any secret ticket identifier.
     pub fn content_status_for_url(&self, raw_url: &str) -> ContentUrlStatus {

@@ -540,30 +540,6 @@ where
     .map_err(|err| err.into_error())
 }
 
-/// Opens a raw SSH exec channel to `target` for `subcommand`, returning the async reader/writer
-/// pair and lifecycle handle without running the Legion `hello` handshake.
-///
-/// Uses the fixed Unix command shape for `subcommand`, which `legion gate` accepts on both Unix
-/// and Windows nodes (see `crates/legion-net/src/gate.rs`).
-pub async fn open_raw(
-    target: &SshTarget,
-    key: &DeviceKey,
-    subcommand: Subcommand,
-    timeouts: SshTimeouts,
-    cancel: CancellationToken,
-) -> Result<SshPipe, ErrorBody> {
-    let command = remote_command(RemoteOs::Unix, subcommand, None)?;
-    open_exec_raw_with_policy(
-        target,
-        key,
-        &command,
-        timeouts,
-        ConnectPolicy::default(),
-        cancel,
-    )
-    .await
-}
-
 /// Opens a raw SSH exec channel running an exact `command` string on `target`.
 pub async fn open_exec_raw(
     target: &SshTarget,

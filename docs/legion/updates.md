@@ -219,7 +219,7 @@ background refreshes:
 
 - **Blocks updates (work a person started or state-mutating work):**
   - Any tool call outside the passive refresh list (`exec.run`, `sys.kill`, `power.sleep`,
-    `power.reboot`, `power.shutdown`, `power.wake`, `power.boot`, `service.*`, `project.*`,
+    `power.restart`, `power.shutdown`, `power.wake`, `power.switch`, `svc.*`, `proj.*`,
     `job.start`, `job.cancel`, filesystem writes/deletes/moves/copies, device/config/update
     mutations, and any unrecognized tool), plus **any** streaming call (`on_event`).
   - Native state mutations (`pair`, `unpair`, `learn`, `repair_store`, and identity-change
