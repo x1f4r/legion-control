@@ -1167,38 +1167,63 @@ fn apply_path_change_blocking_with_timeout(
     let home = paths.home().and_then(|p| p.to_str());
 
     // Pre-compute canonical target paths and per-entry canonical paths outside `favorites.lock`
-    // using the sidecar's recorded `canonical_path` first, so holding the lock never performs
-    // disk I/O on other favourites' filesystems (such as a hung network mount).
-    let (fold_case, canon_from, canon_to) = match &change {
-        PathChange::Moved { from, to, .. } => (
+    // using the sidecar's recorded `canonical_path` as a candidate filter, so holding the lock
+    // never performs disk I/O on other favourites' filesystems (such as a hung network mount).
+    let (fold_case, is_dir_target, canon_from, canon_to) = match &change {
+        PathChange::Moved { from, to, is_dir } => (
             volume_case_insensitive(from, home),
+            *is_dir,
             canonicalize_existing_ancestor(&expand_tilde_with_home(from, home))
                 .unwrap_or_else(|| expand_tilde_with_home(from, home)),
             canonicalize_existing_ancestor(&expand_tilde_with_home(to, home))
                 .unwrap_or_else(|| expand_tilde_with_home(to, home)),
         ),
-        PathChange::Removed { path, .. } => (
+        PathChange::Removed { path, is_dir } => (
             volume_case_insensitive(path, home),
+            *is_dir,
             canonicalize_existing_ancestor(&expand_tilde_with_home(path, home))
                 .unwrap_or_else(|| expand_tilde_with_home(path, home)),
             String::new(),
         ),
     };
     let sidecar = crate::fav_identity::load_sidecar(paths);
-    let mut cached_canon: std::collections::HashMap<String, String> = sidecar
-        .entries
-        .iter()
-        .filter_map(|(id, entry)| {
-            entry
-                .canonical_path
-                .as_ref()
-                .map(|cp| (id.clone(), cp.clone()))
-        })
-        .collect();
+    let mut cached_canon: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     if let Ok(preview_file) = parse_favorites_bytes_lenient(&target, &preview_bytes) {
+        // The 50 ms pre-lock bound is checked between uncached entries (so a single hung hard
+        // mount on an uncached favourite can still block this call outside `favorites.lock`, and
+        // any uncached alias stars past the deadline are left for the background follower).
         let pre_deadline = std::time::Instant::now() + Duration::from_millis(50);
         for (id, rec) in &preview_file.entries {
-            if rec.machine != node || cached_canon.contains_key(id) {
+            if rec.machine != node {
+                continue;
+            }
+            if let Some(cached_cp) = sidecar
+                .entries
+                .get(id)
+                .and_then(|entry| entry.canonical_path.as_deref())
+            {
+                // Normalize the cached path the same way as `from` (strip `\\?\`, case-fold on
+                // case-insensitive volumes) and treat a cache hit as a candidate only: re-resolve
+                // the stored path before the lock so a retargeted symlink cannot match a stale
+                // cache entry. Entries that do not match `from` never touch the filesystem.
+                let cp_clean = strip_windows_verbatim_prefix_str(cached_cp);
+                if !path_matches_target_with_case(
+                    cp_clean.as_ref(),
+                    &canon_from,
+                    is_dir_target,
+                    home,
+                    fold_case,
+                ) {
+                    continue;
+                }
+                let expanded = expand_tilde_with_home(&rec.path, home);
+                if let Some(fresh) = canonicalize_existing_ancestor(&expanded)
+                    && normalize_path_for_match(&fresh, fold_case)
+                        == normalize_path_for_match(cp_clean.as_ref(), fold_case)
+                {
+                    cached_canon.insert(id.clone(), fresh);
+                }
                 continue;
             }
             if sidecar
@@ -6340,37 +6365,32 @@ target = "unknown_peer"
         rec_c.path = "~/notes/c.md".to_owned();
         initial.entries.insert(id_c, rec_c);
 
-        // N3: Stored under a path whose alias is NOT present on disk, with `canonical_path`
-        // recorded in the sidecar -> matched cleanly from sidecar cache without touching the disk.
-        let alias_path = "/nonexistent-mount/alias/plan.md";
+        // N3: Capture records a real `canonical_path` (verbatim prefix stripped on Windows) and
+        // matches moves using the normalized canonical path.
         let canon_src = notes.join("real-plan.md");
         let canon_dst = notes.join("real-roadmap.md");
-        let id_alias = favorite_id("tower", alias_path);
-        let mut rec_alias = sample_record("alias", t1, "tower");
-        rec_alias.machine = "tower".to_owned();
-        rec_alias.path = alias_path.to_owned();
-        initial.entries.insert(id_alias.clone(), rec_alias);
+        std::fs::write(&canon_src, b"plan").unwrap();
+        let stored_real = "~/notes/real-plan.md";
+        let id_real = favorite_id("tower", stored_real);
+        let mut rec_real = sample_record("real", t1, "tower");
+        rec_real.machine = "tower".to_owned();
+        rec_real.path = stored_real.to_owned();
+        initial.entries.insert(id_real.clone(), rec_real.clone());
 
         write_favorites_atomically(&target, &initial.to_toml_string()).unwrap();
 
-        let mut sc = crate::fav_identity::IdentitySidecar::default();
-        sc.entries.insert(
-            id_alias,
-            crate::fav_identity::StoredIdentity {
-                path: alias_path.to_owned(),
-                canonical_path: Some(canon_src.to_string_lossy().into_owned()),
-                kind: FavoriteKind::File,
-                volume_hint: None,
-                index: None,
-                birth_time: None,
-                parent_index: None,
-                parent_birth_time: None,
-                mount_point: None,
-                gone: None,
-                scan_skip: None,
-            },
-        );
-        crate::fav_identity::save_sidecar(&paths, &sc).unwrap();
+        // Verify capture itself populates `canonical_path` (kills N3b-no-capture-canonical).
+        crate::fav_identity::record_entry_blocking(&paths, &id_real, &rec_real, &canon_src);
+        let captured_canon = crate::fav_identity::load_sidecar(&paths)
+            .entries
+            .get(&id_real)
+            .and_then(|e| e.canonical_path.clone())
+            .expect("record_entry_blocking must store canonical_path in sidecar");
+        let expected_src_canon = strip_windows_verbatim_prefix_str(
+            &std::fs::canonicalize(&canon_src).unwrap().to_string_lossy(),
+        )
+        .into_owned();
+        assert_eq!(captured_canon, expected_src_canon);
 
         // N2 case 1: raw `to` has `..`.
         let r_dotdot = apply_path_change_with_aliases_blocking(
@@ -6420,28 +6440,119 @@ target = "unknown_peer"
                 .contains_key(&favorite_id("tower", "~/notes/d.md"))
         );
 
-        // N3: sidecar `canonical_path` matches move even though stored alias cannot be canonicalized.
+        // N3: Even if the cached `canonical_path` carries a `\\?\` prefix, the matcher normalizes
+        // it the same way as `from` and matches the move cleanly on every OS.
+        let mut sc_verb = crate::fav_identity::load_sidecar(&paths);
+        if let Some(entry) = sc_verb.entries.get_mut(&id_real) {
+            entry.canonical_path = Some(format!(r"\\?\{expected_src_canon}"));
+        }
+        crate::fav_identity::save_sidecar(&paths, &sc_verb).unwrap();
+
+        std::fs::rename(&canon_src, &canon_dst).unwrap();
         let r_sidecar = apply_path_change_blocking(
             &paths,
             "tower",
             PathChange::Moved {
-                from: canon_src.to_string_lossy().into_owned(),
-                to: canon_dst.to_string_lossy().into_owned(),
+                from: expected_src_canon,
+                to: strip_windows_verbatim_prefix_str(
+                    &std::fs::canonicalize(&canon_dst).unwrap().to_string_lossy(),
+                )
+                .into_owned(),
                 is_dir: false,
             },
         )
         .unwrap();
         assert_eq!(r_sidecar.moved, 1);
         let after3 = load_favorites(&paths).unwrap();
-        let expected_dst = canonicalize_existing_ancestor(&canon_dst.to_string_lossy())
-            .unwrap_or_else(|| canon_dst.to_string_lossy().into_owned());
         assert!(
             after3
                 .entries
-                .values()
-                .any(|e| e.path == expected_dst || e.path == canon_dst.to_string_lossy()),
-            "sidecar canonical_path must rewrite alias favourite: {:?}",
+                .contains_key(&favorite_id("tower", "~/notes/real-roadmap.md")),
+            "sidecar canonical_path must rewrite favourite: {:?}",
             after3.entries
+        );
+    }
+
+    #[cfg(unix)]
+    fn setup_retargeted_symlink_star(
+        dir: &std::path::Path,
+    ) -> (Paths, std::path::PathBuf, String, String) {
+        let home = dir.join("home");
+        let x = home.join("data-x");
+        let y = home.join("data-y");
+        std::fs::create_dir_all(&x).unwrap();
+        std::fs::create_dir_all(&y).unwrap();
+        std::fs::write(x.join("a.md"), b"x").unwrap();
+        std::fs::write(y.join("a.md"), b"y").unwrap();
+        std::os::unix::fs::symlink(&x, home.join("link")).unwrap();
+        let paths = Paths::under(dir.join("legion")).with_home(&home);
+        let target = paths.config_file(FavoritesFile::FILE);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let mut favs = FavoritesFile::default();
+        let id = favorite_id("tower", "~/link/a.md");
+        let mut rec = sample_record("a", "2026-01-10T10:00:00.000Z", "tower");
+        rec.machine = "tower".to_owned();
+        rec.path = "~/link/a.md".to_owned();
+        favs.entries.insert(id.clone(), rec.clone());
+        write_favorites_atomically(&target, &favs.to_toml_string()).unwrap();
+        // Capture identity while `~/link` points to `data-x`.
+        crate::fav_identity::record_entry_blocking(&paths, &id, &rec, &home.join("link/a.md"));
+        // Retarget `~/link` -> `data-y` where `a.md` is a different live file.
+        std::fs::remove_file(home.join("link")).unwrap();
+        std::os::unix::fs::symlink(&y, home.join("link")).unwrap();
+        (
+            paths,
+            home,
+            id,
+            x.join("a.md").to_string_lossy().into_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_canonical_cache_does_not_tombstone_live_retargeted_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _home, id, x_a) = setup_retargeted_symlink_star(dir.path());
+        std::fs::remove_file(&x_a).unwrap();
+        let r = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Removed {
+                path: x_a,
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.removed, 0);
+        let after = load_favorites(&paths).unwrap();
+        assert!(
+            after.entries.contains_key(&id),
+            "stale canonical_path cache must not tombstone a live retargeted symlink star"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_canonical_cache_does_not_move_live_retargeted_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, home, id, x_a) = setup_retargeted_symlink_star(dir.path());
+        let x_b = home.join("data-x/b.md");
+        std::fs::rename(&x_a, &x_b).unwrap();
+        let r = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: x_a,
+                to: x_b.to_string_lossy().into_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.moved, 0);
+        let after = load_favorites(&paths).unwrap();
+        assert!(
+            after.entries.contains_key(&id),
+            "stale canonical_path cache must not move a live retargeted symlink star"
         );
     }
 

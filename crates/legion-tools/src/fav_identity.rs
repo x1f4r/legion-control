@@ -955,9 +955,10 @@ pub fn refresh_blocking_with_budget(
     let pass_deadline = Instant::now() + budget.max_time_per_pass;
     let home = paths.home();
 
-    // Collect local entries: unmarked entries (gone = None) run before already-marked ones,
-    // directories run before files so a renamed folder moves its descendants in one rewrite, and
-    // a rotating cursor resumes where a budget-limited pass left off so no tail entry starves.
+    // Collect local entries: unmarked entries (gone = None) run before already-marked ones.
+    // Within unmarked entries, directories run before files so a newly renamed folder moves its
+    // descendants in one rewrite; within already-marked entries, drop the dirs-first key so
+    // marked folders cannot starve marked files, and rotate `scan_cursor` across the whole group.
     let resume_cursor = initial_sidecar.scan_cursor.as_deref();
     let mut local_entries: Vec<(String, FavoriteRecord)> = favorites
         .entries
@@ -974,8 +975,8 @@ pub fn refresh_blocking_with_budget(
             .entries
             .get(id_b)
             .is_some_and(|s| s.gone.is_some());
-        let dir_a = a.kind != FavoriteKind::Dir;
-        let dir_b = b.kind != FavoriteKind::Dir;
+        let dir_a = !marked_a && a.kind != FavoriteKind::Dir;
+        let dir_b = !marked_b && b.kind != FavoriteKind::Dir;
         let wrapped_a = resume_cursor.is_some_and(|c| id_a.as_str() < c);
         let wrapped_b = resume_cursor.is_some_and(|c| id_b.as_str() < c);
         marked_a
@@ -2119,12 +2120,8 @@ mod tests {
             max_time_per_favorite: Duration::from_millis(4),
             max_time_per_pass: Duration::from_millis(12),
         };
-        let mut saw_budget_hit = false;
         for _ in 0..8 {
-            let r = refresh_blocking_with_budget(&paths, "tower", slow);
-            if r.budget_hit {
-                saw_budget_hit = true;
-            }
+            let _ = refresh_blocking_with_budget(&paths, "tower", slow);
         }
         let sc = load_sidecar(&paths);
         let unmarked = ids
@@ -2141,19 +2138,158 @@ mod tests {
             "{unmarked} of 8 missing favourites were never reached after bounded passes"
         );
         // Even once all 8 are marked gone, subsequent time-capped passes advance `scan_cursor`
-        // rather than re-running the same prefix forever.
-        if saw_budget_hit {
-            let r1 = refresh_blocking_with_budget(&paths, "tower", slow);
-            let c1 = load_sidecar(&paths).scan_cursor;
-            let r2 = refresh_blocking_with_budget(&paths, "tower", slow);
-            let c2 = load_sidecar(&paths).scan_cursor;
-            if r1.budget_hit && r2.budget_hit {
-                assert_ne!(
-                    c1, c2,
-                    "rotating scan_cursor must advance across already-marked entries"
-                );
+        // rather than re-running the same prefix forever (unconditional assertion).
+        let tight = RefreshBudget {
+            max_entries_per_favorite: usize::MAX / 4,
+            max_time_per_favorite: Duration::from_millis(3),
+            max_time_per_pass: Duration::from_millis(6),
+        };
+        let r1 = refresh_blocking_with_budget(&paths, "tower", tight);
+        let c1 = load_sidecar(&paths).scan_cursor;
+        let r2 = refresh_blocking_with_budget(&paths, "tower", tight);
+        let c2 = load_sidecar(&paths).scan_cursor;
+        assert!(
+            r1.budget_hit && r2.budget_hit,
+            "tight pass budget must trigger mid-pass budget_hit"
+        );
+        assert!(
+            c1.is_some() && c2.is_some(),
+            "scan_cursor must be persisted"
+        );
+        assert_ne!(
+            c1, c2,
+            "rotating scan_cursor must advance across already-marked entries"
+        );
+
+        // Unmarked-first ordering (kills N1a-no-unmarked-first): a newly deleted star must be
+        // processed in the very next tight pass ahead of the 8 already-marked stars even when its
+        // id sorts last and `scan_cursor` is cleared.
+        let mut late_id = String::new();
+        let mut late_path = PathBuf::new();
+        let max_existing_id = ids.iter().max().cloned().unwrap_or_default();
+        for n in 0..128 {
+            let candidate = big.join(format!("zzz-late-star-{n}.md"));
+            let cand_id = favorite_id("tower", &candidate.to_string_lossy());
+            if cand_id > max_existing_id {
+                late_id = cand_id;
+                late_path = candidate;
+                break;
             }
         }
+        assert!(
+            !late_id.is_empty(),
+            "must find a favourite id greater than existing ids"
+        );
+        std::fs::write(&late_path, b"late").unwrap();
+        let seeded_late =
+            seed_favorite(&paths, "tower", &late_path, FavoriteKind::File, None, false);
+        assert_eq!(seeded_late, late_id);
+        let fav_snap = load_favorites_snapshot(&paths).unwrap();
+        record_entry_blocking(&paths, &late_id, &fav_snap.entries[&late_id], &late_path);
+        std::fs::remove_file(&late_path).unwrap();
+        let mut sc_reset = load_sidecar(&paths);
+        sc_reset.scan_cursor = None;
+        save_sidecar(&paths, &sc_reset).unwrap();
+
+        let _ = refresh_blocking_with_budget(&paths, "tower", tight);
+        assert_eq!(
+            load_sidecar(&paths)
+                .entries
+                .get(&late_id)
+                .and_then(|e| e.gone.as_deref()),
+            Some("missing"),
+            "unmarked missing favourite must run ahead of already-marked entries"
+        );
+    }
+
+    #[test]
+    fn marked_dirs_do_not_starve_marked_files() {
+        let dir = make_disk_tempdir();
+        let home = dir.path().join("home");
+        let big = home.join("big");
+        let holding = dir.path().join("outside-holding");
+        std::fs::create_dir_all(&big).unwrap();
+        std::fs::create_dir_all(&holding).unwrap();
+        let paths = Paths::under(dir.path()).with_home(&home);
+        let filler_count: usize = if cfg!(windows) { 1_500 } else { 30_000 };
+        for i in 0..filler_count {
+            std::fs::write(big.join(format!("filler-{i:05}.txt")), b"").unwrap();
+        }
+        let mut dir_ids = Vec::new();
+        for i in 0..8 {
+            let d = big.join(format!("dstar-{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            if birth_time(&d).is_none() || !supports_stable_file_identity(&d) {
+                return;
+            }
+            dir_ids.push(seed_favorite(
+                &paths,
+                "tower",
+                &d,
+                FavoriteKind::Dir,
+                None,
+                false,
+            ));
+        }
+        let f = big.join("zstar.md");
+        std::fs::write(&f, b"x").unwrap();
+        let file_id = seed_favorite(&paths, "tower", &f, FavoriteKind::File, None, false);
+        refresh_blocking(&paths, "tower");
+        for i in 0..8 {
+            std::fs::remove_dir(big.join(format!("dstar-{i}"))).unwrap();
+        }
+        // Temporarily stash `zstar.md` outside the scanned tree so every dir AND the file first
+        // settle into the already-marked (`gone = "missing"`) tier.
+        let held = holding.join("zstar.md");
+        std::fs::rename(&f, &held).unwrap();
+
+        let slow = RefreshBudget {
+            max_entries_per_favorite: usize::MAX / 4,
+            max_time_per_favorite: Duration::from_millis(4),
+            max_time_per_pass: Duration::from_millis(12),
+        };
+        for _ in 0..8 {
+            let _ = refresh_blocking_with_budget(&paths, "tower", slow);
+        }
+        let sc_marked = load_sidecar(&paths);
+        assert!(
+            dir_ids.iter().all(|id| sc_marked
+                .entries
+                .get(id)
+                .and_then(|e| e.gone.as_deref())
+                .is_some())
+                && sc_marked
+                    .entries
+                    .get(&file_id)
+                    .and_then(|e| e.gone.as_deref())
+                    .is_some(),
+            "all 8 folders and the file must be marked gone before testing marked-tier rotation"
+        );
+
+        // Now move the file back into `big` under a new name (within the same folder) and clear
+        // its `scan_skip` so any single pass that reaches `file_id` can follow it (or advance
+        // `scan_skip` through `big` until found). Under R2, the 8 marked folders consume every
+        // 12 ms pass forever and `file_id` is never visited again.
+        std::fs::rename(&held, big.join("zstar-renamed.md")).unwrap();
+        let mut sc_clean = load_sidecar(&paths);
+        if let Some(entry) = sc_clean.entries.get_mut(&file_id) {
+            entry.scan_skip = None;
+        }
+        save_sidecar(&paths, &sc_clean).unwrap();
+
+        let mut file_seen_skips = Vec::new();
+        for _ in 0..16 {
+            let _ = refresh_blocking_with_budget(&paths, "tower", slow);
+            let sc = load_sidecar(&paths);
+            file_seen_skips.push(sc.entries.get(&file_id).and_then(|e| e.scan_skip));
+            let fav = load_favorites_snapshot(&paths).unwrap();
+            if !fav.entries.contains_key(&file_id) {
+                return;
+            }
+        }
+        panic!(
+            "marked file was starved behind marked folders after 16 passes; skips {file_seen_skips:?}"
+        );
     }
 
     #[tokio::test]
