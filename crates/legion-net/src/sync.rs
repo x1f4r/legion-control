@@ -41,9 +41,11 @@ use legion_tools::device::sessions::{
     DEFAULT_TERMINATE_GRACE, terminate_device_sessions_for_target,
 };
 use legion_tools::ext::def::parse_toml as parse_extension_toml;
+#[cfg(test)]
+use legion_tools::fav::FavoriteRecord;
 use legion_tools::fav::{
-    FavoriteRecord, FavoritesFile, MAX_FAVORITES_BYTES, apply_favorites_merge_blocking,
-    build_time_floor, compact_favorites, favorite_id, favorites_size_limit_error, merge_favorites,
+    FavoritesFile, MAX_FAVORITES_BYTES, apply_favorites_merge_blocking, build_time_floor,
+    compact_favorites, favorite_id, favorites_size_limit_error, merge_favorites,
     parse_favorites_bytes, rewrite_favorite_incarnation, sanitize_received_favorites,
 };
 use legion_tools::proj::ProjectsFile;
@@ -1264,6 +1266,20 @@ async fn apply_local_write(
                 &Ok(json!({})),
             )
             .await;
+
+        if merge_outcome
+            .favorites
+            .entries
+            .values()
+            .any(|rec| rec.machine == ctx.node_name())
+        {
+            legion_tools::fav_identity::spawn_post_merge_refresh(
+                ctx.node(),
+                ctx.door(),
+                ctx.device().map(str::to_owned),
+                ctx.credential_expires(),
+            );
+        }
 
         return Ok(WriteOutcome {
             document: "favorites.toml".to_owned(),

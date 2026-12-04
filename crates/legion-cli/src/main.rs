@@ -224,6 +224,7 @@ async fn run(command: Command) -> ExitCode {
                     &node_file,
                 );
             }
+            legion_tools::fav_identity::spawn_startup_refresh(&node);
             let shutdown = install_shutdown_token();
             serve_rpc(node, router, pinned, Door::Rpc, None, None, shutdown).await
         }
@@ -235,6 +236,7 @@ async fn run(command: Command) -> ExitCode {
                     &node_file,
                 );
             }
+            legion_tools::fav_identity::spawn_startup_refresh(&node);
             let shutdown = install_shutdown_token();
             serve_mcp(node, router, pinned, compact, shutdown).await
         }
@@ -258,6 +260,7 @@ async fn run(command: Command) -> ExitCode {
                     &node_file,
                 );
             }
+            legion_tools::fav_identity::spawn_startup_refresh(&node);
             let shutdown = install_shutdown_token();
             gate(
                 node, fleet, router, pinned, device, pairing, account, shutdown,
@@ -282,6 +285,7 @@ async fn run(command: Command) -> ExitCode {
                     &node_file,
                 );
             }
+            legion_tools::fav_identity::spawn_startup_refresh(&node);
             let shutdown = install_shutdown_token();
             serve::run(node, router, listen, help, shutdown).await
         }

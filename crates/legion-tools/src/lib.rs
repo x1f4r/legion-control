@@ -15,6 +15,7 @@ pub mod device;
 pub mod exec;
 pub mod ext;
 pub mod fav;
+pub mod fav_identity;
 pub mod floor;
 pub mod fs;
 pub mod job;

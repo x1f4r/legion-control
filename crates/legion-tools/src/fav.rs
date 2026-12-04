@@ -89,7 +89,7 @@ pub fn register(registry: &mut Registry) {
     registry.add_fn(
         "fav.list",
         Effect::Read,
-        "List fleet-wide starred and pinned files and folders from `favorites.toml`. Filter by `machine` or `pinned`. Returns `{id, machine, path, kind, category?, label?, pinned, added_at, added_by}` and, cheaply, `exists` for entries on this node. Omits entries outside the caller's `paths`.",
+        "List fleet-wide starred and pinned files and folders from `favorites.toml`. Filter by `machine` or `pinned`. Returns `{id, machine, path, kind, category?, label?, pinned, added_at, added_by}` and, cheaply, `exists` and `gone?` (`bin`, `volume`, or `missing`) for entries on this node. Omits entries outside the caller's `paths`.",
         list,
     );
     registry.add_fn(
@@ -832,6 +832,11 @@ where
     let backup = write_backup_if_present(paths, bytes_before.as_deref())?;
     write_favorites_atomically(&target, &canonical_toml)?;
 
+    let removed_ids: Vec<String> = merged.removed.keys().cloned().collect();
+    if !removed_ids.is_empty() {
+        crate::fav_identity::remove_entries_blocking(paths, &removed_ids);
+    }
+
     Ok(FavoritesMergeOutcome {
         bytes_before,
         canonical_toml,
@@ -1160,6 +1165,17 @@ fn apply_path_change_blocking_with_timeout(
     let canonical = file.to_toml_string();
     write_backup_if_present(paths, Some(&bytes_before))?;
     write_favorites_atomically(&target, &canonical)?;
+    if !report.rewritten_ids.is_empty() {
+        crate::fav_identity::apply_rewritten_ids_blocking(
+            paths,
+            &report.rewritten_ids,
+            &file,
+            node,
+        );
+    }
+    if !report.removed_ids.is_empty() {
+        crate::fav_identity::remove_entries_blocking(paths, &report.removed_ids);
+    }
     Ok(report)
 }
 
@@ -1225,6 +1241,21 @@ fn load_favorites(paths: &Paths) -> Result<FavoritesFile, ErrorBody> {
     Ok(file)
 }
 
+pub(crate) fn load_favorites_snapshot(paths: &Paths) -> Result<FavoritesFile, ErrorBody> {
+    load_favorites(paths)
+}
+
+pub(crate) fn expand_tilde_for_host(path: &str, home: Option<&Path>) -> PathBuf {
+    let home_str = home.and_then(|p| p.to_str());
+    PathBuf::from(expand_tilde_with_home(path, home_str))
+}
+
+#[cfg(test)]
+pub(crate) fn write_favorites_for_test(paths: &Paths, file: &FavoritesFile) {
+    let target = paths.config_file(FavoritesFile::FILE);
+    let _ = write_favorites_atomically(&target, &file.to_toml_string());
+}
+
 fn load_favorites_compacted(paths: &Paths) -> Result<(FavoritesFile, CompactReport), ErrorBody> {
     let target = paths.config_file(FavoritesFile::FILE);
     let mut file = match read_optional_bytes(&target)? {
@@ -1262,6 +1293,10 @@ pub struct FavoriteView {
     /// Whether the path currently exists on disk, reported cheaply when `machine` is this node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exists: Option<bool>,
+    /// Missing reason (`"bin"`, `"volume"`, or `"missing"`), reported only for entries on this
+    /// node when `exists` is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gone: Option<String>,
     /// Optional human-readable note (for example when an existing entry's stored path is not valid
     /// on the operating system currently running this node).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1309,12 +1344,36 @@ fn view_of(
     record: &FavoriteRecord,
     here: &str,
     local_checked: Option<&Path>,
+    sidecar_gone: Option<&str>,
     note: Option<String>,
 ) -> FavoriteView {
-    let exists = if record.machine == here {
-        local_checked.map(|p| std::fs::metadata(p).is_ok())
+    let (exists, gone) = if record.machine == here {
+        match local_checked {
+            Some(p) => match std::fs::metadata(p) {
+                Ok(meta) => {
+                    let kind_ok = match record.kind {
+                        FavoriteKind::Dir => meta.is_dir(),
+                        FavoriteKind::File => !meta.is_dir(),
+                    };
+                    if kind_ok {
+                        (Some(true), None)
+                    } else {
+                        (
+                            Some(false),
+                            Some(sidecar_gone.unwrap_or("missing").to_owned()),
+                        )
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => (None, None),
+                Err(_) => (
+                    Some(false),
+                    Some(sidecar_gone.unwrap_or("missing").to_owned()),
+                ),
+            },
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
     FavoriteView {
         id: id.to_owned(),
@@ -1327,6 +1386,7 @@ fn view_of(
         added_at: record.added_at.clone(),
         added_by: record.added_by.clone(),
         exists,
+        gone,
         note,
     }
 }
@@ -1532,15 +1592,65 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<ListResult, ToolError> {
         })?;
     }
     let paths = ctx.paths().clone();
-    let (favorites, dropped) = blocking("fav.list", move || {
-        let (file, report) = load_favorites_compacted(&paths)?;
-        let dropped = report
-            .dropped_live_for_size
-            .max(read_truncation_notice(&paths));
-        Ok((file, dropped))
-    })
-    .await?;
-    let here = ctx.node_name();
+    let here = ctx.node_name().to_owned();
+    let (mut favorites, mut dropped, mut sidecar, has_newly_missing_local) =
+        blocking("fav.list", {
+            let paths = paths.clone();
+            let here = here.clone();
+            move || {
+                let (file, report) = load_favorites_compacted(&paths)?;
+                let dropped = report
+                    .dropped_live_for_size
+                    .max(read_truncation_notice(&paths));
+                let sidecar = crate::fav_identity::load_sidecar(&paths);
+                let has_newly_missing = file.entries.iter().any(|(id, rec)| {
+                    if rec.machine != here {
+                        return false;
+                    }
+                    let Some(stored) = sidecar.entries.get(id) else {
+                        return false;
+                    };
+                    if !stored.has_followable_identity() || stored.gone.is_some() {
+                        return false;
+                    }
+                    let lp = expand_tilde_for_host(&rec.path, paths.home());
+                    match std::fs::metadata(&lp) {
+                        Ok(meta) => (rec.kind == FavoriteKind::Dir) != meta.is_dir(),
+                        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                    }
+                });
+                Ok((file, dropped, sidecar, has_newly_missing))
+            }
+        })
+        .await?;
+
+    let waited = crate::fav_identity::maybe_refresh_for_list(
+        ctx.node(),
+        ctx.door(),
+        ctx.device().map(str::to_owned),
+        ctx.credential_expires(),
+        has_newly_missing_local,
+    )
+    .await;
+    if waited {
+        let paths_reload = ctx.paths().clone();
+        if let Ok((reloaded_file, reloaded_dropped, reloaded_sidecar)) =
+            blocking("fav.list", move || {
+                let (file, report) = load_favorites_compacted(&paths_reload)?;
+                let dropped = report
+                    .dropped_live_for_size
+                    .max(read_truncation_notice(&paths_reload));
+                let sidecar = crate::fav_identity::load_sidecar(&paths_reload);
+                Ok((file, dropped, sidecar))
+            })
+            .await
+        {
+            favorites = reloaded_file;
+            dropped = reloaded_dropped;
+            sidecar = reloaded_sidecar;
+        }
+    }
+
     let mut entries = Vec::new();
     for (id, record) in &favorites.entries {
         if let Some(ref want_machine) = args.machine
@@ -1556,11 +1666,13 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<ListResult, ToolError> {
         let Some(vis) = check_visibility(ctx, record) else {
             continue;
         };
+        let sidecar_gone = sidecar.entries.get(id).and_then(|s| s.gone.as_deref());
         entries.push(view_of(
             id,
             record,
-            here,
+            &here,
             vis.local_checked.as_deref(),
+            sidecar_gone,
             vis.note,
         ));
     }
@@ -1794,6 +1906,18 @@ async fn add(ctx: &Ctx, args: AddArgs) -> Result<AddResult, ToolError> {
     })
     .await?;
 
+    if let Some(ref local_path) = local_checked {
+        let paths_id = ctx.paths().clone();
+        let id_copy = id.clone();
+        let rec_copy = record.clone();
+        let lp_copy = local_path.clone();
+        let _ = blocking("fav.add.identity", move || {
+            crate::fav_identity::record_entry_blocking(&paths_id, &id_copy, &rec_copy, &lp_copy);
+            Ok(())
+        })
+        .await;
+    }
+
     let fleet = push_favorites_to_fleet(
         ctx.node(),
         ctx.door(),
@@ -1803,7 +1927,7 @@ async fn add(ctx: &Ctx, args: AddArgs) -> Result<AddResult, ToolError> {
     .await;
 
     Ok(AddResult {
-        entry: view_of(&id, &record, &here, local_checked.as_deref(), None),
+        entry: view_of(&id, &record, &here, local_checked.as_deref(), None, None),
         existing,
         fleet,
     })
@@ -1925,6 +2049,18 @@ async fn set(ctx: &Ctx, args: SetArgs) -> Result<SetResult, ToolError> {
     })
     .await?;
 
+    if let Some(ref local_path) = vis.local_checked {
+        let paths_id = ctx.paths().clone();
+        let id_copy = args.id.clone();
+        let rec_copy = updated.clone();
+        let lp_copy = local_path.clone();
+        let _ = blocking("fav.set.identity", move || {
+            crate::fav_identity::record_entry_blocking(&paths_id, &id_copy, &rec_copy, &lp_copy);
+            Ok(())
+        })
+        .await;
+    }
+
     let fleet = push_favorites_to_fleet(
         ctx.node(),
         ctx.door(),
@@ -1939,6 +2075,7 @@ async fn set(ctx: &Ctx, args: SetArgs) -> Result<SetResult, ToolError> {
             &updated,
             &here,
             vis.local_checked.as_deref(),
+            None,
             vis.note,
         ),
         fleet,
@@ -1997,6 +2134,7 @@ async fn remove(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolError> 
         let _ = compact_favorites(&mut file);
 
         if let Some(prev) = file.entries.remove(&id) {
+            let removed_id = id.clone();
             let stamp = format_timestamp(effective_stamp(now, Some(&prev.updated_at), floor));
             file.removed.insert(
                 id,
@@ -2015,6 +2153,7 @@ async fn remove(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolError> 
             let canonical = file.to_toml_string();
             write_backup_if_present(&paths, bytes_before.as_deref())?;
             write_favorites_atomically(&target, &canonical)?;
+            crate::fav_identity::remove_entries_blocking(&paths, &[removed_id]);
             if compact.dropped_live_for_size == 0 && file.entries.len() < MAX_LOCAL_LIVE_FAVORITES {
                 clear_truncation_notice(&paths);
             }
