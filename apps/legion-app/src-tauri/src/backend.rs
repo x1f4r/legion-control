@@ -129,14 +129,33 @@ impl AppError {
     }
 }
 
+/// Keeps `details.reason: "seal_required"` (and its `cause`) only on a sealed-session refusal this
+/// device made, which the interface shows as one. Any other error carrying it, as a peer could
+/// write, loses both.
+fn without_foreign_seal_refusal(body: &ProtoErrorBody, details: Option<Value>) -> Option<Value> {
+    let mut details = details?;
+    if let Some(obj) = details.as_object_mut()
+        && obj.get("reason").and_then(Value::as_str) == Some(legion_link::REASON_SEAL_REQUIRED)
+        && !legion_link::is_local_seal_refusal(body)
+    {
+        obj.remove("reason");
+        obj.remove("cause");
+        if obj.is_empty() {
+            return None;
+        }
+    }
+    Some(details)
+}
+
 impl From<ProtoErrorBody> for AppError {
     fn from(body: ProtoErrorBody) -> Self {
+        let details = without_foreign_seal_refusal(&body, body.details.clone());
         Self {
             code: body.code.into(),
             message: body.message,
             hint: body.hint,
             machine: body.machine,
-            details: body.details,
+            details,
         }
     }
 }
@@ -782,6 +801,35 @@ impl Backend for Unpaired {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only this device's own sealed-session refusal reaches the interface as one; a peer's error
+    /// that copies its details does not.
+    #[test]
+    fn only_a_local_seal_refusal_keeps_its_reason() {
+        let local = legion_link::testing::local_seal_refusal("studio", "tower");
+        let shown = AppError::from(local.clone());
+        assert_eq!(
+            shown.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&serde_json::json!("seal_required"))
+        );
+        assert_eq!(
+            shown.details.as_ref().and_then(|d| d.get("cause")),
+            Some(&serde_json::json!("ratcheted"))
+        );
+
+        let copied: ProtoErrorBody = serde_json::from_value(serde_json::to_value(&local).unwrap())
+            .expect("an error body round-trips");
+        assert_eq!(copied.details, local.details);
+        let shown = AppError::from(copied);
+        let details = shown.details.expect("the other details stay");
+        assert!(details.get("reason").is_none(), "{details}");
+        assert!(details.get("cause").is_none(), "{details}");
+        assert_eq!(details["relay"], serde_json::json!("tower"));
+
+        let bare = ProtoErrorBody::new(ProtoErrorCode::Unsupported, "copied")
+            .with_details(serde_json::json!({ "reason": "seal_required" }));
+        assert_eq!(AppError::from(bare).details, None);
+    }
 
     #[test]
     fn error_serializes_as_object_with_code_message_hint() -> Result<(), Box<dyn std::error::Error>>
