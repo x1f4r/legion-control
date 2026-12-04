@@ -25,8 +25,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sysinfo::{
-    CpuRefreshKind, Disks, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate,
-    RefreshKind, System, ThreadKind, UpdateKind, Users,
+    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
+    System, ThreadKind, UpdateKind, Users,
 };
 
 pub use disks::Disk;
@@ -208,6 +208,15 @@ pub async fn collect_info(
     args: InfoArgs,
     probe_config: ProbeConfig,
 ) -> Result<Info, ToolError> {
+    collect_info_with_sample_interval(ctx, args, probe_config, CPU_SAMPLE_INTERVAL).await
+}
+
+async fn collect_info_with_sample_interval(
+    ctx: &Ctx,
+    args: InfoArgs,
+    probe_config: ProbeConfig,
+    cpu_sample_interval: Duration,
+) -> Result<Info, ToolError> {
     let selected: Option<HashSet<InfoPart>> = args.parts.map(|list| list.into_iter().collect());
     let want = |part: InfoPart| selected.as_ref().is_none_or(|set| set.contains(&part));
 
@@ -227,8 +236,10 @@ pub async fn collect_info(
     };
     let need_hw = probe_parts.cpu || probe_parts.gpus || probe_parts.sensors || probe_parts.battery;
 
-    // Only spawn the hardware probes that were asked for; unselected probes cost nothing.
+    // Only spawn the probes that were asked for; unselected probes cost nothing.
     let hw = need_hw.then(|| tokio::spawn(hardware::probe_selected(probe_config, probe_parts)));
+    let disk_task =
+        want_disks.then(|| tokio::spawn(disks::probe_disks_bounded(disks::DISK_PROBE_TIMEOUT)));
 
     let system = if want_cpu || want_memory {
         let mut kind = RefreshKind::nothing();
@@ -248,7 +259,7 @@ pub async fn collect_info(
         })
         .await?;
         if want_cpu {
-            tokio::time::sleep(CPU_SAMPLE_INTERVAL).await;
+            tokio::time::sleep(cpu_sample_interval).await;
         }
         Some(sys)
     } else {
@@ -256,7 +267,7 @@ pub async fn collect_info(
     };
 
     let windows = ctx.os() == "windows";
-    let (mut cpu, memory, disks, os_parts, hostname, uptime_s, boot_id) = blocking(move || {
+    let (mut cpu, memory, os_parts, hostname, uptime_s, boot_id) = blocking(move || {
         let mut system = system;
         let cpu = if want_cpu {
             let sys = system.as_mut().ok_or_else(|| {
@@ -299,15 +310,6 @@ pub async fn collect_info(
         } else {
             None
         };
-        let disks = if want_disks {
-            Some(
-                Disks::new_with_refreshed_list()
-                    .map(|list| disks::summarise(list.iter().map(disks::Mounted::from)))
-                    .unwrap_or_default(),
-            )
-        } else {
-            None
-        };
         let (os_parts, hostname) = if want_os {
             (
                 Some((
@@ -322,9 +324,14 @@ pub async fn collect_info(
         };
         let uptime_s = System::uptime().unwrap_or_default();
         let boot_id = procid::boot_id().ok();
-        Ok((cpu, memory, disks, os_parts, hostname, uptime_s, boot_id))
+        Ok((cpu, memory, os_parts, hostname, uptime_s, boot_id))
     })
     .await?;
+
+    let disks = match disk_task {
+        Some(handle) => Some(handle.await.unwrap_or_default().disks),
+        None => None,
+    };
 
     let hw = match hw {
         Some(handle) => handle.await.unwrap_or_default(),
@@ -552,7 +559,9 @@ async fn procs(_ctx: &Ctx, args: ProcsArgs) -> Result<Procs, ToolError> {
     let mut list = blocking(move || {
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
         let self_pids = procid::self_and_ancestors();
-        let self_uid = legion_os::user::effective_uid().map(|u| u.to_string());
+        let self_uid = legion_os::user::effective_uid()
+            .map(|u| u.to_string())
+            .or_else(legion_os::user::current_windows_sid);
         let self_user = legion_os::user::current_username().ok();
         let is_privileged = legion_os::user::is_privileged();
         let os = std::env::consts::OS;
@@ -767,7 +776,12 @@ fn classify_protected(
     }
     if !is_privileged {
         if let (Some(p_uid), Some(s_uid)) = (proc_uid, self_uid) {
-            if p_uid != s_uid {
+            let same = if os == "windows" {
+                p_uid.eq_ignore_ascii_case(s_uid)
+            } else {
+                p_uid == s_uid
+            };
+            if !same {
                 return Some(ProtectedReason::OtherUser);
             }
         } else if let (Some(p_user), Some(s_user)) = (proc_user, self_user) {
@@ -779,6 +793,11 @@ fn classify_protected(
             if !same {
                 return Some(ProtectedReason::OtherUser);
             }
+        } else if proc_uid.is_none() && proc_user.is_none() {
+            // When the node is not root/elevated and cannot read the process's owner (such as
+            // SYSTEM, service, or high-integrity processes on unelevated Windows), `sys.kill`
+            // refuses it too. Never claim a process is stoppable when the owner cannot be read.
+            return Some(ProtectedReason::OtherUser);
         }
     }
     None
@@ -1947,6 +1966,67 @@ mod tests {
             Some(ProtectedReason::OtherUser)
         );
 
+        // Windows SID comparison when unprivileged (preferred over user names).
+        assert_eq!(
+            classify_protected(
+                204,
+                "svchost.exe",
+                false,
+                Some("S-1-5-18"),
+                None,
+                Some("S-1-5-21-1000-2000-3000-1001"),
+                Some("me"),
+                false,
+                "windows"
+            ),
+            Some(ProtectedReason::OtherUser)
+        );
+        assert_eq!(
+            classify_protected(
+                205,
+                "editor.exe",
+                false,
+                Some("S-1-5-21-1000-2000-3000-1001"),
+                Some("me"),
+                Some("s-1-5-21-1000-2000-3000-1001"),
+                Some("me"),
+                false,
+                "windows"
+            ),
+            None
+        );
+        // Unelevated Windows where SYSTEM / service / high-integrity owner cannot be read at all
+        // must report other_user so the screen never offers Stop where sys.kill refuses.
+        assert_eq!(
+            classify_protected(
+                206,
+                "spoolsv.exe",
+                false,
+                None,
+                None,
+                Some("S-1-5-21-1000-2000-3000-1001"),
+                Some("me"),
+                false,
+                "windows"
+            ),
+            Some(ProtectedReason::OtherUser)
+        );
+        // Elevated Windows administrator can stop non-system processes even without owner info.
+        assert_eq!(
+            classify_protected(
+                207,
+                "spoolsv.exe",
+                false,
+                None,
+                None,
+                Some("S-1-5-21-1000-2000-3000-1001"),
+                Some("me"),
+                true,
+                "windows"
+            ),
+            None
+        );
+
         // Grouped rows: all protected picks first in self > system > other_user order.
         let mut p_self = proc(10, 1.0, 100);
         p_self.is_self = true;
@@ -1984,6 +2064,7 @@ mod tests {
         struct TestInfoTool {
             spec: ToolSpec,
             cfg: ProbeConfig,
+            sample_interval: Duration,
         }
 
         impl Tool for TestInfoTool {
@@ -1997,7 +2078,13 @@ mod tests {
             ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
                 Box::pin(async move {
                     let parsed: InfoArgs = legion_core::parse_args("sys.info", args)?;
-                    let out = collect_info(ctx, parsed, self.cfg.clone()).await?;
+                    let out = collect_info_with_sample_interval(
+                        ctx,
+                        parsed,
+                        self.cfg.clone(),
+                        self.sample_interval,
+                    )
+                    .await?;
                     Ok(serde_json::to_value(out).unwrap())
                 })
             }
@@ -2029,10 +2116,13 @@ mod tests {
                 input_schema: input_schema::<InfoArgs>(),
             },
             cfg,
+            // Use a 5 s CPU sample interval so any accidental sleep fails deterministically
+            // even on slow CI runners, while a skipped sleep finishes well under 2 s.
+            sample_interval: Duration::from_secs(5),
         });
         let node = Arc::new(Node::new(Paths::under(dir.path()), registry));
 
-        // Asking for memory only must not sleep 250 ms and must not run GPU probes.
+        // Asking for memory only must not sleep the CPU sample interval and must not run GPU probes.
         let started = Instant::now();
         let mem_only = node
             .call(Call::new(
@@ -2043,7 +2133,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            started.elapsed() < Duration::from_millis(200),
+            started.elapsed() < Duration::from_secs(2),
             "memory-only call slept unexpectedly: {:?}",
             started.elapsed()
         );
