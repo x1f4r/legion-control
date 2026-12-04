@@ -29,17 +29,17 @@ pub struct Disk {
 
 /// A mount as the system lists it, before anything is dropped.
 #[derive(Clone, Debug)]
-pub(super) struct Mounted {
+pub(crate) struct Mounted {
     /// The device or volume name.
-    pub(super) device: String,
+    pub(crate) device: String,
     /// Its file system type.
-    pub(super) fs: String,
+    pub(crate) fs: String,
     /// Where it is mounted.
-    pub(super) mount: String,
+    pub(crate) mount: String,
     /// Its size in bytes.
-    pub(super) total: u64,
+    pub(crate) total: u64,
     /// The bytes a program could still write.
-    pub(super) available: u64,
+    pub(crate) available: u64,
 }
 
 impl From<&sysinfo::Disk> for Mounted {
@@ -108,7 +108,7 @@ const POOLED: &[&str] = &["apfs", "btrfs", "zfs"];
 /// device by its path (`/dev/sda1`, `server:/export`), or when they are volumes of a pooled file
 /// system reporting exactly the same size and free space, which is how one APFS container or btrfs
 /// pool looks from outside. A device name that is only a label says nothing.
-pub(super) fn summarise(mounts: impl IntoIterator<Item = Mounted>) -> Vec<Disk> {
+pub(crate) fn summarise(mounts: impl IntoIterator<Item = Mounted>) -> Vec<Disk> {
     let mut mounts: Vec<Mounted> = mounts
         .into_iter()
         .filter(|mount| mount.total > 0)
