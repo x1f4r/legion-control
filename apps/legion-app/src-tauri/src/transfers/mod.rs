@@ -175,6 +175,10 @@ pub struct TransferError {
     /// Optional structured sub-reason (for example `"no_handler"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The error's structured details, as [`AppError`] carries them, so the interface can tell a
+    /// sealed-session refusal or a relay's failure from this device having no app for a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 impl From<&AppError> for TransferError {
@@ -194,6 +198,7 @@ impl From<&AppError> for TransferError {
             message: err.message.clone(),
             hint: err.hint.clone(),
             reason,
+            details: err.details.clone(),
         }
     }
 }
@@ -9048,6 +9053,22 @@ mod tests {
         assert_eq!(platform.opened.lock().unwrap().len(), 3);
 
         mgr.shutdown();
+    }
+
+    /// A failed transfer or external open keeps the error's details, so the interface can show a
+    /// sealed-session refusal as one instead of saying no app can open the file.
+    #[test]
+    fn a_transfer_error_keeps_the_details_of_a_seal_refusal() {
+        let refusal = AppError::from(legion_link::testing::local_seal_refusal("studio", "tower"));
+        let err = TransferError::from(&refusal);
+        assert_eq!(err.code, "unsupported");
+        assert_eq!(err.reason.as_deref(), Some("seal_required"));
+        let details = err.details.as_ref().expect("details are kept");
+        assert_eq!(details["reason"], json!("seal_required"));
+        assert_eq!(details["target"], json!("studio"));
+        assert_eq!(details["relay"], json!("tower"));
+        let shown = serde_json::to_value(&err).unwrap();
+        assert_eq!(shown["details"]["reason"], json!("seal_required"));
     }
 
     #[tokio::test]
