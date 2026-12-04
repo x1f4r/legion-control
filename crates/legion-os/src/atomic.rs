@@ -693,19 +693,33 @@ fn move_by_hard_link(
         linked.dev() == current.dev() && linked.ino() == current.ino() && current.nlink() >= 2
     });
     if !still_linked {
+        if fs::symlink_metadata(to).is_err() {
+            // Something removed the new name, not the old one: the file stays where it was.
+            return Err(MoveNoReplaceError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{} was not moved: its new name {} was removed during the move, so it stayed where it was",
+                    from.display(),
+                    to.display()
+                ),
+            )));
+        }
         return Err(MoveNoReplaceError::Changed);
     }
     // Both names lead to the file now, so a failure here loses nothing.
-    fs::remove_file(from).map_err(|err| {
-        MoveNoReplaceError::Io(io::Error::new(
+    match fs::remove_file(from) {
+        Ok(()) => Ok(()),
+        // Someone else let go of the old name in the meantime; the file is at `to` as asked.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MoveNoReplaceError::Io(io::Error::new(
             err.kind(),
             format!(
                 "{} is now also at {}, but its old name could not be removed: {err}",
                 from.display(),
                 to.display()
             ),
-        ))
-    })
+        ))),
+    }
 }
 
 #[cfg(not(unix))]
@@ -1762,6 +1776,41 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(fs::read(&from).unwrap(), b"after");
+        assert_eq!(fs::read(&to).unwrap(), b"before");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_no_replace_fallback_says_the_file_stayed_when_its_new_name_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("notes.txt");
+        let to = dir.path().join("moved.txt");
+        fs::write(&from, b"before").unwrap();
+
+        // Something removes the new name just after the link; the old name must stay, and the
+        // error must not claim a copy at the new name.
+        let result = move_no_replace_fallback(&from, &to, || fs::remove_file(&to).unwrap());
+        match &result {
+            Err(MoveNoReplaceError::Io(err)) => {
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+                assert!(err.to_string().contains("stayed where it was"), "{err}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(&from).unwrap(), b"before");
+        assert!(fs::symlink_metadata(&to).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_no_replace_fallback_is_done_when_the_old_name_is_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("notes.txt");
+        let to = dir.path().join("moved.txt");
+        fs::write(&from, b"before").unwrap();
+
+        let result = move_no_replace_fallback(&from, &to, || fs::remove_file(&from).unwrap());
+        assert!(result.is_ok(), "{result:?}");
         assert_eq!(fs::read(&to).unwrap(), b"before");
     }
 
