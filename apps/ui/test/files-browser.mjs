@@ -1271,6 +1271,215 @@ browserTest(
   }
 });
 
+browserTest(
+  'Files viewer: a file on this computer opens in place, shows in its folder, and is never downloaded; other machines keep the copy flow',
+  { timeout: 90_000 },
+  async (_t, tracker) => {
+    const server = await startStaticUiServer();
+    const browser = await launchBrowser();
+    const consoleErrors = [];
+    const pageErrors = [];
+
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 760, height: 860 }, colorScheme: 'dark' });
+      const page = tracker.attach(await ctx.newPage(), {
+        label: 'local-open',
+        collectConsole: consoleErrors,
+        collectPage: pageErrors,
+      });
+      const viewer = page.locator('.viewer');
+      const openCalls = () => page.evaluate(() => window.__LEGION_MOCK_OPEN_IN_PLACE_CALLS__ || []);
+      const revealCalls = () => page.evaluate(() => window.__LEGION_MOCK_REVEAL_CALLS__ || []);
+      const openTrack = async () => {
+        await page.locator('.list a.row', { hasText: 'legacy-track.wma' }).click();
+        await viewer.getByRole('button', { name: 'Open in another app' }).waitFor();
+      };
+      const closeViewer = async () => {
+        await page.locator('.viewer-top button[aria-label="Close"]').click();
+        await viewer.waitFor({ state: 'hidden' });
+      };
+
+      tracker.setStep('local file: in place, no download');
+      await page.goto(`${server.url}/?mock=formats,local=tower#/files/tower//home/me/Formats`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await page.locator('header.top h1', { hasText: 'Formats' }).waitFor();
+      await openTrack();
+      assert.equal(await viewer.locator('button', { hasText: /Download/ }).count(), 0, 'no Download for a local file');
+      await viewer.getByRole('button', { name: 'Show in folder' }).waitFor();
+      const barOpen = page.locator('.viewer-bar .bar4 button', { hasText: 'Open in' });
+      assert.equal(await barOpen.locator('use').getAttribute('href'), '#i-open-external');
+      const widthBefore = (await barOpen.boundingBox()).width;
+
+      // Pressing twice opens once; the label reads "Opening…" with no progress card or banner.
+      await barOpen.click();
+      await barOpen.click();
+      const opening = page.locator('.viewer-bar .bar4').getByRole('button', { name: 'Opening…' });
+      await opening.waitFor();
+      assert.equal((await opening.boundingBox()).width, widthBefore, 'the busy label keeps the button size');
+      assert.equal(await page.locator('.viewer-open-progress, .viewer-open-banner').count(), 0);
+      await page.locator('.viewer-bar .bar4').getByRole('button', { name: 'Open in…' }).waitFor();
+      assert.deepEqual(await openCalls(), [{ machine: 'tower', path: '/home/me/Formats/legacy-track.wma' }]);
+      assert.equal(await page.locator('.viewer-open-progress, .viewer-open-banner').count(), 0);
+
+      // More: the reveal row sits under the actions; no Download row.
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      const sheet = page.locator('.sheet');
+      await sheet.waitFor();
+      assert.equal(await sheet.locator('button', { hasText: /Download to this/ }).count(), 0);
+      await sheet.getByRole('button', { name: 'Show in folder' }).click();
+      await sheet.waitFor({ state: 'hidden' });
+      assert.deepEqual(await revealCalls(), [{ machine: 'tower', path: '/home/me/Formats/legacy-track.wma' }]);
+
+      tracker.setStep('local file: no app, failure, gone');
+      await page.evaluate(() => window.__LEGION_MOCK__.setLocalOpenOutcome('no_handler'));
+      await viewer.getByRole('button', { name: 'Open in another app' }).click();
+      await viewer.getByText('No app on this computer can open this file', { exact: true }).waitFor();
+      await viewer.getByText('Show in folder to choose an app yourself.', { exact: true }).waitFor();
+      const noAppReveal = viewer.getByRole('button', { name: 'Show in folder' });
+      assert.match(await noAppReveal.getAttribute('class'), /\bprimary\b/, 'reveal is the primary action');
+      assert.equal(await viewer.getByRole('button', { name: 'Try again' }).count(), 0);
+      await noAppReveal.click();
+      assert.equal((await revealCalls()).length, 2);
+      await viewer.getByRole('button', { name: 'Back' }).click();
+
+      await page.evaluate(() => window.__LEGION_MOCK__.setLocalOpenOutcome('failed'));
+      await viewer.getByRole('button', { name: 'Open in another app' }).click();
+      await viewer.getByText("Couldn't open in another app").waitFor();
+      await viewer.getByText("This computer couldn't start an app for this file.").waitFor();
+      assert.match(await viewer.getByRole('button', { name: 'Try again' }).getAttribute('class'), /\bprimary\b/);
+      assert.doesNotMatch(
+        await viewer.getByRole('button', { name: 'Show in folder' }).getAttribute('class'),
+        /\bprimary\b/,
+      );
+      await viewer.getByRole('button', { name: 'Back' }).click();
+
+      await page.evaluate(() => window.__LEGION_MOCK__.setLocalOpenOutcome('not_found'));
+      await viewer.getByRole('button', { name: 'Open in another app' }).click();
+      await viewer.getByText('This file is no longer there.').waitFor();
+      assert.equal(await viewer.getByRole('button', { name: 'Try again' }).count(), 0);
+      assert.equal(await viewer.getByRole('button', { name: 'Show in folder' }).count(), 0);
+      await viewer.getByRole('button', { name: 'Back' }).click();
+      await closeViewer();
+
+      // The item sheet offers Show in folder in Download's place.
+      await page.locator('.list a.row', { hasText: 'legacy-track.wma' }).click({ button: 'right' });
+      const itemSheet = page.locator('.sheet');
+      await itemSheet.getByRole('button', { name: 'Show in folder' }).waitFor();
+      assert.equal(await itemSheet.locator('button.row', { hasText: /Download/ }).count(), 0);
+      await itemSheet.getByRole('button', { name: 'Show in folder' }).click();
+      await itemSheet.waitFor({ state: 'hidden' });
+      assert.equal((await revealCalls()).length, 3);
+
+      // Nothing was copied: Activity has no row for the file.
+      await page.goto(`${server.url}/?mock=formats,local=tower#/activity`, { waitUntil: 'domcontentloaded' });
+      await page.locator('main.main .list').first().waitFor();
+      assert.equal(await page.locator('main.main .row', { hasText: 'legacy-track.wma' }).count(), 0);
+
+      tracker.setStep('other machine: copy flow unchanged');
+      await page.goto(`${server.url}/?mock=formats,local=studio#/files/tower//home/me/Formats`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await page.locator('header.top h1', { hasText: 'Formats' }).waitFor();
+      await page.locator('.list a.row', { hasText: 'legacy-track.wma' }).click({ button: 'right' });
+      await page.locator('.sheet button.row', { hasText: /Download to this/ }).waitFor();
+      assert.equal(await page.locator('.sheet').getByRole('button', { name: 'Show in folder' }).count(), 0);
+      await page.locator('.scrim').click({ position: { x: 10, y: 10 } });
+      await page.locator('.sheet').waitFor({ state: 'hidden' });
+      await openTrack();
+      await viewer.getByRole('button', { name: /Download to this/ }).waitFor();
+      assert.equal(await viewer.getByRole('button', { name: 'Show in folder' }).count(), 0);
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      await page.locator('.sheet').waitFor();
+      assert.equal(await page.locator('.sheet').getByRole('button', { name: 'Show in folder' }).count(), 0);
+      await page.locator('.scrim').click({ position: { x: 10, y: 10 } });
+      await page.locator('.sheet').waitFor({ state: 'hidden' });
+      await viewer.getByRole('button', { name: 'Open in another app' }).click();
+      await viewer.getByText(/Getting it ready…/).waitFor();
+      await viewer.getByRole('button', { name: 'Cancel' }).click();
+      assert.deepEqual(await openCalls(), []);
+
+      tracker.setStep('Activity: show a finished download in its folder');
+      await page.goto(`${server.url}/?mock#/activity`, { waitUntil: 'domcontentloaded' });
+      const doneRow = '.swipe-row:has-text("Tickets.pdf")';
+      await page.locator(doneRow).waitFor();
+      const showCalls = () => page.evaluate(() => window.__LEGION_MOCK_SHOW_IN_FOLDER_CALLS__ || []);
+      // A visible button at the end of the row, not only the swipe.
+      const inlineReveal = page.locator(doneRow).getByRole('button', { name: 'Show in folder', exact: true });
+      await inlineReveal.waitFor();
+      assert.equal(await inlineReveal.locator('use').getAttribute('href'), '#i-files');
+      const geometry = await inlineReveal.evaluate((btn) => {
+        const box = btn.getBoundingClientRect();
+        const glyph = btn.querySelector('svg').getBoundingClientRect();
+        const row = btn.closest('.swipe-row').getBoundingClientRect();
+        return {
+          dx: glyph.left + glyph.width / 2 - (box.left + box.width / 2),
+          dy: glyph.top + glyph.height / 2 - (box.top + box.height / 2),
+          rowDy: box.top + box.height / 2 - (row.top + row.height / 2),
+          glyphRightInset: row.right - glyph.right,
+          restColor: getComputedStyle(btn).color,
+        };
+      });
+      assert.ok(Math.abs(geometry.dx) <= 0.5 && Math.abs(geometry.dy) <= 0.5, `glyph centred: ${JSON.stringify(geometry)}`);
+      assert.ok(Math.abs(geometry.rowDy) <= 0.5, `button centred on the row: ${JSON.stringify(geometry)}`);
+      assert.ok(Math.abs(geometry.glyphRightInset - 14) <= 0.5, `glyph on the row's content edge: ${JSON.stringify(geometry)}`);
+      await page.locator(doneRow).hover();
+      await page.waitForTimeout(200);
+      assert.notEqual(
+        await inlineReveal.evaluate((btn) => getComputedStyle(btn).color),
+        geometry.restColor,
+        'quiet at rest, clearer when the row is hovered',
+      );
+      await inlineReveal.click();
+      assert.deepEqual(await showCalls(), [{ id: 'dt-done-1' }]);
+      assert.ok(page.url().endsWith('#/activity'), 'the button does not open the download');
+      await page.mouse.move(0, 0);
+      // Tab from the row itself reaches the button next.
+      await page.locator(doneRow).locator('button.row').focus();
+      await page.keyboard.press('Tab');
+      assert.ok(
+        await inlineReveal.evaluate((btn) => btn === document.activeElement && btn.matches(':focus-visible')),
+        'keyboard focus lands on the button and is visible',
+      );
+      await page.keyboard.press('Enter');
+      assert.deepEqual(await showCalls(), [{ id: 'dt-done-1' }, { id: 'dt-done-1' }]);
+      // The swipe stays as a shortcut. Swiped open, its action stands in for the button, so the
+      // row never shows Show in folder twice, and the row's text keeps its usual inset.
+      await dispatchSwipe(page, doneRow, { startX: 600, startY: 10, endX: 400, endY: 12 });
+      const swipeReveal = page.locator(`${doneRow} .swipe-action`, { hasText: 'Show in folder' });
+      await swipeReveal.waitFor();
+      await page.locator(`${doneRow} > .transfer-reveal`).waitFor({ state: 'hidden' });
+      assert.equal(
+        await page.locator(doneRow).getByRole('button', { name: 'Show in folder', exact: true }).count(),
+        1,
+        'one Show in folder while swiped open',
+      );
+      const swipedInset = await page
+        .locator(doneRow)
+        .locator('button.row')
+        .evaluate((row) => getComputedStyle(row).paddingRight);
+      assert.equal(swipedInset, '14px', 'the swiped row keeps the padding other swiped rows have');
+      await swipeReveal.click();
+      assert.equal((await showCalls()).length, 3);
+      await inlineReveal.waitFor();
+      // A download moved or deleted since says so in the same words as opening it.
+      await page.evaluate(() => {
+        window.__LEGION_MOCK_GONE_DOWNLOADS__ = ['dt-done-1'];
+      });
+      await inlineReveal.click();
+      await page.locator('.toast-banner', { hasText: /^No longer on this computer\./ }).waitFor();
+      assert.equal((await showCalls()).length, 4);
+
+      await ctx.close();
+      assert.deepEqual(pageErrors, [], `Uncaught page errors (local open): ${pageErrors.join('\n')}`);
+      assert.deepEqual(consoleErrors, [], `Console/CSP errors (local open): ${consoleErrors.join('\n')}`);
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  },
+);
+
 async function maybeOldShot(page, name) {
   if (!OLD_SHOTS_DIR) return;
   fs.mkdirSync(OLD_SHOTS_DIR, { recursive: true });
@@ -1647,7 +1856,7 @@ browserTest(
       const minted = [];
       const revoked = [];
       const externalOpens = [];
-      let towerOpens = 0;
+      const towerOpens = new Map();
       let ticketSeq = 0;
       const nowIso = new Date().toISOString();
       const toolsList = [
@@ -1742,15 +1951,16 @@ browserTest(
             if (command === 'transfer_open_externally') {
               if (payload.machine === 'tower') {
                 // First this device's own seal refusal, which the app flags as its own; then the
-                // same words without the flag, as any machine could write them.
-                towerOpens += 1;
+                // same words without the flag, as any machine could write them. Counted per file.
+                const opens = (towerOpens.get(payload.path) || 0) + 1;
+                towerOpens.set(payload.path, opens);
                 return Promise.reject({
                   code: 'unsupported',
                   message: 'Refused to reach tower through an unsealed relay.',
                   hint: null,
                   machine: 'tower',
                   details: { reason: 'seal_required', cause: 'relay_too_old', target: 'tower', relay: 'studio' },
-                  ...(towerOpens === 1 ? { local: true } : {}),
+                  ...(opens === 1 ? { local: true } : {}),
                 });
               }
               externalOpens.push({ machine: payload.machine, path: payload.path });
@@ -1845,14 +2055,33 @@ browserTest(
     await page.locator('.viewer').waitFor({ state: 'hidden', timeout: 5_000 });
 
     // On tower, the open meets a seal refusal. The viewer shows this device's own refusal as one,
-    // and the same words without the app's flag as a plain failure, never as a missing app.
+    // and the same words without the app's flag as a plain failure, never as a missing app. A
+    // picture shows it in the banner under the preview, a file without a preview in its card.
     await page.locator('.split-left a.row', { hasText: 'tower' }).click();
+    await page
+      .locator('.split-right a.cell[aria-label="photo.png"], .split-right a.row:has-text("photo.png")')
+      .first()
+      .click();
+    await page.locator('.viewer img.viewer-img').waitFor({ timeout: 10_000 });
+    await page.locator('.viewer-bar .bar4').getByRole('button', { name: 'Open in…' }).click();
+    const sealBanner = page.locator('.viewer-open-banner.error');
+    await sealBanner.getByText('studio needs an update before it can pass a sealed connection along to tower.').waitFor({ timeout: 5_000 });
+    assert.doesNotMatch(await sealBanner.innerText(), /No app/);
+    assert.equal(await sealBanner.locator('.btn.primary').count(), 0, 'a seal refusal never leads with a button');
+    await sealBanner.getByRole('button', { name: 'Dismiss' }).click();
+    await sealBanner.waitFor({ state: 'hidden', timeout: 5_000 });
+    await page.locator('.viewer-top button[aria-label="Close"]').click();
+    await page.locator('.viewer').waitFor({ state: 'hidden', timeout: 5_000 });
+
     await page
       .locator('.split-right a.cell[aria-label="notes.pdf"], .split-right a.row:has-text("notes.pdf")')
       .first()
       .click();
     await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).click();
-    await page.locator('.viewer .said strong', { hasText: "Couldn't reach this file" }).waitFor({ timeout: 5_000 });
+    const sealCard = page.locator('.viewer .said');
+    await sealCard.locator('strong', { hasText: "Couldn't reach this file" }).waitFor({ timeout: 5_000 });
+    await sealCard.getByText('studio needs an update before it can pass a sealed connection along to tower.').waitFor();
+    assert.doesNotMatch(await sealCard.innerText(), /No app/);
     await page.locator('.viewer').getByRole('button', { name: 'Try again' }).click();
     await page
       .locator('.viewer .said strong', { hasText: "Couldn't open in another app" })
@@ -1868,6 +2097,7 @@ browserTest(
         ['local', '/home/me/studio/clip.webm'],
         ['tower', '/home/me/tower/photo.png'],
         ['tower', '/home/me/tower/clip.webm'],
+        ['tower', '/home/me/tower/photo.png'],
       ],
     );
     assert.deepEqual(

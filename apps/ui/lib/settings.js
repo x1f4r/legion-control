@@ -679,6 +679,19 @@ export function formatDisagreementNotice(disagreement, technical = false) {
 }
 
 /**
+ * A paired machine stored under `local`, the name the desktop app keeps for this computer. Older
+ * versions could pair one; while it is stored, this computer isn't available, so Settings asks to
+ * forget it. Only the app's backend sets `reserved_name`, and only where this computer has its
+ * own connection, so the phone apps never show it.
+ */
+export function isReservedNameConnection(entry) {
+  return Boolean(entry?.reserved_name) && entry?.via !== 'local' && !entry?.isLocalComputer;
+}
+
+export const RESERVED_NAME_HINT =
+  "Legion keeps that name for this computer, so this computer isn't available while that machine is paired. Forget it, then pair it again under another name.";
+
+/**
  * Describes how this device reaches a machine for Settings -> Connections.
  * Never exposes tool names when `technical` is false.
  */

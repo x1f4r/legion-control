@@ -4584,6 +4584,20 @@ export function FilesView({
     [machineCapsFor, link],
   );
 
+  // Shows a file or folder on this computer in the file manager (desktop app only).
+  const revealLocalEntry = useCallback(
+    (machine, entry) => {
+      if (typeof link?.revealLocalFile !== 'function') return;
+      link.revealLocalFile({ machine, path: entry.path }).catch((err) => {
+        onToast(
+          plainErrorMessage(err, "Couldn't show this in its folder.", { technical, deviceNoun }),
+          { tone: 'error' },
+        );
+      });
+    },
+    [link, onToast, technical, deviceNoun],
+  );
+
   const requestDelete = useCallback(
     (machine, items) => {
       const targetCaps = machineCapsFor(machine);
@@ -5289,6 +5303,9 @@ export function FilesView({
                 onSendTo=${(items) =>
                   filesActions.openSheet({ kind: 'send', sourceMachine: sheet.machine, items })}
                 onDownload=${(item) => startDownload(sheet.machine, [item])}
+                onReveal=${machineCapsFor(sheet.machine).hasReveal && link?.isLocalMachine?.(sheet.machine) === true
+                  ? (item) => revealLocalEntry(sheet.machine, item)
+                  : null}
                 onToggleStar=${(item) => toggleStar(sheet.machine, item)}
                 onTogglePin=${(item) => togglePin(sheet.machine, item)}
                 onRename=${(item) =>

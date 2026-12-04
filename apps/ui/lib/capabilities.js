@@ -223,11 +223,16 @@ export function computeFileCapabilities({
 
   const hasContentUrl = isKnown && linkHasContent && linkAllowsMachineContent && catalogSupportsContent;
 
+  // A file on this computer is already here: there is nothing to download, and it can be shown
+  // in its folder instead (desktop app only).
+  const isLocal = typeof link?.isLocalMachine === 'function' && link.isLocalMachine(machine) === true;
   const hasDownload =
     isKnown &&
+    !isLocal &&
     typeof link?.download === 'function' &&
     (link?.kind !== 'http' || hasContentUrl);
   const hasOpenExternally = isKnown && typeof link?.openExternally === 'function';
+  const hasReveal = typeof link?.revealLocalFile === 'function';
   const hasUpload = isKnown && typeof link?.upload === 'function';
   const hasDeviceTransfers = typeof link?.transfers === 'function';
 
@@ -261,6 +266,7 @@ export function computeFileCapabilities({
     hasContentUrl,
     hasDownload,
     hasOpenExternally,
+    hasReveal,
     hasUpload,
     hasDeviceTransfers,
   };

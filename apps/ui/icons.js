@@ -97,6 +97,10 @@ export function IconSprite() {
       <symbol id="i-send" viewBox="0 0 24 24">
         <path d="M3 12h10.8M8.8 7 13.8 12l-5 5M18 7v10" />
       </symbol>
+      <symbol id="i-open-external" viewBox="0 0 24 24">
+        <path d="M10.3 4.7h-4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4" />
+        <path d="M10.8 13.2 19.3 4.7M14.3 4.7h5v5" />
+      </symbol>
       <symbol id="i-star" viewBox="0 0 24 24">
         <path d="m12 2.9 2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.9-5.4 2.9 1-6-4.3-4.2 6-.9z" />
       </symbol>
