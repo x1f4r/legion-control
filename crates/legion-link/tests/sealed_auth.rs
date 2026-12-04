@@ -37,11 +37,19 @@ fn link_to(fleet: &Arc<SealedFleet>, studio_sealed: bool) -> Link {
     Link::with_opener(config, LinkOptions::default(), fleet.opener())
 }
 
+/// `studio` refused this device inside the tunnel `tower` carried, and the error says which relay
+/// that tunnel came through.
 fn assert_removed_device(err: &ErrorBody) {
     assert_eq!(err.code, ErrorCode::Denied, "{err:?}");
     assert_eq!(
         err.details.as_ref().and_then(|d| d.get("reason")),
         Some(&json!(REASON_DEVICE_REMOVED_OR_UNKNOWN)),
+        "{err:?}"
+    );
+    assert_eq!(err.machine.as_deref(), Some("studio"), "{err:?}");
+    assert_eq!(
+        err.details.as_ref().and_then(|d| d.get("relay")),
+        Some(&json!("tower")),
         "{err:?}"
     );
 }
