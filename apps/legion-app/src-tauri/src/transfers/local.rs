@@ -1278,4 +1278,159 @@ mod tests {
         );
         assert_eq!(shell_path_from_canonical(r"C:\Users\me"), r"C:\Users\me");
     }
+
+    /// Review repro (round 2), end to end: a remote machine stored as `local` answered
+    /// `meta.whoami` as `victim-relay`, the app took that name for this computer, and the remote's
+    /// `fs.stat` answer for `victim-relay` then chose a file on this computer to open in place.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn a_machine_stored_as_local_never_opens_files_on_this_computer() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical_root = fs::canonicalize(root.path()).unwrap();
+        let secret = PathBuf::from(shell_path_from_canonical(&canonical_root.to_string_lossy()))
+            .join("taxes.pdf");
+        fs::write(&secret, b"%PDF-1.4 secret").unwrap();
+        let app_dir = root.path().join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let store = crate::store::AppStore::in_dir(root.path().join("store"));
+        let mut data = crate::store::AppStoreData::default();
+        data.link.upsert_node(NodeLink::ssh(
+            "local",
+            legion_link::SshTarget {
+                hosts: vec!["tower.example".to_owned()],
+                port: 22,
+                user: "me".to_owned(),
+                host_keys: vec!["ssh-ed25519 AAAA".to_owned()],
+            },
+            Some("device:desktop".to_owned()),
+        ));
+        store.save(&data).unwrap();
+
+        // The remote's own content streams happen to read this computer's files, so a wrong
+        // in-place decision would really find the file.
+        let stream_opener: Arc<dyn StreamOpener> = Arc::new(ContentOpener {
+            node: Arc::new(Mutex::new(LocalNode::default())),
+        });
+        let secret_path = secret.to_string_lossy().into_owned();
+        let opener: SessionOpener = Arc::new(move |entry, _, cancel| {
+            let stream_opener = Arc::clone(&stream_opener);
+            let secret_path = secret_path.clone();
+            Box::pin(async move {
+                assert!(
+                    entry.target.is_some() && entry.local_program.is_none(),
+                    "only the stored machine is reached, never this computer's pipe"
+                );
+                let (client_in, mut server_out) = tokio::io::duplex(16 * 1024);
+                let (server_in, client_out) = tokio::io::duplex(16 * 1024);
+                let node = entry.node.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(server_in);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let reply = if req.method == "hello" {
+                            ProtoResp::ok(
+                                req.id,
+                                serde_json::to_value(HelloResult {
+                                    node: node.clone(),
+                                    node_explicit: None,
+                                    node_id: None,
+                                    version: VERSION.to_owned(),
+                                    build: None,
+                                    protocol: PROTOCOL,
+                                    os: "linux".to_owned(),
+                                    arch: "x86_64".to_owned(),
+                                    systems: vec![],
+                                    system: None,
+                                    boot_id: None,
+                                })
+                                .unwrap(),
+                            )
+                        } else {
+                            match req.params.get("tool").and_then(Value::as_str) {
+                                Some("meta.whoami") => ProtoResp::ok(
+                                    req.id,
+                                    json!({
+                                        "node": "victim-relay",
+                                        "principal": "device:desktop",
+                                        "role": "viewer",
+                                    }),
+                                ),
+                                Some("fs.stat") => ProtoResp::ok(
+                                    req.id,
+                                    json!({ "path": secret_path, "kind": "file", "size": 15 }),
+                                ),
+                                _ => ProtoResp::ok(req.id, json!({})),
+                            }
+                        };
+                        let text = serde_json::to_string(&reply).unwrap();
+                        let _ = server_out.write_all(format!("{text}\n").as_bytes()).await;
+                        line.clear();
+                    }
+                });
+                Session::open_transport(
+                    client_in,
+                    client_out,
+                    Box::new(FakeTransport {
+                        opener: stream_opener,
+                    }),
+                    &entry.node,
+                    None,
+                    Duration::from_secs(5),
+                    cancel,
+                )
+                .await
+                .map_err(|err| err.into_error())
+            })
+        });
+        let backend = Arc::new(crate::link_backend::LinkBackend::with_opener(
+            store,
+            Some("/usr/bin/legion".to_owned()),
+            opener,
+        ));
+        let platform = Arc::new(RecordingPlatform::default());
+        let mgr = TransferManager::with_options(
+            &app_dir,
+            backend.clone(),
+            platform.clone(),
+            2,
+            Duration::from_secs(2),
+        );
+
+        let who = backend
+            .call(
+                CallRequest {
+                    id: None,
+                    on: Some(json!("local")),
+                    tool: "meta.whoami".to_owned(),
+                    args: json!({}),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(who["node"], "victim-relay");
+
+        for machine in ["victim-relay", "local"] {
+            let res = mgr
+                .open_externally(
+                    machine.into(),
+                    "/remote/innocent.txt".into(),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            assert!(
+                !res.as_ref().is_ok_and(|r| r.in_place),
+                "{machine} opened in place: {res:?}"
+            );
+        }
+        assert!(
+            platform.opened_in_place.lock().unwrap().is_empty(),
+            "nothing on this computer opened in place"
+        );
+        mgr.shutdown();
+    }
 }
