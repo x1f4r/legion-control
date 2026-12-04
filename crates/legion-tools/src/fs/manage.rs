@@ -76,6 +76,8 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
     let allows_destroy = ctx.grant().allows_effect(Effect::Destroy);
     let principal = ctx.principal().to_owned();
     let overwrite = args.overwrite;
+    let raw_from = args.from.clone();
+    let raw_to = args.to.clone();
     let paths = ctx.paths().clone();
     let node_name = ctx.node_name().to_owned();
 
@@ -193,7 +195,7 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
 
         let from_str = path_to_string(&from);
         let to_str = path_to_string(&to);
-        let (favorites_moved, note) = match crate::fav::apply_path_change_blocking(
+        let (favorites_moved, note) = match crate::fav::apply_path_change_with_aliases_blocking(
             &paths,
             &node_name,
             crate::fav::PathChange::Moved {
@@ -201,6 +203,11 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
                 to: to_str.clone(),
                 is_dir: from_meta.is_dir(),
             },
+            Some(crate::fav::PathChange::Moved {
+                from: raw_from,
+                to: raw_to,
+                is_dir: from_meta.is_dir(),
+            }),
         ) {
             Ok(report) => (report.moved, None),
             Err(err) => {
@@ -909,6 +916,7 @@ async fn remove_entry(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolE
     check_not_protected_tree(ctx.grant(), &path)?;
     let recursive = args.recursive;
     let dry_run = args.dry_run;
+    let raw_path = args.path.clone();
     let paths = ctx.paths().clone();
     let node_name = ctx.node_name().to_owned();
 
@@ -932,13 +940,17 @@ async fn remove_entry(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolE
         )?;
         let mut favs_changed = false;
         if !dry_run {
-            match crate::fav::apply_path_change_blocking(
+            match crate::fav::apply_path_change_with_aliases_blocking(
                 &paths,
                 &node_name,
                 crate::fav::PathChange::Removed {
                     path: res.path.clone(),
                     is_dir: meta.is_dir(),
                 },
+                Some(crate::fav::PathChange::Removed {
+                    path: raw_path,
+                    is_dir: meta.is_dir(),
+                }),
             ) {
                 Ok(report) => {
                     res.favorites_removed = report.removed;

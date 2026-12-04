@@ -5721,3 +5721,101 @@ allow = ["fs.move", "fs.stat"]
         "expected note explaining favourites update error, got {mv2:?}"
     );
 }
+
+#[tokio::test]
+async fn fs_move_drops_auto_label_keeps_custom_label_and_follows_symlinked_folder_favorites() {
+    let f = Fixture::new();
+    let notes = f.work.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let plan = notes.join("plan.md");
+    std::fs::write(&plan, "# Plan\n").unwrap();
+
+    // Add star with label == filename (the way the shipped app sets it).
+    f.call(
+        "fav.add",
+        json!({"path": f.p(&plan), "label": "plan.md", "pinned": true}),
+    )
+    .await
+    .unwrap();
+
+    // Also add a second pinned favourite afterwards so we can verify pinned ordering doesn't jump.
+    let other = notes.join("other.md");
+    std::fs::write(&other, "# Other\n").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    f.call(
+        "fav.add",
+        json!({"path": f.p(&other), "label": "Custom", "pinned": true}),
+    )
+    .await
+    .unwrap();
+
+    let before = f.call("fav.list", json!({})).await.unwrap();
+    let before_entries = before["entries"].as_array().unwrap();
+    let plan_added_before = before_entries
+        .iter()
+        .find(|e| e["path"] == json!(f.p(&plan)))
+        .unwrap()["added_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let roadmap = notes.join("roadmap.md");
+    let mv = f
+        .call("fs.move", json!({"from": f.p(&plan), "to": f.p(&roadmap)}))
+        .await
+        .unwrap();
+    assert_eq!(mv["favorites_moved"], json!(1));
+
+    let after = f.call("fav.list", json!({})).await.unwrap();
+    let after_entries = after["entries"].as_array().unwrap();
+    let roadmap_entry = after_entries
+        .iter()
+        .find(|e| e["path"] == json!(f.p(&roadmap)))
+        .unwrap();
+    assert!(
+        roadmap_entry.get("label").is_none() || roadmap_entry["label"].is_null(),
+        "stale auto-label matching old file name must be dropped, got {roadmap_entry:?}"
+    );
+    assert_eq!(
+        roadmap_entry["added_at"].as_str(),
+        Some(plan_added_before.as_str()),
+        "renamed pinned item must keep its original added_at so it does not jump to the front"
+    );
+
+    // Move through a symlinked parent folder rewrites the stored symlink-form favourite too.
+    #[cfg(unix)]
+    {
+        let real_dir = f.work.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = f.work.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let doc = real_dir.join("doc.md");
+        std::fs::write(&doc, "hello").unwrap();
+
+        let link_doc = link_dir.join("doc.md");
+        let link_doc2 = link_dir.join("doc2.md");
+        f.call("fav.add", json!({"path": f.p(&link_doc)}))
+            .await
+            .unwrap();
+        let mv_link = f
+            .call(
+                "fs.move",
+                json!({"from": f.p(&link_doc), "to": f.p(&link_doc2)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mv_link["favorites_moved"], json!(1));
+        let listed = f.call("fav.list", json!({})).await.unwrap();
+        let link_paths: Vec<&str> = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
+        assert!(
+            link_paths.contains(&f.p(&link_doc2).as_str()),
+            "expected symlink-form favourite updated to {}, got {link_paths:?}",
+            f.p(&link_doc2)
+        );
+    }
+}
