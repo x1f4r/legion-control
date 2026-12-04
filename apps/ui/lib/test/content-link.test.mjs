@@ -111,7 +111,8 @@ test('createHttpLink contentUrl surfaces auth, argument, server, and network err
 test('createHttpLink content errors keep their details and mark only the machine asked', async () => {
   const prevWindow = globalThis.window;
   globalThis.window = { location: { origin: 'http://127.0.0.1:4433' } };
-  // A relay's error may name any machine; a seal refusal is about the route, not the machine.
+  // A relay's error may name any machine. One that says it is a seal refusal is not one here (this
+  // client opens no sealed sessions), but still names a relay, so it is about the route.
   const answers = {
     studio: {
       code: 'unsupported',
@@ -166,7 +167,7 @@ test('createHttpLink content errors keep their details and mark only the machine
     assert.equal((await link.state()).ready, true);
     await assert.rejects(() => link.contentUrl({ machine: 'studio', path: '~/a.jpg' }), {
       code: 'unsupported',
-      details: answers.studio.details,
+      details: { target: 'studio', relay: 'tower' },
     });
     for (const machine of ['studio', 'tower']) {
       assert.equal(link.supportsContentFor(machine), true, machine);

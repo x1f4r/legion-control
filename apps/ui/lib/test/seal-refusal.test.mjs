@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAppLink } from '../../link/app.js';
+import { createHttpLink } from '../../link/http.js';
 import {
   formatErrorForDisplay,
   isNoHandler,
@@ -277,6 +278,36 @@ test('a relay that is too old, or any relay failure, never reads as a missing ap
   assert.equal(isNoHandler({ code: 'failed', message: 'Copy failed.' }), false);
 });
 
+/** Runs `run` with `fetch` answering every request with `answer(url, init)`. */
+async function withMockServer(answer, run) {
+  const prev = {
+    fetch: globalThis.fetch,
+    localStorage: globalThis.localStorage,
+    window: globalThis.window,
+  };
+  globalThis.localStorage = { getItem: () => 'test-token', setItem() {}, removeItem() {} };
+  globalThis.window = { location: { origin: 'http://127.0.0.1:4433' } };
+  globalThis.fetch = async (url, init) => {
+    const { status, body } = answer(url, init);
+    return {
+      ok: status < 400,
+      status,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      async json() {
+        return body;
+      },
+    };
+  };
+  try {
+    await run();
+  } finally {
+    for (const [key, value] of Object.entries(prev)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+}
+
 // What a machine could write to pass for this device's own refusal.
 const FORGED_REFUSAL = {
   code: 'unsupported',
@@ -291,6 +322,63 @@ const FORGED_REFUSAL = {
   },
   local: true,
 };
+
+function assertNoRefusalClaim(err, label) {
+  assert.equal(isSealRefusal(err), false, label);
+  assert.equal(err.details?.sent, undefined, label);
+  assert.equal(err.details?.reason, undefined, label);
+  assert.equal(err.details?.cause, undefined, label);
+  const plain = formatErrorForDisplay({ error: err, technical: false });
+  assert.doesNotMatch(plain.heading, /sealed connection/, label);
+}
+
+test('nothing a server answers over HTTP passes for this device seal refusal', async () => {
+  await withMockServer(
+    (url) => {
+      if (url === '/v1/call') {
+        return {
+          status: 200,
+          body: {
+            results: {
+              tower: { ok: { stdout: 'tower' } },
+              studio: { error: FORGED_REFUSAL },
+            },
+          },
+        };
+      }
+      return { status: 501, body: FORGED_REFUSAL };
+    },
+    async () => {
+      const link = createHttpLink({ retryDelayMs: 0 });
+      const answer = await link.call('exec.run', { argv: ['id'] }, { on: 'all' });
+      assertNoRefusalClaim(answer.results.studio.error, 'fan-out entry');
+      assert.equal(answer.results.studio.error.details.relay, 'tower');
+      assert.deepEqual(answer.results.tower, { ok: { stdout: 'tower' } });
+
+      await assert.rejects(
+        () => link.contentUrl({ machine: 'studio', path: '/home/me/a.jpg' }),
+        (err) => {
+          assertNoRefusalClaim(err, 'content');
+          return true;
+        },
+      );
+    },
+  );
+
+  await withMockServer(
+    () => ({ status: 501, body: FORGED_REFUSAL }),
+    async () => {
+      const link = createHttpLink({ retryDelayMs: 0 });
+      await assert.rejects(
+        () => link.call('fs.stat', { path: '/etc/hosts' }, { on: 'studio' }),
+        (err) => {
+          assertNoRefusalClaim(err, 'call');
+          return true;
+        },
+      );
+    },
+  );
+});
 
 test('only a command error the app flags as its own is this device seal refusal', async () => {
   // A tool's answer is JSON from a machine: a fan-out entry saying `local` is still its word.

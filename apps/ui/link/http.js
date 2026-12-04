@@ -86,6 +86,36 @@ function waitAbortable(ms, signal) {
   });
 }
 
+/**
+ * An error's `details` without what only a client's own router may say: that the request was never
+ * sent (`sent`), or that the client refused it because the machine takes only sealed sessions
+ * (`reason: 'seal_required'` with its `cause`). This client opens no sealed sessions, so nothing
+ * the server answers is its own refusal, whichever machine wrote it.
+ */
+function withoutClientClaims(details) {
+  if (!details || typeof details !== 'object' || Array.isArray(details)) return null;
+  const { sent: _sent, ...kept } = details;
+  if (kept.reason === 'seal_required') {
+    delete kept.reason;
+    delete kept.cause;
+  }
+  return Object.keys(kept).length > 0 ? kept : null;
+}
+
+/** A fan-out answer with every machine's error read as `withoutClientClaims` reads one. */
+function fanOutFromServer(value) {
+  if (!isFanOut(value)) return value;
+  const results = {};
+  for (const [machine, entry] of Object.entries(value.results)) {
+    const error = entry?.error;
+    results[machine] =
+      error && typeof error === 'object' && 'details' in error
+        ? { ...entry, error: { ...error, details: withoutClientClaims(error.details) } }
+        : entry;
+  }
+  return { results };
+}
+
 function toError(body, status) {
   if (body && typeof body === 'object' && typeof body.message === 'string') {
     return {
@@ -93,7 +123,7 @@ function toError(body, status) {
       message: body.message,
       hint: body.hint || null,
       machine: body.machine || null,
-      details: body.details && typeof body.details === 'object' ? body.details : null,
+      details: withoutClientClaims(body.details),
       status: status || null,
     };
   }
@@ -348,11 +378,11 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
           }
         } else if (frame.event === 'result') {
           settled = true;
-          outcome = frame.data;
+          outcome = fanOutFromServer(frame.data);
         } else if (frame.event === 'error') {
           settled = true;
           if (isFanOut(frame.data)) {
-            outcome = frame.data;
+            outcome = fanOutFromServer(frame.data);
           } else {
             failure = toError(frame.data, res.status);
           }
@@ -409,13 +439,10 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       parsed = null;
     }
 
-    if (res.ok) {
-      noteCapabilityContact(tool, on, parsed);
-      return parsed;
-    }
-    if (isFanOut(parsed)) {
-      noteCapabilityContact(tool, on, parsed);
-      return parsed;
+    if (res.ok || isFanOut(parsed)) {
+      const answer = fanOutFromServer(parsed);
+      noteCapabilityContact(tool, on, answer);
+      return answer;
     }
     throw toError(parsed, res.status);
   }
