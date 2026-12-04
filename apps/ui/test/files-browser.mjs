@@ -1775,7 +1775,7 @@ browserTest(
       const minted = [];
       const revoked = [];
       const externalOpens = [];
-      let towerOpens = 0;
+      const towerOpens = new Map();
       let ticketSeq = 0;
       const nowIso = new Date().toISOString();
       const toolsList = [
@@ -1870,15 +1870,16 @@ browserTest(
             if (command === 'transfer_open_externally') {
               if (payload.machine === 'tower') {
                 // First this device's own seal refusal, which the app flags as its own; then the
-                // same words without the flag, as any machine could write them.
-                towerOpens += 1;
+                // same words without the flag, as any machine could write them. Counted per file.
+                const opens = (towerOpens.get(payload.path) || 0) + 1;
+                towerOpens.set(payload.path, opens);
                 return Promise.reject({
                   code: 'unsupported',
                   message: 'Refused to reach tower through an unsealed relay.',
                   hint: null,
                   machine: 'tower',
                   details: { reason: 'seal_required', cause: 'relay_too_old', target: 'tower', relay: 'studio' },
-                  ...(towerOpens === 1 ? { local: true } : {}),
+                  ...(opens === 1 ? { local: true } : {}),
                 });
               }
               externalOpens.push({ machine: payload.machine, path: payload.path });
@@ -1973,14 +1974,33 @@ browserTest(
     await page.locator('.viewer').waitFor({ state: 'hidden', timeout: 5_000 });
 
     // On tower, the open meets a seal refusal. The viewer shows this device's own refusal as one,
-    // and the same words without the app's flag as a plain failure, never as a missing app.
+    // and the same words without the app's flag as a plain failure, never as a missing app. A
+    // picture shows it in the banner under the preview, a file without a preview in its card.
     await page.locator('.split-left a.row', { hasText: 'tower' }).click();
+    await page
+      .locator('.split-right a.cell[aria-label="photo.png"], .split-right a.row:has-text("photo.png")')
+      .first()
+      .click();
+    await page.locator('.viewer img.viewer-img').waitFor({ timeout: 10_000 });
+    await page.locator('.viewer-bar .bar4').getByRole('button', { name: 'Open in…' }).click();
+    const sealBanner = page.locator('.viewer-open-banner.error');
+    await sealBanner.getByText('studio needs an update before it can pass a sealed connection along to tower.').waitFor({ timeout: 5_000 });
+    assert.doesNotMatch(await sealBanner.innerText(), /No app/);
+    assert.equal(await sealBanner.locator('.btn.primary').count(), 0, 'a seal refusal never leads with a button');
+    await sealBanner.getByRole('button', { name: 'Dismiss' }).click();
+    await sealBanner.waitFor({ state: 'hidden', timeout: 5_000 });
+    await page.locator('.viewer-top button[aria-label="Close"]').click();
+    await page.locator('.viewer').waitFor({ state: 'hidden', timeout: 5_000 });
+
     await page
       .locator('.split-right a.cell[aria-label="notes.pdf"], .split-right a.row:has-text("notes.pdf")')
       .first()
       .click();
     await page.locator('.viewer').getByRole('button', { name: 'Open in another app' }).click();
-    await page.locator('.viewer .said strong', { hasText: "Couldn't reach this file" }).waitFor({ timeout: 5_000 });
+    const sealCard = page.locator('.viewer .said');
+    await sealCard.locator('strong', { hasText: "Couldn't reach this file" }).waitFor({ timeout: 5_000 });
+    await sealCard.getByText('studio needs an update before it can pass a sealed connection along to tower.').waitFor();
+    assert.doesNotMatch(await sealCard.innerText(), /No app/);
     await page.locator('.viewer').getByRole('button', { name: 'Try again' }).click();
     await page
       .locator('.viewer .said strong', { hasText: "Couldn't open in another app" })
@@ -1996,6 +2016,7 @@ browserTest(
         ['local', '/home/me/studio/clip.webm'],
         ['tower', '/home/me/tower/photo.png'],
         ['tower', '/home/me/tower/clip.webm'],
+        ['tower', '/home/me/tower/photo.png'],
       ],
     );
     assert.deepEqual(
