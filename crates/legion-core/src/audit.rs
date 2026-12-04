@@ -682,12 +682,23 @@ fn passes_a_secret_flag(text: &str) -> bool {
 /// A command line in one string with a secret written against its short flag: `mysql -phunter2`.
 /// It is split as a shell splits it, which needs no space around `;`, `|`, `&` or a line break:
 /// they end a word wherever they stand (`echo hi;mysql`), and outside quotes they end the command
-/// too. Quotes, and the `(`, `$(` or backticks of a group, are not part of a word.
+/// too. A backslash outside single quotes makes the next character an ordinary one (`\"`, `\;`).
+/// Quotes, and the `(`, `$(` or backticks of a group, are not part of a word.
 fn attaches_a_secret_flag(text: &str) -> bool {
     let mut attached = AttachedSecrets::default();
     let mut quote = None;
+    let mut escaped = false;
     let mut start = 0;
     for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        // The space after the end always ends the last word, even after a backslash.
+        if escaped && at < text.len() {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
         let separates = matches!(c, ';' | '|' | '&' | '\n');
         if !(separates || c.is_whitespace()) {
             if matches!(c, '"' | '\'') {
@@ -1005,6 +1016,25 @@ mod tests {
         ] {
             assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
             assert_eq!(redact_message(plain), json!(plain), "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_end_the_quoted_text() {
+        // `\"` inside double quotes is a quote character, not the end of the quoted text, so a
+        // separator after it is still quoted and does not end the program's command.
+        for line in [
+            r#"curl -d "{\"url\":\"https://example.com/?a=1&b=2\"}" -ume:hunter2"#,
+            r#"curl -d "{\"msg\":\"a;b\"}" -ume:hunter2"#,
+            r#"curl -H "X-Note: \"a|b\"" -ume:hunter2"#,
+            r#"mysql -e "SELECT \"a;b\"" -phunter2"#,
+            r"mysql -e a\;b -phunter2",
+            r"mysql -phunter2\",
+        ] {
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+        }
+        for line in [r#"mysql -e "a\"b"; patch -p1"#, r"mysql -e 'a\'; patch -p1"] {
+            assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
         }
     }
 
