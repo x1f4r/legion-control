@@ -579,16 +579,19 @@ const UNREPORTED_PART_WORDS = {
   fans: 'fan speed',
 };
 
+/** Reasons that pass: a probe that was slow, or already answering another call. */
+export const TRANSIENT_REASONS = new Set(['timed_out', 'busy']);
+
 /**
- * Counts, per part, how many ticks in a row reported `timed_out`. A part whose section was not
- * asked for keeps its count; an asked section without `timed_out` resets it.
+ * Counts, per part, how many ticks in a row reported `timed_out` or `busy`. A part whose section
+ * was not asked for keeps its count; an asked section without either resets it.
  */
 export function nextTimedOutStreaks(prev, unreported, askedParts = null) {
   const next = new Map(prev instanceof Map ? prev : []);
   const asked = askedParts ? new Set(askedParts) : null;
   const timedOut = new Set(
     (Array.isArray(unreported) ? unreported : [])
-      .filter((u) => u && u.reason === 'timed_out')
+      .filter((u) => u && TRANSIENT_REASONS.has(u.reason))
       .map((u) => u.part),
   );
   for (const part of Object.keys(UNREPORTED_PART_SECTION)) {
@@ -606,7 +609,7 @@ function notExposedSentence(osFamily) {
 
 /**
  * One item per part the machine says it cannot report, in the node's order, with the sentence
- * that explains why. `timed_out` counts only once it happened on three ticks in a row.
+ * that explains why. `timed_out` and `busy` count only once they happened on three ticks in a row.
  */
 export function describeUnreported(sysInfo, { machine = 'This machine', timedOutStreaks = null } = {}) {
   const list = Array.isArray(sysInfo?.unreported) ? sysInfo.unreported : [];
@@ -619,7 +622,7 @@ export function describeUnreported(sysInfo, { machine = 'This machine', timedOut
   for (const entry of list) {
     if (!entry || typeof entry.part !== 'string' || !UNREPORTED_PART_WORDS[entry.part]) continue;
     if (seen.has(entry.part)) continue;
-    if (entry.reason === 'timed_out') {
+    if (TRANSIENT_REASONS.has(entry.reason)) {
       const streak = timedOutStreaks instanceof Map ? timedOutStreaks.get(entry.part) || 0 : 0;
       if (streak < TIMED_OUT_STREAK) continue;
     }
@@ -644,6 +647,9 @@ export function describeUnreported(sysInfo, { machine = 'This machine', timedOut
         break;
       case 'timed_out':
         sentence = 'This took too long to answer.';
+        break;
+      case 'busy':
+        sentence = 'Another request was reading this each time Legion asked.';
         break;
       default:
         continue;
@@ -684,13 +690,57 @@ const PART_KEYS = {
 };
 
 /**
+ * Parts the reply left out for a moment (`busy` or `timed_out`, fewer than three ticks in a row).
+ * Their last values stay on screen instead of the row blinking out for one tick.
+ */
+export function transientParts(unreported, streaks) {
+  const out = new Set();
+  for (const u of Array.isArray(unreported) ? unreported : []) {
+    if (!u || !TRANSIENT_REASONS.has(u.reason)) continue;
+    const streak = streaks instanceof Map ? streaks.get(u.part) || 0 : 0;
+    if (streak < TIMED_OUT_STREAK) out.add(u.part);
+  }
+  return out;
+}
+
+function gpuIdentity(gpu, idx) {
+  return gpu?.id || gpu?.name || `#${idx}`;
+}
+
+function carryTransient(merged, prev, carry) {
+  if (!(carry instanceof Set) || carry.size === 0 || !prev) return merged;
+  const out = { ...merged };
+  if (
+    carry.has('cpu.temperature') &&
+    out.cpu &&
+    !Number.isFinite(out.cpu.temperature_c) &&
+    Number.isFinite(prev.cpu?.temperature_c)
+  ) {
+    out.cpu = { ...out.cpu, temperature_c: prev.cpu.temperature_c };
+  }
+  if ([...carry].some((p) => p.startsWith('gpu.')) && Array.isArray(prev.gpus) && prev.gpus.length > 0) {
+    const now = Array.isArray(out.gpus) ? out.gpus : [];
+    const have = new Set(now.map(gpuIdentity));
+    const missing = prev.gpus.filter((g, i) => !have.has(gpuIdentity(g, i)));
+    if (missing.length > 0) out.gpus = [...now, ...missing];
+  }
+  if (carry.has('fans') && prev.sensors && !(out.sensors?.fans?.length > 0)) {
+    out.sensors = { ...(out.sensors || {}), fans: prev.sensors.fans || [] };
+    if (!out.sensors.temperatures && prev.sensors.temperatures) out.sensors.temperatures = prev.sensors.temperatures;
+  }
+  return out;
+}
+
+/**
  * Folds a `sys.info` reply into what the screen already has. With `askedParts`, only those
  * sections are replaced (and cleared when the reply leaves them out); the rest stay from the
- * last full reply. Without, the reply replaces everything.
+ * last full reply. Without, the reply replaces everything. `carry` names parts the reply missed
+ * for a moment (see transientParts); those keep their last values.
  */
-export function mergeSysInfo(prev, next, askedParts = null) {
+export function mergeSysInfo(prev, next, askedParts = null, { carry = null } = {}) {
   if (!next || typeof next !== 'object') return prev || null;
-  if (!askedParts || !prev || typeof prev !== 'object') return next;
+  if (!prev || typeof prev !== 'object') return next;
+  if (!askedParts) return carryTransient(next, prev, carry);
   const merged = { ...prev };
   for (const part of askedParts) {
     for (const key of PART_KEYS[part] || []) {
@@ -703,7 +753,7 @@ export function mergeSysInfo(prev, next, askedParts = null) {
   }
   if (Array.isArray(next.unreported)) merged.unreported = next.unreported;
   else delete merged.unreported;
-  return merged;
+  return carryTransient(merged, prev, carry);
 }
 
 // ── Pending power action ──────────────────────────────────────────────────────────────────────

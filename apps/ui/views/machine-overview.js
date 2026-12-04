@@ -34,6 +34,7 @@ import {
   isOverviewBusy,
   mergeSysInfo,
   nextTimedOutStreaks,
+  transientParts,
   overviewTraces,
   programCells,
   programFigure,
@@ -805,9 +806,11 @@ export function OverviewTab({
               fresh = true;
               const reply = res.value.value;
               const asked = plan.infoParts && !(res.value.dropped || []).includes('parts') ? plan.infoParts : null;
-              const merged = mergeSysInfo(liveSysRef.current, reply, asked);
-              liveSysRef.current = merged;
               streaksRef.current = nextTimedOutStreaks(streaksRef.current, reply.unreported, asked || ALL_SECTIONS);
+              const merged = mergeSysInfo(liveSysRef.current, reply, asked, {
+                carry: transientParts(reply.unreported, streaksRef.current),
+              });
+              liveSysRef.current = merged;
               if (Number.isFinite(reply.cpu?.usage_pct)) {
                 overviewTraces.push(machine.name, 'cpu', at, reply.cpu.usage_pct, gapMs);
               }

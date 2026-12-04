@@ -36,6 +36,7 @@ import {
   selectBusyPrograms,
   stopConfirmText,
   storageDisks,
+  transientParts,
 } from '../machine-monitor.js';
 
 /** A clock with timeouts and intervals that only move when a test advances it. */
@@ -352,7 +353,56 @@ test('a timed-out part is listed only after three ticks in a row', () => {
   assert.equal(nextTimedOutStreaks(streaks, [], ['gpus']).get('gpu.temperature'), 0);
 });
 
+test('a busy probe is listed like a slow one, only after three ticks in a row', () => {
+  const sys = { unreported: [{ part: 'fans', reason: 'busy' }] };
+  let streaks = null;
+  for (let i = 0; i < 2; i += 1) streaks = nextTimedOutStreaks(streaks, sys.unreported, TICK_PARTS);
+  assert.equal(describeUnreported(sys, { machine: 'tower', timedOutStreaks: streaks }).length, 0);
+  streaks = nextTimedOutStreaks(streaks, sys.unreported, TICK_PARTS);
+  assert.equal(
+    describeUnreported(sys, { machine: 'tower', timedOutStreaks: streaks })[0].sentence,
+    'Another request was reading this each time Legion asked.',
+  );
+});
+
 // ── Merging and pending power ─────────────────────────────────────────────────────────────────
+
+test('a part missed for a moment keeps its last value instead of blinking out', () => {
+  const tick = {
+    node: 'tower',
+    cpu: { cores: 32, usage_pct: 40 },
+    memory: TOWER.memory,
+    unreported: [
+      { part: 'cpu.temperature', reason: 'busy' },
+      { part: 'gpu.load', reason: 'timed_out' },
+      { part: 'fans', reason: 'busy' },
+    ],
+  };
+  const streaks = nextTimedOutStreaks(null, tick.unreported, TICK_PARTS);
+  const carry = transientParts(tick.unreported, streaks);
+  assert.deepEqual([...carry].sort(), ['cpu.temperature', 'fans', 'gpu.load']);
+  const merged = mergeSysInfo(TOWER, tick, TICK_PARTS, { carry });
+  assert.equal(merged.cpu.usage_pct, 40, 'what did answer is new');
+  assert.equal(merged.cpu.temperature_c, 64, 'the temperature stays');
+  assert.deepEqual(merged.gpus, TOWER.gpus, 'the card stays');
+  assert.deepEqual(merged.sensors.fans, TOWER.sensors.fans, 'the fans stay');
+
+  // From the third tick in a row the gap is real: nothing is carried and the line names it.
+  let three = null;
+  for (let i = 0; i < 3; i += 1) three = nextTimedOutStreaks(three, tick.unreported, TICK_PARTS);
+  assert.equal(transientParts(tick.unreported, three).size, 0);
+  const gone = mergeSysInfo(TOWER, tick, TICK_PARTS, { carry: transientParts(tick.unreported, three) });
+  assert.equal(gone.gpus, undefined);
+  assert.equal(gone.cpu.temperature_c, undefined);
+  // A card that did answer is kept as it answered; only the missing one is carried.
+  const partial = mergeSysInfo(
+    { gpus: [{ id: 'nvidia:0', utilization_pct: 10 }, { id: 'drm:card1', utilization_pct: 5 }] },
+    { gpus: [{ id: 'drm:card1', utilization_pct: 9 }], unreported: [{ part: 'gpu.load', reason: 'busy' }] },
+    ['gpus'],
+    { carry: new Set(['gpu.load']) },
+  );
+  assert.deepEqual(partial.gpus.map((g) => [g.id, g.utilization_pct]), [['drm:card1', 9], ['nvidia:0', 10]]);
+});
 
 test('a partial reply replaces only the sections it was asked for', () => {
   const tick = { node: 'tower', uptime_s: 3 * 86400 + 5, cpu: { cores: 32, usage_pct: 90 }, memory: TOWER.memory };
