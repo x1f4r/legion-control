@@ -266,7 +266,7 @@ pub use link::{
     DisagreementReport, LearnDisagreement, LearnRejection, LearnReport, Link, LinkConfig,
     LinkOptions, MAX_CONFIGURED_NODES, MAX_ENDPOINT_FIELD_LEN, MAX_ENDPOINT_HOST_KEY_LEN,
     MAX_ENDPOINT_HOST_KEYS, MAX_ENDPOINT_HOSTS, MachineRouteStatus, NodeLink, NodeOrigin,
-    PendingIdentityChange, Route, RoutedValue, SessionOpener, parse_optional_target,
+    PendingIdentityChange, RatchetMemory, Route, RoutedValue, SessionOpener, parse_optional_target,
     public_key_fingerprint,
 };
 pub use put::{CAP_IF_EXISTS, PutIfExists, PutRequest, PutResult, PutStream};

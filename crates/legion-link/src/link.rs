@@ -139,6 +139,45 @@ pub struct LinkConfig {
     /// with them directly or clears them explicitly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forgotten_nodes: Vec<String>,
+    /// Ratcheted machines whose entries were dropped with a forgotten introducer. Another
+    /// introducer may teach them again, and they come back ratcheted, so forgetting one
+    /// introducer never hands a machine back to unsealed relays. A record goes when the machine
+    /// is configured again (carrying the ratchet itself) or the user forgets it by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ratchet_memory: Vec<RatchetMemory>,
+}
+
+/// A ratcheted machine whose entry is gone, by name and pinned host keys: see
+/// [`LinkConfig::ratchet_memory`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RatchetMemory {
+    /// The machine's name when its entry was dropped.
+    pub node: String,
+    /// Its pinned host keys then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_keys: Vec<String>,
+}
+
+impl RatchetMemory {
+    fn of(entry: &NodeLink) -> Self {
+        Self {
+            node: entry.node.clone(),
+            host_keys: entry
+                .target
+                .as_ref()
+                .map(|t| t.host_keys.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether `entry` is the remembered machine: the same name, or any of the same host keys.
+    fn matches(&self, entry: &NodeLink) -> bool {
+        self.node == entry.node
+            || entry
+                .target
+                .as_ref()
+                .is_some_and(|t| t.host_keys.iter().any(|k| self.host_keys.contains(k)))
+    }
 }
 
 impl fmt::Debug for LinkConfig {
@@ -150,6 +189,7 @@ impl fmt::Debug for LinkConfig {
             )
             .field("nodes", &self.nodes)
             .field("forgotten_nodes", &self.forgotten_nodes)
+            .field("ratchet_memory", &self.ratchet_memory)
             .finish()
     }
 }
@@ -157,10 +197,13 @@ impl fmt::Debug for LinkConfig {
 impl LinkConfig {
     /// Adds or replaces a node entry by name. Adding a directly paired node clears any prior
     /// forgotten marker for that machine.
+    ///
+    /// A machine in [`LinkConfig::ratchet_memory`] comes back ratcheted.
     pub fn upsert_node(&mut self, mut entry: NodeLink) {
         if entry.origin == NodeOrigin::Paired {
             self.clear_forgotten(&entry.node);
         }
+        self.recall_ratchet(&mut entry);
         if let Some(existing) = self.nodes.iter_mut().find(|n| n.node == entry.node) {
             if entry.target.is_some() {
                 entry.sealed |= existing.sealed;
@@ -180,7 +223,8 @@ impl LinkConfig {
 
     /// Forgets `node`, records it in [`LinkConfig::forgotten_nodes`] so `learn` will not re-add it
     /// automatically, drops any learned entries whose `learned_from` was `node` (without marking
-    /// those dependents forgotten so another paired introducer may re-learn them), and strips any
+    /// those dependents forgotten so another paired introducer may re-learn them, but remembering
+    /// any ratchet they had in [`LinkConfig::ratchet_memory`]), and strips any
     /// pending identity changes or conflicts that `node` reported on remaining paired or learned
     /// entries (promoting a remaining conflict from another introducer or clearing the change).
     ///
@@ -191,12 +235,18 @@ impl LinkConfig {
         if self.remove_node(node) {
             removed.push(node.to_owned());
         }
-        let dependents: Vec<String> = self
+        // Forgetting a machine by name forgets its ratchet too; its dependents keep theirs.
+        self.ratchet_memory.retain(|memory| memory.node != node);
+        let dependents: Vec<NodeLink> = self
             .nodes
             .iter()
             .filter(|n| n.origin == NodeOrigin::Learned && n.learned_from.as_deref() == Some(node))
-            .map(|n| n.node.clone())
+            .cloned()
             .collect();
+        for dependent in &dependents {
+            self.remember_ratchet(dependent);
+        }
+        let dependents: Vec<String> = dependents.into_iter().map(|n| n.node).collect();
         if !dependents.is_empty() {
             self.nodes.retain(|n| {
                 !(n.origin == NodeOrigin::Learned && n.learned_from.as_deref() == Some(node))
@@ -226,6 +276,33 @@ impl LinkConfig {
             self.forgotten_nodes.sort();
         }
         removed
+    }
+
+    /// Engages `entry`'s ratchet if [`LinkConfig::ratchet_memory`] remembers it, and drops the
+    /// record, since the entry now carries the ratchet itself.
+    pub(crate) fn recall_ratchet(&mut self, entry: &mut NodeLink) {
+        let before = self.ratchet_memory.len();
+        self.ratchet_memory.retain(|memory| !memory.matches(entry));
+        if self.ratchet_memory.len() != before {
+            entry.sealed = true;
+        }
+    }
+
+    /// Remembers that `entry`, about to be dropped, was ratcheted (see
+    /// [`LinkConfig::ratchet_memory`]). Holds at most [`MAX_CONFIGURED_NODES`] records, the
+    /// newest last.
+    fn remember_ratchet(&mut self, entry: &NodeLink) {
+        if !entry.sealed {
+            return;
+        }
+        self.ratchet_memory
+            .retain(|memory| memory.node != entry.node);
+        self.ratchet_memory.push(RatchetMemory::of(entry));
+        let excess = self
+            .ratchet_memory
+            .len()
+            .saturating_sub(MAX_CONFIGURED_NODES);
+        self.ratchet_memory.drain(..excess);
     }
 
     /// Clears a forgotten marker for `node` so it may be learned again.
@@ -1935,12 +2012,10 @@ impl Link {
                     }
                 }
                 let (introducer, new_target) = reports[0];
-                cfg.nodes.push(NodeLink::learned(
-                    machine.clone(),
-                    new_target.clone(),
-                    None,
-                    introducer,
-                ));
+                let mut learned =
+                    NodeLink::learned(machine.clone(), new_target.clone(), None, introducer);
+                cfg.recall_ratchet(&mut learned);
+                cfg.nodes.push(learned);
                 report.added.push(machine);
             }
         }
@@ -9129,6 +9204,133 @@ mod tests {
         (client_r, client_w)
     }
 
+    fn endpoint_target(seed: u8) -> SshTarget {
+        SshTarget {
+            hosts: vec![format!("192.0.2.{seed}")],
+            port: 22,
+            user: "me".to_owned(),
+            host_keys: vec![test_host_key(seed)],
+        }
+    }
+
+    /// `pi`, learned from `tower` and ratcheted, is dropped when `tower` is forgotten; whether
+    /// `hub` teaches it again or it is configured some other way, it comes back ratcheted.
+    #[tokio::test]
+    async fn forgetting_an_introducer_keeps_its_machines_ratchets() {
+        let pi = endpoint_target(12);
+        let replies = Arc::new(Mutex::new(vec![json!({
+            "results": {
+                "pi": {
+                    "ok": {
+                        "node": "pi",
+                        "hosts": pi.hosts.clone(),
+                        "port": 22,
+                        "user": "me",
+                        "host_keys": pi.host_keys.clone(),
+                    }
+                }
+            }
+        })]));
+        let opener: SessionOpener = Arc::new(move |entry, _, cancel| {
+            let replies = Arc::clone(&replies);
+            Box::pin(async move {
+                let (r, w) = spawn_endpoint_responder(entry.node.clone(), replies);
+                Session::open_io(r, w, &entry.node, None, Duration::from_secs(5), cancel).await
+            })
+        });
+        let mut cfg = LinkConfig {
+            device_key: Some("dummy-key".to_owned()),
+            ..LinkConfig::default()
+        };
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        cfg.upsert_node(NodeLink::ssh("hub", endpoint_target(11), None));
+        let mut learned = NodeLink::learned("pi", pi.clone(), None, "tower");
+        learned.sealed = true;
+        cfg.upsert_node(learned);
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+
+        assert!(link.forget("tower").await);
+        assert!(link.config().node("pi").is_none());
+        assert_eq!(
+            link.config().ratchet_memory,
+            vec![RatchetMemory {
+                node: "pi".to_owned(),
+                host_keys: pi.host_keys.clone(),
+            }]
+        );
+
+        let report = link.learn_from("hub").await.unwrap();
+        assert_eq!(report.added, vec!["pi".to_owned()]);
+        let cfg = link.config();
+        let relearned = cfg.node("pi").unwrap();
+        assert_eq!(relearned.learned_from.as_deref(), Some("hub"));
+        assert!(relearned.sealed, "re-learning must keep the ratchet");
+        assert!(cfg.ratchet_memory.is_empty());
+        link.close().await;
+    }
+
+    #[test]
+    fn the_ratchet_memory_matches_by_name_or_host_key_and_ends_with_the_machine() {
+        let mut cfg = LinkConfig::default();
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        let mut pi = NodeLink::learned("pi", endpoint_target(12), None, "tower");
+        pi.sealed = true;
+        cfg.upsert_node(pi);
+        let unsealed = NodeLink::learned("nas", endpoint_target(13), None, "tower");
+        cfg.upsert_node(unsealed);
+
+        cfg.forget_node("tower");
+        assert_eq!(
+            cfg.ratchet_memory.len(),
+            1,
+            "only ratcheted machines are remembered"
+        );
+
+        // The same keys under another name are the same machine.
+        let mut renamed = NodeLink::learned("berry", endpoint_target(12), None, "hub");
+        renamed.target.as_mut().unwrap().hosts = vec!["192.0.2.99".to_owned()];
+        cfg.upsert_node(renamed);
+        assert!(cfg.node("berry").unwrap().sealed);
+        assert!(cfg.ratchet_memory.is_empty());
+
+        // The same name with other keys is still that machine.
+        cfg.upsert_node(NodeLink::ssh("hub", endpoint_target(11), None));
+        let mut pi = NodeLink::learned("pi", endpoint_target(14), None, "hub");
+        pi.sealed = true;
+        cfg.upsert_node(pi);
+        cfg.forget_node("hub");
+        cfg.upsert_node(NodeLink::learned("pi", endpoint_target(15), None, "tower"));
+        assert!(cfg.node("pi").unwrap().sealed);
+
+        // Forgetting the machine itself forgets its ratchet.
+        cfg.forget_node("pi");
+        assert!(cfg.ratchet_memory.iter().all(|m| m.node != "pi"));
+        cfg.clear_forgotten("pi");
+        cfg.upsert_node(NodeLink::learned("pi", endpoint_target(15), None, "tower"));
+        assert!(!cfg.node("pi").unwrap().sealed);
+    }
+
+    #[test]
+    fn the_ratchet_memory_stays_bounded() {
+        let mut cfg = LinkConfig::default();
+        for round in 0..(MAX_CONFIGURED_NODES + 5) {
+            let mut entry = NodeLink::learned(
+                format!("m{round}"),
+                endpoint_target((round % 200) as u8),
+                None,
+                "tower",
+            );
+            entry.sealed = true;
+            cfg.nodes.push(entry);
+            cfg.forget_node("tower");
+        }
+        assert_eq!(cfg.ratchet_memory.len(), MAX_CONFIGURED_NODES);
+        assert_eq!(
+            cfg.ratchet_memory.last().map(|m| m.node.as_str()),
+            Some(format!("m{}", MAX_CONFIGURED_NODES + 4).as_str())
+        );
+    }
+
     #[tokio::test]
     async fn learn_validates_introducer_preserves_paired_pins_and_flags_identity_changes() {
         let key_a = test_host_key(1);
@@ -10972,6 +11174,7 @@ mod tests {
             device_key: None,
             nodes: vec![node_a, node_b, node_e, node_c, node_d, node_f],
             forgotten_nodes: Vec::new(),
+            ratchet_memory: Vec::new(),
         });
 
         link.forget("b").await;
@@ -11171,6 +11374,7 @@ mod tests {
                     ),
                 ],
                 forgotten_nodes: Vec::new(),
+                ratchet_memory: Vec::new(),
             },
             LinkOptions::default(),
             opener,
@@ -11279,6 +11483,7 @@ mod tests {
                     Some("device:phone".to_owned()),
                 )],
                 forgotten_nodes: Vec::new(),
+                ratchet_memory: Vec::new(),
             },
             LinkOptions::default(),
             opener,
@@ -11846,6 +12051,7 @@ mod tests {
                     Some("device:phone".to_owned()),
                 )],
                 forgotten_nodes: Vec::new(),
+                ratchet_memory: Vec::new(),
             },
             LinkOptions::default(),
             opener,
@@ -12172,6 +12378,7 @@ mod tests {
                         studio,
                     ],
                     forgotten_nodes: Vec::new(),
+                    ratchet_memory: Vec::new(),
                 },
                 LinkOptions::default(),
                 Arc::clone(&opener),
