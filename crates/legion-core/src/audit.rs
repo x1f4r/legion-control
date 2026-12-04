@@ -753,10 +753,14 @@ impl AttachedSecrets {
     }
 }
 
-/// The flag the program `word` names takes a secret against, as `-p` for `/usr/bin/mysql`.
+/// The flag the program `word` names takes a secret against, as `-p` for `/usr/bin/mysql`, or for
+/// `mysql.exe` or a `mysql.cmd` shim on Windows.
 fn attached_secret_flag_of(word: &str) -> Option<char> {
     let name = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
-    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let name = [".exe", ".cmd", ".bat", ".com"]
+        .iter()
+        .find_map(|extension| name.strip_suffix(extension))
+        .unwrap_or(&name);
     ATTACHED_SECRET_FLAGS
         .iter()
         .find(|(program, _)| *program == name)
@@ -1017,6 +1021,26 @@ mod tests {
         ] {
             assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
             assert_eq!(redact_message(plain), json!(plain), "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn a_windows_program_is_found_whatever_runnable_extension_it_has() {
+        for line in [
+            "mongosh.cmd -p1234",
+            r"C:\shims\mysql.CMD -phunter2",
+            "7z.bat x -phunter2 backup.7z",
+            "MARIADB.Com -phunter2",
+            "MySqL.ExE -phunter2",
+        ] {
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+        }
+        assert_eq!(
+            redact_command(&words(&["mysql.cmd", "-phunter2"])),
+            ["mysql.cmd", "-p[redacted]"]
+        );
+        for line in ["mysql.txt -p1", "notes.cmd -phunter"] {
+            assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
         }
     }
 
