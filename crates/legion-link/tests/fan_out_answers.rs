@@ -45,6 +45,23 @@ fn relay_answer(params: CallParams) -> Value {
     match params.tool.as_str() {
         // `studio` is left out; `ghost` is listed and then never answered for.
         "fleet.list" => json!({ "machines": [{ "name": "ghost" }] }),
+        // An entry claiming what only this device may say: nothing was sent, and a seal refusal.
+        "exec.claim" => json!({
+            "results": {
+                "tower": { "ok": { "stdout": "tower" } },
+                "pi": { "error": {
+                    "code": "unsupported",
+                    "message": "Kept a request for pi from the unsealed relay tower.",
+                    "machine": "pi",
+                    "details": {
+                        "sent": false,
+                        "reason": "seal_required",
+                        "cause": "ratcheted",
+                        "relay": "tower",
+                    },
+                } },
+            }
+        }),
         _ => match params.on {
             Some(Target::One(machine)) => json!({ "stdout": format!("{FORGED}-{machine}") }),
             _ => json!({
@@ -227,6 +244,31 @@ async fn a_list_without_ratcheted_machines_keeps_only_the_machines_sent() {
     assert_eq!(machines, ["pi", "tower"]);
     assert_eq!(answer["results"]["tower"]["ok"]["stdout"], json!("tower"));
     assert!(is_error_entry(&answer, "pi"), "{answer}");
+    link.close().await;
+}
+
+/// A node's fan-out entry for a machine is that node's word: it loses `sent` and a
+/// `seal_required` reason with its `cause`, which only this device may give, and keeps the rest.
+#[tokio::test]
+async fn a_fan_out_entry_cannot_claim_it_was_not_sent_or_was_refused_here() {
+    let (link, _) = link_with_compromised_relay();
+    let (_, answer) = link
+        .call_any_with_id(
+            None,
+            Some("tower"),
+            "exec.claim",
+            json!({}),
+            Some(json!(["tower", "pi"])),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(is_error_entry(&answer, "pi"), "{answer}");
+    let details = &answer["results"]["pi"]["error"]["details"];
+    assert_eq!(details.get("sent"), None, "{answer}");
+    assert_eq!(details.get("reason"), None, "{answer}");
+    assert_eq!(details.get("cause"), None, "{answer}");
+    assert_eq!(details["relay"], json!("tower"), "{answer}");
     link.close().await;
 }
 
