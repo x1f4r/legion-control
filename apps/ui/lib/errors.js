@@ -87,13 +87,39 @@ export function plainMessageForCode(code, { machine = null, deviceNoun = 'device
 }
 
 /**
+ * The mark on an error this device's own Legion wrote. It is a symbol, which no JSON can carry, so
+ * no machine's answer (a tool result, a fan-out entry, an HTTP reply) can wear it; only the native
+ * app's link puts it on, and only on an error the app itself flagged as its own (`local: true` on
+ * a command's error or a transfer's).
+ */
+const LOCAL = Symbol('legion.localError');
+
+/** Marks `error` as this device's own and returns it. Only the native app's link calls this. */
+export function markLocal(error) {
+  if (error && typeof error === 'object') error[LOCAL] = true;
+  return error;
+}
+
+/** Whether `error` carries this device's own mark (see `markLocal`). */
+export function isLocal(error) {
+  return error?.[LOCAL] === true;
+}
+
+/** `copy` with `error`'s mark, if it has one, for code that rebuilds an error to keep it. */
+export function keepLocalMark(error, copy) {
+  return isLocal(error) ? markLocal(copy) : copy;
+}
+
+/**
  * Whether `error` is a sealed-session refusal: the machine has completed a sealed session, so the
  * app no longer reaches it through a relay that cannot seal (`details.reason: 'seal_required'`).
  * Nothing was sent, so it is safe to try again. The machine itself is fine; only the route is
- * refused.
+ * refused. Only this device can refuse that way, so only an error with its own mark counts: the
+ * same words from any machine are that machine's error like any other.
  */
 export function isSealRefusal(error) {
   return (
+    isLocal(error) &&
     String(error?.code || '').toLowerCase() === 'unsupported' &&
     error?.details?.reason === 'seal_required'
   );
@@ -107,6 +133,11 @@ const ROUTE_REASONS = new Set(['relay_too_old', 'target_too_old', 'seal_required
  * a sealed-session refusal, a route reason (a relay or target too old to seal), an error that names
  * a relay (`details.relay`), or one that failed before anything was sent (`details.sent: false`).
  * Such an error says nothing about what the machine serves or what this device can open.
+ *
+ * Any machine may make these claims, and they count without this device's mark: they only keep the
+ * interface from concluding something about a machine (that it serves no content, or that no app
+ * here opens a file), never make it conclude anything or blame another machine. A relay too old
+ * to pass a stream along, several hops away, legitimately reports it this way.
  */
 export function isRouteError(error) {
   const details = error?.details;

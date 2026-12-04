@@ -8,6 +8,7 @@ import { Icon } from '../icons.js';
 import {
   isNoHandler,
   isSealRefusal,
+  keepLocalMark,
   plainErrorMessage,
   sealRefusalFileCard,
 } from '../lib/errors.js';
@@ -801,13 +802,13 @@ export function FilesViewer({
       if (activeFileKeyRef.current !== targetKey) return;
       const errObj =
         err && typeof err === 'object' && typeof err.message === 'string'
-          ? {
+          ? keepLocalMark(err, {
               code: err.code || 'failed',
               message: err.message,
               hint: err.hint || null,
               reason: err.reason || err.details?.reason || null,
               details: err.details || null,
-            }
+            })
           : {
               code: 'failed',
               message: typeof err === 'string' ? err : "Couldn't open this file in another app.",
@@ -851,12 +852,12 @@ export function FilesViewer({
         setOpenState((prev) => ({
           ...prev,
           status: 'error',
-          error: {
+          error: keepLocalMark(err, {
             code: err?.code || 'failed',
             message: err?.message || "Couldn't resume getting this file ready.",
             hint: err?.hint || null,
             details: err?.details || null,
-          },
+          }),
         }));
       }
     }
