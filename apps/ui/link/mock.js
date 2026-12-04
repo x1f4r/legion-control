@@ -1332,7 +1332,7 @@ export function createMockLink(mode = '') {
           }
         }
         const all = [
-          isPrimaryOffline
+          isPrimaryOffline || !machines.tower.reachable
             ? { machine: 'tower', reachable: false, error: machines.tower.error }
             : {
                 machine: 'tower',
@@ -1345,32 +1345,38 @@ export function createMockLink(mode = '') {
                 arch: 'x86_64',
                 latency_ms: 0,
               },
-          {
-            machine: 'pi',
-            reachable: true,
-            node: 'pi',
-            system: 'linux',
-            version: isMachineOld('pi') ? OLD_FIXTURE_VERSION : isMixed ? '0.2.0' : '0.1.0',
-            build: isMachineOld('pi') ? OLD_FIXTURE_BUILD : 'mock00000000',
-            os: 'linux',
-            arch: 'aarch64',
-            latency_ms: 4,
-          },
-          {
-            machine: 'studio',
-            reachable: true,
-            node: 'studio',
-            system: 'macos',
-            version: isMachineOld('studio') ? OLD_FIXTURE_VERSION : '0.1.0',
-            build: isMachineOld('studio') ? OLD_FIXTURE_BUILD : 'mock00000000',
-            os: 'macos',
-            arch: 'aarch64',
-            latency_ms: 11,
-          },
+          machines.pi.reachable
+            ? {
+                machine: 'pi',
+                reachable: true,
+                node: 'pi',
+                system: 'linux',
+                version: isMachineOld('pi') ? OLD_FIXTURE_VERSION : isMixed ? '0.2.0' : '0.1.0',
+                build: isMachineOld('pi') ? OLD_FIXTURE_BUILD : 'mock00000000',
+                os: 'linux',
+                arch: 'aarch64',
+                latency_ms: 4,
+              }
+            : { machine: 'pi', reachable: false, error: machines.pi.error },
+          machines.studio.reachable
+            ? {
+                machine: 'studio',
+                reachable: true,
+                node: 'studio',
+                system: 'macos',
+                version: isMachineOld('studio') ? OLD_FIXTURE_VERSION : '0.1.0',
+                build: isMachineOld('studio') ? OLD_FIXTURE_BUILD : 'mock00000000',
+                os: 'macos',
+                arch: 'aarch64',
+                latency_ms: 11,
+              }
+            : { machine: 'studio', reachable: false, error: machines.studio.error },
           machines.laptop.reachable
             ? { machine: 'laptop', reachable: true, node: 'laptop', system: 'linux', version: '0.1.0', os: 'linux', arch: 'x86_64', latency_ms: 8 }
             : { machine: 'laptop', reachable: false, error: machines.laptop.error },
-          { machine: 'nas', reachable: false, error: machines.nas.error },
+          machines.nas.reachable
+            ? { machine: 'nas', reachable: true, node: 'nas', system: 'linux', version: '0.1.0', os: 'linux', arch: 'x86_64', latency_ms: 12 }
+            : { machine: 'nas', reachable: false, error: machines.nas.error },
         ];
         if (isFirst) {
           all.push({ machine: 'mini', reachable: false, error: machines.mini.error });

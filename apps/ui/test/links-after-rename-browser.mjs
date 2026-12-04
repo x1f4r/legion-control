@@ -177,10 +177,25 @@ browserTest(
       await missingRow.waitFor();
       assert.match(await missingRow.innerText(), /Moved or deleted/);
 
-      // Tap missing row -> sheet offers Find it and Remove from favourites; Find it opens search with name filled in.
+      // Tap missing row -> sheet offers Find it and Remove from favourites with matching row heights
+      // and no inline styles; Find it opens search with nearest existing parent and name filled in.
       await missingRow.click();
       await page.locator('.sheet .row', { hasText: 'Find it' }).waitFor();
       await page.locator('.sheet .row', { hasText: 'Remove from favourites' }).waitFor();
+      const sheetAudit = await page.evaluate(() => {
+        const sub = document.querySelector('.sheet .sheet-sub');
+        const rows = [...document.querySelectorAll('.sheet .list .row')];
+        return {
+          hasInlineStyle: Boolean(sub && sub.hasAttribute('style')),
+          heights: rows.map((r) => Math.round(r.getBoundingClientRect().height)),
+        };
+      });
+      assert.equal(sheetAudit.hasInlineStyle, false, 'MissingItemSheet subtitle must not use inline styles');
+      assert.equal(sheetAudit.heights.length, 2);
+      assert.ok(
+        Math.abs(sheetAudit.heights[0] - sheetAudit.heights[1]) <= 1,
+        `MissingItemSheet rows must have matching heights, got ${JSON.stringify(sheetAudit.heights)}`,
+      );
       await page.locator('.sheet .row', { hasText: 'Find it' }).click();
       await page.waitForFunction(() => window.location.hash.includes('/@search'));
       const searchHash = await page.evaluate(() => window.location.hash);
@@ -234,8 +249,31 @@ browserTest(
         () => ![...document.querySelectorAll('.list a.row')].some((el) => el.textContent.includes('long-log.txt')),
       );
 
-      // 6. Viewer not_found card ("No longer at this path" with Find it, Open folder, Back)
-      //    vs unreachable card ("Couldn't reach this file").
+      // 5c. SendToSheet automatically drops missing recent destinations on a reachable machine.
+      await page.evaluate(() => {
+        const key = 'legion.files.recentDirs.v1';
+        window.localStorage.setItem(
+          key,
+          JSON.stringify({ pi: ['/home/me/VanishedDest', '/home/me/Documents'] }),
+        );
+      });
+      await page.goto(`${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FDocuments`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await page.locator('.list a.row', { hasText: 'Empty' }).dispatchEvent('contextmenu');
+      await page.locator('.sheet .row', { hasText: 'Send to' }).click();
+      await page.waitForFunction(() => {
+        const raw = window.localStorage.getItem('legion.files.recentDirs.v1');
+        if (!raw) return false;
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed.pi) && !parsed.pi.includes('/home/me/VanishedDest');
+      });
+      await waitForLayoutSettled(page, 1);
+      await page.keyboard.press('Escape');
+      await page.locator('.sheet').waitFor({ state: 'detached' });
+
+      // 6. Viewer not_found card ("No longer at this path" with Find it, Open folder, Back,
+      //    and disabled viewer-bar actions) vs unreachable card ("Couldn't reach this file").
       await page.goto(
         `${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FDocuments?view=%2Fhome%2Fme%2FDocuments%2Fmissing-doc.md`,
         { waitUntil: 'domcontentloaded' },
@@ -246,16 +284,44 @@ browserTest(
       await page.locator('.said .btn', { hasText: 'Open folder' }).waitFor();
       await page.locator('.said .btn', { hasText: 'Back' }).waitFor();
       assert.equal(await page.locator('.said strong', { hasText: "Couldn't reach this file" }).count(), 0);
+      const viewerBarDisabled = await page.evaluate(() =>
+        [...document.querySelectorAll('.viewer-bar .bar4 button')].map((b) => ({
+          label: b.textContent.trim(),
+          disabled: b.disabled,
+        })),
+      );
+      assert.ok(viewerBarDisabled.length > 0);
+      for (const b of viewerBarDisabled) {
+        assert.equal(b.disabled, true, `Viewer action ${b.label} must be disabled on not_found`);
+      }
 
-      // Missing folder route card with nearest existing parent (/home/me/Documents -> Go to Documents).
-      await page.goto(`${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FDocuments%2FGoneSub`, {
+      // Missing folder route card after browsing another folder (/home/me/Documents -> /home/me/Music/GoneAlbum):
+      // must name GoneAlbum (never stale Documents), offer Go to Music, and stack heading above body (kills M20).
+      await page.goto(`${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FDocuments`, {
         waitUntil: 'domcontentloaded',
       });
-      await page.locator('.said strong', { hasText: 'This folder is no longer at this path' }).waitFor();
-      await page.locator('.said .btn.primary', { hasText: /Go to/ }).waitFor();
-      await page.locator('.said .btn', { hasText: 'Find it' }).waitFor();
+      await page.locator('.list a.row').first().waitFor();
+      await page.goto(`${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FMusic%2FGoneAlbum`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await page.locator('.folder-not-found strong', { hasText: 'This folder is no longer at this path' }).waitFor();
+      const folderCardText = await page.locator('.folder-not-found').innerText();
+      assert.match(folderCardText, /GoneAlbum is not in .*Music on tower/);
+      assert.ok(!folderCardText.includes('Documents'), `Card must not leak stale previous folder: ${folderCardText}`);
+      await page.locator('.folder-not-found .btn.primary', { hasText: /Go to .*Music/ }).waitFor();
+      await page.locator('.folder-not-found .btn', { hasText: 'Find it' }).waitFor();
+      const folderLayout = await page.evaluate(() => {
+        const heading = document.querySelector('.folder-not-found strong').getBoundingClientRect();
+        const body = document.querySelector('.folder-not-found .path-wrap').getBoundingClientRect();
+        return { headingBottom: heading.bottom, bodyTop: body.top };
+      });
+      assert.ok(
+        folderLayout.bodyTop >= folderLayout.headingBottom - 1,
+        `Missing-folder heading and body must stack vertically, got ${JSON.stringify(folderLayout)}`,
+      );
 
-      // 7. Machine off -> no missing state on favourites for that machine, and viewer shows "Couldn't reach this file".
+      // 7. Machine off -> no missing state on favourites for that machine even when cached favourites
+      //    still carry `exists: false` (kills M16), and viewer shows "Couldn't reach this file".
       const vanishedPi = await page.evaluate(() =>
         window.__LEGION_MOCK__.vanishPath('pi', '/home/me/Films', { gone: 'missing' }),
       );
@@ -264,14 +330,18 @@ browserTest(
       await page.goto(`${server.url}/?mock#/files/@favourites`, { waitUntil: 'domcontentloaded' });
       await page.locator('.list a.row.missing', { hasText: 'Films' }).waitFor();
 
+      // Mark pi unreachable and trigger a background fleet refresh via visibility resume WITHOUT
+      // clearing FilesTab's cached `exists: false` favourite state.
       await page.evaluate(() => {
         window.__LEGION_MOCK__.setMachineReachable('pi', false);
+        let vis = 'hidden';
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => vis });
+        document.dispatchEvent(new Event('visibilitychange'));
+        vis = 'visible';
+        document.dispatchEvent(new Event('visibilitychange'));
       });
-      await page.goto(`${server.url}/?mock#/files`, { waitUntil: 'domcontentloaded' });
-      await pullToRefresh(page, cdp);
-      await page.goto(`${server.url}/?mock#/files/@favourites`, { waitUntil: 'domcontentloaded' });
+      await page.locator('.list a.row.missing', { hasText: 'Films' }).waitFor({ state: 'detached' });
       await page.locator('.list a.row', { hasText: 'Films' }).waitFor();
-      // Films (on pi, which is now off) must NOT be shown with .missing class!
       assert.equal(await page.locator('.list a.row.missing', { hasText: 'Films' }).count(), 0);
 
       // Opening a media file on an unreachable machine (`pi`, which we just took offline) shows "Couldn't reach this file".
