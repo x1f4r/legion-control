@@ -380,3 +380,177 @@ async fn engaging_the_ratchet_ends_the_unsynced_backoff() {
     assert_eq!(err.machine.as_deref(), Some("pi"));
     link.close().await;
 }
+
+/// A relayed stream whose greeting offers nothing: the relay is too old to seal.
+struct NoCaps;
+
+impl StreamOpener for NoCaps {
+    fn open_stream(
+        &self,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let (c_r, mut s_w) = tokio::io::duplex(4096);
+            let (_s_r, c_w) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let _ = s_w
+                    .write_all(b"{\"protocol\":1,\"capabilities\":[]}\n")
+                    .await;
+            });
+            Ok(RawStream {
+                reader: Box::new(c_r),
+                writer: Box::new(c_w),
+                stderr: None,
+                cancel: CancellationToken::new(),
+                park: None,
+                guard: None,
+            })
+        })
+    }
+}
+
+/// How a test reaches `pi`.
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Call,
+    Tools,
+    Content,
+    Put,
+}
+
+const OPS: [Op; 4] = [Op::Call, Op::Tools, Op::Content, Op::Put];
+
+async fn attempt(link: &Link, op: Op) -> ErrorBody {
+    match op {
+        Op::Call => link
+            .call_machine("pi", "exec.run", json!({ "argv": ["id"] }), |_| {})
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+        Op::Tools => link.tools_machine("pi").await.map(|_| ()).unwrap_err(),
+        Op::Content => link
+            .open_content("pi", "/home/me/a.txt", 0, None)
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+        Op::Put => link
+            .open_put(
+                "pi",
+                legion_link::PutRequest {
+                    path: "/home/me/a.txt".into(),
+                    size: 4,
+                    hash: format!("blake3:{}", "a".repeat(64)),
+                    mode: None,
+                    mtime: None,
+                    if_exists: legion_link::PutIfExists::Replace,
+                },
+            )
+            .await
+            .map(|_| ())
+            .unwrap_err(),
+    }
+}
+
+/// A fleet where `pi`, learned from `tower`, refuses this device once (not synced yet) and
+/// engages its ratchet at that moment, as if a sealed session elsewhere had just completed; from
+/// then on it is unreachable directly. `hub` and `tower` are relays: `hub` cannot be reached,
+/// `tower` is too old to seal (when `tower_too_old`) or cannot be reached either.
+fn ratchet_on_refusal_fleet(tower_too_old: bool) -> (Link, Arc<AtomicUsize>) {
+    let relay_opens = Arc::new(AtomicUsize::new(0));
+    let pi_opens = Arc::new(AtomicUsize::new(0));
+    let link_cell: Arc<OnceLock<Link>> = Arc::new(OnceLock::new());
+    let opener: legion_link::SessionOpener = {
+        let relay_opens = Arc::clone(&relay_opens);
+        let link_cell = Arc::clone(&link_cell);
+        Arc::new(move |entry, _key, cancel| {
+            let relay_opens = Arc::clone(&relay_opens);
+            let pi_opens = Arc::clone(&pi_opens);
+            let link_cell = Arc::clone(&link_cell);
+            Box::pin(async move {
+                match entry.node.as_str() {
+                    "pi" => {
+                        if pi_opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                            ratchet(link_cell.get().unwrap(), "pi");
+                            Err(device_removed("pi"))
+                        } else {
+                            Err(unsent_unreachable("pi"))
+                        }
+                    }
+                    "tower" if tower_too_old => {
+                        relay_opens.fetch_add(1, Ordering::SeqCst);
+                        let (c_r, c_w) = spawn_rpc_server(
+                            "tower".into(),
+                            Arc::new(|req| Response::ok(req.id.clone(), json!({}))),
+                        );
+                        Session::open_transport(
+                            c_r,
+                            c_w,
+                            Box::new(MockTransport {
+                                opener: Arc::new(NoCaps),
+                            }),
+                            "tower",
+                            None,
+                            Duration::from_secs(5),
+                            cancel,
+                        )
+                        .await
+                        .map_err(|e| e.into_error())
+                    }
+                    other => {
+                        relay_opens.fetch_add(1, Ordering::SeqCst);
+                        Err(unsent_unreachable(other))
+                    }
+                }
+            })
+        })
+    };
+    let key = legion_link::DeviceKey::generate().unwrap();
+    let mut cfg = LinkConfig {
+        device_key: Some(key.to_openssh().unwrap()),
+        ..LinkConfig::default()
+    };
+    cfg.upsert_node(NodeLink::ssh("hub", target(11), None));
+    cfg.upsert_node(NodeLink::ssh("tower", target(10), None));
+    cfg.upsert_node(NodeLink::learned("pi", target(12), None, "tower"));
+    let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+    let _ = link_cell.set(link.clone());
+    (link, relay_opens)
+}
+
+/// The refusal made `pi` look unsynced, which plans relays without a seal; the ratchet that
+/// engaged with it means every relay must be asked for a sealed route instead.
+#[tokio::test]
+async fn a_ratchet_engaged_during_routing_plans_the_route_again() {
+    for op in OPS {
+        let (link, relay_opens) = ratchet_on_refusal_fleet(false);
+        let err = attempt(&link, op).await;
+        assert!(link.config().node("pi").unwrap().sealed);
+        assert!(
+            relay_opens.load(Ordering::SeqCst) >= 2,
+            "{op:?}: both relays must be asked for a sealed route after the ratchet: {err:?}"
+        );
+        assert_eq!(err.code, ErrorCode::Unreachable, "{op:?}: {err:?}");
+        assert_eq!(err.machine.as_deref(), Some("pi"), "{op:?}: {err:?}");
+        link.close().await;
+    }
+}
+
+/// The same race where the relay that is left is too old to seal: the answer is `seal_required`
+/// naming that relay, never the stale refusal or an unsealed relay's error.
+#[tokio::test]
+async fn a_ratchet_engaged_during_routing_with_only_an_old_relay_left_needs_a_seal() {
+    for op in OPS {
+        let (link, _) = ratchet_on_refusal_fleet(true);
+        let err = attempt(&link, op).await;
+        assert!(link.config().node("pi").unwrap().sealed);
+        assert_eq!(err.code, ErrorCode::Unsupported, "{op:?}: {err:?}");
+        assert_eq!(err.machine.as_deref(), Some("pi"), "{op:?}: {err:?}");
+        let details = err.details.as_ref().unwrap();
+        assert_eq!(details["reason"], json!("seal_required"), "{op:?}: {err:?}");
+        assert_eq!(details["cause"], json!("relay_too_old"), "{op:?}: {err:?}");
+        assert_eq!(details["relay"], json!("tower"), "{op:?}: {err:?}");
+        assert_eq!(details["target"], json!("pi"), "{op:?}: {err:?}");
+        link.close().await;
+    }
+}

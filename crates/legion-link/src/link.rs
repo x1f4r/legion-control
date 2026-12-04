@@ -35,7 +35,7 @@ use crate::put::{
     PUT_STREAM_BUF_BYTES, PutRequest, PutStream, handshake_put_relayed, handshake_put_with_route,
     validate_blake3_hash,
 };
-use crate::relay_gate::{Reach, RelayGate};
+use crate::relay_gate::{Reach, RelayGate, gate_refusal};
 use crate::session::{CallError, Session};
 
 /// Default idle duration after which unused sessions are closed (matches `legion serve`).
@@ -2196,6 +2196,7 @@ impl Link {
             && has_device_key
             && (entry_sealed || (!in_unsynced_backoff && learned_auth_err.is_none()));
 
+        let last_planned_relay = relays.last().cloned();
         for relay in relays {
             if seal_eligible && let Some(ref e) = entry {
                 match self
@@ -2282,8 +2283,17 @@ impl Link {
                     Err(SealOpenError::NotApplicable) => {}
                 }
             }
-            if sealed_now() {
+            if entry_sealed {
+                // Never an unsealed relay for a ratcheted machine: with no sealed route through
+                // this relay either, the answer is `seal_required`.
+                seal_unsupported_err
+                    .get_or_insert_with(|| (relay.clone(), no_sealed_route(machine, &relay)));
                 continue;
+            }
+            if self.is_node_sealed(machine) {
+                // The ratchet engaged since this route was planned: plan again, as after a gate
+                // refusal, so every relay is asked for a sealed route.
+                return Err(gate_refusal(machine, &relay));
             }
             match self
                 .tools(&relay, Some(Value::String(machine.to_owned())))
@@ -2341,6 +2351,13 @@ impl Link {
                     }
                 }
             }
+        }
+
+        if let Some(relay) = last_planned_relay.as_deref()
+            && self.ratchet_engaged_since(machine, entry_sealed)
+        {
+            // The ratchet engaged while relays were tried without a seal: plan again.
+            return Err(gate_refusal(machine, relay));
         }
 
         if in_unsynced_backoff {
@@ -3156,6 +3173,7 @@ impl Link {
             && has_device_key
             && (entry_sealed || (!in_unsynced_backoff && learned_auth_err.is_none()));
 
+        let last_planned_relay = relays.last().cloned();
         for relay in relays {
             if seal_eligible && let Some(ref e) = entry {
                 match self
@@ -3240,8 +3258,17 @@ impl Link {
                     Err(SealOpenError::NotApplicable) => {}
                 }
             }
-            if sealed_now() {
+            if entry_sealed {
+                // Never an unsealed relay for a ratcheted machine: with no sealed route through
+                // this relay either, the answer is `seal_required`.
+                seal_unsupported_err
+                    .get_or_insert_with(|| (relay.clone(), no_sealed_route(machine, &relay)));
                 continue;
+            }
+            if self.is_node_sealed(machine) {
+                // The ratchet engaged since this route was planned: plan again, as after a gate
+                // refusal, so every relay is asked for a sealed route.
+                return Err(gate_refusal(machine, &relay));
             }
             match self
                 .call_with_cancel(
@@ -3306,6 +3333,13 @@ impl Link {
                     }
                 }
             }
+        }
+
+        if let Some(relay) = last_planned_relay.as_deref()
+            && self.ratchet_engaged_since(machine, entry_sealed)
+        {
+            // The ratchet engaged while relays were tried without a seal: plan again.
+            return Err(gate_refusal(machine, relay));
         }
 
         // If we skipped direct because of a previous unsynced backoff and no relay could be
@@ -3844,6 +3878,7 @@ impl Link {
             && has_device_key
             && (entry_sealed || (!in_unsynced_backoff && learned_auth_err.is_none()));
 
+        let last_planned_relay = relays.last().cloned();
         for relay in relays {
             if seal_eligible && let Some(ref e) = entry {
                 match self
@@ -3938,8 +3973,17 @@ impl Link {
                     Err(SealOpenError::NotApplicable) => {}
                 }
             }
-            if sealed_now() {
+            if entry_sealed {
+                // Never an unsealed relay for a ratcheted machine: with no sealed route through
+                // this relay either, the answer is `seal_required`.
+                seal_unsupported_err
+                    .get_or_insert_with(|| (relay.clone(), no_sealed_route(machine, &relay)));
                 continue;
+            }
+            if self.is_node_sealed(machine) {
+                // The ratchet engaged since this route was planned: plan again, as after a gate
+                // refusal, so every relay is asked for a sealed route.
+                return Err(gate_refusal(machine, &relay));
             }
             match self
                 .open_content_via_relay(
@@ -4009,6 +4053,13 @@ impl Link {
                     }
                 }
             }
+        }
+
+        if let Some(relay) = last_planned_relay.as_deref()
+            && self.ratchet_engaged_since(machine, entry_sealed)
+        {
+            // The ratchet engaged while relays were tried without a seal: plan again.
+            return Err(gate_refusal(machine, relay));
         }
 
         if allow_direct && in_unsynced_backoff {
@@ -4556,6 +4607,7 @@ impl Link {
             && has_device_key
             && (entry_sealed || (!in_unsynced_backoff && learned_auth_err.is_none()));
 
+        let last_planned_relay = relays.last().cloned();
         for relay in relays {
             if seal_eligible && let Some(ref e) = entry {
                 match self
@@ -4641,8 +4693,17 @@ impl Link {
                     Err(SealOpenError::NotApplicable) => {}
                 }
             }
-            if sealed_now() {
+            if entry_sealed {
+                // Never an unsealed relay for a ratcheted machine: with no sealed route through
+                // this relay either, the answer is `seal_required`.
+                seal_unsupported_err
+                    .get_or_insert_with(|| (relay.clone(), no_sealed_route(machine, &relay)));
                 continue;
+            }
+            if self.is_node_sealed(machine) {
+                // The ratchet engaged since this route was planned: plan again, as after a gate
+                // refusal, so every relay is asked for a sealed route.
+                return Err(gate_refusal(machine, &relay));
             }
             match self
                 .open_put_via_relay(&relay, machine, &request, cancel.clone())
@@ -4703,6 +4764,13 @@ impl Link {
                     }
                 }
             }
+        }
+
+        if let Some(relay) = last_planned_relay.as_deref()
+            && self.ratchet_engaged_since(machine, entry_sealed)
+        {
+            // The ratchet engaged while relays were tried without a seal: plan again.
+            return Err(gate_refusal(machine, relay));
         }
 
         if in_unsynced_backoff {
@@ -5261,6 +5329,13 @@ impl Link {
             )
             .with_machine(machine)
         })))
+    }
+
+    /// Whether `machine`'s ratchet engaged after a router read its entry unsealed
+    /// (`entry_sealed` false): a plan that let unsealed relays in no longer holds, so the router
+    /// ends the pass with a [`RelayGate`] refusal and its caller plans once more.
+    fn ratchet_engaged_since(&self, machine: &str, entry_sealed: bool) -> bool {
+        !entry_sealed && self.is_node_sealed(machine)
     }
 
     fn is_node_sealed(&self, machine: &str) -> bool {
@@ -7040,8 +7115,18 @@ fn seal_required_error(
             "cause": cause_reason,
             "target": target,
             "relay": relay,
+            crate::DETAIL_SENT: false,
         }));
     attach_direct_error(err, direct_err)
+}
+
+/// Why a relay gave a ratcheted `machine` no sealed route: no sealed tunnel could be asked of it
+/// (no pinned host keys or device key here). Only the cause of a `seal_required` error.
+fn no_sealed_route(machine: &str, relay: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Unsupported,
+        format!("No sealed tunnel to {machine} can be asked of {relay} from this device."),
+    )
 }
 
 /// A relay's refusal to open a sealed tunnel to `machine`. It is the relay's word only: it ends
@@ -13063,7 +13148,8 @@ mod tests {
     /// Here `studio` ratchets while `tower` handles a request for it unsealed: a call or tools
     /// listing already written to `tower` finishes there (the in-flight rule), while a stream
     /// whose channel `tower` is still opening has written nothing yet, so its request is kept
-    /// from `tower` and the open fails unsent, since `studio` has no route of its own.
+    /// from `tower` and the open fails unsent with `seal_required`, since `studio` has no route
+    /// of its own and no sealed one can be asked for without a device key.
     #[tokio::test]
     async fn a_ratchet_engaged_while_the_relay_answers_lets_only_written_requests_finish() {
         let relay_calls = Arc::new(AtomicUsize::new(0));
@@ -13078,6 +13164,11 @@ mod tests {
                     let err = outcome.expect_err(route);
                     assert_eq!(err.machine.as_deref(), Some("studio"), "{route}: {err:?}");
                     assert!(is_unsent(&err), "{route}: {err:?}");
+                    assert_eq!(
+                        err.details.as_ref().and_then(|d| d.get("reason")),
+                        Some(&json!(crate::REASON_SEAL_REQUIRED)),
+                        "{route}: {err:?}"
+                    );
                 }
             }
         }
