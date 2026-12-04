@@ -16,10 +16,11 @@ use russh::client::{self, AuthResult};
 use russh::keys::ssh_key::{Algorithm, EcdsaCurve, HashAlg, PublicKey};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{
-    AlgorithmKind, Channel, ChannelMsg, Disconnect, Preferred, cipher, compression, kex, mac,
+    AlgorithmKind, Channel, ChannelMsg, ChannelWriteHalf, Disconnect, Preferred, cipher,
+    compression, kex, mac,
 };
 use serde_json::json;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -38,6 +39,13 @@ pub use crate::{REASON_AUTH_FAILED, REASON_HOST_KEY_MISMATCH, REASON_TIMEOUT, RE
 /// Internal duplex buffer size between the RPC SSH channel pump tasks and the session streams.
 const CHANNEL_BUFFER_BYTES: usize = 64 * 1024;
 
+/// Internal duplex buffer size for a raw bidirectional `tunnel` channel carrying an inner SSH
+/// session over an outer relay SSH connection.
+const TUNNEL_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Chunk size read from the local tunnel writer before forwarding to the outer SSH channel.
+const TUNNEL_WRITE_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Maximum concurrent content stream channels allowed on one SSH connection (strictly below
 /// OpenSSH's default `MaxSessions = 10`, leaving room for the multiplexed RPC channel).
 const MAX_CONCURRENT_SSH_STREAMS: usize = 8;
@@ -47,14 +55,73 @@ const MAX_CONCURRENT_SSH_STREAMS: usize = 8;
 const SSH_STREAM_INITIAL_WINDOW: u64 = 256 * 1024;
 
 /// Maximum adaptive pull-based window requested on an SSH `keep_open` `legion stream get` channel.
-const SSH_STREAM_MAX_WINDOW: u64 = 4 * 1024 * 1024;
+use crate::content::SSH_STREAM_MAX_WINDOW;
 
 /// Hard memory cap for one SSH stream channel's non-blocking receive buffer (current window plus
 /// one pipelined read-ahead window plus framing headroom).
 const SSH_STREAM_BUFFER_CAP: usize = (2 * SSH_STREAM_MAX_WINDOW as usize) + 256 * 1024;
 
-/// Per-channel SSH receive window size (4 MiB) so high-RTT links keep the pipe full.
+/// Per-channel SSH receive window size (4 MiB) for direct and outer relay connections so high-RTT
+/// links keep the pipe full.
 const SSH_CHANNEL_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
+
+/// Per-channel SSH receive window (2 MiB) the app grants on an inner sealed session, the one
+/// that runs inside a relay's `op: "tunnel"` channel.
+///
+/// `russh` tops a channel's window back up as soon as its session loop reads a data packet, so
+/// the window is the most the target's `sshd` can have sent on that channel that the inner loop
+/// has not read yet. One inner session opens at most [`MAX_INNER_CHANNELS`] channels, so while
+/// its loop is not reading (blocked writing an upload into a full outer window, say) the target
+/// can put at most `MAX_INNER_CHANNELS * 2 MiB = 18 MiB` of payload into the tunnel.
+const INNER_SSH_CHANNEL_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
+
+/// Highest number of channels the app opens on one SSH session: the multiplexed RPC channel plus
+/// [`MAX_CONCURRENT_SSH_STREAMS`] stream channels, each of which holds its semaphore permit until
+/// `sshd` has closed it.
+const MAX_INNER_CHANNELS: usize = MAX_CONCURRENT_SSH_STREAMS + 1;
+
+/// Cap (24 MiB) on the bytes one outer `op: "tunnel"` channel may hold that the inner session
+/// has not read yet.
+///
+/// The outer channel's reader never waits for the inner session: every packet goes straight into
+/// this queue, so the outer session loop keeps reading window adjustments and keepalive replies
+/// for every channel on that connection. Legitimate traffic stays below
+/// `MAX_INNER_CHANNELS * INNER_SSH_CHANNEL_WINDOW_SIZE` (18 MiB) plus SSH framing (under 1% at
+/// full 32 KiB packets); the remaining 6 MiB is headroom. Going past the cap means the far side
+/// ignored flow control (or a relay is injecting bytes), and the tunnel is closed with an error
+/// instead of growing. The queue packs packets into fixed slabs, so the memory behind it stays
+/// within the cap plus two slabs however small the packets are.
+const TUNNEL_BUFFER_CAP: usize = 24 * 1024 * 1024;
+
+// Every inner channel's full window, plus 4 MiB for framing, must fit under the cap.
+const _: () = assert!(
+    MAX_INNER_CHANNELS * INNER_SSH_CHANNEL_WINDOW_SIZE as usize + 4 * 1024 * 1024
+        <= TUNNEL_BUFFER_CAP
+);
+
+/// Send-stall limit used for tunnels when keepalives are turned off.
+const DEFAULT_TUNNEL_SEND_STALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// How long a tunnel may wait for the relay to accept one chunk before it is closed as stalled.
+///
+/// A peer that stops reading is noticed by the inner session's own keepalives, which keep running
+/// while a write waits, and an upload into such a peer usually stops on its inner channel window
+/// before the outer window fills at all. The limit covers what the inner session cannot: once
+/// the outer window is full, the bridge's send side waits on the relay, and if the inner session
+/// has meanwhile given up, nothing else would ever release that channel and its stream slot. It
+/// uses the same budget the keepalives give a silent connection: the interval times one more
+/// than the number of unanswered probes allowed (60 s with the defaults).
+fn tunnel_send_stall_limit(timeouts: SshTimeouts) -> Duration {
+    match timeouts.keepalive_interval {
+        Some(interval) if !interval.is_zero() => {
+            let probes = u32::try_from(timeouts.keepalive_max)
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
+            interval.saturating_mul(probes)
+        }
+        _ => DEFAULT_TUNNEL_SEND_STALL_LIMIT,
+    }
+}
 
 /// A live in-process SSH exec channel split into async stdin/stdout streams and a lifecycle handle.
 pub struct SshPipe {
@@ -88,10 +155,15 @@ pub struct SshPipeHandle {
     session: Option<Arc<client::Handle<HostKeyHandler>>>,
     stream_permits: Arc<Semaphore>,
     connect_timeout: Duration,
+    tunnel_send_stall_limit: Duration,
     stderr: Arc<StderrTail>,
     exit_code: Arc<Mutex<Option<i32>>>,
     rx_task: Option<JoinHandle<()>>,
     tx_task: Option<JoinHandle<()>>,
+    /// Optional lifecycle guard for an outer relayed `tunnel` carrying this SSH connection.
+    /// Dropped AFTER `session.disconnect(...)` so the inner SSH session closes cleanly before the
+    /// outer relay tunnel channel and relay flight guard are released.
+    tunnel_guard: Option<Box<dyn Send + Sync>>,
 }
 
 impl SshPipeHandle {
@@ -112,6 +184,7 @@ impl TransportHandle for SshPipeHandle {
                 session: Arc::clone(session),
                 stream_permits: Arc::clone(&self.stream_permits),
                 connect_timeout: self.connect_timeout,
+                tunnel_send_stall_limit: self.tunnel_send_stall_limit,
             }) as Arc<dyn StreamOpener>
         })
     }
@@ -155,6 +228,7 @@ impl TransportHandle for SshPipeHandle {
                 )
                 .await;
             }
+            drop(self.tunnel_guard.take());
         })
     }
 }
@@ -167,6 +241,7 @@ impl Drop for SshPipeHandle {
         if let Some(rx) = self.rx_task.take() {
             rx.abort();
         }
+        drop(self.tunnel_guard.take());
     }
 }
 
@@ -234,6 +309,237 @@ pub(crate) async fn open_with_policy(
     .map_err(|err| err.into_error())
 }
 
+/// A byte stream that carries an inner SSH session, such as a relayed `op: "tunnel"` pipe.
+pub(crate) trait TunnelTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    /// Lines the tunnel collected about itself: the relay's stderr, and why the tunnel was closed
+    /// when it closed itself. The inner session reports them with its own errors.
+    fn diagnostics(&self) -> Option<Arc<StderrTail>>;
+}
+
+/// Opens a Legion [`Session`] over an already-established bidirectional byte stream (such as a
+/// relayed `legion stream` `op: "tunnel"` pipe), authenticating end-to-end with `key` and checking
+/// the server host key against `target.host_keys` exactly as for a direct TCP connection.
+///
+/// When the server offers a host key of a family that mismatches our pin while another pinned key
+/// family remains, `retry_stream` is called once to obtain a fresh tunnel stream for the fallback
+/// handshake attempt.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_over_stream<S, F, Fut>(
+    machine: &str,
+    target: &SshTarget,
+    key: &DeviceKey,
+    subcommand: Subcommand,
+    timeouts: SshTimeouts,
+    first_stream: S,
+    first_guard: Box<dyn Send + Sync>,
+    retry_stream: F,
+    cancel: CancellationToken,
+) -> Result<Session, ErrorBody>
+where
+    S: TunnelTransport,
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: Future<Output = Result<(S, Box<dyn Send + Sync>), ErrorBody>>,
+{
+    let command = remote_command(RemoteOs::Unix, subcommand, None)?;
+    let expected_keys = parse_host_keys(&target.host_keys)?;
+    let _ = build_ssh_config(
+        &expected_keys,
+        None,
+        timeouts,
+        INNER_SSH_CHANNEL_WINDOW_SIZE,
+    )?;
+    if target.user.trim().is_empty() {
+        return Err(
+            ErrorBody::new(ErrorCode::InvalidArgs, "SSH user cannot be empty.")
+                .with_hint("Provide the remote account name to authenticate as.")
+                .with_machine(machine),
+        );
+    }
+
+    let host = machine;
+    let port = target.port;
+    let user = &target.user;
+
+    let ssh_fut = async {
+        let mut active_guard = Some(first_guard);
+        let mut diagnostics = first_stream.diagnostics();
+        let mut session = match handshake_once(
+            host,
+            port,
+            first_stream,
+            &expected_keys,
+            None,
+            timeouts,
+            INNER_SSH_CHANNEL_WINDOW_SIZE,
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(HandshakeAttemptError::HostKeyMismatch {
+                error: first_err,
+                offered_family: Some(fam),
+            }) if !host_key_algorithms(&expected_keys, Some(fam)).is_empty() => {
+                // Close the first tunnel cleanly before opening a replacement tunnel for the
+                // fallback host-key family.
+                drop(active_guard.take());
+                let (stream2, guard2) = match retry_stream(cancel.clone()).await {
+                    Ok(pair) => pair,
+                    Err(_) => return Err(HostAttemptError::Failed(first_err)),
+                };
+                active_guard = Some(guard2);
+                diagnostics = stream2.diagnostics();
+                match handshake_once(
+                    host,
+                    port,
+                    stream2,
+                    &expected_keys,
+                    Some(fam),
+                    timeouts,
+                    INNER_SSH_CHANNEL_WINDOW_SIZE,
+                )
+                .await
+                {
+                    Ok(session) => session,
+                    Err(HandshakeAttemptError::HostKeyMismatch { error, .. }) => {
+                        return Err(HostAttemptError::Failed(error));
+                    }
+                    Err(HandshakeAttemptError::Other(_)) => {
+                        return Err(HostAttemptError::Failed(first_err));
+                    }
+                }
+            }
+            Err(HandshakeAttemptError::HostKeyMismatch { error, .. }) => {
+                return Err(HostAttemptError::Failed(error));
+            }
+            Err(HandshakeAttemptError::Other(err)) => return Err(err),
+        };
+
+        let auth = session
+            .authenticate_publickey(
+                user,
+                PrivateKeyWithHashAlg::new(Arc::new(key.private_key().clone()), None),
+            )
+            .await
+            .map_err(|err| {
+                HostAttemptError::Failed(
+                    ErrorBody::new(
+                        ErrorCode::Unreachable,
+                        format!("SSH authentication to {host}:{port} failed: {err}."),
+                    )
+                    .with_hint("Check that the connection stayed up and retry.")
+                    .with_details(json!({
+                        "reason": REASON_UNREACHABLE,
+                        "host": host,
+                        "port": port,
+                    })),
+                )
+            })?;
+
+        if !matches!(auth, AuthResult::Success) {
+            let _ = session
+                .disconnect(Disconnect::ByApplication, "", "en")
+                .await;
+            return Err(HostAttemptError::Failed(
+                ErrorBody::new(
+                    ErrorCode::Denied,
+                    format!("SSH key authentication for {user} on {host}:{port} was rejected."),
+                )
+                .with_hint("Verify that this device is still paired on the node (`legion device.list`), or pair it again.")
+                .with_details(json!({
+                    "reason": REASON_AUTH_FAILED,
+                    "user": user,
+                    "host": host,
+                    "port": port,
+                })),
+            ));
+        }
+
+        let channel = session.channel_open_session().await.map_err(|err| {
+            HostAttemptError::Failed(
+                ErrorBody::new(
+                    ErrorCode::Unreachable,
+                    format!("Could not open an SSH session channel on {host}:{port}: {err}."),
+                )
+                .with_hint("Check sshd MaxSessions and channel permissions on the node.")
+                .with_details(json!({
+                    "reason": REASON_UNREACHABLE,
+                    "host": host,
+                    "port": port,
+                })),
+            )
+        })?;
+
+        channel.exec(true, command).await.map_err(|err| {
+            HostAttemptError::Failed(
+                ErrorBody::new(
+                    ErrorCode::Unreachable,
+                    format!("Could not start the remote command on {host}:{port}: {err}."),
+                )
+                .with_hint("Check that the paired key is allowed to run `legion gate` on the node.")
+                .with_details(json!({
+                    "reason": REASON_UNREACHABLE,
+                    "host": host,
+                    "port": port,
+                })),
+            )
+        })?;
+
+        Ok(bridge_channel(
+            session,
+            channel,
+            timeouts,
+            active_guard,
+            diagnostics,
+        ))
+    };
+
+    let pipe = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(ErrorBody::new(
+                ErrorCode::Cancelled,
+                format!("Connecting to {machine} was cancelled."),
+            )
+            .with_machine(machine));
+        }
+        res = tokio::time::timeout(timeouts.connect, ssh_fut) => match res {
+            Ok(Ok(pipe)) => pipe,
+            Ok(Err(HostAttemptError::Cancelled(err) | HostAttemptError::Failed(err))) => {
+                return Err(err.with_machine(machine));
+            }
+            Err(_) => {
+                return Err(ErrorBody::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "Timed out during sealed SSH handshake with {machine} after {}s.",
+                        timeouts.connect.as_secs_f64()
+                    ),
+                )
+                .with_hint("Check that the target machine is awake and accepting SSH connections.")
+                .with_machine(machine)
+                .with_details(json!({
+                    "reason": REASON_TIMEOUT,
+                    "host": host,
+                    "port": port,
+                })));
+            }
+        }
+    };
+
+    let (reader, writer, handle) = pipe.into_parts();
+    Session::open_transport(
+        reader,
+        writer,
+        Box::new(handle),
+        machine,
+        None,
+        timeouts.handshake,
+        cancel,
+    )
+    .await
+    .map_err(|err| err.into_error())
+}
+
 /// Opens a raw SSH exec channel to `target` for `subcommand`, returning the async reader/writer
 /// pair and lifecycle handle without running the Legion `hello` handshake.
 ///
@@ -287,7 +593,7 @@ async fn open_exec_raw_with_policy(
 ) -> Result<SshPipe, ErrorBody> {
     let expected_keys = parse_host_keys(&target.host_keys)?;
     // Fail fast if none of the pinned host keys use a supported algorithm.
-    let _ = build_ssh_config(&expected_keys, None, timeouts)?;
+    let _ = build_ssh_config(&expected_keys, None, timeouts, SSH_CHANNEL_WINDOW_SIZE)?;
     if target.hosts.is_empty() {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -740,7 +1046,7 @@ async fn connect_one_addr(
             )
         })?;
 
-        Ok(bridge_channel(session, channel, timeouts.connect))
+        Ok(bridge_channel(session, channel, timeouts, None, None))
     };
 
     tokio::select! {
@@ -781,7 +1087,16 @@ async fn handshake_with_host_key_retry(
     tcp_timeout: Duration,
     timeouts: SshTimeouts,
 ) -> Result<client::Handle<HostKeyHandler>, HostAttemptError> {
-    let first = handshake_once(host, port, tcp, expected_keys, None, timeouts).await;
+    let first = handshake_once(
+        host,
+        port,
+        tcp,
+        expected_keys,
+        None,
+        timeouts,
+        SSH_CHANNEL_WINDOW_SIZE,
+    )
+    .await;
     match first {
         Ok(session) => Ok(session),
         Err(HandshakeAttemptError::HostKeyMismatch {
@@ -797,7 +1112,17 @@ async fn handshake_with_host_key_retry(
                 }
                 _ => return Err(HostAttemptError::Failed(first_err)),
             };
-            match handshake_once(host, port, tcp2, expected_keys, Some(fam), timeouts).await {
+            match handshake_once(
+                host,
+                port,
+                tcp2,
+                expected_keys,
+                Some(fam),
+                timeouts,
+                SSH_CHANNEL_WINDOW_SIZE,
+            )
+            .await
+            {
                 Ok(session) => Ok(session),
                 Err(HandshakeAttemptError::HostKeyMismatch { error, .. }) => {
                     Err(HostAttemptError::Failed(error))
@@ -822,22 +1147,23 @@ enum HandshakeAttemptError {
     Other(HostAttemptError),
 }
 
-async fn handshake_once(
+async fn handshake_once<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     host: &str,
     port: u16,
-    tcp: TcpStream,
+    stream: S,
     expected_keys: &[PublicKey],
     exclude: Option<HostKeyFamily>,
     timeouts: SshTimeouts,
+    window_size: u32,
 ) -> Result<client::Handle<HostKeyHandler>, HandshakeAttemptError> {
     let offered_mismatch = Arc::new(Mutex::new(None::<OfferedMismatch>));
     let handler = HostKeyHandler {
         expected: expected_keys.to_vec(),
         offered_mismatch: Arc::clone(&offered_mismatch),
     };
-    let config = build_ssh_config(expected_keys, exclude, timeouts)
+    let config = build_ssh_config(expected_keys, exclude, timeouts, window_size)
         .map_err(|err| HandshakeAttemptError::Other(HostAttemptError::Failed(err)))?;
-    client::connect_stream(Arc::new(config), tcp, handler)
+    client::connect_stream(Arc::new(config), stream, handler)
         .await
         .map_err(|err| map_handshake_error(host, port, err, &offered_mismatch, expected_keys))
 }
@@ -1079,6 +1405,7 @@ fn build_ssh_config(
     expected_keys: &[PublicKey],
     exclude: Option<HostKeyFamily>,
     timeouts: SshTimeouts,
+    window_size: u32,
 ) -> Result<client::Config, ErrorBody> {
     let host_key_algos = host_key_algorithms(expected_keys, exclude);
     if host_key_algos.is_empty() {
@@ -1120,22 +1447,27 @@ fn build_ssh_config(
         preferred,
         keepalive_interval: timeouts.keepalive_interval,
         keepalive_max: timeouts.keepalive_max,
-        window_size: SSH_CHANNEL_WINDOW_SIZE,
+        window_size,
         nodelay: true,
         ..client::Config::default()
     })
 }
 
+///
+/// `stderr` is the tail to collect the remote's stderr into; a tunnelled session passes its
+/// tunnel's diagnostics so its errors also say why the tunnel closed.
 fn bridge_channel(
     session: client::Handle<HostKeyHandler>,
     channel: Channel<client::Msg>,
-    connect_timeout: Duration,
+    timeouts: SshTimeouts,
+    tunnel_guard: Option<Box<dyn Send + Sync>>,
+    stderr: Option<Arc<StderrTail>>,
 ) -> SshPipe {
     let (mut read_half, write_half) = channel.split();
     let (stdout_read, stdout_write) = tokio::io::duplex(CHANNEL_BUFFER_BYTES);
     let (mut stdin_read, stdin_write) = tokio::io::duplex(CHANNEL_BUFFER_BYTES);
 
-    let stderr = Arc::new(StderrTail::default());
+    let stderr = stderr.unwrap_or_default();
     let exit_code = Arc::new(Mutex::new(None));
 
     let rx_stderr = Arc::clone(&stderr);
@@ -1206,11 +1538,13 @@ fn bridge_channel(
         handle: SshPipeHandle {
             session: Some(Arc::new(session)),
             stream_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SSH_STREAMS)),
-            connect_timeout,
+            connect_timeout: timeouts.connect,
+            tunnel_send_stall_limit: tunnel_send_stall_limit(timeouts),
             stderr,
             exit_code,
             rx_task: Some(rx_task),
             tx_task: Some(tx_task),
+            tunnel_guard,
         },
     }
 }
@@ -1219,6 +1553,100 @@ struct SshStreamOpener {
     session: Arc<client::Handle<HostKeyHandler>>,
     stream_permits: Arc<Semaphore>,
     connect_timeout: Duration,
+    tunnel_send_stall_limit: Duration,
+}
+
+impl SshStreamOpener {
+    async fn open_stream_channel(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<(Channel<client::Msg>, OwnedSemaphorePermit), StreamOpenError> {
+        let command = remote_command(RemoteOs::Unix, Subcommand::Stream, None)
+            .map_err(StreamOpenError::Failed)?;
+
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(StreamOpenError::Failed(ErrorBody::new(
+                    ErrorCode::Cancelled,
+                    "Opening the SSH stream channel was cancelled.",
+                )));
+            }
+            res = tokio::time::timeout(
+                self.connect_timeout,
+                Arc::clone(&self.stream_permits).acquire_owned(),
+            ) => match res {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    return Err(StreamOpenError::DeadSession(
+                        ErrorBody::new(
+                            ErrorCode::Unreachable,
+                            "The SSH session closed while waiting for a stream slot.",
+                        )
+                        .with_details(json!({ "reason": REASON_UNREACHABLE })),
+                    ));
+                }
+                Err(_) => {
+                    return Err(StreamOpenError::ChannelRefused(
+                        ErrorBody::new(
+                            ErrorCode::Busy,
+                            "Too many concurrent content streams are open on this SSH connection.",
+                        )
+                        .with_hint("Retry once an existing stream finishes.")
+                        .with_details(json!({
+                            "reason": "channel_limit",
+                            "retryable": true,
+                        })),
+                    ));
+                }
+            }
+        };
+
+        let open_fut = async {
+            let channel = open_channel_with_retry(|| async {
+                self.session
+                    .channel_open_session()
+                    .await
+                    .map_err(classify_channel_open_error)
+            })
+            .await?;
+            channel.exec(true, command).await.map_err(|err| {
+                let _ = err;
+                StreamOpenError::DeadSession(
+                    ErrorBody::new(
+                        ErrorCode::Unreachable,
+                        "Could not start `legion stream` on the SSH channel.",
+                    )
+                    .with_hint(
+                        "Check that the paired key is allowed to run `legion gate` on the node.",
+                    )
+                    .with_details(json!({ "reason": REASON_UNREACHABLE })),
+                )
+            })?;
+            Ok((channel, permit))
+        };
+
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(StreamOpenError::Failed(ErrorBody::new(
+                ErrorCode::Cancelled,
+                "Opening the SSH stream channel was cancelled.",
+            ))),
+            res = tokio::time::timeout(self.connect_timeout, open_fut) => match res {
+                Ok(outcome) => outcome,
+                Err(_) => Err(StreamOpenError::DeadSession(
+                    ErrorBody::new(
+                        ErrorCode::Timeout,
+                        format!(
+                            "Timed out opening an SSH stream channel after {}s.",
+                            self.connect_timeout.as_secs_f64()
+                        ),
+                    )
+                    .with_details(json!({ "reason": REASON_TIMEOUT })),
+                )),
+            },
+        }
+    }
 }
 
 impl StreamOpener for SshStreamOpener {
@@ -1234,91 +1662,22 @@ impl StreamOpener for SshStreamOpener {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>> {
         Box::pin(async move {
-            let command = remote_command(RemoteOs::Unix, Subcommand::Stream, None)
-                .map_err(StreamOpenError::Failed)?;
+            let (channel, permit) = self.open_stream_channel(cancel).await?;
+            Ok(bridge_stream_channel(channel, permit))
+        })
+    }
 
-            let permit = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    return Err(StreamOpenError::Failed(ErrorBody::new(
-                        ErrorCode::Cancelled,
-                        "Opening the SSH stream channel was cancelled.",
-                    )));
-                }
-                res = tokio::time::timeout(
-                    self.connect_timeout,
-                    Arc::clone(&self.stream_permits).acquire_owned(),
-                ) => match res {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => {
-                        return Err(StreamOpenError::DeadSession(
-                            ErrorBody::new(
-                                ErrorCode::Unreachable,
-                                "The SSH session closed while waiting for a stream slot.",
-                            )
-                            .with_details(json!({ "reason": REASON_UNREACHABLE })),
-                        ));
-                    }
-                    Err(_) => {
-                        return Err(StreamOpenError::ChannelRefused(
-                            ErrorBody::new(
-                                ErrorCode::Busy,
-                                "Too many concurrent content streams are open on this SSH connection.",
-                            )
-                            .with_hint("Retry once an existing stream finishes.")
-                            .with_details(json!({
-                                "reason": "channel_limit",
-                                "retryable": true,
-                            })),
-                        ));
-                    }
-                }
-            };
-
-            let open_fut = async {
-                let channel = open_channel_with_retry(|| async {
-                    self.session
-                        .channel_open_session()
-                        .await
-                        .map_err(classify_channel_open_error)
-                })
-                .await?;
-                channel.exec(true, command).await.map_err(|err| {
-                    let _ = err;
-                    StreamOpenError::DeadSession(
-                        ErrorBody::new(
-                            ErrorCode::Unreachable,
-                            "Could not start `legion stream` on the SSH channel.",
-                        )
-                        .with_hint(
-                            "Check that the paired key is allowed to run `legion gate` on the node.",
-                        )
-                        .with_details(json!({ "reason": REASON_UNREACHABLE })),
-                    )
-                })?;
-                Ok(bridge_stream_channel(channel, permit))
-            };
-
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(StreamOpenError::Failed(ErrorBody::new(
-                    ErrorCode::Cancelled,
-                    "Opening the SSH stream channel was cancelled.",
-                ))),
-                res = tokio::time::timeout(self.connect_timeout, open_fut) => match res {
-                    Ok(outcome) => outcome,
-                    Err(_) => Err(StreamOpenError::DeadSession(
-                        ErrorBody::new(
-                            ErrorCode::Timeout,
-                            format!(
-                                "Timed out opening an SSH stream channel after {}s.",
-                                self.connect_timeout.as_secs_f64()
-                            ),
-                        )
-                        .with_details(json!({ "reason": REASON_TIMEOUT })),
-                    )),
-                },
-            }
+    fn open_tunnel_stream(
+        &self,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>> {
+        Box::pin(async move {
+            let (channel, permit) = self.open_stream_channel(cancel).await?;
+            Ok(bridge_tunnel_channel(
+                channel,
+                permit,
+                self.tunnel_send_stall_limit,
+            ))
         })
     }
 }
@@ -1392,11 +1751,91 @@ impl Drop for SshStreamGuard {
     }
 }
 
+/// Size of one slab of a bridge's receive queue.
+///
+/// A received packet arrives as a [`russh`] `Bytes` that can keep alive the whole buffer it was
+/// sliced from, so keeping packets as they came made the real memory behind a queue of 1-byte
+/// packets more than 100 times the bytes it counted. Copying every packet into the newest slab
+/// instead bounds what a queue holds in memory to its counted bytes plus two partly used slabs,
+/// whatever the packet sizes; the copy costs one memcpy per byte.
+const RECEIVE_SLAB_BYTES: usize = 64 * 1024;
+
+/// Bytes a channel has received and its reader has not taken yet, packed into slabs of
+/// [`RECEIVE_SLAB_BYTES`].
+///
+/// Only the front slab can be partly read and only the back slab partly filled, so the slabs'
+/// total size never exceeds [`Self::len`] plus `2 * RECEIVE_SLAB_BYTES`.
+#[derive(Default)]
+struct SlabQueue {
+    slabs: VecDeque<Vec<u8>>,
+    /// Bytes of the front slab the reader has already taken.
+    head: usize,
+    /// Bytes received and not read yet.
+    len: usize,
+}
+
+impl SlabQueue {
+    /// Bytes received and not read yet.
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Copies `data` to the end of the queue.
+    fn push(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let room = self
+                .slabs
+                .back()
+                .map_or(0, |slab| RECEIVE_SLAB_BYTES - slab.len());
+            if room == 0 {
+                self.slabs.push_back(Vec::with_capacity(RECEIVE_SLAB_BYTES));
+                continue;
+            }
+            let take = room.min(data.len());
+            if let Some(slab) = self.slabs.back_mut() {
+                slab.extend_from_slice(&data[..take]);
+            }
+            self.len += take;
+            data = &data[take..];
+        }
+    }
+
+    /// Moves as many queued bytes as fit into `buf` and returns how many it moved.
+    fn read_into(&mut self, buf: &mut ReadBuf<'_>) -> usize {
+        let mut copied = 0;
+        while buf.remaining() > 0 && self.len > 0 {
+            let last = self.slabs.len() == 1;
+            let Some(front) = self.slabs.front_mut() else {
+                break;
+            };
+            let available = &front[self.head..];
+            let take = available.len().min(buf.remaining());
+            buf.put_slice(&available[..take]);
+            self.head += take;
+            self.len -= take;
+            copied += take;
+            if self.head == front.len() {
+                self.head = 0;
+                if last {
+                    // Keep the last slab for the next packets instead of allocating a new one.
+                    front.clear();
+                } else {
+                    self.slabs.pop_front();
+                }
+            }
+        }
+        copied
+    }
+
+    /// Drops everything queued and frees the slabs.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Default)]
 struct ChannelBufState {
-    queue: VecDeque<Box<dyn AsRef<[u8]> + Send>>,
-    head_offset: usize,
-    buffered: usize,
+    queue: SlabQueue,
     eof: bool,
     reader_dropped: bool,
     error: Option<io::Error>,
@@ -1417,8 +1856,7 @@ impl Drop for BoundedChannelReader {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let incomplete = !state.eof;
             state.reader_dropped = true;
-            state.queue = VecDeque::new();
-            state.buffered = 0;
+            state.queue.clear();
             incomplete
         };
         if should_cancel {
@@ -1440,25 +1878,7 @@ impl AsyncRead for BoundedChannelReader {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut copied = 0usize;
-        while buf.remaining() > 0 {
-            let Some(front) = state.queue.front() else {
-                break;
-            };
-            let slice = (**front).as_ref();
-            let front_len = slice.len();
-            let avail = &slice[state.head_offset..];
-            let take = avail.len().min(buf.remaining());
-            buf.put_slice(&avail[..take]);
-            state.head_offset += take;
-            state.buffered -= take;
-            copied += take;
-            if state.head_offset >= front_len {
-                state.queue.pop_front();
-                state.head_offset = 0;
-            }
-        }
-        if copied > 0 {
+        if state.queue.read_into(buf) > 0 {
             return Poll::Ready(Ok(()));
         }
         if let Some(err) = state.error.take() {
@@ -1477,8 +1897,122 @@ impl AsyncRead for BoundedChannelReader {
 /// buffer (`SSH_STREAM_BUFFER_CAP`), and the SSH channel and its concurrency permit close when
 /// the remote finishes or the reader is cancelled/dropped.
 fn bridge_stream_channel(channel: Channel<client::Msg>, permit: OwnedSemaphorePermit) -> RawStream {
+    bridge_nonblocking_channel(
+        channel,
+        permit,
+        BridgeLimits {
+            receive_cap: SSH_STREAM_BUFFER_CAP,
+            overflow_message: "remote stream exceeded bounded window buffer",
+            stdin_buffer: CHANNEL_BUFFER_BYTES,
+            write_chunk: 16 * 1024,
+            supports_park: true,
+            send_stall_limit: None,
+        },
+    )
+}
+
+/// Bridges an outer SSH exec channel that carries a relayed `op: "tunnel"`, and with it a whole
+/// inner sealed SSH session.
+///
+/// The two directions are independent. The receive side moves every packet straight from the
+/// outer channel into a queue capped at [`TUNNEL_BUFFER_CAP`] and never waits for the inner
+/// session: waiting there once let an upload and a download through the same tunnel freeze the
+/// outer session loop, and with it every window adjustment and keepalive on the connection to
+/// the relay. If the queue would pass the cap, the tunnel closes with an error and the outer
+/// session carries on. The send side waits for the outer window like any channel, but gives up
+/// and closes the tunnel when the relay accepts nothing for `send_stall_limit`.
+fn bridge_tunnel_channel(
+    channel: Channel<client::Msg>,
+    permit: OwnedSemaphorePermit,
+    send_stall_limit: Duration,
+) -> RawStream {
+    bridge_nonblocking_channel(
+        channel,
+        permit,
+        BridgeLimits {
+            receive_cap: TUNNEL_BUFFER_CAP,
+            overflow_message: "The sealed tunnel received more than 24 MiB the inner session had not read; the far side ignored SSH flow control.",
+            stdin_buffer: TUNNEL_BUFFER_BYTES,
+            write_chunk: TUNNEL_WRITE_CHUNK_BYTES,
+            supports_park: false,
+            send_stall_limit: Some(send_stall_limit),
+        },
+    )
+}
+
+/// Buffer sizes and limits for [`bridge_nonblocking_channel`].
+struct BridgeLimits {
+    /// Most bytes the receive queue may hold before the channel is closed with an error.
+    receive_cap: usize,
+    /// Message of the error the reader sees when `receive_cap` is exceeded.
+    overflow_message: &'static str,
+    /// Size of the duplex buffer between the caller's writer and the send task.
+    stdin_buffer: usize,
+    /// Largest chunk the send task hands to the channel at once.
+    write_chunk: usize,
+    /// Whether the stream may be parked (closed by the caller without an error).
+    supports_park: bool,
+    /// Longest wait for the remote to accept one chunk before the channel is closed as stalled.
+    send_stall_limit: Option<Duration>,
+}
+
+/// Why the send task stopped writing one chunk.
+enum SendOutcome {
+    Sent,
+    Failed,
+    Stalled,
+}
+
+/// Sends one chunk, waiting at most `stall_limit` (when set) for the remote window to take it.
+async fn send_chunk(
+    write_half: &ChannelWriteHalf<client::Msg>,
+    chunk: &[u8],
+    stall_limit: Option<Duration>,
+) -> SendOutcome {
+    let sent = match stall_limit {
+        Some(limit) => match tokio::time::timeout(limit, write_half.data(chunk)).await {
+            Ok(res) => res,
+            Err(_) => return SendOutcome::Stalled,
+        },
+        None => write_half.data(chunk).await,
+    };
+    if sent.is_ok() {
+        SendOutcome::Sent
+    } else {
+        SendOutcome::Failed
+    }
+}
+
+/// Records `error` for the reader (and as a line in `tail`), drops what is queued, and wakes a
+/// waiting read.
+fn fail_channel_reader(state: &Mutex<ChannelBufState>, tail: &StderrTail, error: io::Error) {
+    tail.push_line(&error.to_string());
+    let mut state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.queue.clear();
+    state.error = Some(error);
+    state.eof = true;
+    if let Some(waker) = state.waker.take() {
+        waker.wake();
+    }
+}
+
+fn bridge_nonblocking_channel(
+    channel: Channel<client::Msg>,
+    permit: OwnedSemaphorePermit,
+    limits: BridgeLimits,
+) -> RawStream {
+    let BridgeLimits {
+        receive_cap,
+        overflow_message,
+        stdin_buffer,
+        write_chunk,
+        supports_park,
+        send_stall_limit,
+    } = limits;
     let (mut read_half, write_half) = channel.split();
-    let (mut stdin_read, stdin_write) = tokio::io::duplex(CHANNEL_BUFFER_BYTES);
+    let (mut stdin_read, stdin_write) = tokio::io::duplex(stdin_buffer);
 
     let buf_state = Arc::new(Mutex::new(ChannelBufState::default()));
     let stderr = Arc::new(StderrTail::default());
@@ -1539,22 +2073,21 @@ fn bridge_stream_channel(channel: Channel<client::Msg>, permit: OwnedSemaphorePe
                         rx_cancel.cancel();
                         break;
                     }
-                    if state.buffered.saturating_add(data.len()) > SSH_STREAM_BUFFER_CAP {
-                        state.error = Some(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "remote stream exceeded bounded window buffer",
-                        ));
-                        state.eof = true;
-                        eof_marked = true;
-                        if let Some(waker) = state.waker.take() {
-                            waker.wake();
-                        }
+                    if state.queue.len().saturating_add(data.len()) > receive_cap {
+                        // Free what is queued at once, hand the reader the error, and close only
+                        // this channel; the session and its other channels carry on.
                         drop(state);
+                        fail_channel_reader(
+                            &rx_state,
+                            &rx_stderr,
+                            io::Error::new(io::ErrorKind::InvalidData, overflow_message),
+                        );
+                        eof_marked = true;
                         rx_cancel.cancel();
                         break;
                     }
-                    state.buffered += data.len();
-                    state.queue.push_back(Box::new(data));
+                    state.queue.push(&data);
+                    drop(data);
                     if let Some(waker) = state.waker.take() {
                         waker.wake();
                     }
@@ -1579,12 +2112,14 @@ fn bridge_stream_channel(channel: Channel<client::Msg>, permit: OwnedSemaphorePe
         }
         mark_eof(&mut eof_marked);
         rx_done.cancel();
-        if !remote_closed {
-            // Wait for `sshd` to send `SSH_MSG_CHANNEL_CLOSE` after `tx_task` sends `EOF`:
-            // `russh` automatically replies with `CHANNEL_CLOSE` via `close_from_peer` and
-            // delivers `ChannelMsg::Close` here as soon as OpenSSH has freed its `MaxSessions`
-            // slot. Only force a local `close()` if a misbehaving remote ignores stdin EOF.
-            let closed_cleanly = tokio::time::timeout(Duration::from_secs(2), async {
+        // Wait for `sshd` to send `SSH_MSG_CHANNEL_CLOSE` after `tx_task` sends `EOF`: `russh`
+        // replies with its own `CHANNEL_CLOSE` and delivers `ChannelMsg::Close` here as soon as
+        // OpenSSH has freed its `MaxSessions` slot. A remote that ignores EOF never closes, so
+        // after the grace period the send task closes the channel itself. Exactly one of the two
+        // tokens fires: the send task stops at whichever it sees first, and seeing "closed by the
+        // remote" first would skip the close it still owes.
+        let closed_cleanly = remote_closed
+            || tokio::time::timeout(Duration::from_secs(2), async {
                 while let Some(msg) = read_half.wait().await {
                     if matches!(msg, ChannelMsg::Close) {
                         return true;
@@ -1594,58 +2129,102 @@ fn bridge_stream_channel(channel: Channel<client::Msg>, permit: OwnedSemaphorePe
             })
             .await
             .unwrap_or(false);
-            if !closed_cleanly {
-                rx_force_close.cancel();
-            }
+        if closed_cleanly {
+            rx_remote_closed.cancel();
+        } else {
+            rx_force_close.cancel();
         }
-        rx_remote_closed.cancel();
     });
 
     let tx_cancel = channel_cancel.clone();
     let tx_park = park_cancel.clone();
     let tx_remote_closed = remote_closed_tok;
     let tx_force_close = force_close_tok;
+    let tx_state = Arc::clone(&buf_state);
+    let tx_stderr = Arc::clone(&stderr);
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; write_chunk];
         let mut stdin_open = true;
         loop {
             if !stdin_open {
                 tokio::select! {
                     biased;
-                    () = tx_remote_closed.cancelled() => break,
                     () = tx_force_close.cancelled() => {
-                        let _ = write_half.close().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(1), write_half.close()).await;
                         break;
                     }
+                    () = tx_remote_closed.cancelled() => break,
                 }
             }
             tokio::select! {
                 biased;
-                () = tx_remote_closed.cancelled() => break,
                 () = tx_force_close.cancelled() => {
-                    let _ = write_half.close().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), write_half.close()).await;
                     break;
                 }
+                () = tx_remote_closed.cancelled() => break,
                 () = tx_cancel.cancelled() => {
-                    let _ = write_half.eof().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), write_half.eof()).await;
                     stdin_open = false;
                 }
                 () = tx_park.cancelled() => {
-                    let _ = write_half.eof().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), write_half.eof()).await;
                     stdin_open = false;
                 }
                 read = stdin_read.read(&mut buf) => match read {
                     Ok(0) => {
-                        let _ = write_half.eof().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(1), write_half.eof()).await;
                         stdin_open = false;
                     }
                     Ok(n) => {
-                        if write_half.data(&buf[..n]).await.is_err() {
-                            break;
+                        // Never hang in `write_half.data` if the channel is cancelled or force-
+                        // closed while the remote's send window is full (e.g. peer stopped reading).
+                        let send_res = tokio::select! {
+                            biased;
+                            () = tx_force_close.cancelled() => {
+                                let _ = tokio::time::timeout(Duration::from_secs(1), write_half.close()).await;
+                                break;
+                            }
+                            () = tx_remote_closed.cancelled() => break,
+                            () = tx_cancel.cancelled() => {
+                                let _ = tokio::time::timeout(Duration::from_secs(1), write_half.eof()).await;
+                                stdin_open = false;
+                                continue;
+                            }
+                            () = tx_park.cancelled() => {
+                                let _ = tokio::time::timeout(Duration::from_secs(1), write_half.eof()).await;
+                                stdin_open = false;
+                                continue;
+                            }
+                            outcome = send_chunk(&write_half, &buf[..n], send_stall_limit) => outcome,
+                        };
+                        match send_res {
+                            SendOutcome::Sent => {}
+                            SendOutcome::Failed => break,
+                            SendOutcome::Stalled => {
+                                let secs = send_stall_limit.unwrap_or_default().as_secs();
+                                fail_channel_reader(
+                                    &tx_state,
+                                    &tx_stderr,
+                                    io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        format!(
+                                            "The sealed tunnel was closed because the relay accepted no data for {secs} s."
+                                        ),
+                                    ),
+                                );
+                                tx_cancel.cancel();
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    write_half.close(),
+                                )
+                                .await;
+                                break;
+                            }
                         }
                     }
                     Err(_) => {
-                        let _ = write_half.eof().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(1), write_half.eof()).await;
                         stdin_open = false;
                     }
                 }
@@ -1661,7 +2240,7 @@ fn bridge_stream_channel(channel: Channel<client::Msg>, permit: OwnedSemaphorePe
         writer: Box::new(stdin_write),
         stderr: Some(stderr),
         cancel: channel_cancel.clone(),
-        park: Some(park_cancel.clone()),
+        park: supports_park.then(|| park_cancel.clone()),
         guard: Some(Box::new(SshStreamGuard {
             cancel: channel_cancel,
             park: park_cancel,
@@ -1773,9 +2352,14 @@ mod tests {
         );
 
         // No remaining supported algorithms fails cleanly with Unsupported.
-        let err = build_ssh_config(&[ed], Some(HostKeyFamily::Ed25519), SshTimeouts::default())
-            .err()
-            .unwrap();
+        let err = build_ssh_config(
+            &[ed],
+            Some(HostKeyFamily::Ed25519),
+            SshTimeouts::default(),
+            SSH_CHANNEL_WINDOW_SIZE,
+        )
+        .err()
+        .unwrap();
         assert_eq!(err.code, ErrorCode::Unsupported);
     }
 
@@ -1979,6 +2563,86 @@ mod tests {
             res.ok(),
             Some("opened"),
             "channel-open retries should outlast a 250 ms sshd reap window"
+        );
+    }
+
+    #[test]
+    fn slab_queue_keeps_order_and_holds_at_most_two_slabs_beyond_its_bytes() {
+        let mut queue = SlabQueue::default();
+        let mut expected = std::collections::VecDeque::new();
+        let mut next = 0u8;
+        let mut out = vec![0u8; 3 * RECEIVE_SLAB_BYTES];
+        // Mixed packet sizes, including single bytes and packets larger than a slab, read back in
+        // uneven pieces.
+        for (round, size) in [1, 7, 1, 40_000, 1, 70_000, 3, 65_536, 1, 1, 200_000]
+            .into_iter()
+            .enumerate()
+        {
+            let packet: Vec<u8> = (0..size)
+                .map(|_| {
+                    next = next.wrapping_add(1);
+                    next
+                })
+                .collect();
+            queue.push(&packet);
+            expected.extend(packet);
+            let held: usize = queue.slabs.iter().map(Vec::capacity).sum();
+            assert!(held <= queue.len() + 2 * RECEIVE_SLAB_BYTES);
+            assert_eq!(queue.len(), expected.len());
+
+            let want = (round * 9_000 + 1).min(out.len());
+            let mut buf = ReadBuf::new(&mut out[..want]);
+            let got = queue.read_into(&mut buf);
+            let taken: Vec<u8> = expected.drain(..got).collect();
+            assert_eq!(buf.filled(), taken.as_slice());
+            let held: usize = queue.slabs.iter().map(Vec::capacity).sum();
+            assert!(held <= queue.len() + 2 * RECEIVE_SLAB_BYTES);
+        }
+        while queue.len() > 0 {
+            let mut buf = ReadBuf::new(&mut out);
+            let got = queue.read_into(&mut buf);
+            let taken: Vec<u8> = expected.drain(..got).collect();
+            assert_eq!(buf.filled(), taken.as_slice());
+        }
+        assert!(expected.is_empty());
+        // Fully read, the queue keeps one slab for reuse and nothing more.
+        assert!(queue.slabs.len() <= 1);
+        queue.clear();
+        assert!(queue.slabs.is_empty());
+    }
+
+    #[test]
+    fn tunnel_buffer_cap_covers_every_inner_window_with_headroom() {
+        // One RPC channel plus eight stream channels, each granted a 2 MiB window.
+        assert_eq!(MAX_INNER_CHANNELS, 9);
+        let most_unread = MAX_INNER_CHANNELS * INNER_SSH_CHANNEL_WINDOW_SIZE as usize;
+        assert_eq!(most_unread, 18 * 1024 * 1024);
+        assert!(
+            TUNNEL_BUFFER_CAP >= most_unread + 4 * 1024 * 1024,
+            "the tunnel cap must hold every inner window plus framing headroom"
+        );
+        assert_eq!(TUNNEL_BUFFER_CAP, 24 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tunnel_send_stall_limit_follows_the_keepalive_budget() {
+        assert_eq!(
+            tunnel_send_stall_limit(SshTimeouts::default()),
+            Duration::from_secs(60)
+        );
+        let quick = SshTimeouts {
+            keepalive_interval: Some(Duration::from_secs(1)),
+            keepalive_max: 2,
+            ..SshTimeouts::default()
+        };
+        assert_eq!(tunnel_send_stall_limit(quick), Duration::from_secs(3));
+        let off = SshTimeouts {
+            keepalive_interval: None,
+            ..SshTimeouts::default()
+        };
+        assert_eq!(
+            tunnel_send_stall_limit(off),
+            DEFAULT_TUNNEL_SEND_STALL_LIMIT
         );
     }
 }

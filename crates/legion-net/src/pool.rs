@@ -1331,7 +1331,7 @@ impl Fleet {
                         .record_node(machine, reported_from_hello(&hello));
                     return ping_ok(machine, hello, live.session.info().system.clone(), started);
                 }
-                Err(CallError::Remote(err)) => {
+                Err(CallError::Remote(err) | CallError::Refused(err)) => {
                     return ping_failed(machine, ensure_machine(err, machine));
                 }
                 Err(CallError::NotWritten(_) | CallError::LostInFlight(_)) => {
@@ -1521,7 +1521,9 @@ impl Fleet {
                         .map_err(|err| ensure_machine(err, machine))?;
                     fresh.session.info().hello.clone()
                 }
-                Err(CallError::Remote(err)) => return Err(ensure_machine(err, machine)),
+                Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                    return Err(ensure_machine(err, machine));
+                }
             }
         } else {
             live.session.info().hello.clone()
@@ -1705,14 +1707,16 @@ impl Fleet {
                         self.invalidate_if_same(&slot, &fresh.session);
                         Err(err.with_machine(machine))
                     }
-                    Err(CallError::Remote(err)) => Err(err.with_machine(machine)),
+                    Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                        Err(err.with_machine(machine))
+                    }
                 }
             }
             Err(CallError::LostInFlight(err)) => {
                 self.invalidate_if_same(&slot, &live.session);
                 Err(err.with_machine(machine))
             }
-            Err(CallError::Remote(err)) => Err(err.with_machine(machine)),
+            Err(CallError::Remote(err) | CallError::Refused(err)) => Err(err.with_machine(machine)),
         }
     }
 
@@ -1769,7 +1773,9 @@ impl Fleet {
                         self.invalidate_if_same(&slot, &live.session);
                         return Err(label_error(err));
                     }
-                    Err(CallError::Remote(err)) => return Err(label_error(err)),
+                    Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                        return Err(label_error(err));
+                    }
                 };
                 self.inner
                     .state
@@ -1787,7 +1793,12 @@ impl Fleet {
                 };
                 let probe_val = match live
                     .session
-                    .call(probe_params.clone(), cancel.clone(), EventSink::discard())
+                    .call(
+                        probe_params.clone(),
+                        cancel.clone(),
+                        EventSink::discard(),
+                        None,
+                    )
                     .await
                 {
                     Ok(val) => val,
@@ -1799,7 +1810,7 @@ impl Fleet {
                             .map_err(&label_error)?;
                         match live
                             .session
-                            .call(probe_params, cancel.clone(), EventSink::discard())
+                            .call(probe_params, cancel.clone(), EventSink::discard(), None)
                             .await
                         {
                             Ok(val) => val,
@@ -1807,14 +1818,18 @@ impl Fleet {
                                 self.invalidate_if_same(&slot, &live.session);
                                 return Err(label_error(err));
                             }
-                            Err(CallError::Remote(err)) => return Err(label_error(err)),
+                            Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                                return Err(label_error(err));
+                            }
                         }
                     }
                     Err(CallError::LostInFlight(err)) => {
                         self.invalidate_if_same(&slot, &live.session);
                         return Err(label_error(err));
                     }
-                    Err(CallError::Remote(err)) => return Err(label_error(err)),
+                    Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                        return Err(label_error(err));
+                    }
                 };
                 if let Some(reported) = probe_val.get("node").and_then(Value::as_str) {
                     let explicit = probe_val.get("node_explicit").and_then(Value::as_bool);
@@ -1839,7 +1854,7 @@ impl Fleet {
 
         let (used_live, value) = match live
             .session
-            .call(params.clone(), cancel.clone(), events.clone())
+            .call(params.clone(), cancel.clone(), events.clone(), None)
             .await
         {
             Ok(value) => (live, value),
@@ -1850,20 +1865,22 @@ impl Fleet {
                     .get_or_open(direct_machine, direct_entry, None, cancel.clone())
                     .await
                     .map_err(&label_error)?;
-                match fresh.session.call(params, cancel, events).await {
+                match fresh.session.call(params, cancel, events, None).await {
                     Ok(value) => (fresh, value),
                     Err(CallError::LostInFlight(err) | CallError::NotWritten(err)) => {
                         self.invalidate_if_same(&slot, &fresh.session);
                         return Err(label_error(err));
                     }
-                    Err(CallError::Remote(err)) => return Err(label_error(err)),
+                    Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                        return Err(label_error(err));
+                    }
                 }
             }
             Err(CallError::LostInFlight(err)) => {
                 self.invalidate_if_same(&slot, &live.session);
                 return Err(label_error(err));
             }
-            Err(CallError::Remote(err)) => return Err(label_error(err)),
+            Err(CallError::Remote(err) | CallError::Refused(err)) => return Err(label_error(err)),
         };
 
         self.validate_forwarded_answer(target_machine, relayed, &used_live, &tool, &value)?;

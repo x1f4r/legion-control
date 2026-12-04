@@ -5,7 +5,13 @@
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { plainErrorMessage } from '../lib/errors.js';
+import {
+  isNoHandler,
+  isSealRefusal,
+  keepLocalMark,
+  plainErrorMessage,
+  sealRefusalFileCard,
+} from '../lib/errors.js';
 import {
   baseFileName,
   canOpenExternally,
@@ -796,12 +802,13 @@ export function FilesViewer({
       if (activeFileKeyRef.current !== targetKey) return;
       const errObj =
         err && typeof err === 'object' && typeof err.message === 'string'
-          ? {
+          ? keepLocalMark(err, {
               code: err.code || 'failed',
               message: err.message,
               hint: err.hint || null,
               reason: err.reason || err.details?.reason || null,
-            }
+              details: err.details || null,
+            })
           : {
               code: 'failed',
               message: typeof err === 'string' ? err : "Couldn't open this file in another app.",
@@ -845,11 +852,12 @@ export function FilesViewer({
         setOpenState((prev) => ({
           ...prev,
           status: 'error',
-          error: {
+          error: keepLocalMark(err, {
             code: err?.code || 'failed',
             message: err?.message || "Couldn't resume getting this file ready.",
             hint: err?.hint || null,
-          },
+            details: err?.details || null,
+          }),
         }));
       }
     }
@@ -2174,22 +2182,30 @@ export function FilesViewer({
 
     if (activeOpen.status === 'error') {
       const err = activeOpen.error || {};
-      const isNoHandler = err.reason === 'no_handler' || err.code === 'unsupported';
+      // A sealed-session refusal is `unsupported` too, but about the route, not this device's apps.
+      const sealCard = isSealRefusal(err)
+        ? sealRefusalFileCard(err, { machine, technical, deviceNoun })
+        : null;
+      const noHandler = !sealCard && isNoHandler(err);
       const isDenied = err.code === 'denied';
-      const errHeading = isNoHandler
-        ? `No app on this ${deviceNoun} can open this file`
-        : "Couldn't open in another app";
-      const defaultErrBody = isNoHandler
+      const errHeading = sealCard
+        ? sealCard.heading
+        : noHandler
+          ? `No app on this ${deviceNoun} can open this file`
+          : "Couldn't open in another app";
+      const defaultErrBody = noHandler
         ? `No app on this ${deviceNoun} handles this file type.`
         : 'Try again, or download the file instead.';
-      const errBody = plainErrorMessage(err, defaultErrBody, { technical, deviceNoun });
+      const errBody = sealCard
+        ? sealCard.body
+        : plainErrorMessage(err, defaultErrBody, { technical, deviceNoun });
       const techMeta = technical
         ? [err.hint, err.code ? `code: ${err.code}` : '', err.reason ? `reason: ${err.reason}` : '']
             .filter(Boolean)
             .join(' · ')
         : '';
       const showDownload = Boolean(caps?.hasDownload);
-      const showTryAgain = allowExternalOpen && !isNoHandler && !isDenied;
+      const showTryAgain = allowExternalOpen && !noHandler && !isDenied;
       return html`
         <div class="said">
           <div class="viewer-said-icon" aria-hidden="true">
@@ -2289,13 +2305,13 @@ export function FilesViewer({
     const techHint = technicalErrorDetail(err);
     const withMachine = err.machine ? err : { ...err, machine };
     if (err.details?.reason === 'relay_too_old') {
-      const relay = err.details?.relay || err.machine || 'This machine';
-      const target = err.details?.target || machine;
+      // The error's own words say which machine needs the update; any machine on the path can
+      // send this, so the card names nobody on its say-so.
       return renderFallbackCard(
         "Couldn't reach this file",
         plainErrorMessage(
           withMachine,
-          `${relay} needs an update before it can pass files along from ${target}.`,
+          'A machine in between needs an update before it can pass this file along.',
           { technical, deviceNoun },
         ),
         { showRetry: true, hint: techHint },
@@ -2350,6 +2366,13 @@ export function FilesViewer({
         plainErrorMessage(withMachine, "You're not allowed to open this file.", { technical, deviceNoun }),
         { hideActions: true, hint: techHint },
       );
+    }
+    const sealCard = sealRefusalFileCard(err, { machine, technical, deviceNoun });
+    if (sealCard) {
+      return renderFallbackCard(sealCard.heading, sealCard.body, {
+        showRetry: true,
+        hint: techHint,
+      });
     }
     if (err.code === 'unsupported' || err.code === 'needs_newer_legion') {
       const heading =
@@ -2623,14 +2646,20 @@ export function FilesViewer({
 
     if (activeOpen.status === 'error') {
       const err = activeOpen.error || {};
-      const isNoHandler = err.reason === 'no_handler' || err.code === 'unsupported';
-      const errMsg = plainErrorMessage(
-        err,
-        isNoHandler
-          ? `No app on this ${deviceNoun} can open this file type.`
-          : "Couldn't open this file in another app.",
-        { technical, deviceNoun },
-      );
+      // A sealed-session refusal is `unsupported` too, but about the route, not this device's apps.
+      const sealCard = isSealRefusal(err)
+        ? sealRefusalFileCard(err, { machine, technical, deviceNoun })
+        : null;
+      const noHandler = !sealCard && isNoHandler(err);
+      const errMsg = sealCard
+        ? sealCard.body
+        : plainErrorMessage(
+            err,
+            noHandler
+              ? `No app on this ${deviceNoun} can open this file type.`
+              : "Couldn't open this file in another app.",
+            { technical, deviceNoun },
+          );
       const techMeta = technical
         ? [err.hint, err.code ? `code: ${err.code}` : '', err.reason ? `reason: ${err.reason}` : '']
             .filter(Boolean)
@@ -2648,7 +2677,7 @@ export function FilesViewer({
                 ? html`
                     <button
                       type="button"
-                      class=${isNoHandler ? 'btn small primary' : 'btn small'}
+                      class=${noHandler ? 'btn small primary' : 'btn small'}
                       onClick=${handleDownloadClick}
                     >
                       Download

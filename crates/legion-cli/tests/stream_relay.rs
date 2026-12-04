@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use common::Home;
@@ -98,6 +98,22 @@ fn main() -> ExitCode {
         (
             "relayed_stalled_get_revoked_on_relay_stops_both_sides_like_direct",
             relayed_stalled_get_revoked_on_relay_stops_both_sides_like_direct,
+        ),
+        (
+            "relayed_tunnel_over_command_systems_chained_via_hops_and_field_validation",
+            relayed_tunnel_over_command_systems_chained_via_hops_and_field_validation,
+        ),
+        (
+            "relayed_tunnel_idle_survives_short_timeout_revocation_and_teardown",
+            relayed_tunnel_idle_survives_short_timeout_revocation_and_teardown,
+        ),
+        (
+            "relayed_tunnel_auth_refusals_and_four_tunnel_cap",
+            relayed_tunnel_auth_refusals_and_four_tunnel_cap,
+        ),
+        (
+            "tunnel_admission_follows_how_the_session_arrived_not_hops",
+            tunnel_admission_follows_how_the_session_arrived_not_hops,
         ),
     ];
 
@@ -2271,26 +2287,37 @@ fn configure_gate_device(home: &Home, node_name: &str, pairing_id: &str, role_ru
 }
 
 fn spawn_gate_stream(home: &Home, pairing_id: &str) -> Child {
+    spawn_gate_stream_with_timeout(home, pairing_id, None)
+}
+
+fn spawn_gate_stream_with_timeout(
+    home: &Home,
+    pairing_id: &str,
+    relay_timeout_ms: Option<u64>,
+) -> Child {
     let lh = legion_home_of(home);
-    Command::new(LEGION_BIN)
-        .args([
-            "gate",
-            "--home",
-            lh.to_str().unwrap(),
-            "--as",
-            "device:handset",
-            "--device",
-            "handset",
-            "--pairing",
-            pairing_id,
-        ])
-        .env("LEGION_HOME", &lh)
-        .env("HOME", home.home())
-        .env("USERPROFILE", home.home())
-        .env("SSH_ORIGINAL_COMMAND", "legion stream")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_STATE_HOME")
-        .stdin(Stdio::piped())
+    let mut cmd = Command::new(LEGION_BIN);
+    cmd.args([
+        "gate",
+        "--home",
+        lh.to_str().unwrap(),
+        "--as",
+        "device:handset",
+        "--device",
+        "handset",
+        "--pairing",
+        pairing_id,
+    ])
+    .env("LEGION_HOME", &lh)
+    .env("HOME", home.home())
+    .env("USERPROFILE", home.home())
+    .env("SSH_ORIGINAL_COMMAND", "legion stream")
+    .env_remove("XDG_CONFIG_HOME")
+    .env_remove("XDG_STATE_HOME");
+    if let Some(ms) = relay_timeout_ms {
+        cmd.env("LEGION_TEST_RELAY_TIMEOUT_MS", ms.to_string());
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2944,4 +2971,748 @@ fn relayed_stalled_get_revoked_on_relay_stops_both_sides_like_direct() {
         big_bytes.len(),
         "source file on studio must remain untouched"
     );
+}
+
+fn spawn_loopback_echo_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    let _ = conn.set_nonblocking(false);
+                    let _ = conn.set_nodelay(true);
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 8192];
+                        while let Ok(n) = conn.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            if conn.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, stop)
+}
+
+fn relayed_tunnel_over_command_systems_chained_via_hops_and_field_validation() {
+    let (echo_port, stop_echo) = spawn_loopback_echo_server();
+    let pairing_id = "66666666777777778888888899999999";
+    let tower = node("tower");
+    let mid = node("mid");
+    let studio = node("studio");
+    configure_gate_device(&tower, "tower", pairing_id, "allow = [\"meta.whoami\"]");
+    configure_gate_device(&mid, "mid", pairing_id, "allow = [\"meta.whoami\"]");
+    configure_gate_device(&studio, "studio", pairing_id, "allow = [\"meta.whoami\"]");
+    let studio_ak = studio.home().join(".ssh/authorized_keys");
+    studio.write_config(
+        "node.toml",
+        &format!(
+            "name = \"studio\"\n\n[devices]\nport = {echo_port}\nhosts = [\"127.0.0.1\"]\nauthorized_keys = {}\n",
+            toml_string(&studio_ak.to_string_lossy()),
+        ),
+    );
+
+    let exe = toml_string(&self_exe());
+    let flag = toml_string(HELPER_FLAG);
+    let mode = toml_string("node");
+    let studio_lh = toml_string(&legion_home_of(&studio).to_string_lossy());
+    let studio_uh = toml_string(&studio.home().to_string_lossy());
+    let systems_entry = format!(
+        "[[machines.dual.systems]]\nname = \"linux\"\ncommand = [{exe}, {flag}, {mode}, {studio_lh}, {studio_uh}, \"rpc\"]\n"
+    );
+
+    tower.write_config(
+        "fleet.toml",
+        &format!(
+            "{}{}{}[machines.far]\nvia = \"mid\"\n",
+            fleet_entry_for_node("studio", &studio),
+            fleet_entry_for_node("mid", &mid),
+            systems_entry,
+        ),
+    );
+    mid.write_config("fleet.toml", &fleet_entry_for_node("far", &studio));
+
+    // 1. Greeting advertises both `stream.tunnel` and `stream.relay.tunnel`; relayed tunnel works
+    //    for a live paired device over `command` (`studio`), dual-boot `systems` (`dual`), and
+    //    chained `via` (`far`).
+    for (target, payload) in [
+        ("studio", b"hello-command-tunnel".as_slice()),
+        ("dual", b"hello-systems-tunnel".as_slice()),
+        ("far", b"hello-chained-via-tunnel".as_slice()),
+    ] {
+        let mut child = spawn_gate_stream(&tower, pairing_id);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let greeting = read_greeting(&mut stdout);
+        let caps = greeting["capabilities"].as_array().unwrap();
+        assert!(caps.iter().any(|c| c == "stream.tunnel"), "{greeting}");
+        assert!(
+            caps.iter().any(|c| c == "stream.relay.tunnel"),
+            "{greeting}"
+        );
+
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": target,
+                "request": { "protocol": 1, "op": "tunnel" }
+            }),
+        );
+        let ready = read_json_line(&mut stdout);
+        assert_eq!(ready, json!({ "tunnel": true }), "target={target}");
+        stdin.write_all(payload).unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+        let mut echoed = vec![0u8; payload.len()];
+        stdout.read_exact(&mut echoed).unwrap();
+        assert_eq!(echoed, payload, "target={target}");
+        assert!(child.wait().unwrap().success(), "target={target}");
+    }
+
+    // Verify dual audit logs recorded `stream.tunnel`.
+    assert!(
+        audit_entries(&tower)
+            .iter()
+            .any(|e| e["tool"] == "stream.tunnel"
+                && e["target"] == "studio"
+                && e["outcome"] == "ok"),
+        "tower audit missing stream.tunnel"
+    );
+    assert!(
+        audit_entries(&studio)
+            .iter()
+            .any(|e| e["tool"] == "stream.tunnel" && e["outcome"] == "ok"),
+        "studio audit missing stream.tunnel"
+    );
+
+    // 2. Extra destination fields inside `tunnel` request are refused with `invalid_args`.
+    {
+        let mut child = spawn_gate_stream(&tower, pairing_id);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": "studio",
+                "request": { "protocol": 1, "op": "tunnel", "host": "127.0.0.1", "port": 22 }
+            }),
+        );
+        drop(stdin);
+        let reply = read_json_line(&mut stdout);
+        assert_eq!(reply["error"]["code"], json!("invalid_args"), "{reply}");
+        let _ = child.wait().unwrap();
+    }
+
+    // 3. Exceeding `MAX_HOPS` (3) is refused cleanly.
+    {
+        let mut child = spawn_gate_stream(&tower, pairing_id);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": "studio",
+                "hops": 3,
+                "request": { "protocol": 1, "op": "tunnel" }
+            }),
+        );
+        drop(stdin);
+        let reply = read_json_line(&mut stdout);
+        assert_eq!(reply["error"]["code"], json!("failed"), "{reply}");
+        assert_eq!(reply["error"]["machine"], json!("tower"), "{reply}");
+        let _ = child.wait().unwrap();
+    }
+
+    // 4. `nobody` role is denied on relay before contacting target.
+    let studio_audits_before = audit_entries(&studio).len();
+    tower.write_config(
+        "policy.toml",
+        &format!(
+            "default = \"owner\"\n\n[principals.\"device:handset\"]\nrole = \"nobody\"\ndevice = \"{pairing_id}\"\n"
+        ),
+    );
+    {
+        let mut child = spawn_gate_stream(&tower, pairing_id);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": "studio",
+                "request": { "protocol": 1, "op": "tunnel" }
+            }),
+        );
+        drop(stdin);
+        let reply = read_json_line(&mut stdout);
+        assert_eq!(reply["error"]["code"], json!("denied"), "{reply}");
+        assert_eq!(reply["error"]["machine"], json!("tower"), "{reply}");
+        let _ = child.wait().unwrap();
+    }
+    assert_eq!(
+        audit_entries(&studio).len(),
+        studio_audits_before,
+        "denied relay tunnel must never contact target"
+    );
+
+    stop_echo.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn relayed_tunnel_idle_survives_short_timeout_revocation_and_teardown() {
+    let (echo_port, stop_echo) = spawn_loopback_echo_server();
+    let pairing_id = "55555555666666667777777788888888";
+    let tower = node("tower");
+    let studio = node("studio");
+    configure_gate_device(&tower, "tower", pairing_id, "allow = [\"meta.whoami\"]");
+    configure_gate_device(&studio, "studio", pairing_id, "allow = [\"meta.whoami\"]");
+    let studio_ak = studio.home().join(".ssh/authorized_keys");
+    studio.write_config(
+        "node.toml",
+        &format!(
+            "name = \"studio\"\n\n[devices]\nport = {echo_port}\nhosts = [\"127.0.0.1\"]\nauthorized_keys = {}\n",
+            toml_string(&studio_ak.to_string_lossy()),
+        ),
+    );
+    #[cfg(unix)]
+    let pid_file = tower.home().join("tunnel-target.pid");
+    #[cfg(unix)]
+    tower.write_config(
+        "fleet.toml",
+        &fleet_entry_for_node_with_pid("studio", &pid_file, &studio),
+    );
+    #[cfg(not(unix))]
+    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
+
+    // 1. With LEGION_TEST_RELAY_TIMEOUT_MS=250, an idle relayed tunnel stays open for 800 ms,
+    //    echoes bytes cleanly, and tears down both relay and target when stdin closes.
+    {
+        let mut child = spawn_gate_stream_with_timeout(&tower, pairing_id, Some(250));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": "studio",
+                "request": { "protocol": 1, "op": "tunnel" }
+            }),
+        );
+        let ready = read_json_line(&mut stdout);
+        assert_eq!(ready, json!({ "tunnel": true }), "{ready}");
+
+        std::thread::sleep(Duration::from_millis(800));
+        stdin.write_all(b"survived-idle").unwrap();
+        stdin.flush().unwrap();
+        let mut echoed = [0u8; 13];
+        stdout.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"survived-idle");
+
+        drop(stdin);
+        let status = wait_child_exit_within(&mut child, Duration::from_secs(4));
+        assert!(status.success(), "clean tunnel close must exit 0");
+        #[cfg(unix)]
+        wait_pid_dead_within(&pid_file, Duration::from_secs(3));
+    }
+
+    // 2. Removing the pairing from `tower`'s `devices.toml` while a relayed tunnel is completely
+    //    idle cuts the tunnel within the recheck window and reaps the target process cleanly.
+    {
+        let mut child = spawn_gate_stream(&tower, pairing_id);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": "studio",
+                "request": { "protocol": 1, "op": "tunnel" }
+            }),
+        );
+        let ready = read_json_line(&mut stdout);
+        assert_eq!(ready, json!({ "tunnel": true }), "{ready}");
+
+        // Verify live bytes work, then go completely idle and tombstone the pairing on `tower`.
+        stdin.write_all(b"ping").unwrap();
+        stdin.flush().unwrap();
+        let mut pong = [0u8; 4];
+        stdout.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"ping");
+
+        let revoked_at = Instant::now();
+        let rm_out = Command::new(LEGION_BIN)
+            .args(["device.remove", "name=handset"])
+            .env("LEGION_HOME", legion_home_of(&tower))
+            .env("HOME", tower.home())
+            .env("USERPROFILE", tower.home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .output()
+            .expect("run device.remove");
+        assert!(
+            rm_out.status.success(),
+            "device.remove failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&rm_out.stdout),
+            String::from_utf8_lossy(&rm_out.stderr)
+        );
+
+        let status = wait_child_exit_within(&mut child, Duration::from_secs(6));
+        assert!(
+            !status.success(),
+            "revoked live idle tunnel must exit non-zero (took {:?})",
+            revoked_at.elapsed()
+        );
+        #[cfg(unix)]
+        wait_pid_dead_within(&pid_file, Duration::from_secs(3));
+        drop(stdin);
+    }
+
+    stop_echo.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `legion gate --as <principal>` without a device pairing, as a hand-written restricted key runs
+/// it.
+fn spawn_unpaired_gate_stream(home: &Home, as_principal: &str) -> Child {
+    let lh = legion_home_of(home);
+    Command::new(LEGION_BIN)
+        .args(["gate", "--home", lh.to_str().unwrap(), "--as", as_principal])
+        .env("LEGION_HOME", &lh)
+        .env("HOME", home.home())
+        .env("USERPROFILE", home.home())
+        .env("SSH_ORIGINAL_COMMAND", "legion stream")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn unpaired legion gate stream")
+}
+
+/// A stream session whose tunnel is open, with both of its pipes.
+///
+/// The reader stays open until the session has exited: a `legion stream` that finds its client's
+/// end of stdout closed takes the client for gone and exits non-zero.
+struct OpenTunnel {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+/// Sends one request on a fresh stream session and returns the first reply line, leaving the
+/// session open while the reply is `{"tunnel": true}`.
+fn tunnel_reply(mut child: Child, request: &Value) -> (Value, Option<OpenTunnel>) {
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let _ = read_greeting(&mut stdout);
+    write_json_line(&mut stdin, request);
+    let reply = read_json_line(&mut stdout);
+    if reply == json!({ "tunnel": true }) {
+        return (
+            reply,
+            Some(OpenTunnel {
+                child,
+                stdin,
+                stdout,
+            }),
+        );
+    }
+    drop(stdin);
+    assert!(!child.wait().unwrap().success(), "{reply}");
+    (reply, None)
+}
+
+/// Ends an open tunnel the way a client does, by closing its input, and expects a clean exit.
+fn close_tunnel(open: Option<OpenTunnel>) {
+    if let Some(OpenTunnel {
+        mut child,
+        stdin,
+        stdout,
+    }) = open
+    {
+        drop(stdin);
+        let status = wait_child_exit_within(&mut child, Duration::from_secs(4));
+        drop(stdout);
+        assert!(status.success(), "{status:?}");
+    }
+}
+
+/// Which relay rule applies follows from how the session arrived, never from the request's
+/// `hops`: a gate session needs a live pairing and keeps its cap whatever `hops` says, and any
+/// other session (a fleet relay, or the owner's own OpenSSH login, which look the same) gets the
+/// node-to-node rule at every `hops`. The target has one rule for every login.
+fn tunnel_admission_follows_how_the_session_arrived_not_hops() {
+    let (echo_port, stop_echo) = spawn_loopback_echo_server();
+    let pairing_id = "0000111122223333444455556666aaaa";
+    let tower = node("tower");
+    let studio = node("studio");
+    configure_gate_device(&tower, "tower", pairing_id, "allow = [\"meta.whoami\"]");
+    configure_gate_device(&studio, "studio", pairing_id, "allow = [\"meta.whoami\"]");
+    let studio_ak = studio.home().join(".ssh/authorized_keys");
+    studio.write_config(
+        "node.toml",
+        &format!(
+            "name = \"studio\"\n\n[devices]\nport = {echo_port}\nhosts = [\"127.0.0.1\"]\nauthorized_keys = {}\n",
+            toml_string(&studio_ak.to_string_lossy()),
+        ),
+    );
+    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
+    let relayed = |hops: Option<u32>, as_principal: Option<&str>| {
+        let mut req = json!({
+            "protocol": 1,
+            "op": "relay",
+            "on": "studio",
+            "request": { "protocol": 1, "op": "tunnel" }
+        });
+        if let Some(hops) = hops {
+            req["hops"] = json!(hops);
+        }
+        if let Some(principal) = as_principal {
+            req["as"] = json!(principal);
+        }
+        req
+    };
+    let assert_refused = |reply: &Value, reason: &str, what: &str| {
+        assert_eq!(reply["error"]["code"], json!("denied"), "{what}: {reply}");
+        assert_eq!(
+            reply["error"]["details"]["reason"],
+            json!(reason),
+            "{what}: {reply}"
+        );
+    };
+
+    // 1. A gate session without a device pairing cannot relay a tunnel, even for a delegating owner
+    //    claiming to be a later hop.
+    for (what, req) in [
+        ("relay, no hops", relayed(None, None)),
+        ("relay, hops 1, as owner", relayed(Some(1), Some("owner"))),
+        ("relay, hops 2, as owner", relayed(Some(2), Some("owner"))),
+    ] {
+        let (reply, open) = tunnel_reply(spawn_unpaired_gate_stream(&tower, "owner"), &req);
+        close_tunnel(open);
+        assert_refused(&reply, "tunnel_requires_pairing", what);
+    }
+    // The target reaches only its own sshd, so a fleet machine logging in through a restricted key
+    // pinned to `owner` may still end a chain there.
+    let mut target_leg = spawn_unpaired_gate_stream(&studio, "owner");
+    let mut stdin = target_leg.stdin.take().unwrap();
+    let mut stdout = BufReader::new(target_leg.stdout.take().unwrap());
+    let _ = read_greeting(&mut stdout);
+    write_json_line(
+        &mut stdin,
+        &json!({ "protocol": 1, "op": "tunnel", "as": "owner" }),
+    );
+    let reply = read_json_line(&mut stdout);
+    assert_eq!(reply, json!({ "tunnel": true }), "target leg: {reply}");
+    stdin.write_all(b"ping").unwrap();
+    stdin.flush().unwrap();
+    let mut pong = [0u8; 4];
+    stdout.read_exact(&mut pong).unwrap();
+    assert_eq!(&pong, b"ping");
+    drop(stdin);
+    let _ = wait_child_exit_within(&mut target_leg, Duration::from_secs(4));
+
+    // 2. A paired device claiming to be a later hop still counts against its pairing's cap of 4.
+    let mut held = Vec::new();
+    for idx in 0..4 {
+        let (reply, open) = tunnel_reply(
+            spawn_gate_stream(&tower, pairing_id),
+            &relayed(Some(1 + idx % 2), Some("owner")),
+        );
+        assert_eq!(reply, json!({ "tunnel": true }), "tunnel #{idx}: {reply}");
+        held.push(open);
+    }
+    let (reply, open) = tunnel_reply(
+        spawn_gate_stream(&tower, pairing_id),
+        &relayed(Some(2), Some("owner")),
+    );
+    close_tunnel(open);
+    assert_eq!(reply["error"]["code"], json!("busy"), "{reply}");
+    assert_eq!(
+        reply["error"]["details"]["reason"],
+        json!("tunnel_limit"),
+        "{reply}"
+    );
+    for open in held {
+        close_tunnel(open);
+    }
+
+    // 3. Any other session gets the node-to-node rule at every `hops`: forwarding a principal in
+    //    `as` opens the tunnel, forwarding none is refused.
+    for hops in [None, Some(0), Some(1), Some(2)] {
+        let (reply, open) = tunnel_reply(spawn_stream(&tower, None), &relayed(hops, Some("owner")));
+        assert_eq!(reply, json!({ "tunnel": true }), "hops {hops:?}: {reply}");
+        close_tunnel(open);
+        let (reply, open) = tunnel_reply(spawn_stream(&tower, None), &relayed(hops, None));
+        close_tunnel(open);
+        assert_refused(
+            &reply,
+            "tunnel_requires_pairing",
+            &format!("hops {hops:?}, no as"),
+        );
+    }
+
+    stop_echo.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn relayed_tunnel_auth_refusals_and_four_tunnel_cap() {
+    let (echo_port, stop_echo) = spawn_loopback_echo_server();
+    let pairing_id = "777777778888888899999999aaaaaaaa";
+    let tower = node("tower");
+    let studio = node("studio");
+    configure_gate_device(&tower, "tower", pairing_id, "allow = [\"meta.whoami\"]");
+    configure_gate_device(&studio, "studio", pairing_id, "allow = [\"meta.whoami\"]");
+    let studio_ak = studio.home().join(".ssh/authorized_keys");
+    studio.write_config(
+        "node.toml",
+        &format!(
+            "name = \"studio\"\n\n[devices]\nport = {echo_port}\nhosts = [\"127.0.0.1\"]\nauthorized_keys = {}\n",
+            toml_string(&studio_ak.to_string_lossy()),
+        ),
+    );
+    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
+
+    // 1. Paired device calling bare `op: "tunnel"` directly on `tower` is refused.
+    {
+        let mut child = spawn_gate_stream(&tower, pairing_id);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(&mut stdin, &json!({ "protocol": 1, "op": "tunnel" }));
+        drop(stdin);
+        let reply = read_json_line(&mut stdout);
+        assert_eq!(reply["error"]["code"], json!("denied"), "{reply}");
+        assert_eq!(
+            reply["error"]["details"]["reason"],
+            json!("tunnel_requires_relay"),
+            "{reply}"
+        );
+        assert!(!child.wait().unwrap().success());
+    }
+
+    // 2. Paired device calling `op: "relay"` targeting `tower` itself with `op: "tunnel"` is refused.
+    {
+        let mut child = spawn_gate_stream(&tower, pairing_id);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": "tower",
+                "request": { "protocol": 1, "op": "tunnel" }
+            }),
+        );
+        drop(stdin);
+        let reply = read_json_line(&mut stdout);
+        assert_eq!(reply["error"]["code"], json!("denied"), "{reply}");
+        assert_eq!(
+            reply["error"]["details"]["reason"],
+            json!("tunnel_self"),
+            "{reply}"
+        );
+        assert!(!child.wait().unwrap().success());
+    }
+
+    // 3. A plain `legion stream` session (an owner shell or a fleet relay) that forwards no
+    //    device principal in `as` cannot start a relayed tunnel.
+    {
+        let mut child = spawn_stream(&tower, None);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": "studio",
+                "request": { "protocol": 1, "op": "tunnel" }
+            }),
+        );
+        drop(stdin);
+        let reply = read_json_line(&mut stdout);
+        assert_eq!(reply["error"]["code"], json!("denied"), "{reply}");
+        assert_eq!(
+            reply["error"]["details"]["reason"],
+            json!("tunnel_requires_pairing"),
+            "{reply}"
+        );
+        assert!(!child.wait().unwrap().success());
+    }
+
+    // 4. Plain unpaired owner shell cannot open a bare `op: "tunnel"` without `as`.
+    {
+        let mut child = spawn_stream(&studio, None);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(&mut stdin, &json!({ "protocol": 1, "op": "tunnel" }));
+        drop(stdin);
+        let reply = read_json_line(&mut stdout);
+        assert_eq!(reply["error"]["code"], json!("denied"), "{reply}");
+        assert_eq!(
+            reply["error"]["details"]["reason"],
+            json!("tunnel_requires_relay"),
+            "{reply}"
+        );
+        assert!(!child.wait().unwrap().success());
+    }
+
+    // 5. Non-delegating unpaired caller (`legion stream --as device:handset`) cannot open direct
+    //    `op: "tunnel"` or a chained `hops: 1` relayed tunnel.
+    for req in [
+        json!({ "protocol": 1, "op": "tunnel", "as": "device:handset" }),
+        json!({
+            "protocol": 1,
+            "op": "relay",
+            "on": "studio",
+            "hops": 1,
+            "as": "device:handset",
+            "request": { "protocol": 1, "op": "tunnel" }
+        }),
+    ] {
+        let mut child = spawn_stream(&tower, Some("device:handset"));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(&mut stdin, &req);
+        drop(stdin);
+        let reply = read_json_line(&mut stdout);
+        assert_eq!(
+            reply["error"]["code"],
+            json!("denied"),
+            "req={req} reply={reply}"
+        );
+        assert_eq!(
+            reply["error"]["details"]["reason"],
+            json!("tunnel_requires_delegate"),
+            "req={req} reply={reply}"
+        );
+        assert!(!child.wait().unwrap().success());
+    }
+
+    // 6. Cap concurrent open tunnels per pairing on the first-hop relay at 4:
+    //    4 open tunnels succeed, the 5th is refused with `busy` (`tunnel_limit`), and closing one
+    //    frees its slot for a new tunnel.
+    let mut open_tunnels = Vec::new();
+    for idx in 0..4 {
+        let mut child = spawn_gate_stream(&tower, pairing_id);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": "studio",
+                "request": { "protocol": 1, "op": "tunnel" }
+            }),
+        );
+        let ready = read_json_line(&mut stdout);
+        assert_eq!(ready, json!({ "tunnel": true }), "tunnel #{idx}: {ready}");
+        open_tunnels.push((child, stdin, stdout));
+    }
+
+    // 5th concurrent tunnel must be refused with `busy` + `tunnel_limit`.
+    {
+        let mut fifth = spawn_gate_stream(&tower, pairing_id);
+        let mut stdin = fifth.stdin.take().unwrap();
+        let mut stdout = BufReader::new(fifth.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": "studio",
+                "request": { "protocol": 1, "op": "tunnel" }
+            }),
+        );
+        drop(stdin);
+        let reply = read_json_line(&mut stdout);
+        assert_eq!(reply["error"]["code"], json!("busy"), "{reply}");
+        assert_eq!(
+            reply["error"]["details"]["reason"],
+            json!("tunnel_limit"),
+            "{reply}"
+        );
+        assert!(!fifth.wait().unwrap().success());
+    }
+
+    // Close one of the 4 tunnels and confirm the next tunnel now succeeds.
+    {
+        let (mut closed_child, closed_stdin, _closed_stdout) = open_tunnels.pop().unwrap();
+        drop(closed_stdin);
+        assert!(
+            wait_child_exit_within(&mut closed_child, Duration::from_secs(4)).success(),
+            "closing one tunnel cleanly should exit 0"
+        );
+    }
+
+    {
+        let mut replacement = spawn_gate_stream(&tower, pairing_id);
+        let mut stdin = replacement.stdin.take().unwrap();
+        let mut stdout = BufReader::new(replacement.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "protocol": 1,
+                "op": "relay",
+                "on": "studio",
+                "request": { "protocol": 1, "op": "tunnel" }
+            }),
+        );
+        let ready = read_json_line(&mut stdout);
+        assert_eq!(ready, json!({ "tunnel": true }), "replacement: {ready}");
+        stdin.write_all(b"slot-reused").unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+        let mut echoed = [0u8; 11];
+        stdout.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"slot-reused");
+        assert!(wait_child_exit_within(&mut replacement, Duration::from_secs(4)).success());
+    }
+
+    // Tear down the remaining 3 open tunnels cleanly.
+    for (mut child, stdin, _stdout) in open_tunnels {
+        drop(stdin);
+        assert!(wait_child_exit_within(&mut child, Duration::from_secs(4)).success());
+    }
+
+    stop_echo.store(true, std::sync::atomic::Ordering::Relaxed);
 }

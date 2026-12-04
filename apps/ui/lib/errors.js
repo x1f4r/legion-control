@@ -87,6 +87,130 @@ export function plainMessageForCode(code, { machine = null, deviceNoun = 'device
 }
 
 /**
+ * The mark on an error this device's own Legion wrote. It is a symbol, which no JSON can carry, so
+ * no machine's answer (a tool result, a fan-out entry, an HTTP reply) can wear it; only the native
+ * app's link puts it on, and only on an error the app itself flagged as its own (`local: true` on
+ * a command's error or a transfer's).
+ */
+const LOCAL = Symbol('legion.localError');
+
+/** Marks `error` as this device's own and returns it. Only the native app's link calls this. */
+export function markLocal(error) {
+  if (error && typeof error === 'object') error[LOCAL] = true;
+  return error;
+}
+
+/** Whether `error` carries this device's own mark (see `markLocal`). */
+export function isLocal(error) {
+  return error?.[LOCAL] === true;
+}
+
+/** `copy` with `error`'s mark, if it has one, for code that rebuilds an error to keep it. */
+export function keepLocalMark(error, copy) {
+  return isLocal(error) ? markLocal(copy) : copy;
+}
+
+/**
+ * Whether `error` is a sealed-session refusal: the machine has completed a sealed session, so the
+ * app no longer reaches it through a relay that cannot seal (`details.reason: 'seal_required'`).
+ * Nothing was sent, so it is safe to try again. The machine itself is fine; only the route is
+ * refused. Only this device can refuse that way, so only an error with its own mark counts: the
+ * same words from any machine are that machine's error like any other.
+ */
+export function isSealRefusal(error) {
+  return (
+    isLocal(error) &&
+    String(error?.code || '').toLowerCase() === 'unsupported' &&
+    error?.details?.reason === 'seal_required'
+  );
+}
+
+/** Reasons that describe the route to a machine, never the machine or this device. */
+const ROUTE_REASONS = new Set(['relay_too_old', 'target_too_old', 'seal_required']);
+
+/**
+ * Whether `error` is about the route to a machine rather than the machine itself or this device:
+ * a sealed-session refusal, a route reason (a relay or target too old to seal), an error that names
+ * a relay (`details.relay`), or one that failed before anything was sent (`details.sent: false`).
+ * Such an error says nothing about what the machine serves or what this device can open.
+ *
+ * Any machine may make these claims, and they count without this device's mark: they only keep the
+ * interface from concluding something about a machine (that it serves no content, or that no app
+ * here opens a file), never make it conclude anything or blame another machine. A relay too old
+ * to pass a stream along, several hops away, legitimately reports it this way.
+ */
+export function isRouteError(error) {
+  const details = error?.details;
+  return (
+    isSealRefusal(error) ||
+    ROUTE_REASONS.has(details?.reason ?? error?.reason) ||
+    Boolean(details?.relay) ||
+    details?.sent === false
+  );
+}
+
+/**
+ * Whether a failed content request says the machine itself cannot serve content, so the UI may
+ * stop offering previews from it. A file too large to show inline says something about one file,
+ * and a route error (see `isRouteError`) about one route, never the machine.
+ */
+export function marksContentUnsupported(error) {
+  if (String(error?.code || '').toLowerCase() !== 'unsupported') return false;
+  return error?.details?.reason !== 'too_large_for_inline' && !isRouteError(error);
+}
+
+/**
+ * Whether opening a file in another app failed because no app on this device handles it: the
+ * device says so (`no_handler`), or the open was `unsupported` for a reason that is not about the
+ * route. A sealed-session refusal or a relay's failure never reads as a missing app.
+ */
+export function isNoHandler(error) {
+  const reason = error?.reason ?? error?.details?.reason;
+  if (reason === 'no_handler') return true;
+  return String(error?.code || '').toLowerCase() === 'unsupported' && !isRouteError(error);
+}
+
+/**
+ * What the file viewer shows when a file could not be read because of a sealed-session refusal:
+ * the machine serves the file and only the route was refused, so it never says the machine's
+ * Legion is too old to show it, and since reading changes nothing, it offers to try again. Returns
+ * `{ heading, body }`, or `null` for any other error.
+ */
+export function sealRefusalFileCard(
+  error,
+  { machine = null, technical = false, deviceNoun = 'device' } = {},
+) {
+  if (!isSealRefusal(error)) return null;
+  const target = error.details?.target || machine || sealRefusalTarget(error);
+  const body = plainErrorMessage(error, `Can't reach ${target} over a sealed connection right now.`, {
+    technical,
+    deviceNoun,
+  });
+  return { heading: "Couldn't reach this file", body };
+}
+
+/** The machine a sealed-session refusal is about: always its target, never the relay. */
+function sealRefusalTarget(error) {
+  return error?.details?.target || error?.machine || 'that machine';
+}
+
+/** A plain sentence for a sealed-session refusal. */
+function sealRefusalHeading(error) {
+  const target = sealRefusalTarget(error);
+  const relay = error?.details?.relay;
+  switch (error?.details?.cause) {
+    case 'relay_too_old':
+      return relay
+        ? `${relay} needs an update before it can pass a sealed connection along to ${target}.`
+        : `The machine in between needs an update before it can pass a sealed connection along to ${target}.`;
+    case 'target_too_old':
+      return `${target} needs an update before it can be reached through another machine.`;
+    default:
+      return `${target} only takes sealed connections now, and no machine that could pass this along can open one yet.`;
+  }
+}
+
+/**
  * Formats an error (or explicit title/message/hint) for display according to Technical details mode.
  * Returns `{ heading, detail, machinePrefix, canRepair }`.
  */
@@ -108,7 +232,12 @@ export function formatErrorForDisplay({
 
   const rawHeading = title || (error ? error.message : message) || '';
   const rawDetail = hint !== undefined ? hint : (error ? error.hint : null);
-  const rawMachine = error?.machine ? String(error.machine) : '';
+  // A sealed-session refusal is about its target, whichever machine the error names.
+  const rawMachine = isSealRefusal(error)
+    ? String(sealRefusalTarget(error))
+    : error?.machine
+      ? String(error.machine)
+      : '';
 
   if (technical) {
     const techParts = [];
@@ -139,11 +268,9 @@ export function formatErrorForDisplay({
       };
     }
 
-    if (reason === 'relay_too_old') {
-      const relay = error.details?.relay || rawMachine || 'This machine';
-      const target = error.details?.target || 'that machine';
+    if (isSealRefusal(error)) {
       return {
-        heading: `${relay} needs an update before it can pass files along from ${target}.`,
+        heading: sealRefusalHeading(error),
         detail: null,
         machinePrefix: '',
         canRepair: false,
