@@ -872,7 +872,6 @@ export function ItemSheet({
                 type="button"
                 class="row"
                 onClick=${() => {
-                  onClose();
                   onSendTo([entry]);
                 }}
               >
@@ -924,7 +923,6 @@ export function ItemSheet({
                 type="button"
                 class="row"
                 onClick=${() => {
-                  onClose();
                   onRename(entry);
                 }}
               >
@@ -939,7 +937,6 @@ export function ItemSheet({
                 type="button"
                 class="row"
                 onClick=${() => {
-                  onClose();
                   onDelete([entry]);
                 }}
               >
@@ -1548,7 +1545,6 @@ export function MissingItemSheet({
                 type="button"
                 class="row"
                 onClick=${() => {
-                  onClose();
                   onFindIt();
                 }}
               >
