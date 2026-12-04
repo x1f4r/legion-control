@@ -363,6 +363,7 @@ where
         written_ancestors: BTreeSet::new(),
         dirs_to_sync: BTreeSet::new(),
     };
+    // Declared after `placing`, so it is dropped first, even in a panic.
     let mut syncing = Syncing::default();
     let mut copy_buf = vec![0u8; COPY_BUFFER_SIZE];
     let walked = (|| -> Result<()> {
@@ -1196,13 +1197,26 @@ struct SyncJob {
     done: mpsc::SyncSender<io::Result<()>>,
 }
 
-/// The threads syncing one unpack's files, started as the files waiting outnumber them. They end
-/// once this is dropped and the files handed to them are synced.
+/// The threads syncing one unpack's files, started as the files waiting outnumber them.
+///
+/// Dropping it waits until they have synced and closed every file handed to them and ended, so
+/// none outlives the unpack. The unpack drops it before the files waiting to be placed, even when
+/// it unwinds from a panic, so no temporary file is removed while a sync thread still has it open.
 #[derive(Default)]
 struct Syncing {
     jobs: Option<mpsc::Sender<SyncJob>>,
     queue: Weak<Mutex<mpsc::Receiver<SyncJob>>>,
-    threads: usize,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for Syncing {
+    fn drop(&mut self) {
+        // With the queue closed, each thread ends once the files already handed over are synced.
+        self.jobs = None;
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Syncing {
@@ -1210,7 +1224,7 @@ impl Syncing {
     /// when no sync thread can be started.
     fn start(&mut self, file: File, waiting: usize) -> mpsc::Receiver<io::Result<()>> {
         let (done, outcome) = mpsc::sync_channel(1);
-        if self.threads <= waiting && self.threads < SYNC_THREADS {
+        if self.threads.len() <= waiting && self.threads.len() < SYNC_THREADS {
             self.add_thread();
         }
         let mut job = SyncJob { file, done };
@@ -1235,14 +1249,16 @@ impl Syncing {
                 let queue = Arc::new(Mutex::new(queue));
                 self.jobs = Some(jobs);
                 self.queue = Arc::downgrade(&queue);
+                #[cfg(test)]
+                tests::LAST_SYNC_QUEUE.with(|last| *last.borrow_mut() = Arc::downgrade(&queue));
                 queue
             }
         };
         let started = thread::Builder::new()
             .name("legion-unpack-sync".to_owned())
             .spawn(move || sync_files(&queue));
-        if started.is_ok() {
-            self.threads += 1;
+        if let Ok(thread) = started {
+            self.threads.push(thread);
         }
     }
 }
@@ -1577,9 +1593,18 @@ impl Drop for TempFileGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::io::Cursor;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
+
+    thread_local! {
+        /// The queue of the sync threads the latest unpack on this thread started. Each of them
+        /// holds it until it ends, so a test can tell whether one is left.
+        pub(super) static LAST_SYNC_QUEUE: RefCell<Weak<Mutex<mpsc::Receiver<SyncJob>>>> =
+            const { RefCell::new(Weak::new()) };
+    }
 
     /// Writes a raw tar header with an arbitrary path string (bypassing `tar::Builder` safety
     /// checks so hostile archives can be tested directly).
@@ -2560,6 +2585,41 @@ mod tests {
             }
         }
         assert_eq!(leftover_temps(dst.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_panic_while_files_wait_leaves_no_temporary_file_open_file_or_sync_thread() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..12).map(|n| format!("f{n:02}.bin")).collect();
+        for (n, name) in names.iter().enumerate() {
+            fs::write(src.path().join(name), numbered_payload(n)).unwrap();
+        }
+        let mut tar_bytes = Vec::new();
+        pack(src.path(), &names, &mut tar_bytes).unwrap();
+
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            unpack_filtered(dst.path(), Cursor::new(tar_bytes), |rel, _| {
+                assert!(rel != "f10.bin", "a filter that panics part way");
+                true
+            })
+        }));
+        assert!(unwound.is_err());
+        assert!(
+            LAST_SYNC_QUEUE.with(|queue| queue.borrow().upgrade().is_none()),
+            "a sync thread outlived the unpack"
+        );
+        assert_eq!(leftover_temps(dst.path()), Vec::<PathBuf>::new());
+        #[cfg(target_os = "linux")]
+        for fd in fs::read_dir("/proc/self/fd").unwrap() {
+            if let Ok(target) = fs::read_link(fd.unwrap().path()) {
+                assert!(
+                    !target.starts_with(dst.path()),
+                    "{} is still open",
+                    target.display()
+                );
+            }
+        }
     }
 
     #[test]
