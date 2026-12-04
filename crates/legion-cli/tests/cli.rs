@@ -553,7 +553,7 @@ fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
     std::fs::rename(&roadmap, &trashed).unwrap();
 
     let mut saw_bin = false;
-    for _ in 0..10 {
+    for _ in 0..20 {
         let listed = home.run(&["fav.list"]);
         assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
         let entries = listed.json()["entries"].as_array().unwrap().clone();
@@ -564,7 +564,7 @@ fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
             saw_bin = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert!(
         saw_bin,

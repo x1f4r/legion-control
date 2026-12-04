@@ -16,10 +16,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use legion_core::config::write_atomically;
-use legion_core::{Door, Node, Paths};
+use legion_core::config::{ConfigStore, write_atomically};
+use legion_core::policy::NOBODY;
+use legion_core::{Access, Door, Grant, Node, Paths, Policy};
 use legion_os::file_id::{
     birth_time, birth_time_nofollow, path_identity, path_identity_nofollow, resolve_by_id,
 };
@@ -49,7 +50,7 @@ pub const REFRESH_DEBOUNCE: Duration = Duration::from_secs(60);
 
 /// Shorter minimum interval used when `fav.list` observes a previously-live favourite with
 /// recorded identity that is now missing on disk.
-const NEWLY_MISSING_DEBOUNCE: Duration = Duration::from_secs(1);
+const NEWLY_MISSING_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// Maximum time `fav.list` may wait for the very first refresh pass after node startup.
 pub const FIRST_PASS_LIST_WAIT: Duration = Duration::from_millis(300);
@@ -63,6 +64,10 @@ pub struct IdentitySidecar {
     /// Sidecar schema version (`1`).
     #[serde(default = "default_version")]
     pub version: u32,
+    /// Unix epoch milliseconds when the most recent refresh pass finished for this state dir.
+    /// Scopes debounce to the state directory rather than a single process lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pass_unix_ms: Option<i64>,
     /// Per-favourite identity and missing-state records keyed by favourite `id`.
     #[serde(default)]
     pub entries: BTreeMap<String, StoredIdentity>,
@@ -76,6 +81,7 @@ impl Default for IdentitySidecar {
     fn default() -> Self {
         Self {
             version: SIDECAR_VERSION,
+            last_pass_unix_ms: None,
             entries: BTreeMap::new(),
         }
     }
@@ -110,6 +116,17 @@ pub struct StoredIdentity {
     /// Missing reason (`"bin"`, `"volume"`, or `"missing"`), omitted when present or unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone: Option<String>,
+    /// Number of directory entries already examined in an earlier budget-limited scan, so later
+    /// passes advance through large folders rather than re-scanning the same prefix forever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_skip: Option<usize>,
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }
 
 impl StoredIdentity {
@@ -244,6 +261,7 @@ fn capture_identity(
         parent_birth_time,
         mount_point,
         gone: None,
+        scan_skip: None,
     })
 }
 
@@ -330,7 +348,8 @@ pub fn apply_rewritten_ids_blocking(
 }
 
 /// Returns `true` when `path` lies inside an OS trash / recycle-bin folder:
-/// `~/.Trash`, `~/.local/share/Trash`, a `.Trash-<uid>` folder at a mount root, or `$Recycle.Bin`.
+/// `~/.Trash`, `~/.local/share/Trash`, a `.Trash-<uid>` folder at a mount root,
+/// macOS external-volume `.Trashes/<uid>`, or `$Recycle.Bin`.
 pub fn is_bin_path(path: &Path, home: Option<&Path>) -> bool {
     if let Some(h) = home {
         let mac_trash = h.join(".Trash");
@@ -356,6 +375,14 @@ pub fn is_bin_path(path: &Path, home: Option<&Path>) -> bool {
         if *seg == ".Trash" {
             return true;
         }
+        // macOS external-volume trash: `/Volumes/<vol>/.Trashes/<uid>/...` (or `/.Trashes/<uid>/...`).
+        if *seg == ".Trashes"
+            && segs
+                .get(i + 1)
+                .is_some_and(|next| !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
         if let Some(uid_part) = seg.strip_prefix(".Trash-")
             && !uid_part.is_empty()
             && uid_part.bytes().all(|b| b.is_ascii_digit())
@@ -377,11 +404,12 @@ enum Resolution {
     Found(PathBuf),
     InBin,
     NotFound,
-    BudgetExceeded,
+    BudgetExceeded { next_skip: Option<usize> },
 }
 
 struct SearchState {
     entries_examined: usize,
+    skip_remaining: usize,
     max_entries: usize,
     item_deadline: Instant,
     pass_deadline: Instant,
@@ -389,9 +417,10 @@ struct SearchState {
 }
 
 impl SearchState {
-    fn new(budget: RefreshBudget, pass_deadline: Instant) -> Self {
+    fn new(budget: RefreshBudget, pass_deadline: Instant, initial_skip: usize) -> Self {
         Self {
             entries_examined: 0,
+            skip_remaining: initial_skip,
             max_entries: budget.max_entries_per_favorite,
             item_deadline: Instant::now() + budget.max_time_per_favorite,
             pass_deadline,
@@ -403,6 +432,11 @@ impl SearchState {
         if self.entries_examined >= self.max_entries {
             return true;
         }
+        let now = Instant::now();
+        now >= self.item_deadline || now >= self.pass_deadline
+    }
+
+    fn time_exhausted(&self) -> bool {
         let now = Instant::now();
         now >= self.item_deadline || now >= self.pass_deadline
     }
@@ -474,6 +508,13 @@ fn scan_dir_for_identity(
         return None;
     };
     for entry in read_dir {
+        if state.skip_remaining > 0 {
+            if state.time_exhausted() {
+                return Some(Err(()));
+            }
+            state.skip_remaining -= 1;
+            continue;
+        }
         if state.exhausted() {
             return Some(Err(()));
         }
@@ -561,6 +602,7 @@ fn candidate_bin_dirs(home: Option<&Path>, mount_point: Option<&str>) -> Vec<Pat
         let base = Path::new(mp).join(format!(".Trash-{uid}"));
         dirs.push(base.join("files"));
         dirs.push(base);
+        dirs.push(Path::new(mp).join(".Trashes").join(uid.to_string()));
     }
     #[cfg(not(unix))]
     let _ = mount_point;
@@ -607,7 +649,8 @@ fn resolve_missing_favorite(
     }
 
     // 2. Bounded directory search (all OSes).
-    let mut state = SearchState::new(budget, pass_deadline);
+    let initial_skip = stored.scan_skip.unwrap_or(0);
+    let mut state = SearchState::new(budget, pass_deadline, initial_skip);
     let mut budget_hit = false;
 
     macro_rules! try_scan {
@@ -674,7 +717,7 @@ fn resolve_missing_favorite(
                 found_parent = Some(fast_parent);
             }
             if found_parent.is_none() && !state.exhausted() {
-                let mut p_state = SearchState::new(budget, pass_deadline);
+                let mut p_state = SearchState::new(budget, pass_deadline, 0);
                 if let Some(Ok(p)) =
                     scan_dir_for_identity(gp, p_idx, p_bt, FavoriteKind::Dir, None, &mut p_state)
                 {
@@ -766,10 +809,52 @@ fn resolve_missing_favorite(
     }
 
     if budget_hit || state.exhausted() {
-        Resolution::BudgetExceeded
+        let max_skip_cap = budget.max_entries_per_favorite.saturating_mul(10);
+        let advanced = initial_skip.saturating_add(state.entries_examined);
+        let next_skip = (advanced > initial_skip && advanced < max_skip_cap).then_some(advanced);
+        Resolution::BudgetExceeded { next_skip }
     } else {
         Resolution::NotFound
     }
+}
+
+/// Builds a non-admin grant from `policy.toml` (falling back to the default policy) so the
+/// follower enforces Legion's own dirs, built-in secret locations (such as `~/.ssh`), and any
+/// owner-configured `secrets = [...]` entries before accepting a resolved destination.
+fn follower_visibility_grant(paths: &Paths) -> Grant {
+    let policy = ConfigStore::new(paths.config_dir())
+        .get::<Policy>()
+        .map(|p| (*p).clone())
+        .unwrap_or_default();
+    policy.grant(NOBODY, paths)
+}
+
+/// On case-insensitive filesystems (macOS, Windows), detects when an existing non-symlink entry's
+/// on-disk final component differs only in letter case from `stored_path`, returning the updated
+/// stored path with only the final component replaced.
+#[cfg(any(target_os = "macos", windows))]
+fn detect_case_only_rename(local_path: &Path, stored_path: &str) -> Option<String> {
+    let sym = std::fs::symlink_metadata(local_path).ok()?;
+    if sym.file_type().is_symlink() {
+        return None;
+    }
+    let stored_name = local_path.file_name()?.to_str()?;
+    let canon = std::fs::canonicalize(local_path).ok()?;
+    let canon_name = canon.file_name()?.to_str()?;
+    if canon_name == stored_name || !canon_name.eq_ignore_ascii_case(stored_name) {
+        return None;
+    }
+    let trimmed = stored_path.trim_end_matches(['/', '\\']);
+    if !trimmed.ends_with(stored_name) {
+        return None;
+    }
+    let prefix = &trimmed[..trimmed.len() - stored_name.len()];
+    Some(format!("{prefix}{canon_name}"))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn detect_case_only_rename(_local_path: &Path, _stored_path: &str) -> Option<String> {
+    None
 }
 
 /// Runs one synchronous identity refresh pass for `node_name` under `paths` using default budgets.
@@ -794,8 +879,10 @@ pub fn refresh_blocking_with_budget(
     let Ok(favorites) = load_favorites_snapshot(paths) else {
         return RefreshReport::default();
     };
-    let mut sidecar = load_sidecar(paths);
-    let mut sidecar_dirty = false;
+    let initial_sidecar = load_sidecar(paths);
+    let follow_grant = follower_visibility_grant(paths);
+    let mut upserts: BTreeMap<String, StoredIdentity> = BTreeMap::new();
+    let mut rewritten_removals: HashSet<String> = HashSet::new();
     let mut report = RefreshReport::default();
     let pass_deadline = Instant::now() + budget.max_time_per_pass;
     let home = paths.home();
@@ -816,12 +903,6 @@ pub fn refresh_blocking_with_budget(
 
     // Track ids already rewritten earlier in this pass (for example a file inside a renamed dir).
     let mut rewritten_old_ids: HashSet<String> = HashSet::new();
-    let mut current_live_ids: HashSet<String> = favorites
-        .entries
-        .iter()
-        .filter(|(_, rec)| rec.machine == node_name)
-        .map(|(id, _)| id.clone())
-        .collect();
 
     for (id, rec) in local_entries {
         if rewritten_old_ids.contains(&id) {
@@ -839,12 +920,46 @@ pub fn refresh_blocking_with_budget(
                     FavoriteKind::File => !meta.is_dir(),
                 };
                 if kind_ok {
+                    // On case-insensitive disks (macOS, Windows), pick up cheap case-only external
+                    // renames when the on-disk final component's casing changed.
+                    if let Some(updated_path) = detect_case_only_rename(&local_path, &rec.path)
+                        && let Ok(change_report) = apply_path_change_blocking(
+                            paths,
+                            node_name,
+                            PathChange::Moved {
+                                from: rec.path.clone(),
+                                to: updated_path.clone(),
+                                is_dir: rec.kind == FavoriteKind::Dir,
+                            },
+                        )
+                        && change_report.moved > 0
+                    {
+                        report.followed += change_report.moved;
+                        for (old_id, new_id) in &change_report.rewritten_ids {
+                            rewritten_old_ids.insert(old_id.clone());
+                            if old_id != new_id {
+                                rewritten_removals.insert(old_id.clone());
+                            }
+                        }
+                        if let Ok(latest) = load_favorites_snapshot(paths) {
+                            for (_, new_id) in &change_report.rewritten_ids {
+                                if let Some(new_rec) = latest.entries.get(new_id) {
+                                    let lp = expand_tilde_for_host(&new_rec.path, home);
+                                    if let Some(cap) =
+                                        capture_identity(&new_rec.path, new_rec.kind, &lp)
+                                    {
+                                        upserts.insert(new_id.clone(), cap);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     // D7: path wins; refresh stored identity and clear any previous gone state.
                     if let Some(captured) = capture_identity(&rec.path, rec.kind, &local_path)
-                        && sidecar.entries.get(&id) != Some(&captured)
+                        && initial_sidecar.entries.get(&id) != Some(&captured)
                     {
-                        sidecar.entries.insert(id.clone(), captured);
-                        sidecar_dirty = true;
+                        upserts.insert(id.clone(), captured);
                         report.refreshed += 1;
                     }
                     continue;
@@ -852,10 +967,13 @@ pub fn refresh_blocking_with_budget(
             }
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 // D5: access denied is not "moved" or "missing".
-                if let Some(entry) = sidecar.entries.get_mut(&id)
-                    && entry.gone.take().is_some()
+                if let Some(stored) = initial_sidecar.entries.get(&id)
+                    && stored.gone.is_some()
                 {
-                    sidecar_dirty = true;
+                    let mut updated = stored.clone();
+                    updated.gone = None;
+                    updated.scan_skip = None;
+                    upserts.insert(id.clone(), updated);
                 }
                 continue;
             }
@@ -871,7 +989,7 @@ pub fn refresh_blocking_with_budget(
             break;
         }
 
-        let existing_stored = sidecar.entries.get(&id).cloned();
+        let existing_stored = initial_sidecar.entries.get(&id).cloned();
 
         // Check whether the recorded mount point / drive root is disconnected.
         if let Some(ref stored) = existing_stored
@@ -881,24 +999,26 @@ pub fn refresh_blocking_with_budget(
             if stored.gone.as_deref() != Some("volume") {
                 let mut updated = stored.clone();
                 updated.gone = Some("volume".to_owned());
-                sidecar.entries.insert(id.clone(), updated);
-                sidecar_dirty = true;
+                updated.scan_skip = None;
+                upserts.insert(id.clone(), updated);
                 report.marked_gone += 1;
             }
             continue;
         }
 
-        if let Some(stored) = existing_stored
+        if let Some(ref stored) = existing_stored
             && stored.has_followable_identity()
         {
-            match resolve_missing_favorite(&local_path, &stored, home, budget, pass_deadline) {
+            match resolve_missing_favorite(&local_path, stored, home, budget, pass_deadline) {
                 Resolution::Found(new_path) => {
                     let new_str = new_path.to_string_lossy().into_owned();
                     let in_own_dirs = (new_path.starts_with(paths.config_dir())
                         && !local_path.starts_with(paths.config_dir()))
                         || (new_path.starts_with(paths.state_dir())
                             && !local_path.starts_with(paths.state_dir()));
+                    let visible = follow_grant.check_path(&new_path, Access::Read).is_ok();
                     let valid = !in_own_dirs
+                        && visible
                         && !is_bin_path(&new_path, home)
                         && validate_path_for_os(&new_str, Some(TargetOs::HOST)).is_ok();
                     if valid {
@@ -916,10 +1036,8 @@ pub fn refresh_blocking_with_budget(
                                 for (old_id, new_id) in &change_report.rewritten_ids {
                                     rewritten_old_ids.insert(old_id.clone());
                                     if old_id != new_id {
-                                        current_live_ids.remove(old_id);
-                                        sidecar.entries.remove(old_id);
+                                        rewritten_removals.insert(old_id.clone());
                                     }
-                                    current_live_ids.insert(new_id.clone());
                                 }
                                 if let Ok(latest) = load_favorites_snapshot(paths) {
                                     for (_, new_id) in &change_report.rewritten_ids {
@@ -928,54 +1046,67 @@ pub fn refresh_blocking_with_budget(
                                             if let Some(cap) =
                                                 capture_identity(&new_rec.path, new_rec.kind, &lp)
                                             {
-                                                sidecar.entries.insert(new_id.clone(), cap);
+                                                upserts.insert(new_id.clone(), cap);
                                             }
                                         }
                                     }
                                 }
-                                sidecar_dirty = true;
                                 continue;
                             }
                             _ => {}
                         }
                     }
-                    // Could not follow (e.g. invalid path or write error): mark missing.
-                    if stored.gone.as_deref() != Some("missing") {
-                        let mut updated = stored;
+                    // Could not follow (for example hidden/secret path, own dir, or write error):
+                    // treat as not found and mark missing without revealing the path.
+                    if stored.gone.as_deref() != Some("missing") || stored.scan_skip.is_some() {
+                        let mut updated = stored.clone();
                         updated.gone = Some("missing".to_owned());
-                        sidecar.entries.insert(id.clone(), updated);
-                        sidecar_dirty = true;
+                        updated.scan_skip = None;
+                        upserts.insert(id.clone(), updated);
                         report.marked_gone += 1;
                     }
                 }
                 Resolution::InBin => {
-                    if stored.gone.as_deref() != Some("bin") {
-                        let mut updated = stored;
+                    if stored.gone.as_deref() != Some("bin") || stored.scan_skip.is_some() {
+                        let mut updated = stored.clone();
                         updated.gone = Some("bin".to_owned());
-                        sidecar.entries.insert(id.clone(), updated);
-                        sidecar_dirty = true;
+                        updated.scan_skip = None;
+                        upserts.insert(id.clone(), updated);
                         report.marked_gone += 1;
                     }
                 }
                 Resolution::NotFound => {
-                    if stored.gone.as_deref() != Some("missing") {
-                        let mut updated = stored;
+                    if stored.gone.as_deref() != Some("missing") || stored.scan_skip.is_some() {
+                        let mut updated = stored.clone();
                         updated.gone = Some("missing".to_owned());
-                        sidecar.entries.insert(id.clone(), updated);
-                        sidecar_dirty = true;
+                        updated.scan_skip = None;
+                        upserts.insert(id.clone(), updated);
                         report.marked_gone += 1;
                     }
                 }
-                Resolution::BudgetExceeded => {
+                Resolution::BudgetExceeded { next_skip } => {
                     report.budget_hit = true;
+                    // Mark missing right away so `fav.list` does not re-trigger a 1 s storm, and
+                    // store scan progress so the next routine pass advances past the scanned prefix.
+                    let mut updated = stored.clone();
+                    let newly_marked = updated.gone.as_deref() != Some("missing");
+                    updated.gone = Some("missing".to_owned());
+                    updated.scan_skip = next_skip;
+                    upserts.insert(id.clone(), updated);
+                    if newly_marked {
+                        report.marked_gone += 1;
+                    }
                 }
             }
         } else {
             // No followable identity recorded: mark missing in sidecar.
-            let needs_update =
-                sidecar.entries.get(&id).and_then(|s| s.gone.as_deref()) != Some("missing");
+            let needs_update = initial_sidecar
+                .entries
+                .get(&id)
+                .and_then(|s| s.gone.as_deref())
+                != Some("missing");
             if needs_update {
-                let entry = sidecar.entries.entry(id.clone()).or_insert(StoredIdentity {
+                let mut entry = existing_stored.unwrap_or(StoredIdentity {
                     path: rec.path.clone(),
                     kind: rec.kind,
                     volume_hint: None,
@@ -985,27 +1116,80 @@ pub fn refresh_blocking_with_budget(
                     parent_birth_time: None,
                     mount_point: None,
                     gone: None,
+                    scan_skip: None,
                 });
                 entry.gone = Some("missing".to_owned());
-                sidecar_dirty = true;
+                entry.scan_skip = None;
+                upserts.insert(id.clone(), entry);
                 report.marked_gone += 1;
             }
         }
     }
 
-    // Prune sidecar entries whose favourite is no longer live on this node.
-    let before_len = sidecar.entries.len();
-    sidecar
-        .entries
-        .retain(|id, _| current_live_ids.contains(id));
-    let pruned = before_len - sidecar.entries.len();
-    if pruned > 0 {
-        report.pruned = pruned;
-        sidecar_dirty = true;
-    }
+    // Merge updates onto the latest on-disk sidecar under the sidecar lock so concurrent `fav.add`
+    // or `fav.set` writes that happened while this pass scanned the filesystem are never clobbered.
+    if let Some(_lock) = acquire_sidecar_lock(paths) {
+        let mut disk_sidecar = load_sidecar(paths);
+        let latest_live_ids: HashSet<String> = load_favorites_snapshot(paths)
+            .map(|latest| {
+                latest
+                    .entries
+                    .iter()
+                    .filter(|(_, rec)| rec.machine == node_name)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_else(|_| {
+                favorites
+                    .entries
+                    .iter()
+                    .filter(|(_, rec)| rec.machine == node_name)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            });
 
-    if sidecar_dirty && let Some(_lock) = acquire_sidecar_lock(paths) {
-        let _ = save_sidecar(paths, &sidecar);
+        let mut changed = false;
+        for old_id in &rewritten_removals {
+            if disk_sidecar.entries.remove(old_id).is_some() {
+                changed = true;
+            }
+        }
+        for (id, entry) in upserts {
+            if !latest_live_ids.contains(&id) {
+                continue;
+            }
+            // Do not overwrite a fresher live entry written concurrently for a different path.
+            if let Some(existing) = disk_sidecar.entries.get(&id)
+                && existing.path != entry.path
+                && existing.gone.is_none()
+                && entry.gone.is_some()
+            {
+                continue;
+            }
+            if disk_sidecar.entries.get(&id) != Some(&entry) {
+                disk_sidecar.entries.insert(id, entry);
+                changed = true;
+            }
+        }
+
+        let before_len = disk_sidecar.entries.len();
+        disk_sidecar
+            .entries
+            .retain(|id, _| latest_live_ids.contains(id));
+        let pruned = before_len - disk_sidecar.entries.len();
+        if pruned > 0 {
+            report.pruned = pruned;
+            changed = true;
+        }
+
+        let now_ms = now_unix_ms();
+        let stamp_stale = disk_sidecar.last_pass_unix_ms.is_none_or(|prev| {
+            now_ms.saturating_sub(prev) >= (REFRESH_DEBOUNCE.as_millis() as i64)
+        });
+        if changed || stamp_stale || report.followed > 0 || report.budget_hit {
+            disk_sidecar.last_pass_unix_ms = Some(now_ms);
+            let _ = save_sidecar(paths, &disk_sidecar);
+        }
     }
 
     report
@@ -1044,6 +1228,16 @@ fn scheduler_for(state_dir: &Path) -> Arc<StdMutex<PassScheduler>> {
     )
 }
 
+fn persisted_debounce_active(paths: &Paths, debounce: Duration) -> (bool, bool) {
+    let sidecar = load_sidecar(paths);
+    let Some(last_ms) = sidecar.last_pass_unix_ms else {
+        return (false, true);
+    };
+    let elapsed_ms = now_unix_ms().saturating_sub(last_ms);
+    let within = elapsed_ms >= 0 && (elapsed_ms as u128) < debounce.as_millis();
+    (within, false)
+}
+
 /// Spawns a debounced background refresh pass for `node`, pushing `favorites.toml` to reachable
 /// peers if any favourite was followed to a new path.
 pub fn spawn_background_refresh(
@@ -1059,10 +1253,14 @@ pub fn spawn_background_refresh(
     } else {
         REFRESH_DEBOUNCE
     };
+    let (disk_debounced, _) = persisted_debounce_active(node.paths(), debounce);
     let notify = {
         let mut guard = sched.lock().unwrap_or_else(|p| p.into_inner());
         if guard.in_flight {
             return Some(Arc::clone(&guard.done_notify));
+        }
+        if disk_debounced {
+            return None;
         }
         if let Some(last) = guard.last_completed
             && last.elapsed() < debounce
@@ -1119,8 +1317,9 @@ pub fn spawn_post_merge_refresh(
 
 /// Triggered by `fav.list`: schedules a background pass if due (or if a previously-live local
 /// favourite with recorded identity is now absent on disk). Awaits the pass for up to
-/// [`FIRST_PASS_LIST_WAIT`] (300 ms) ONLY for the very first pass after process start; later
-/// calls answer immediately from the sidecar's last result.
+/// [`FIRST_PASS_LIST_WAIT`] (300 ms) only for the very first pass on this state directory or when
+/// a newly-missing local favourite triggered a fresh pass; steady-state calls answer immediately
+/// from the sidecar without blocking.
 pub async fn maybe_refresh_for_list(
     node: &Node,
     door: Door,
@@ -1128,11 +1327,16 @@ pub async fn maybe_refresh_for_list(
     credential_expires: Option<jiff::Timestamp>,
     has_newly_missing_local: bool,
 ) -> bool {
-    let sched = scheduler_for(node.paths().state_dir());
-    let is_first_pass = {
-        let guard = sched.lock().unwrap_or_else(|p| p.into_inner());
-        guard.completed_passes == 0
+    let debounce = if has_newly_missing_local {
+        NEWLY_MISSING_DEBOUNCE
+    } else {
+        REFRESH_DEBOUNCE
     };
+    let (disk_debounced, never_ran_on_state_dir) =
+        persisted_debounce_active(node.paths(), debounce);
+    if disk_debounced {
+        return false;
+    }
     let Some(notify) = spawn_background_refresh(
         node,
         door,
@@ -1142,7 +1346,7 @@ pub async fn maybe_refresh_for_list(
     ) else {
         return false;
     };
-    if is_first_pass {
+    if never_ran_on_state_dir || has_newly_missing_local {
         let _ = tokio::time::timeout(FIRST_PASS_LIST_WAIT, notify.notified()).await;
         return true;
     }
@@ -1206,6 +1410,11 @@ mod tests {
             Path::new("/home/me/.Trash/plan.md"),
             Some(home)
         ));
+        assert!(is_bin_path(
+            Path::new("/Volumes/Backup/.Trashes/501/plan.md"),
+            Some(home)
+        ));
+        assert!(is_bin_path(Path::new("/.Trashes/501/plan.md"), Some(home)));
         assert!(is_bin_path(
             Path::new("/mnt/data/.Trash-1000/files/plan.md"),
             Some(home)
@@ -1362,7 +1571,8 @@ mod tests {
             Some("bin")
         );
 
-        // 3. Budget cut-off leaves work for the next pass without falsely marking missing.
+        // 3. Budget cut-off marks missing immediately (preventing a 1 s fav.list storm) and records
+        //    scan progress so subsequent bounded passes advance through the folder and find the file.
         let big = home.join("big");
         std::fs::create_dir_all(&big).unwrap();
         for i in 0..25 {
@@ -1376,25 +1586,38 @@ mod tests {
         std::fs::rename(&target, &target_moved).unwrap();
 
         let tight = RefreshBudget {
-            max_entries_per_favorite: 1,
+            max_entries_per_favorite: 5,
             max_time_per_favorite: Duration::from_secs(1),
             max_time_per_pass: Duration::from_secs(1),
         };
-        let r_tight = refresh_blocking_with_budget(&paths, "tower", tight);
-        if r_tight.followed == 0 {
-            assert!(r_tight.budget_hit);
-            // Must not have marked missing while budget cut it short.
-            assert!(
-                load_sidecar(&paths)
-                    .entries
-                    .get(&id_budget)
-                    .and_then(|e| e.gone.as_deref())
-                    .is_none()
-            );
-            // Next pass with full budget follows it cleanly.
-            let r_full = refresh_blocking(&paths, "tower");
-            assert_eq!(r_full.followed, 1);
+        let mut followed = false;
+        let mut saw_budget_hit = false;
+        for _ in 0..10 {
+            let r = refresh_blocking_with_budget(&paths, "tower", tight);
+            if r.followed > 0 {
+                followed = true;
+                break;
+            }
+            if r.budget_hit {
+                saw_budget_hit = true;
+                let sc = load_sidecar(&paths);
+                let entry = sc.entries.get(&id_budget).unwrap();
+                assert_eq!(
+                    entry.gone.as_deref(),
+                    Some("missing"),
+                    "budget overrun must mark gone so fav.list does not rescan every second"
+                );
+                assert!(
+                    entry.scan_skip.is_some(),
+                    "budget overrun must record scan progress"
+                );
+            }
         }
+        assert!(
+            followed,
+            "bounded passes must advance through the folder and eventually follow the file"
+        );
+        let _ = saw_budget_hit;
 
         // 4. Sidecar pruning drops entries no longer present in favorites.toml.
         let mut sc_orphan = load_sidecar(&paths);
@@ -1410,6 +1633,7 @@ mod tests {
                 parent_birth_time: None,
                 mount_point: None,
                 gone: Some("missing".to_owned()),
+                scan_skip: None,
             },
         );
         save_sidecar(&paths, &sc_orphan).unwrap();
@@ -1439,5 +1663,245 @@ mod tests {
                 .and_then(|e| e.gone.as_deref()),
             Some("missing")
         );
+    }
+
+    #[test]
+    fn follower_refuses_secret_locations_and_own_dirs_and_respects_volume_fs_and_permissions() {
+        let dir = make_disk_tempdir();
+        let home = dir.path().join("home");
+        let notes = home.join("notes");
+        let ssh_dir = home.join(".ssh");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(&home);
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+
+        // 1. Secret location (~/.ssh) must never be followed or revealed (treated as missing).
+        let backup = notes.join("id_backup");
+        std::fs::write(&backup, b"secret-key").unwrap();
+        if birth_time(&backup).is_some() {
+            let id_secret =
+                seed_favorite(&paths, "tower", &backup, FavoriteKind::File, None, false);
+            refresh_blocking(&paths, "tower");
+            let moved_secret = ssh_dir.join("id_backup");
+            std::fs::rename(&backup, &moved_secret).unwrap();
+
+            let r_sec = refresh_blocking(&paths, "tower");
+            assert_eq!(r_sec.followed, 0, "must never follow into ~/.ssh");
+            let favs = load_favorites_snapshot(&paths).unwrap();
+            assert!(
+                favs.entries.contains_key(&id_secret),
+                "old favourite must stay at old path"
+            );
+            assert!(
+                !favs.entries.values().any(|r| r.path.contains(".ssh")),
+                "~/.ssh must never appear in favorites.toml: {:?}",
+                favs.entries
+            );
+            assert_eq!(
+                load_sidecar(&paths)
+                    .entries
+                    .get(&id_secret)
+                    .and_then(|e| e.gone.as_deref()),
+                Some("missing")
+            );
+        }
+
+        // 2. Legion's own config/state dir must never be followed into (kills M8).
+        let cfg_file = paths.config_dir().parent().unwrap().join("outside-cfg.txt");
+        std::fs::write(&cfg_file, b"cfg").unwrap();
+        if birth_time(&cfg_file).is_some() {
+            let id_own = seed_favorite(&paths, "tower", &cfg_file, FavoriteKind::File, None, false);
+            refresh_blocking(&paths, "tower");
+            let into_cfg = paths.config_dir().join("moved-into-config.txt");
+            std::fs::rename(&cfg_file, &into_cfg).unwrap();
+
+            let r_own = refresh_blocking(&paths, "tower");
+            assert_eq!(
+                r_own.followed, 0,
+                "must never follow into Legion config_dir"
+            );
+            assert!(
+                load_favorites_snapshot(&paths)
+                    .unwrap()
+                    .entries
+                    .contains_key(&id_own)
+            );
+            assert_eq!(
+                load_sidecar(&paths)
+                    .entries
+                    .get(&id_own)
+                    .and_then(|e| e.gone.as_deref()),
+                Some("missing")
+            );
+        }
+
+        // 3. Disconnected volume reports `gone: "volume"` rather than `"missing"` (kills M6).
+        let fake_mount = dir.path().join("unmounted-drive-legion-test");
+        let fake_file = fake_mount.join("movie.mkv");
+        let id_vol = seed_favorite(&paths, "tower", &fake_file, FavoriteKind::File, None, false);
+        let mut sc_vol = load_sidecar(&paths);
+        sc_vol.entries.insert(
+            id_vol.clone(),
+            StoredIdentity {
+                path: fake_file.to_string_lossy().into_owned(),
+                kind: FavoriteKind::File,
+                volume_hint: Some(99),
+                index: Some(12345),
+                birth_time: Some(1),
+                parent_index: None,
+                parent_birth_time: None,
+                mount_point: Some(fake_mount.to_string_lossy().into_owned()),
+                gone: None,
+                scan_skip: None,
+            },
+        );
+        save_sidecar(&paths, &sc_vol).unwrap();
+        let r_vol = refresh_blocking(&paths, "tower");
+        assert_eq!(r_vol.followed, 0);
+        assert_eq!(
+            load_sidecar(&paths)
+                .entries
+                .get(&id_vol)
+                .and_then(|e| e.gone.as_deref()),
+            Some("volume"),
+            "disconnected mount point must report gone=volume"
+        );
+
+        // 4. Denied filesystem (vfat/msdos/exfat) must not record followable identity (kills M7).
+        #[cfg(target_os = "linux")]
+        if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") {
+            for line in mountinfo.lines() {
+                let Some((pre, post)) = line.split_once(" - ") else {
+                    continue;
+                };
+                let fstype = post.split_whitespace().next().unwrap_or("");
+                if !matches!(fstype, "vfat" | "msdos" | "exfat") {
+                    continue;
+                }
+                let Some(mp) = pre.split_whitespace().nth(4) else {
+                    continue;
+                };
+                let mp_path = Path::new(mp);
+                if birth_time(mp_path).is_some()
+                    && path_identity(mp_path).is_some()
+                    && let Some(cap) = capture_identity(mp, FavoriteKind::Dir, mp_path)
+                {
+                    assert!(
+                        !cap.has_followable_identity(),
+                        "denied filesystem {fstype} at {mp} must never record followable identity"
+                    );
+                    break;
+                }
+            }
+        }
+
+        // 5. Cross-volume candidate is rejected on Unix when old parent exists (kills M3).
+        #[cfg(target_os = "linux")]
+        {
+            let dev_dir = Path::new("/dev");
+            let shm_dir = Path::new("/dev/shm");
+            if let (Some(dev_id), Some(shm_id)) = (path_identity(dev_dir), path_identity(shm_dir))
+                && dev_id.volume != shm_id.volume
+                && let Ok(shm_tmp) = tempfile::NamedTempFile::new_in(shm_dir)
+                && let (Some(pid), Some(bt)) =
+                    (path_identity(shm_tmp.path()), birth_time(shm_tmp.path()))
+            {
+                let stored = StoredIdentity {
+                    path: "/dev/legion_m3_ghost_entry".to_owned(),
+                    kind: FavoriteKind::File,
+                    volume_hint: Some(dev_id.volume),
+                    index: Some(pid.index),
+                    birth_time: Some(bt),
+                    parent_index: None,
+                    parent_birth_time: None,
+                    mount_point: Some("/dev".to_owned()),
+                    gone: None,
+                    scan_skip: None,
+                };
+                let res = resolve_missing_favorite(
+                    Path::new("/dev/legion_m3_ghost_entry"),
+                    &stored,
+                    Some(&home),
+                    RefreshBudget::default(),
+                    Instant::now() + Duration::from_secs(1),
+                );
+                assert_eq!(
+                    res,
+                    Resolution::NotFound,
+                    "must not follow a candidate on a different device (/dev/shm vs /dev)"
+                );
+            }
+        }
+
+        // 6. PermissionDenied is never treated as missing (kills M9).
+        #[cfg(unix)]
+        if nix::unistd::Uid::effective().as_raw() != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = notes.join("locked");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            let locked_file = locked_dir.join("private.txt");
+            std::fs::write(&locked_file, b"ok").unwrap();
+            let id_perm = seed_favorite(
+                &paths,
+                "tower",
+                &locked_file,
+                FavoriteKind::File,
+                None,
+                false,
+            );
+            refresh_blocking(&paths, "tower");
+
+            struct RestoreMode(PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let _restore = RestoreMode(locked_dir.clone());
+
+            refresh_blocking(&paths, "tower");
+            assert_eq!(
+                load_sidecar(&paths)
+                    .entries
+                    .get(&id_perm)
+                    .and_then(|e| e.gone.as_deref()),
+                None,
+                "PermissionDenied must never mark a favourite as missing"
+            );
+        }
+
+        // 7. State-dir-scoped debounce is persisted on disk across processes, and concurrent
+        //    sidecar record_entry_blocking is preserved when refresh merges on save.
+        let sc_now = load_sidecar(&paths);
+        assert!(
+            sc_now.last_pass_unix_ms.is_some(),
+            "refresh pass must persist last_pass_unix_ms in sidecar"
+        );
+        let (debounced, never_ran) = persisted_debounce_active(&paths, REFRESH_DEBOUNCE);
+        assert!(debounced && !never_ran);
+
+        let extra_file = notes.join("concurrent.txt");
+        std::fs::write(&extra_file, b"hi").unwrap();
+        let id_extra = seed_favorite(
+            &paths,
+            "tower",
+            &extra_file,
+            FavoriteKind::File,
+            None,
+            false,
+        );
+        let favs_snap = load_favorites_snapshot(&paths).unwrap();
+        record_entry_blocking(
+            &paths,
+            &id_extra,
+            &favs_snap.entries[&id_extra],
+            &extra_file,
+        );
+        refresh_blocking(&paths, "tower");
+        assert!(load_sidecar(&paths).entries.contains_key(&id_extra));
     }
 }
