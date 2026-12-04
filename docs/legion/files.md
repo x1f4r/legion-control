@@ -336,11 +336,15 @@ reader. On SSH connections:
   `get` waiting for its reply at that moment finds its deadline long past when the app comes back,
   possibly with the reply already in the socket. A deadline that fires 2 seconds or more after it
   was due therefore grants the `get` another 2 seconds; if it still has no answer, the link sets
-  its sessions aside and asks once more on a fresh connection, which is safe because a `get`
-  changes nothing. A deadline reached while the app ran fails as before, without a retry.
-  `Link::note_resumed`, which the app calls as it returns from the background, sets pooled
-  sessions aside without any I/O, so later requests open fresh connections and the idle reaper
-  closes the old ones once their running reads finish; nothing runs while the app is suspended.
+  its sessions aside and asks once more, once, on a fresh connection, which is safe because a
+  `get` changes nothing. Only the device's own clock can start that retry, never anything in an
+  error a peer sent, and calls and uploads are never sent again. A deadline reached while the app
+  ran fails as before, without a retry; so does one that fires less than 2 seconds late, as after a
+  10 to 12 second freeze. A busy machine that stalls for 2 seconds or more can cost one grace and
+  one extra `get`. `Link::note_resumed`, which the app calls as it returns from the background,
+  sets pooled sessions aside without any I/O, including one still being opened at that moment, so
+  later requests open fresh connections; the old ones close once their running reads finish.
+  Nothing runs while the app is suspended.
 
 It follows the routing rules calls follow: it names its machine and never goes somewhere else.
 
