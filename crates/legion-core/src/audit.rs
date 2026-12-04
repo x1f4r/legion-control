@@ -390,30 +390,56 @@ const SECRET_KEY_ENDINGS: [&str; 4] = ["_key", "_auth", "_pass", "_pwd"];
 /// `sshpass` and others, and `-u`/`--user` takes `user:password` for `curl`.
 const SECRET_FLAGS: [&str; 3] = ["p", "u", "user"];
 /// Programs that take a secret written against a short flag in the same word, and the flag: a
-/// password against `-p` (`mysql -phunter2`, `sshpass -phunter2`, `7z x -phunter2`), and
-/// `user:password` against `-u` (`curl -ume:hunter2`). Other programs use `-p` and `-u` for ports,
-/// paths and much else (`ssh -p2222`, `patch -p1`, `find -print0`), so only these are read so.
-const ATTACHED_SECRET_FLAGS: [(&str, char); 21] = [
+/// password against `-p` (`mysql -phunter2`, `sshpass -phunter2`, `7z x -phunter2`,
+/// `mongodump -phunter2`), and `user:password` against `-u` (`curl -ume:hunter2`). Other programs
+/// use `-p` and `-u` for ports, paths and much else (`ssh -p2222`, `patch -p1`, `find -print0`),
+/// so only these are read so. (`mongosh` takes the value so only when it starts with a digit or a
+/// sign, but its `-p` is its password whatever follows.)
+const ATTACHED_SECRET_FLAGS: [(&str, char); 45] = [
     ("mysql", 'p'),
     ("mysqladmin", 'p'),
+    ("mysqlbinlog", 'p'),
     ("mysqlcheck", 'p'),
     ("mysqldump", 'p'),
     ("mysqlimport", 'p'),
     ("mysqlpump", 'p'),
     ("mysqlsh", 'p'),
     ("mysqlshow", 'p'),
+    ("mysqlslap", 'p'),
+    ("mysql_upgrade", 'p'),
     ("mariadb", 'p'),
     ("mariadb-admin", 'p'),
+    ("mariadb-backup", 'p'),
+    ("mariadb-binlog", 'p'),
     ("mariadb-check", 'p'),
     ("mariadb-dump", 'p'),
     ("mariadb-import", 'p'),
     ("mariadb-show", 'p'),
+    ("mariadb-slap", 'p'),
+    ("mariadb-upgrade", 'p'),
+    ("mariabackup", 'p'),
+    ("xtrabackup", 'p'),
+    ("mydumper", 'p'),
+    ("myloader", 'p'),
+    ("mongo", 'p'),
+    ("mongosh", 'p'),
+    ("mongodump", 'p'),
+    ("mongoexport", 'p'),
+    ("mongofiles", 'p'),
+    ("mongoimport", 'p'),
+    ("mongorestore", 'p'),
+    ("mongostat", 'p'),
+    ("mongotop", 'p'),
     ("sshpass", 'p'),
     ("7z", 'p'),
     ("7za", 'p'),
     ("7zr", 'p'),
+    ("7zz", 'p'),
+    ("7zzs", 'p'),
     ("rar", 'p'),
     ("unrar", 'p'),
+    ("unrar-free", 'p'),
+    ("unrar-nonfree", 'p'),
     ("curl", 'u'),
 ];
 /// How a token from a well-known service starts, as a word: GitHub, GitLab, OpenAI, Slack, AWS,
@@ -978,6 +1004,43 @@ mod tests {
         ] {
             assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
             assert_eq!(redact_message(plain), json!(plain), "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn every_program_known_to_take_a_password_against_p_is_read_so() {
+        for program in [
+            "7zz",
+            "7zzs",
+            "unrar-nonfree",
+            "unrar-free",
+            "mariadb-backup",
+            "mariabackup",
+            "xtrabackup",
+            "mydumper",
+            "myloader",
+            "mysqlslap",
+            "mariadb-slap",
+            "mysqlbinlog",
+            "mariadb-binlog",
+            "mysql_upgrade",
+            "mariadb-upgrade",
+            "mongodump",
+            "mongorestore",
+            "mongoexport",
+            "mongoimport",
+            "mongostat",
+            "mongotop",
+            "mongofiles",
+            "mongo",
+            "mongosh",
+        ] {
+            let line = format!("{program} -phunter2 db");
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+            assert_eq!(
+                redact_command(&words(&[program, "-phunter2", "db"])),
+                [program, "-p[redacted]", "db"]
+            );
         }
     }
 

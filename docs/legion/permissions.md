@@ -527,11 +527,11 @@ Before writing to `audit.jsonl`, sensitive arguments and error messages are repl
   (`PWD=`, the shell's working directory, is kept).
 - Argument values following secret flags (`-p`, `-u`, `--user`, `--password`, `--token`,
   `--api-key`, etc.), and a password written against the flag in the same word by a program
-  that takes one so: `-phunter2` after the MySQL and MariaDB tools, `sshpass`, `7z` or `rar`, and
-  `-ume:hunter2` after `curl`, whether in an argument list or a command line in one string, where
-  the program may follow `;`, `|`, `&` or a line break without a space or sit inside `( )`, `$( )`
-  or backticks. Other programs' `-p` and `-u` flags (`ssh -p2222`, `patch -p1`, `find -print0`)
-  are kept.
+  that takes one so: `-phunter2` after the MySQL, MariaDB and MongoDB tools, `sshpass`, `7z` or
+  `rar`, and `-ume:hunter2` after `curl`, whether in an argument list or a command line in one
+  string, where the program may follow `;`, `|`, `&` or a line break without a space or sit inside
+  `( )`, `$( )` or backticks. Other programs' `-p` and `-u` flags (`ssh -p2222`, `patch -p1`,
+  `find -print0`) are kept.
 - Strings containing PEM markers (`-----BEGIN`), auth headers (`Bearer `, `Basic `, `Digest `,
   `Token `), known service token prefixes (including Legion's `lgn_`, GitHub `ghp_`/`github_pat_`,
   AWS `AKIA`/`ASIA`, OpenAI/Stripe `sk-`, Slack `xox*`, etc.), JWTs (`eyJ...`), URLs with
