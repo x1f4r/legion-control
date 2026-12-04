@@ -91,5 +91,10 @@ name = "relays_word"
 path = "tests/relays_word.rs"
 required-features = ["ssh"]
 
+[[test]]
+name = "ratchet_route_state"
+path = "tests/ratchet_route_state.rs"
+required-features = ["ssh"]
+
 [lints]
 workspace = true
