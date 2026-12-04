@@ -115,14 +115,22 @@ fn parse_ioreg_block(block: &str, idx: usize) -> Option<Gpu> {
 
     let name = model.unwrap_or_else(|| "Apple GPU".to_owned());
     let vendor = infer_macos_gpu_vendor(&name);
-    let memory_shared = in_use_system_memory.is_some() || vendor.as_deref() == Some("apple");
+    // Only mark shared when the vendor is Apple silicon or Intel integrated. Discrete AMD cards
+    // on Intel Macs also publish `"In use system memory"` alongside `vramUsedBytes`, so key
+    // presence alone does not mean unified/shared memory.
+    let memory_shared = matches!(vendor.as_deref(), Some("apple" | "intel"));
+    let memory_used = if memory_shared {
+        in_use_system_memory
+    } else {
+        None
+    };
 
     Some(Gpu {
         id: format!("apple:{idx}"),
         name,
         vendor,
         memory_total: None,
-        memory_used: in_use_system_memory,
+        memory_used,
         memory_shared,
         utilization_pct,
         temperature_c: None,
@@ -454,6 +462,22 @@ mod tests {
         assert_eq!(pair[1].utilization_pct, Some(48.0));
         assert_eq!(pair[1].memory_used, None);
         assert!(!pair[1].memory_shared);
+
+        // Discrete AMD card on an Intel Mac publishing `"In use system memory"` alongside
+        // `vramUsedBytes` must NOT be marked `memory_shared`.
+        let amd_with_sys_mem = r#"
++-o AMDRadeonX6000  <class AMDRadeonX6000, id 0x100000501, registered, matched, active>
+  {
+    "PerformanceStatistics" = {"In use system memory"=268435456,"Device Utilization %"=48,"vramUsedBytes"=1073741824}
+    "model" = "AMD Radeon Pro 5500M"
+  }
+"#;
+        let amd = parse_macos_ioreg_gpus(amd_with_sys_mem);
+        assert_eq!(amd.len(), 1);
+        assert_eq!(amd[0].vendor.as_deref(), Some("amd"));
+        assert_eq!(amd[0].utilization_pct, Some(48.0));
+        assert!(!amd[0].memory_shared);
+        assert_eq!(amd[0].memory_used, None);
 
         // Empty and garbage output give no cards.
         assert!(parse_macos_ioreg_gpus("").is_empty());

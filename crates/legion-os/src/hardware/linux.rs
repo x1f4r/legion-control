@@ -417,6 +417,40 @@ pub fn read_linux_sensors(sys_root: &Path) -> Sensors {
         }
 
         let kind = classify_hwmon_sensor_kind(&chip);
+        if chip_lower == "nvme" {
+            let (dev_chip, model) = resolve_nvme_identity(&tree, &path);
+            let effective_chip = dev_chip.unwrap_or_else(|| chip.clone());
+            let readings = read_hwmon_temps(&tree, &path);
+            let has_composite = readings.iter().any(|(label, _)| {
+                label
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case("composite"))
+            });
+            for (label, temp) in readings {
+                if has_composite
+                    && !label
+                        .as_deref()
+                        .is_some_and(|l| l.eq_ignore_ascii_case("composite"))
+                {
+                    continue;
+                }
+                if temperatures.len() >= MAX_SENSOR_TEMPERATURES {
+                    break;
+                }
+                let effective_label = if has_composite {
+                    model.clone().or(label)
+                } else {
+                    label.or_else(|| model.clone())
+                };
+                temperatures.push(TemperatureSensor {
+                    chip: effective_chip.clone(),
+                    label: effective_label,
+                    kind,
+                    temperature_c: round1(temp),
+                });
+            }
+            continue;
+        }
         for (label, temp) in read_hwmon_temps(&tree, &path) {
             if temperatures.len() >= MAX_SENSOR_TEMPERATURES {
                 break;
@@ -431,6 +465,26 @@ pub fn read_linux_sensors(sys_root: &Path) -> Sensors {
     }
 
     Sensors { temperatures, fans }
+}
+
+/// Resolves an NVMe hwmon directory's parent controller name (e.g. `nvme0`) and drive model
+/// string (`<hwmon>/device/model`) when present inside the sysfs tree.
+fn resolve_nvme_identity(tree: &SysfsTree, hwmon_path: &Path) -> (Option<String>, Option<String>) {
+    let device_path = hwmon_path.join("device");
+    let dev_chip = fs::canonicalize(&device_path)
+        .ok()
+        .filter(|resolved| resolved.starts_with(&tree.canon_root))
+        .and_then(|resolved| {
+            let name = resolved.file_name()?.to_str()?;
+            name.starts_with("nvme").then(|| name.to_owned())
+        });
+    let model = tree
+        .read_trimmed(&device_path.join("model"))
+        .and_then(|raw| {
+            let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!normalized.is_empty()).then_some(normalized)
+        });
+    (dev_chip, model)
 }
 
 // ── Linux sysfs: power_supply (battery) ──────────────────────────────────────────────────────
@@ -626,12 +680,26 @@ fn combine_battery_time_left(batteries: &[LinuxBatterySample], state: BatterySta
 pub struct LinuxDrmReport {
     /// Discovered DRM graphics cards.
     pub gpus: Vec<Gpu>,
-    /// Number of cards currently runtime-suspended (static facts only).
+    /// Total number of DRM cards currently runtime-suspended (static facts only).
     pub asleep_cards: usize,
+    /// Total number of DRM cards with PCI vendor `nvidia`.
+    pub nvidia_cards: usize,
+    /// Number of NVIDIA DRM cards currently runtime-suspended.
+    pub asleep_nvidia_cards: usize,
+    /// Number of non-NVIDIA DRM cards currently runtime-suspended.
+    pub asleep_other_cards: usize,
     /// Whether an active Intel DRM card had no `gpu_busy_percent` file.
     pub intel_without_busy: bool,
     /// Whether any DRM card has PCI vendor `nvidia`.
     pub has_nvidia_card: bool,
+}
+
+impl LinuxDrmReport {
+    /// Returns `true` when DRM sees at least one NVIDIA card and every NVIDIA card is currently
+    /// runtime-suspended, so polling must skip `nvidia-smi` to avoid waking the discrete GPU.
+    pub fn all_nvidia_asleep(&self) -> bool {
+        self.nvidia_cards > 0 && self.asleep_nvidia_cards == self.nvidia_cards
+    }
 }
 
 /// Read graphics cards from a Linux sysfs root (`<sys_root>/class/drm`).
@@ -672,9 +740,11 @@ pub fn read_linux_drm_report(sys_root: &Path) -> LinuxDrmReport {
         let vendor = pci_vendor_name(&vendor_raw);
         let gpu_name = read_drm_gpu_name(&tree, &device_dir, vendor.as_deref());
         let id = format!("drm:{name}");
+        let is_nvidia = vendor.as_deref() == Some("nvidia");
 
-        if vendor.as_deref() == Some("nvidia") {
+        if is_nvidia {
             report.has_nvidia_card = true;
+            report.nvidia_cards += 1;
         }
 
         // Skip dynamic metrics when the card is runtime-suspended so polling never wakes it.
@@ -682,6 +752,11 @@ pub fn read_linux_drm_report(sys_root: &Path) -> LinuxDrmReport {
             && status.eq_ignore_ascii_case("suspended")
         {
             report.asleep_cards += 1;
+            if is_nvidia {
+                report.asleep_nvidia_cards += 1;
+            } else {
+                report.asleep_other_cards += 1;
+            }
             report.gpus.push(Gpu {
                 id,
                 name: gpu_name,
@@ -705,14 +780,30 @@ pub fn read_linux_drm_report(sys_root: &Path) -> LinuxDrmReport {
         if vendor.as_deref() == Some("intel") && utilization_pct.is_none() {
             report.intel_without_busy = true;
         }
-        let memory_total = tree
+        let vram_total = tree
             .read_u64(&device_dir.join("mem_info_vram_total"))
             .filter(|&v| v > 0);
-        let memory_used =
-            memory_total.and_then(|_| tree.read_u64(&device_dir.join("mem_info_vram_used")));
+        let vram_used = tree.read_u64(&device_dir.join("mem_info_vram_used"));
+        let gtt_used = tree.read_u64(&device_dir.join("mem_info_gtt_used"));
 
-        let (temperature_c, power_w, fan_pct, fan_rpm) =
+        let (temperature_c, power_w, fan_pct, fan_rpm, is_amd_apu) =
             read_drm_hwmon(&tree, &device_dir.join("hwmon"));
+        let is_root_bus = is_root_pci_bus_device(&tree, &device_dir);
+        let memory_shared = match vendor.as_deref() {
+            Some("intel") => is_root_bus,
+            Some("amd") => is_amd_apu || is_root_bus,
+            Some("apple") => vram_total.is_none(),
+            _ => false,
+        };
+        let (memory_total, memory_used) = if memory_shared {
+            let shared_used = match (vram_used, gtt_used) {
+                (Some(v), Some(g)) => Some(v.saturating_add(g)),
+                (v, g) => v.or(g),
+            };
+            (None, shared_used)
+        } else {
+            (vram_total, vram_total.and(vram_used))
+        };
 
         report.gpus.push(Gpu {
             id,
@@ -720,7 +811,7 @@ pub fn read_linux_drm_report(sys_root: &Path) -> LinuxDrmReport {
             vendor,
             memory_total,
             memory_used,
-            memory_shared: false,
+            memory_shared,
             utilization_pct,
             temperature_c,
             power_w,
@@ -729,6 +820,21 @@ pub fn read_linux_drm_report(sys_root: &Path) -> LinuxDrmReport {
         });
     }
     report
+}
+
+/// Returns `true` when `<device>/uevent` places the card directly on PCI bus `0000:00:` (root
+/// bus), which identifies integrated Intel GPUs (`0000:00:02.0`) and pre-Zen AMD APUs without
+/// misclassifying discrete cards sitting behind a PCIe bridge.
+fn is_root_pci_bus_device(tree: &SysfsTree, device_dir: &Path) -> bool {
+    let Some(uevent) = tree.read_trimmed(&device_dir.join("uevent")) else {
+        return false;
+    };
+    for line in uevent.lines() {
+        if let Some(slot) = line.trim().strip_prefix("PCI_SLOT_NAME=") {
+            return slot.to_ascii_lowercase().starts_with("0000:00:");
+        }
+    }
+    false
 }
 
 fn pci_vendor_name(raw: &str) -> Option<String> {
@@ -766,16 +872,29 @@ fn read_drm_gpu_name(tree: &SysfsTree, device_dir: &Path, vendor: Option<&str>) 
 fn read_drm_hwmon(
     tree: &SysfsTree,
     hwmon_dir: &Path,
-) -> (Option<f64>, Option<f64>, Option<f64>, Option<u32>) {
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<u32>, bool) {
     let Some(entries) = sorted_dir_entries(hwmon_dir) else {
-        return (None, None, None, None);
+        return (None, None, None, None, false);
     };
     let mut max_temp: Option<f64> = None;
     let mut power_w: Option<f64> = None;
     let mut fan_rpm: Option<u32> = None;
     let mut fan_pct: Option<f64> = None;
+    let mut is_amd_apu = false;
 
     for dir in entries {
+        // Linux `amdgpu` exposes `vddnb` (northbridge/SoC rail) only when `AMD_IS_APU` is set.
+        if !is_amd_apu {
+            for label_file in ["in1_label", "in0_label"] {
+                if tree
+                    .read_trimmed(&dir.join(label_file))
+                    .is_some_and(|l| l.eq_ignore_ascii_case("vddnb"))
+                {
+                    is_amd_apu = true;
+                    break;
+                }
+            }
+        }
         for (_, temp) in read_hwmon_temps(tree, &dir) {
             max_temp = Some(max_temp.map_or(temp, |prev| prev.max(temp)));
         }
@@ -812,7 +931,7 @@ fn read_drm_hwmon(
         fan_pct = None;
     }
 
-    (max_temp.map(round1), power_w, fan_pct, fan_rpm)
+    (max_temp.map(round1), power_w, fan_pct, fan_rpm, is_amd_apu)
 }
 
 pub(super) fn sorted_dir_entries(dir: &Path) -> Option<Vec<PathBuf>> {
@@ -1213,5 +1332,114 @@ mod tests {
                 fan_rpm: None,
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hwmon_nvme_uses_distinct_controller_names_models_and_composite_only() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "devices/nvme0/model",
+            "Storage Drive Alpha   \n",
+        );
+        write(dir.path(), "devices/nvme1/model", "Storage Drive Beta\n");
+
+        write(dir.path(), "class/hwmon/hwmon0/name", "nvme\n");
+        std::os::unix::fs::symlink(
+            dir.path().join("devices/nvme0"),
+            dir.path().join("class/hwmon/hwmon0/device"),
+        )
+        .unwrap();
+        write(dir.path(), "class/hwmon/hwmon0/temp1_label", "Composite\n");
+        write(dir.path(), "class/hwmon/hwmon0/temp1_input", "39000\n");
+        write(dir.path(), "class/hwmon/hwmon0/temp2_label", "Sensor 1\n");
+        write(dir.path(), "class/hwmon/hwmon0/temp2_input", "41000\n");
+        write(dir.path(), "class/hwmon/hwmon0/temp3_label", "Sensor 2\n");
+        write(dir.path(), "class/hwmon/hwmon0/temp3_input", "43000\n");
+
+        write(dir.path(), "class/hwmon/hwmon1/name", "nvme\n");
+        std::os::unix::fs::symlink(
+            dir.path().join("devices/nvme1"),
+            dir.path().join("class/hwmon/hwmon1/device"),
+        )
+        .unwrap();
+        write(dir.path(), "class/hwmon/hwmon1/temp1_label", "Composite\n");
+        write(dir.path(), "class/hwmon/hwmon1/temp1_input", "44500\n");
+        write(dir.path(), "class/hwmon/hwmon1/temp2_label", "Sensor 1\n");
+        write(dir.path(), "class/hwmon/hwmon1/temp2_input", "46000\n");
+
+        let sensors = read_linux_sensors(dir.path());
+        assert_eq!(
+            sensors.temperatures,
+            vec![
+                TemperatureSensor {
+                    chip: "nvme0".to_owned(),
+                    label: Some("Storage Drive Alpha".to_owned()),
+                    kind: SensorKind::Disk,
+                    temperature_c: 39.0,
+                },
+                TemperatureSensor {
+                    chip: "nvme1".to_owned(),
+                    label: Some("Storage Drive Beta".to_owned()),
+                    kind: SensorKind::Disk,
+                    temperature_c: 44.5,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn drm_fixture_marks_integrated_amd_and_intel_gpus_as_shared_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        // AMD APU: exposes vddnb in hwmon + carve-out VRAM + GTT.
+        write(dir.path(), "class/drm/card0/device/vendor", "0x1002\n");
+        write(
+            dir.path(),
+            "class/drm/card0/device/mem_info_vram_total",
+            "2147483648\n",
+        );
+        write(
+            dir.path(),
+            "class/drm/card0/device/mem_info_vram_used",
+            "16000000\n",
+        );
+        write(
+            dir.path(),
+            "class/drm/card0/device/mem_info_gtt_used",
+            "14000000\n",
+        );
+        write(
+            dir.path(),
+            "class/drm/card0/device/hwmon/hwmon0/in1_label",
+            "vddnb\n",
+        );
+
+        // Intel integrated GPU on root PCI bus 0000:00:02.0.
+        write(dir.path(), "class/drm/card1/device/vendor", "0x8086\n");
+        write(
+            dir.path(),
+            "class/drm/card1/device/uevent",
+            "DRIVER=i915\nPCI_SLOT_NAME=0000:00:02.0\n",
+        );
+
+        // Discrete Intel Arc card behind a PCIe bridge on bus 03.
+        write(dir.path(), "class/drm/card2/device/vendor", "0x8086\n");
+        write(
+            dir.path(),
+            "class/drm/card2/device/uevent",
+            "DRIVER=xe\nPCI_SLOT_NAME=0000:03:00.0\n",
+        );
+
+        let report = read_linux_drm_report(dir.path());
+        assert_eq!(report.gpus.len(), 3);
+        assert!(report.gpus[0].memory_shared);
+        assert_eq!(report.gpus[0].memory_total, None);
+        assert_eq!(report.gpus[0].memory_used, Some(30_000_000));
+
+        assert!(report.gpus[1].memory_shared);
+        assert_eq!(report.gpus[1].memory_total, None);
+
+        assert!(!report.gpus[2].memory_shared);
     }
 }

@@ -15,7 +15,7 @@ mod nvidia;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -50,6 +50,7 @@ pub const MAX_SENSOR_FANS: usize = 8;
 
 const MIB: u64 = 1024 * 1024;
 const PROBE_CAPTURE_LIMIT: usize = 64 * 1024;
+const IOREG_CAPTURE_LIMIT: usize = 512 * 1024;
 const PROBE_KILL_GRACE: Duration = Duration::from_millis(150);
 
 /// Battery state reported by the operating system.
@@ -207,6 +208,8 @@ pub enum UnreportedReason {
     Asleep,
     /// The account Legion runs as is not permitted to read this sensor.
     NotPermitted,
+    /// Another probe of the same kind is already in flight.
+    Busy,
     /// The probe exceeded its time limit.
     TimedOut,
 }
@@ -287,10 +290,26 @@ impl Default for ProbeConfig {
     }
 }
 
-/// Internal outcome distinguishing a completed probe from one that hit its timeout or stuck slot.
+/// Outcome distinguishing a completed probe from one skipped because its single-flight slot is
+/// busy or one that exceeded its wall-clock time limit.
 #[derive(Clone, Debug, PartialEq)]
-enum ProbeOutcome<T> {
+pub enum ProbeOutcome<T> {
+    /// The probe finished within its time limit.
     Done(T),
+    /// Another probe on the same single-flight slot is currently in flight (within its limit).
+    Busy,
+    /// The probe exceeded its wall-clock time limit (or a prior stuck read on the slot did).
+    TimedOut,
+}
+
+/// Summary status of an individual probe without its payload, used by classification helpers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeStatus {
+    /// The probe completed (with or without data).
+    Done,
+    /// Another probe on the same slot was already in flight.
+    Busy,
+    /// The probe exceeded its wall-clock timeout.
     TimedOut,
 }
 
@@ -302,6 +321,67 @@ pub async fn probe_all(config: ProbeConfig) -> HardwareSnapshot {
 /// Run only the hardware probes selected by `parts`, concurrently and each bounded by
 /// `config.timeout`. Unselected probes are never spawned and never contribute to `unreported`.
 pub async fn probe_selected(config: ProbeConfig, parts: ProbeParts) -> HardwareSnapshot {
+    probe_selected_with_slots(config, parts, ProbeSlots::global()).await
+}
+
+#[derive(Clone, Debug)]
+struct ProbeSlots {
+    #[cfg(target_os = "linux")]
+    cpu_temp: ProbeSlot,
+    #[cfg(target_os = "linux")]
+    drm_gpus: ProbeSlot,
+    #[cfg(target_os = "linux")]
+    sensors: ProbeSlot,
+    #[cfg(any(target_os = "linux", windows))]
+    nvidia_gpu: ProbeSlot,
+    #[cfg(target_os = "macos")]
+    macos_gpu: ProbeSlot,
+    #[cfg(any(target_os = "linux", windows))]
+    battery: ProbeSlot,
+}
+
+impl ProbeSlots {
+    fn global() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            cpu_temp: CPU_TEMP_SLOT.clone(),
+            #[cfg(target_os = "linux")]
+            drm_gpus: DRM_GPUS_SLOT.clone(),
+            #[cfg(target_os = "linux")]
+            sensors: SENSORS_SLOT.clone(),
+            #[cfg(any(target_os = "linux", windows))]
+            nvidia_gpu: NVIDIA_GPU_SLOT.clone(),
+            #[cfg(target_os = "macos")]
+            macos_gpu: MACOS_GPU_SLOT.clone(),
+            #[cfg(any(target_os = "linux", windows))]
+            battery: BATTERY_SLOT.clone(),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn isolated() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            cpu_temp: ProbeSlot::new(),
+            #[cfg(target_os = "linux")]
+            drm_gpus: ProbeSlot::new(),
+            #[cfg(target_os = "linux")]
+            sensors: ProbeSlot::new(),
+            #[cfg(any(target_os = "linux", windows))]
+            nvidia_gpu: ProbeSlot::new(),
+            #[cfg(target_os = "macos")]
+            macos_gpu: ProbeSlot::new(),
+            #[cfg(any(target_os = "linux", windows))]
+            battery: ProbeSlot::new(),
+        }
+    }
+}
+
+async fn probe_selected_with_slots(
+    config: ProbeConfig,
+    parts: ProbeParts,
+    slots: ProbeSlots,
+) -> HardwareSnapshot {
     let timeout = config.timeout;
     let sys_for_cpu = config.sys_root.clone();
     let sys_for_drm = config.sys_root.clone();
@@ -310,30 +390,34 @@ pub async fn probe_selected(config: ProbeConfig, parts: ProbeParts) -> HardwareS
     let nvidia_cmd = config.nvidia_gpu_cmd;
     let macos_gpu_cmd = config.macos_gpu_cmd;
     let macos_batt_cmd = config.macos_battery_cmd;
+    let slots_cpu = slots.clone();
+    let slots_gpus = slots.clone();
+    let slots_sensors = slots.clone();
+    let slots_batt = slots;
 
     let cpu_fut = async {
         if !parts.cpu {
             return None;
         }
-        Some(probe_cpu_temp_for_os(sys_for_cpu, timeout).await)
+        Some(probe_cpu_temp_for_os(sys_for_cpu, timeout, &slots_cpu).await)
     };
     let gpus_fut = async {
         if !parts.gpus {
             return None;
         }
-        Some(probe_gpus_for_os(sys_for_drm, nvidia_cmd, macos_gpu_cmd, timeout).await)
+        Some(probe_gpus_for_os(sys_for_drm, nvidia_cmd, macos_gpu_cmd, timeout, &slots_gpus).await)
     };
     let sensors_fut = async {
         if !parts.sensors {
             return None;
         }
-        Some(probe_sensors_for_os(sys_for_sensors, timeout).await)
+        Some(probe_sensors_for_os(sys_for_sensors, timeout, &slots_sensors).await)
     };
     let batt_fut = async {
         if !parts.battery {
             return None;
         }
-        probe_battery(sys_for_batt, macos_batt_cmd, timeout).await
+        probe_battery_with_slot(sys_for_batt, macos_batt_cmd, timeout, &slots_batt).await
     };
 
     let (cpu_res, gpus_res, sensors_res, battery) =
@@ -371,10 +455,11 @@ fn push_unreported_unique(dst: &mut Vec<Unreported>, items: impl IntoIterator<It
 async fn probe_cpu_temp_for_os(
     sys_root: PathBuf,
     timeout: Duration,
+    slots: &ProbeSlots,
 ) -> (Option<f64>, Vec<Unreported>) {
     #[cfg(target_os = "linux")]
     {
-        match run_guarded_probe_outcome(&CPU_TEMP_SLOT, "cpu-temp", timeout, move || {
+        match run_guarded_probe_outcome(&slots.cpu_temp, "cpu-temp", timeout, move || {
             read_linux_cpu_temperature(&sys_root)
         })
         .await
@@ -385,6 +470,13 @@ async fn probe_cpu_temp_for_os(
                 vec![Unreported {
                     part: UnreportedPart::CpuTemperature,
                     reason: UnreportedReason::NoSensor,
+                }],
+            ),
+            ProbeOutcome::Busy => (
+                None,
+                vec![Unreported {
+                    part: UnreportedPart::CpuTemperature,
+                    reason: UnreportedReason::Busy,
                 }],
             ),
             ProbeOutcome::TimedOut => (
@@ -398,7 +490,7 @@ async fn probe_cpu_temp_for_os(
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (sys_root, timeout);
+        let _ = (sys_root, timeout, slots);
         match macos::read_macos_cpu_temperature() {
             Some(temp) => (Some(temp), Vec::new()),
             None => (
@@ -412,7 +504,7 @@ async fn probe_cpu_temp_for_os(
     }
     #[cfg(windows)]
     {
-        let _ = (sys_root, timeout);
+        let _ = (sys_root, timeout, slots);
         (
             None,
             vec![Unreported {
@@ -423,7 +515,7 @@ async fn probe_cpu_temp_for_os(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (sys_root, timeout);
+        let _ = (sys_root, timeout, slots);
         (
             None,
             vec![Unreported {
@@ -439,34 +531,62 @@ async fn probe_gpus_for_os(
     nvidia_cmd: CommandSpec,
     macos_gpu_cmd: CommandSpec,
     timeout: Duration,
+    slots: &ProbeSlots,
 ) -> (Vec<Gpu>, Vec<Unreported>) {
     #[cfg(target_os = "linux")]
     {
         let _ = macos_gpu_cmd;
-        let (nv_outcome, drm_outcome) = tokio::join!(
-            run_probe_command_outcome(nvidia_cmd, timeout),
-            run_guarded_probe_outcome(&DRM_GPUS_SLOT, "drm-gpus", timeout, move || {
+        // Read DRM first so we never wake a runtime-suspended NVIDIA dGPU with `nvidia-smi`.
+        let drm_outcome =
+            run_guarded_probe_outcome(&slots.drm_gpus, "drm-gpus", timeout, move || {
                 Some(read_linux_drm_report(&sys_root))
-            }),
-        );
-        let (nvidia_gpus, nvidia_timed_out) = match nv_outcome {
-            ProbeOutcome::Done(Some(text)) => (parse_nvidia_gpus(&text), false),
-            ProbeOutcome::Done(None) => (Vec::new(), false),
-            ProbeOutcome::TimedOut => (Vec::new(), true),
+            })
+            .await;
+        let (drm, drm_status) = match drm_outcome {
+            ProbeOutcome::Done(Some(report)) => (report, ProbeStatus::Done),
+            ProbeOutcome::Done(None) => (LinuxDrmReport::default(), ProbeStatus::Done),
+            ProbeOutcome::Busy => (LinuxDrmReport::default(), ProbeStatus::Busy),
+            ProbeOutcome::TimedOut => (LinuxDrmReport::default(), ProbeStatus::TimedOut),
         };
-        let (drm, drm_timed_out) = match drm_outcome {
-            ProbeOutcome::Done(Some(report)) => (report, false),
-            ProbeOutcome::Done(None) => (LinuxDrmReport::default(), false),
-            ProbeOutcome::TimedOut => (LinuxDrmReport::default(), true),
+        let (nvidia_gpus, nvidia_status) = if drm.all_nvidia_asleep() {
+            (Vec::new(), ProbeStatus::Done)
+        } else {
+            match run_probe_command_guarded_outcome(
+                &slots.nvidia_gpu,
+                nvidia_cmd,
+                timeout,
+                PROBE_CAPTURE_LIMIT,
+            )
+            .await
+            {
+                ProbeOutcome::Done(Some(text)) => (parse_nvidia_gpus(&text), ProbeStatus::Done),
+                ProbeOutcome::Done(None) => (Vec::new(), ProbeStatus::Done),
+                ProbeOutcome::Busy => (Vec::new(), ProbeStatus::Busy),
+                ProbeOutcome::TimedOut => (Vec::new(), ProbeStatus::TimedOut),
+            }
         };
-        classify_linux_gpus(nvidia_gpus, nvidia_timed_out, drm, drm_timed_out)
+        classify_linux_gpus(nvidia_gpus, nvidia_status, drm, drm_status)
     }
     #[cfg(target_os = "macos")]
     {
         let _ = (sys_root, nvidia_cmd);
-        match run_probe_command_outcome(macos_gpu_cmd, timeout).await {
+        match run_probe_command_guarded_outcome(
+            &slots.macos_gpu,
+            macos_gpu_cmd,
+            timeout,
+            IOREG_CAPTURE_LIMIT,
+        )
+        .await
+        {
             ProbeOutcome::Done(Some(text)) => (parse_macos_ioreg_gpus(&text), Vec::new()),
             ProbeOutcome::Done(None) => (Vec::new(), Vec::new()),
+            ProbeOutcome::Busy => (
+                Vec::new(),
+                vec![Unreported {
+                    part: UnreportedPart::GpuLoad,
+                    reason: UnreportedReason::Busy,
+                }],
+            ),
             ProbeOutcome::TimedOut => (
                 Vec::new(),
                 vec![Unreported {
@@ -479,9 +599,23 @@ async fn probe_gpus_for_os(
     #[cfg(windows)]
     {
         let _ = (sys_root, macos_gpu_cmd);
-        match run_probe_command_outcome(nvidia_cmd, timeout).await {
+        match run_probe_command_guarded_outcome(
+            &slots.nvidia_gpu,
+            nvidia_cmd,
+            timeout,
+            PROBE_CAPTURE_LIMIT,
+        )
+        .await
+        {
             ProbeOutcome::Done(Some(text)) => (parse_nvidia_gpus(&text), Vec::new()),
             ProbeOutcome::Done(None) => (Vec::new(), Vec::new()),
+            ProbeOutcome::Busy => (
+                Vec::new(),
+                vec![Unreported {
+                    part: UnreportedPart::GpuLoad,
+                    reason: UnreportedReason::Busy,
+                }],
+            ),
             ProbeOutcome::TimedOut => (
                 Vec::new(),
                 vec![Unreported {
@@ -493,7 +627,7 @@ async fn probe_gpus_for_os(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (sys_root, nvidia_cmd, macos_gpu_cmd, timeout);
+        let _ = (sys_root, nvidia_cmd, macos_gpu_cmd, timeout, slots);
         (Vec::new(), Vec::new())
     }
 }
@@ -501,28 +635,48 @@ async fn probe_gpus_for_os(
 /// Combines Linux `nvidia-smi` and DRM probe results and derives honest `unreported` entries.
 pub fn classify_linux_gpus(
     nvidia_gpus: Vec<Gpu>,
-    nvidia_timed_out: bool,
+    nvidia_status: ProbeStatus,
     drm: LinuxDrmReport,
-    drm_timed_out: bool,
+    drm_status: ProbeStatus,
 ) -> (Vec<Gpu>, Vec<Unreported>) {
     let mut unrep = Vec::new();
-    let nvidia_empty = nvidia_gpus.is_empty();
+    let nvidia_count = nvidia_gpus.len();
+    let nvidia_empty = nvidia_count == 0;
+    let active_nvidia_cards = drm.nvidia_cards.saturating_sub(drm.asleep_nvidia_cards);
+    let uncovered_asleep_nvidia = if nvidia_count >= drm.nvidia_cards {
+        0
+    } else {
+        drm.asleep_nvidia_cards
+            .min(drm.nvidia_cards.saturating_sub(nvidia_count))
+    };
+    let uncovered_asleep = drm
+        .asleep_other_cards
+        .saturating_add(uncovered_asleep_nvidia);
     let merged = merge_gpus(nvidia_gpus, drm.gpus);
 
-    if drm_timed_out {
-        push_unreported_unique(
+    match drm_status {
+        ProbeStatus::TimedOut => push_unreported_unique(
             &mut unrep,
             [Unreported {
                 part: UnreportedPart::GpuLoad,
                 reason: UnreportedReason::TimedOut,
             }],
-        );
+        ),
+        ProbeStatus::Busy => push_unreported_unique(
+            &mut unrep,
+            [Unreported {
+                part: UnreportedPart::GpuLoad,
+                reason: UnreportedReason::Busy,
+            }],
+        ),
+        ProbeStatus::Done => {}
     }
-    if nvidia_empty && drm.has_nvidia_card {
-        let reason = if nvidia_timed_out {
-            UnreportedReason::TimedOut
-        } else {
-            UnreportedReason::NeedsVendorTool
+
+    if nvidia_empty && active_nvidia_cards > 0 {
+        let reason = match nvidia_status {
+            ProbeStatus::TimedOut => UnreportedReason::TimedOut,
+            ProbeStatus::Busy => UnreportedReason::Busy,
+            ProbeStatus::Done => UnreportedReason::NeedsVendorTool,
         };
         push_unreported_unique(
             &mut unrep,
@@ -531,7 +685,7 @@ pub fn classify_linux_gpus(
                 reason,
             }],
         );
-    } else if nvidia_empty && nvidia_timed_out {
+    } else if nvidia_empty && nvidia_status == ProbeStatus::TimedOut {
         push_unreported_unique(
             &mut unrep,
             [Unreported {
@@ -539,8 +693,17 @@ pub fn classify_linux_gpus(
                 reason: UnreportedReason::TimedOut,
             }],
         );
+    } else if nvidia_empty && nvidia_status == ProbeStatus::Busy {
+        push_unreported_unique(
+            &mut unrep,
+            [Unreported {
+                part: UnreportedPart::GpuLoad,
+                reason: UnreportedReason::Busy,
+            }],
+        );
     }
-    if drm.asleep_cards > 0 {
+
+    if uncovered_asleep > 0 {
         push_unreported_unique(
             &mut unrep,
             [Unreported {
@@ -583,10 +746,14 @@ pub fn static_unreported_for_os(os: &str, parts: ProbeParts) -> Vec<Unreported> 
     out
 }
 
-async fn probe_sensors_for_os(sys_root: PathBuf, timeout: Duration) -> (Sensors, Vec<Unreported>) {
+async fn probe_sensors_for_os(
+    sys_root: PathBuf,
+    timeout: Duration,
+    slots: &ProbeSlots,
+) -> (Sensors, Vec<Unreported>) {
     #[cfg(target_os = "linux")]
     {
-        match run_guarded_probe_outcome(&SENSORS_SLOT, "sensors", timeout, move || {
+        match run_guarded_probe_outcome(&slots.sensors, "sensors", timeout, move || {
             Some(read_linux_sensors(&sys_root))
         })
         .await
@@ -608,6 +775,13 @@ async fn probe_sensors_for_os(sys_root: PathBuf, timeout: Duration) -> (Sensors,
                     reason: UnreportedReason::NoSensor,
                 }],
             ),
+            ProbeOutcome::Busy => (
+                Sensors::default(),
+                vec![Unreported {
+                    part: UnreportedPart::Fans,
+                    reason: UnreportedReason::Busy,
+                }],
+            ),
             ProbeOutcome::TimedOut => (
                 Sensors::default(),
                 vec![Unreported {
@@ -619,7 +793,7 @@ async fn probe_sensors_for_os(sys_root: PathBuf, timeout: Duration) -> (Sensors,
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (sys_root, timeout);
+        let _ = (sys_root, timeout, slots);
         (
             Sensors::default(),
             vec![Unreported {
@@ -632,12 +806,15 @@ async fn probe_sensors_for_os(sys_root: PathBuf, timeout: Duration) -> (Sensors,
 
 /// Single-flight guard for one kind of hardware probe.
 ///
-/// At most one probe thread of a kind may run at once. If a probe fails to return within its
-/// timeout, the slot stays marked stuck so later polls return `None` immediately without spawning
-/// more threads; once the slow read finally returns, the mark clears automatically.
+/// At most one probe of a kind may run at once. If a second caller arrives while an in-flight read
+/// is still within its timeout, it returns [`ProbeOutcome::Busy`] immediately without spawning
+/// another thread or subprocess. If a read exceeds its timeout, the slot is marked timed out so
+/// later polls report [`ProbeOutcome::TimedOut`] until the slow read finally returns and clears
+/// the slot automatically.
 #[derive(Clone, Debug, Default)]
 pub struct ProbeSlot {
     in_flight: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
 }
 
 impl ProbeSlot {
@@ -645,6 +822,7 @@ impl ProbeSlot {
     pub fn new() -> Self {
         Self {
             in_flight: Arc::new(AtomicBool::new(false)),
+            timed_out: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -653,22 +831,37 @@ impl ProbeSlot {
         self.in_flight.load(Ordering::Acquire)
     }
 
+    /// Return `true` when the currently in-flight read on this slot has exceeded its timeout.
+    pub fn is_timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
+    }
+
+    fn mark_timed_out(&self) {
+        self.timed_out.store(true, Ordering::Release);
+    }
+
     fn try_acquire(&self) -> Option<ProbeSlotGuard> {
         self.in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| ProbeSlotGuard {
-                in_flight: Arc::clone(&self.in_flight),
+            .map(|_| {
+                self.timed_out.store(false, Ordering::Release);
+                ProbeSlotGuard {
+                    in_flight: Arc::clone(&self.in_flight),
+                    timed_out: Arc::clone(&self.timed_out),
+                }
             })
     }
 }
 
 struct ProbeSlotGuard {
     in_flight: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
 }
 
 impl Drop for ProbeSlotGuard {
     fn drop(&mut self) {
+        self.timed_out.store(false, Ordering::Release);
         self.in_flight.store(false, Ordering::Release);
     }
 }
@@ -679,6 +872,10 @@ static CPU_TEMP_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 static DRM_GPUS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(target_os = "linux")]
 static SENSORS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+#[cfg(any(target_os = "linux", windows))]
+static NVIDIA_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+#[cfg(target_os = "macos")]
+static MACOS_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(any(target_os = "linux", windows))]
 static BATTERY_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 
@@ -725,7 +922,9 @@ pub fn merge_gpu_process_memory(
     compute
 }
 
-async fn run_guarded_probe_outcome<T, F>(
+/// Run a blocking probe on a dedicated detached thread (outside the Tokio blocking pool) guarded
+/// by `slot`, with a wall-clock `timeout`, distinguishing completion, busy slot, and timeout.
+pub async fn run_guarded_probe_outcome<T, F>(
     slot: &ProbeSlot,
     name: &'static str,
     timeout: Duration,
@@ -736,7 +935,11 @@ where
     F: FnOnce() -> Option<T> + Send + 'static,
 {
     let Some(guard) = slot.try_acquire() else {
-        return ProbeOutcome::TimedOut;
+        return if slot.is_timed_out() {
+            ProbeOutcome::TimedOut
+        } else {
+            ProbeOutcome::Busy
+        };
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     // Keep the thread name within Linux's 15-byte `TASK_COMM_LEN - 1` limit so
@@ -762,7 +965,10 @@ where
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(value)) => ProbeOutcome::Done(value),
         Ok(Err(_)) => ProbeOutcome::Done(None),
-        Err(_) => ProbeOutcome::TimedOut,
+        Err(_) => {
+            slot.mark_timed_out();
+            ProbeOutcome::TimedOut
+        }
     }
 }
 
@@ -784,7 +990,7 @@ where
 {
     match run_guarded_probe_outcome(slot, name, timeout, work).await {
         ProbeOutcome::Done(value) => value,
-        ProbeOutcome::TimedOut => None,
+        ProbeOutcome::Busy | ProbeOutcome::TimedOut => None,
     }
 }
 
@@ -824,12 +1030,12 @@ pub async fn probe_nvidia_gpus(cmd: CommandSpec, timeout: Duration) -> Vec<Gpu> 
 }
 
 /// Probe macOS GPUs by running `cmd` (normally `/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator`)
-/// with a bounded timeout.
+/// with a bounded timeout and a 512 KiB capture limit.
 pub async fn probe_macos_gpus(cmd: CommandSpec, timeout: Duration) -> Vec<Gpu> {
-    run_probe_command(cmd, timeout)
-        .await
-        .map(|text| parse_macos_ioreg_gpus(&text))
-        .unwrap_or_default()
+    match run_probe_command_outcome_with_limit(cmd, timeout, IOREG_CAPTURE_LIMIT).await {
+        ProbeOutcome::Done(Some(text)) => parse_macos_ioreg_gpus(&text),
+        _ => Vec::new(),
+    }
 }
 
 /// Probe graphics cards exposed under Linux `<sys_root>/class/drm`; empty on macOS and Windows.
@@ -879,23 +1085,32 @@ pub async fn probe_battery(
     macos_cmd: CommandSpec,
     timeout: Duration,
 ) -> Option<Battery> {
+    probe_battery_with_slot(sys_root, macos_cmd, timeout, &ProbeSlots::global()).await
+}
+
+async fn probe_battery_with_slot(
+    sys_root: PathBuf,
+    macos_cmd: CommandSpec,
+    timeout: Duration,
+    slots: &ProbeSlots,
+) -> Option<Battery> {
     #[cfg(target_os = "linux")]
     {
         let _ = macos_cmd;
-        run_guarded_probe(&BATTERY_SLOT, "battery", timeout, move || {
+        run_guarded_probe(&slots.battery, "battery", timeout, move || {
             read_linux_battery(&sys_root)
         })
         .await
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = sys_root;
+        let _ = (sys_root, slots);
         probe_macos_battery(macos_cmd, timeout).await
     }
     #[cfg(windows)]
     {
         let _ = (sys_root, macos_cmd);
-        run_guarded_probe(&BATTERY_SLOT, "battery", timeout, || {
+        run_guarded_probe(&slots.battery, "battery", timeout, || {
             let raw = crate::win_proc::query_system_power_status()?;
             parse_windows_power_status(
                 raw.ac_line_status,
@@ -908,20 +1123,21 @@ pub async fn probe_battery(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (sys_root, macos_cmd, timeout);
+        let _ = (sys_root, macos_cmd, timeout, slots);
         None
     }
 }
 
-async fn run_probe_command_outcome(
+async fn run_probe_command_outcome_with_limit(
     command: CommandSpec,
     timeout: Duration,
+    capture_limit: usize,
 ) -> ProbeOutcome<Option<String>> {
     let options = RunOptions::new(command)
         .c_locale()
         .timeout(timeout)
         .kill_grace(PROBE_KILL_GRACE)
-        .capture_limit(PROBE_CAPTURE_LIMIT);
+        .capture_limit(capture_limit);
     match run(options).await {
         Ok(output) if output.timed_out => ProbeOutcome::TimedOut,
         Ok(output) if output.success() => ProbeOutcome::Done(Some(output.stdout.text)),
@@ -929,10 +1145,31 @@ async fn run_probe_command_outcome(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+async fn run_probe_command_guarded_outcome(
+    slot: &ProbeSlot,
+    command: CommandSpec,
+    timeout: Duration,
+    capture_limit: usize,
+) -> ProbeOutcome<Option<String>> {
+    let Some(_guard) = slot.try_acquire() else {
+        return if slot.is_timed_out() {
+            ProbeOutcome::TimedOut
+        } else {
+            ProbeOutcome::Busy
+        };
+    };
+    let outcome = run_probe_command_outcome_with_limit(command, timeout, capture_limit).await;
+    if matches!(outcome, ProbeOutcome::TimedOut) {
+        slot.mark_timed_out();
+    }
+    outcome
+}
+
 async fn run_probe_command(command: CommandSpec, timeout: Duration) -> Option<String> {
-    match run_probe_command_outcome(command, timeout).await {
+    match run_probe_command_outcome_with_limit(command, timeout, PROBE_CAPTURE_LIMIT).await {
         ProbeOutcome::Done(text) => text,
-        ProbeOutcome::TimedOut => None,
+        ProbeOutcome::Busy | ProbeOutcome::TimedOut => None,
     }
 }
 
@@ -947,15 +1184,16 @@ fn round1(value: f64) -> f64 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::fs;
     #[cfg(unix)]
+    use std::fs;
+    #[cfg(target_os = "linux")]
     use std::path::Path;
     #[cfg(unix)]
     use std::time::Instant;
 
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn write(root: &Path, rel: &str, content: &str) {
         let path = root.join(rel);
         if let Some(parent) = path.parent() {
@@ -965,8 +1203,8 @@ mod tests {
     }
 
     #[test]
-    fn linux_gpu_classification_reports_asleep_needs_vendor_tool_no_sensor_and_timeout() {
-        // Suspended card reports asleep.
+    fn linux_gpu_classification_reports_asleep_needs_vendor_tool_no_sensor_busy_and_timeout() {
+        // Suspended non-NVIDIA card reports asleep.
         let asleep_drm = LinuxDrmReport {
             gpus: vec![Gpu {
                 id: "drm:card1".to_owned(),
@@ -982,10 +1220,14 @@ mod tests {
                 fan_rpm: None,
             }],
             asleep_cards: 1,
+            nvidia_cards: 0,
+            asleep_nvidia_cards: 0,
+            asleep_other_cards: 1,
             intel_without_busy: false,
             has_nvidia_card: false,
         };
-        let (_, unrep) = classify_linux_gpus(Vec::new(), false, asleep_drm, false);
+        let (_, unrep) =
+            classify_linux_gpus(Vec::new(), ProbeStatus::Done, asleep_drm, ProbeStatus::Done);
         assert_eq!(
             unrep,
             vec![Unreported {
@@ -994,7 +1236,68 @@ mod tests {
             }]
         );
 
-        // DRM NVIDIA card without nvidia-smi reports needs_vendor_tool.
+        // Suspended NVIDIA card where nvidia-smi was skipped reports ONLY asleep, never
+        // needs_vendor_tool.
+        let asleep_nv_drm = LinuxDrmReport {
+            gpus: vec![Gpu {
+                id: "drm:card1".to_owned(),
+                name: "NVIDIA GPU".to_owned(),
+                vendor: Some("nvidia".to_owned()),
+                memory_total: None,
+                memory_used: None,
+                memory_shared: false,
+                utilization_pct: None,
+                temperature_c: None,
+                power_w: None,
+                fan_pct: None,
+                fan_rpm: None,
+            }],
+            asleep_cards: 1,
+            nvidia_cards: 1,
+            asleep_nvidia_cards: 1,
+            asleep_other_cards: 0,
+            intel_without_busy: false,
+            has_nvidia_card: true,
+        };
+        let (_, unrep) = classify_linux_gpus(
+            Vec::new(),
+            ProbeStatus::Done,
+            asleep_nv_drm.clone(),
+            ProbeStatus::Done,
+        );
+        assert_eq!(
+            unrep,
+            vec![Unreported {
+                part: UnreportedPart::GpuLoad,
+                reason: UnreportedReason::Asleep,
+            }]
+        );
+
+        // If nvidia-smi already reported live figures for the NVIDIA card, never also report
+        // asleep for that same card.
+        let live_nv = vec![Gpu {
+            id: "nvidia:0".to_owned(),
+            name: "NVIDIA GeForce RTX 4070".to_owned(),
+            vendor: Some("nvidia".to_owned()),
+            memory_total: Some(12 * 1024 * MIB),
+            memory_used: Some(1024 * MIB),
+            memory_shared: false,
+            utilization_pct: Some(15.0),
+            temperature_c: Some(45.0),
+            power_w: Some(35.0),
+            fan_pct: Some(30.0),
+            fan_rpm: None,
+        }];
+        let (merged, unrep) =
+            classify_linux_gpus(live_nv, ProbeStatus::Done, asleep_nv_drm, ProbeStatus::Done);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "nvidia:0");
+        assert!(
+            unrep.is_empty(),
+            "unexpected contradictory asleep: {unrep:?}"
+        );
+
+        // Active DRM NVIDIA card without nvidia-smi reports needs_vendor_tool.
         let nv_drm = LinuxDrmReport {
             gpus: vec![Gpu {
                 id: "drm:card0".to_owned(),
@@ -1010,10 +1313,18 @@ mod tests {
                 fan_rpm: None,
             }],
             asleep_cards: 0,
+            nvidia_cards: 1,
+            asleep_nvidia_cards: 0,
+            asleep_other_cards: 0,
             intel_without_busy: false,
             has_nvidia_card: true,
         };
-        let (gpus, unrep) = classify_linux_gpus(Vec::new(), false, nv_drm.clone(), false);
+        let (gpus, unrep) = classify_linux_gpus(
+            Vec::new(),
+            ProbeStatus::Done,
+            nv_drm.clone(),
+            ProbeStatus::Done,
+        );
         assert_eq!(gpus.len(), 1);
         assert_eq!(
             unrep,
@@ -1023,13 +1334,27 @@ mod tests {
             }]
         );
 
-        // Same DRM NVIDIA card when nvidia-smi timed out reports timed_out.
-        let (_, unrep) = classify_linux_gpus(Vec::new(), true, nv_drm, false);
+        // Same DRM NVIDIA card when nvidia-smi timed out reports timed_out; when busy reports busy.
+        let (_, unrep) = classify_linux_gpus(
+            Vec::new(),
+            ProbeStatus::TimedOut,
+            nv_drm.clone(),
+            ProbeStatus::Done,
+        );
         assert_eq!(
             unrep,
             vec![Unreported {
                 part: UnreportedPart::GpuLoad,
                 reason: UnreportedReason::TimedOut,
+            }]
+        );
+        let (_, unrep) =
+            classify_linux_gpus(Vec::new(), ProbeStatus::Busy, nv_drm, ProbeStatus::Done);
+        assert_eq!(
+            unrep,
+            vec![Unreported {
+                part: UnreportedPart::GpuLoad,
+                reason: UnreportedReason::Busy,
             }]
         );
 
@@ -1041,7 +1366,7 @@ mod tests {
                 vendor: Some("intel".to_owned()),
                 memory_total: None,
                 memory_used: None,
-                memory_shared: false,
+                memory_shared: true,
                 utilization_pct: None,
                 temperature_c: None,
                 power_w: None,
@@ -1049,10 +1374,14 @@ mod tests {
                 fan_rpm: None,
             }],
             asleep_cards: 0,
+            nvidia_cards: 0,
+            asleep_nvidia_cards: 0,
+            asleep_other_cards: 0,
             intel_without_busy: true,
             has_nvidia_card: false,
         };
-        let (_, unrep) = classify_linux_gpus(Vec::new(), false, intel_drm, false);
+        let (_, unrep) =
+            classify_linux_gpus(Vec::new(), ProbeStatus::Done, intel_drm, ProbeStatus::Done);
         assert_eq!(
             unrep,
             vec![Unreported {
@@ -1060,6 +1389,129 @@ mod tests {
                 reason: UnreportedReason::NoSensor,
             }]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hybrid_laptop_skips_nvidia_smi_when_nvidia_drm_card_is_suspended() {
+        let dir = tempfile::tempdir().unwrap();
+        // Active Intel iGPU on root PCI bus.
+        write(dir.path(), "class/drm/card0/device/vendor", "0x8086\n");
+        write(
+            dir.path(),
+            "class/drm/card0/device/uevent",
+            "DRIVER=i915\nPCI_SLOT_NAME=0000:00:02.0\n",
+        );
+        write(
+            dir.path(),
+            "class/drm/card0/device/power/runtime_status",
+            "active\n",
+        );
+        write(
+            dir.path(),
+            "class/drm/card0/device/gpu_busy_percent",
+            "12\n",
+        );
+        // Sleeping NVIDIA dGPU.
+        write(dir.path(), "class/drm/card1/device/vendor", "0x10de\n");
+        write(
+            dir.path(),
+            "class/drm/card1/device/power/runtime_status",
+            "suspended\n",
+        );
+
+        let counter = dir.path().join("nvidia-smi-called.log");
+        let nvidia_cmd = CommandSpec::argv(
+            "sh",
+            [
+                "-c",
+                &format!(
+                    "echo woke >> '{}' && printf '0, NVIDIA GeForce RTX 4060, 8192, 0, 0, 40, 5, 0\\n'",
+                    counter.display()
+                ),
+            ],
+        );
+
+        let snap = probe_selected_with_slots(
+            ProbeConfig {
+                sys_root: dir.path().to_path_buf(),
+                nvidia_gpu_cmd: nvidia_cmd,
+                macos_gpu_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
+                macos_battery_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
+                timeout: Duration::from_secs(2),
+            },
+            ProbeParts {
+                gpus: true,
+                ..ProbeParts::default()
+            },
+            ProbeSlots::isolated(),
+        )
+        .await;
+
+        assert!(
+            !counter.exists(),
+            "nvidia-smi must not run when every NVIDIA DRM card is runtime-suspended"
+        );
+        assert_eq!(snap.gpus.len(), 2);
+        assert_eq!(snap.gpus[0].vendor.as_deref(), Some("intel"));
+        assert!(snap.gpus[0].memory_shared);
+        assert_eq!(snap.gpus[1].vendor.as_deref(), Some("nvidia"));
+        assert_eq!(snap.gpus[1].utilization_pct, None);
+        assert_eq!(
+            snap.unreported,
+            vec![Unreported {
+                part: UnreportedPart::GpuLoad,
+                reason: UnreportedReason::Asleep,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_probe_slot_reports_busy_not_timed_out_until_timeout_expires() {
+        let slot = ProbeSlot::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let slot_bg = slot.clone();
+        let first = tokio::spawn(async move {
+            run_guarded_probe_outcome(&slot_bg, "busy-test", Duration::from_secs(5), move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                Some(7u32)
+            })
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("first probe did not start")
+            .expect("started_tx dropped");
+
+        // Overlapping call while first probe is still within its timeout must get Busy, not TimedOut.
+        let second =
+            run_guarded_probe_outcome(&slot, "busy-test", Duration::from_secs(5), || Some(8u32))
+                .await;
+        assert_eq!(second, ProbeOutcome::Busy);
+
+        let _ = release_tx.send(());
+        assert_eq!(first.await.unwrap(), ProbeOutcome::Done(Some(7)));
+
+        // Once a probe actually exceeds its timeout, subsequent calls see TimedOut until it clears.
+        let (stuck_release_tx, stuck_release_rx) = std::sync::mpsc::channel::<()>();
+        let timed_out =
+            run_guarded_probe_outcome(&slot, "busy-test", Duration::from_millis(50), move || {
+                let _ = stuck_release_rx.recv_timeout(Duration::from_secs(5));
+                Some(9u32)
+            })
+            .await;
+        assert_eq!(timed_out, ProbeOutcome::TimedOut);
+        let while_stuck =
+            run_guarded_probe_outcome(&slot, "busy-test", Duration::from_millis(50), || {
+                Some(10u32)
+            })
+            .await;
+        assert_eq!(while_stuck, ProbeOutcome::TimedOut);
+        let _ = stuck_release_tx.send(());
     }
 
     #[test]
@@ -1131,7 +1583,7 @@ mod tests {
         );
 
         // Asking only for battery never invokes GPU commands and reports nothing in unreported.
-        let snap = probe_selected(
+        let snap = probe_selected_with_slots(
             ProbeConfig {
                 sys_root: dir.path().to_path_buf(),
                 nvidia_gpu_cmd: counting_gpu.clone(),
@@ -1143,6 +1595,7 @@ mod tests {
                 battery: true,
                 ..ProbeParts::default()
             },
+            ProbeSlots::isolated(),
         )
         .await;
         assert!(
@@ -1153,7 +1606,7 @@ mod tests {
 
         // A probe command that sleeps past the limit reports timed_out and does not delay reply.
         let started = Instant::now();
-        let slow = probe_selected(
+        let slow = probe_selected_with_slots(
             ProbeConfig {
                 sys_root: dir.path().to_path_buf(),
                 nvidia_gpu_cmd: CommandSpec::argv("sh", ["-c", "sleep 30"]),
@@ -1165,6 +1618,7 @@ mod tests {
                 gpus: true,
                 ..ProbeParts::default()
             },
+            ProbeSlots::isolated(),
         )
         .await;
         assert!(
@@ -1185,7 +1639,7 @@ mod tests {
         write(dir.path(), "class/hwmon/hwmon0/name", "nvme\n");
         write(dir.path(), "class/hwmon/hwmon0/temp1_input", "38000\n");
 
-        let snap = probe_selected(
+        let snap = probe_selected_with_slots(
             ProbeConfig {
                 sys_root: dir.path().to_path_buf(),
                 ..ProbeConfig::default()
@@ -1194,6 +1648,7 @@ mod tests {
                 sensors: true,
                 ..ProbeParts::default()
             },
+            ProbeSlots::isolated(),
         )
         .await;
         assert_eq!(snap.sensors.temperatures.len(), 1);

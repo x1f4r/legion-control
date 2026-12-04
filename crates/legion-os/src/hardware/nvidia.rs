@@ -6,12 +6,13 @@ use crate::shell::CommandSpec;
 
 use super::{Gpu, MIB, round1};
 
-/// Default `nvidia-smi` invocation for GPU summary readings, including fan speed percentage.
+/// Default `nvidia-smi` invocation for GPU summary readings, including card index and fan speed
+/// percentage.
 pub fn default_nvidia_gpu_command() -> CommandSpec {
     CommandSpec::argv(
         "nvidia-smi",
         [
-            "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,fan.speed",
+            "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,fan.speed",
             "--format=csv,noheader,nounits",
         ],
     )
@@ -33,39 +34,58 @@ pub fn default_nvidia_pmon_procs_command() -> CommandSpec {
     CommandSpec::argv("nvidia-smi", ["pmon", "-c", "1", "-s", "m"])
 }
 
-/// Parse `nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw[,fan.speed] --format=csv,noheader,nounits`.
+/// Parse `nvidia-smi --query-gpu=[index,]name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw[,fan.speed] --format=csv,noheader,nounits`.
 ///
-/// Accepts both 7 columns (with `fan.speed`) and 6 columns (older drivers or queries without
-/// `fan.speed`), and drops any line whose numeric columns are neither valid numbers nor recognized
-/// `nvidia-smi` N/A sentinels (`[N/A]`, `[Not Supported]`, `N/A`, `-`).
+/// Accepts 8 columns (`index` + `fan.speed`, the default query), 7 columns (either `index` without
+/// `fan.speed` or legacy output with `fan.speed` and no `index`), and 6 columns (legacy output
+/// without `index` or `fan.speed`). Uses the reported card `index` for `id` (`nvidia:<index>`)
+/// when present so a malformed line never shifts later cards' ids. Drops any line whose numeric
+/// columns are neither valid numbers nor recognized `nvidia-smi` N/A sentinels (`[N/A]`,
+/// `[Not Supported]`, `N/A`, `-`).
 pub fn parse_nvidia_gpus(text: &str) -> Vec<Gpu> {
     let mut out = Vec::new();
     for line in text.lines() {
         let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-        if fields.len() != 6 && fields.len() != 7 {
-            continue;
-        }
-        let name = fields[0];
+        let (card_idx, col_offset, has_fan) = match fields.len() {
+            8 => {
+                let Ok(idx) = fields[0].parse::<u32>() else {
+                    continue;
+                };
+                (idx as usize, 1usize, true)
+            }
+            7 => {
+                if let Ok(idx) = fields[0].parse::<u32>()
+                    && parse_nvidia_opt_u64(fields[1]).is_err()
+                {
+                    (idx as usize, 1usize, false)
+                } else {
+                    (out.len(), 0usize, true)
+                }
+            }
+            6 => (out.len(), 0usize, false),
+            _ => continue,
+        };
+        let name = fields[col_offset];
         if name.is_empty() {
             continue;
         }
-        let Ok(memory_total) = parse_nvidia_opt_u64(fields[1]) else {
+        let Ok(memory_total) = parse_nvidia_opt_u64(fields[col_offset + 1]) else {
             continue;
         };
-        let Ok(memory_used) = parse_nvidia_opt_u64(fields[2]) else {
+        let Ok(memory_used) = parse_nvidia_opt_u64(fields[col_offset + 2]) else {
             continue;
         };
-        let Ok(utilization_pct) = parse_nvidia_opt_f64(fields[3]) else {
+        let Ok(utilization_pct) = parse_nvidia_opt_f64(fields[col_offset + 3]) else {
             continue;
         };
-        let Ok(temperature_c) = parse_nvidia_opt_f64(fields[4]) else {
+        let Ok(temperature_c) = parse_nvidia_opt_f64(fields[col_offset + 4]) else {
             continue;
         };
-        let Ok(power_w) = parse_nvidia_opt_f64(fields[5]) else {
+        let Ok(power_w) = parse_nvidia_opt_f64(fields[col_offset + 5]) else {
             continue;
         };
-        let fan_pct = if fields.len() == 7 {
-            let Ok(fan) = parse_nvidia_opt_f64(fields[6]) else {
+        let fan_pct = if has_fan {
+            let Ok(fan) = parse_nvidia_opt_f64(fields[col_offset + 6]) else {
                 continue;
             };
             fan.filter(|f| (0.0..=100.0).contains(f)).map(round1)
@@ -73,9 +93,8 @@ pub fn parse_nvidia_gpus(text: &str) -> Vec<Gpu> {
             None
         };
 
-        let idx = out.len();
         out.push(Gpu {
-            id: format!("nvidia:{idx}"),
+            id: format!("nvidia:{card_idx}"),
             name: name.to_owned(),
             vendor: Some("nvidia".to_owned()),
             memory_total: memory_total.map(|mib| mib.saturating_mul(MIB)),
@@ -207,37 +226,45 @@ mod tests {
     use crate::hardware::merge_gpu_process_memory;
 
     #[test]
-    fn nvidia_gpu_parser_handles_fan_speed_na_older_six_column_and_two_cards() {
-        let two_cards = parse_nvidia_gpus(
-            "NVIDIA GeForce RTX 4070, 12282, 1024, 7, 42, 31.25, 35\n\
-             NVIDIA A2, [N/A], 0, [N/A], [Not Supported], [N/A], [N/A]\n",
+    fn nvidia_gpu_parser_handles_index_fan_speed_na_legacy_columns_and_malformed_lines() {
+        // Current 8-column query with explicit card index: malformed card 0 must not shift card 1.
+        let indexed = parse_nvidia_gpus(
+            "0, NVIDIA GeForce RTX 4070, badmem, 1024, 7, 42, 31.25, 35\n\
+             1, NVIDIA GeForce RTX 4070, 12282, 1024, 7, 42, 31.25, 35\n\
+             2, NVIDIA A2, [N/A], 0, [N/A], [Not Supported], [N/A], [N/A]\n",
         );
-        assert_eq!(two_cards.len(), 2);
-        assert_eq!(two_cards[0].id, "nvidia:0");
-        assert_eq!(two_cards[0].temperature_c, Some(42.0));
-        assert_eq!(two_cards[0].power_w, Some(31.3));
-        assert_eq!(two_cards[0].fan_pct, Some(35.0));
-        assert_eq!(two_cards[0].fan_rpm, None);
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(indexed[0].id, "nvidia:1");
+        assert_eq!(indexed[0].temperature_c, Some(42.0));
+        assert_eq!(indexed[0].power_w, Some(31.3));
+        assert_eq!(indexed[0].fan_pct, Some(35.0));
+        assert_eq!(indexed[0].fan_rpm, None);
 
-        assert_eq!(two_cards[1].id, "nvidia:1");
-        assert_eq!(two_cards[1].memory_total, None);
-        assert_eq!(two_cards[1].temperature_c, None);
-        assert_eq!(two_cards[1].power_w, None);
-        assert_eq!(two_cards[1].fan_pct, None);
+        assert_eq!(indexed[1].id, "nvidia:2");
+        assert_eq!(indexed[1].memory_total, None);
+        assert_eq!(indexed[1].temperature_c, None);
+        assert_eq!(indexed[1].power_w, None);
+        assert_eq!(indexed[1].fan_pct, None);
 
-        // Older driver output with only 6 columns (no fan.speed) is accepted cleanly.
-        let legacy = parse_nvidia_gpus("NVIDIA GeForce RTX 4070, 12282, 9120, 69, 68, 245.50\n");
-        assert_eq!(legacy.len(), 1);
-        assert_eq!(legacy[0].id, "nvidia:0");
-        assert_eq!(legacy[0].fan_pct, None);
-        assert_eq!(legacy[0].power_w, Some(245.5));
+        // Legacy 7-column output (no index, with fan.speed) and 6-column output (no fan.speed).
+        let legacy7 = parse_nvidia_gpus("NVIDIA GeForce RTX 4070, 12282, 1024, 7, 42, 31.25, 35\n");
+        assert_eq!(legacy7.len(), 1);
+        assert_eq!(legacy7[0].id, "nvidia:0");
+        assert_eq!(legacy7[0].fan_pct, Some(35.0));
 
-        // Malformed lines, wrong column counts, and non-numeric fan speeds are dropped.
+        let legacy6 = parse_nvidia_gpus("NVIDIA GeForce RTX 4070, 12282, 9120, 69, 68, 245.50\n");
+        assert_eq!(legacy6.len(), 1);
+        assert_eq!(legacy6[0].id, "nvidia:0");
+        assert_eq!(legacy6[0].fan_pct, None);
+        assert_eq!(legacy6[0].power_w, Some(245.5));
+
+        // Malformed lines, wrong column counts, bad index, and non-numeric fan speeds are dropped.
         let bad = parse_nvidia_gpus(
             "NVIDIA GeForce RTX 4070, 12282, 1024, 7\n\
              Failed to initialize NVML, driver error, please check, logs, code, 99\n\
-             NVIDIA GeForce RTX 4070, 12282, 1024, 7, 42, 31.25, 40, extra\n\
-             NVIDIA GeForce RTX 4070, 12282, 1024, 7, 42, 31.25, badfan\n\
+             badidx, NVIDIA GeForce RTX 4070, 12282, 1024, 7, 42, 31.25, 40\n\
+             0, NVIDIA GeForce RTX 4070, 12282, 1024, 7, 42, 31.25, 40, extra\n\
+             0, NVIDIA GeForce RTX 4070, 12282, 1024, 7, 42, 31.25, badfan\n\
              garbage\n",
         );
         assert!(bad.is_empty());
