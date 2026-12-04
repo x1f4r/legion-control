@@ -9218,6 +9218,75 @@ mod tests {
         }
     }
 
+    /// A sealed session completing for `pi` ends what unsealed relays left for it (the unsynced
+    /// backoff and a relayed route), and late reports from calls planned before it leave neither
+    /// behind.
+    #[tokio::test]
+    async fn a_completed_sealed_session_ends_the_unsealed_route_state() {
+        let opener: SessionOpener = Arc::new(|entry, _, _| {
+            Box::pin(async move {
+                Err(
+                    ErrorBody::new(ErrorCode::Unreachable, "Not reachable in this test.")
+                        .with_machine(&entry.node),
+                )
+            })
+        });
+        let mut cfg = LinkConfig::default();
+        cfg.upsert_node(NodeLink::ssh("tower", endpoint_target(10), None));
+        cfg.upsert_node(NodeLink::learned("pi", endpoint_target(12), None, "tower"));
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+        let relayed = MachineRouteStatus::Relay {
+            via: "tower".to_owned(),
+        };
+
+        link.record_unsealed_route("pi", relayed.clone());
+        assert_eq!(link.route_status().get("pi"), Some(&relayed));
+        link.mark_unsynced("pi");
+        assert!(matches!(
+            link.route_status().get("pi"),
+            Some(MachineRouteStatus::NotSyncedYet { .. })
+        ));
+
+        link.mark_node_sealed("pi");
+        assert_eq!(
+            link.route_status().get("pi"),
+            Some(&MachineRouteStatus::Direct)
+        );
+
+        link.mark_unsynced("pi");
+        link.record_unsealed_route("pi", relayed);
+        assert_eq!(
+            link.route_status().get("pi"),
+            Some(&MachineRouteStatus::Direct)
+        );
+    }
+
+    /// The cause behind a `seal_required` only picks its wording and `details.cause` from a fixed
+    /// set, whatever it says; the refusal names the target and is this device's own.
+    #[test]
+    fn a_seal_required_cause_comes_from_a_fixed_set() {
+        for (reason, expected) in [
+            (Some("relay_too_old"), "relay_too_old"),
+            (Some("target_too_old"), "target_too_old"),
+            (Some("own_sshd_unreachable"), "unsupported"),
+            (Some("forged words"), "unsupported"),
+            (None, "unsupported"),
+        ] {
+            let mut cause =
+                ErrorBody::new(ErrorCode::Unsupported, "Forged message.").with_machine("laptop");
+            if let Some(reason) = reason {
+                cause = cause.with_details(json!({ "reason": reason }));
+            }
+            let err = seal_required_error("studio", "tower", cause, None);
+            let details = err.details.clone().unwrap_or_default();
+            assert_eq!(details["cause"], json!(expected), "{reason:?}");
+            assert_eq!(details["relay"], json!("tower"), "{reason:?}");
+            assert_eq!(err.machine.as_deref(), Some("studio"), "{reason:?}");
+            assert!(!err.message.contains("Forged"), "{err:?}");
+            assert!(crate::relay_gate::is_local_seal_refusal(&err), "{err:?}");
+        }
+    }
+
     /// `pi`, learned from `tower` and ratcheted, is dropped when `tower` is forgotten; whether
     /// `hub` teaches it again or it is configured some other way, it comes back ratcheted.
     #[tokio::test]
