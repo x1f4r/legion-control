@@ -511,6 +511,35 @@ browserTest(
         await ctx.close();
       }
 
+      // ── 9. Switching machines: nothing of the last machine carries over ─────────────────────
+      {
+        tracker.setStep('switching machines');
+        const { ctx, page } = await openPage(browser, tracker, errors, { viewport: DESKTOP });
+        await page.goto(`${server.url}/?mock#/machines/tower`, { waitUntil: 'domcontentloaded' });
+        await tracker.waitForLocator(page.locator('.ov-rows'), 'tower rows');
+        await page.locator('.split-right dd', { hasText: 'Linux 7.2' }).waitFor();
+        await page.locator('.ov-th[data-col="memory"]').click();
+
+        await page.locator('a.machine-link', { hasText: 'nas' }).click();
+        await tracker.waitForLocator(page.getByText('nas is off.'), 'nas is off');
+        const nasText = await page.locator('.split-right').innerText();
+        for (const towerValue of ['Linux 7.2', '11 hours', '29 of 60 GB', 'rustc']) {
+          assert.ok(!nasText.includes(towerValue), `nas shows nothing of tower: found ${towerValue}`);
+        }
+        assert.equal(await page.locator('.split-right .ov-rows').count(), 0);
+
+        await page.evaluate(() => {
+          window.location.hash = '#/machines/tower';
+        });
+        await tracker.waitForLocator(page.locator('.ov-th[data-col="cpu"]'), 'tower again');
+        assert.equal(
+          await page.locator('.ov-th[aria-sort="descending"]').getAttribute('data-col'),
+          'cpu',
+          'the sort starts over for each machine',
+        );
+        await ctx.close();
+      }
+
       assert.deepEqual(errors.console, [], `Console errors: ${errors.console.join('\n')}`);
       assert.deepEqual(errors.page, [], `Page errors: ${errors.page.join('\n')}`);
     } finally {

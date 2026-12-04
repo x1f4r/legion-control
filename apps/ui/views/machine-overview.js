@@ -674,6 +674,7 @@ export function OverviewTab({
   const pollerRef = useRef(null);
   const rootRef = useRef(null);
   const liveSysRef = useRef(liveSys);
+  const liveSysOwnerRef = useRef(machine.name);
   const streaksRef = useRef(streaks);
   const modeRef = useRef('live');
   const procsParamsRef = useRef({ limit: OVERVIEW_PROCS_LIMIT, sort: 'cpu' });
@@ -694,7 +695,10 @@ export function OverviewTab({
   }, [machine.name]);
 
   useEffect(() => {
-    const next = machine.sys ? mergeSysInfo(liveSysRef.current, machine.sys, null) : liveSysRef.current;
+    // Values never cross from one machine to another, even if this view is reused for the next.
+    const own = liveSysOwnerRef.current === machine.name ? liveSysRef.current : null;
+    liveSysOwnerRef.current = machine.name;
+    const next = machine.sys ? mergeSysInfo(own, machine.sys, null) : own;
     liveSysRef.current = next || null;
     setLiveSys(next || null);
   }, [machine.name, machine.sys]);

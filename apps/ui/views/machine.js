@@ -1240,6 +1240,7 @@ export function MachineDetail({
       ${effectiveTab === 'overview'
         ? html`
             <${OverviewTab}
+              key=${machine.name}
               machine=${machine}
               nodeInfo=${nodeInfo}
               link=${link}
