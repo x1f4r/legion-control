@@ -114,9 +114,6 @@ fn label_discovery_result(tool: &str, answering: &str, mut value: Value) -> Valu
     value
 }
 
-/// Returns `true` only in debug builds when the loopback test switch is explicitly enabled (either
-/// via `LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS=1` or an `allow-loopback-endpoints` marker file in the
-/// app data directory). Always returns `false` in release builds.
 /// How often the ratchet hook tries to save before leaving the save to the next state change.
 const RATCHET_SAVE_ATTEMPTS: usize = 2;
 
@@ -175,6 +172,9 @@ fn runtime_link(
     link
 }
 
+/// Returns `true` only in debug builds when the loopback test switch is explicitly enabled (either
+/// via `LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS=1` or an `allow-loopback-endpoints` marker file in the
+/// app data directory). Always returns `false` in release builds.
 fn allow_loopback_endpoints_for_store(store: &AppStore) -> bool {
     #[cfg(debug_assertions)]
     {
