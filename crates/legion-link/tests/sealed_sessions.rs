@@ -8,7 +8,7 @@
 //! 2. Dual-boot `systems` failover, 2-hop chained `via`, and non-`127.0.0.1` `ListenAddress`
 //!    (`127.0.0.2`) advertised-address fallback.
 //! 3. Ratchet & interoperability against older relays and targets (always tested via real binaries
-//!    plus `LEGION_MAIN_BIN` built from `origin/main` for both directions without hanging; required
+//!    plus `LEGION_MAIN_BIN` built from a pre-sealed main commit for both directions without hanging; required
 //!    whenever `LEGION_REQUIRE_REAL_BINARY` is set).
 //! 4. Live relay revocation watchdog cutting a live sealed session, and OpenSSH `PerSourcePenalties`
 //!    protection on loopback (tested without `PerSourcePenalties no`).

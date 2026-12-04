@@ -511,14 +511,18 @@ jobs:
             crate="$(basename "$dir")"
             cargo test -p "$crate" --no-run --locked
           done
-      # The sealed-session interop test runs this build against a legion built from main, as relay
-      # and as target, to prove an older peer never hangs either side. Main's build gets a target
-      # directory of its own under target/, so the cache keeps it between runs.
-      - name: Build legion from main for the interop tests
+      # The sealed-session interop test runs this build against a legion from before sealed
+      # sessions, as relay and as target, to prove an older peer never hangs either side. The
+      # base is pinned to the last main commit without sealed sessions: main itself has them now,
+      # so it no longer stands in for an older peer. Its build gets a target directory of its own
+      # under target/, so the cache keeps it between runs.
+      - name: Build a pre-sealed legion for the interop tests
         if: runner.os == 'Linux'
+        env:
+          INTEROP_BASE: b0221979d9e1d34912feda1890501f44256f9f27
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin main
+          git fetch --no-tags --depth=1 origin "$INTEROP_BASE"
           main_src="$RUNNER_TEMP/legion-main"
           rm -rf "$main_src"
           mkdir -p "$main_src"
