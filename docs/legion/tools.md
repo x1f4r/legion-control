@@ -768,7 +768,7 @@ Wait until a background job is no longer starting or running and return the same
 
 | Tool | Effect | Description |
 | --- | --- | --- |
-| `meta.doctor` | `read` | Check that this node is healthy: its configuration directory can be read, its state directory exists and can be written to, every configuration file parses, how legion was installed, the executable directory and ssh are on PATH, Linux systemd lingering is enabled, the decode worker OS sandbox is active, non-owner roles that allow exec are flagged as a warning, this node's own name appears in fleet.toml when fleet.toml lists machines, and each machine in fleet.toml is checked (unless quick=true; unreachable machines and node name mismatches are reported as warnings while protocol or reply errors fail). |
+| `meta.doctor` | `read` | Check that this node is healthy: its configuration and state directories, configuration files, storage free space, local signed update sets, clock synchronisation, browser access service, sealed-connection support, pending power actions, device registry integrity, installation, PATH, Linux systemd lingering, ssh, decode worker sandbox, picture previews, policy advisories, and fleet reachability. |
 | `meta.init` | `admin` | Create starter node.toml and policy.toml files where they do not already exist, leaving every existing file untouched so it is safe to run again. |
 | `meta.update` | `admin` | Replace this node's legion binary with an offline-signed GitHub release artifact or a local binary passed with `from`. |
 | `meta.version` | `read` | Say which build of legion this node runs, how it was installed, the protocol it speaks, and its operating system and architecture. |
@@ -778,10 +778,11 @@ Wait until a background job is no longer starting or running and return the same
 
 Effect: `read`
 
-Check that this node is healthy: its configuration directory can be read, its state directory exists and can be written to, every configuration file parses, how legion was installed, the executable directory and ssh are on PATH, Linux systemd lingering is enabled, the decode worker OS sandbox is active, non-owner roles that allow exec are flagged as a warning, this node's own name appears in fleet.toml when fleet.toml lists machines, and each machine in fleet.toml is checked (unless quick=true; unreachable machines and node name mismatches are reported as warnings while protocol or reply errors fail). Each check says what it found and, when something is wrong, what to do. Passing acknowledge="devices-rollback" (owner role only) clears a recorded configuration rollback failure in the state directory and audits who acknowledged it; otherwise it writes nothing but a probe file in the state directory, which it removes.
+Check that this node is healthy: its configuration and state directories, configuration files, storage free space, local signed update sets, clock synchronisation, browser access service, sealed-connection support, pending power actions, device registry integrity, installation, PATH, Linux systemd lingering, ssh, decode worker sandbox, picture previews, policy advisories, and fleet reachability. Pass `only="health"` for local health checks only (never contacts another machine; run `legion meta.doctor only=health --on all` for a fleet-wide check-up in one call) or `only="setup"` for setup notes only. Returns `now` (UTC RFC 3339), `legion` build and sequence summary, and checks with stable `id`, `group`, structured `data`, and known `fix` metadata. Passing `acknowledge="devices-rollback"` (owner role only) clears a recorded configuration rollback failure in the state directory and audits who acknowledged it; otherwise it writes nothing but a probe file in the state directory, which it removes.
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
+| `only` | `string` | no | - | Run only one group of checks (`health` or `setup`). When omitted, every group runs. `health`: Run only local health checks; never contact another machine. `setup`: Run only local setup and environment notes; never contact another machine. Allowed values: `health`, `setup`. |
 | `quick` | `boolean` | no | `false` | Skip checking whether remote machines in fleet.toml answer. |
 | `acknowledge` | `string` | no | - | Acknowledge and clear a recorded health failure (owner role only). Pass `devices-rollback` after verifying policy.toml and devices.toml to clear `state/devices-rollback-error.json` and audit who acknowledged it. |
 
@@ -1117,17 +1118,19 @@ Stop a background service and read its state back to confirm it is stopped. When
 
 | Tool | Effect | Description |
 | --- | --- | --- |
-| `sys.info` | `read` | Describe this machine: host name, operating system, uptime and boot id, CPU model, core count, usage and temperature, memory and swap, disks, graphics cards, and battery. |
+| `sys.info` | `read` | Describe this machine: host name, operating system, uptime and boot id, CPU model, core count, usage and temperature, memory and swap, disks, graphics cards, sensors (fans and other temperatures), battery, and any unreported readings with reasons. |
 | `sys.kill` | `destroy` | Stop one process (`pid`) or up to 64 verified `{pid, start_time}` processes (`targets`). |
-| `sys.procs` | `read` | List the processes running on this machine, busiest first, with their id, parent, name, command line, user, CPU usage (percent of one core), memory and graphics memory in bytes, start time, and whether the process is legion itself or an ancestor. |
+| `sys.procs` | `read` | List the processes running on this machine, busiest first, with their id, parent, name, command line, user, CPU usage (percent of one core), memory and graphics memory in bytes, start time, whether the process is legion itself or an ancestor, and why it is `protected` (`self`, `system`, or `other_user`) when `sys.kill` would refuse it. |
 
 ### `sys.info`
 
 Effect: `read`
 
-Describe this machine: host name, operating system, uptime and boot id, CPU model, core count, usage and temperature, memory and swap, disks, graphics cards, and battery. Sizes are bytes.
+Describe this machine: host name, operating system, uptime and boot id, CPU model, core count, usage and temperature, memory and swap, disks, graphics cards, sensors (fans and other temperatures), battery, and any unreported readings with reasons. Pass `parts` to ask for only specific sections (`os`, `cpu`, `memory`, `disks`, `gpus`, `sensors`, `battery`) and skip probing the rest. Sizes are bytes.
 
-Takes no arguments.
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `parts` | `array of string` | no | - | Sections to include (`os`, `cpu`, `memory`, `disks`, `gpus`, `sensors`, `battery`). When omitted, every section is returned. |
 
 ### `sys.kill`
 
@@ -1147,7 +1150,7 @@ Stop one process (`pid`) or up to 64 verified `{pid, start_time}` processes (`ta
 
 Effect: `read`
 
-List the processes running on this machine, busiest first, with their id, parent, name, command line, user, CPU usage (percent of one core), memory and graphics memory in bytes, start time, and whether the process is legion itself or an ancestor. `group` combines processes with the same name and user into one row. `filter` keeps those whose name or command line contains it. Command lines are shown with secret-looking values (passwords, tokens, credentials in URLs) replaced by [redacted].
+List the processes running on this machine, busiest first, with their id, parent, name, command line, user, CPU usage (percent of one core), memory and graphics memory in bytes, start time, whether the process is legion itself or an ancestor, and why it is `protected` (`self`, `system`, or `other_user`) when `sys.kill` would refuse it. `group` combines processes with the same name and user into one row. `filter` keeps those whose name or command line contains it. Command lines are shown with secret-looking values (passwords, tokens, credentials in URLs) replaced by [redacted].
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |

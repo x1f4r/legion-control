@@ -20,6 +20,19 @@ pub fn effective_uid() -> Option<u32> {
     }
 }
 
+/// Returns the current Windows process token's user SID string (for example `"S-1-5-21-..."`), or
+/// `None` on non-Windows platforms or if the token cannot be queried.
+pub fn current_windows_sid() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows_impl::token_user_sid()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Looks up the Unix account name for `uid` in the system user database, returning `None` if no
 /// entry exists or on non-Unix platforms.
 pub fn username_for_uid(uid: u32) -> Option<String> {
@@ -128,6 +141,41 @@ pub fn windows_program_data_dir() -> Option<PathBuf> {
     }
 }
 
+/// Returns `true` when the current process runs with administrative / superuser privileges:
+/// effective UID 0 (`root`) on Unix, or an elevated UAC token (`TokenElevation`) on Windows.
+///
+/// Always returns `false` on other platforms.
+pub fn is_privileged() -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::Uid::effective().is_root()
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::is_token_elevated()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Returns `false` on Windows when opening `pid` with `PROCESS_TERMINATE` fails with
+/// `ERROR_ACCESS_DENIED` (for example a same-user elevated/high-integrity process when Legion runs
+/// unelevated). Returns `true` when access is allowed, when `pid` no longer exists, or on
+/// non-Windows platforms.
+pub fn can_open_for_terminate(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::can_open_for_terminate(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Returns `true` on Windows when the current account is a member of the local `Administrators`
 /// group (`BUILTIN\Administrators`, `S-1-5-32-544`), including when running under an unelevated
 /// UAC token where the group is present as deny-only.
@@ -231,17 +279,20 @@ mod windows_impl {
     use std::process::{Command, Stdio};
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
-        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
     };
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{
         CreateWellKnownSid, EqualSid, GetTokenInformation, LookupAccountSidW, PSID,
-        SECURITY_MAX_SID_SIZE, SID_NAME_USE, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenGroups,
-        TokenUser, WinBuiltinAdministratorsSid,
+        SECURITY_MAX_SID_SIZE, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY,
+        TOKEN_USER, TokenElevation, TokenGroups, TokenUser, WinBuiltinAdministratorsSid,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_TERMINATE,
+    };
     use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     use windows::core::{PCWSTR, PWSTR};
 
@@ -259,7 +310,7 @@ mod windows_impl {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn token_username() -> Option<String> {
+    fn query_token_user_buf() -> Option<Vec<usize>> {
         let mut token = HANDLE::default();
         // SAFETY: `GetCurrentProcess()` returns the calling process pseudo-handle and `token` is
         // immediately wrapped in `TokenGuard`.
@@ -290,7 +341,45 @@ mod windows_impl {
             )
         }
         .ok()?;
+        Some(buf)
+    }
 
+    #[allow(unsafe_code)]
+    pub(super) fn token_user_sid() -> Option<String> {
+        let buf = query_token_user_buf()?;
+        // SAFETY: `GetTokenInformation(TokenUser)` populated `TOKEN_USER` at the start of `buf`.
+        let user_sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        if user_sid.0.is_null() {
+            return None;
+        }
+
+        let mut raw = PWSTR::null();
+        // SAFETY: `user_sid` points inside `buf` for the duration of this call; `ConvertSidToStringSidW`
+        // allocates a NUL-terminated UTF-16 string freed via `LocalFree` by `LocalStrGuard`.
+        unsafe { ConvertSidToStringSidW(user_sid, &mut raw) }.ok()?;
+        struct LocalStrGuard(PWSTR);
+        impl Drop for LocalStrGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated by `ConvertSidToStringSidW` and is freed once.
+                    let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0.cast::<c_void>()))) };
+                }
+            }
+        }
+        let guard = LocalStrGuard(raw);
+        if guard.0.is_null() {
+            return None;
+        }
+        // SAFETY: `ConvertSidToStringSidW` returns a valid NUL-terminated UTF-16 string.
+        let wide = unsafe { guard.0.as_wide() };
+        let sid = String::from_utf16_lossy(wide);
+        let trimmed = sid.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn token_username() -> Option<String> {
+        let buf = query_token_user_buf()?;
         // SAFETY: `GetTokenInformation(TokenUser)` populated `TOKEN_USER` at the start of `buf`.
         let user_sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
         if user_sid.0.is_null() {
@@ -370,6 +459,53 @@ mod windows_impl {
             return None;
         }
         Some(PathBuf::from(OsString::from_wide(wide)))
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn can_open_for_terminate(pid: u32) -> bool {
+        // SAFETY: `OpenProcess` with `PROCESS_TERMINATE` is a pure permission check; any returned
+        // handle is immediately closed.
+        match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+            Ok(handle) => {
+                if !handle.is_invalid() {
+                    // SAFETY: `handle` was just returned by `OpenProcess` and is closed once.
+                    let _ = unsafe { CloseHandle(handle) };
+                }
+                true
+            }
+            Err(err) => err.code() != ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn is_token_elevated() -> bool {
+        let mut token = HANDLE::default();
+        // SAFETY: `GetCurrentProcess()` returns the calling process pseudo-handle and `token` is
+        // immediately wrapped in `TokenGuard`.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+            return false;
+        }
+        let _guard = TokenGuard(token);
+
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned: u32 = 0;
+        let size = u32::try_from(std::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(0);
+        // SAFETY: `elevation` is a writable `TOKEN_ELEVATION` struct whose exact byte size is
+        // passed in `size`.
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(std::ptr::addr_of_mut!(elevation).cast::<c_void>()),
+                size,
+                &mut returned,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        elevation.TokenIsElevated != 0
     }
 
     #[allow(unsafe_code)]
@@ -649,6 +785,7 @@ mod tests {
     #[test]
     fn non_windows_is_not_windows_administrator_and_acl_is_noop() {
         assert!(!is_windows_administrator());
+        assert_eq!(current_windows_sid(), None);
         assert_eq!(windows_sshd_default_shell().unwrap(), WindowsSshShell::Cmd);
         apply_windows_admin_ssh_acl(Path::new("/nonexistent")).unwrap();
     }

@@ -16,6 +16,10 @@ fn main() -> ExitCode {
         ("info_describes_the_machine", || {
             Box::pin(info_describes_the_machine())
         }),
+        (
+            "info_parts_selects_sections_and_rejects_unknown_names",
+            || Box::pin(info_parts_selects_sections_and_rejects_unknown_names()),
+        ),
         ("procs_finds_this_process_and_respects_its_limits", || {
             Box::pin(procs_finds_this_process_and_respects_its_limits())
         }),
@@ -102,6 +106,86 @@ async fn info_describes_the_machine() {
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgs);
+}
+
+async fn info_parts_selects_sections_and_rejects_unknown_names() {
+    let fixture = Fixture::new();
+
+    for part in ["os", "cpu", "memory", "disks", "gpus", "sensors", "battery"] {
+        let reply = fixture
+            .call("sys.info", json!({"parts": [part]}))
+            .await
+            .unwrap();
+        assert_no_nulls(&reply);
+        assert_eq!(reply["node"], json!(fixture.node.name()));
+        assert!(reply["uptime_s"].is_u64());
+        match part {
+            "os" => {
+                assert!(reply.get("os").is_some());
+                assert!(reply.get("cpu").is_none());
+                assert!(reply.get("memory").is_none());
+                assert!(reply.get("disks").is_none());
+                assert!(reply.get("gpus").is_none());
+            }
+            "cpu" => {
+                assert!(reply.get("cpu").is_some());
+                assert!(reply.get("os").is_none());
+                assert!(reply.get("memory").is_none());
+                assert!(reply.get("disks").is_none());
+                assert!(reply.get("gpus").is_none());
+            }
+            "memory" => {
+                assert!(reply.get("memory").is_some());
+                assert!(reply.get("os").is_none());
+                assert!(reply.get("cpu").is_none());
+                assert!(reply.get("disks").is_none());
+                assert!(reply.get("gpus").is_none());
+            }
+            "disks" => {
+                assert!(reply.get("disks").is_some());
+                assert!(reply.get("os").is_none());
+                assert!(reply.get("cpu").is_none());
+                assert!(reply.get("memory").is_none());
+                assert!(reply.get("gpus").is_none());
+            }
+            "gpus" => {
+                assert!(reply.get("gpus").is_some());
+                assert!(reply.get("os").is_none());
+                assert!(reply.get("cpu").is_none());
+                assert!(reply.get("memory").is_none());
+                assert!(reply.get("disks").is_none());
+            }
+            "sensors" => {
+                assert!(reply.get("os").is_none());
+                assert!(reply.get("cpu").is_none());
+                assert!(reply.get("memory").is_none());
+                assert!(reply.get("disks").is_none());
+                assert!(reply.get("gpus").is_none());
+            }
+            "battery" => {
+                assert!(reply.get("os").is_none());
+                assert!(reply.get("cpu").is_none());
+                assert!(reply.get("memory").is_none());
+                assert!(reply.get("disks").is_none());
+                assert!(reply.get("gpus").is_none());
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let mix = fixture
+        .call("sys.info", json!({"parts": ["os", "memory"]}))
+        .await
+        .unwrap();
+    assert!(mix.get("os").is_some() && mix.get("memory").is_some());
+    assert!(mix.get("cpu").is_none() && mix.get("disks").is_none() && mix.get("gpus").is_none());
+
+    let bad = fixture
+        .call("sys.info", json!({"parts": ["network"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, ErrorCode::InvalidArgs);
+    assert!(bad.message.contains("cpu") && bad.message.contains("sensors"));
 }
 
 async fn procs_finds_this_process_and_respects_its_limits() {
@@ -462,6 +546,7 @@ async fn procs_marks_self_and_groups_by_program() {
         .find(|p| p["pid"] == json!(own))
         .unwrap_or_else(|| panic!("own pid {own} not in {listed:#}"));
     assert_eq!(me["self"], json!(true), "{me}");
+    assert_eq!(me["protected"], json!("self"), "{me}");
 
     let mut c1 = spawn_helper("sleep", &["60"]);
     let mut c2 = spawn_helper("sleep", &["60"]);

@@ -1,6 +1,7 @@
 //! `meta`: which build this is, who the caller is, and whether the node is healthy.
 
 mod doctor;
+mod health;
 mod init;
 
 use std::io;
@@ -18,6 +19,11 @@ pub use doctor::{
     FleetPingEntry, check_executable_on_path, check_installation, check_linux_lingering,
     check_policy_exec_roles, check_self_in_fleet, check_ssh_on_path, check_worker_sandbox,
     extract_login_path, fleet_ping_checks, parse_linger_output,
+};
+pub use health::{
+    DiskCheckStatus, DiskLevel, DoctorDisk, DoctorNewestUpdate, SERVE_UNIT, ServeUnitStatus,
+    check_clock, check_disks, check_disks_with_status, check_seal, check_serve_unit,
+    check_update_store, classify_disk_level, parse_serve_show,
 };
 pub use init::{InitResult, render_node_toml, render_policy_toml};
 
@@ -38,7 +44,7 @@ pub fn register(registry: &mut Registry) {
     registry.add_fn(
         "meta.doctor",
         Effect::Read,
-        "Check that this node is healthy: its configuration directory can be read, its state directory exists and can be written to, every configuration file parses, how legion was installed, the executable directory and ssh are on PATH, Linux systemd lingering is enabled, the decode worker OS sandbox is active, non-owner roles that allow exec are flagged as a warning, this node's own name appears in fleet.toml when fleet.toml lists machines, and each machine in fleet.toml is checked (unless quick=true; unreachable machines and node name mismatches are reported as warnings while protocol or reply errors fail). Each check says what it found and, when something is wrong, what to do. Passing acknowledge=\"devices-rollback\" (owner role only) clears a recorded configuration rollback failure in the state directory and audits who acknowledged it; otherwise it writes nothing but a probe file in the state directory, which it removes.",
+        "Check that this node is healthy: its configuration and state directories, configuration files, storage free space, local signed update sets, clock synchronisation, browser access service, sealed-connection support, pending power actions, device registry integrity, installation, PATH, Linux systemd lingering, ssh, decode worker sandbox, picture previews, policy advisories, and fleet reachability. Pass `only=\"health\"` for local health checks only (never contacts another machine; run `legion meta.doctor only=health --on all` for a fleet-wide check-up in one call) or `only=\"setup\"` for setup notes only. Returns `now` (UTC RFC 3339), `legion` build and sequence summary, and checks with stable `id`, `group`, structured `data`, and known `fix` metadata. Passing `acknowledge=\"devices-rollback\"` (owner role only) clears a recorded configuration rollback failure in the state directory and audits who acknowledged it; otherwise it writes nothing but a probe file in the state directory, which it removes.",
         doctor,
     );
     init::register(registry);
@@ -139,10 +145,23 @@ async fn whoami(ctx: &Ctx, _args: NoArgs) -> Result<WhoAmI, ToolError> {
     })
 }
 
+/// Restricts `meta.doctor` to one group of checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DoctorOnly {
+    /// Run only local health checks; never contact another machine.
+    Health,
+    /// Run only local setup and environment notes; never contact another machine.
+    Setup,
+}
+
 /// Arguments of `meta.doctor`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DoctorArgs {
+    /// Run only one group of checks (`health` or `setup`). When omitted, every group runs.
+    #[serde(default)]
+    only: Option<DoctorOnly>,
     /// Skip checking whether remote machines in fleet.toml answer.
     #[serde(default)]
     quick: bool,
@@ -153,13 +172,31 @@ struct DoctorArgs {
     acknowledge: Option<String>,
 }
 
+/// Build and installation summary returned by `meta.doctor`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DoctorLegion {
+    /// Semantic version of Legion.
+    pub version: &'static str,
+    /// Source revision of Legion, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<&'static str>,
+    /// Compiled build sequence (`0` for a development build).
+    pub sequence: u64,
+    /// How this binary was installed (`deb`, `pacman`, or `standalone`).
+    pub install: String,
+}
+
 /// What `meta.doctor` returns.
 #[derive(Debug, Serialize)]
 pub struct Doctor {
-    /// Whether every check passed.
+    /// Whether every returned check passed.
     pub ok: bool,
     /// The node that was checked.
     pub node: String,
+    /// UTC RFC 3339 timestamp with milliseconds, read as the reply is built.
+    pub now: String,
+    /// Build and installation summary for this node.
+    pub legion: DoctorLegion,
     /// Recorded failure acknowledged during this call, when `acknowledge` was passed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acknowledged: Option<String>,
@@ -167,9 +204,44 @@ pub struct Doctor {
     pub checks: Vec<Check>,
 }
 
+/// Which group a `meta.doctor` check belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckGroup {
+    /// Runtime health check.
+    Health,
+    /// Local setup or environment note.
+    Setup,
+    /// Remote fleet check.
+    Fleet,
+}
+
+/// Known safe fix kind a client can offer for a `meta.doctor` finding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixKind {
+    /// Update Legion via `meta.update`.
+    Update,
+    /// Start `legion-serve.service` in the user scope via `svc.start`.
+    StartServe,
+}
+
+/// Known fix metadata attached to a `meta.doctor` check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct CheckFix {
+    /// Which known fix applies.
+    pub kind: FixKind,
+    /// Whether the calling principal's role may run the underlying tool here.
+    pub allowed: bool,
+}
+
 /// One thing `meta.doctor` looked at.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Check {
+    /// Stable, lowercase, dotted identifier for this check.
+    pub id: String,
+    /// Which group this check belongs to (`health`, `setup`, or `fleet`).
+    pub group: CheckGroup,
     /// What was checked.
     pub name: String,
     /// Whether it is as it should be.
@@ -182,6 +254,12 @@ pub struct Check {
     /// What to do about it, when something is wrong.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// Structured facts for callers to read; never secrets or file contents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    /// Known fix metadata, when a safe fix applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<CheckFix>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -229,54 +307,149 @@ async fn doctor(ctx: &Ctx, args: DoctorArgs) -> Result<Doctor, ToolError> {
         None
     };
 
-    let paths = ctx.paths();
-    let mut checks = vec![
-        directory_check("configuration directory", paths.config_dir(), Use::Read),
-        directory_check("state directory", paths.state_dir(), Use::Write),
-    ];
-    for document in ctx.documents() {
-        let file = paths.config_file(document.file());
-        let check = match document.check(ctx.config()) {
-            Ok(()) if file.exists() => Check {
-                name: document.file().to_owned(),
-                ok: true,
+    let include_health = matches!(args.only, None | Some(DoctorOnly::Health));
+    let include_setup = matches!(args.only, None | Some(DoctorOnly::Setup));
+    let include_fleet = args.only.is_none() && !args.quick;
+
+    let mut checks = Vec::new();
+
+    if include_health {
+        let paths = ctx.paths();
+        checks.push(directory_check(
+            "config.dir",
+            "configuration directory",
+            paths.config_dir(),
+            Use::Read,
+        ));
+        checks.push(directory_check(
+            "state.dir",
+            "state directory",
+            paths.state_dir(),
+            Use::Write,
+        ));
+        for document in ctx.documents() {
+            let file = paths.config_file(document.file());
+            let id = config_document_id(document.file());
+            let check = match document.check(ctx.config()) {
+                Ok(()) if file.exists() => Check {
+                    id,
+                    group: CheckGroup::Health,
+                    name: document.file().to_owned(),
+                    ok: true,
+                    warning: false,
+                    detail: format!("{} parses.", file.display()),
+                    hint: None,
+                    data: None,
+                    fix: None,
+                },
+                Ok(()) => Check {
+                    id,
+                    group: CheckGroup::Health,
+                    name: document.file().to_owned(),
+                    ok: true,
+                    warning: false,
+                    detail: format!("{} does not exist, so its defaults apply.", file.display()),
+                    hint: None,
+                    data: None,
+                    fix: None,
+                },
+                Err(error) => Check {
+                    id,
+                    group: CheckGroup::Health,
+                    name: document.file().to_owned(),
+                    ok: false,
+                    warning: false,
+                    detail: error.message,
+                    hint: error.hint,
+                    data: None,
+                    fix: None,
+                },
+            };
+            checks.push(check);
+        }
+        for source in ctx.source_checks() {
+            checks.push(Check {
+                id: source_check_id(&source.name),
+                group: CheckGroup::Health,
+                name: source.name,
+                ok: source.ok,
                 warning: false,
-                detail: format!("{} parses.", file.display()),
-                hint: None,
-            },
-            Ok(()) => Check {
-                name: document.file().to_owned(),
-                ok: true,
-                warning: false,
-                detail: format!("{} does not exist, so its defaults apply.", file.display()),
-                hint: None,
-            },
-            Err(error) => Check {
-                name: document.file().to_owned(),
-                ok: false,
-                warning: false,
-                detail: error.message,
-                hint: error.hint,
-            },
-        };
-        checks.push(check);
+                detail: source.detail,
+                hint: source.hint,
+                data: None,
+                fix: None,
+            });
+        }
     }
-    for source in ctx.source_checks() {
-        checks.push(Check {
-            name: source.name,
-            ok: source.ok,
-            warning: false,
-            detail: source.detail,
-            hint: source.hint,
-        });
+
+    let cached_linger = if include_setup {
+        doctor::append_setup_checks(ctx, &mut checks).await
+    } else {
+        None
+    };
+
+    if include_health {
+        doctor::append_health_extra_checks(ctx, &mut checks);
+        health::append_health_checks(ctx, cached_linger, &mut checks).await;
     }
-    doctor::append_extra_checks(ctx, args.quick, &mut checks).await;
+
+    if include_fleet {
+        doctor::append_fleet_checks(ctx, &mut checks).await;
+    }
+
+    let exe = legion_core::current_exe().ok();
+    let legion = DoctorLegion {
+        version: VERSION,
+        build: BUILD,
+        sequence: legion_update::compiled_sequence(),
+        install: crate::package::install_method(exe.as_deref()),
+    };
+
     Ok(Doctor {
         ok: checks.iter().all(|check| check.ok),
         node: ctx.node_name().to_owned(),
+        now: format_now_rfc3339_ms(jiff::Timestamp::now()),
+        legion,
         acknowledged,
         checks,
     })
+}
+
+fn format_now_rfc3339_ms(ts: jiff::Timestamp) -> String {
+    let millis = ts.subsec_nanosecond().unsigned_abs() / 1_000_000;
+    format!("{}.{:03}Z", ts.strftime("%Y-%m-%dT%H:%M:%S"), millis)
+}
+
+fn config_document_id(file: &str) -> String {
+    let stem = file.strip_suffix(".toml").unwrap_or(file);
+    format!("config.{}", sanitize_check_id_part(stem))
+}
+
+fn source_check_id(name: &str) -> String {
+    if name == "tools.d" {
+        return "config.tools".to_owned();
+    }
+    if let Some(rest) = name.strip_prefix("tools.d/") {
+        let stem = rest.strip_suffix(".toml").unwrap_or(rest);
+        return format!("config.tools.{}", sanitize_check_id_part(stem));
+    }
+    format!("config.{}", sanitize_check_id_part(name))
+}
+
+fn sanitize_check_id_part(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "unknown".to_owned()
+    } else {
+        out
+    }
 }
 
 /// What the node does with a directory, and so what its check asks of it.
@@ -291,14 +464,18 @@ enum Use {
 }
 
 /// Whether a directory is there and does what the node needs of it.
-fn directory_check(name: &str, dir: &Path, needed: Use) -> Check {
+fn directory_check(id: &str, name: &str, dir: &Path, needed: Use) -> Check {
     let required = needed == Use::Write;
     let check = |ok: bool, detail: String, hint: Option<&str>| Check {
+        id: id.to_owned(),
+        group: CheckGroup::Health,
         name: name.to_owned(),
         ok,
         warning: false,
         detail,
         hint: hint.map(str::to_owned),
+        data: None,
+        fix: None,
     };
     match std::fs::metadata(dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !required => check(
