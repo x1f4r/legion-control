@@ -182,12 +182,27 @@ or not). The answering node's reply is cut down to exactly the machines sent to 
 any other machine is dropped, and a machine it leaves out gets an error entry. The answers merge
 into the usual `{"results": {machine: {"ok"|"error": …}}}`, and a ratcheted machine that cannot be
 sealed gets its own error entry, which names that machine and puts the relay in `details.relay`.
-Whatever a relay hands back for another machine passes one gate (`Link::accept_relayed`) at the
-moment it reaches the caller, so a ratchet that engages while a request is in flight still counts:
-from then on the relay's answer, error, fan-out entry, event, tools listing, content window or
-upload confirmation for that machine is dropped with `unsupported` (`details.cause =
-"ratcheted_in_flight"`), and a content stream reads on from the same offset over the machine's own
-route. A node's answer for itself never passes through the gate.
+The ratchet governs what the app sends next, not what is already on the wire. Every unsealed relay
+frame (a call or tools request, a content stream's header and each window it asks for, a reopen,
+an upload's header and every byte of its body) is written through one gate, `RelayGate`, built only
+by `Link::relay_gate(via, reach)`. The gate takes the lock that sets the ratchet and, while holding
+it, either refuses or hands the frame's first bytes to the transport; once the first byte is
+accepted the frame is finished. It refuses when any machine the frame reaches other than the relay
+itself is ratcheted (for `on: "all"`, any ratcheted machine but the relay). The relay envelope
+builders return a frame whose only write path is the gate, so a new call site cannot write one
+ungated. A refusal (`unsupported`, `details.reason = "seal_required"`, `details.cause =
+"ratcheted"`, `details.sent = false`) means nothing was sent: single-machine routing restarts once
+from a fresh view of the ratchet, a fan-out re-plans its split and resends at most once per
+machine, and the caller never sees the refusal unless the machine's own route fails too. A request
+written before the ratchet engaged finishes on its relay and is reported as that relay's answer. A
+content stream moves to the machine's own route at its next window; a relayed window is capped at
+4 MiB when the opener sets no size, so that move comes soon. An upload's next write is refused, and
+the transfer layer reopens once to resume over the machine's own route from the offset the machine
+confirms. Until a request is written to a relay, any failure there (including a `denied` or
+`unsupported` the relay claims about the target before the tunnel opens) ends only that attempt: it
+is marked unsent, the relay goes in `details.relay`, and routing tries the next route. A final
+`seal_required` names the target and maps its `details.cause` to `relay_too_old`,
+`target_too_old` or `unsupported`, never a string the relay sent.
 
 Hashes are BLAKE3, written `blake3:<hex>`.
 
