@@ -9496,8 +9496,9 @@ mod tests {
     }
 
     /// The content reopen router weighs its errors the way the other routers do: the ratchet is
-    /// read live, the target's own refusal outranks a later relay's `unreachable`, and a
-    /// `seal_required` carries the direct route's error, never a relay's.
+    /// read live, the target's own refusal outranks a later relay's `unreachable`, the direct
+    /// route's failure outranks a relay's, and a `seal_required` carries the direct route's error,
+    /// never a relay's.
     #[cfg(feature = "ssh")]
     #[tokio::test]
     async fn the_content_reopen_router_weighs_errors_like_the_other_routers() {
@@ -9545,6 +9546,12 @@ mod tests {
             None,
             "{err:?}"
         );
+
+        // Before the ratchet, the direct route's failure is the answer, as with a call, never a
+        // relay's that came after it.
+        let err = reopen_through(false, false, denied.clone(), unreachable.clone()).await;
+        assert_eq!(err.message, "No direct route.", "{err:?}");
+        assert_eq!(err.details.as_ref().unwrap().get("relay"), None, "{err:?}");
 
         // The ratchet engages while the reopen runs: a relay's refusal then leaves no route, and
         // the answer is `seal_required`, not a relay's own failure.
