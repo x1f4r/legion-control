@@ -537,8 +537,8 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
                 (prog) => html`
                   <button type="button" class="row" key=${programKey(prog)} onClick=${() => onOpen(prog)}>
                     <span class="body">
-                      <span class="title">
-                        ${prog.name}
+                      <span class="title proc-title">
+                        <span class="proc-name">${prog.name}</span>
                         ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
                       </span>
                       <span class="sub">${programFigure(prog, sort)}</span>
@@ -652,8 +652,8 @@ function ProgramRow({ prog, cols, canSwipeStop, leaving, onOpen }) {
       onClick=${() => onOpen(prog, 'detail')}
     >
       <span class="body">
-        <span class="title">
-          ${prog.name}
+        <span class="title proc-title">
+          <span class="proc-name">${prog.name}</span>
           ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
         </span>
         <span class="sub ov-prog-sub">${prog.primaryText}</span>

@@ -1517,6 +1517,24 @@ button.row:active {
   font-size: var(--text-sub);
 }
 
+/* A program's name gives way before its "× 12", which always stays readable. */
+.row .title.proc-title {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.proc-title .proc-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proc-title .proc-count {
+  flex: none;
+}
+
 .wake-elapsed {
   font-variant-numeric: tabular-nums;
   font-size: 16px;

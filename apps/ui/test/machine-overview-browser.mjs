@@ -626,6 +626,44 @@ browserTest(
         await ctx.close();
       }
 
+      // ── 10. A long program name gives way to its count ──────────────────────────────────────
+      for (const viewport of [DESKTOP, PHONE]) {
+        tracker.setStep(`long program name @ ${viewport.width}`);
+        const { ctx, page } = await openPage(browser, tracker, errors, { viewport });
+        await page.goto(`${server.url}/?mock=longnames#/machines/studio-rendering-workstation-north-01`, {
+          waitUntil: 'domcontentloaded',
+        });
+        const row = page.locator('button.ov-prog', { hasText: 'cycles-render-worker' });
+        await tracker.waitForLocator(row, 'long program row');
+        const fit = await row.evaluate((el) => {
+          const name = el.querySelector('.proc-name');
+          const count = el.querySelector('.proc-count');
+          const title = el.querySelector('.proc-title').getBoundingClientRect();
+          const box = count.getBoundingClientRect();
+          return {
+            cut: name.scrollWidth > name.clientWidth,
+            countText: count.textContent,
+            countWidth: box.width,
+            countInside: box.left >= title.left - 0.5 && box.right <= title.right + 0.5,
+          };
+        });
+        assert.ok(fit.cut, `the long name is cut short: ${JSON.stringify(fit)}`);
+        assert.equal(fit.countText, '× 12');
+        assert.ok(fit.countWidth > 10 && fit.countInside, `the count stays whole and visible: ${JSON.stringify(fit)}`);
+
+        await row.click();
+        const heading = page.locator('.sheet h2');
+        await heading.waitFor();
+        const wraps = await heading.evaluate((el) => ({
+          overflow: el.scrollWidth - el.clientWidth,
+          right: el.getBoundingClientRect().right,
+          sheetRight: el.closest('.sheet').getBoundingClientRect().right,
+        }));
+        assert.ok(wraps.overflow <= 1 && wraps.right <= wraps.sheetRight + 0.5, `the sheet title wraps: ${JSON.stringify(wraps)}`);
+        await shot(page, `long-program-${viewport.width}`);
+        await ctx.close();
+      }
+
       assert.deepEqual(errors.console, [], `Console errors: ${errors.console.join('\n')}`);
       assert.deepEqual(errors.page, [], `Page errors: ${errors.page.join('\n')}`);
     } finally {

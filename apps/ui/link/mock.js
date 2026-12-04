@@ -24,7 +24,7 @@ import {
 //   nosync    - hides sync.* tools so the Kept in sync section is omitted
 //   large     - adds a 5 000-entry folder (/home/me/Archive5000) for paging tests
 //   transfers - seeds live running machine & device transfers for Activity preview
-//   longnames - adds a machine and folder with very long names for truncation/alignment tests
+//   longnames - adds a machine, folder and grouped program with very long names for truncation/alignment tests
 //   longlist  - adds enough machines and Home items so both split panes scroll independently
 //   mac       - studio answers as an Apple-silicon Mac: shared graphics memory, fans not reported
 //   perrole   - owner on pi, observer on tower (roles differ per machine)
@@ -1189,7 +1189,18 @@ export function createMockLink(mode = '') {
         disks: [{ mount: '/', fs: 'btrfs', total: 4e12, available: 1.8e12 }],
         gpus: [],
       },
-      procs: [],
+      procs: [
+        {
+          name: 'cycles-render-worker-for-the-north-studio-scene',
+          user: 'me',
+          count: 12,
+          cpu_pct: 960.0,
+          memory: 9.6e9,
+          cmd: 'cycles-render-worker-for-the-north-studio-scene --tile 64 --samples 512',
+          members: Array.from({ length: 12 }, (_, i) => ({ pid: 7100 + i, start_time: isoAgo(1800) })),
+          more: 0,
+        },
+      ],
       jobs: [],
       services: [],
       projects: [],
