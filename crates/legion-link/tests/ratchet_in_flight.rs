@@ -292,6 +292,19 @@ async fn a_one_machine_list_takes_the_machines_own_route_when_some_machine_is_ra
     link.close().await;
 }
 
+#[tokio::test]
+async fn a_one_machine_list_takes_the_machines_own_route_when_nothing_is_ratcheted() {
+    for on in [json!(["pi"]), json!(["pi", "pi"])] {
+        let (link, counts) = link_with_relay(RatchetPi::WhileRelayAnswers, false);
+        let outcome = call_on(&link, on.clone()).await;
+        assert_nothing_forged(&outcome);
+        assert_dropped_in_flight(&outcome.unwrap_err());
+        // `pi` was tried directly first, as `on: "pi"` would be, before any machine ratcheted.
+        assert_eq!(counts.direct_attempts.load(Ordering::SeqCst), 1, "{on}");
+        link.close().await;
+    }
+}
+
 fn is_dropped_in_flight(answer: &Value, machine: &str) -> bool {
     answer["results"][machine]["error"]["details"]["cause"] == json!("ratcheted_in_flight")
         && answer["results"][machine].get("ok").is_none()

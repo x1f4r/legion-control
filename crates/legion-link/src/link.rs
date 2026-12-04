@@ -2308,8 +2308,10 @@ impl Link {
     /// calls (`fleet.list`, `fleet.ping`, `meta.whoami`, `meta.version`). Returns the name of the
     /// answering node and the tool's JSON result.
     ///
-    /// A single machine in `on` is called through its own route, as [`Link::call_machine`] does,
-    /// so a ratcheted machine is only ever answered for by its sealed session.
+    /// A single machine in `on`, alone or as a list naming only it (however often), is called
+    /// through its own route, as [`Link::call_machine`] does, ratcheted or not: direct first, so a
+    /// ratcheted machine is only ever answered for by its sealed session, and a machine whose
+    /// ratchet engages while the call is in flight is kept off the unsealed relay.
     ///
     /// Once any machine's sealed ratchet is engaged, a fleet-wide query no longer lets the
     /// answering node fan out to every machine: ratcheted machines are called one by one over
@@ -2334,12 +2336,19 @@ impl Link {
         let target = parse_optional_target(on)?;
         let (cancel, _active_guard) = self.register_call_id(call_id)?;
 
-        if let Some(Target::One(machine)) = &target {
+        // A node answers a list naming one machine with that machine's own result, as it answers
+        // `on: "<machine>"`, so both take the machine's own route.
+        let sole = match &target {
+            Some(Target::One(machine)) => Some(machine.as_str()),
+            Some(Target::Many(names)) => sole_name(names),
+            Some(Target::All) | None => None,
+        };
+        if let Some(machine) = sole {
             let routed = self
                 .call_machine_routed(machine, tool, args, cancel, &mut events)
                 .await?;
             let answering = match routed.route {
-                Route::Direct => machine.clone(),
+                Route::Direct => machine.to_owned(),
                 Route::Relay { via } => via,
             };
             return Ok((answering, routed.value));
@@ -2362,15 +2371,9 @@ impl Link {
         // Nothing was ratcheted when the call left, but a machine can ratchet while it is in
         // flight, and from then on the answering node may not answer for it.
         let value = match &target {
-            // A node answers a list that names one machine with that machine's own result.
-            Some(Target::Many(names)) => match sole_name(names) {
-                Some(machine) if self.is_node_sealed(machine) => {
-                    return Err(ratcheted_in_flight_error(machine, &node));
-                }
-                Some(_) => value,
-                None => self.drop_answers_ratcheted_in_flight(&node, value),
-            },
-            Some(Target::All) => self.drop_answers_ratcheted_in_flight(&node, value),
+            Some(Target::Many(_) | Target::All) => {
+                self.drop_answers_ratcheted_in_flight(&node, value)
+            }
             Some(Target::One(_)) | None => value,
         };
         Ok((node, value))
@@ -2524,7 +2527,6 @@ impl Link {
                 (machines, Some(via))
             }
         };
-        let single = matches!(target, Target::Many(_)) && machines.len() == 1;
         let (sealed, rest) = machines
             .into_iter()
             .partition(|name| self.is_node_sealed(name));
@@ -2532,7 +2534,6 @@ impl Link {
             sealed,
             rest,
             rest_via,
-            single,
         })
     }
 
@@ -2617,22 +2618,6 @@ impl Link {
             .map(str::to_owned)
             .or_else(|| self.ordered_candidates(None).into_iter().next())
             .unwrap_or_default();
-
-        // A one-machine list is answered with that machine's own result, as `on: "<machine>"` is,
-        // so it takes the machine's own route too, ratcheted or not: that route keeps a machine
-        // whose ratchet engages while the call is in flight off the unsealed relay.
-        if split.single
-            && let Some(machine) = split.sealed.iter().chain(&split.rest).next()
-        {
-            let routed = self
-                .call_machine_routed(machine, tool, args, cancel, events)
-                .await?;
-            let answering = match routed.route {
-                Route::Direct => machine.clone(),
-                Route::Relay { via } => via,
-            };
-            return Ok((answering, routed.value));
-        }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
         let mut sealed_calls = JoinSet::new();
@@ -7037,8 +7022,6 @@ struct SealSplit {
     rest: Vec<String>,
     /// For `on: "all"`, the node that listed the machines; only it may carry the rest.
     rest_via: Option<String>,
-    /// The caller named exactly one machine, so its answer is returned bare, not as a fan-out.
-    single: bool,
 }
 
 /// Cuts `node`'s fan-out answer down to exactly the machines in `sent`.
