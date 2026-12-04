@@ -525,7 +525,8 @@ browserTest(
         await th.waitFor();
         await resetCalls(page);
         await th.click();
-        assert.equal(await th.getAttribute('aria-sort'), 'descending');
+        assert.equal(await th.getAttribute('aria-pressed'), 'true');
+        assert.equal(await th.getAttribute('aria-label'), 'Sort by Memory');
         await page.waitForFunction(() =>
           (window.__LEGION_MOCK_CALLS__ || []).some((c) => c.tool === 'sys.procs' && c.args?.sort === 'memory'),
         );
@@ -615,7 +616,7 @@ browserTest(
         });
         await tracker.waitForLocator(page.locator('.ov-th[data-col="cpu"]'), 'tower again');
         assert.equal(
-          await page.locator('.ov-th[aria-sort="descending"]').getAttribute('data-col'),
+          await page.locator('.ov-th[aria-pressed="true"]').getAttribute('data-col'),
           'cpu',
           'the sort starts over for each machine',
         );

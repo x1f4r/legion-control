@@ -58,7 +58,7 @@ const SORTS = [
 const TABLE_COLUMNS = [
   { id: 'cpu', label: 'Processor' },
   { id: 'memory', label: 'Memory' },
-  { id: 'gpu_memory', label: 'Graphics mem' },
+  { id: 'gpu_memory', label: 'Graphics mem', name: 'Graphics memory' },
 ];
 
 function targetFor(machineName, nodeName) {
@@ -1217,7 +1217,8 @@ export function OverviewTab({
                               key=${c.id}
                               class="ov-th"
                               data-col=${c.id}
-                              aria-sort=${tableSort === c.id ? 'descending' : 'none'}
+                              aria-pressed=${tableSort === c.id ? 'true' : 'false'}
+                              aria-label=${`Sort by ${c.name || c.label}`}
                               onClick=${() => setTableSort(c.id)}
                             >
                               ${c.label}

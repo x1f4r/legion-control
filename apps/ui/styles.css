@@ -23,6 +23,8 @@
   --accent: #b6f24a;
   --accent-ink: #11160a;
   --warn: #f2b84a;
+  /* Amber for text, which needs 4.5:1; the light theme darkens it. */
+  --warn-ink: #f2b84a;
   --bad: #ff6b5e;
   /* Accent swatch colours in dark theme (paired below for light theme). */
   --sw-green: #b6f24a;
@@ -96,6 +98,7 @@
   --accent: #3b7a00;
   --accent-ink: #ffffff;
   --warn: #a86a00;
+  --warn-ink: #8f5a00;
   --bad: #c8281b;
   --sw-green: #3b7a00;
   --sw-blue: #0b66a8;
@@ -151,6 +154,7 @@
     --accent: #3b7a00;
     --accent-ink: #ffffff;
     --warn: #a86a00;
+    --warn-ink: #8f5a00;
     --bad: #c8281b;
     --sw-green: #3b7a00;
     --sw-blue: #0b66a8;
@@ -4657,7 +4661,7 @@ button.row:active {
 }
 
 .ov-line.warn .ov-value {
-  color: var(--warn);
+  color: var(--warn-ink);
 }
 
 .ov-tech {
@@ -4778,6 +4782,11 @@ button.row:active {
   transition-duration: 0ms;
 }
 
+/* The row sits flush inside a clipped list, so its ring goes inside. */
+.ov-more:focus-visible {
+  outline-offset: -2px;
+}
+
 /* What the machine cannot say, named once under the rows. */
 .ov-unreported {
   display: flex;
@@ -4828,7 +4837,7 @@ button.row:active {
   border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--line));
   border-radius: var(--radius);
   background: color-mix(in srgb, var(--warn) 9%, var(--surface));
-  color: var(--warn);
+  color: var(--warn-ink);
   font: inherit;
   font-weight: 550;
   text-align: left;
@@ -5009,7 +5018,7 @@ button.row:active {
     padding: 6px 0;
     border: 0;
     background: none;
-    color: var(--faint);
+    color: var(--dim);
     font: 500 12px/16px var(--sans);
     white-space: nowrap;
     cursor: pointer;
@@ -5017,7 +5026,7 @@ button.row:active {
     transition: transform 120ms ease, color 120ms ease;
   }
 
-  .ov-th[aria-sort="descending"] {
+  .ov-th[aria-pressed="true"] {
     color: var(--text);
   }
 
