@@ -6,6 +6,7 @@ import {
   applyPathRemoved,
   buildFindItHref,
   createMachineMatcher,
+  isFileNotFoundError,
   pathMatchesTarget,
   rewriteMatchedPath,
 } from '../path-change.js';
@@ -234,4 +235,15 @@ test('buildFindItHref builds the existing search route with machine, parent, and
   const parsedCustom = parseRoute(customRoot);
   assert.equal(parsedCustom.path, '/home/me');
   assert.equal(parsedCustom.query.q, 'plan.md');
+});
+
+test('isFileNotFoundError distinguishes missing files from unknown or unpaired machines', () => {
+  assert.equal(isFileNotFoundError({ code: 'not_found', message: 'No such file or directory' }), true);
+  assert.equal(isFileNotFoundError({ code: 'not_found', details: { reason: 'unknown_machine' } }), false);
+  assert.equal(
+    isFileNotFoundError({ code: 'not_found', message: 'Machine tower is not paired on this device.' }),
+    false,
+  );
+  assert.equal(isFileNotFoundError({ code: 'denied', message: 'Permission denied' }), false);
+  assert.equal(isFileNotFoundError({ code: 'unreachable', message: 'Offline' }), false);
 });

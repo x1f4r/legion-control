@@ -2165,13 +2165,13 @@ browserTest(
         'corrupt video must mint initial address plus at most one fresh recovery address (never loop)',
       );
 
-      // ── Part C2: Deleted/unreachable file -> honest "Couldn't reach this file" + Try again ───
+      // ── Part C2: Deleted file -> honest "No longer at this path" card (never codec or unreachable) ─
       const vanishedPath = path.join(mediaDir, 'vanished.webm');
       fs.writeFileSync(vanishedPath, paddedWebm);
       const vanishedHash = `${server.url}/${viewerHashFor('vanished.webm')}`;
       await openPlayAndPause(vanishedHash, 'Part C2 (vanished.webm)', { audit: false });
 
-      // Remove the file and restart the door so both the old ticket and fresh mint fail.
+      // Remove the file and restart the door so both the old ticket and fresh mint fail with not_found.
       tracker.setStep('Part C2: delete vanished.webm and restart door');
       fs.unlinkSync(vanishedPath);
       await server.stop();
@@ -2185,26 +2185,33 @@ browserTest(
         el.play().catch(() => {});
       });
       await tracker.waitForLocator(
-        page.locator('.viewer .said', { hasText: "Couldn't reach this file" }),
-        'Part C2 unreachable error message',
+        page.locator('.viewer .said', { hasText: 'No longer at this path' }),
+        'Part C2 not_found error message',
         { timeout: 20_000 },
       );
       assert.equal(
         await page.locator('.viewer .said', { hasText: "can't play this kind of video" }).count(),
         0,
-        'unreachable/missing file must not blame video codec',
+        'missing file must not blame video codec',
       );
-      await page.locator('.viewer').getByRole('button', { name: 'Try again' }).waitFor();
+      assert.equal(
+        await page.locator('.viewer .said', { hasText: "Couldn't reach this file" }).count(),
+        0,
+        'missing file must not claim unreachable',
+      );
+      await page.locator('.viewer .said .btn.primary', { hasText: 'Find it' }).waitFor();
+      await page.locator('.viewer .said .btn', { hasText: 'Open folder' }).waitFor();
+      await page.locator('.viewer .said .btn', { hasText: 'Back' }).waitFor();
       assert.equal(
         contentPosts.length - postsBeforeVanished,
         1,
-        'unreachable file recovery must attempt at most one fresh address',
+        'missing file recovery must attempt at most one fresh address',
       );
 
-      // Restore file on disk and click Try again -> video loads cleanly.
-      tracker.setStep('Part C2: restore vanished.webm and click Try again');
+      // Restore file on disk and reload -> video loads cleanly.
+      tracker.setStep('Part C2: restore vanished.webm and reload');
       fs.writeFileSync(vanishedPath, paddedWebm);
-      await page.locator('.viewer').getByRole('button', { name: 'Try again' }).click();
+      await page.reload({ waitUntil: 'domcontentloaded' });
       await tracker.waitForLocator(page.locator('.viewer video.viewer-video[src]'), 'restored vanished.webm video[src]');
       await tracker.waitForFn(
         page,

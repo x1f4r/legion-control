@@ -43,7 +43,7 @@ import {
   removePathFromRecents,
   writeFolderViewMode,
 } from '../lib/files-store.js';
-import { applyPathChange, applyPathRemoved, buildFindItHref } from '../lib/path-change.js';
+import { applyPathChange, applyPathRemoved, buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { createCoalescedRefetch, STALE_AFTER_MS } from '../lib/folder-changes.js';
 import { formatBytes, formatElapsed, formatRelativeTime, primaryDisk } from '../lib/format.js';
@@ -2735,7 +2735,7 @@ export function FolderBrowser({
   // When a folder route returns not_found on a reachable machine, walk up up to 6 ancestors
   // with fs.stat to offer the nearest existing parent folder.
   useEffect(() => {
-    if (error?.code !== 'not_found' || !reachable || !machine) {
+    if (!isFileNotFoundError(error) || !reachable || !machine) {
       setNearestParent(null);
       return undefined;
     }
@@ -3199,7 +3199,7 @@ export function FolderBrowser({
                 : null}
             </div>
           `
-        : error?.code === 'not_found'
+        : isFileNotFoundError(error)
           ? (() => {
               const targetPath = resolvedPath || path || '~';
               const folderName = baseFileName(targetPath) || formatPathForDisplay(targetPath, { technical });
@@ -3247,7 +3247,7 @@ export function FolderBrowser({
             ? html`<${Notice} error=${error} technical=${technical} deviceNoun=${deviceNoun} />`
             : null}
 
-      ${error?.code === 'denied' || error?.code === 'not_found'
+      ${error?.code === 'denied' || isFileNotFoundError(error)
         ? null
         : loading && rawEntries.length === 0
           ? html`<div class="empty">Loading folder…</div>`
@@ -4696,8 +4696,8 @@ export function FilesView({
               return next;
             });
           } catch (err) {
-            // Only not_found means missing; denied/unreachable must never mark a row missing.
-            if (err?.code === 'not_found') {
+            // Only file not_found means missing; denied/unreachable/unpaired must never mark a row missing.
+            if (isFileNotFoundError(err)) {
               recentStatCacheRef.current.set(key, { missing: true, at: Date.now() });
               setMissingRecents((prev) => {
                 if (prev.has(key)) return prev;

@@ -20,7 +20,7 @@ import {
   plainCategoryLabel,
   viewerModeFromName,
 } from '../lib/files.js';
-import { buildFindItHref } from '../lib/path-change.js';
+import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { readTextWrapPreference, writeTextWrapPreference } from '../lib/files-store.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
@@ -277,7 +277,7 @@ export function FilesViewer({
           loading: false,
           error: null,
         };
-  const isViewerNotFound = mediaError?.code === 'not_found' || activeText.error?.code === 'not_found';
+  const isViewerNotFound = isFileNotFoundError(mediaError) || isFileNotFoundError(activeText.error);
 
   useEffect(() => {
     if (!isViewerNotFound || !machine || !path) return undefined;
@@ -2434,7 +2434,7 @@ export function FilesViewer({
         { showRetry: true, hint: techHint },
       );
     }
-    if (err.code === 'not_found') {
+    if (isFileNotFoundError(err)) {
       return renderNotFoundCard();
     }
     if (err.code === 'too_large') {
@@ -2597,7 +2597,7 @@ export function FilesViewer({
 
     if (category === 'text' || isExtensionlessProbe) {
       if (activeText.error) {
-        if (activeText.error.code === 'not_found') {
+        if (isFileNotFoundError(activeText.error)) {
           return renderNotFoundCard();
         }
         return html`<div class="said"><${Notice} error=${activeText.error} technical=${technical} deviceNoun=${deviceNoun} /></div>`;

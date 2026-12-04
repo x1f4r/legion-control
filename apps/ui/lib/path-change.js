@@ -342,3 +342,17 @@ export function applyPathRemoved(
     closedViewer,
   };
 }
+
+/**
+ * Returns true only when `err` reports a missing file or folder, not an unknown or
+ * unpaired machine route (which also uses `code: "not_found"` in older protocol paths).
+ */
+export function isFileNotFoundError(err) {
+  if (!err || err.code !== 'not_found') return false;
+  if (err.details?.reason === 'unknown_machine') return false;
+  const msg = typeof err.message === 'string' ? err.message : '';
+  if (/^Machine .+ is not paired\b/i.test(msg) || /\bunknown machine\b/i.test(msg)) {
+    return false;
+  }
+  return true;
+}
