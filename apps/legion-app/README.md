@@ -24,7 +24,9 @@ an internal `Backend` trait.
   native `WindowEvent::Resumed` (`tauri://resumed`, plus `tauri://suspended` -> `tauri://focus` on
   iOS inactive returns) triggers loopback listener probing in Rust and session invalidation +
   refresh in the interface even when the web view never saw `visibilityState === 'hidden'`, with
-  DOM `visibilitychange` kept as a second trigger.
+  DOM `visibilitychange` kept as a second trigger. Rust also sets every pooled session aside at
+  that moment, before the interface can ask for anything, so no request after a resume rides a
+  connection opened before the suspend; reads already running finish on theirs.
 - **State safety, revocation, and unpairing:** If `legion-app.json` is damaged or written by a
   newer schema version, the app enters repair mode, refuses writes, and offers an explicit repair
   action that moves the file aside to `legion-app.json.damaged-<timestamp>` without deleting it. If

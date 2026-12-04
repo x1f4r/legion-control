@@ -332,6 +332,15 @@ reader. On SSH connections:
 - **Misbehaving-remote bounds**: active remote reads enforce a 30-second per-window progress
   timeout (armed only while waiting on a live channel, never while parked) and a cap of 32
   consecutive `{"busy": true}` lines.
+- **Suspend and resume**: a phone app is frozen in the background while the clock runs on, so a
+  `get` waiting for its reply at that moment finds its deadline long past when the app comes back,
+  possibly with the reply already in the socket. A deadline that fires 2 seconds or more after it
+  was due therefore grants the `get` another 2 seconds; if it still has no answer, the link sets
+  its sessions aside and asks once more on a fresh connection, which is safe because a `get`
+  changes nothing. A deadline reached while the app ran fails as before, without a retry.
+  `Link::note_resumed`, which the app calls as it returns from the background, sets pooled
+  sessions aside without any I/O, so later requests open fresh connections and the idle reaper
+  closes the old ones once their running reads finish; nothing runs while the app is suspended.
 
 It follows the routing rules calls follow: it names its machine and never goes somewhere else.
 
