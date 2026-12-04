@@ -107,7 +107,7 @@ meters, no dashes. The one exception is the wide program table, where "--" keeps
    1 more". Tapping it scrolls to the row and pulses it once.
 3. **Now.** Traces for what moves, bars for how full:
    - Processor: "34% · 64 °C" and a two-minute trace.
-   - Memory: "10 of 64 GB" and a bar; "500 MB left" when under 5 percent is available.
+   - Memory: "10 of 64 GB" and a bar; "0.5 GB left" when under 5 percent is available.
    - Graphics: one block per card that reports any figure, labelled "Graphics", or by the card's
      name when there are two or more. "12% · 41 °C" with a trace, then "Graphics memory" with
      "0.5 of 16 GB" and a bar, or "0.8 GB · shared" without a bar for a card that uses system

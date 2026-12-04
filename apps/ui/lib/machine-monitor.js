@@ -53,9 +53,8 @@ export const TRACE_MACHINES = 3;
 
 // ── Thresholds ────────────────────────────────────────────────────────────────────────────────
 
-/** Almost full: under 5% free, or under 2 GiB free while under 20% free (a small system disk). */
-/** Shared graphics memory in use: "0.8 GB" from a tenth of a gigabyte up, so it reads like the bars. */
-export function formatSharedBytes(bytes) {
+/** "0.8 GB" from a tenth of a gigabyte up, so a short memory figure reads like the bars beside it. */
+export function formatBytesInGb(bytes) {
   if (Number.isFinite(bytes) && bytes >= 0.1e9 && bytes < 1e9) return `${Math.round(bytes / 1e8) / 10} GB`;
   return formatBytes(bytes);
 }
@@ -79,6 +78,7 @@ export function formatUsedOfTotal(used, total) {
   return `${fmt(u)} of ${fmt(total / scale)} ${units[unit]}`;
 }
 
+/** Almost full: under 5% free, or under 2 GiB free while under 20% free (a small system disk). */
 export function isStorageAlmostFull(disk) {
   if (!disk || !Number.isFinite(disk.total) || disk.total <= 0) return false;
   if (!Number.isFinite(disk.available)) return false;
@@ -329,7 +329,7 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
     const used = Math.max(0, mem.used);
     const pct = clampPct((used / mem.total) * 100);
     const short = isMemoryShort(mem);
-    const value = short ? `${formatBytes(mem.available)} left` : formatUsedOfTotal(used, mem.total);
+    const value = short ? `${formatBytesInGb(mem.available)} left` : formatUsedOfTotal(used, mem.total);
     const tech =
       technical && Number.isFinite(mem.swap_used) && mem.swap_used > 0
         ? Number.isFinite(mem.swap_total) && mem.swap_total > 0
@@ -405,11 +405,11 @@ export function buildOverviewRows(sysInfo, { technical = false } = {}) {
           id: `${key}:memory`,
           label: memLabel,
           techLabel: technical ? 'vram' : null,
-          value: `${formatSharedBytes(used)} · shared`,
+          value: `${formatBytesInGb(used)} · shared`,
           kind: 'plain',
           amber: false,
           tech: null,
-          aria: `${memLabel}, ${formatSharedBytes(used)} in use, shared with the system`,
+          aria: `${memLabel}, ${formatBytesInGb(used)} in use, shared with the system`,
           strip: null,
         });
       } else {

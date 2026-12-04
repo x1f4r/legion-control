@@ -222,7 +222,7 @@ test('a laptop adds battery, and short memory reads as what is left', () => {
   };
   assert.equal(line(laptop, 'battery').value, '82% · 3 h 10 min left');
   assert.equal(line(laptop, 'battery').amber, false);
-  assert.equal(line(laptop, 'memory').value, '500 MB left');
+  assert.equal(line(laptop, 'memory').value, '0.5 GB left');
   assert.equal(line(laptop, 'memory').amber, true);
   assert.deepEqual(
     lines(laptop)
