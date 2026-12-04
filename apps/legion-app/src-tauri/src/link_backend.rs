@@ -691,7 +691,7 @@ impl BackendState {
             .map(|n| n.node.clone())
             .collect();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if self.local_program.is_some() && !live.iter().any(|n| n == LOCAL_NODE_ID) {
+        if self.local_pipe_live() && !live.iter().any(|n| n == LOCAL_NODE_ID) {
             live.push(LOCAL_NODE_ID.to_owned());
         }
         self.pairing_epochs
