@@ -1322,12 +1322,50 @@ browserTest(
       await page.goto(`${server.url}/?mock#/activity`, { waitUntil: 'domcontentloaded' });
       const doneRow = '.swipe-row:has-text("Tickets.pdf")';
       await page.locator(doneRow).waitFor();
+      const showCalls = () => page.evaluate(() => window.__LEGION_MOCK_SHOW_IN_FOLDER_CALLS__ || []);
+      // A visible button at the end of the row, not only the swipe.
+      const inlineReveal = page.locator(doneRow).getByRole('button', { name: 'Show in folder', exact: true });
+      await inlineReveal.waitFor();
+      assert.equal(await inlineReveal.locator('use').getAttribute('href'), '#i-files');
+      const geometry = await inlineReveal.evaluate((btn) => {
+        const box = btn.getBoundingClientRect();
+        const glyph = btn.querySelector('svg').getBoundingClientRect();
+        const row = btn.closest('.swipe-row').getBoundingClientRect();
+        return {
+          dx: glyph.left + glyph.width / 2 - (box.left + box.width / 2),
+          dy: glyph.top + glyph.height / 2 - (box.top + box.height / 2),
+          rowDy: box.top + box.height / 2 - (row.top + row.height / 2),
+          glyphRightInset: row.right - glyph.right,
+          restColor: getComputedStyle(btn).color,
+        };
+      });
+      assert.ok(Math.abs(geometry.dx) <= 0.5 && Math.abs(geometry.dy) <= 0.5, `glyph centred: ${JSON.stringify(geometry)}`);
+      assert.ok(Math.abs(geometry.rowDy) <= 0.5, `button centred on the row: ${JSON.stringify(geometry)}`);
+      assert.ok(Math.abs(geometry.glyphRightInset - 14) <= 0.5, `glyph on the row's content edge: ${JSON.stringify(geometry)}`);
+      await page.locator(doneRow).hover();
+      await page.waitForTimeout(200);
+      assert.notEqual(
+        await inlineReveal.evaluate((btn) => getComputedStyle(btn).color),
+        geometry.restColor,
+        'quiet at rest, clearer when the row is hovered',
+      );
+      await inlineReveal.click();
+      assert.deepEqual(await showCalls(), [{ id: 'dt-done-1' }]);
+      assert.ok(page.url().endsWith('#/activity'), 'the button does not open the download');
+      await page.mouse.move(0, 0);
+      // Tab from the row itself reaches the button next.
+      await page.locator(doneRow).locator('button.row').focus();
+      await page.keyboard.press('Tab');
+      assert.ok(
+        await inlineReveal.evaluate((btn) => btn === document.activeElement && btn.matches(':focus-visible')),
+        'keyboard focus lands on the button and is visible',
+      );
+      await page.keyboard.press('Enter');
+      assert.deepEqual(await showCalls(), [{ id: 'dt-done-1' }, { id: 'dt-done-1' }]);
+      // The swipe stays as a shortcut.
       await dispatchSwipe(page, doneRow, { startX: 600, startY: 10, endX: 400, endY: 12 });
       await page.locator(`${doneRow} .swipe-action`, { hasText: 'Show in folder' }).click();
-      assert.deepEqual(
-        await page.evaluate(() => window.__LEGION_MOCK_SHOW_IN_FOLDER_CALLS__ || []),
-        [{ id: 'dt-done-1' }],
-      );
+      assert.equal((await showCalls()).length, 3);
 
       await ctx.close();
       assert.deepEqual(pageErrors, [], `Uncaught page errors (local open): ${pageErrors.join('\n')}`);

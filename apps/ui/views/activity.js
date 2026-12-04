@@ -2,6 +2,7 @@
 // download/upload queue rows with progress, pause/resume/cancel, and tap-to-open finished downloads.
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { Icon } from '../icons.js';
 import { Notice, ProgressBar, SwipeRow } from './common.js';
 import { FileName, FileNameList } from './file-name.js';
 import { SplitView } from './split-view.js';
@@ -397,19 +398,22 @@ export function ActivityRow({
 export function DeviceTransferRow({ onShowInFolder = null, ...props }) {
   const { transfer } = props;
   const row = html`<${DeviceTransferRowContent} ...${props} />`;
-  // A finished download can be shown in its folder (desktop app): one row action, the same
-  // swipe the other rows use.
+  // A finished download can be shown in its folder (desktop app): a button at the end of the
+  // row, with the same swipe the other rows use as a shortcut.
   if (
     transfer.state === 'done' &&
     transfer.direction === 'download' &&
     transfer.canShowInFolder &&
     onShowInFolder
   ) {
+    const label = revealLabel();
+    const reveal = () => onShowInFolder(transfer);
     return html`
-      <${SwipeRow}
-        actions=${[{ label: revealLabel(), tone: 'neutral', onAction: () => onShowInFolder(transfer) }]}
-      >
+      <${SwipeRow} actions=${[{ label, tone: 'neutral', onAction: reveal }]}>
         ${row}
+        <button type="button" class="btn icon transfer-reveal" aria-label=${label} title=${label} onClick=${reveal}>
+          <${Icon} name="files" />
+        </button>
       <//>
     `;
   }

@@ -1295,6 +1295,41 @@ button.row:active {
   border-top: 0;
 }
 
+/* Show in folder at the end of a finished download's row: the glyph's right edge lines up with the
+   row's content edge, quiet until the row is hovered or the button has focus. */
+.swipe-row > .row:has(+ .transfer-reveal) {
+  padding-right: 4px;
+}
+
+.swipe-row > .transfer-reveal {
+  flex: none;
+  align-self: center;
+  margin-right: calc(var(--row-px) - (var(--tap) - 22px) / 2);
+  color: var(--dim);
+}
+
+/* The list clips anything outside it, so the ring sits inside the button, on the 40px press circle. */
+.swipe-row > .transfer-reveal:focus-visible {
+  outline-offset: -5px;
+}
+
+@media (hover: hover) {
+  .swipe-row > .transfer-reveal {
+    color: var(--faint);
+    transition: color 120ms ease;
+  }
+
+  .swipe-row:hover > .transfer-reveal,
+  .swipe-row > .transfer-reveal:focus-visible {
+    color: var(--text);
+  }
+
+  .swipe-row > .transfer-reveal:hover::before {
+    opacity: 0.6;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
 .swipe-actions {
   flex: none;
   display: flex;
