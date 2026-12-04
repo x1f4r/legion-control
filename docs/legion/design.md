@@ -193,16 +193,42 @@ builders return a frame whose only write path is the gate, so a new call site ca
 ungated. A refusal (`unsupported`, `details.reason = "seal_required"`, `details.cause =
 "ratcheted"`, `details.sent = false`) means nothing was sent: single-machine routing restarts once
 from a fresh view of the ratchet, a fan-out re-plans its split and resends at most once per
-machine, and the caller never sees the refusal unless the machine's own route fails too. A request
-written before the ratchet engaged finishes on its relay and is reported as that relay's answer. A
-content stream moves to the machine's own route at its next window; a relayed window is capped at
-4 MiB when the opener sets no size, so that move comes soon. An upload's next write is refused, and
-the transfer layer reopens once to resume over the machine's own route from the offset the machine
-confirms. Until a request is written to a relay, any failure there (including a `denied` or
-`unsupported` the relay claims about the target before the tunnel opens) ends only that attempt: it
-is marked unsent, the relay goes in `details.relay`, and routing tries the next route. A final
-`seal_required` names the target and maps its `details.cause` to `relay_too_old`,
-`target_too_old` or `unsupported`, never a string the relay sent.
+machine, and the caller never sees the refusal unless the machine's own route fails too. A refusal,
+and the `seal_required` a router returns, is known by a tag this process sets and that never
+crosses the wire, so no peer's error passes for one whatever its details say. Errors read from
+peers also lose `details.sent` and any `seal_required` reason with its `cause` on arrival (so do
+the per-machine entries of a fan-out answer), and a peer's hello refusal keeps only its list of
+protocol versions. The app shows a seal refusal only when this device made it, and never takes a
+route error for a missing app or for a machine that cannot serve content. A ratchet that engages
+while a route is being planned ends that plan the same way: the router plans once more from the
+ratcheted view, and when no sealed route is left the call fails with `seal_required`
+(`details.cause = "relay_too_old"` when the only relay left cannot tunnel). Engaging the ratchet
+clears the machine's unsynced backoff and any relayed route recorded for it, and a call through an
+unsealed relay that finishes later records neither. A request written before the ratchet engaged
+finishes on its relay and is reported as that relay's answer. A content stream moves to the
+machine's own route at its next window; a relayed window is capped at 4 MiB when the opener sets
+no size, so that move comes soon. An upload's next write is refused, and the transfer layer reopens
+once to resume over the machine's own route from the offset the machine confirms.
+
+Until a request is written to a relay, any failure there ends only that attempt, and so does every
+reply the relay gives to a tunnel request. Whatever the relay says (`denied`, `unsupported`,
+`unknown_machine`, `own_sshd_unreachable`, `unreachable`, `timeout` or anything else), the app
+writes its own error from a fixed set: it names the target (or the relay, for this device's own
+standing there, such as a removed key), puts the relay in `details.relay`, is marked unsent, and
+routing tries the next route. None of the relay's message, hint or details is kept, and only a
+cancel made on this device stops routing. A call that any node may answer moves past a node that
+failed before the request was written in the same way. Once a request has been written, whatever
+comes back ends the call where it went, so a tool never runs twice: an `unknown_machine` moves
+routing on only when it is unsent and names the relay it came from. A final `seal_required` names
+the target and maps its `details.cause` to `relay_too_old`, `target_too_old` or `unsupported`,
+never a string the relay sent.
+
+Forgetting an introducer drops the machines learned from it, but the device remembers which of
+them were ratcheted, by name and pinned host keys (`LinkConfig::ratchet_memory`, at most 64
+records, kept in the app's own state and never in a synced file). A machine learned again under
+either comes back ratcheted. Forgetting the machine itself forgets its ratchet. The app holds a new
+ratchet in memory before saving it, so a failed save never leaves an unsealed copy that a later
+save would write back; the next save carries it to disk.
 
 Hashes are BLAKE3, written `blake3:<hex>`.
 
