@@ -121,6 +121,7 @@ static TEST_FORCE_TIMEOUT_CPU_BUSY: AtomicU8 = AtomicU8::new(0);
 static BASELINE_INIT: OnceLock<u64> = OnceLock::new();
 static OBSERVED_BASELINE_BYTES: AtomicU64 = AtomicU64::new(0);
 static PEAK_WORKER_RSS_FOR_TEST: AtomicU64 = AtomicU64::new(0);
+static LARGEST_PICTURE_HEAP_CAP_FOR_TEST: AtomicU64 = AtomicU64::new(0);
 #[cfg(debug_assertions)]
 static TEST_SIMULATE_SANDBOX_UNAVAILABLE: std::sync::Mutex<Option<String>> =
     std::sync::Mutex::new(None);
@@ -321,12 +322,21 @@ pub(crate) async fn probe_worker_sandbox(cancel: CancellationToken) -> SandboxRe
 #[doc(hidden)]
 pub fn reset_peak_worker_rss_for_test() {
     PEAK_WORKER_RSS_FOR_TEST.store(0, Ordering::Release);
+    LARGEST_PICTURE_HEAP_CAP_FOR_TEST.store(0, Ordering::Release);
 }
 
 /// Test-only helper returning the highest worker peak RSS observed since the last reset.
 #[doc(hidden)]
 pub fn peak_worker_rss_for_test() -> u64 {
     PEAK_WORKER_RSS_FOR_TEST.load(Ordering::Acquire)
+}
+
+/// Test-only helper returning the largest heap cap a picture worker was launched with since the
+/// last [`reset_peak_worker_rss_for_test`]. Unlike peak RSS, it does not depend on how the
+/// platform counts memory.
+#[doc(hidden)]
+pub fn largest_picture_heap_cap_for_test() -> u64 {
+    LARGEST_PICTURE_HEAP_CAP_FOR_TEST.load(Ordering::Acquire)
 }
 
 /// Returns a per-platform fallback startup RSS estimate used only when out-of-process worker
@@ -1723,6 +1733,7 @@ pub(crate) async fn run_picture_worker(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<PictureWorkerOutcome, ErrorBody> {
+    LARGEST_PICTURE_HEAP_CAP_FOR_TEST.fetch_max(heap_cap_bytes, Ordering::AcqRel);
     let mut mode_args = vec![
         OsString::from(PICTURE_ARG),
         OsString::from(container.cli_name()),

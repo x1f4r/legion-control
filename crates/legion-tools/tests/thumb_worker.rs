@@ -3627,9 +3627,12 @@ async fn test_container_pictures_through_real_worker() {
             "error"
         }
     );
+    // The armed cap, not the peak, proves the relaunch: Windows counts a smaller peak working set
+    // for the same decode (107.6 MiB where Linux sees more than 112 MiB).
+    let cap = legion_tools::fs::largest_picture_heap_cap_for_test();
     assert!(
-        peak > 112 * 1024 * 1024,
-        "the relaunch must have armed a larger cap than 112 MiB (peak {peak})"
+        cap > 112 * 1024 * 1024,
+        "the relaunch must have armed a larger cap than 112 MiB (cap {cap}, peak {peak})"
     );
 
     // 3. Lies and limits. A preview built to make the header scan and the decoder disagree is
