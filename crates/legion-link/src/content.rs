@@ -2665,13 +2665,16 @@ async fn open_one_chunk(
             )
             .with_machine(machine));
         }
-        res = tokio::time::timeout(timeout, handshake) => match res {
+        // A deadline this process slept through (a phone app frozen in the background) gets a
+        // short grace for the reply that may already be waiting, and is marked so the caller can
+        // retry the read on a fresh session.
+        res = crate::suspend::timeout(timeout, handshake) => match res {
             Ok(Ok(ready)) => ready,
             Ok(Err(err)) => {
                 chunk_cancel.cancel();
                 return Err(err);
             }
-            Err(_) => {
+            Err(elapsed) => {
                 chunk_cancel.cancel();
                 let mut err = ErrorBody::new(
                     ErrorCode::Timeout,
@@ -2686,6 +2689,9 @@ async fn open_one_chunk(
                     if !text.is_empty() {
                         err = err.with_hint(format!("Remote stderr: {text}"));
                     }
+                }
+                if elapsed.slept {
+                    err = crate::suspend::mark_slept(err);
                 }
                 return Err(err);
             }

@@ -2659,7 +2659,7 @@ impl Link {
         route_policy: ContentRoutePolicy,
         cancel: CancellationToken,
     ) -> Result<ContentStream, ErrorBody> {
-        self.open_content_inner(
+        self.open_content_across_sleep(
             machine,
             path,
             offset,
@@ -2684,7 +2684,7 @@ impl Link {
         length: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<ContentStream, ErrorBody> {
-        self.open_content_inner(
+        self.open_content_across_sleep(
             machine,
             path,
             offset,
@@ -3721,6 +3721,54 @@ impl Link {
     /// Closes any open session that has had no active calls for at least `idle_timeout`.
     pub async fn close_idle(&self) {
         close_idle_inner(&self.inner).await;
+    }
+
+    /// Opens content through [`Self::open_content_inner`], and once more on fresh sessions when
+    /// the first attempt timed out only because this process slept through its deadline (an app
+    /// frozen in the background while the `get` waited for its reply). A `get` changes nothing on
+    /// the node, so asking again is safe although the first request was written; any other
+    /// failure is returned as it is.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_content_across_sleep(
+        &self,
+        machine: &str,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        route_policy: ContentRoutePolicy,
+        cancel: CancellationToken,
+        park_pool: Option<Arc<ParkedStreamPool>>,
+    ) -> Result<ContentStream, ErrorBody> {
+        let first = self
+            .open_content_inner(
+                machine,
+                path,
+                offset,
+                length,
+                route_policy.clone(),
+                cancel.clone(),
+                park_pool.clone(),
+            )
+            .await;
+        match first {
+            Err(err) if crate::suspend::is_slept(&err) && !cancel.is_cancelled() => {
+                // Whatever was pooled before the sleep is suspect, not only the session that
+                // carried this request.
+                self.note_resumed();
+                self.open_content_inner(
+                    machine,
+                    path,
+                    offset,
+                    length,
+                    route_policy,
+                    cancel,
+                    park_pool,
+                )
+                .await
+                .map_err(crate::suspend::clear_slept)
+            }
+            other => other.map_err(crate::suspend::clear_slept),
+        }
     }
 
     /// Stops handing out the sessions opened before this device was suspended, for example when an
