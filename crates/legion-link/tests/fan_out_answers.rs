@@ -85,6 +85,20 @@ fn link_with_compromised_relay() -> (Link, Arc<AtomicUsize>) {
 /// not yet ratcheted; the relay engages its ratchet while it answers a fan-out, then answers for
 /// it too.
 fn link_with_relay(ratchet_mid_flight: Option<&'static str>) -> (Link, Arc<AtomicUsize>) {
+    link_with_relay_and(ratchet_mid_flight, &["studio", "nas"])
+}
+
+/// The same relay before any machine has ratcheted: a fan-out is never split, so `on: "all"` goes
+/// to the relay whole and its answer comes back as the relay gave it, entry by entry.
+fn link_before_any_ratchet() -> Link {
+    link_with_relay_and(None, &[]).0
+}
+
+/// Like [`link_with_relay`], with `ratcheted` as the machines learned from `tower` and ratcheted.
+fn link_with_relay_and(
+    ratchet_mid_flight: Option<&'static str>,
+    ratcheted: &[&'static str],
+) -> (Link, Arc<AtomicUsize>) {
     let ratcheted_attempts = Arc::new(AtomicUsize::new(0));
     let attempts = Arc::clone(&ratcheted_attempts);
     let link_cell: Arc<OnceLock<Link>> = Arc::new(OnceLock::new());
@@ -177,7 +191,7 @@ fn link_with_relay(ratchet_mid_flight: Option<&'static str>) -> (Link, Arc<Atomi
         ..LinkConfig::default()
     };
     config.upsert_node(NodeLink::ssh("tower", target(), None));
-    for name in ["studio", "nas"] {
+    for &name in ratcheted {
         let mut ratcheted = NodeLink::learned(name, target(), None, "tower");
         ratcheted.sealed = true;
         config.upsert_node(ratcheted);
@@ -249,27 +263,48 @@ async fn a_list_without_ratcheted_machines_keeps_only_the_machines_sent() {
 
 /// A node's fan-out entry for a machine is that node's word: it loses `sent` and a
 /// `seal_required` reason with its `cause`, which only this device may give, and keeps the rest.
+/// That holds however the fan-out was asked for: a list, or `on: "all"`, with or without a
+/// ratcheted machine in the fleet.
 #[tokio::test]
 async fn a_fan_out_entry_cannot_claim_it_was_not_sent_or_was_refused_here() {
-    let (link, _) = link_with_compromised_relay();
-    let (_, answer) = link
-        .call_any_with_id(
-            None,
-            Some("tower"),
-            "exec.claim",
-            json!({}),
-            Some(json!(["tower", "pi"])),
-            |_| {},
-        )
-        .await
-        .unwrap();
-    assert!(is_error_entry(&answer, "pi"), "{answer}");
-    let details = &answer["results"]["pi"]["error"]["details"];
-    assert_eq!(details.get("sent"), None, "{answer}");
-    assert_eq!(details.get("reason"), None, "{answer}");
-    assert_eq!(details.get("cause"), None, "{answer}");
-    assert_eq!(details["relay"], json!("tower"), "{answer}");
-    link.close().await;
+    let cases = [
+        (
+            "a list, some machines ratcheted",
+            link_with_compromised_relay().0,
+            json!(["tower", "pi"]),
+        ),
+        (
+            "a list, none ratcheted",
+            link_before_any_ratchet(),
+            json!(["tower", "pi"]),
+        ),
+        (
+            "all, none ratcheted",
+            link_before_any_ratchet(),
+            json!("all"),
+        ),
+    ];
+    for (case, link, on) in cases {
+        let (answering, answer) = link
+            .call_any_with_id(
+                None,
+                Some("tower"),
+                "exec.claim",
+                json!({}),
+                Some(on),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(answering, "tower", "{case}");
+        assert!(is_error_entry(&answer, "pi"), "{case}: {answer}");
+        let details = &answer["results"]["pi"]["error"]["details"];
+        assert_eq!(details.get("sent"), None, "{case}: {answer}");
+        assert_eq!(details.get("reason"), None, "{case}: {answer}");
+        assert_eq!(details.get("cause"), None, "{case}: {answer}");
+        assert_eq!(details["relay"], json!("tower"), "{case}: {answer}");
+        link.close().await;
+    }
 }
 
 #[tokio::test]

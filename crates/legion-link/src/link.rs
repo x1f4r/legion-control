@@ -5471,7 +5471,13 @@ impl Link {
                 fan_out_value(results)
             }
             Some(Reach::All) => match serde_json::from_value::<FanOut>(value) {
-                Ok(fan_out) => fan_out_value(fan_out.results),
+                Ok(fan_out) => fan_out_value(
+                    fan_out
+                        .results
+                        .into_iter()
+                        .map(|(machine, outcome)| (machine, peer_outcome(outcome)))
+                        .collect(),
+                ),
                 Err(_) => Err(not_a_fan_out_error(node).with_machine(node)),
             },
         }
@@ -5492,10 +5498,7 @@ impl Link {
         sent.iter()
             .map(|machine| {
                 let outcome = match answers.remove(machine) {
-                    Some(MachineOutcome::Error(err)) => {
-                        MachineOutcome::Error(crate::strip_remote_sent(err))
-                    }
-                    Some(outcome) => outcome,
+                    Some(outcome) => peer_outcome(outcome),
                     None => MachineOutcome::Error(
                         ErrorBody::new(
                             ErrorCode::Internal,
@@ -5509,6 +5512,16 @@ impl Link {
                 (machine.clone(), outcome)
             })
             .collect()
+    }
+}
+
+/// One machine's entry in a peer's fan-out answer, as this device passes it on: an error loses what
+/// only this device may say (see [`crate::strip_remote_sent`]), whichever way the fan-out was
+/// asked for, so no entry can claim it was never sent or was refused here.
+fn peer_outcome(outcome: MachineOutcome) -> MachineOutcome {
+    match outcome {
+        MachineOutcome::Error(err) => MachineOutcome::Error(crate::strip_remote_sent(err)),
+        ok => ok,
     }
 }
 
