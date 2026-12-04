@@ -19,6 +19,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.Log
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -95,6 +96,7 @@ object TransferBridge {
       runCatching {
         TransferPathPolicy.pruneCacheDirectory(File(ctx.cacheDir, "open-externally"))
       }
+      runCatching { ShareInbox.sweepStaging(ctx) }
       connectLoop(ctx, socketPath, token)
     }
   }
@@ -216,6 +218,7 @@ object TransferBridge {
       put("type", "hello")
       put("token", token)
       put("unmeteredWifi", unmetered)
+      put("tablet", context.resources.configuration.smallestScreenWidthDp >= 600)
     })
     Log.i(TAG, "Connected to Rust transfer bridge (unmeteredWifi=$unmetered)")
 
@@ -288,6 +291,17 @@ object TransferBridge {
         "skipUriBytes" -> skipUriBytes(params)
         "closeUriRead" -> closeUriRead(params)
         "releaseUriPermission" -> releaseUriPermission(context, params)
+        "takePendingShare" -> ShareInbox.takePending(params.optBoolean("wait", false))
+        "openShareRead" -> openShareRead(context, params)
+        "releaseShare" -> releaseShare(params)
+        "notifyBatch" -> {
+          TransferForegroundService.notifyBatch(context, params)
+          JSONObject().put("ok", true)
+        }
+        "notificationsEnabled" -> JSONObject().put(
+          "enabled",
+          NotificationManagerCompat.from(context).areNotificationsEnabled(),
+        )
         else -> throw IllegalArgumentException("Unknown bridge method: $method")
       }
       sendRaw(JSONObject().apply {
@@ -301,6 +315,8 @@ object TransferBridge {
         Log.w(TAG, "Bridge method $method failed (${e.javaClass.simpleName})")
       }
       val errorCode = when (e) {
+        is ShareInbox.SourceGoneException -> "share_source_gone"
+        is ShareInbox.NoSpaceException -> "no_space"
         is NoHandlerException -> "no_handler"
         is SecurityException -> "denied"
         is FileNotFoundException -> "not_found"
@@ -659,6 +675,27 @@ object TransferBridge {
       put("handle", handle)
       put("size", size)
     }
+  }
+
+  private fun openShareRead(context: Context, params: JSONObject): JSONObject {
+    val shareId = params.optString("shareId", "")
+    val n = params.optInt("n", -1)
+    val (stream, size) = ShareInbox.openReader(context, shareId, n)
+    val handle = nextHandle.getAndIncrement()
+    uriReaders[handle] = stream
+    return JSONObject().apply {
+      put("handle", handle)
+      put("size", size.coerceAtLeast(0L))
+    }
+  }
+
+  private fun releaseShare(params: JSONObject): JSONObject {
+    val shareId = params.optString("shareId", "")
+    val n = if (params.has("n")) params.optInt("n", -1).takeIf { it >= 0 } else null
+    if (shareId.isNotEmpty()) {
+      ShareInbox.release(shareId, n)
+    }
+    return JSONObject().put("ok", true)
   }
 
   private fun readUriChunk(params: JSONObject): JSONObject {
