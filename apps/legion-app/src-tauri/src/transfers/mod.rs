@@ -179,6 +179,9 @@ pub struct TransferError {
     /// sealed-session refusal or a relay's failure from this device having no app for a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// [`AppError::local`]: this device's own router wrote the error.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local: bool,
 }
 
 impl From<&AppError> for TransferError {
@@ -199,6 +202,7 @@ impl From<&AppError> for TransferError {
             hint: err.hint.clone(),
             reason,
             details: err.details.clone(),
+            local: err.local,
         }
     }
 }
@@ -9069,6 +9073,18 @@ mod tests {
         assert_eq!(details["relay"], json!("tower"));
         let shown = serde_json::to_value(&err).unwrap();
         assert_eq!(shown["details"]["reason"], json!("seal_required"));
+        assert_eq!(
+            shown["local"],
+            json!(true),
+            "the interface believes only its own refusal"
+        );
+        let peer = AppError::new(ErrorCode::Unsupported, "A peer's error.");
+        assert!(
+            serde_json::to_value(TransferError::from(&peer))
+                .unwrap()
+                .get("local")
+                .is_none()
+        );
     }
 
     #[tokio::test]

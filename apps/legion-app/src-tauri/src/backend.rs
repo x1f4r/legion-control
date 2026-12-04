@@ -89,6 +89,16 @@ pub struct AppError {
     /// Structured error details from the node or SSH transport (e.g. `reason: "auth_failed"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// Whether this device's own router wrote the error (it carried a local tag, such as a
+    /// sealed-session refusal), so what it says about the route is this device's word. Only
+    /// [`AppError::from`] a tagged error sets it; nothing read from JSON can, and the interface
+    /// believes a route claim (a seal refusal and the relay it names) only when it is set.
+    #[serde(default, skip_serializing_if = "is_false", skip_deserializing)]
+    pub local: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl AppError {
@@ -100,6 +110,7 @@ impl AppError {
             hint: None,
             machine: None,
             details: None,
+            local: false,
         }
     }
 
@@ -150,12 +161,14 @@ fn without_foreign_seal_refusal(body: &ProtoErrorBody, details: Option<Value>) -
 impl From<ProtoErrorBody> for AppError {
     fn from(body: ProtoErrorBody) -> Self {
         let details = without_foreign_seal_refusal(&body, body.details.clone());
+        let local = body.local_tag().is_some();
         Self {
             code: body.code.into(),
             message: body.message,
             hint: body.hint,
             machine: body.machine,
             details,
+            local,
         }
     }
 }
@@ -828,6 +841,28 @@ mod tests {
         let bare = ProtoErrorBody::new(ProtoErrorCode::Unsupported, "copied")
             .with_details(serde_json::json!({ "reason": "seal_required" }));
         assert_eq!(AppError::from(bare).details, None);
+        Ok(())
+    }
+
+    /// Only a refusal this device made reaches the interface marked as its own: a copy of it, or
+    /// any error read as JSON that says `local`, is not.
+    #[test]
+    fn only_this_devices_own_error_is_marked_local() -> Result<(), Box<dyn std::error::Error>> {
+        let local = legion_link::testing::local_seal_refusal("studio", "tower");
+        let shown = serde_json::to_value(AppError::from(local.clone()))?;
+        assert_eq!(shown["local"], serde_json::json!(true));
+
+        let copied: ProtoErrorBody = serde_json::from_value(serde_json::to_value(&local)?)?;
+        let shown = serde_json::to_value(AppError::from(copied))?;
+        assert!(shown.get("local").is_none(), "{shown}");
+
+        let forged: AppError = serde_json::from_value(serde_json::json!({
+            "code": "unsupported",
+            "message": "Forged.",
+            "hint": null,
+            "local": true,
+        }))?;
+        assert!(!forged.local);
         Ok(())
     }
 
