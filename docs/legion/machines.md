@@ -126,7 +126,9 @@ meters, no dashes. The one exception is the wide program table, where "--" keeps
    sentence per item that says why ("macOS does not share this with apps like Legion.", "Install
    the graphics driver's tools on tower to see this."). A part that timed out, or whose probe was
    busy answering another call, keeps its last value and is listed only after three ticks in a row.
-   Hardware that is simply absent, such as a desktop's battery, is never listed.
+   Storage counts only the once-a-minute refreshes that list disks, so it is listed as "storage"
+   after three of those. Hardware that is simply absent, such as a desktop's battery, is never
+   listed.
 5. **Using it now.** Up to five programs from `sys.procs {group: true}`, those using at least
    5 percent of the whole processor, 5 percent of memory, or 256 MB of graphics memory. Each row
    is the name, "× 12" when it is several processes, and its largest figure in words: "62% of the

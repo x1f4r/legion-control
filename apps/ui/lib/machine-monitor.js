@@ -569,6 +569,7 @@ const UNREPORTED_PART_SECTION = {
   'gpu.memory': 'gpus',
   'gpu.temperature': 'gpus',
   fans: 'sensors',
+  disks: 'disks',
 };
 
 const UNREPORTED_PART_WORDS = {
@@ -577,6 +578,7 @@ const UNREPORTED_PART_WORDS = {
   'gpu.memory': 'graphics memory',
   'gpu.temperature': 'graphics temperature',
   fans: 'fan speed',
+  disks: 'storage',
 };
 
 /** Reasons that pass: a probe that was slow, or already answering another call. */
@@ -727,6 +729,12 @@ function carryTransient(merged, prev, carry) {
   if (carry.has('fans') && prev.sensors && !(out.sensors?.fans?.length > 0)) {
     out.sensors = { ...(out.sensors || {}), fans: prev.sensors.fans || [] };
     if (!out.sensors.temperatures && prev.sensors.temperatures) out.sensors.temperatures = prev.sensors.temperatures;
+  }
+  if (carry.has('disks') && Array.isArray(prev.disks) && prev.disks.length > 0) {
+    const now = Array.isArray(out.disks) ? out.disks : [];
+    const have = new Set(now.map((d) => d?.mount));
+    const missing = prev.disks.filter((d) => !have.has(d?.mount));
+    if (missing.length > 0) out.disks = [...now, ...missing];
   }
   return out;
 }

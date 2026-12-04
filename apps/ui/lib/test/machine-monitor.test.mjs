@@ -404,6 +404,29 @@ test('a part missed for a moment keeps its last value instead of blinking out', 
   assert.deepEqual(partial.gpus.map((g) => [g.id, g.utilization_pct]), [['drm:card1', 9], ['nvidia:0', 10]]);
 });
 
+test('disks missed by a busy or slow listing stay, and count only on the full refreshes', () => {
+  const full = { ...TOWER, disks: [TOWER.disks[0]], unreported: [{ part: 'disks', reason: 'timed_out' }] };
+  let streaks = nextTimedOutStreaks(null, full.unreported);
+  const merged = mergeSysInfo(TOWER, full, null, { carry: transientParts(full.unreported, streaks) });
+  assert.deepEqual(
+    merged.disks.map((d) => d.mount).sort(),
+    TOWER.disks.map((d) => d.mount).sort(),
+    'the disks the listing missed keep their last answer',
+  );
+  // The five-second ticks never ask for disks, so they leave the count alone.
+  for (let i = 0; i < 11; i += 1) streaks = nextTimedOutStreaks(streaks, [], TICK_PARTS);
+  assert.equal(streaks.get('disks'), 1);
+  streaks = nextTimedOutStreaks(streaks, full.unreported);
+  assert.equal(describeUnreported(full, { machine: 'tower', timedOutStreaks: streaks }).length, 0);
+  streaks = nextTimedOutStreaks(streaks, full.unreported);
+  const items = describeUnreported(full, { machine: 'tower', timedOutStreaks: streaks });
+  assert.deepEqual(
+    items.map((i) => [i.words, i.sentence]),
+    [['storage', 'This took too long to answer.']],
+  );
+  assert.equal(transientParts(full.unreported, streaks).size, 0, 'from the third refresh the gap is real');
+});
+
 test('a partial reply replaces only the sections it was asked for', () => {
   const tick = { node: 'tower', uptime_s: 3 * 86400 + 5, cpu: { cores: 32, usage_pct: 90 }, memory: TOWER.memory };
   const merged = mergeSysInfo(TOWER, tick, TICK_PARTS);
