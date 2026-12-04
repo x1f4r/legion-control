@@ -73,10 +73,12 @@ pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec
         .as_deref()
         .and_then(|path| path.parent().map(Path::to_path_buf));
     let login_path = query_login_shell_path(ctx).await;
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
     checks.push(check_executable_on_path(
         exe_dir.as_deref(),
         login_path.as_deref(),
         cfg!(windows),
+        shell.as_deref(),
     ));
 
     #[cfg(target_os = "linux")]
@@ -776,6 +778,7 @@ pub fn check_executable_on_path(
     exe_dir: Option<&Path>,
     login_path: Option<&str>,
     windows: bool,
+    shell: Option<&str>,
 ) -> Check {
     let Some(exe_dir) = exe_dir else {
         return Check {
@@ -799,7 +802,7 @@ pub fn check_executable_on_path(
                 "Could not read login shell PATH to verify whether {} is listed.",
                 exe_dir.display()
             ),
-            hint: Some(path_hint(exe_dir, windows)),
+            hint: Some(path_hint(exe_dir, windows, shell)),
         };
     };
 
@@ -836,7 +839,7 @@ pub fn check_executable_on_path(
             ok: true,
             warning: true,
             detail: format!("{} is not on PATH for login shells.", exe_dir.display()),
-            hint: Some(path_hint(exe_dir, windows)),
+            hint: Some(path_hint(exe_dir, windows, shell)),
         }
     }
 }
@@ -863,18 +866,24 @@ fn normalize_dir_str(raw: &str, windows: bool) -> String {
     }
 }
 
-fn path_hint(exe_dir: &Path, windows: bool) -> String {
+fn path_hint(exe_dir: &Path, windows: bool, shell: Option<&str>) -> String {
+    let dir = exe_dir.display();
     if windows {
-        format!(
-            "Add {} to your User or System PATH environment variable so shells and ssh sessions find `legion`.",
-            exe_dir.display()
-        )
-    } else {
-        format!(
-            "Add `export PATH=\"{}:$PATH\"` to your login shell profile (or install legion in a directory already on PATH such as ~/.local/bin).",
-            exe_dir.display()
-        )
+        return format!(
+            "Add {dir} to your User or System PATH environment variable so shells and ssh sessions find `legion`."
+        );
     }
+    let shell_name = shell
+        .map(Path::new)
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .unwrap_or("sh");
+    let line = match shell_name {
+        "fish" => format!("Run `fish_add_path {dir}` once"),
+        "csh" | "tcsh" => format!("Add `setenv PATH \"{dir}:$PATH\"` to ~/.cshrc"),
+        _ => format!("Add `export PATH=\"{dir}:$PATH\"` to your login shell profile"),
+    };
+    format!("{line} (or install legion in a directory already on PATH such as ~/.local/bin).")
 }
 
 /// Extracts the `$PATH` payload between [`PATH_MARKER`] sentinels from a login-shell probe.
@@ -898,16 +907,17 @@ async fn query_login_shell_path(ctx: &Ctx) -> Option<String> {
         .or_else(|| std::env::var("PATH").ok())
 }
 
-async fn query_login_shell_path_with_shell(
-    cancel: legion_core::CancellationToken,
-    shell: &str,
-) -> Option<String> {
+/// The program and arguments that print `$PATH` the way the user's shell sets it up.
+///
+/// csh and tcsh take `-l` only as their sole flag, so they run with `-c` alone: that still reads
+/// `~/.cshrc` (or `~/.tcshrc`), where csh users set `PATH`, and it is how sshd runs a command.
+fn login_path_probe(shell: &str) -> (&str, Vec<String>) {
     let shell_name = Path::new(shell)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("sh");
-
-    let (program, args): (&str, Vec<String>) = match shell_name {
+    let posix_print = format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\"");
+    match shell_name {
         "fish" => (
             shell,
             vec![
@@ -916,24 +926,16 @@ async fn query_login_shell_path_with_shell(
                 format!("printf '{PATH_MARKER}%s{PATH_MARKER}' (string join : $PATH)"),
             ],
         ),
-        "csh" | "tcsh" => (
-            "/bin/sh",
-            vec![
-                "-l".to_owned(),
-                "-c".to_owned(),
-                format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\""),
-            ],
-        ),
-        _ => (
-            shell,
-            vec![
-                "-l".to_owned(),
-                "-c".to_owned(),
-                format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\""),
-            ],
-        ),
-    };
+        "csh" | "tcsh" => (shell, vec!["-c".to_owned(), posix_print]),
+        _ => (shell, vec!["-l".to_owned(), "-c".to_owned(), posix_print]),
+    }
+}
 
+async fn query_login_shell_path_with_shell(
+    cancel: legion_core::CancellationToken,
+    shell: &str,
+) -> Option<String> {
+    let (program, args) = login_path_probe(shell);
     let spec = CommandSpec::argv(program, args);
     let options = RunOptions::new(spec)
         .c_locale()
@@ -1343,6 +1345,7 @@ mod tests {
             Some(Path::new("/home/me/.local/share/legion")),
             Some("/usr/bin:/home/me/.local/share/legion/:/bin"),
             false,
+            None,
         );
         assert!(on_unix.ok && !on_unix.warning && on_unix.hint.is_none());
 
@@ -1350,6 +1353,7 @@ mod tests {
             Some(Path::new("/home/me/.local/share/legion")),
             Some("/usr/bin:/bin"),
             false,
+            None,
         );
         assert!(missing_unix.ok && missing_unix.warning);
         assert!(
@@ -1363,6 +1367,7 @@ mod tests {
             Some(Path::new(r"C:\Users\me\AppData\Local\legion")),
             Some(r"C:\Windows\System32;c:\users\me\appdata\local\legion\"),
             true,
+            None,
         );
         assert!(on_windows.ok && !on_windows.warning);
 
@@ -1370,6 +1375,7 @@ mod tests {
             Some(Path::new(r"C:\Users\me\legion")),
             Some(r"C:\Windows\System32"),
             true,
+            None,
         );
         assert!(missing_windows.ok && missing_windows.warning && missing_windows.hint.is_some());
 
@@ -1380,6 +1386,20 @@ mod tests {
             Some("/usr/bin:/bin")
         );
         assert_eq!(extract_login_path("no markers here"), None);
+
+        let hint_for = |shell| {
+            check_executable_on_path(
+                Some(Path::new("/opt/legion")),
+                Some("/usr/bin"),
+                false,
+                Some(shell),
+            )
+            .hint
+            .unwrap()
+        };
+        assert!(hint_for("/bin/tcsh").contains("setenv PATH \"/opt/legion:$PATH\"` to ~/.cshrc"));
+        assert!(hint_for("/usr/bin/fish").contains("fish_add_path /opt/legion"));
+        assert!(hint_for("/bin/zsh").contains("export PATH=\"/opt/legion:$PATH\""));
     }
 
     #[test]
@@ -1871,6 +1891,29 @@ deny = [\"effect:power\", \"effect:admin\"]
         assert!(!fail_check.ok && !fail_check.warning);
         assert!(fail_check.detail.contains("seccomp-bpf"));
         assert!(fail_check.hint.is_some());
+    }
+
+    #[test]
+    fn login_path_probe_runs_the_users_shell_with_flags_it_accepts() {
+        let (program, args) = login_path_probe("/usr/bin/tcsh");
+        assert_eq!(
+            program, "/usr/bin/tcsh",
+            "csh users set PATH in ~/.cshrc, which /bin/sh never reads"
+        );
+        assert_eq!(
+            args[0], "-c",
+            "csh and tcsh reject -l unless it is their only flag"
+        );
+        assert_eq!(args.len(), 2);
+        assert_eq!(login_path_probe("/bin/csh").1.len(), 2);
+
+        let (program, args) = login_path_probe("/bin/zsh");
+        assert_eq!(
+            (program, args[0].as_str(), args[1].as_str()),
+            ("/bin/zsh", "-l", "-c")
+        );
+        let (_, args) = login_path_probe("/usr/bin/fish");
+        assert!(args[2].contains("string join"));
     }
 
     #[cfg(unix)]
