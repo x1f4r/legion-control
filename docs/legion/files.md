@@ -516,6 +516,23 @@ The interface's content security policy grows by exactly what this needs: `img-s
   numbered `name (2).ext` sibling on `exists` when the node advertises `if_exists`, and keeping an
   `fs.stat` pre-check for older nodes that do not), remote `.legion-part` resume and BLAKE3
   verification.
+- **Share to Legion** (Android app): Legion appears in Android's share sheet (an `activity-alias`
+  for `SEND` and `SEND_MULTIPLE`, no new activity). Everything an intent carries is untrusted: only
+  `content:` addresses from another app are taken (never `file:`, never Legion's own provider), at
+  most 500 items. Each item is opened at once and its descriptor held, so the send survives the
+  other app closing; a source that is only a stream (cloud-only photos) is copied once into a
+  private staging folder, checked against the free space first and removed when the share ends.
+  The share screen opens over the app: pick a machine and the items land in `~/Downloads` (inside
+  the allowed roots for a confined role, then the last folder used on that machine), queued as
+  one batch through the same upload queue as "Add from this device", with a "Preparing" phase
+  while each file is checked before sending. Back cancels before sending and hides while sending;
+  the send carries on in the background. Text and links show "Nothing to send" for now.
+- **One notification per batch** (Android): uploads started together (a share, or several picked
+  files) post no per-file completion. While they run the ongoing notification reads "Sending 3
+  items to tower"; when the last one ends, one notification says "Sent to tower" (tapping it opens
+  the folder in Legion), "Not sent to tower" with Retry when the machine could not be reached, or
+  "2 of 3 sent to tower". Retry resends only what did not arrive, to the same folder, while
+  Legion's process holds the share.
 
 Nothing here makes a person wait. Starting a download, an upload or a transfer returns at once;
 the interface stays free to browse, play something else or leave Files, and the work shows in
