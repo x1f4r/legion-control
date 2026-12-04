@@ -381,13 +381,67 @@ const SECRET_WORDS: [&str; 12] = [
     "access_key",
 ];
 /// Keys that are a secret only when they are the whole key, after `-` is read as `_`: as part of a
-/// longer key they mean too many other things.
-const SECRET_KEYS: [&str; 4] = ["auth", "pass", "pw", "pwd"];
-/// Endings that make a key a secret, after `-` is read as `_`: `signing_key`, `basic_auth`.
-const SECRET_KEY_ENDINGS: [&str; 3] = ["_key", "_auth", "_pass"];
+/// longer key they mean too many other things. `SSHPASS` is the password `sshpass -e` reads.
+const SECRET_KEYS: [&str; 5] = ["auth", "pass", "pw", "pwd", "sshpass"];
+/// Endings that make a key a secret, after `-` is read as `_`: `signing_key`, `basic_auth`,
+/// `MYSQL_PWD`.
+const SECRET_KEY_ENDINGS: [&str; 4] = ["_key", "_auth", "_pass", "_pwd"];
 /// Flags whose value is a secret besides those named like a secret key: `-p` takes a password for
 /// `sshpass` and others, and `-u`/`--user` takes `user:password` for `curl`.
 const SECRET_FLAGS: [&str; 3] = ["p", "u", "user"];
+/// Programs that take a secret written against a short flag in the same word, and the flag: a
+/// password against `-p` (`mysql -phunter2`, `sshpass -phunter2`, `7z x -phunter2`,
+/// `mongodump -phunter2`), and `user:password` against `-u` (`curl -ume:hunter2`). Other programs
+/// use `-p` and `-u` for ports, paths and much else (`ssh -p2222`, `patch -p1`, `find -print0`),
+/// so only these are read so. (`mongosh` takes the value so only when it starts with a digit or a
+/// sign, but its `-p` is its password whatever follows.)
+const ATTACHED_SECRET_FLAGS: [(&str, char); 45] = [
+    ("mysql", 'p'),
+    ("mysqladmin", 'p'),
+    ("mysqlbinlog", 'p'),
+    ("mysqlcheck", 'p'),
+    ("mysqldump", 'p'),
+    ("mysqlimport", 'p'),
+    ("mysqlpump", 'p'),
+    ("mysqlsh", 'p'),
+    ("mysqlshow", 'p'),
+    ("mysqlslap", 'p'),
+    ("mysql_upgrade", 'p'),
+    ("mariadb", 'p'),
+    ("mariadb-admin", 'p'),
+    ("mariadb-backup", 'p'),
+    ("mariadb-binlog", 'p'),
+    ("mariadb-check", 'p'),
+    ("mariadb-dump", 'p'),
+    ("mariadb-import", 'p'),
+    ("mariadb-show", 'p'),
+    ("mariadb-slap", 'p'),
+    ("mariadb-upgrade", 'p'),
+    ("mariabackup", 'p'),
+    ("xtrabackup", 'p'),
+    ("mydumper", 'p'),
+    ("myloader", 'p'),
+    ("mongo", 'p'),
+    ("mongosh", 'p'),
+    ("mongodump", 'p'),
+    ("mongoexport", 'p'),
+    ("mongofiles", 'p'),
+    ("mongoimport", 'p'),
+    ("mongorestore", 'p'),
+    ("mongostat", 'p'),
+    ("mongotop", 'p'),
+    ("sshpass", 'p'),
+    ("7z", 'p'),
+    ("7za", 'p'),
+    ("7zr", 'p'),
+    ("7zz", 'p'),
+    ("7zzs", 'p'),
+    ("rar", 'p'),
+    ("unrar", 'p'),
+    ("unrar-free", 'p'),
+    ("unrar-nonfree", 'p'),
+    ("curl", 'u'),
+];
 /// How a token from a well-known service starts, as a word: GitHub, GitLab, OpenAI, Slack, AWS,
 /// Google, npm, PyPI, Hugging Face, Stripe, and Legion's own HTTP tokens and pairing invites.
 const TOKEN_PREFIXES: [&str; 25] = [
@@ -424,11 +478,12 @@ const SECRET_MARKERS: [&str; 2] = ["-----begin", "bearer "];
 /// case. In the middle of one they are too often ordinary words.
 const AUTH_SCHEMES: [&str; 4] = ["basic ", "digest ", "bearer ", "token "];
 /// The ways a string can show it carries a secret.
-const STRING_RULES: [fn(&str) -> bool; 5] = [
+const STRING_RULES: [fn(&str) -> bool; 6] = [
     has_a_marker,
     has_a_token,
     assigns_a_secret,
     passes_a_secret_flag,
+    attaches_a_secret_flag,
     has_credentials_in_a_url,
 ];
 const LONGEST_KEPT: usize = 4096;
@@ -460,14 +515,18 @@ pub const REDACTED: &str = "[redacted]";
 /// (a known token, a URL with credentials, a bearer header) become [`REDACTED`].
 pub fn redact_command(args: &[String]) -> Vec<String> {
     let mut follows_flag = false;
+    let mut attached = AttachedSecrets::default();
     args.iter()
         .map(|arg| {
+            let attached_flag = attached.flag_of(arg);
             let shown = if follows_flag {
                 REDACTED.to_owned()
             } else if let Some((name, _)) = arg.split_once('=')
                 && (takes_secret(name) || is_sensitive_key(name.trim_start_matches('-')))
             {
                 format!("{name}={REDACTED}")
+            } else if let Some(flag) = attached_flag {
+                format!("{flag}{REDACTED}")
             } else if looks_secret(arg) {
                 REDACTED.to_owned()
             } else {
@@ -503,11 +562,13 @@ fn redact_value(key: Option<&str>, value: &Value) -> Value {
         ),
         Value::Array(items) => {
             let mut follows_flag = false;
+            let mut attached = AttachedSecrets::default();
             Value::Array(
                 items
                     .iter()
                     .map(|item| {
-                        let recorded = if follows_flag {
+                        let attached_flag = item.as_str().and_then(|text| attached.flag_of(text));
+                        let recorded = if follows_flag || attached_flag.is_some() {
                             size_of(item)
                         } else {
                             redact_value(None, item)
@@ -575,15 +636,31 @@ fn has_a_token(text: &str) -> bool {
 }
 
 /// `password=…`, `password = …`, `"api-key": …`, `?access_token=…`: a secret's name followed by
-/// `=` or `:`, with spaces or quotes between.
+/// `=` or `:`, with spaces or quotes between. Or a key or flag that names a secret only as a whole
+/// or by how it ends, given a value with `=`: `DB_PASS=…`, `--pass=…`, `--user=me:…`.
 fn assigns_a_secret(text: &str) -> bool {
-    let text = normalise(text);
+    let lower = normalise(text);
     SECRET_WORDS.iter().any(|word| {
-        text.match_indices(word).any(|(at, _)| {
-            text[at + word.len()..]
+        lower.match_indices(word).any(|(at, _)| {
+            lower[at + word.len()..]
                 .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
                 .starts_with(['=', ':'])
         })
+    }) || text.match_indices('=').any(|(at, _)| {
+        let key = text[..at]
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+            .next()
+            .unwrap_or_default();
+        let name = normalise(key.trim_start_matches('-'));
+        // `:` is left out, as `auth: failed` is how a message reads, and so is the shell's own
+        // `PWD`, its working directory.
+        key != "PWD"
+            && (SECRET_KEYS.contains(&name.as_str())
+                || SECRET_KEY_ENDINGS
+                    .iter()
+                    .any(|ending| name.ends_with(ending))
+                || (key.starts_with('-') && SECRET_FLAGS.contains(&name.as_str())))
     })
 }
 
@@ -600,6 +677,96 @@ fn passes_a_secret_flag(text: &str) -> bool {
         previous = Some(word);
     }
     false
+}
+
+/// A command line in one string with a secret written against its short flag: `mysql -phunter2`.
+/// It is split as a shell splits it, which needs no space around `;`, `|`, `&` or a line break:
+/// they end a word wherever they stand (`echo hi;mysql`), and outside quotes they end the command
+/// too. A backslash outside single quotes makes the next character an ordinary one (`\"`, `\;`).
+/// The `(`, `)` and backticks of a group or command substitution end a word as well, so a program
+/// glued to text before it is still found (`OUT=$(mysql`). Quotes are not part of a word.
+fn attaches_a_secret_flag(text: &str) -> bool {
+    let mut attached = AttachedSecrets::default();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut start = 0;
+    for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        // The space after the end always ends the last word, even after a backslash.
+        if escaped && at < text.len() {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        let separates = matches!(c, ';' | '|' | '&' | '\n');
+        if !(separates || matches!(c, '(' | ')' | '`') || c.is_whitespace()) {
+            if matches!(c, '"' | '\'') {
+                quote = match quote {
+                    None => Some(c),
+                    Some(open) if open == c => None,
+                    open => open,
+                };
+            }
+            continue;
+        }
+        let word = text[start..at]
+            .trim_start_matches(['(', '$', '`', '"', '\''])
+            .trim_end_matches([')', '`', '"', '\'']);
+        if attached.flag_of(word).is_some() {
+            return true;
+        }
+        if separates && quote.is_none() {
+            attached.flags.clear();
+        }
+        start = at + c.len_utf8();
+    }
+    false
+}
+
+/// The words of one command line read in turn, for secrets written against a short flag by the
+/// programs in [`ATTACHED_SECRET_FLAGS`], wherever they stand in it (`sudo mysql -phunter2`).
+#[derive(Default)]
+struct AttachedSecrets {
+    /// The flags of the programs named so far, each once.
+    flags: Vec<char>,
+}
+
+impl AttachedSecrets {
+    /// The flag `word` writes a secret against, such as `-p` in `-phunter2` after `mysql`.
+    fn flag_of<'a>(&mut self, word: &'a str) -> Option<&'a str> {
+        if matches!(word, "|" | "||" | "&&" | ";" | "&") {
+            self.flags.clear();
+            return None;
+        }
+        if let Some(flag) = attached_secret_flag_of(word) {
+            if !self.flags.contains(&flag) {
+                self.flags.push(flag);
+            }
+            return None;
+        }
+        let mut chars = word.strip_prefix('-')?.chars();
+        let name = chars.next()?;
+        let value = chars.as_str();
+        // `-uroot` names only a user; `-ume:hunter2` gives the password with it.
+        (self.flags.contains(&name) && !value.is_empty() && (name != 'u' || value.contains(':')))
+            .then(|| &word[..2])
+    }
+}
+
+/// The flag the program `word` names takes a secret against, as `-p` for `/usr/bin/mysql`, or for
+/// `mysql.exe` or a `mysql.cmd` shim on Windows.
+fn attached_secret_flag_of(word: &str) -> Option<char> {
+    let name = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let name = [".exe", ".cmd", ".bat", ".com"]
+        .iter()
+        .find_map(|extension| name.strip_suffix(extension))
+        .unwrap_or(&name);
+    ATTACHED_SECRET_FLAGS
+        .iter()
+        .find(|(program, _)| *program == name)
+        .map(|(_, flag)| *flag)
 }
 
 /// `scheme://user:password@host`, or a token as the user: `https://ghp_…@github.com`.
@@ -765,6 +932,297 @@ mod tests {
         }
         let kept = recorded(json!(["ls", "-l", "/home/me"]));
         assert_eq!(kept, json!(["ls", "-l", "/home/me"]));
+    }
+
+    fn words(line: &[&str]) -> Vec<String> {
+        line.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_secret_written_against_its_short_flag_is_redacted() {
+        // `mysql -phunter2` and `curl -ume:hunter2` give the value in the same word as the flag.
+        let argv = json!(["mysqldump", "-uroot", "-phunter2", "db"]);
+        let kept = recorded(argv.clone());
+        assert!(is_redacted(&kept[2]), "{kept}");
+        assert_eq!(kept[0], argv[0]);
+        assert_eq!(kept[1], argv[1]);
+        assert_eq!(kept[3], argv[3]);
+        let kept = recorded(json!(["curl", "-ume:hunter2", "https://example.com"]));
+        assert!(is_redacted(&kept[1]), "{kept}");
+        for line in [
+            "mysqldump -uroot -phunter2 db",
+            "sshpass -phunter2 ssh tower",
+            "curl -ume:hunter2 https://example.com",
+            "mysql '-phunter2'",
+            "/usr/bin/mysql -phunter2",
+            "sudo mariadb -phunter2",
+            "7z x -phunter2 backup.7z",
+            r"C:\Tools\7z.exe x -phunter2 backup.7z",
+            "sh -c 'mysql -phunter2 db'",
+        ] {
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+        }
+        assert_eq!(
+            redact_command(&words(&["mysql", "-uroot", "-phunter2", "-h", "db", "-la"])),
+            ["mysql", "-uroot", "-p[redacted]", "-h", "db", "-la"]
+        );
+        assert_eq!(
+            redact_command(&words(&["curl", "-ume:hunter2", "https://example.com"])),
+            ["curl", "-u[redacted]", "https://example.com"]
+        );
+        assert_eq!(
+            redact_command(&words(&["sh", "-c", "mysql -phunter2 db"])),
+            ["sh", "-c", REDACTED]
+        );
+    }
+
+    #[test]
+    fn a_secret_assigned_to_a_key_or_flag_that_names_one_is_redacted() {
+        // Keys and flags that name a secret only as a whole, or by how they end, given a value
+        // with `=` inside a string: an argument list already redacts them one by one.
+        for secret in [
+            "curl --user=me:hunter2 https://example.com",
+            "tool --pass=hunter2",
+            "deploy --signing-key=abc",
+            "DB_PASS=hunter2 ./migrate",
+            "MYSQL_PWD=hunter2 mysql db",
+            "SSHPASS=hunter2 sshpass -e ssh tower",
+            "https://example.com/hook?auth=abc",
+            "sh -c 'curl --user=me:hunter2 https://example.com'",
+        ] {
+            assert!(is_redacted(&recorded(json!(secret))), "{secret:?} was kept");
+            assert!(is_redacted(&redact_message(secret)), "{secret:?} was kept");
+        }
+        let kept = recorded(json!(["curl", "--user=me:hunter2", "https://example.com"]));
+        assert!(is_redacted(&kept[1]), "{kept}");
+        let sshpass = ["env", "SSHPASS=hunter2", "sshpass", "-e", "ssh", "tower"];
+        let kept = recorded(json!(sshpass));
+        assert!(is_redacted(&kept[1]), "{kept}");
+        assert_eq!(kept[2], json!("sshpass"));
+        assert_eq!(
+            redact_command(&words(&sshpass)),
+            ["env", "SSHPASS=[redacted]", "sshpass", "-e", "ssh", "tower"]
+        );
+        assert_eq!(
+            redact_command(&words(&[
+                "sh",
+                "-c",
+                "curl --user=me:hunter2 https://example.com"
+            ])),
+            ["sh", "-c", REDACTED]
+        );
+        for plain in [
+            "user=me",
+            "PWD=/home/me",
+            "OLDPWD=/home/me",
+            "ssh -o PasswordAuthentication=no tower",
+            "auth: failed",
+            "monkey=1",
+            "a == b",
+            "https://example.com/docs?page=2",
+        ] {
+            assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
+            assert_eq!(redact_message(plain), json!(plain), "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn naming_a_program_again_adds_no_flag_to_look_for() {
+        // A process's command line has no length cap, and every later word is checked against
+        // the flags noted, so they stay one per kind however often a program is named.
+        let mut attached = AttachedSecrets::default();
+        for word in ["mysql", "curl", "sshpass", "7z"].repeat(1000) {
+            assert_eq!(attached.flag_of(word), None);
+        }
+        assert_eq!(attached.flags.len(), 2);
+    }
+
+    #[test]
+    fn a_windows_program_is_found_whatever_runnable_extension_it_has() {
+        for line in [
+            "mongosh.cmd -p1234",
+            r"C:\shims\mysql.CMD -phunter2",
+            "7z.bat x -phunter2 backup.7z",
+            "MARIADB.Com -phunter2",
+            "MySqL.ExE -phunter2",
+        ] {
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+        }
+        assert_eq!(
+            redact_command(&words(&["mysql.cmd", "-phunter2"])),
+            ["mysql.cmd", "-p[redacted]"]
+        );
+        for line in ["mysql.txt -p1", "notes.cmd -phunter"] {
+            assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_end_the_quoted_text() {
+        // `\"` inside double quotes is a quote character, not the end of the quoted text, so a
+        // separator after it is still quoted and does not end the program's command.
+        for line in [
+            r#"curl -d "{\"url\":\"https://example.com/?a=1&b=2\"}" -ume:hunter2"#,
+            r#"curl -d "{\"msg\":\"a;b\"}" -ume:hunter2"#,
+            r#"curl -H "X-Note: \"a|b\"" -ume:hunter2"#,
+            r#"mysql -e "SELECT \"a;b\"" -phunter2"#,
+            r"mysql -e a\;b -phunter2",
+            r"mysql -phunter2\",
+        ] {
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+        }
+        for line in [r#"mysql -e "a\"b"; patch -p1"#, r"mysql -e 'a\'; patch -p1"] {
+            assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_substitution_glued_to_text_is_read() {
+        for line in [
+            r#"OUT=$(mysql -phunter2 -N -e "SELECT 1")"#,
+            "RES=$(curl -ume:hunter2 https://example.com)",
+            "OUT=`mysql -phunter2`",
+            r#"echo "res=$(mysql -phunter2)""#,
+        ] {
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+        }
+        for line in ["OUT=$(ls -la) && patch -p1", "echo $(date) -p1"] {
+            assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_shell_s_own_pwd_is_kept_and_spaces_before_the_value_are_read() {
+        for secret in [
+            "tool --pwd=hunter2",
+            "tool -pwd=hunter2",
+            "pwd=hunter2",
+            "DB_PASS = hunter2",
+            r#""db_pass" = "hunter2""#,
+            "tool --pass =hunter2",
+        ] {
+            assert!(is_redacted(&recorded(json!(secret))), "{secret:?} was kept");
+            assert!(is_redacted(&redact_message(secret)), "{secret:?} was kept");
+        }
+        let kept = recorded(json!(["tool", "--pwd=hunter2"]));
+        assert!(is_redacted(&kept[1]), "{kept}");
+        for plain in [
+            "PWD=/home/me",
+            "cd /home/me && PWD=/home/me make",
+            "a = b",
+            "x == y",
+        ] {
+            assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn every_program_known_to_take_a_password_against_p_is_read_so() {
+        for program in [
+            "7zz",
+            "7zzs",
+            "unrar-nonfree",
+            "unrar-free",
+            "mariadb-backup",
+            "mariabackup",
+            "xtrabackup",
+            "mydumper",
+            "myloader",
+            "mysqlslap",
+            "mariadb-slap",
+            "mysqlbinlog",
+            "mariadb-binlog",
+            "mysql_upgrade",
+            "mariadb-upgrade",
+            "mongodump",
+            "mongorestore",
+            "mongoexport",
+            "mongoimport",
+            "mongostat",
+            "mongotop",
+            "mongofiles",
+            "mongo",
+            "mongosh",
+        ] {
+            let line = format!("{program} -phunter2 db");
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+            assert_eq!(
+                redact_command(&words(&[program, "-phunter2", "db"])),
+                [program, "-p[redacted]", "db"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_glued_to_a_shell_separator_or_group_is_still_found() {
+        // A shell needs no space around `;`, `|`, `&` or a group, so neither does the program.
+        for line in [
+            "sh -c 'echo hi;mysql -phunter2'",
+            "echo hi&&mysql -phunter2",
+            "echo hi|mysql -phunter2",
+            "echo hi||mysql -phunter2",
+            "echo hi\nmysql -phunter2",
+            "(mysql -phunter2)",
+            "$(mysql -phunter2)",
+            "`mysql -phunter2`",
+            r#"cmd /c "echo ok&mysql -phunter2""#,
+            "&'mysql.exe' -phunter2",
+            r#"&"mysql" -phunter2"#,
+            "curl 'https://example.com/?a=1&b=2' -ume:hunter2",
+        ] {
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+            assert!(is_redacted(&redact_message(line)), "{line:?} was kept");
+        }
+        assert_eq!(
+            redact_command(&words(&["sh", "-c", "echo hi;mysql -phunter2"])),
+            ["sh", "-c", REDACTED]
+        );
+        // A separator outside quotes ends the program's command.
+        for line in [
+            "mysql -e 'select 1'\npatch -p1",
+            "mysql -e x;patch -p1",
+            "mysql -e x&&patch -p1",
+            "mysql -e x|patch -p1",
+        ] {
+            assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn short_flags_of_programs_that_take_no_secret_that_way_are_kept() {
+        // Most programs use `-p` and `-u` for ports, paths, processes and much else.
+        for line in [
+            "find . -path '*.rs' -print0",
+            "find . -perm 644",
+            "find . -name target -prune",
+            "ffmpeg -i in.mkv -pix_fmt yuv420p -preset fast -profile:v high out.mp4",
+            "ffmpeg -protocol_whitelist file -use_absolute_path 1 -i list.txt",
+            "gcc -pthread -pipe -pedantic main.c",
+            "go test -parallel 4 ./...",
+            "git status -uno",
+            "diff -urN a b",
+            "diff -u3 a b",
+            "patch -p1",
+            "mkdir -pv /home/me/a",
+            "cp -pr a b",
+            "docker run -p8080:80 nginx",
+            "ssh -p2222 tower",
+            "ps -p1234",
+            "mysql -uroot db",
+            "curl -uroot https://example.com",
+            "mysql -e 'select 1' | patch -p1",
+            "Cannot run patch -p1: not found.",
+            "find: unknown predicate `-print0'",
+            "ls -la /home/me",
+            "-Phunter",
+            "x-ploit",
+        ] {
+            assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
+            assert_eq!(redact_message(line), json!(line), "{line:?}");
+            let argv: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(redact_command(&words(&argv)), argv, "{line:?}");
+            assert_eq!(recorded(json!(argv)), json!(argv), "{line:?}");
+        }
     }
 
     #[test]

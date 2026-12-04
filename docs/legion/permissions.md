@@ -117,6 +117,27 @@ role that does not allow `effect:admin`:
   `~/.config/github-copilot`.
 - **Browser profiles**: Firefox, Chrome, Chromium, Brave, and Edge profile directories across
   Linux, macOS, and Windows.
+- **The Legion app's own data**: `~/.local/share/com.x1f4r.legion`,
+  `~/Library/Application Support/com.x1f4r.legion`, `~/AppData/Roaming/com.x1f4r.legion` and
+  `~/AppData/Local/com.x1f4r.legion`, where the desktop app keeps this device's private key, its
+  pairings, the host keys it pins, and its update floor. Reading the key would let a role log in
+  as this device wherever it is paired. When `$XDG_DATA_HOME`, `%APPDATA%` or `%LOCALAPPDATA%`
+  moves application data elsewhere, `com.x1f4r.legion` there is protected too.
+- **Legion's own program**: the directory the running `legion` executable is in, such as
+  `~/.local/bin`. Every forced `legion gate` command runs that program, so a role that could
+  replace it, or put another program beside it on the `PATH`, would run code as the account at the
+  next session. When the program is run through a symbolic link, as Homebrew installs it
+  (`/opt/homebrew/bin/legion` leading into the Cellar), the link's directory is protected as well
+  as the program's, hop by hop along a chain of links, even while an update leaves a link leading
+  nowhere for a moment. A linked directory on the way (`~/tools/bin -> ~/dotfiles/bin`, or a
+  version manager's `current -> 1.2.3`, a directory junction on Windows) is protected as a link,
+  so it cannot be moved or replaced,
+  while what is beside it stays open. When a program or link sits in the home directory itself, or
+  in a directory holding it, only that file is protected. The path is the one recorded when Legion started, so the protection
+  holds while an update replaces the program. Only changes are refused here: roles may still read
+  and list the directory, so a program run from a shared directory such as `/usr/bin` or
+  `~/Downloads` leaves it readable but keeps everything in it from being changed. Install `legion`
+  in a directory of its own, such as `~/.local/bin`, rather than a download or sync folder.
 
 A broad root such as `paths = ["~/**"]` does **not** opt in: to allow a non-admin role to touch one
 of these locations, the role's `paths` must explicitly name the location (or a path inside it). This
@@ -501,9 +522,18 @@ Before writing to `audit.jsonl`, sensitive arguments and error messages are repl
 - Environment maps (`env`): variable names are kept and every value is replaced by its byte length.
 - Keys naming a secret (`password`, `passwd`, `passphrase`, `secret`, `token`, `credential`,
   `cookie`, `authorization`, `api_key`, `apikey`, `private_key`, `access_key`, whole keys `auth`,
-  `pass`, `pw`, `pwd`, and endings `_key`, `_auth`, `_pass`, matching `-` and `_` case-insensitively).
+  `pass`, `pw`, `pwd`, `sshpass`, and endings `_key`, `_auth`, `_pass`, `_pwd`, matching `-` and
+  `_` case-insensitively). Inside a string, those whole keys and endings, and the `--user` flag,
+  count when given a value with `=`, spaces or quotes allowed before it: `DB_PASS=…`,
+  `DB_PASS = …`, `MYSQL_PWD=…`, `--pwd=…`, `--pass=…`, `--user=me:…` (the shell's own `PWD=`, its
+  working directory, is kept).
 - Argument values following secret flags (`-p`, `-u`, `--user`, `--password`, `--token`,
-  `--api-key`, etc.).
+  `--api-key`, etc.), and a password written against the flag in the same word by a program
+  that takes one so: `-phunter2` after the MySQL, MariaDB and MongoDB tools, `sshpass`, `7z` or
+  `rar`, and `-ume:hunter2` after `curl`, whether in an argument list or a command line in one
+  string, where the program may follow `;`, `|`, `&` or a line break without a space or sit inside
+  `( )`, `$( )` or backticks. Other programs' `-p` and `-u` flags (`ssh -p2222`, `patch -p1`,
+  `find -print0`) are kept.
 - Strings containing PEM markers (`-----BEGIN`), auth headers (`Bearer `, `Basic `, `Digest `,
   `Token `), known service token prefixes (including Legion's `lgn_`, GitHub `ghp_`/`github_pat_`,
   AWS `AKIA`/`ASIA`, OpenAI/Stripe `sk-`, Slack `xox*`, etc.), JWTs (`eyJ...`), URLs with
