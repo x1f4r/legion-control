@@ -76,6 +76,10 @@ fn main() -> ExitCode {
             a_refusal_before_the_body_is_read_still_arrives,
         ),
         (
+            "a_slow_download_with_an_unread_body_arrives_in_full",
+            a_slow_download_with_an_unread_body_arrives_in_full,
+        ),
+        (
             "mcp_over_http_in_both_revisions",
             mcp_over_http_in_both_revisions,
         ),
@@ -1053,36 +1057,165 @@ fn a_body_too_large_is_refused() {
     assert_eq!(reply.status, 200);
 }
 
-/// A refusal sent before the body is read reaches a client that already sent all of its body.
+/// A refusal sent before the body is read reaches a client that already sent all of its body,
+/// in full and ended by a close rather than a reset.
 ///
-/// The client looks only once the server has answered, so the body bytes the server never read
-/// are already waiting there. Closing on them resets the connection, and Windows then discards the
+/// Closing a socket on bytes it never read resets the connection, and Windows then discards the
 /// reply before the client reads it; Linux keeps the reply readable but reports the reset.
 fn a_refusal_before_the_body_is_read_still_arrives() {
     let fixture = Fixture::new();
     let server = Server::start(&fixture.home);
-    // Larger than the server reads in one go with the headers, small enough for the socket
-    // buffers to hold, so sending it never waits on the server.
+    let host = format!("Host: 127.0.0.1:{}\r\n", server.port);
+    // More than the server takes in with the headers, or drains before it gives up on a
+    // connection whose body it did not read, so it has to close on the rest; less than the socket
+    // buffers hold, so sending it all never waits on the server and a reset shows when reading.
     let body = vec![b' '; 32 * 1024];
-    let mut stranger = auth(Some("not-a-token"));
-    stranger.push(("Content-Type", "application/json".to_owned()));
-    let gone = Mcp {
-        server: &server,
-        token: &fixture.phone,
-        path: "/mcp",
-        session: Some("no-such-session".to_owned()),
-        inline: false,
-        next_id: 0,
+    let length = format!("Content-Length: {}\r\n", body.len());
+    let stranger =
+        format!("POST /v1/call HTTP/1.1\r\n{host}Authorization: Bearer not-a-token\r\n{length}");
+    let gone = format!(
+        "POST /mcp HTTP/1.1\r\n{host}Authorization: Bearer {}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Session-Id: no-such-session\r\n{length}",
+        fixture.phone
+    );
+    let cases = [
+        (
+            "a wrong token",
+            format!("{stranger}Connection: close\r\n\r\n"),
+            401,
+        ),
+        ("a wrong token, kept alive", format!("{stranger}\r\n"), 401),
+        (
+            "an unknown session",
+            format!("{gone}Connection: close\r\n\r\n"),
+            404,
+        ),
+        // Hyper answers a request it cannot parse itself, before any of this server's code runs.
+        (
+            "an unreadable length",
+            format!("POST /v1/call HTTP/1.1\r\n{host}Content-Length: many\r\n\r\n"),
+            400,
+        ),
+    ];
+    for (case, head, refused) in cases {
+        let mut stream = sent_raw(server.port, &head, &body);
+        // Wait for the reply, then give a reset that would follow it time to arrive: Linux
+        // leaves the reply readable after one, and only the socket's error shows it.
+        stream.peek(&mut [0]).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let (status, _) = read_whole(&mut stream, case, 4096, None);
+        assert_eq!(status, refused, "{case}");
     }
-    .headers("tools/list", None);
-    for (path, headers, refused) in [("/v1/call", stranger, 401), ("/mcp", gone, 404)] {
-        let stream = send(server.port, "POST", path, &headers, &body);
-        // Well past the delay a wrong token waits before it is refused.
-        std::thread::sleep(Duration::from_secs(1));
-        assert!(stream.take_error().unwrap().is_none(), "{path} was reset");
-        let (status, _) = read_head(&mut BufReader::new(stream));
-        assert_eq!(status, refused, "{path}");
+}
+
+/// A response is not cut short when the client reads it slowly and the server never read the
+/// request's body: what the server still holds to send goes out before it shuts the socket.
+fn a_slow_download_with_an_unread_body_arrives_in_full() {
+    let fixture = Fixture::new();
+    let server = Server::start(&fixture.home);
+    // Not a whole number of the chunks content is sent in, so the last write is a short one.
+    let bytes: Vec<u8> = (0..512 * 1024 + 10_000).map(|i| (i % 251) as u8).collect();
+    std::fs::write(fixture.home.home().join("big.bin"), &bytes).unwrap();
+    let created = server.post(
+        "/v1/content",
+        Some(&fixture.admin),
+        &json!({"path": "~/big.bin"}),
+    );
+    assert_eq!(created.status, 200, "{}", created.text());
+    let url = created.json()["url"].as_str().unwrap().to_owned();
+    let body = vec![b' '; 32 * 1024];
+    let head = format!(
+        "GET {url} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        server.port,
+        body.len()
+    );
+    // A small receive buffer read slowly keeps the socket nearly full, so the server's last writes
+    // wait on it. A server that closes before they are out cuts the download short in most runs.
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket
+        .connect(&std::net::SocketAddr::from(([127, 0, 0, 1], server.port)).into())
+        .unwrap();
+    let mut stream = TcpStream::from(socket);
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&body).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let pace = Some(Duration::from_millis(2));
+    let (status, received) = read_whole(&mut stream, "the download", 1024, pace);
+    assert_eq!(status, 200);
+    assert_eq!(received.len(), bytes.len());
+    assert!(received == bytes, "the download arrived changed");
+}
+
+/// Opens a connection and sends `head` and then `body`, which the server may refuse to take.
+fn sent_raw(port: u16, head: &str, body: &[u8]) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    let _ = stream.write_all(body);
+    stream
+}
+
+/// Reads a response and then the connection to its end, which must be a close and not a reset,
+/// and returns its status and body, whose length must be the one it declares. With a `pace`, it
+/// waits that long between reads of `piece` bytes.
+fn read_whole(
+    stream: &mut TcpStream,
+    case: &str,
+    piece: usize,
+    pace: Option<Duration>,
+) -> (u16, Vec<u8>) {
+    assert!(
+        stream.take_error().unwrap().is_none(),
+        "{case}: the connection was reset"
+    );
+    let mut everything = Vec::new();
+    let mut piece = vec![0; piece];
+    loop {
+        match stream.read(&mut piece) {
+            Ok(0) => break,
+            Ok(read) => everything.extend_from_slice(&piece[..read]),
+            Err(error) => panic!(
+                "{case}: the connection ended in {error} after {} bytes",
+                everything.len()
+            ),
+        }
+        if let Some(pace) = pace {
+            std::thread::sleep(pace);
+        }
     }
+    assert!(
+        stream.take_error().unwrap().is_none(),
+        "{case}: the connection was reset"
+    );
+    let mut reader = BufReader::new(&everything[..]);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("{case}: {line:?} is not a status line"))
+        .parse()
+        .unwrap();
+    let mut length = None;
+    loop {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = Vec::new();
+    reader.read_to_end(&mut body).unwrap();
+    if let Some(length) = length {
+        assert_eq!(body.len(), length, "{case}: the body is cut short");
+    }
+    (status, body)
 }
 
 /// An MCP client over HTTP.
