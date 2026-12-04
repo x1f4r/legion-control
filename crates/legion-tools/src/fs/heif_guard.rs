@@ -570,6 +570,21 @@ mod tests {
         let mut cut = iloc(4, 2, 4);
         cut.truncate(cut.len() - 5);
         assert_eq!(check_structure(&heif(&[cut])), Ok(()));
+
+        // Version 1 and 2 extents may carry only an index: 4 bytes each, no offset or length.
+        // Those are not zero-width, and the walk must step over them to reach the next item.
+        let mut indexed = vec![0x00, 0x04];
+        indexed.extend_from_slice(&2u16.to_be_bytes());
+        for id in 1..=2u16 {
+            indexed.extend_from_slice(&id.to_be_bytes());
+            indexed.extend_from_slice(&[0, 0, 0, 0]); // construction method, data reference
+            indexed.extend_from_slice(&3u16.to_be_bytes());
+            indexed.extend_from_slice(&[0; 12]);
+        }
+        assert_eq!(
+            check_structure(&heif(&[full(b"iloc", 1, &indexed)])),
+            Ok(())
+        );
     }
 
     /// Writes an SPS NAL unit (header included) for a `width` x `height` 4:2:0 picture with
