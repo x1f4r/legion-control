@@ -158,11 +158,12 @@ browserTest(
       await page.goto(`${server.url}/?mock#/files/@favourites`, { waitUntil: 'domcontentloaded' });
       assert.equal(await page.locator('.list a.row', { hasText: 'Guide.md' }).count(), 0);
 
-      // 4. Vanish a starred/pinned file on pi outside Legion -> dimmed tile & row ("Moved or deleted"),
-      //    "Find it" lands on search, "Remove" removes.
-      // Passport.pdf is pinned on pi in the mock fixture.
+      // 4. Vanish a starred/pinned file AND its parent folder on pi outside Legion -> dimmed tile &
+      //    row ("Moved or deleted"), "Find it" walks up to the nearest existing parent (/home/me,
+      //    killing UN3), and "Remove" removes.
+      // Passport.pdf is pinned at /home/me/Documents/Passport.pdf on pi in the mock fixture.
       const vanished = await page.evaluate(() =>
-        window.__LEGION_MOCK__.vanishPath('pi', '/home/me/Documents/Passport.pdf', { gone: 'missing' }),
+        window.__LEGION_MOCK__.vanishPath('pi', '/home/me/Documents', { gone: 'missing' }),
       );
       assert.equal(vanished, true);
 
@@ -200,6 +201,11 @@ browserTest(
       await page.waitForFunction(() => window.location.hash.includes('/@search'));
       const searchHash = await page.evaluate(() => window.location.hash);
       assert.match(searchHash, /q=Passport\.pdf/);
+      assert.match(
+        searchHash,
+        /[?&]p=%2Fhome%2Fme(?:&|$)/,
+        `Find it must walk up past deleted /home/me/Documents to nearest existing parent /home/me, got ${searchHash}`,
+      );
 
       // Go back to Favourites and remove it via the missing sheet.
       await page.goto(`${server.url}/?mock#/files/@favourites`, { waitUntil: 'domcontentloaded' });
@@ -249,12 +255,13 @@ browserTest(
         () => ![...document.querySelectorAll('.list a.row')].some((el) => el.textContent.includes('long-log.txt')),
       );
 
-      // 5c. SendToSheet automatically drops missing recent destinations on a reachable machine.
+      // 5c. SendToSheet automatically drops missing recent destinations on a reachable machine
+      //     AND hides missing pinned folders (killing UN6).
       await page.evaluate(() => {
         const key = 'legion.files.recentDirs.v1';
         window.localStorage.setItem(
           key,
-          JSON.stringify({ pi: ['/home/me/VanishedDest', '/home/me/Documents'] }),
+          JSON.stringify({ pi: ['/home/me/VanishedDest', '/home/me/Films'] }),
         );
       });
       await page.goto(`${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FDocuments`, {
@@ -268,7 +275,19 @@ browserTest(
         const parsed = JSON.parse(raw);
         return Array.isArray(parsed.pi) && !parsed.pi.includes('/home/me/VanishedDest');
       });
-      await page.waitForFunction(() => document.activeElement?.classList.contains('sheet'));
+      // Switch Send-to destination to tower and open its folder picker: Photos (/home/me/Pictures,
+      // vanished in step 5) is a pinned folder on tower and must NOT be offered (kills UN6).
+      await page.locator('.sheet [role="radio"]', { hasText: 'tower' }).click();
+      await page.locator('.sheet .label', { hasText: 'Folder on tower' }).waitFor();
+      await page.locator('.sheet .label:has-text("Folder on tower") + .list button.row').click();
+      await page.locator('.sheet .label', { hasText: 'Choose folder on tower' }).waitFor();
+      assert.equal(
+        await page.locator('.sheet button', { hasText: 'Photos' }).count(),
+        0,
+        'SendToSheet must hide missing pinned folder Photos',
+      );
+      await page.locator('.sheet button', { hasText: 'Back' }).click();
+      await page.locator('.sheet .label', { hasText: 'Folder on tower' }).waitFor();
       await page.keyboard.press('Escape');
       await page.locator('.sheet').waitFor({ state: 'detached' });
 

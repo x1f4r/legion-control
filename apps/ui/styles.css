@@ -4535,11 +4535,6 @@ button.row:active {
   font-size: var(--text-sub);
 }
 
-.sheet-sub {
-  margin: 0 0 12px;
-  color: var(--dim);
-}
-
 .sheet h2 {
   overflow-wrap: anywhere;
 }

@@ -305,7 +305,8 @@ test('music controller updates native Android Media3 queue with loadQueue + seek
     durationMs: 180_000,
   });
 
-  // 1. Renaming a sibling track reloads the native queue with the updated path and seeks to 42.5s.
+  // 1. Renaming a sibling track updates queue metadata without reloading/restarting the active
+  //    native track; advancing with next() flushes loadQueue onto the renamed sibling.
   loadCalls.length = 0;
   commands.length = 0;
   const changedSibling = controller.applyPathChange(
@@ -317,34 +318,50 @@ test('music controller updates native Android Media3 queue with loadQueue + seek
   assert.equal(changedSibling, true);
   await Promise.resolve();
   assert.equal(dismissed, 0);
+  assert.equal(loadCalls.length, 0, 'sibling rename must not restart the active Android Media3 track');
+  assert.equal(controller.getState().queue.next?.path, '/home/me/Music/02-renamed.mp3');
+
+  // Advancing to next() flushes the deferred queue directly onto the renamed track.
+  controller.next();
+  await Promise.resolve();
   assert.equal(loadCalls.length, 1);
   assert.deepEqual(
     loadCalls[0].tracks.map((t) => t.path),
     ['/home/me/Music/01.mp3', '/home/me/Music/02-renamed.mp3'],
   );
-  assert.equal(loadCalls[0].startIndex, 0);
+  assert.equal(loadCalls[0].startIndex, 1);
   assert.equal(loadCalls[0].autoPlay, true);
-  assert.deepEqual(commands, [{ name: 'seek', payload: { positionMs: 42_500 } }]);
 
-  // 2. Renaming the active playing track reloads the native queue in place + seeks without dismissing!
+  // Restore position on track 2 at 42.5s and rename the active playing track itself.
+  stateCb?.({
+    loaded: true,
+    machine: 'tower',
+    path: '/home/me/Music/02-renamed.mp3',
+    name: '02-renamed.mp3',
+    playing: true,
+    positionMs: 42_500,
+    durationMs: 180_000,
+  });
+
+  // 2. Renaming the active playing track reloads the native queue in place + seeks without dismissing.
   loadCalls.length = 0;
   commands.length = 0;
   const changedCurrent = controller.applyPathChange(
     'tower',
-    '/home/me/Music/01.mp3',
-    '/home/me/Music/01-renamed.mp3',
+    '/home/me/Music/02-renamed.mp3',
+    '/home/me/Music/02-final.mp3',
     false,
   );
   assert.equal(changedCurrent, true);
   await Promise.resolve();
   assert.equal(dismissed, 0);
-  assert.equal(controller.getState().path, '/home/me/Music/01-renamed.mp3');
+  assert.equal(controller.getState().path, '/home/me/Music/02-final.mp3');
   assert.equal(loadCalls.length, 1);
   assert.deepEqual(
     loadCalls[0].tracks.map((t) => t.path),
-    ['/home/me/Music/01-renamed.mp3', '/home/me/Music/02-renamed.mp3'],
+    ['/home/me/Music/01.mp3', '/home/me/Music/02-final.mp3'],
   );
-  assert.equal(loadCalls[0].startIndex, 0);
+  assert.equal(loadCalls[0].startIndex, 1);
   assert.equal(loadCalls[0].autoPlay, true);
   assert.deepEqual(commands, [{ name: 'seek', payload: { positionMs: 42_500 } }]);
 

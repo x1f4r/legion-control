@@ -145,6 +145,7 @@ export function createMusicController({
   const nativeAudio = link?.nativeAudio && typeof link.nativeAudio === 'object' ? link.nativeAudio : null;
   const iosAudio = link?.iosAudio && typeof link.iosAudio === 'object' ? link.iosAudio : null;
   const usingNative = Boolean(nativeAudio);
+  let nativeQueueDirty = false;
 
   let state = {
     loaded: false,
@@ -766,6 +767,7 @@ export function createMusicController({
     loadTrackMetadata(machine, path, effectiveEntry, caps || state.caps);
 
     if (usingNative) {
+      nativeQueueDirty = false;
       // On Android, Media3 MediaSessionService owns the queue, fresh URL minting, cover updates,
       // lock-screen controls, audio focus, becoming-noisy, and 10-minute paused auto-dismiss.
       nativeAudio
@@ -833,6 +835,46 @@ export function createMusicController({
 
     const nextMachine = typeof raw.machine === 'string' ? raw.machine : state.machine;
     const nextPath = typeof raw.path === 'string' ? raw.path : state.path;
+    if (
+      nativeQueueDirty &&
+      state.loaded &&
+      nextMachine === state.machine &&
+      nextPath &&
+      nextPath !== state.path &&
+      state.siblings.length > 0 &&
+      !state.siblings.some((s) => s.path === nextPath)
+    ) {
+      // Media3 auto-advanced onto a sibling path that was renamed or deleted while the active
+      // track kept playing uninterrupted; switch cleanly to the updated queue's next track.
+      const fallback = state.queue.next || state.siblings[0];
+      nativeQueueDirty = false;
+      if (fallback) {
+        const nextQueue = resolveMusicQueueState(state.siblings, fallback.path, {
+          shuffle: state.shuffle,
+          shuffledPaths: state.queue.shuffledPaths,
+          repeat: state.repeat,
+        });
+        setState(
+          {
+            path: fallback.path,
+            name: fallback.name || baseFileName(fallback.path),
+            entry: fallback,
+            queue: nextQueue,
+            mediaLoading: true,
+            mediaError: null,
+            currentTime: 0,
+          },
+          { syncMedia: false },
+        );
+        loadTrackMetadata(state.machine, fallback.path, fallback, state.caps);
+        reloadNativeQueue(nextQueue, {
+          positionSec: 0,
+          autoPlay: Boolean(raw.playing ?? state.playing),
+          targetKey: fileKeyOf(state.machine, fallback.path),
+        });
+        return;
+      }
+    }
     const hydratedSiblings =
       state.siblings.length > 0
         ? state.siblings
@@ -1300,6 +1342,36 @@ export function createMusicController({
   function prev() {
     if (!state.loaded) return;
     if (usingNative) {
+      if (nativeQueueDirty) {
+        const decision = resolveMusicPrevAction(state.queue, state.currentTime);
+        if (decision.action === 'prev' && decision.entry) {
+          const target = decision.entry;
+          const nextQueue = resolveMusicQueueState(state.siblings, target.path, {
+            shuffle: state.shuffle,
+            shuffledPaths: state.queue.shuffledPaths,
+            repeat: state.repeat,
+          });
+          setState(
+            {
+              path: target.path,
+              name: target.name || baseFileName(target.path),
+              entry: target,
+              queue: nextQueue,
+              mediaLoading: true,
+              mediaError: null,
+              currentTime: 0,
+            },
+            { syncMedia: false },
+          );
+          loadTrackMetadata(state.machine, target.path, target, state.caps);
+          reloadNativeQueue(nextQueue, {
+            positionSec: 0,
+            autoPlay: Boolean(state.playing),
+            targetKey: fileKeyOf(state.machine, target.path),
+          });
+          return;
+        }
+      }
       nativeAudio.command('prev').catch(() => {});
       return;
     }
@@ -1334,6 +1406,33 @@ export function createMusicController({
     if (!state.loaded) return;
     if (usingNative) {
       if (state.queue.next) {
+        if (nativeQueueDirty) {
+          const target = state.queue.next;
+          const nextQueue = resolveMusicQueueState(state.siblings, target.path, {
+            shuffle: state.shuffle,
+            shuffledPaths: state.queue.shuffledPaths,
+            repeat: state.repeat,
+          });
+          setState(
+            {
+              path: target.path,
+              name: target.name || baseFileName(target.path),
+              entry: target,
+              queue: nextQueue,
+              mediaLoading: true,
+              mediaError: null,
+              currentTime: 0,
+            },
+            { syncMedia: false },
+          );
+          loadTrackMetadata(state.machine, target.path, target, state.caps);
+          reloadNativeQueue(nextQueue, {
+            positionSec: 0,
+            autoPlay: Boolean(state.playing),
+            targetKey: fileKeyOf(state.machine, target.path),
+          });
+          return;
+        }
         nativeAudio.command('next').catch(() => {});
       }
       return;
@@ -1463,6 +1562,7 @@ export function createMusicController({
 
   function dismiss() {
     if (!state.loaded) return;
+    nativeQueueDirty = false;
     saveCurrentResume();
     cancelPausedDismiss();
     clearStallTimer();
@@ -1720,6 +1820,7 @@ export function createMusicController({
 
   function reloadNativeQueue(nextQueue, { positionSec = 0, autoPlay = false, targetKey = null } = {}) {
     if (!usingNative || !nextQueue?.items?.length) return;
+    nativeQueueDirty = false;
     const seekMs = Math.max(0, Math.round(positionSec * 1000));
     nativeAudio
       .loadQueue({
@@ -1785,11 +1886,9 @@ export function createMusicController({
       });
       setState({ siblings: nextSiblings, queue: nextQueue });
       if (usingNative) {
-        reloadNativeQueue(nextQueue, {
-          positionSec: state.currentTime,
-          autoPlay: Boolean(state.playing),
-          targetKey: fileKeyOf(state.machine, state.path),
-        });
+        // Keep the active native track playing uninterrupted; flush the updated queue when
+        // advancing to another track.
+        nativeQueueDirty = true;
       }
       return true;
     }
@@ -1891,11 +1990,7 @@ export function createMusicController({
     });
     setState({ siblings: nextSiblings, queue: nextQueue });
     if (usingNative) {
-      reloadNativeQueue(nextQueue, {
-        positionSec: state.currentTime,
-        autoPlay: Boolean(state.playing),
-        targetKey: fileKeyOf(state.machine, state.path),
-      });
+      nativeQueueDirty = true;
     }
     return true;
   }
