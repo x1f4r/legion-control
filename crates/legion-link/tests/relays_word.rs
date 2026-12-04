@@ -797,14 +797,25 @@ async fn a_relay_cannot_pass_its_hello_error_off_as_a_seal_refusal() {
 /// `pi` is reached through `tower` and `hub`, both of which pass the call on. The tool on `pi`
 /// fails with its own `unknown_machine` (it was asked about a machine its fleet does not list).
 /// That is `pi`'s answer, not a relay that does not know `pi`: the tool must run once, and the
-/// caller gets that answer.
+/// caller gets that answer. So it goes when the answer names `tower` in `details.relay` too: only
+/// this device attributes a failure to a relay.
 #[tokio::test]
 async fn a_targets_own_unknown_machine_error_ends_the_call() {
+    for details in [
+        json!({ "reason": "unknown_machine", "target": "ghost" }),
+        json!({ "reason": "unknown_machine", "target": "ghost", "relay": "tower" }),
+    ] {
+        target_unknown_machine_ends_the_call(details).await;
+    }
+}
+
+async fn target_unknown_machine_ends_the_call(details: Value) {
     let runs = Arc::new(AtomicUsize::new(0));
     let opener: legion_link::SessionOpener = {
         let runs = Arc::clone(&runs);
         Arc::new(move |entry, _key, cancel| {
             let runs = Arc::clone(&runs);
+            let details = details.clone();
             Box::pin(async move {
                 let node: &'static str = match entry.node.as_str() {
                     "tower" => "tower",
@@ -826,9 +837,7 @@ async fn a_targets_own_unknown_machine_error_ends_the_call() {
                                 "There is no machine called ghost in fleet.toml on pi.",
                             )
                             .with_machine("pi")
-                            .with_details(
-                                json!({ "reason": "unknown_machine", "target": "ghost" }),
-                            );
+                            .with_details(details.clone());
                             Response::error(
                                 req.id,
                                 legion_link::proto::RpcError {
