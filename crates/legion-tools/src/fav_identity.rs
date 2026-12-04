@@ -289,6 +289,50 @@ pub fn record_entry_blocking(paths: &Paths, id: &str, record: &FavoriteRecord, l
     }
 }
 
+/// Captures filesystem identity for any live local favourite in `favorites` not yet present in the
+/// sidecar (metadata lookups only, zero directory scans). Used right after a `favorites.toml` sync
+/// merge or on `fav.list` so newly synced local favourites record their identity even within the
+/// routine 60 s pass debounce or over one-shot SSH RPC calls.
+pub fn record_uncaptured_entries_blocking(
+    paths: &Paths,
+    favorites: &FavoritesFile,
+    node_name: &str,
+) -> usize {
+    let home = paths.home();
+    let initial = load_sidecar(paths);
+    let mut captured = Vec::new();
+    for (id, rec) in &favorites.entries {
+        if rec.machine != node_name || initial.entries.contains_key(id) {
+            continue;
+        }
+        if validate_path_for_os(&rec.path, Some(TargetOs::HOST)).is_err() {
+            continue;
+        }
+        let local_path = expand_tilde_for_host(&rec.path, home);
+        if let Some(entry) = capture_identity(&rec.path, rec.kind, &local_path) {
+            captured.push((id.clone(), entry));
+        }
+    }
+    if captured.is_empty() {
+        return 0;
+    }
+    let Some(_lock) = acquire_sidecar_lock(paths) else {
+        return 0;
+    };
+    let mut sidecar = load_sidecar(paths);
+    let mut added = 0usize;
+    for (id, entry) in captured {
+        if let std::collections::btree_map::Entry::Vacant(slot) = sidecar.entries.entry(id) {
+            slot.insert(entry);
+            added += 1;
+        }
+    }
+    if added > 0 {
+        let _ = save_sidecar(paths, &sidecar);
+    }
+    added
+}
+
 /// Removes one or more favourite ids from the sidecar (`fav.remove`, tombstones, path removal).
 pub fn remove_entries_blocking(paths: &Paths, ids: &[String]) {
     if ids.is_empty() {
@@ -1929,5 +1973,39 @@ mod tests {
         );
         refresh_blocking(&paths, "tower");
         assert!(load_sidecar(&paths).entries.contains_key(&id_extra));
+
+        // 8. A newly synced local favourite arriving within the 60 s routine debounce still gets
+        //    its identity recorded by record_uncaptured_entries_blocking so a subsequent external
+        //    rename can be followed immediately.
+        let synced_file = notes.join("synced-before-rename.txt");
+        std::fs::write(&synced_file, b"synced").unwrap();
+        let id_synced = seed_favorite(
+            &paths,
+            "tower",
+            &synced_file,
+            FavoriteKind::File,
+            None,
+            false,
+        );
+        assert!(
+            !load_sidecar(&paths).entries.contains_key(&id_synced),
+            "freshly synced entry is not yet in sidecar"
+        );
+        let favs_after_sync = load_favorites_snapshot(&paths).unwrap();
+        assert_eq!(
+            record_uncaptured_entries_blocking(&paths, &favs_after_sync, "tower"),
+            1
+        );
+        assert_eq!(
+            record_uncaptured_entries_blocking(&paths, &favs_after_sync, "tower"),
+            0,
+            "second call is a no-op once recorded"
+        );
+        assert!(
+            load_sidecar(&paths)
+                .entries
+                .get(&id_synced)
+                .is_some_and(StoredIdentity::has_followable_identity)
+        );
     }
 }

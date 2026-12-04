@@ -1744,6 +1744,10 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<ListResult, ToolError> {
                 let dropped = report
                     .dropped_live_for_size
                     .max(read_truncation_notice(&paths));
+                if crate::fav_identity::record_uncaptured_entries_blocking(&paths, &file, &here) > 0
+                {
+                    // Newly synced or edited local favourites now have their identities recorded.
+                }
                 let sidecar = crate::fav_identity::load_sidecar(&paths);
                 let has_newly_missing = file.entries.iter().any(|(id, rec)| {
                     if rec.machine != here {

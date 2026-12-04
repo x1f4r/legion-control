@@ -1273,6 +1273,17 @@ async fn apply_local_write(
             .values()
             .any(|rec| rec.machine == ctx.node_name())
         {
+            let paths_id = ctx.paths().clone();
+            let merged_favs = merge_outcome.favorites.clone();
+            let node_name = ctx.node_name().to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                legion_tools::fav_identity::record_uncaptured_entries_blocking(
+                    &paths_id,
+                    &merged_favs,
+                    &node_name,
+                );
+            })
+            .await;
             legion_tools::fav_identity::spawn_post_merge_refresh(
                 ctx.node(),
                 ctx.door(),
