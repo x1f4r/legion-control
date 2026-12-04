@@ -2147,8 +2147,9 @@ fn refuse_reserved_node_name(node: &str) -> Result<(), AppError> {
     .with_details(serde_json::json!({ "reason": "reserved_name", "node": LOCAL_NODE_ID })))
 }
 
-/// Drops a learned machine named `local` from `link` and from `report`: the name is kept for this
-/// computer's own local pipe, so a fleet machine announcing it is never stored or shown.
+/// Drops a learned machine named `local` from `link` and from every list in `report`: the name is
+/// kept for this computer's own local pipe, so a fleet machine announcing it is never stored or
+/// shown.
 async fn drop_reserved_learned_node(link: &Link, report: &mut legion_link::LearnReport) {
     if link
         .config()
@@ -2160,6 +2161,15 @@ async fn drop_reserved_learned_node(link: &Link, report: &mut legion_link::Learn
     report.added.retain(|m| m != LOCAL_NODE_ID);
     report.updated.retain(|m| m != LOCAL_NODE_ID);
     report.identity_changed.retain(|m| m != LOCAL_NODE_ID);
+    report.disagreements.retain(|m| m != LOCAL_NODE_ID);
+    report
+        .disagreement_details
+        .retain(|d| d.machine != LOCAL_NODE_ID);
+    report.unreachable.retain(|m| m != LOCAL_NODE_ID);
+    report.rejected.retain(|m| m != LOCAL_NODE_ID);
+    report
+        .rejected_details
+        .retain(|r| r.machine != LOCAL_NODE_ID);
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2844,9 +2854,26 @@ mod tests {
         cfg.upsert_node(learned("local"));
         cfg.upsert_node(learned("pi"));
         let link = Link::new(cfg);
+        let names = || vec!["local".to_owned(), "pi".to_owned()];
+        let disagreement = |machine: &str| legion_link::LearnDisagreement {
+            machine: machine.to_owned(),
+            reports: Vec::new(),
+        };
+        let rejection = |machine: &str| legion_link::LearnRejection {
+            machine: machine.to_owned(),
+            code: "name_mismatch".to_owned(),
+            reason: "answered under another name".to_owned(),
+            reported_by: Some("tower".to_owned()),
+        };
         let mut report = legion_link::LearnReport {
-            added: vec!["local".to_owned(), "pi".to_owned()],
-            updated: vec!["local".to_owned()],
+            added: names(),
+            updated: names(),
+            identity_changed: names(),
+            disagreements: names(),
+            disagreement_details: vec![disagreement("local"), disagreement("pi")],
+            unreachable: names(),
+            rejected: names(),
+            rejected_details: vec![rejection("local"), rejection("pi")],
             ..legion_link::LearnReport::default()
         };
 
@@ -2854,8 +2881,16 @@ mod tests {
 
         assert!(link.config().node("local").is_none());
         assert!(link.config().node("pi").is_some());
-        assert_eq!(report.added, vec!["pi".to_owned()]);
-        assert!(report.updated.is_empty());
+        let pi = vec!["pi".to_owned()];
+        assert_eq!(report.added, pi);
+        assert_eq!(report.updated, pi);
+        assert_eq!(report.identity_changed, pi);
+        assert_eq!(report.disagreements, pi);
+        assert_eq!(report.disagreement_details, vec![disagreement("pi")]);
+        assert_eq!(report.unreachable, pi);
+        assert_eq!(report.rejected, pi);
+        assert_eq!(report.rejected_details, vec![rejection("pi")]);
+
     }
 
     #[tokio::test]
