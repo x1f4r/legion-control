@@ -191,38 +191,7 @@ mod imp {
         )
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn birth_time(path: &Path, follow_symlinks: bool) -> Option<i128> {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-        #[allow(unsafe_code)]
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        #[allow(unsafe_code)]
-        let rc = unsafe {
-            if follow_symlinks {
-                libc::stat(c_path.as_ptr(), &mut st)
-            } else {
-                libc::lstat(c_path.as_ptr(), &mut st)
-            }
-        };
-        if rc != 0 {
-            return None;
-        }
-        let sec = st.st_birthtimespec.tv_sec;
-        let nsec = st.st_birthtimespec.tv_nsec;
-        if sec <= 0 && nsec == 0 {
-            return None;
-        }
-        Some(
-            i128::from(sec)
-                .saturating_mul(1_000_000_000)
-                .saturating_add(i128::from(nsec)),
-        )
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn birth_time(path: &Path, follow_symlinks: bool) -> Option<i128> {
         let meta = if follow_symlinks {
             fs::metadata(path).ok()?
