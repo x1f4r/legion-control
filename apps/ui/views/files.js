@@ -100,6 +100,27 @@ function isFavouriteMissing(item, reachableMap) {
   return true;
 }
 
+async function findNearestExistingParent({ link, capsStore, machine, targetPath, maxSteps = 6 }) {
+  if (!machine || !targetPath) return '~';
+  const statCall = (p) =>
+    capsStore
+      ? capsStore.call('fs.stat', { path: p }, { on: machine }).then((r) => r.value)
+      : link.call('fs.stat', { path: p }, { on: machine });
+  let cur = parentFilePath(targetPath);
+  for (let step = 0; step < maxSteps && cur; step += 1) {
+    try {
+      const st = await statCall(cur);
+      if (st) return cur;
+    } catch {
+      // Walk up on missing/unreadable ancestor.
+    }
+    const up = parentFilePath(cur);
+    if (!up || up === cur) break;
+    cur = up;
+  }
+  return '~';
+}
+
 async function runWithConcurrency(items, limit, worker) {
   const queue = [...items];
   const workers = Array.from({ length: Math.min(limit, queue.length) }, async () => {
@@ -2401,6 +2422,7 @@ export function FolderBrowser({
       if (activeSignal.aborted) return;
       if (!quiet) {
         lastLoadRef.current = null;
+        setResolvedPath(reqPath);
         setError(err);
         setLoading(false);
       } else {
@@ -2467,6 +2489,7 @@ export function FolderBrowser({
     const switchingDir = !prev || prev.machine !== machine || prev.path !== reqPath;
     if (switchingDir) {
       setJustAddedPaths(new Set());
+      setResolvedPath(reqPath);
       const cached = folderChanges ? folderChanges.getCached(machine, reqPath) : null;
       if (cached && cached.queryKey === queryKey) {
         setResolvedPath(cached.resolvedPath || reqPath);
@@ -2740,38 +2763,16 @@ export function FolderBrowser({
       return undefined;
     }
     let cancelled = false;
-    const startPath = resolvedPath || path || '~';
-    const statCall = (targetPath) =>
-      capsStore
-        ? capsStore.call('fs.stat', { path: targetPath }, { on: machine }).then((r) => r.value)
-        : link.call('fs.stat', { path: targetPath }, { on: machine });
-
-    (async () => {
-      let cur = parentFilePath(startPath);
-      let found = null;
-      for (let step = 0; step < 6 && cur; step += 1) {
-        try {
-          const st = await statCall(cur);
-          if (cancelled) return;
-          if (st) {
-            found = cur;
-            break;
-          }
-        } catch {
-          if (cancelled) return;
-        }
-        const up = parentFilePath(cur);
-        if (!up || up === cur) break;
-        cur = up;
-      }
+    const startPath = path || '~';
+    findNearestExistingParent({ link, capsStore, machine, targetPath: startPath, maxSteps: 6 }).then((found) => {
       if (!cancelled) {
         setNearestParent(found || '~');
       }
-    })();
+    });
     return () => {
       cancelled = true;
     };
-  }, [error?.code, reachable, machine, resolvedPath, path, capsStore, link]);
+  }, [error?.code, reachable, machine, path, capsStore, link]);
 
   const handleNearEnd = useCallback(() => {
     if (!isForegroundVisible(link)) return false;
@@ -3201,7 +3202,7 @@ export function FolderBrowser({
           `
         : isFileNotFoundError(error)
           ? (() => {
-              const targetPath = resolvedPath || path || '~';
+              const targetPath = path || '~';
               const folderName = baseFileName(targetPath) || formatPathForDisplay(targetPath, { technical });
               const directParent = parentFilePath(targetPath);
               const goTarget = nearestParent || directParent || '~';
@@ -3211,13 +3212,13 @@ export function FolderBrowser({
                 ? `${folderName} is not in ${formatPathForDisplay(directParent, { technical })} on ${machine} any more. It may have been moved, renamed or deleted.`
                 : `${formatPathForDisplay(targetPath, { technical })} is not on ${machine} any more. It may have been moved, renamed or deleted.`;
               return html`
-                <div class="said">
-                  <div class="viewer-said-icon" aria-hidden="true">
+                <div class="folder-not-found" role="status">
+                  <div class="folder-not-found-icon" aria-hidden="true">
                     <${Icon} name="files" />
                   </div>
                   <strong>This folder is no longer at this path</strong>
-                  <span class="path-wrap">${body}</span>
-                  <div class="viewer-said-actions">
+                  <p class="path-wrap">${body}</p>
+                  <div class="folder-not-found-actions">
                     <button
                       type="button"
                       class="btn primary"
@@ -4822,6 +4823,20 @@ export function FilesView({
     [localCaps.hasFavWrite, machineCapsFor, favourites, link, localNode, loadFavourites, onToast, technical, deviceNoun],
   );
 
+  const openFindItForMissing = useCallback(
+    async (machineName, targetPath) => {
+      const searchRoot = await findNearestExistingParent({
+        link,
+        capsStore,
+        machine: machineName,
+        targetPath,
+        maxSteps: 6,
+      }).catch(() => '~');
+      navigateHref(buildFindItHref(machineName, targetPath, { searchRoot }));
+    },
+    [link, capsStore, navigateHref],
+  );
+
   const openMissingFavSheet = useCallback(
     (item) => {
       if (!item) return;
@@ -4833,13 +4848,11 @@ export function FilesView({
         subtitle: missingReasonSubtitle(item),
         showFindIt,
         removeLabel: 'Remove from favourites',
-        onFindIt: showFindIt
-          ? () => navigateHref(buildFindItHref(item.machine, item.path))
-          : null,
+        onFindIt: showFindIt ? () => openFindItForMissing(item.machine, item.path) : null,
         onRemove: () => toggleStar(item.machine, { path: item.path, name: label }),
       });
     },
-    [filesActions, navigateHref, toggleStar],
+    [filesActions, openFindItForMissing, toggleStar],
   );
 
   const openMissingRecentSheet = useCallback(
@@ -4852,14 +4865,14 @@ export function FilesView({
         subtitle: 'Moved or deleted',
         showFindIt: true,
         removeLabel: 'Remove from Recent',
-        onFindIt: () => navigateHref(buildFindItHref(item.machine, item.path)),
+        onFindIt: () => openFindItForMissing(item.machine, item.path),
         onRemove: () => {
           removePathFromRecents(safeStorage(), item.machine, item.path, false);
           setRecentFiles(readRecentFiles(safeStorage()));
         },
       });
     },
-    [filesActions, navigateHref],
+    [filesActions, openFindItForMissing],
   );
 
   const startDownload = useCallback(

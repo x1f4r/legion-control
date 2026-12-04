@@ -1223,6 +1223,21 @@ button.row:active {
 
 .row.missing:active {
   transform: scale(0.97);
+  transition-duration: 0ms;
+}
+
+.sheet button.row {
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+
+.sheet button.row:active:not([disabled]) {
+  transform: scale(0.97);
+  transition-duration: 0ms;
+}
+
+.sheet-sub {
+  margin: 0 0 12px;
+  color: var(--dim);
 }
 
 .row.missing .title,
@@ -1616,6 +1631,7 @@ button.row:active {
 
 .tile.missing:active {
   transform: scale(0.97);
+  transition-duration: 0ms;
 }
 
 .tile.missing strong,
@@ -4134,11 +4150,17 @@ button.row:active {
 
 @media (prefers-reduced-motion: reduce) {
   .mini-player,
-  .mini-player-open {
+  .mini-player-open,
+  .row.missing,
+  .tile.missing,
+  .sheet button.row {
     transition: none;
   }
 
-  .mini-player-open:active {
+  .mini-player-open:active,
+  .row.missing:active,
+  .tile.missing:active,
+  .sheet button.row:active {
     transform: none;
   }
 }
@@ -4247,6 +4269,55 @@ button.row:active {
 .viewer-said-actions .btn:not(.primary) {
   color: #fff;
   border-color: #444;
+}
+
+.folder-not-found {
+  max-width: min(360px, 100%);
+  margin: 40px auto 24px;
+  padding: 0 16px;
+  text-align: center;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+.folder-not-found strong {
+  display: block;
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.folder-not-found .path-wrap {
+  display: block;
+  line-height: 1.45;
+}
+
+.folder-not-found-icon {
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 14px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  background: var(--raised);
+  color: var(--dim);
+}
+
+.folder-not-found-icon svg {
+  width: 30px;
+  height: 30px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.folder-not-found-actions {
+  display: grid;
+  gap: 8px;
+  margin: 18px 0 0;
 }
 
 .viewer-preview-note {

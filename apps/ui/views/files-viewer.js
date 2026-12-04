@@ -2921,7 +2921,7 @@ export function FilesViewer({
                 <div class="bar4">
                   ${caps?.hasDownload
                     ? html`
-                        <button type="button" onClick=${handleDownloadClick}>
+                        <button type="button" disabled=${isViewerNotFound} onClick=${handleDownloadClick}>
                           <${Icon} name="download" />Download
                         </button>
                       `
@@ -2930,6 +2930,7 @@ export function FilesViewer({
                     ? html`
                         <button
                           type="button"
+                          disabled=${isViewerNotFound}
                           onClick=${() => runOutsideFullscreen(() => onSendTo && onSendTo([effectiveEntry]))}
                         >
                           <${Icon} name="send" />Send to
@@ -2940,6 +2941,7 @@ export function FilesViewer({
                     ? html`
                         <button
                           type="button"
+                          disabled=${isViewerNotFound}
                           class=${isStarred ? 'active' : ''}
                           aria-pressed=${isStarred ? 'true' : 'false'}
                           onClick=${() => onToggleStar && onToggleStar(effectiveEntry)}
@@ -2950,7 +2952,7 @@ export function FilesViewer({
                     : null}
                   ${allowExternalOpen
                     ? html`
-                        <button type="button" disabled=${openBusy} onClick=${handleOpenExternally}>
+                        <button type="button" disabled=${openBusy || isViewerNotFound} onClick=${handleOpenExternally}>
                           <${Icon} name="more" />Open in…
                         </button>
                       `
