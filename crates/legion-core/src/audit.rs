@@ -653,11 +653,37 @@ fn passes_a_secret_flag(text: &str) -> bool {
 }
 
 /// A command line in one string with a secret written against its short flag: `mysql -phunter2`.
+/// It is split as a shell splits it, which needs no space around `;`, `|`, `&` or a line break:
+/// they end a word wherever they stand (`echo hi;mysql`), and outside quotes they end the command
+/// too. Quotes, and the `(`, `$(` or backticks of a group, are not part of a word.
 fn attaches_a_secret_flag(text: &str) -> bool {
     let mut attached = AttachedSecrets::default();
-    text.split_whitespace()
-        .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'')))
-        .any(|word| attached.flag_of(word).is_some())
+    let mut quote = None;
+    let mut start = 0;
+    for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        let separates = matches!(c, ';' | '|' | '&' | '\n');
+        if !(separates || c.is_whitespace()) {
+            if matches!(c, '"' | '\'') {
+                quote = match quote {
+                    None => Some(c),
+                    Some(open) if open == c => None,
+                    open => open,
+                };
+            }
+            continue;
+        }
+        let word = text[start..at]
+            .trim_start_matches(['(', '$', '`', '"', '\''])
+            .trim_end_matches([')', '`', '"', '\'']);
+        if attached.flag_of(word).is_some() {
+            return true;
+        }
+        if separates && quote.is_none() {
+            attached.flags.clear();
+        }
+        start = at + c.len_utf8();
+    }
+    false
 }
 
 /// The words of one command line read in turn, for secrets written against a short flag by the
@@ -952,6 +978,41 @@ mod tests {
         ] {
             assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
             assert_eq!(redact_message(plain), json!(plain), "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn a_program_glued_to_a_shell_separator_or_group_is_still_found() {
+        // A shell needs no space around `;`, `|`, `&` or a group, so neither does the program.
+        for line in [
+            "sh -c 'echo hi;mysql -phunter2'",
+            "echo hi&&mysql -phunter2",
+            "echo hi|mysql -phunter2",
+            "echo hi||mysql -phunter2",
+            "echo hi\nmysql -phunter2",
+            "(mysql -phunter2)",
+            "$(mysql -phunter2)",
+            "`mysql -phunter2`",
+            r#"cmd /c "echo ok&mysql -phunter2""#,
+            "&'mysql.exe' -phunter2",
+            r#"&"mysql" -phunter2"#,
+            "curl 'https://example.com/?a=1&b=2' -ume:hunter2",
+        ] {
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+            assert!(is_redacted(&redact_message(line)), "{line:?} was kept");
+        }
+        assert_eq!(
+            redact_command(&words(&["sh", "-c", "echo hi;mysql -phunter2"])),
+            ["sh", "-c", REDACTED]
+        );
+        // A separator outside quotes ends the program's command.
+        for line in [
+            "mysql -e 'select 1'\npatch -p1",
+            "mysql -e x;patch -p1",
+            "mysql -e x&&patch -p1",
+            "mysql -e x|patch -p1",
+        ] {
+            assert_eq!(recorded(json!(line)), json!(line), "{line:?}");
         }
     }
 
