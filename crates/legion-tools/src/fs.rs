@@ -129,8 +129,46 @@ pub enum SortOrder {
 /// Compares two names in natural order (`file2` before `file10`), case-insensitively across
 /// Unicode, with a deterministic raw-string tie-breaker so the result is a strict total order.
 pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a;
-    let mut bi = b;
+    // Sorting a big folder compares names that mostly start the same way (`IMG_2024…`), so the
+    // shared ASCII start is passed over in one go: it splits into the same runs of digits and
+    // text in both names, and each chunk that ends inside it compares equal. Text compares
+    // character by character, so a difference in a run of text is settled where it falls; a
+    // difference in a number is settled by the two numbers whole.
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let same = x
+        .iter()
+        .zip(y)
+        .take_while(|(p, q)| p.is_ascii() && p.eq_ignore_ascii_case(q))
+        .count();
+    let (mut resume_a, mut resume_b) = (same, same);
+    if let Some(&last) = same.checked_sub(1).and_then(|i| x.get(i)) {
+        if last.is_ascii_digit() {
+            let start = digit_run_start(x, same);
+            let (na, nb) = (digit_run(x, start), digit_run(y, start));
+            let ord = compare_numbers(na, nb);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            (resume_a, resume_b) = (start + na.len(), start + nb.len());
+        } else {
+            let text_at = |name: &[u8]| name.get(same).filter(|c| !c.is_ascii_digit()).copied();
+            match (text_at(x), text_at(y)) {
+                // A text chunk that is a prefix of the other sorts first.
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some(p), Some(q)) if p.is_ascii() && q.is_ascii() => {
+                    return p.to_ascii_lowercase().cmp(&q.to_ascii_lowercase());
+                }
+                // Both text chunks end here, or one carries on with a character that needs full
+                // case folding: the walk takes over from here.
+                _ => {}
+            }
+        }
+    }
+    let (mut ai, mut bi) = match (a.get(resume_a..), b.get(resume_b..)) {
+        (Some(ai), Some(bi)) => (ai, bi),
+        _ => (a, b),
+    };
 
     loop {
         match (next_natural_chunk(ai), next_natural_chunk(bi)) {
@@ -147,6 +185,33 @@ pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
             }
         }
     }
+}
+
+/// Where the run of digits that ends at `end` begins.
+fn digit_run_start(name: &[u8], end: usize) -> usize {
+    name.get(..end).map_or(0, |head| {
+        head.iter()
+            .rposition(|c| !c.is_ascii_digit())
+            .map_or(0, |i| i + 1)
+    })
+}
+
+/// The run of digits that begins at `start`.
+fn digit_run(name: &[u8], start: usize) -> &[u8] {
+    let rest = name.get(start..).unwrap_or_default();
+    let len = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+    rest.get(..len).unwrap_or_default()
+}
+
+/// Compares two runs of digits by value, however many leading zeros they carry.
+fn compare_numbers(a: &[u8], b: &[u8]) -> Ordering {
+    let (a, b) = (significant_digits(a), significant_digits(b));
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn significant_digits(number: &[u8]) -> &[u8] {
+    let zeros = number.iter().take_while(|&&c| c == b'0').count();
+    number.get(zeros..).unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -175,9 +240,7 @@ fn next_natural_chunk(input: &str) -> Option<(NaturalChunk<'_>, &str)> {
 fn compare_natural_chunks(a: NaturalChunk<'_>, b: NaturalChunk<'_>) -> Ordering {
     match (a, b) {
         (NaturalChunk::Number(na), NaturalChunk::Number(nb)) => {
-            let sa = na.trim_start_matches('0');
-            let sb = nb.trim_start_matches('0');
-            sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb))
+            compare_numbers(na.as_bytes(), nb.as_bytes())
         }
         (NaturalChunk::Text(ta), NaturalChunk::Text(tb)) => compare_text_case_insensitive(ta, tb),
         // Every ASCII digit lies in the contiguous U+0030..=U+0039 block with no non-digits
@@ -950,6 +1013,85 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The comparison walked chunk by chunk from the first character, as it was before the
+    /// shared start was skipped.
+    fn natural_cmp_from_the_start(a: &str, b: &str) -> Ordering {
+        let (mut ai, mut bi) = (a, b);
+        loop {
+            match (next_natural_chunk(ai), next_natural_chunk(bi)) {
+                (None, None) => return a.cmp(b),
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some((ca, rest_a)), Some((cb, rest_b))) => {
+                    let ord = match (ca, cb) {
+                        (NaturalChunk::Number(na), NaturalChunk::Number(nb)) => {
+                            let (sa, sb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                            sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb))
+                        }
+                        _ => compare_natural_chunks(ca, cb),
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                    ai = rest_a;
+                    bi = rest_b;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn natural_cmp_orders_names_as_the_walk_from_the_start_does() {
+        let mut named: Vec<&str> =
+            "a A a1 a- a. a01 a1b a01c a1.txt a10 ab aB abc abc1 Abc1 abc01 \
+             file2 file02 File2 x x1 x-1 1 01 1a aé aÉ aéb aİ ai aß ass aﬁ afi a日 a😀 \
+             IMG_20240512_1.jpg IMG_20240512_01.JPG img_20240513.jpg"
+                .split_whitespace()
+                .collect();
+        named.push("");
+        for &a in &named {
+            for &b in &named {
+                assert_eq!(
+                    natural_cmp(a, b),
+                    natural_cmp_from_the_start(a, b),
+                    "{a:?} against {b:?}"
+                );
+            }
+        }
+
+        // Pairs that share a start, sometimes in another case, built from pieces that change
+        // runs between digits and text, carry leading zeros, or fold to more than one character.
+        const PIECES: &[&str] = &[
+            "a", "A", "b", "B", "z", "0", "00", "1", "2", "9", "10", "-", ".", "_", " ", "é", "É",
+            "ü", "Ü", "İ", "ß", "ﬁ", "日", "😀",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % 1024).unwrap_or(0)
+        };
+        let mut word = |pieces: usize| -> String {
+            (0..pieces).map(|_| PIECES[next() % PIECES.len()]).collect()
+        };
+        for round in 0..200_000 {
+            let shared = word(round % 6);
+            let a = format!("{shared}{}", word(round % 4));
+            let start = match round % 3 {
+                0 => shared.clone(),
+                1 => shared.to_uppercase(),
+                _ => shared.to_lowercase(),
+            };
+            let b = format!("{start}{}", word((round / 4) % 4));
+            assert_eq!(
+                natural_cmp(&a, &b),
+                natural_cmp_from_the_start(&a, &b),
+                "{a:?} against {b:?}"
+            );
         }
     }
 }
