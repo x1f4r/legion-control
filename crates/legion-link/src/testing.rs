@@ -32,6 +32,12 @@ use crate::{CancellationToken, StreamOpener};
 /// The file every relay hands out for the target on the legacy relayed read, 32 bytes a window.
 pub const TARGET_FILE: &[u8] = b"TARGET-FILE-WINDOW-0-...........TARGET-FILE-WINDOW-1-...........TARGET-FILE-WINDOW-2-...........TARGET-FILE-WINDOW-3-...........";
 
+/// A refusal as this device's [`crate::RelayGate`] makes it for `machine` on `relay`, for tests
+/// of what may be shown as a sealed-session refusal ([`crate::is_local_seal_refusal`]).
+pub fn local_seal_refusal(machine: &str, relay: &str) -> ErrorBody {
+    crate::relay_gate::gate_refusal(machine, relay)
+}
+
 /// How the fake target's sshd treats the device key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetAuth {

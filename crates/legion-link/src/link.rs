@@ -5484,6 +5484,9 @@ impl Link {
         sent.iter()
             .map(|machine| {
                 let outcome = match answers.remove(machine) {
+                    Some(MachineOutcome::Error(err)) => {
+                        MachineOutcome::Error(crate::strip_remote_sent(err))
+                    }
                     Some(outcome) => outcome,
                     None => MachineOutcome::Error(
                         ErrorBody::new(
@@ -7154,7 +7157,8 @@ fn relay_tunnel_too_old_error(relay: &str, target: &str) -> ErrorBody {
 }
 
 /// The refusal for a ratcheted `target` that no relay could reach sealed, so it is not reached
-/// through an unsealed relay either. Nothing was sent to it. `relay` is the first relay that could
+/// through an unsealed relay either. Nothing was sent to it. It carries a local tag, so the app
+/// can tell it from a peer's error ([`crate::relay_gate::is_local_seal_refusal`]). `relay` is the first relay that could
 /// not seal and `cause` its refusal, which only picks the wording and `details.cause` from a fixed
 /// set (`relay_too_old`, `target_too_old`, otherwise `unsupported`): a relay's own words never
 /// reach the error. It names `target`, never the relay or whatever machine the relay's error
@@ -7212,7 +7216,8 @@ fn seal_required_error(
             "target": target,
             "relay": relay,
             crate::DETAIL_SENT: false,
-        }));
+        }))
+        .with_local_tag(crate::relay_gate::SEAL_REQUIRED_TAG);
     attach_direct_error(err, direct_err)
 }
 

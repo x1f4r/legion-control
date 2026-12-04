@@ -551,6 +551,7 @@ async fn a_ratchet_engaged_during_routing_with_only_an_old_relay_left_needs_a_se
         assert_eq!(details["cause"], json!("relay_too_old"), "{op:?}: {err:?}");
         assert_eq!(details["relay"], json!("tower"), "{op:?}: {err:?}");
         assert_eq!(details["target"], json!("pi"), "{op:?}: {err:?}");
+        assert!(legion_link::is_local_seal_refusal(&err), "{op:?}: {err:?}");
         link.close().await;
     }
 }

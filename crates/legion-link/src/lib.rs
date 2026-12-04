@@ -150,11 +150,18 @@ pub const REASON_UNKNOWN_MACHINE: &str = "unknown_machine";
 /// already written to the wire or when an error came back from the node.
 pub const DETAIL_SENT: &str = "sent";
 
-/// Removes any caller-reserved [`DETAIL_SENT`] key from an error received over the wire so a
-/// remote node can never spoof `details.sent = false` to trigger failover or retries.
+/// Removes what only this device may say from an error received over the wire: the
+/// [`DETAIL_SENT`] key, so a remote node can never spoof `details.sent = false` to trigger failover
+/// or retries, and a [`REASON_SEAL_REQUIRED`] reason with its `cause`, so a remote error never
+/// reads as this device's own sealed-session refusal (see
+/// [`relay_gate::is_local_seal_refusal`]).
 pub(crate) fn strip_remote_sent(mut err: legion_proto::ErrorBody) -> legion_proto::ErrorBody {
     if let Some(serde_json::Value::Object(ref mut obj)) = err.details {
         obj.remove(DETAIL_SENT);
+        if obj.get("reason").and_then(serde_json::Value::as_str) == Some(REASON_SEAL_REQUIRED) {
+            obj.remove("reason");
+            obj.remove("cause");
+        }
         if obj.is_empty() {
             err.details = None;
         }
@@ -270,6 +277,7 @@ pub use link::{
     public_key_fingerprint,
 };
 pub use put::{CAP_IF_EXISTS, PutIfExists, PutRequest, PutResult, PutStream};
+pub use relay_gate::is_local_seal_refusal;
 pub use session::{
     CallError, OpenError, Session, SessionInfo, TransportHandle, cancel_reply_timeout,
 };

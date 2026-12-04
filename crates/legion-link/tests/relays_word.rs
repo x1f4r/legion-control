@@ -439,6 +439,10 @@ async fn check(stage: Stage, claim: Claim, op: Op) {
         ["relay_too_old", "target_too_old", "unsupported"].contains(&cause),
         "{context}: {err:?}"
     );
+    assert!(
+        legion_link::is_local_seal_refusal(&err),
+        "{context}: {err:?}"
+    );
     assert_nothing_forged(&err, &context);
 }
 

@@ -14,6 +14,10 @@
 //! bytes to the transport with a non-blocking `poll_write`. So a ratchet engaged before that step
 //! stops the frame before any byte leaves, and one engaged after it finds the frame already on
 //! the wire, where it finishes on the relay it was sent through.
+//!
+//! A refusal is told apart from any other error by a local tag ([`ErrorBody::local_tag`]) that
+//! never crosses the wire, never by its `details`: a relay can copy a refusal's `details` into an
+//! error of its own, but it cannot make that error a refusal.
 
 use std::collections::HashSet;
 use std::io;
@@ -35,6 +39,24 @@ pub(crate) const CAUSE_RATCHETED: &str = "ratcheted";
 /// a refusal one: the tag never crosses the wire, so no peer can produce it, whatever the
 /// `details` of its error say.
 const GATE_REFUSAL_TAG: &str = "legion_link::relay_gate";
+
+/// The local tag on the `seal_required` error a router gives when a ratcheted machine has no
+/// sealed route (`seal_required_error` in `link.rs`).
+pub(crate) const SEAL_REQUIRED_TAG: &str = "legion_link::seal_required";
+
+/// Whether `err` is a sealed-session refusal this device made: a [`RelayGate`] refusal or a
+/// router's `seal_required`. Only such an error may be shown as one. A peer's error never
+/// qualifies, whatever its `details.reason` says, since the tag never crosses the wire (and
+/// errors read from peers lose any `seal_required` reason on arrival).
+pub fn is_local_seal_refusal(err: &ErrorBody) -> bool {
+    matches!(err.local_tag(), Some(GATE_REFUSAL_TAG | SEAL_REQUIRED_TAG))
+        && err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str)
+            == Some(REASON_SEAL_REQUIRED)
+}
 
 /// Which machines a request sent to a node with `on` reaches through that node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -417,7 +439,38 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&refusal).unwrap()).unwrap();
         assert_eq!(copied.details, refusal.details);
         assert!(!is_gate_refusal(&copied));
+        assert!(!is_local_seal_refusal(&copied));
         assert!(!is_gate_refusal(&crate::unsent_via(copied, "tower")));
+        assert!(is_local_seal_refusal(&refusal));
+    }
+
+    /// An error read from a peer never keeps a `seal_required` reason, so it cannot be shown as
+    /// this device's refusal either.
+    #[test]
+    fn a_peer_error_loses_a_seal_required_reason_on_arrival() {
+        let wire = serde_json::json!({
+            "code": "unsupported",
+            "message": "copied",
+            "details": {
+                "reason": REASON_SEAL_REQUIRED,
+                "cause": CAUSE_RATCHETED,
+                "relay": "tower",
+                DETAIL_SENT: false,
+            },
+        });
+        let read = crate::decode_remote_error(&wire, "tower");
+        assert_eq!(read.details, Some(serde_json::json!({ "relay": "tower" })));
+        assert!(!is_local_seal_refusal(&read));
+        // Any other reason stays as the peer wrote it.
+        let other = serde_json::json!({
+            "code": "unsupported",
+            "message": "old",
+            "details": { "reason": "relay_too_old", "cause": "x" },
+        });
+        assert_eq!(
+            crate::decode_remote_error(&other, "tower").details,
+            Some(serde_json::json!({ "reason": "relay_too_old", "cause": "x" }))
+        );
     }
 
     #[test]
