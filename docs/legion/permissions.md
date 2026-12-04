@@ -125,8 +125,10 @@ role that does not allow `effect:admin`:
 - **Legion's own program**: the directory the running `legion` executable is in, such as
   `~/.local/bin`. Every forced `legion gate` command runs that program, so a role that could
   replace it, or put another program beside it on the `PATH`, would run code as the account at the
-  next session. When the program sits in the home directory itself, or in a directory holding it,
-  only the program file is protected.
+  next session. When the program is run through a symbolic link, as Homebrew installs it
+  (`/opt/homebrew/bin/legion` leading into the Cellar), the link's directory is protected as well
+  as the program's. When either sits in the home directory itself, or in a directory holding it,
+  only that file is protected.
 
 A broad root such as `paths = ["~/**"]` does **not** opt in: to allow a non-admin role to touch one
 of these locations, the role's `paths` must explicitly name the location (or a path inside it). This

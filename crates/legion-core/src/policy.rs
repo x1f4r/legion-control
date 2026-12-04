@@ -1418,11 +1418,26 @@ impl Grant {
         // code as the account at the next session. (Path guards apply to file tools, not to roles
         // that allow `exec`.)
         if let Some(program) = self.paths.program() {
+            let resolved = resolve(&program)
+                .or_else(|_| resolve_keeping_last(&program))
+                .unwrap_or_else(|_| raw_fallback_resolved(&program));
             places.push(program_secret_place(
-                &program,
+                resolved,
                 self.paths.home(),
                 home_resolved.as_ref(),
             ));
+            // Run through a symbolic link (`~/.local/bin/legion -> ~/opt/legion/legion`, as
+            // Homebrew lays it out), the link is what `authorized_keys` names and its directory is
+            // the one on the PATH, so keep that too.
+            if std::fs::symlink_metadata(&program).is_ok_and(|meta| meta.file_type().is_symlink())
+                && let Ok(link) = resolve_keeping_last(&program)
+            {
+                places.push(program_secret_place(
+                    link,
+                    self.paths.home(),
+                    home_resolved.as_ref(),
+                ));
+            }
         }
         // Protect Windows OpenSSH's administrator authorized_keys and host keys under
         // `%ProgramData%\ssh` alongside `~/.ssh` from non-admin file tools. (Path guards apply to
@@ -1830,25 +1845,24 @@ fn push_auth_keys_secret(
     });
 }
 
-/// The secret place that keeps Legion's own program from roles without `effect:admin`: the
-/// directory it runs from, or the program alone when that directory is the root of a file system,
-/// the home directory, or a directory holding the home directory.
+/// The secret place that keeps Legion's own program (or a symbolic link it is run through) from
+/// roles without `effect:admin`: the directory it is in, or the program alone when that directory
+/// is the root of a file system, the home directory, or a directory holding the home directory.
 fn program_secret_place(
-    program: &Path,
+    program_resolved: Resolved,
     home: Option<&Path>,
     home_resolved: Option<&Resolved>,
 ) -> SecretPlace {
-    let resolve_any = |path: &Path| {
-        resolve(path)
-            .or_else(|_| resolve_keeping_last(path))
-            .unwrap_or_else(|_| raw_fallback_resolved(path))
-    };
-    let program_resolved = resolve_any(program);
     let program_path = program_resolved.path();
     let dir = program_path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| (dir.to_path_buf(), resolve_any(dir)))
+        .map(|dir| {
+            let resolved = resolve(dir)
+                .or_else(|_| resolve_keeping_last(dir))
+                .unwrap_or_else(|_| raw_fallback_resolved(dir));
+            (dir.to_path_buf(), resolved)
+        })
         .filter(|(_, dir)| {
             !names_of(dir, Platform::HOST).1.is_empty()
                 && !home_resolved.is_some_and(|home| within(home, dir, Platform::HOST))
@@ -4136,6 +4150,76 @@ role = "bin"
                 program.display()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_run_through_a_symbolic_link_keeps_the_link_s_directory_too() {
+        // `~/.local/bin/legion -> ~/opt/legion/legion`, as Homebrew and hand installs lay it out:
+        // the link's path is what `authorized_keys` runs and its directory is the one on the
+        // PATH, so both directories are kept.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(".local").join("bin");
+        let opt = home.join("opt").join("legion");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&opt).unwrap();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        std::fs::write(opt.join("legion"), "program").unwrap();
+        std::os::unix::fs::symlink(opt.join("legion"), bin.join("legion")).unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+
+[roles.home]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+paths = ["~/**"]
+
+[principals.wide]
+role = "wide"
+
+[principals.homey]
+role = "home"
+"#,
+        );
+        let paths = under(dir.path()).with_program(bin.join("legion"));
+        for who in ["wide", "homey"] {
+            let grant = policy.grant(who, &paths);
+            assert!(grant.check_path("~/projects/a.txt", Access::Write).is_ok());
+            for path in [
+                "~/.local/bin/legion",
+                "~/.local/bin/git",
+                "~/opt/legion/legion",
+                "~/opt/legion/helper",
+            ] {
+                let error = grant.check_path(path, Access::Write).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied, "{who} {path}");
+            }
+            assert!(
+                grant
+                    .check_create(&bin.join("ssh"), CreateKind::File, false)
+                    .is_err()
+            );
+            for kept in [&bin, &opt] {
+                assert_eq!(grant.protected(kept).unwrap(), Some(Place::Secret));
+                assert!(grant.check_tree(kept).is_err(), "{}", kept.display());
+            }
+        }
+
+        // A link in the home directory is kept by itself, beside the directory it leads to.
+        std::os::unix::fs::symlink(opt.join("legion"), home.join("legion")).unwrap();
+        let paths = under(dir.path()).with_program(home.join("legion"));
+        let wide = policy.grant("wide", &paths);
+        assert!(wide.check_path("~/notes.txt", Access::Write).is_ok());
+        assert!(
+            wide.check_create(&home.join("legion"), CreateKind::File, false)
+                .is_err()
+        );
+        assert!(
+            wide.check_path("~/opt/legion/helper", Access::Write)
+                .is_err()
+        );
     }
 
     #[test]
