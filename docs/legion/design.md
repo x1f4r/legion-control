@@ -156,8 +156,8 @@ below decide only who may open one and where it may lead:
   "tunnel_limit"`) until one closes.
 - **Where it leads.** The target dials its own `sshd` on its advertised port at `127.0.0.1`, then
   `::1`, then at the addresses its advertised hosts resolve to, but only those this machine's
-  network interfaces hold, read from the operating system's interface table (`getifaddrs`,
-  `GetAdaptersAddresses`). An IPv4-mapped IPv6 address is read as the IPv4 address it carries;
+  network interfaces hold while they are up, read from the operating system's interface table
+  (`getifaddrs`, `GetAdaptersAddresses`). An IPv4-mapped IPv6 address is read as the IPv4 address it carries;
   loopback addresses count across a listed loopback network (`127.0.0.1/8`), so `ListenAddress
   127.0.0.2` works; unspecified, multicast, broadcast and IPv4-compatible IPv6 addresses never
   count. Neither a caller nor a name that resolves elsewhere can point it at another machine. When
@@ -181,7 +181,13 @@ that node's `fleet.list` names, plus itself, and every ratcheted machine whether
 or not). The answering node's reply is cut down to exactly the machines sent to it: an answer for
 any other machine is dropped, and a machine it leaves out gets an error entry. The answers merge
 into the usual `{"results": {machine: {"ok"|"error": …}}}`, and a ratcheted machine that cannot be
-sealed gets its own error entry.
+sealed gets its own error entry, which names that machine and puts the relay in `details.relay`.
+Whatever a relay hands back for another machine passes one gate (`Link::accept_relayed`) at the
+moment it reaches the caller, so a ratchet that engages while a request is in flight still counts:
+from then on the relay's answer, error, fan-out entry, event, tools listing, content window or
+upload confirmation for that machine is dropped with `unsupported` (`details.cause =
+"ratcheted_in_flight"`), and a content stream reads on from the same offset over the machine's own
+route. A node's answer for itself never passes through the gate.
 
 Hashes are BLAKE3, written `blake3:<hex>`.
 
