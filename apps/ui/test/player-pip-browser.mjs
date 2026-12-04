@@ -467,7 +467,7 @@ browserTest(
       });
       await tracker.waitForLocator(page.locator('.split-left .split-label-fact', { hasText: /^2$/ }), 'fleet loaded');
       await page.goto(`${server.url}/#/machines/tower`, { waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(page.getByText('Health'), 'tower Overview visible');
+      await tracker.waitForLocator(page.locator('.ov-rows'), 'tower Overview visible');
 
       // Wait for at least one periodic 5 s Overview poll while visible to prove polling is active.
       const countAfterMount = readAuditEntries(fleet.auditPath).length;
