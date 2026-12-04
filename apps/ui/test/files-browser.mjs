@@ -636,6 +636,87 @@ browserTest(
   }
 });
 
+browserTest(
+  'Files: a move within one machine is reported only once the machine answers, and a refused one says why',
+  { timeout: 60_000 },
+  async (_t, tracker) => {
+    const server = await startStaticUiServer();
+    const browser = await launchBrowser();
+    const consoleErrors = [];
+    const pageErrors = [];
+
+    try {
+      const ctx = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        colorScheme: 'dark',
+      });
+      const page = tracker.attach(await ctx.newPage(), {
+        label: 'local-move',
+        collectConsole: consoleErrors,
+        collectPage: pageErrors,
+      });
+
+      // Send to on tower offers the pinned Pictures folder, which already holds a Tickets.pdf.
+      await page.goto(`${server.url}/?mock#/files/tower//home/me/Pictures/Camera`, { waitUntil: 'domcontentloaded' });
+      await page.locator('header.top h1', { hasText: 'Camera' }).waitFor();
+      await page.locator('.dock button[aria-label="Show as list"]').click();
+      await page.locator('.list a.row', { hasText: 'Tickets.pdf' }).waitFor();
+
+      // Hold every answer to a move until the test lets it through.
+      await page.evaluate(() => {
+        window.__heldMoves = [];
+        window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) =>
+          tool === 'fs.move' ? new Promise((resolve) => window.__heldMoves.push(resolve)) : undefined;
+      });
+      const moveHere = async (name) => {
+        await dispatchSwipe(page, `.swipe-row:has-text("${name}")`, { startX: 310, startY: 220, endX: 140, endY: 222 });
+        await page.locator(`.swipe-row:has-text("${name}") .swipe-action`, { hasText: 'Send to' }).click();
+        const sheet = page.locator('.sheet');
+        await sheet.locator('button[role="radio"]', { hasText: 'tower' }).click();
+        await sheet.getByRole('button', { name: 'Move', exact: true }).click();
+        await sheet.getByRole('button', { name: 'Move here' }).click();
+        await sheet.waitFor({ state: 'hidden' });
+        await page.waitForFunction(() => window.__heldMoves.length === 1);
+      };
+      const answerMove = () => page.evaluate(() => window.__heldMoves.shift()());
+
+      // 1. Nothing is claimed while tower has not answered; then its refusal is shown as an
+      //    error in plain words, the file stays where it was, and nothing ever says Moved.
+      await moveHere('Tickets.pdf');
+      assert.equal(await page.locator('.toast-banner').count(), 0, 'No toast may appear before tower answers');
+      await answerMove();
+      await page
+        .locator('.toast-banner.error', {
+          hasText: 'Could not move Tickets.pdf. Something with that name already exists.',
+        })
+        .waitFor();
+      assert.equal(await page.locator('.toast-banner', { hasText: 'Moved' }).count(), 0, 'A refused move must never say Moved');
+      await page.locator('.list a.row', { hasText: 'Tickets.pdf' }).waitFor();
+      await assertNoToolNames(page, 'refused move');
+      await page.locator('.toast-banner button[aria-label="Dismiss"]').click();
+
+      // 2. A free name: still nothing until tower answers, then Moved, and the file leaves Camera.
+      await moveHere('PXL_1003.jpg');
+      assert.equal(await page.locator('.toast-banner').count(), 0, 'No toast may appear before tower answers');
+      await answerMove();
+      await page.locator('.toast-banner', { hasText: 'Moved PXL_1003.jpg to Pictures.' }).waitFor();
+      assert.equal(await page.locator('.toast-banner.error').count(), 0);
+      await page.locator('.list a.row', { hasText: 'PXL_1003.jpg' }).waitFor({ state: 'detached' });
+
+      await page.evaluate(() => {
+        window.__LEGION_MOCK_CALL_GATE__ = null;
+      });
+      await ctx.close();
+
+      assert.deepEqual(pageErrors, [], `Uncaught page errors (local move): ${pageErrors.join('\n')}`);
+      assert.deepEqual(consoleErrors, [], `Console/CSP errors (local move): ${consoleErrors.join('\n')}`);
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  },
+);
+
 async function assertToastDoesNotCoverFirstRow(page, label) {
   // Measure `.toast-banner` and the first list row synchronously in the same animation frame
   // across two consecutive settled frames so a torn read across auto-dismissal is impossible,

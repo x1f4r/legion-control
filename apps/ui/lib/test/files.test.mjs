@@ -25,6 +25,7 @@ import {
   isRetryableThumbError,
   isThumbEligible,
   joinFilePath,
+  localSendResultToast,
   mimeFromName,
   parentFilePath,
   plainCategoryLabel,
@@ -1353,4 +1354,36 @@ test('computeVirtualWindow and computeVirtualGridWindow bound rendered slices an
   });
   assert.equal(gridEnd.endIndex, 5000);
   assert.equal(gridEnd.bottomPad, 0);
+});
+
+test('localSendResultToast says Moved only for what moved and words a failure plainly', () => {
+  const taken = {
+    code: 'exists',
+    message: '/home/me/Pictures/Tickets.pdf already exists.',
+    hint: 'Pass overwrite: true to replace it.',
+    machine: 'tower',
+  };
+  const base = { what: 'Tickets.pdf', folderName: 'Pictures' };
+
+  assert.deepEqual(localSendResultToast({ ...base, isMove: true, attempted: 1, done: 1 }), {
+    message: 'Moved Tickets.pdf to Pictures.',
+    tone: null,
+  });
+  assert.deepEqual(localSendResultToast({ ...base, isMove: true, attempted: 1, done: 0, error: taken }), {
+    message: 'Could not move Tickets.pdf. Something with that name already exists.',
+    tone: 'error',
+  });
+  assert.deepEqual(
+    localSendResultToast({ isMove: true, what: '3 items', folderName: 'Pictures', attempted: 3, done: 2, error: taken }),
+    { message: 'Moved 2 of 3 items to Pictures. Something with that name already exists.', tone: 'error' },
+  );
+  assert.deepEqual(localSendResultToast({ ...base, isMove: false, attempted: 1, done: 0, error: taken }), {
+    message: 'Could not copy Tickets.pdf. Something with that name already exists.',
+    tone: 'error',
+  });
+  // Without a usable error the failure still never reads as success.
+  assert.deepEqual(localSendResultToast({ ...base, isMove: true, attempted: 1, done: 0 }), {
+    message: 'Could not move Tickets.pdf.',
+    tone: 'error',
+  });
 });

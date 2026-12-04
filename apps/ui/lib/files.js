@@ -1,6 +1,7 @@
 // Pure helpers for Files: categories, client-side degrade rules, sorting, selection, paths, and history.
 
 import { computeFileCapabilities } from './capabilities.js';
+import { plainErrorMessage } from './errors.js';
 import { routeHref } from './route.js';
 import { thumbCacheKey } from './thumb-cache.js';
 
@@ -1197,6 +1198,33 @@ export function sortDescription({ sort = 'name', order = 'asc' } = {}) {
 export function buildTransferDestination(destDir, sourcePath) {
   const name = baseFileName(sourcePath);
   return joinFilePath(destDir || '~', name);
+}
+
+/**
+ * The toast for a Move or Copy within one machine, once the machine has answered. `attempted`
+ * items were asked for and `done` of them succeeded; `error` is the first failure, put in the
+ * app's plain words. A failure is never worded as success.
+ */
+export function localSendResultToast({
+  isMove,
+  what,
+  folderName,
+  attempted,
+  done,
+  error = null,
+  technical = false,
+  deviceNoun = 'device',
+}) {
+  const past = isMove ? 'Moved' : 'Copied';
+  if (done >= attempted) {
+    return { message: `${past} ${what} to ${folderName}.`, tone: null };
+  }
+  const headline =
+    done === 0
+      ? `Could not ${isMove ? 'move' : 'copy'} ${what}.`
+      : `${past} ${done} of ${attempted} items to ${folderName}.`;
+  const reason = plainErrorMessage(error, '', { technical, deviceNoun });
+  return { message: reason ? `${headline} ${reason}` : headline, tone: 'error' };
 }
 
 const DEFAULT_VIRTUAL_ROW_HEIGHT = 56;

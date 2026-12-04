@@ -1859,6 +1859,10 @@ export function createMockLink(mode = '') {
       const recent = window.__LEGION_MOCK_CALLS__ || (window.__LEGION_MOCK_CALLS__ = []);
       recent.push({ tool, args, on: on ?? null });
       if (recent.length > 200) recent.splice(0, recent.length - 200);
+      // Tests that must see the screen before a machine answers hold the answer here.
+      if (typeof window.__LEGION_MOCK_CALL_GATE__ === 'function') {
+        await window.__LEGION_MOCK_CALL_GATE__({ tool, args, on: on ?? null });
+      }
     }
     if (kind === 'app' && !on && !MOCK_ANY_NODE_TOOLS.has(tool)) {
       throw {
