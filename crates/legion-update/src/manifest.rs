@@ -228,14 +228,6 @@ impl InstallKind {
             Self::Nsis => "nsis",
         }
     }
-
-    /// Whether this install kind can replace itself directly without an external package manager.
-    pub const fn is_self_replaceable(self) -> bool {
-        matches!(
-            self,
-            Self::Binary | Self::Apk | Self::AppImage | Self::AppTar | Self::Nsis
-        )
-    }
 }
 
 impl fmt::Display for InstallKind {

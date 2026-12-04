@@ -34,8 +34,7 @@ pub use macos::{
     parse_macos_pmset_batt, parse_windows_power_status,
 };
 pub use nvidia::{
-    default_nvidia_compute_procs_command, default_nvidia_gpu_command,
-    default_nvidia_pmon_procs_command, parse_nvidia_compute_procs, parse_nvidia_gpus,
+    default_nvidia_gpu_command, default_nvidia_pmon_procs_command, parse_nvidia_gpus,
     parse_nvidia_pmon_procs,
 };
 
@@ -985,25 +984,6 @@ pub fn merge_gpus(nvidia: Vec<Gpu>, drm: Vec<Gpu>) -> Vec<Gpu> {
         out.push(gpu);
     }
     out
-}
-
-/// Merge per-process GPU memory maps from compute-apps and pmon, keeping the larger reported
-/// figure per PID so a process listed in both is never double-counted.
-pub fn merge_gpu_process_memory(
-    mut compute: HashMap<u32, u64>,
-    pmon: HashMap<u32, u64>,
-) -> HashMap<u32, u64> {
-    for (pid, bytes) in pmon {
-        compute
-            .entry(pid)
-            .and_modify(|existing| {
-                if bytes > *existing {
-                    *existing = bytes;
-                }
-            })
-            .or_insert(bytes);
-    }
-    compute
 }
 
 /// Run a blocking probe on a dedicated detached thread (outside the Tokio blocking pool) guarded

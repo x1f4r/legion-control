@@ -15,8 +15,6 @@ export const RESUME_SAVE_INTERVAL_MS = 10_000;
 export const RESUME_MAX_ENTRIES = 200;
 export const MUSIC_RESTART_THRESHOLD_S = 3;
 export const MUSIC_PAUSED_DISMISS_MS = 10 * 60 * 1000; // 10 minutes
-export const MINI_PLAYER_HEIGHT_PX = 56;
-export const MINI_PLAYER_COVER_PX = 40;
 export const MINI_PLAYER_COVER_RADIUS_PX = 8;
 export const MINI_PLAYER_TRANSITION_MS = 220;
 export const MINI_PLAYER_SWIPE_DISMISS_PX = 28;
@@ -24,7 +22,6 @@ export const SEEK_STEP_S = 10;
 export const VOLUME_STEP = 0.1;
 export const SEEK_FLASH_MS = 600;
 export const PLAYBACK_SPEEDS = Object.freeze([0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]);
-export const REPEAT_MODES = Object.freeze(['off', 'folder', 'one']);
 
 export const RESUME_STORAGE_KEY = 'legion.player.resume.v1';
 export const MUSIC_MODES_STORAGE_KEY = 'legion.player.musicModes.v1';
