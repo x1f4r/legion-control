@@ -20,6 +20,19 @@ pub fn effective_uid() -> Option<u32> {
     }
 }
 
+/// Returns the current Windows process token's user SID string (for example `"S-1-5-21-..."`), or
+/// `None` on non-Windows platforms or if the token cannot be queried.
+pub fn current_windows_sid() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows_impl::token_user_sid()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Looks up the Unix account name for `uid` in the system user database, returning `None` if no
 /// entry exists or on non-Unix platforms.
 pub fn username_for_uid(uid: u32) -> Option<String> {
@@ -251,8 +264,9 @@ mod windows_impl {
 
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
-        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
     };
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{
         CreateWellKnownSid, EqualSid, GetTokenInformation, LookupAccountSidW, PSID,
         SECURITY_MAX_SID_SIZE, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY,
@@ -278,7 +292,7 @@ mod windows_impl {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn token_username() -> Option<String> {
+    fn query_token_user_buf() -> Option<Vec<usize>> {
         let mut token = HANDLE::default();
         // SAFETY: `GetCurrentProcess()` returns the calling process pseudo-handle and `token` is
         // immediately wrapped in `TokenGuard`.
@@ -309,7 +323,45 @@ mod windows_impl {
             )
         }
         .ok()?;
+        Some(buf)
+    }
 
+    #[allow(unsafe_code)]
+    pub(super) fn token_user_sid() -> Option<String> {
+        let buf = query_token_user_buf()?;
+        // SAFETY: `GetTokenInformation(TokenUser)` populated `TOKEN_USER` at the start of `buf`.
+        let user_sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        if user_sid.0.is_null() {
+            return None;
+        }
+
+        let mut raw = PWSTR::null();
+        // SAFETY: `user_sid` points inside `buf` for the duration of this call; `ConvertSidToStringSidW`
+        // allocates a NUL-terminated UTF-16 string freed via `LocalFree` by `LocalStrGuard`.
+        unsafe { ConvertSidToStringSidW(user_sid, &mut raw) }.ok()?;
+        struct LocalStrGuard(PWSTR);
+        impl Drop for LocalStrGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated by `ConvertSidToStringSidW` and is freed once.
+                    let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0.cast::<c_void>()))) };
+                }
+            }
+        }
+        let guard = LocalStrGuard(raw);
+        if guard.0.is_null() {
+            return None;
+        }
+        // SAFETY: `ConvertSidToStringSidW` returns a valid NUL-terminated UTF-16 string.
+        let wide = unsafe { guard.0.as_wide() };
+        let sid = String::from_utf16_lossy(wide);
+        let trimmed = sid.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn token_username() -> Option<String> {
+        let buf = query_token_user_buf()?;
         // SAFETY: `GetTokenInformation(TokenUser)` populated `TOKEN_USER` at the start of `buf`.
         let user_sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
         if user_sid.0.is_null() {
@@ -699,6 +751,7 @@ mod tests {
     #[test]
     fn non_windows_is_not_windows_administrator_and_acl_is_noop() {
         assert!(!is_windows_administrator());
+        assert_eq!(current_windows_sid(), None);
         assert_eq!(windows_sshd_default_shell().unwrap(), WindowsSshShell::Cmd);
         apply_windows_admin_ssh_acl(Path::new("/nonexistent")).unwrap();
     }
