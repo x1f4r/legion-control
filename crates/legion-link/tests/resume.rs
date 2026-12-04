@@ -592,6 +592,36 @@ async fn note_resumed_lets_a_running_read_finish_on_its_session() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_open_straddling_a_resume_is_not_kept_for_later_requests() {
+    let (machine, _headers) = Machine::with(vec![Answer::Now], false, true);
+    let link = machine.link();
+
+    let first = probe(&link);
+    machine.opening.notified().await;
+    // The app was suspended and comes back while that session was still being opened.
+    link.note_resumed();
+    machine.open_release.notify_one();
+    assert_eq!(
+        first.await.unwrap().unwrap(),
+        SIZE,
+        "its request still runs"
+    );
+
+    assert_eq!(probe(&link).await.unwrap().unwrap(), SIZE);
+    assert_eq!(
+        machine.opens(),
+        2,
+        "a request after the resume opens a fresh session"
+    );
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(
+        machine.closes(),
+        1,
+        "the straddling session is closed once idle"
+    );
+}
+
 /// Plays a node that refuses `hello` as `unsupported`, with details only this device may set.
 async fn refuse_hello(server_in: DuplexStream, mut server_out: DuplexStream) {
     let mut lines = BufReader::new(server_in).lines();

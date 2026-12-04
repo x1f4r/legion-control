@@ -610,6 +610,9 @@ struct LinkInner {
     /// Sessions displaced by a config update while callers may still hold clones; reaped by
     /// `close_idle` once no caller holds a reference or in-flight call, or closed by `forget`.
     retired: Mutex<Vec<LiveSession>>,
+    /// Counts [`Link::note_resumed`] calls, so an open that straddles one can tell its session
+    /// may predate the suspend.
+    resume_epoch: std::sync::atomic::AtomicU64,
     active_calls: Mutex<HashMap<String, CancellationToken>>,
     /// Learned nodes that rejected our device key with `device_removed_or_unknown`; bypassed in
     /// favour of a relay until the recorded deadline.
@@ -710,6 +713,33 @@ impl Drop for InFlightGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Held while a session to `node` is found or opened. If the device was resumed meanwhile
+/// ([`Link::note_resumed`]), the session pooled for `node` may date from before the suspend, so it
+/// is set aside on the way out: the request that found it still uses it, later ones open afresh.
+///
+/// `note_resumed` counts the resume before it takes the pooled sessions, so a session pooled
+/// after that take is caught here, and one pooled before it is taken there.
+struct ResumeCheck<'a> {
+    link: &'a Link,
+    node: &'a str,
+    epoch: u64,
+}
+
+impl<'a> ResumeCheck<'a> {
+    fn new(link: &'a Link, node: &'a str) -> Self {
+        let epoch = link.inner.resume_epoch.load(Ordering::Acquire);
+        ResumeCheck { link, node, epoch }
+    }
+}
+
+impl Drop for ResumeCheck<'_> {
+    fn drop(&mut self) {
+        if self.link.inner.resume_epoch.load(Ordering::Acquire) != self.epoch {
+            self.link.retire_node(self.node);
+        }
     }
 }
 
@@ -838,6 +868,7 @@ impl Link {
                 pairing_nodes: Mutex::new(HashSet::new()),
                 slots: Mutex::new(HashMap::new()),
                 retired: Mutex::new(Vec::new()),
+                resume_epoch: std::sync::atomic::AtomicU64::new(0),
                 active_calls: Mutex::new(HashMap::new()),
                 unsynced_until: Mutex::new(HashMap::new()),
                 routes: Mutex::new(HashMap::new()),
@@ -3780,9 +3811,13 @@ impl Link {
     /// session. Calls and streams still running on an old session finish on it, and the idle
     /// reaper closes it once they are done.
     ///
+    /// A session still being opened when this is called is handed to the request that asked for
+    /// it and then set aside too, since its connection may date from before the suspend.
+    ///
     /// Does no I/O and starts no task, so it may be called from any thread, including a platform
     /// lifecycle callback outside the async runtime, and arms no timer while the device is idle.
     pub fn note_resumed(&self) {
+        self.inner.resume_epoch.fetch_add(1, Ordering::AcqRel);
         let slots: Vec<Arc<NodeSlot>> = self
             .inner
             .slots
@@ -3954,6 +3989,7 @@ impl Link {
         node: &str,
         cancel: CancellationToken,
     ) -> Result<LiveSession, ErrorBody> {
+        let _resumed_meanwhile = ResumeCheck::new(self, node);
         let (entry, device_key) = {
             let cfg = self
                 .inner
