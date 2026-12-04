@@ -20,7 +20,7 @@ use serde_json::json;
 use crate::agent::find_program_on_env_path;
 use crate::package::{PackageManager, detect_package_manager};
 
-use super::Check;
+use super::{Check, CheckGroup};
 
 /// Timeout for probing the user's login shell `PATH` or `loginctl`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,8 +60,14 @@ struct FleetPingResponse {
     results: Vec<FleetPingEntry>,
 }
 
-/// Runs the extra environment, policy, and (unless `quick` is set) fleet checks and appends them.
-pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec<Check>) {
+/// Runs the local setup and environment checks and appends them.
+///
+/// On Linux, returns the queried `(linger_enabled, username)` pair so the `serve` health check
+/// does not need to probe `loginctl` a second time.
+pub(super) async fn append_setup_checks(
+    ctx: &Ctx,
+    checks: &mut Vec<Check>,
+) -> Option<(Option<bool>, Option<String>)> {
     let exe_path = legion_core::current_exe().ok();
     let package_manager = exe_path.as_deref().and_then(detect_package_manager);
     checks.push(check_installation(
@@ -81,10 +87,16 @@ pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec
         shell.as_deref(),
     ));
 
+    let cached_linger;
     #[cfg(target_os = "linux")]
     {
-        let (linger, user) = query_linux_lingering(ctx).await;
+        let (linger, user) = query_linux_lingering_bounded(ctx, PROBE_TIMEOUT).await;
         checks.push(check_linux_lingering(linger, user.as_deref()));
+        cached_linger = Some((linger, user));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cached_linger = None;
     }
 
     let ssh_path = find_program_on_env_path("ssh");
@@ -102,16 +114,31 @@ pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec
         crate::fs::resolve_ffmpeg_path().as_deref(),
     ));
 
-    if let Some(pending) = crate::power::pending::pending(ctx.paths(), ctx.boot_id().as_deref()) {
-        checks.push(check_pending_power(&pending));
-    }
-
     if let Ok(policy) = ctx.config().get::<Policy>() {
         let specs = ctx.tools();
         checks.push(check_policy_exec_roles(&policy, &specs));
         if let Some(check) = check_policy_unmarked_device_principals(&policy) {
             checks.push(check);
         }
+    }
+
+    let fleet_machines = read_fleet_machine_names(&ctx.paths().config_file("fleet.toml"));
+    if let Some(check) =
+        check_self_in_fleet(ctx.node_name(), ctx.node_name_explicit(), &fleet_machines)
+    {
+        checks.push(check);
+    }
+
+    cached_linger
+}
+
+/// Runs the local runtime health checks for pending power actions and paired-device integrity.
+pub(super) fn append_health_extra_checks(ctx: &Ctx, checks: &mut Vec<Check>) {
+    if let Some(pending) = crate::power::pending::pending(ctx.paths(), ctx.boot_id().as_deref()) {
+        checks.push(check_pending_power(&pending));
+    }
+
+    if let Ok(policy) = ctx.config().get::<Policy>() {
         let principal_conflicts =
             crate::device::registry::inspect_device_principal_conflicts(ctx.paths(), &policy);
         if let Some(check) = check_device_principal_conflicts(&principal_conflicts) {
@@ -156,16 +183,12 @@ pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec
     ) {
         checks.push(check);
     }
+}
 
-    let fleet_machines = read_fleet_machine_names(&ctx.paths().config_file("fleet.toml"));
-    if let Some(check) =
-        check_self_in_fleet(ctx.node_name(), ctx.node_name_explicit(), &fleet_machines)
-    {
-        checks.push(check);
-    }
-
-    if !quick
-        && let Some(ping_tool) = ctx.node().registry().get("fleet.ping")
+/// Runs the remote fleet reachability and `devices.toml` drift checks (skipped when `only` is set
+/// or `quick` is true).
+pub(super) async fn append_fleet_checks(ctx: &Ctx, checks: &mut Vec<Check>) {
+    if let Some(ping_tool) = ctx.node().registry().get("fleet.ping")
         && ctx.grant().allows(ping_tool.spec())
         && let Ok(value) = ping_tool
             .call(ctx, json!({"timeout_s": FLEET_PING_TIMEOUT_S}))
@@ -175,8 +198,7 @@ pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec
         checks.extend(fleet_ping_checks(&parsed.results));
     }
 
-    if !quick
-        && let Some(sync_tool) = ctx.node().registry().get("fleet.sync")
+    if let Some(sync_tool) = ctx.node().registry().get("fleet.sync")
         && ctx.grant().allows(sync_tool.spec())
         && let Ok(value) = sync_tool
             .call(
@@ -212,9 +234,12 @@ struct FleetDevicesSyncResponse {
 
 /// Summarizes the OS decode worker sandbox health in one actionable sentence for `meta.doctor`.
 pub fn check_worker_sandbox(report: &SandboxReport, dev_override: bool) -> Check {
+    const ID: &str = "sandbox";
     const NAME: &str = "decode worker sandbox";
     if dev_override {
         return Check {
+            id: ID.to_owned(),
+            group: CheckGroup::Setup,
             name: NAME.to_owned(),
             ok: true,
             warning: true,
@@ -223,19 +248,27 @@ pub fn check_worker_sandbox(report: &SandboxReport, dev_override: bool) -> Check
                 "Unset LEGION_ALLOW_UNSANDBOXED_DECODE to re-enable OS-sandboxed media decoding."
                     .to_owned(),
             ),
+            data: None,
+            fix: None,
         };
     }
     if report.available && report.complete {
         return Check {
+            id: ID.to_owned(),
+            group: CheckGroup::Setup,
             name: NAME.to_owned(),
             ok: true,
             warning: false,
             detail: report.detail.clone(),
             hint: None,
+            data: None,
+            fix: None,
         };
     }
     if report.available {
         return Check {
+            id: ID.to_owned(),
+            group: CheckGroup::Setup,
             name: NAME.to_owned(),
             ok: true,
             warning: true,
@@ -244,10 +277,14 @@ pub fn check_worker_sandbox(report: &SandboxReport, dev_override: bool) -> Check
                 "Enable Windows AppContainer profiles for this account so the decode worker also blocks user file reads and network access."
                     .to_owned(),
             ),
+            data: None,
+            fix: None,
         };
     }
     let missing = report.missing.as_deref().unwrap_or("OS sandbox");
     Check {
+        id: ID.to_owned(),
+        group: CheckGroup::Setup,
         name: NAME.to_owned(),
         ok: false,
         warning: false,
@@ -259,6 +296,8 @@ pub fn check_worker_sandbox(report: &SandboxReport, dev_override: bool) -> Check
             "Run Legion on a kernel/OS that permits unprivileged sandboxing (Linux seccomp-BPF, macOS Seatbelt, or Windows AppContainer/Job Objects)."
                 .to_owned(),
         ),
+        data: None,
+        fix: None,
     }
 }
 
@@ -268,6 +307,7 @@ pub fn check_worker_sandbox(report: &SandboxReport, dev_override: bool) -> Check
 /// through the decode worker: `ffmpeg` runs as its own process under its own sandbox, so the
 /// check says so rather than implying the worker's heap cap covers videos.
 pub fn check_picture_previews(decoding_available: bool, ffmpeg: Option<&Path>) -> Check {
+    const ID: &str = "previews";
     const NAME: &str = "picture previews";
     const BUILT_IN: &str = "JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF, SRW and other TIFF-based raws) through the JPEG preview the camera embeds";
     const ICON_ONLY: &str = "AVIF, JPEG XL, PSD and the less common image types, MRW and X3F raws, and raws without an embedded preview show an icon";
@@ -286,6 +326,8 @@ pub fn check_picture_previews(decoding_available: bool, ffmpeg: Option<&Path>) -
     };
     if !decoding_available {
         return Check {
+            id: ID.to_owned(),
+            group: CheckGroup::Setup,
             name: NAME.to_owned(),
             ok: true,
             warning: true,
@@ -293,14 +335,20 @@ pub fn check_picture_previews(decoding_available: bool, ffmpeg: Option<&Path>) -
                 "Pictures and audio covers show generic icons: fs.thumb decodes none while the decode worker sandbox is unavailable; {video}."
             ),
             hint: Some("Fix the decode worker sandbox check above to turn previews on.".to_owned()),
+            data: None,
+            fix: None,
         };
     }
     Check {
+        id: ID.to_owned(),
+        group: CheckGroup::Setup,
         name: NAME.to_owned(),
         ok: true,
         warning: false,
         detail: format!("Previews {BUILT_IN}, with built-in decoders; {video}. {ICON_ONLY}."),
         hint,
+        data: None,
+        fix: None,
     }
 }
 
@@ -323,6 +371,8 @@ pub fn check_device_key_conflicts(
             })
             .collect();
         out.push(Check {
+            id: "devices.duplicate_keys".to_owned(),
+            group: CheckGroup::Health,
             name: "duplicate device keys".to_owned(),
             ok: true,
             warning: true,
@@ -334,6 +384,8 @@ pub fn check_device_key_conflicts(
                 "Remove the conflicting entries with `legion device.remove id=<pairing_id>` and pair each device with its own Ed25519 key."
                     .to_owned(),
             ),
+            data: None,
+            fix: None,
         });
     }
     if !foreign_conflicts.is_empty() {
@@ -342,6 +394,8 @@ pub fn check_device_key_conflicts(
             .map(|(name, id)| format!("{name} ({id})"))
             .collect();
         out.push(Check {
+            id: "devices.foreign_keys".to_owned(),
+            group: CheckGroup::Health,
             name: "foreign key collisions".to_owned(),
             ok: true,
             warning: true,
@@ -353,6 +407,8 @@ pub fn check_device_key_conflicts(
                 "Remove the conflicting line from authorized_keys or re-pair the device with a dedicated Ed25519 key."
                     .to_owned(),
             ),
+            data: None,
+            fix: None,
         });
     }
     out
@@ -369,6 +425,8 @@ pub fn check_quarantined_devices(quarantined: &[(String, String, String)]) -> Op
         .map(|(name, id, reason)| format!("{name} ({id}): {reason}"))
         .collect();
     Some(Check {
+        id: "devices.quarantined".to_owned(),
+        group: CheckGroup::Health,
         name: "quarantined devices".to_owned(),
         ok: true,
         warning: true,
@@ -381,6 +439,8 @@ pub fn check_quarantined_devices(quarantined: &[(String, String, String)]) -> Op
             "Inspect with `legion device.list`, then either confirm legitimate devices as owner with `legion device.set id=<pairing_id> confirm=true` or remove them with `legion device.remove id=<pairing_id>`."
                 .to_owned(),
         ),
+        data: None,
+        fix: None,
     })
 }
 
@@ -395,6 +455,8 @@ pub fn check_immutable_conflict_devices(conflicts: &[(String, String)]) -> Optio
         .map(|(name, id)| format!("{name} ({id})"))
         .collect();
     Some(Check {
+        id: "devices.conflicts".to_owned(),
+        group: CheckGroup::Health,
         name: "conflicting device entries".to_owned(),
         ok: true,
         warning: true,
@@ -407,6 +469,8 @@ pub fn check_immutable_conflict_devices(conflicts: &[(String, String)]) -> Optio
             "Inspect with `legion device.list`, remove each conflicted entry with `legion device.remove id=<pairing_id>`, and re-pair if needed."
                 .to_owned(),
         ),
+        data: None,
+        fix: None,
     })
 }
 
@@ -422,6 +486,8 @@ pub fn check_role_conflict_devices(conflicts: &[(String, String)]) -> Option<Che
         .map(|(name, id)| format!("{name} ({id})"))
         .collect();
     Some(Check {
+        id: "devices.role_conflicts".to_owned(),
+        group: CheckGroup::Health,
         name: "role-conflicting device entries".to_owned(),
         ok: true,
         warning: true,
@@ -434,6 +500,8 @@ pub fn check_role_conflict_devices(conflicts: &[(String, String)]) -> Option<Che
             "Inspect with `legion device.list`, then resolve each entry as owner with `legion device.set id=<pairing_id> role=<role>` or remove it with `legion device.remove id=<pairing_id>`."
                 .to_owned(),
         ),
+        data: None,
+        fix: None,
     })
 }
 
@@ -456,6 +524,8 @@ pub fn check_config_rollback_failures(
         })
         .collect();
     Some(Check {
+        id: "devices.rollback".to_owned(),
+        group: CheckGroup::Health,
         name: "config rollback failures".to_owned(),
         ok: false,
         warning: false,
@@ -468,6 +538,8 @@ pub fn check_config_rollback_failures(
             "Inspect policy.toml and devices.toml, run `legion device.list` to verify device principals, then acknowledge and clear this record as owner with `legion meta.doctor acknowledge=devices-rollback` (or delete {} once verified).",
             record_path.display()
         )),
+        data: None,
+        fix: None,
     })
 }
 
@@ -479,6 +551,8 @@ pub fn check_policy_unmarked_device_principals(policy: &Policy) -> Option<Check>
         return None;
     }
     Some(Check {
+        id: "policy.unmarked".to_owned(),
+        group: CheckGroup::Setup,
         name: "unmarked device principals".to_owned(),
         ok: true,
         warning: true,
@@ -490,6 +564,8 @@ pub fn check_policy_unmarked_device_principals(policy: &Policy) -> Option<Check>
             "Rename human-authored principals so they do not start with `device:`, or add `device = \"<pairing_id>\"` if a principal belongs exclusively to one paired device."
                 .to_owned(),
         ),
+        data: None,
+        fix: None,
     })
 }
 
@@ -506,6 +582,8 @@ pub fn check_device_principal_conflicts(conflicts: &[(String, String, String)]) 
         .map(|(name, id, reason)| format!("{name} ({id}): {reason}"))
         .collect();
     Some(Check {
+        id: "devices.principal_conflicts".to_owned(),
+        group: CheckGroup::Health,
         name: "device principal conflicts".to_owned(),
         ok: true,
         warning: true,
@@ -518,6 +596,8 @@ pub fn check_device_principal_conflicts(conflicts: &[(String, String, String)]) 
             "Inspect with `legion device.list`, fix or remove the conflicting `device:*` entry in policy.toml, or remove the device with `legion device.remove id=<pairing_id>`."
                 .to_owned(),
         ),
+        data: None,
+        fix: None,
     })
 }
 
@@ -600,6 +680,8 @@ pub fn check_fleet_device_drift(
     };
 
     Some(Check {
+        id: "fleet.devices".to_owned(),
+        group: CheckGroup::Fleet,
         name: "fleet devices".to_owned(),
         ok: true,
         warning: true,
@@ -608,6 +690,8 @@ pub fn check_fleet_device_drift(
             drifted.join(", ")
         ),
         hint: Some(hint),
+        data: None,
+        fix: None,
     })
 }
 
@@ -706,6 +790,8 @@ pub fn check_orphaned_device_lines(orphans: &[OrphanedDeviceLine]) -> Option<Che
         String::new()
     };
     Some(Check {
+        id: "devices.orphaned".to_owned(),
+        group: CheckGroup::Health,
         name: "orphaned device keys".to_owned(),
         ok: true,
         warning: true,
@@ -717,6 +803,8 @@ pub fn check_orphaned_device_lines(orphans: &[OrphanedDeviceLine]) -> Option<Che
         hint: Some(
             "Inspect them with `legion device.list` and remove stale keys with `legion device.remove name=<device> foreign=true` (or `id=<invite> foreign=true`).".to_owned(),
         ),
+        data: None,
+        fix: None,
     })
 }
 
@@ -730,6 +818,8 @@ pub fn check_pending_power(pending: &crate::power::pending::Pending) -> Check {
     let due = crate::power::pending::due_at(pending)
         .map_or_else(String::new, |due| format!(", due at {due}"));
     Check {
+        id: "power.pending".to_owned(),
+        group: CheckGroup::Health,
         name: "pending power action".to_owned(),
         ok: true,
         warning: true,
@@ -740,6 +830,11 @@ pub fn check_pending_power(pending: &crate::power::pending::Pending) -> Check {
         hint: Some(
             "power.cancel calls it off until then; power.status shows it under pending.".to_owned(),
         ),
+        data: Some(json!({
+            "action": pending.action.as_str(),
+            "since": pending.since,
+        })),
+        fix: None,
     }
 }
 
@@ -765,11 +860,15 @@ pub fn check_installation(exe: Option<&Path>, manager: Option<&PackageManager>) 
         }
     };
     Check {
+        id: "install".to_owned(),
+        group: CheckGroup::Setup,
         name: "installation".to_owned(),
         ok: true,
         warning: false,
         detail,
         hint: None,
+        data: None,
+        fix: None,
     }
 }
 
@@ -782,6 +881,8 @@ pub fn check_executable_on_path(
 ) -> Check {
     let Some(exe_dir) = exe_dir else {
         return Check {
+            id: "path".to_owned(),
+            group: CheckGroup::Setup,
             name: "executable on PATH".to_owned(),
             ok: true,
             warning: true,
@@ -790,11 +891,15 @@ pub fn check_executable_on_path(
             hint: Some(
                 "Ensure `legion` is installed in a directory on your login shell PATH.".to_owned(),
             ),
+            data: None,
+            fix: None,
         };
     };
 
     let Some(login_path) = login_path else {
         return Check {
+            id: "path".to_owned(),
+            group: CheckGroup::Setup,
             name: "executable on PATH".to_owned(),
             ok: true,
             warning: true,
@@ -803,6 +908,8 @@ pub fn check_executable_on_path(
                 exe_dir.display()
             ),
             hint: Some(path_hint(exe_dir, windows, shell)),
+            data: None,
+            fix: None,
         };
     };
 
@@ -827,19 +934,27 @@ pub fn check_executable_on_path(
 
     if on_path {
         Check {
+            id: "path".to_owned(),
+            group: CheckGroup::Setup,
             name: "executable on PATH".to_owned(),
             ok: true,
             warning: false,
             detail: format!("{} is on PATH for login shells.", exe_dir.display()),
             hint: None,
+            data: None,
+            fix: None,
         }
     } else {
         Check {
+            id: "path".to_owned(),
+            group: CheckGroup::Setup,
             name: "executable on PATH".to_owned(),
             ok: true,
             warning: true,
             detail: format!("{} is not on PATH for login shells.", exe_dir.display()),
             hint: Some(path_hint(exe_dir, windows, shell)),
+            data: None,
+            fix: None,
         }
     }
 }
@@ -970,6 +1085,8 @@ pub fn check_linux_lingering(linger_enabled: Option<bool>, username: Option<&str
     let enable_cmd = format!("sudo loginctl enable-linger {user_label}");
     match linger_enabled {
         Some(true) => Check {
+            id: "linger".to_owned(),
+            group: CheckGroup::Setup,
             name: "systemd lingering".to_owned(),
             ok: true,
             warning: false,
@@ -977,8 +1094,12 @@ pub fn check_linux_lingering(linger_enabled: Option<bool>, username: Option<&str
                 "Systemd user lingering is enabled for {user_label}, so background jobs survive logout."
             ),
             hint: None,
+            data: None,
+            fix: None,
         },
         Some(false) => Check {
+            id: "linger".to_owned(),
+            group: CheckGroup::Setup,
             name: "systemd lingering".to_owned(),
             ok: true,
             warning: true,
@@ -986,19 +1107,28 @@ pub fn check_linux_lingering(linger_enabled: Option<bool>, username: Option<&str
                 "Systemd user lingering is disabled for {user_label}; without it, background jobs may not survive logout."
             ),
             hint: Some(format!("Enable lingering with `{enable_cmd}`.")),
+            data: None,
+            fix: None,
         },
         None => Check {
+            id: "linger".to_owned(),
+            group: CheckGroup::Setup,
             name: "systemd lingering".to_owned(),
             ok: true,
             warning: true,
             detail: "Could not check whether systemd user lingering is enabled; without it, background jobs may not survive logout.".to_owned(),
             hint: Some(format!("On a systemd host, enable lingering with `{enable_cmd}`.")),
+            data: None,
+            fix: None,
         },
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn query_linux_lingering(ctx: &Ctx) -> (Option<bool>, Option<String>) {
+pub(super) async fn query_linux_lingering_bounded(
+    ctx: &Ctx,
+    timeout: Duration,
+) -> (Option<bool>, Option<String>) {
     let username = std::env::var("USER")
         .ok()
         .filter(|s| !s.is_empty())
@@ -1018,7 +1148,7 @@ async fn query_linux_lingering(ctx: &Ctx) -> (Option<bool>, Option<String>) {
 
     let options = RunOptions::new(CommandSpec::argv("loginctl", args))
         .c_locale()
-        .timeout(PROBE_TIMEOUT)
+        .timeout(timeout)
         .cancel(ctx.cancel_token().child_token());
     let enabled = match run(options).await {
         Ok(output) if output.success() => parse_linger_output(&output.stdout.text),
@@ -1031,13 +1161,19 @@ async fn query_linux_lingering(ctx: &Ctx) -> (Option<bool>, Option<String>) {
 pub fn check_ssh_on_path(found: Option<&Path>) -> Check {
     match found {
         Some(path) => Check {
+            id: "ssh".to_owned(),
+            group: CheckGroup::Setup,
             name: "ssh".to_owned(),
             ok: true,
             warning: false,
             detail: format!("ssh found at {}.", path.display()),
             hint: None,
+            data: None,
+            fix: None,
         },
         None => Check {
+            id: "ssh".to_owned(),
+            group: CheckGroup::Setup,
             name: "ssh".to_owned(),
             ok: true,
             warning: true,
@@ -1046,6 +1182,8 @@ pub fn check_ssh_on_path(found: Option<&Path>) -> Check {
                 "Install an OpenSSH client and ensure `ssh` is on PATH so Legion can reach remote machines."
                     .to_owned(),
             ),
+            data: None,
+            fix: None,
         },
     }
 }
@@ -1082,14 +1220,20 @@ pub fn check_policy_exec_roles(policy: &Policy, specs: &[ToolSpec]) -> Check {
 
     if flagged.is_empty() {
         Check {
+            id: "policy.exec".to_owned(),
+            group: CheckGroup::Setup,
             name: "policy exec roles".to_owned(),
             ok: true,
             warning: false,
             detail: "No non-owner role allows any `exec` tool.".to_owned(),
             hint: None,
+            data: None,
+            fix: None,
         }
     } else {
         Check {
+            id: "policy.exec".to_owned(),
+            group: CheckGroup::Setup,
             name: "policy exec roles".to_owned(),
             ok: true,
             warning: true,
@@ -1101,6 +1245,8 @@ pub fn check_policy_exec_roles(policy: &Policy, specs: &[ToolSpec]) -> Check {
                 "Only assign roles with `exec` to principals you trust with the whole account. A role that needs a real boundary must omit `exec` (for example, `observer` or `editor`)."
                     .to_owned(),
             ),
+            data: None,
+            fix: None,
         }
     }
 }
@@ -1189,6 +1335,8 @@ pub fn check_self_in_fleet(
         ),
     };
     Some(Check {
+        id: "fleet.self".to_owned(),
+        group: CheckGroup::Setup,
         name: "node name in fleet".to_owned(),
         ok: true,
         warning: true,
@@ -1197,6 +1345,8 @@ pub fn check_self_in_fleet(
             fleet_machines.join(", ")
         ),
         hint: Some(hint),
+        data: None,
+        fix: None,
     })
 }
 
@@ -1209,6 +1359,7 @@ pub fn fleet_ping_checks(results: &[FleetPingEntry]) -> Vec<Check> {
     results
         .iter()
         .map(|entry| {
+            let id = format!("fleet.ping.{}", entry.machine);
             let name = format!("fleet: {}", entry.machine);
             if entry.reachable {
                 let node = entry.node.as_deref().unwrap_or(&entry.machine);
@@ -1222,6 +1373,8 @@ pub fn fleet_ping_checks(results: &[FleetPingEntry]) -> Vec<Check> {
                         None => format!("{} calls itself {node} (v{version}).", entry.machine),
                     };
                     return Check {
+                        id,
+                        group: CheckGroup::Fleet,
                         name,
                         ok: true,
                         warning: true,
@@ -1230,6 +1383,8 @@ pub fn fleet_ping_checks(results: &[FleetPingEntry]) -> Vec<Check> {
                             "Run `legion fleet.sync direction=push machines='[\"{}\"]'` to set its name, or set `name = \"{}\"` in its node.toml.",
                             entry.machine, entry.machine
                         )),
+                        data: None,
+                        fix: None,
                     };
                 }
                 let detail = match entry.latency_ms {
@@ -1237,11 +1392,15 @@ pub fn fleet_ping_checks(results: &[FleetPingEntry]) -> Vec<Check> {
                     None => format!("Answered as {node} (v{version})."),
                 };
                 Check {
+                    id,
+                    group: CheckGroup::Fleet,
                     name,
                     ok: true,
                     warning: false,
                     detail,
                     hint: None,
+                    data: None,
+                    fix: None,
                 }
             } else if is_unreachable_warning(entry.error.as_ref()) {
                 let default_hint = format!(
@@ -1262,11 +1421,15 @@ pub fn fleet_ping_checks(results: &[FleetPingEntry]) -> Vec<Check> {
                     ),
                 };
                 Check {
+                    id,
+                    group: CheckGroup::Fleet,
                     name,
                     ok: true,
                     warning: true,
                     detail,
                     hint,
+                    data: None,
+                    fix: None,
                 }
             } else {
                 let (detail, hint) = match &entry.error {
@@ -1277,11 +1440,15 @@ pub fn fleet_ping_checks(results: &[FleetPingEntry]) -> Vec<Check> {
                     ),
                 };
                 Check {
+                    id,
+                    group: CheckGroup::Fleet,
                     name,
                     ok: false,
                     warning: false,
                     detail,
                     hint,
+                    data: None,
+                    fix: None,
                 }
             }
         })
@@ -1942,5 +2109,416 @@ deny = [\"effect:power\", \"effect:admin\"]
             Some("/fake/slow-login/bin"),
             "login shell taking >2s (e.g. profile init) must not time out and fall back"
         );
+    }
+
+    #[test]
+    fn every_emitted_doctor_check_id_is_unique_and_matches_the_contract_snapshot() {
+        use std::collections::BTreeSet;
+
+        use super::super::health::{
+            ServeUnitStatus, check_clock, check_disks, check_seal, check_serve_unit,
+            check_update_store,
+        };
+        use super::super::{Use, config_document_id, directory_check, source_check_id};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut emitted: Vec<(String, CheckGroup)> = Vec::new();
+        let record = |emitted: &mut Vec<(String, CheckGroup)>, c: Check| {
+            emitted.push((c.id, c.group));
+        };
+
+        // Directory and config checks.
+        record(
+            &mut emitted,
+            directory_check(
+                "config.dir",
+                "configuration directory",
+                dir.path(),
+                Use::Read,
+            ),
+        );
+        record(
+            &mut emitted,
+            directory_check("state.dir", "state directory", dir.path(), Use::Write),
+        );
+        for doc in [
+            "node.toml",
+            "policy.toml",
+            "fleet.toml",
+            "devices.toml",
+            "tokens.toml",
+            "projects.toml",
+            "favorites.toml",
+        ] {
+            emitted.push((config_document_id(doc), CheckGroup::Health));
+        }
+        emitted.push((source_check_id("tools.d"), CheckGroup::Health));
+
+        // Pending power + device integrity health checks.
+        let pending = crate::power::pending::Pending {
+            id: "a1".to_owned(),
+            action: crate::power::plan::Action::Restart,
+            into: None,
+            argv: vec![],
+            delay_s: 60,
+            hold_s: 0,
+            since: "2026-12-04T10:00:00Z".to_owned(),
+            boot_id: None,
+            runner: false,
+            taken: None,
+            disarm: None,
+            abandoned: false,
+            fired: None,
+            force: false,
+            config_dir: None,
+            readback: None,
+        };
+        record(&mut emitted, check_pending_power(&pending));
+        for c in check_device_key_conflicts(
+            &[vec![("a".to_owned(), "1".to_owned())]],
+            &[("b".to_owned(), "2".to_owned())],
+        ) {
+            record(&mut emitted, c);
+        }
+        record(
+            &mut emitted,
+            check_quarantined_devices(&[("a".to_owned(), "1".to_owned(), "r".to_owned())]).unwrap(),
+        );
+        record(
+            &mut emitted,
+            check_immutable_conflict_devices(&[("a".to_owned(), "1".to_owned())]).unwrap(),
+        );
+        record(
+            &mut emitted,
+            check_role_conflict_devices(&[("a".to_owned(), "1".to_owned())]).unwrap(),
+        );
+        record(
+            &mut emitted,
+            check_config_rollback_failures(
+                &[crate::device::registry::RollbackFailureRecord {
+                    operation: "enrol".to_owned(),
+                    time: "2026-12-04T10:00:00Z".to_owned(),
+                    file: "policy.toml".to_owned(),
+                    error: "io".to_owned(),
+                }],
+                Path::new("/home/me/.local/state/legion/devices-rollback-error.json"),
+            )
+            .unwrap(),
+        );
+        record(
+            &mut emitted,
+            check_device_principal_conflicts(&[("a".to_owned(), "1".to_owned(), "r".to_owned())])
+                .unwrap(),
+        );
+        record(
+            &mut emitted,
+            check_orphaned_device_lines(&[OrphanedDeviceLine {
+                kind: "device",
+                label: "phone".to_owned(),
+                home: "/home/me/missing".to_owned(),
+            }])
+            .unwrap(),
+        );
+
+        // New local health checks.
+        record(&mut emitted, check_disks(&[], dir.path()));
+        record(
+            &mut emitted,
+            check_update_store(
+                dir.path(),
+                0,
+                None,
+                None,
+                &legion_update::TrustAnchors::compiled_in(),
+                None,
+                false,
+            ),
+        );
+        record(&mut emitted, check_clock(Some(true)));
+        record(
+            &mut emitted,
+            check_serve_unit(
+                &ServeUnitStatus {
+                    unit: "legion-serve.service".to_owned(),
+                    enabled: true,
+                    active: true,
+                    state: "active".to_owned(),
+                },
+                false,
+                Some(true),
+                Some("me"),
+                true,
+            ),
+        );
+        record(&mut emitted, check_seal(true));
+
+        // Setup checks.
+        record(&mut emitted, check_installation(None, None));
+        record(
+            &mut emitted,
+            check_executable_on_path(None, None, false, None),
+        );
+        record(&mut emitted, check_linux_lingering(Some(true), Some("me")));
+        record(&mut emitted, check_ssh_on_path(None));
+        record(
+            &mut emitted,
+            check_worker_sandbox(
+                &SandboxReport {
+                    available: true,
+                    complete: true,
+                    platform: "linux".to_owned(),
+                    mechanism: "seccomp".to_owned(),
+                    detail: "ok".to_owned(),
+                    missing: None,
+                },
+                false,
+            ),
+        );
+        record(&mut emitted, check_picture_previews(true, None));
+        record(
+            &mut emitted,
+            check_policy_exec_roles(&Policy::default(), &[]),
+        );
+        let unmarked_policy = parse::<Policy>(
+            Path::new("policy.toml"),
+            b"[principals.\"device:phone\"]\nrole = \"owner\"\n",
+        )
+        .unwrap();
+        record(
+            &mut emitted,
+            check_policy_unmarked_device_principals(&unmarked_policy).unwrap(),
+        );
+        record(
+            &mut emitted,
+            check_self_in_fleet("tower", Some(true), &["pi".to_owned()]).unwrap(),
+        );
+
+        // Fleet checks.
+        for c in fleet_ping_checks(&[FleetPingEntry {
+            machine: "pi".to_owned(),
+            reachable: true,
+            node: Some("pi".to_owned()),
+            version: Some("0.1.0".to_owned()),
+            latency_ms: Some(1),
+            error: None,
+        }]) {
+            record(&mut emitted, c);
+        }
+        let drift = BTreeMap::from([(
+            "pi".to_owned(),
+            BTreeMap::from([(
+                "devices.toml".to_owned(),
+                FleetDeviceSyncEntry {
+                    status: "changed_here".to_owned(),
+                    error: None,
+                },
+            )]),
+        )]);
+        record(&mut emitted, check_fleet_device_drift(&drift).unwrap());
+
+        // Assert uniqueness.
+        let mut seen = BTreeSet::new();
+        for (id, _) in &emitted {
+            assert!(seen.insert(id.clone()), "duplicate doctor check id: {id}");
+            assert!(
+                id.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'.' | b'_' | b'-')),
+                "check id must be lower case dotted: {id}"
+            );
+        }
+
+        // Exact snapshot of every stable check id and its group.
+        let expected: Vec<(&str, CheckGroup)> = vec![
+            ("config.dir", CheckGroup::Health),
+            ("state.dir", CheckGroup::Health),
+            ("config.node", CheckGroup::Health),
+            ("config.policy", CheckGroup::Health),
+            ("config.fleet", CheckGroup::Health),
+            ("config.devices", CheckGroup::Health),
+            ("config.tokens", CheckGroup::Health),
+            ("config.projects", CheckGroup::Health),
+            ("config.favorites", CheckGroup::Health),
+            ("config.tools", CheckGroup::Health),
+            ("power.pending", CheckGroup::Health),
+            ("devices.duplicate_keys", CheckGroup::Health),
+            ("devices.foreign_keys", CheckGroup::Health),
+            ("devices.quarantined", CheckGroup::Health),
+            ("devices.conflicts", CheckGroup::Health),
+            ("devices.role_conflicts", CheckGroup::Health),
+            ("devices.rollback", CheckGroup::Health),
+            ("devices.principal_conflicts", CheckGroup::Health),
+            ("devices.orphaned", CheckGroup::Health),
+            ("disk", CheckGroup::Health),
+            ("update", CheckGroup::Health),
+            ("clock", CheckGroup::Health),
+            ("serve", CheckGroup::Health),
+            ("seal", CheckGroup::Health),
+            ("install", CheckGroup::Setup),
+            ("path", CheckGroup::Setup),
+            ("linger", CheckGroup::Setup),
+            ("ssh", CheckGroup::Setup),
+            ("sandbox", CheckGroup::Setup),
+            ("previews", CheckGroup::Setup),
+            ("policy.exec", CheckGroup::Setup),
+            ("policy.unmarked", CheckGroup::Setup),
+            ("fleet.self", CheckGroup::Setup),
+            ("fleet.ping.pi", CheckGroup::Fleet),
+            ("fleet.devices", CheckGroup::Fleet),
+        ];
+        let actual: Vec<(&str, CheckGroup)> =
+            emitted.iter().map(|(id, g)| (id.as_str(), *g)).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn only_health_skips_setup_and_fleet_calls_and_returns_now_and_legion() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use legion_core::{BoxFuture, Call, Door, Node, Paths, Tool, ToolError};
+
+        struct CountingTool {
+            spec: ToolSpec,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Tool for CountingTool {
+            fn spec(&self) -> &ToolSpec {
+                &self.spec
+            }
+            fn call<'a>(
+                &'a self,
+                _ctx: &'a Ctx,
+                _args: serde_json::Value,
+            ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async { Ok(json!({ "results": [] })) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fleet_calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = crate::registry();
+        for name in ["fleet.ping", "fleet.sync"] {
+            registry.add(CountingTool {
+                spec: ToolSpec {
+                    name: name.to_owned(),
+                    description: "Counting fake fleet tool.".to_owned(),
+                    effect: Effect::Read,
+                    input_schema: json!({"type": "object", "additionalProperties": false}),
+                },
+                calls: Arc::clone(&fleet_calls),
+            });
+        }
+
+        let node = Node::new(
+            Paths::under(dir.path()).with_home(dir.path().join("home")),
+            registry,
+        );
+
+        // `only=health` (even with quick=false) must never run setup checks or fleet tools.
+        let health = node
+            .call(Call::new(
+                Door::Cli,
+                "meta.doctor",
+                json!({"only": "health", "quick": false}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            fleet_calls.load(Ordering::Acquire),
+            0,
+            "only=health must never call fleet tools"
+        );
+        let now_str = health["now"].as_str().unwrap();
+        let parsed_now: jiff::Timestamp = now_str.parse().unwrap();
+        assert!(parsed_now.as_second() > 0);
+        assert!(
+            now_str.ends_with('Z') && now_str.contains('.'),
+            "now must be RFC 3339 UTC with milliseconds: {now_str}"
+        );
+        assert_eq!(
+            health["legion"]["sequence"],
+            json!(legion_update::compiled_sequence())
+        );
+        assert_eq!(health["legion"]["version"], json!(legion_core::VERSION));
+        assert!(health["legion"]["install"].is_string());
+
+        let checks = health["checks"].as_array().unwrap();
+        assert!(
+            checks.iter().all(|c| c["group"] == json!("health")),
+            "unexpected non-health check in only=health: {checks:#?}"
+        );
+        let ids: Vec<&str> = checks.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        for required in ["config.dir", "state.dir", "disk", "update", "clock", "seal"] {
+            assert!(ids.contains(&required), "missing {required} in {ids:?}");
+        }
+        assert!(!ids.contains(&"install"));
+        assert!(!ids.contains(&"path"));
+        assert!(!ids.contains(&"ssh"));
+
+        // `only=setup` runs only setup checks and makes no fleet call.
+        let setup = node
+            .call(Call::new(
+                Door::Cli,
+                "meta.doctor",
+                json!({"only": "setup", "quick": false}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fleet_calls.load(Ordering::Acquire), 0);
+        let setup_checks = setup["checks"].as_array().unwrap();
+        assert!(
+            setup_checks.iter().all(|c| c["group"] == json!("setup")),
+            "unexpected non-setup check in only=setup: {setup_checks:#?}"
+        );
+        let setup_ids: Vec<&str> = setup_checks
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert!(setup_ids.contains(&"install"));
+        assert!(!setup_ids.contains(&"disk"));
+    }
+
+    #[test]
+    fn fix_allowed_reflects_owner_operator_and_observer_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = legion_core::Paths::under(dir.path());
+        let policy = parse::<Policy>(
+            Path::new("policy.toml"),
+            b"\
+[principals.ops]
+role = \"operator\"
+
+[principals.viewer]
+role = \"observer\"
+
+[roles.operator]
+allow = [\"effect:read\", \"effect:write\", \"effect:exec\", \"effect:destroy\"]
+deny = [\"effect:power\", \"effect:admin\"]
+
+[roles.observer]
+allow = [\"effect:read\"]
+",
+        )
+        .unwrap();
+
+        let registry = crate::registry();
+        let update_spec = registry.get("meta.update").unwrap().spec();
+        let start_spec = registry.get("svc.start").unwrap().spec();
+        let doctor_spec = registry.get("meta.doctor").unwrap().spec();
+
+        let owner = policy.authorize("owner", doctor_spec, &paths).unwrap();
+        assert!(owner.allows(update_spec));
+        assert!(owner.allows(start_spec));
+
+        let operator = policy.authorize("ops", doctor_spec, &paths).unwrap();
+        assert!(!operator.allows(update_spec));
+        assert!(operator.allows(start_spec));
+
+        let observer = policy.authorize("viewer", doctor_spec, &paths).unwrap();
+        assert!(!observer.allows(update_spec));
+        assert!(!observer.allows(start_spec));
     }
 }

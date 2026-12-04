@@ -67,6 +67,15 @@ impl PackageManager {
         }
     }
 
+    /// Short package-manager upgrade command shown in `meta.doctor` `update` data, when known.
+    pub fn upgrade_command(&self) -> Option<String> {
+        match self {
+            Self::Deb => Some("sudo apt-get install ./legion_<version>_<arch>.deb".to_owned()),
+            Self::Pacman => Some("sudo pacman -U <package>.pkg.tar.zst".to_owned()),
+            Self::Other(_) => None,
+        }
+    }
+
     /// Actionable upgrade command shown in error hints.
     pub fn upgrade_hint(&self) -> String {
         match self {
