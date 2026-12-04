@@ -577,6 +577,7 @@ mod tests {
                 principal: principal.to_owned(),
                 holder: format!("pairing:{link_node}:1"),
                 learned_identity: None,
+                local_pipe: matches!(machine, "studio" | "local"),
             })
         }
         fn is_pairing_holder_live(&self, _holder: &str) -> bool {

@@ -5450,6 +5450,7 @@ mod tests {
                 principal: "phone".to_owned(),
                 holder: "pairing:tower:1".to_owned(),
                 learned_identity: None,
+                local_pipe: false,
             })
         }
         fn is_pairing_holder_live(&self, holder: &str) -> bool {
@@ -8443,6 +8444,7 @@ mod tests {
                         principal: "device:phone".to_owned(),
                         holder: "fleet:1".to_owned(),
                         learned_identity: None,
+                        local_pipe: false,
                     })
                 }
                 fn is_pairing_holder_live(&self, _: &str) -> bool {
@@ -8707,6 +8709,7 @@ mod tests {
                     principal: "device:phone".to_owned(),
                     holder,
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _: &str) -> bool {
@@ -9457,6 +9460,7 @@ mod tests {
                     principal: "device:phone".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _: &str) -> bool {
@@ -10035,6 +10039,7 @@ mod tests {
                     principal: "owner".to_owned(),
                     holder: "local:test".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _: &str) -> bool {
@@ -10685,6 +10690,7 @@ mod tests {
                     principal: "device:phone".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _holder: &str) -> bool {

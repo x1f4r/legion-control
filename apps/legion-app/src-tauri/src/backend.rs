@@ -485,6 +485,10 @@ pub struct ContentTarget {
     /// Populated only when this target resolves to a direct learned entry (never for directly
     /// paired entries, local pipes, or unlearned relayed-only fleet machines).
     pub learned_identity: Option<LearnedDirectIdentity>,
+    /// True only when the backend resolved this target to the app's own local node, started from
+    /// the `legion` program it found on this computer. Names never set it: a paired or learned
+    /// machine stays false whatever it is called.
+    pub local_pipe: bool,
 }
 
 /// Link node name of the desktop app's own local node, reached over its local pipe.
@@ -493,12 +497,11 @@ pub const LOCAL_PIPE_NODE: &str = "local";
 impl ContentTarget {
     /// True only when this target is the app's own local node reached over the local pipe: the one
     /// case where the node's filesystem is this device's filesystem. A machine paired over ssh
-    /// stays false even when it happens to be this computer, because the app has no proof that it
-    /// shares this filesystem, and guessing wrong would open an unrelated local file.
+    /// stays false even when it happens to be this computer, or is named `local`, because the app
+    /// has no proof that it shares this filesystem, and guessing wrong would open an unrelated
+    /// local file.
     pub fn is_local_pipe(&self) -> bool {
-        cfg!(not(any(target_os = "android", target_os = "ios")))
-            && self.link_node == LOCAL_PIPE_NODE
-            && self.principal == "local"
+        cfg!(not(any(target_os = "android", target_os = "ios"))) && self.local_pipe
     }
 }
 

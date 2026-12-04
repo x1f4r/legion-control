@@ -970,6 +970,16 @@ impl LinkBackend {
         #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_mut))]
         mut learn_report: Option<legion_link::LearnReport>,
     ) -> Result<AppState, AppError> {
+        if let Err(err) = refuse_reserved_node_name(&enrolled.node) {
+            let link = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .link
+                .clone();
+            let _ = link.remove_node(&enrolled.node).await;
+            return Err(err);
+        }
         let pair_summary = build_pair_summary(&enrolled);
         let node_entry = LinkNode::from(enrolled.clone());
         let node_name = enrolled.node.clone();
@@ -981,7 +991,6 @@ impl LinkBackend {
         };
 
         let _mutation = self.mutate_lock.lock().await;
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(report) = learn_report.as_mut() {
             let link = {
                 let guard = self
@@ -990,6 +999,8 @@ impl LinkBackend {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.link.clone()
             };
+            drop_reserved_learned_node(&link, report).await;
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             self.filter_local_self_from_learn_report(&link, report)
                 .await;
         }
@@ -1232,6 +1243,7 @@ impl Backend for LinkBackend {
             }
 
             let parsed = Invite::parse(trimmed_invite).map_err(AppError::from)?;
+            refuse_reserved_node_name(&parsed.node)?;
             let target_node_name = parsed.node.clone();
             let _node_pair_guard =
                 NodePairingGuard::try_acquire(&self.pairing_nodes, &target_node_name)?;
@@ -1324,6 +1336,7 @@ impl Backend for LinkBackend {
             }
             let trimmed_principal = existing_principal.trim();
             let parsed = Invite::parse(trimmed_invite).map_err(AppError::from)?;
+            refuse_reserved_node_name(&parsed.node)?;
             let target_node_name = parsed.node.clone();
             let _node_pair_guard =
                 NodePairingGuard::try_acquire(&self.pairing_nodes, &target_node_name)?;
@@ -1635,8 +1648,8 @@ impl Backend for LinkBackend {
                 guard.link.clone()
             };
 
-            #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_mut))]
             let mut report = link.learn().await.map_err(AppError::from)?;
+            drop_reserved_learned_node(&link, &mut report).await;
 
             // On desktop, never persist a learned SSH route or surface a learn rejection/disagreement
             // for this computer's own local-pipe machine name unless the user explicitly paired an
@@ -1930,6 +1943,7 @@ impl Backend for LinkBackend {
                 principal,
                 holder: format_pairing_holder(&entry.node, epoch),
                 learned_identity,
+                local_pipe: false,
             });
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1947,6 +1961,7 @@ impl Backend for LinkBackend {
                 principal: "local".to_owned(),
                 holder: format_pairing_holder(LOCAL_NODE_ID, epoch),
                 learned_identity: None,
+                local_pipe: true,
             });
         }
         let any_configured = !guard.data.link.nodes.is_empty() || guard.local_program.is_some();
@@ -1962,6 +1977,7 @@ impl Backend for LinkBackend {
             principal: "device".to_owned(),
             holder: format_fleet_holder(guard.fleet_pairing_epoch),
             learned_identity: None,
+            local_pipe: false,
         })
     }
 
@@ -2113,6 +2129,37 @@ fn persisted_link_config(live_cfg: &LinkConfig, previous_persisted: &LinkConfig)
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn persisted_link_config(live_cfg: &LinkConfig, _previous_persisted: &LinkConfig) -> LinkConfig {
     live_cfg.clone()
+}
+
+/// Refuses a machine named `local`: the desktop app keeps that name for its own local pipe, and a
+/// paired machine with it would read as this computer. Checked before any network I/O and again
+/// on the node's own answer. A machine stored under that name before this rule can still be
+/// unpaired.
+fn refuse_reserved_node_name(node: &str) -> Result<(), AppError> {
+    if node.trim() != LOCAL_NODE_ID {
+        return Ok(());
+    }
+    Err(AppError::new(
+        ErrorCode::InvalidArgs,
+        "Legion keeps the name `local` for this computer, so a machine with that name can't be paired.",
+    )
+    .with_hint("Give that machine a different name (`name` in its node.toml), then pair again.")
+    .with_details(serde_json::json!({ "reason": "reserved_name", "node": LOCAL_NODE_ID })))
+}
+
+/// Drops a learned machine named `local` from `link` and from `report`: the name is kept for this
+/// computer's own local pipe, so a fleet machine announcing it is never stored or shown.
+async fn drop_reserved_learned_node(link: &Link, report: &mut legion_link::LearnReport) {
+    if link
+        .config()
+        .node(LOCAL_NODE_ID)
+        .is_some_and(|n| n.origin == NodeOrigin::Learned)
+    {
+        let _ = link.remove_node(LOCAL_NODE_ID).await;
+    }
+    report.added.retain(|m| m != LOCAL_NODE_ID);
+    report.updated.retain(|m| m != LOCAL_NODE_ID);
+    report.identity_changed.retain(|m| m != LOCAL_NODE_ID);
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2697,6 +2744,118 @@ mod tests {
         assert_eq!(persisted.link.nodes.len(), 1);
         assert_eq!(persisted.link.nodes[0].node, "pi");
         Ok(())
+    }
+
+    /// Review repro: a remote machine stored as `local` with principal `local` was taken for the
+    /// local pipe, so its own `fs.stat` answers decided which files on this computer opened.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn a_paired_machine_named_local_is_never_this_computer_and_can_still_be_unpaired()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = AppStore::in_dir(dir.path());
+        let mut data = AppStoreData::default();
+        let mut remote = sample_ssh_node("local");
+        remote.principal = Some("local".to_owned());
+        data.link.upsert_node(remote);
+        store.save(&data)?;
+        let backend =
+            LinkBackend::with_local_program(store.clone(), Some("/usr/bin/legion".to_owned()));
+
+        let target = backend.content_target("local")?;
+        assert_eq!(
+            (target.link_node.as_str(), target.principal.as_str()),
+            ("local", "local")
+        );
+        assert!(
+            !target.is_local_pipe(),
+            "a paired machine named `local` must never open or reveal files on this computer"
+        );
+
+        let unpaired = backend.unpair("local".to_owned()).await?;
+        assert_eq!(unpaired.node, "local");
+        assert!(store.load()?.link.node("local").is_none());
+        assert!(
+            backend.content_target("local")?.is_local_pipe(),
+            "once it is gone, the name means this computer's own node again"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pairing_refuses_a_machine_named_local_before_connecting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = AppStore::in_dir(dir.path());
+        let backend = LinkBackend::with_local_program(store.clone(), None);
+        let invite = Invite {
+            v: 1,
+            id: "inv-reserved-1".to_owned(),
+            node: "local".to_owned(),
+            hosts: vec!["192.0.2.1".to_owned()],
+            port: 22,
+            user: "me".to_owned(),
+            host_keys: vec![
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea"
+                    .to_owned(),
+            ],
+            key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+            principal: "device:phone".to_owned(),
+            expires: "2030-01-01T00:00:00Z".to_owned(),
+        }
+        .encode()?;
+
+        let refused = [
+            backend.pair(invite.clone(), "phone".to_owned()).await,
+            backend
+                .restore_pairing(invite, "device:phone".to_owned(), "phone".to_owned())
+                .await,
+        ];
+        for result in refused {
+            let Err(err) = result else {
+                return Err("a machine named `local` must not pair".into());
+            };
+            assert_eq!(err.code, ErrorCode::InvalidArgs);
+            assert_eq!(
+                err.details.as_ref().and_then(|d| d.get("reason")),
+                Some(&serde_json::json!("reserved_name"))
+            );
+        }
+        assert!(store.load()?.link.nodes.is_empty(), "nothing was stored");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_learned_machine_named_local_is_dropped() {
+        let learned = |name: &str| {
+            LinkNode::learned(
+                name,
+                SshTarget {
+                    hosts: vec![format!("{name}.example")],
+                    port: 22,
+                    user: "me".to_owned(),
+                    host_keys: vec!["ssh-ed25519 AAAA".to_owned()],
+                },
+                Some("device:phone".to_owned()),
+                "tower",
+            )
+        };
+        let mut cfg = LinkConfig::default();
+        cfg.upsert_node(learned("local"));
+        cfg.upsert_node(learned("pi"));
+        let link = Link::new(cfg);
+        let mut report = legion_link::LearnReport {
+            added: vec!["local".to_owned(), "pi".to_owned()],
+            updated: vec!["local".to_owned()],
+            ..legion_link::LearnReport::default()
+        };
+
+        drop_reserved_learned_node(&link, &mut report).await;
+
+        assert!(link.config().node("local").is_none());
+        assert!(link.config().node("pi").is_some());
+        assert_eq!(report.added, vec!["pi".to_owned()]);
+        assert!(report.updated.is_empty());
     }
 
     #[tokio::test]
