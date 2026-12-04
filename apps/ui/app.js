@@ -1218,7 +1218,6 @@ function App() {
             n.isLocalComputer ||
             n.nodeNamePending ||
             n.via === LOCAL_PIPE_CONNECTION ||
-            isLocalConnectionName(n.node) ||
             isPendingLocalName(n.node);
           const nodeName = isLocalEntry ? realName : n.node;
           if (!nodeName) continue;

@@ -433,9 +433,9 @@ export function createAppLink() {
 
   function normalizeBackendState(raw) {
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.nodes)) return raw;
-    const rawHasLocal = raw.nodes.some(
-      (n) => n && (n.via === LOCAL_PIPE_CONNECTION || n.node === LOCAL_PIPE_CONNECTION),
-    );
+    // Only the backend's own local pipe entry is this computer. A machine stored under the name
+    // `local` is listed with its real connection (`ssh`) and stays a remote machine.
+    const rawHasLocal = raw.nodes.some((n) => n && n.via === LOCAL_PIPE_CONNECTION);
     if (rawHasLocal) hasLocalPipe = true;
     if (!hasLocalPipe) return raw;
 
@@ -468,8 +468,7 @@ export function createAppLink() {
 
     for (const entry of raw.nodes) {
       if (!entry || typeof entry !== 'object') continue;
-      const isLocalEntry =
-        entry.via === LOCAL_PIPE_CONNECTION || entry.node === LOCAL_PIPE_CONNECTION;
+      const isLocalEntry = entry.via === LOCAL_PIPE_CONNECTION;
       const nodeName = isLocalEntry ? display : entry.node;
       if (!nodeName) continue;
       const normalizedEntry = isLocalEntry
@@ -1316,6 +1315,12 @@ export function createAppLink() {
     }
   }
 
+  // The pipe's own entry before it took this computer's name. A machine stored under the name
+  // `local` is listed with its real connection and stays in the list, so it can be forgotten.
+  function isRawLocalPipeEntry(n) {
+    return n?.node === LOCAL_PIPE_CONNECTION && n?.via === LOCAL_PIPE_CONNECTION;
+  }
+
   async function state() {
     try {
       const base = await rawState();
@@ -1324,11 +1329,7 @@ export function createAppLink() {
         return base;
       }
 
-      if (
-        base.nodes.some(
-          (n) => n && (n.via === LOCAL_PIPE_CONNECTION || n.node === LOCAL_PIPE_CONNECTION),
-        )
-      ) {
+      if (base.nodes.some((n) => n && n.via === LOCAL_PIPE_CONNECTION)) {
         hasLocalPipe = true;
       }
 
@@ -1336,8 +1337,7 @@ export function createAppLink() {
 
       const primary = base.nodes[0];
       const rawTargetNode = primary.node;
-      const primaryIsLocalPipe =
-        primary.via === LOCAL_PIPE_CONNECTION || rawTargetNode === LOCAL_PIPE_CONNECTION;
+      const primaryIsLocalPipe = primary.via === LOCAL_PIPE_CONNECTION;
       const probeTarget = primaryIsLocalPipe ? LOCAL_PIPE_CONNECTION : rawTargetNode;
       selectedNode = machineKey(primaryIsLocalPipe ? localDisplayName() : rawTargetNode);
 
@@ -1414,7 +1414,7 @@ export function createAppLink() {
               (n) =>
                 n.node !== resolvedNodeName &&
                 n.node !== rawTargetNode &&
-                n.node !== LOCAL_PIPE_CONNECTION,
+                !isRawLocalPipeEntry(n),
             ),
           ],
         };
@@ -1464,7 +1464,7 @@ export function createAppLink() {
           (n) =>
             n.node !== resolvedNodeName &&
             n.node !== rawTargetNode &&
-            n.node !== LOCAL_PIPE_CONNECTION,
+            !isRawLocalPipeEntry(n),
         );
         return {
           ...normalizedBase,
