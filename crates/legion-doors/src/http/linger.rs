@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Sleep;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 /// How long a closing connection goes on reading what the client still sends.
 pub(crate) const LINGER: Duration = Duration::from_secs(2);
@@ -42,6 +42,8 @@ enum State {
     Draining {
         _place: OwnedSemaphorePermit,
         deadline: Pin<Box<Sleep>>,
+        /// Wakes the drain when the server stops, so it does not wait out `LINGER`.
+        stopped: Pin<Box<WaitForCancellationFutureOwned>>,
         left: usize,
     },
     Closed,
@@ -111,20 +113,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Lingering<S> {
                         this.state = State::Closed;
                         return Poll::Ready(Err(error));
                     }
+                    if this.closing.is_cancelled() {
+                        this.state = State::Closed;
+                        continue;
+                    }
                     match Arc::clone(&this.budget).try_acquire_owned() {
-                        Ok(place) if !this.closing.is_cancelled() => {
+                        Ok(place) => {
                             this.slot = None;
                             this.state = State::Draining {
                                 _place: place,
                                 deadline: Box::pin(tokio::time::sleep(LINGER)),
+                                stopped: Box::pin(this.closing.clone().cancelled_owned()),
                                 left: LINGER_BYTES,
                             };
                         }
-                        _ => this.state = State::Closed,
+                        Err(_) => this.state = State::Closed,
                     }
                 }
-                State::Draining { deadline, left, .. } => {
-                    if this.closing.is_cancelled() || deadline.as_mut().poll(cx).is_ready() {
+                State::Draining {
+                    deadline,
+                    stopped,
+                    left,
+                    ..
+                } => {
+                    if stopped.as_mut().poll(cx).is_ready() || deadline.as_mut().poll(cx).is_ready()
+                    {
                         this.state = State::Closed;
                         continue;
                     }
@@ -207,6 +220,19 @@ mod tests {
         let (mut server, _client, closing) = pair(&slots, 1, 10_000).await;
         closing.cancel();
         server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stops_lingering_when_the_server_stops_mid_drain() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (mut server, _client, closing) = pair(&slots, 1, 10_000).await;
+        let started = tokio::time::Instant::now();
+        let lingering = tokio::spawn(async move { server.shutdown().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!lingering.is_finished());
+        closing.cancel();
+        lingering.await.unwrap().unwrap();
+        assert!(started.elapsed() < LINGER);
     }
 
     #[tokio::test(start_paused = true)]
