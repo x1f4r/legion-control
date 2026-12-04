@@ -129,7 +129,10 @@ role that does not allow `effect:admin`:
   (`/opt/homebrew/bin/legion` leading into the Cellar), the link's directory is protected as well
   as the program's. When either sits in the home directory itself, or in a directory holding it,
   only that file is protected. The path is the one recorded when Legion started, so the protection
-  holds while an update replaces the program.
+  holds while an update replaces the program. Only changes are refused here: roles may still read
+  and list the directory, so a program run from a shared directory such as `/usr/bin` or
+  `~/Downloads` leaves it readable but keeps everything in it from being changed. Install `legion`
+  in a directory of its own, such as `~/.local/bin`, rather than a download or sync folder.
 
 A broad root such as `paths = ["~/**"]` does **not** opt in: to allow a non-admin role to touch one
 of these locations, the role's `paths` must explicitly name the location (or a path inside it). This

@@ -1287,7 +1287,10 @@ impl Grant {
             }
         }
         for secret in &cache.secrets {
-            if secret_explicitly_opted_in_whole(secret, &cache.resolved_roots) {
+            // Walks read: what they lead a tool to change is checked by path, and a tree as a
+            // whole by `protected`, so a place kept only from changes stays out of the filter.
+            if secret.writes_only || secret_explicitly_opted_in_whole(secret, &cache.resolved_roots)
+            {
                 continue;
             }
             let reason = format!(
@@ -1518,6 +1521,9 @@ impl Grant {
                 .filter_map(PathIdentity::from_path)
                 .collect();
             for secret in secrets {
+                if secret.writes_only && access == Access::Read {
+                    continue;
+                }
                 let inside_secret = within_protected(place, &secret.resolved, Platform::HOST)
                     || secret
                         .identity
@@ -1705,6 +1711,9 @@ struct SecretPlace {
     identity: Option<Arc<PathIdentity>>,
     #[cfg(unix)]
     dev_ino: Option<(u64, u64)>,
+    /// Kept only from being changed, as Legion's own program is: reading and listing it is not
+    /// refused. Every write is still checked by path, and whole-tree changes by [`Grant::protected`].
+    writes_only: bool,
 }
 
 /// Protected sibling filename prefix inside one directory (used for atomic-write staging files
@@ -1846,7 +1855,7 @@ fn push_auth_keys_secret(
 }
 
 /// The secret place that keeps Legion's own program (or a symbolic link it is run through) from
-/// roles without `effect:admin`: the directory it is in, or the program alone when that directory
+/// being changed by roles without `effect:admin`: the directory it is in, or the program alone when that directory
 /// is the root of a file system, the home directory, or a directory holding the home directory.
 fn program_secret_place(
     program_resolved: Resolved,
@@ -1878,7 +1887,10 @@ fn program_secret_place(
             || shown.display().to_string(),
             |rel| format!("~/{}", rel.to_string_lossy().replace('\\', "/")),
         );
-    build_secret_place(label, full, resolved)
+    SecretPlace {
+        writes_only: true,
+        ..build_secret_place(label, full, resolved)
+    }
 }
 
 fn build_secret_place(label: String, raw_path: PathBuf, resolved: Resolved) -> SecretPlace {
@@ -1902,6 +1914,7 @@ fn build_secret_place(label: String, raw_path: PathBuf, resolved: Resolved) -> S
         identity,
         #[cfg(unix)]
         dev_ino,
+        writes_only: false,
     }
 }
 
@@ -4150,6 +4163,45 @@ role = "bin"
                 program.display()
             );
         }
+    }
+
+    #[test]
+    fn the_program_s_directory_may_be_read_but_not_changed() {
+        // Replacing the program is what is kept from roles; reading it, or the programs beside it
+        // in a shared directory such as `/usr/bin` or `~/Downloads`, is not.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let downloads = home.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("legion"), "program").unwrap();
+        std::fs::write(downloads.join("report.pdf"), "pdf").unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+
+[principals.wide]
+role = "wide"
+"#,
+        );
+        let paths = under(dir.path()).with_program(downloads.join("legion"));
+        let wide = policy.grant("wide", &paths);
+        for path in [
+            "~/Downloads",
+            "~/Downloads/legion",
+            "~/Downloads/report.pdf",
+        ] {
+            assert!(wide.check_path(path, Access::Read).is_ok(), "{path}");
+            assert!(wide.check_path(path, Access::Write).is_err(), "{path}");
+        }
+        let filter = wide.protected_filter();
+        assert!(filter.blocked(&downloads.join("report.pdf")).is_none());
+        assert!(filter.blocked(&downloads).is_none());
+        assert!(wide.check_tree(&downloads).is_err());
+        assert!(
+            wide.check_create(&downloads.join("git"), CreateKind::File, false)
+                .is_err()
+        );
     }
 
     #[test]
