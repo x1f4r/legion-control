@@ -1837,11 +1837,9 @@ export function createAppLink() {
     } catch (err) {
       const normalized = formatError(err);
       if (marksContentUnsupported(normalized)) {
-        const target = machineKey(displayMachineFor(machine)) || machineKey(normalized.machine);
-        markContentUnsupported(target);
-        if (normalized.machine && machineKey(normalized.machine) !== target) {
-          markContentUnsupported(normalized.machine);
-        }
+        // Only the machine asked: an error can name another machine (a relay, or whatever a
+        // relay claims), and that says nothing about what this machine serves.
+        markContentUnsupported(displayMachineFor(machine) || selectedNode);
       }
       throw normalized;
     }

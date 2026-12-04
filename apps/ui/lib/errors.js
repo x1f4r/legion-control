@@ -88,14 +88,14 @@ export function plainMessageForCode(code, { machine = null, deviceNoun = 'device
 
 /**
  * Whether `error` is a sealed-session refusal: the machine has completed a sealed session, so the
- * app no longer reaches it through a relay that cannot seal (`details.reason: 'seal_required'`),
- * including an answer dropped because that happened while the request was on its way
- * (`details.cause: 'ratcheted_in_flight'`). The machine itself is fine; only the route is refused.
+ * app no longer reaches it through a relay that cannot seal (`details.reason: 'seal_required'`).
+ * Nothing was sent, so it is safe to try again. The machine itself is fine; only the route is
+ * refused.
  */
 export function isSealRefusal(error) {
   return (
     String(error?.code || '').toLowerCase() === 'unsupported' &&
-    (error?.details?.reason === 'seal_required' || error?.details?.cause === 'ratcheted_in_flight')
+    error?.details?.reason === 'seal_required'
   );
 }
 
@@ -122,13 +122,10 @@ export function sealRefusalFileCard(
 ) {
   if (!isSealRefusal(error)) return null;
   const target = error.details?.target || machine || sealRefusalTarget(error);
-  const body =
-    !technical && error.details?.cause === 'ratcheted_in_flight'
-      ? `${target} switched to a sealed connection while this file was loading. Try again.`
-      : plainErrorMessage(error, `Can't reach ${target} over a sealed connection right now.`, {
-          technical,
-          deviceNoun,
-        });
+  const body = plainErrorMessage(error, `Can't reach ${target} over a sealed connection right now.`, {
+    technical,
+    deviceNoun,
+  });
   return { heading: "Couldn't reach this file", body };
 }
 
@@ -142,8 +139,6 @@ function sealRefusalHeading(error) {
   const target = sealRefusalTarget(error);
   const relay = error?.details?.relay;
   switch (error?.details?.cause) {
-    case 'ratcheted_in_flight':
-      return `${target} switched to a sealed connection while this was on its way, so its answer was set aside. It may already have run there; check before trying again.`;
     case 'relay_too_old':
       return relay
         ? `${relay} needs an update before it can pass a sealed connection along to ${target}.`

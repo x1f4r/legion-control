@@ -30,13 +30,21 @@ const NO_SEALED_RELAY = {
   details: { reason: 'seal_required', cause: 'unsupported', target: 'studio', relay: 'tower' },
 };
 
-const RATCHETED_IN_FLIGHT = {
+// The client's own gate refused to write to a relay that cannot seal: nothing was sent, and the
+// app normally reroutes before this is ever shown.
+const GATE_REFUSAL = {
   code: 'unsupported',
   message:
-    "Dropped tower's unsealed answer for studio: studio has completed a sealed session, and only that session may answer for it now.",
-  hint: 'The request may already have run on studio. Check before sending it again; it will go through the sealed session.',
+    'Kept a request for studio from the unsealed relay tower: studio has completed a sealed session, so only a sealed session may carry requests to it.',
+  hint: 'Nothing was sent. Reach studio directly or through a relay that can open a sealed tunnel.',
   machine: 'studio',
-  details: { reason: 'seal_required', cause: 'ratcheted_in_flight', target: 'studio', relay: 'tower' },
+  details: {
+    reason: 'seal_required',
+    cause: 'ratcheted',
+    target: 'studio',
+    relay: 'tower',
+    sent: false,
+  },
 };
 
 const PICTURES_UNSUPPORTED = {
@@ -62,10 +70,12 @@ function withMockTauri(invoke, run) {
 test('isSealRefusal recognises every sealed-session refusal and nothing else', () => {
   assert.equal(isSealRefusal(RELAY_TOO_OLD), true);
   assert.equal(isSealRefusal(NO_SEALED_RELAY), true);
-  assert.equal(isSealRefusal(RATCHETED_IN_FLIGHT), true);
+  assert.equal(isSealRefusal(GATE_REFUSAL), true);
+  // Only `reason` decides: a cause on its own, which a relay could put anywhere, is not a refusal.
+  assert.equal(isSealRefusal({ code: 'unsupported', details: { cause: 'ratcheted' } }), false);
   assert.equal(
     isSealRefusal({ code: 'unsupported', details: { cause: 'ratcheted_in_flight' } }),
-    true,
+    false,
   );
   assert.equal(isSealRefusal(PICTURES_UNSUPPORTED), false);
   assert.equal(isSealRefusal({ code: 'unsupported', details: { reason: 'relay_too_old' } }), false);
@@ -75,7 +85,7 @@ test('isSealRefusal recognises every sealed-session refusal and nothing else', (
 
 test('only a refusal about the machine itself marks its content unsupported', () => {
   assert.equal(marksContentUnsupported(PICTURES_UNSUPPORTED), true);
-  for (const err of [RELAY_TOO_OLD, NO_SEALED_RELAY, RATCHETED_IN_FLIGHT]) {
+  for (const err of [RELAY_TOO_OLD, NO_SEALED_RELAY, GATE_REFUSAL]) {
     assert.equal(marksContentUnsupported(err), false, err.details.cause);
   }
   assert.equal(
@@ -90,7 +100,7 @@ test('only a refusal about the machine itself marks its content unsupported', ()
 });
 
 test('a seal refusal for content leaves both the target and the relay able to serve content', async () => {
-  for (const refusal of [RELAY_TOO_OLD, NO_SEALED_RELAY, RATCHETED_IN_FLIGHT]) {
+  for (const refusal of [RELAY_TOO_OLD, NO_SEALED_RELAY, GATE_REFUSAL]) {
     await withMockTauri(
       async (cmd) => {
         if (cmd === 'content_url') throw refusal;
@@ -124,7 +134,7 @@ test('a machine that cannot serve content is still marked unsupported', async ()
 });
 
 test('a seal refusal names its target, never the relay, in plain and technical text', () => {
-  for (const refusal of [RELAY_TOO_OLD, NO_SEALED_RELAY, RATCHETED_IN_FLIGHT]) {
+  for (const refusal of [RELAY_TOO_OLD, NO_SEALED_RELAY, GATE_REFUSAL]) {
     const plain = formatErrorForDisplay({ error: refusal, technical: false });
     assert.equal(plain.machinePrefix, '', refusal.details.cause);
     assert.match(plain.heading, /studio/, refusal.details.cause);
@@ -138,11 +148,14 @@ test('a seal refusal names its target, never the relay, in plain and technical t
     plainErrorMessage(RELAY_TOO_OLD),
     /^tower needs an update before it can pass a sealed connection along to studio\.$/,
   );
-  assert.match(plainErrorMessage(RATCHETED_IN_FLIGHT), /may already have run there/);
+  for (const refusal of [RELAY_TOO_OLD, NO_SEALED_RELAY, GATE_REFUSAL]) {
+    // Nothing was sent, so nothing may have run: the text never says otherwise.
+    assert.doesNotMatch(plainErrorMessage(refusal), /may already have run/, refusal.details.cause);
+  }
 });
 
 test('the file viewer offers to try a seal refusal again and never blames the machine', () => {
-  for (const refusal of [RELAY_TOO_OLD, NO_SEALED_RELAY, RATCHETED_IN_FLIGHT]) {
+  for (const refusal of [RELAY_TOO_OLD, NO_SEALED_RELAY, GATE_REFUSAL]) {
     for (const technical of [false, true]) {
       const card = sealRefusalFileCard(refusal, { machine: 'studio', technical });
       const label = `${refusal.details.cause}, technical ${technical}`;
@@ -151,10 +164,23 @@ test('the file viewer offers to try a seal refusal again and never blames the ma
       assert.doesNotMatch(card.body, /doesn't serve|picture previews|^tower: /, label);
     }
   }
-  assert.equal(
-    sealRefusalFileCard(RATCHETED_IN_FLIGHT, { machine: 'studio' }).body,
-    'studio switched to a sealed connection while this file was loading. Try again.',
-  );
   assert.equal(sealRefusalFileCard(PICTURES_UNSUPPORTED, { machine: 'studio' }), null);
   assert.equal(sealRefusalFileCard({ code: 'unreachable' }, { machine: 'studio' }), null);
+});
+
+test('an unsupported answer naming another machine marks only the machine asked', async () => {
+  // A relay's error may name itself, or any machine it likes; only `studio` was asked.
+  const claimsLaptop = { ...PICTURES_UNSUPPORTED, machine: 'laptop' };
+  await withMockTauri(
+    async (cmd) => {
+      if (cmd === 'content_url') throw claimsLaptop;
+      throw new Error(`unexpected command ${cmd}`);
+    },
+    async () => {
+      const link = createAppLink();
+      await assert.rejects(() => link.contentUrl({ machine: 'studio', path: '/home/me/a.jpg' }));
+      assert.equal(link.supportsContentFor('studio'), false);
+      assert.equal(link.supportsContentFor('laptop'), true);
+    },
+  );
 });

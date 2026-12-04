@@ -1,5 +1,6 @@
 // HTTP link: talks to /v1/* on the origin that served the page, with a bearer token.
 
+import { marksContentUnsupported } from '../lib/errors.js';
 import { createBrowserImmersive } from '../lib/immersive-browser.js';
 import { isFanOut } from '../lib/result.js';
 import { createSseParser } from '../lib/sse.js';
@@ -92,6 +93,7 @@ function toError(body, status) {
       message: body.message,
       hint: body.hint || null,
       machine: body.machine || null,
+      details: body.details && typeof body.details === 'object' ? body.details : null,
       status: status || null,
     };
   }
@@ -100,6 +102,7 @@ function toError(body, status) {
     message: status ? `The server answered with status ${status}.` : 'The request failed.',
     hint: null,
     machine: null,
+    details: null,
     status: status || null,
   };
 }
@@ -646,12 +649,10 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     }
     if (!res.ok) {
       const err = toError(parsed, res.status);
-      if (err.code === 'unsupported') {
-        const target = machineKey(machine) || machineKey(err.machine);
-        markContentUnsupported(target);
-        if (err.machine && machineKey(err.machine) !== target) {
-          markContentUnsupported(err.machine);
-        }
+      if (marksContentUnsupported(err)) {
+        // Only the machine asked: an error can name another machine (a relay, or whatever a
+        // relay claims), and that says nothing about what this machine serves.
+        markContentUnsupported(machine);
       }
       throw err;
     }

@@ -5,7 +5,7 @@
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
-import { plainErrorMessage, sealRefusalFileCard } from '../lib/errors.js';
+import { isSealRefusal, plainErrorMessage, sealRefusalFileCard } from '../lib/errors.js';
 import {
   baseFileName,
   canOpenExternally,
@@ -2174,15 +2174,23 @@ export function FilesViewer({
 
     if (activeOpen.status === 'error') {
       const err = activeOpen.error || {};
-      const isNoHandler = err.reason === 'no_handler' || err.code === 'unsupported';
+      // A sealed-session refusal is `unsupported` too, but about the route, not this device's apps.
+      const sealCard = isSealRefusal(err)
+        ? sealRefusalFileCard(err, { machine, technical, deviceNoun })
+        : null;
+      const isNoHandler = !sealCard && (err.reason === 'no_handler' || err.code === 'unsupported');
       const isDenied = err.code === 'denied';
-      const errHeading = isNoHandler
-        ? `No app on this ${deviceNoun} can open this file`
-        : "Couldn't open in another app";
+      const errHeading = sealCard
+        ? sealCard.heading
+        : isNoHandler
+          ? `No app on this ${deviceNoun} can open this file`
+          : "Couldn't open in another app";
       const defaultErrBody = isNoHandler
         ? `No app on this ${deviceNoun} handles this file type.`
         : 'Try again, or download the file instead.';
-      const errBody = plainErrorMessage(err, defaultErrBody, { technical, deviceNoun });
+      const errBody = sealCard
+        ? sealCard.body
+        : plainErrorMessage(err, defaultErrBody, { technical, deviceNoun });
       const techMeta = technical
         ? [err.hint, err.code ? `code: ${err.code}` : '', err.reason ? `reason: ${err.reason}` : '']
             .filter(Boolean)
@@ -2630,14 +2638,20 @@ export function FilesViewer({
 
     if (activeOpen.status === 'error') {
       const err = activeOpen.error || {};
-      const isNoHandler = err.reason === 'no_handler' || err.code === 'unsupported';
-      const errMsg = plainErrorMessage(
-        err,
-        isNoHandler
-          ? `No app on this ${deviceNoun} can open this file type.`
-          : "Couldn't open this file in another app.",
-        { technical, deviceNoun },
-      );
+      // A sealed-session refusal is `unsupported` too, but about the route, not this device's apps.
+      const sealCard = isSealRefusal(err)
+        ? sealRefusalFileCard(err, { machine, technical, deviceNoun })
+        : null;
+      const isNoHandler = !sealCard && (err.reason === 'no_handler' || err.code === 'unsupported');
+      const errMsg = sealCard
+        ? sealCard.body
+        : plainErrorMessage(
+            err,
+            isNoHandler
+              ? `No app on this ${deviceNoun} can open this file type.`
+              : "Couldn't open this file in another app.",
+            { technical, deviceNoun },
+          );
       const techMeta = technical
         ? [err.hint, err.code ? `code: ${err.code}` : '', err.reason ? `reason: ${err.reason}` : '']
             .filter(Boolean)

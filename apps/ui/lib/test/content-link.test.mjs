@@ -108,6 +108,83 @@ test('createHttpLink contentUrl surfaces auth, argument, server, and network err
   }
 });
 
+test('createHttpLink content errors keep their details and mark only the machine asked', async () => {
+  const prevWindow = globalThis.window;
+  globalThis.window = { location: { origin: 'http://127.0.0.1:4433' } };
+  // A relay's error may name any machine; a seal refusal is about the route, not the machine.
+  const answers = {
+    studio: {
+      code: 'unsupported',
+      message: 'Refused to connect to studio through unsealed relay tower.',
+      machine: 'tower',
+      details: { reason: 'seal_required', cause: 'relay_too_old', target: 'studio', relay: 'tower' },
+    },
+    nas: {
+      code: 'unsupported',
+      message: 'This node does not serve content.',
+      machine: 'laptop',
+    },
+  };
+  const restore = withMockEnv(async (url, init) => {
+    if (url === '/v1/health') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, node: 'tower', version: '0.1.0', content: true };
+        },
+      };
+    }
+    if (url === '/v1/call') {
+      const req = JSON.parse(init.body);
+      const body =
+        req.tool === 'meta.whoami'
+          ? { node: 'tower', principal: 'ui', role: 'operator' }
+          : { version: '0.1.0', protocol: 1 };
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        async json() {
+          return body;
+        },
+      };
+    }
+    if (url !== '/v1/content') throw new Error(`unexpected fetch ${url}`);
+    const req = JSON.parse(init.body);
+    return {
+      ok: false,
+      status: 501,
+      async json() {
+        return answers[req.on];
+      },
+    };
+  });
+
+  try {
+    const link = createHttpLink();
+    assert.equal((await link.state()).ready, true);
+    await assert.rejects(() => link.contentUrl({ machine: 'studio', path: '~/a.jpg' }), {
+      code: 'unsupported',
+      details: answers.studio.details,
+    });
+    for (const machine of ['studio', 'tower']) {
+      assert.equal(link.supportsContentFor(machine), true, machine);
+    }
+
+    await assert.rejects(() => link.contentUrl({ machine: 'nas', path: '~/a.jpg' }), {
+      code: 'unsupported',
+      details: null,
+    });
+    assert.equal(link.supportsContentFor('nas'), false);
+    assert.equal(link.supportsContentFor('laptop'), true);
+  } finally {
+    restore();
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
 test('createHttpLink reads content support from /v1/health and remembers unsupported remote machines', async () => {
   const prevWindow = globalThis.window;
   globalThis.window = { location: { origin: 'http://127.0.0.1:4433' } };
