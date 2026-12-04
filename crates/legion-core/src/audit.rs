@@ -424,11 +424,12 @@ const SECRET_MARKERS: [&str; 2] = ["-----begin", "bearer "];
 /// case. In the middle of one they are too often ordinary words.
 const AUTH_SCHEMES: [&str; 4] = ["basic ", "digest ", "bearer ", "token "];
 /// The ways a string can show it carries a secret.
-const STRING_RULES: [fn(&str) -> bool; 5] = [
+const STRING_RULES: [fn(&str) -> bool; 6] = [
     has_a_marker,
     has_a_token,
     assigns_a_secret,
     passes_a_secret_flag,
+    attaches_a_secret_flag,
     has_credentials_in_a_url,
 ];
 const LONGEST_KEPT: usize = 4096;
@@ -468,6 +469,8 @@ pub fn redact_command(args: &[String]) -> Vec<String> {
                 && (takes_secret(name) || is_sensitive_key(name.trim_start_matches('-')))
             {
                 format!("{name}={REDACTED}")
+            } else if let Some(flag) = attached_secret_flag(arg) {
+                format!("{flag}{REDACTED}")
             } else if looks_secret(arg) {
                 REDACTED.to_owned()
             } else {
@@ -600,6 +603,21 @@ fn passes_a_secret_flag(text: &str) -> bool {
         previous = Some(word);
     }
     false
+}
+
+/// A command line in one string with a secret written against its short flag: `mysql -phunter2`.
+fn attaches_a_secret_flag(text: &str) -> bool {
+    text.split_whitespace()
+        .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'')))
+        .any(|word| attached_secret_flag(word).is_some())
+}
+
+/// The flag of an argument that is a short flag taking a secret with the value in the same word,
+/// as `mysql -phunter2` and `curl -ume:hunter2` take one: `-p` and `-u`.
+fn attached_secret_flag(arg: &str) -> Option<&str> {
+    let flag = arg.get(..2)?;
+    let name = flag.strip_prefix('-')?;
+    (arg.len() > flag.len() && SECRET_FLAGS.contains(&name)).then_some(flag)
 }
 
 /// `scheme://user:password@host`, or a token as the user: `https://ghp_…@github.com`.
@@ -765,6 +783,36 @@ mod tests {
         }
         let kept = recorded(json!(["ls", "-l", "/home/me"]));
         assert_eq!(kept, json!(["ls", "-l", "/home/me"]));
+    }
+
+    #[test]
+    fn a_secret_written_against_its_short_flag_is_redacted() {
+        // `mysql -phunter2` and `curl -ume:hunter2` give the value in the same word as the flag.
+        let argv = json!(["mysqldump", "-uroot", "-phunter2", "db"]);
+        let kept = recorded(argv.clone());
+        assert!(is_redacted(&kept[1]), "{kept}");
+        assert!(is_redacted(&kept[2]), "{kept}");
+        assert_eq!(kept[0], argv[0]);
+        assert_eq!(kept[3], argv[3]);
+        for line in [
+            "mysqldump -uroot -phunter2 db",
+            "sshpass -phunter2 ssh tower",
+            "curl -ume:hunter2 https://example.com",
+            "mysql '-phunter2'",
+        ] {
+            assert!(is_redacted(&recorded(json!(line))), "{line:?} was kept");
+        }
+        let words: Vec<String> = ["mysql", "-uroot", "-phunter2", "-h", "db", "-la"]
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect();
+        assert_eq!(
+            redact_command(&words),
+            ["mysql", "-u[redacted]", "-p[redacted]", "-h", "db", "-la"]
+        );
+        for plain in ["ls -la /home/me", "-l", "--pretty", "-Phunter", "x-ploit"] {
+            assert_eq!(recorded(json!(plain)), json!(plain), "{plain:?}");
+        }
     }
 
     #[test]

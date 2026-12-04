@@ -513,7 +513,8 @@ Before writing to `audit.jsonl`, sensitive arguments and error messages are repl
   `cookie`, `authorization`, `api_key`, `apikey`, `private_key`, `access_key`, whole keys `auth`,
   `pass`, `pw`, `pwd`, and endings `_key`, `_auth`, `_pass`, matching `-` and `_` case-insensitively).
 - Argument values following secret flags (`-p`, `-u`, `--user`, `--password`, `--token`,
-  `--api-key`, etc.).
+  `--api-key`, etc.), and values written against `-p` or `-u` in the same word (`-phunter2`,
+  `-ume:hunter2`), whether in an argument list or a command line in one string.
 - Strings containing PEM markers (`-----BEGIN`), auth headers (`Bearer `, `Basic `, `Digest `,
   `Token `), known service token prefixes (including Legion's `lgn_`, GitHub `ghp_`/`github_pat_`,
   AWS `AKIA`/`ASIA`, OpenAI/Stripe `sk-`, Slack `xox*`, etc.), JWTs (`eyJ...`), URLs with
