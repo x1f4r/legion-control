@@ -72,6 +72,10 @@ fn main() -> ExitCode {
         ("only_loopback_is_listened_on", only_loopback_is_listened_on),
         ("a_body_too_large_is_refused", a_body_too_large_is_refused),
         (
+            "a_refusal_before_the_body_is_read_still_arrives",
+            a_refusal_before_the_body_is_read_still_arrives,
+        ),
+        (
             "mcp_over_http_in_both_revisions",
             mcp_over_http_in_both_revisions,
         ),
@@ -1047,6 +1051,38 @@ fn a_body_too_large_is_refused() {
         fits.as_bytes(),
     );
     assert_eq!(reply.status, 200);
+}
+
+/// A refusal sent before the body is read reaches a client that already sent all of its body.
+///
+/// The client looks only once the server has answered, so the body bytes the server never read
+/// are already waiting there. Closing on them resets the connection, and Windows then discards the
+/// reply before the client reads it; Linux keeps the reply readable but reports the reset.
+fn a_refusal_before_the_body_is_read_still_arrives() {
+    let fixture = Fixture::new();
+    let server = Server::start(&fixture.home);
+    // Larger than the server reads in one go with the headers, small enough for the socket
+    // buffers to hold, so sending it never waits on the server.
+    let body = vec![b' '; 32 * 1024];
+    let mut stranger = auth(Some("not-a-token"));
+    stranger.push(("Content-Type", "application/json".to_owned()));
+    let gone = Mcp {
+        server: &server,
+        token: &fixture.phone,
+        path: "/mcp",
+        session: Some("no-such-session".to_owned()),
+        inline: false,
+        next_id: 0,
+    }
+    .headers("tools/list", None);
+    for (path, headers, refused) in [("/v1/call", stranger, 401), ("/mcp", gone, 404)] {
+        let stream = send(server.port, "POST", path, &headers, &body);
+        // Well past the delay a wrong token waits before it is refused.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(stream.take_error().unwrap().is_none(), "{path} was reset");
+        let (status, _) = read_head(&mut BufReader::new(stream));
+        assert_eq!(status, refused, "{path}");
+    }
 }
 
 /// An MCP client over HTTP.
