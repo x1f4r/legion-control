@@ -717,6 +717,22 @@ fn move_no_replace_fallback(
     Err(MoveNoReplaceError::Unsupported)
 }
 
+/// `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` refuses a directory in the way with
+/// ERROR_ACCESS_DENIED (5) rather than ERROR_ALREADY_EXISTS (183). When something is at the
+/// target, report it as there: a no-replace move cannot succeed then, so the error must neither be
+/// retried nor be taken for a permission problem.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_existing_target_error(
+    err: io::Error,
+    target_exists: impl FnOnce() -> bool,
+) -> io::Error {
+    if err.raw_os_error() == Some(5) && target_exists() {
+        io::Error::from_raw_os_error(183)
+    } else {
+        err
+    }
+}
+
 /// Atomically replace `to` with `from`.
 ///
 /// On Windows, retries `PermissionDenied` and sharing/lock violations with short backoff for up
@@ -1559,16 +1575,6 @@ mod tests {
         matches!(result, Err(MoveNoReplaceError::AlreadyExists))
     }
 
-    /// On Windows a folder in the way may also be refused as access denied; either way nothing
-    /// moves.
-    fn assert_refused(result: std::result::Result<(), MoveNoReplaceError>) {
-        if cfg!(windows) {
-            assert!(result.is_err(), "the move must be refused");
-        } else {
-            assert!(taken(result));
-        }
-    }
-
     #[test]
     fn move_no_replace_moves_files_and_folders() {
         let dir = tempfile::tempdir().unwrap();
@@ -1605,14 +1611,31 @@ mod tests {
         fs::create_dir(&from_dir).unwrap();
         fs::write(from_dir.join("kept.txt"), b"kept").unwrap();
         fs::create_dir(&empty_dir).unwrap();
-        assert_refused(move_no_replace(&from_dir, &empty_dir));
+        assert!(taken(move_no_replace(&from_dir, &empty_dir)));
         assert_eq!(fs::read(from_dir.join("kept.txt")).unwrap(), b"kept");
         assert!(fs::read_dir(&empty_dir).unwrap().next().is_none());
 
         // A file never replaces a folder.
-        assert_refused(move_no_replace(&from, &empty_dir));
+        assert!(taken(move_no_replace(&from, &empty_dir)));
         assert_eq!(fs::read(&from).unwrap(), b"new");
         assert!(fs::metadata(&empty_dir).unwrap().is_dir());
+    }
+
+    #[test]
+    fn windows_access_denied_with_something_at_the_target_reads_as_existing() {
+        let denied = || io::Error::from_raw_os_error(5);
+        let mapped = windows_existing_target_error(denied(), || true);
+        assert_eq!(mapped.raw_os_error(), Some(183));
+        assert!(!is_retryable_windows_replace_error(&mapped));
+        // A real refusal with nothing at the target stays what it was.
+        assert_eq!(
+            windows_existing_target_error(denied(), || false).raw_os_error(),
+            Some(5)
+        );
+        assert_eq!(
+            windows_existing_target_error(io::Error::from_raw_os_error(32), || true).raw_os_error(),
+            Some(32)
+        );
     }
 
     #[cfg(unix)]

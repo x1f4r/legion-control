@@ -15,7 +15,7 @@ use crate::{OsError, Result};
 use super::{
     ExclusiveRenameError, WINDOWS_INITIAL_BACKOFF, WINDOWS_MAX_BACKOFF, WINDOWS_REPLACE_TIMEOUT,
     WriteOptions, is_retryable_windows_replace_error, retry_async_with_backoff,
-    retry_sync_with_backoff,
+    retry_sync_with_backoff, windows_existing_target_error,
 };
 
 pub(super) fn configure_temp_open(_open: &mut OpenOptions, _restrictive: bool) {}
@@ -74,12 +74,19 @@ fn classify_windows_exclusive_error(err: io::Error) -> ExclusiveRenameError {
     ExclusiveRenameError::Io(err)
 }
 
+/// One no-replace move, with a directory in the way reported as existing rather than as access
+/// denied, so it is not retried for seconds and then mistaken for a permission problem.
+fn move_file_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    win_proc::move_file_no_replace(from, to)
+        .map_err(|err| windows_existing_target_error(err, || fs::symlink_metadata(to).is_ok()))
+}
+
 pub(super) fn rename_exclusive(
     from: &Path,
     to: &Path,
 ) -> std::result::Result<(), ExclusiveRenameError> {
     retry_sync_with_backoff(
-        || win_proc::move_file_no_replace(from, to),
+        || move_file_no_replace(from, to),
         is_retryable_windows_replace_error,
         WINDOWS_REPLACE_TIMEOUT,
         WINDOWS_INITIAL_BACKOFF,
@@ -93,7 +100,7 @@ pub(super) async fn rename_exclusive_async(
     to: &Path,
 ) -> std::result::Result<(), ExclusiveRenameError> {
     retry_async_with_backoff(
-        || win_proc::move_file_no_replace(from, to),
+        || move_file_no_replace(from, to),
         is_retryable_windows_replace_error,
         WINDOWS_REPLACE_TIMEOUT,
         WINDOWS_INITIAL_BACKOFF,

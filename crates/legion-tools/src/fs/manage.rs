@@ -1545,11 +1545,8 @@ mod tests {
                 fs::write(folder_to.join("theirs.txt"), "theirs").unwrap();
             },
         );
-        // Windows may refuse a folder in the way as access denied instead; nothing moves either way.
         let err = result.unwrap_err();
-        if !cfg!(windows) {
-            assert_eq!(err.code, ErrorCode::Exists, "{err}");
-        }
+        assert_eq!(err.code, ErrorCode::Exists, "{err}");
         assert_eq!(
             fs::read_to_string(folder_to.join("theirs.txt")).unwrap(),
             "theirs"
