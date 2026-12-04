@@ -57,7 +57,8 @@ struct Machine {
     hold_calls: bool,
     calls_release: Arc<Notify>,
     puts: Arc<AtomicUsize>,
-    /// When set, the first open says so on `opening` and then waits for `open_release`.
+    /// When set, the first open, once its session is up, says so on `opening` and then waits for
+    /// `open_release` before handing it over.
     hold_first_open: bool,
     opening: Arc<Notify>,
     open_release: Arc<Notify>,
@@ -97,10 +98,6 @@ impl Machine {
             let machine = Arc::clone(&machine);
             Box::pin(async move {
                 let index = machine.opens.fetch_add(1, Ordering::SeqCst);
-                if index == 0 && machine.hold_first_open {
-                    machine.opening.notify_one();
-                    machine.open_release.notified().await;
-                }
                 let answer = *machine
                     .answers
                     .get(index)
@@ -127,7 +124,7 @@ impl Machine {
                     })),
                     closes: Arc::clone(&machine.closes),
                 };
-                Session::open_transport(
+                let session = Session::open_transport(
                     client_in,
                     client_out,
                     Box::new(transport),
@@ -137,7 +134,12 @@ impl Machine {
                     cancel,
                 )
                 .await
-                .map_err(|err| err.into_error())
+                .map_err(|err| err.into_error())?;
+                if index == 0 && machine.hold_first_open {
+                    machine.opening.notify_one();
+                    machine.open_release.notified().await;
+                }
+                Ok(session)
             })
         });
         Link::with_opener(
@@ -639,6 +641,71 @@ async fn an_open_straddling_a_resume_is_not_kept_for_later_requests() {
         1,
         "the straddling session is closed once idle"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_queued_behind_an_open_straddling_a_resume_share_one_fresh_session() {
+    let (machine, mut headers) = Machine::with(vec![Answer::Now], false, true);
+    let link = machine.link();
+
+    let first = probe(&link);
+    machine.opening.notified().await;
+    // Three more requests made before the suspend wait for that open to finish.
+    let queued: Vec<_> = (0..3).map(|_| probe(&link)).collect();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    link.note_resumed();
+    machine.open_release.notify_one();
+
+    assert_eq!(first.await.unwrap().unwrap(), SIZE);
+    for read in queued {
+        assert_eq!(read.await.unwrap().unwrap(), SIZE);
+    }
+    assert_eq!(probe(&link).await.unwrap().unwrap(), SIZE);
+
+    let mut sessions = Vec::new();
+    while let Ok(session) = headers.try_recv() {
+        sessions.push(session);
+    }
+    sessions.sort_unstable();
+    assert_eq!(
+        sessions,
+        [0, 1, 1, 1, 1],
+        "the straddling open serves only its own request; the rest share one fresh session"
+    );
+    assert_eq!(machine.opens(), 2);
+}
+
+/// Runs on several threads, as the app does, so the steps of the open and of the requests after
+/// the resume can interleave in any order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_after_a_resume_never_get_a_session_opened_before_it() {
+    for round in 0..400 {
+        let (machine, mut headers) = Machine::with(vec![Answer::Now], false, true);
+        let link = machine.link();
+
+        let first = probe(&link);
+        machine.opening.notified().await;
+        link.note_resumed();
+        // Some requests after the resume wait for the open, others arrive as it finishes.
+        let mut later: Vec<_> = (0..2).map(|_| probe(&link)).collect();
+        machine.open_release.notify_one();
+        later.extend((0..2).map(|_| probe(&link)));
+
+        assert_eq!(first.await.unwrap().unwrap(), SIZE);
+        for read in later {
+            assert_eq!(read.await.unwrap().unwrap(), SIZE);
+        }
+        let mut on_first = 0;
+        while let Ok(session) = headers.try_recv() {
+            on_first += usize::from(session == 0);
+        }
+        assert_eq!(
+            on_first, 1,
+            "round {round}: a request after the resume got the session opened before it"
+        );
+    }
 }
 
 /// Plays a node that refuses `hello` as `unsupported`, with details only this device may set.

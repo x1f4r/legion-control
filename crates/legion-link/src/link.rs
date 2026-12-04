@@ -716,33 +716,6 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Held while a session to `node` is found or opened. If the device was resumed meanwhile
-/// ([`Link::note_resumed`]), the session pooled for `node` may date from before the suspend, so it
-/// is set aside on the way out: the request that found it still uses it, later ones open afresh.
-///
-/// `note_resumed` counts the resume before it takes the pooled sessions, so a session pooled
-/// after that take is caught here, and one pooled before it is taken there.
-struct ResumeCheck<'a> {
-    link: &'a Link,
-    node: &'a str,
-    epoch: u64,
-}
-
-impl<'a> ResumeCheck<'a> {
-    fn new(link: &'a Link, node: &'a str) -> Self {
-        let epoch = link.inner.resume_epoch.load(Ordering::Acquire);
-        ResumeCheck { link, node, epoch }
-    }
-}
-
-impl Drop for ResumeCheck<'_> {
-    fn drop(&mut self) {
-        if self.link.inner.resume_epoch.load(Ordering::Acquire) != self.epoch {
-            self.link.retire_node(self.node);
-        }
-    }
-}
-
 struct ActiveCallGuard {
     active_calls: Arc<LinkInner>,
     id: String,
@@ -3817,7 +3790,8 @@ impl Link {
     /// Does no I/O and starts no task, so it may be called from any thread, including a platform
     /// lifecycle callback outside the async runtime, and arms no timer while the device is idle.
     pub fn note_resumed(&self) {
-        self.inner.resume_epoch.fetch_add(1, Ordering::AcqRel);
+        // Counted before the pooled sessions are taken: see `install_or_retire`.
+        self.inner.resume_epoch.fetch_add(1, Ordering::SeqCst);
         let slots: Vec<Arc<NodeSlot>> = self
             .inner
             .slots
@@ -3989,7 +3963,6 @@ impl Link {
         node: &str,
         cancel: CancellationToken,
     ) -> Result<LiveSession, ErrorBody> {
-        let _resumed_meanwhile = ResumeCheck::new(self, node);
         let (entry, device_key) = {
             let cfg = self
                 .inner
@@ -4057,6 +4030,10 @@ impl Link {
                 .push(old);
         }
 
+        // Read only now that this request is sure to open a session: a resume counted before
+        // here predates the open and does not concern it, and one counted after is caught by
+        // `install_or_retire`.
+        let open_epoch = self.inner.resume_epoch.load(Ordering::SeqCst);
         let session = (self.inner.opener)(entry.clone(), device_key, cancel)
             .await
             .map_err(|err| mark_not_sent(classify_open_error(node, err)))?;
@@ -4091,10 +4068,7 @@ impl Link {
             in_flight: Arc::new(AtomicUsize::new(0)),
             stream_capabilities: Arc::new(Mutex::new(None)),
         };
-        *slot
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(live.clone());
+        self.install_or_retire(&slot, &live, open_epoch);
         Ok(live)
     }
 
@@ -4110,6 +4084,39 @@ impl Link {
                 current: Mutex::new(None),
             })
         }))
+    }
+
+    /// Pools `live`, just opened for `slot`, for later requests, unless the device was resumed
+    /// ([`Link::note_resumed`]) since its open began at `open_epoch`: its connection may then
+    /// date from before the suspend, so it is set aside instead. The request that opened it uses
+    /// it either way.
+    ///
+    /// The count is read and the session stored under `slot.current`'s lock, which
+    /// `note_resumed` takes only after counting. If this takes the lock first, the session is
+    /// pooled and `note_resumed` then sets it aside. If `note_resumed` takes it first, the lock's
+    /// release there and acquire here make its count happen before this read, which therefore
+    /// sees it. Rust's memory model guarantees that on ARM64 as on x86, however the CPU orders
+    /// plain stores; `SeqCst` on both sides is more than the lock needs, so the argument never
+    /// rests on the weakest ordering that happens to work.
+    fn install_or_retire(&self, slot: &NodeSlot, live: &LiveSession, open_epoch: u64) {
+        let set_aside = {
+            let mut current = slot
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.inner.resume_epoch.load(Ordering::SeqCst) == open_epoch {
+                current.replace(live.clone())
+            } else {
+                Some(live.clone())
+            }
+        };
+        if let Some(old) = set_aside {
+            self.inner
+                .retired
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(old);
+        }
     }
 
     fn ensure_reaper(&self) {
