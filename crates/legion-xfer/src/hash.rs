@@ -275,7 +275,8 @@ fn hash_in_pieces(
     piece_len: u64,
     threads: usize,
 ) -> io::Result<Option<Hash>> {
-    if len <= piece_len {
+    // BLAKE3 splits only inputs longer than one chunk, so a piece is at least that long.
+    if len <= piece_len || piece_len < blake3::CHUNK_LEN as u64 {
         return Ok(None);
     }
     let mut pieces = Vec::new();
@@ -735,6 +736,21 @@ mod tests {
         assert_eq!(hash_in_pieces(&file, 50_000, 4096, 4).unwrap(), None);
         // Longer than expected: bytes follow the last piece.
         assert_eq!(hash_in_pieces(&file, 30_000, 4096, 4).unwrap(), None);
+    }
+
+    #[test]
+    fn pieces_shorter_than_a_chunk_are_not_hashed_in_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        fs::write(&path, varied_bytes(40_000)).unwrap();
+        let file = File::open(&path).unwrap();
+        for piece_len in [0, 1, 512, blake3::CHUNK_LEN as u64 - 1] {
+            assert_eq!(hash_in_pieces(&file, 40_000, piece_len, 4).unwrap(), None);
+        }
+        assert_eq!(
+            hash_in_pieces(&file, 40_000, blake3::CHUNK_LEN as u64, 4).unwrap(),
+            Some(hash_bytes(&varied_bytes(40_000)))
+        );
     }
 
     #[test]
