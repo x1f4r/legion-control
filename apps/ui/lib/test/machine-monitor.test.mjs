@@ -611,11 +611,15 @@ test('traces keep 24 points from the last two minutes for the three latest machi
 test('trace geometry puts the newest sample at the right edge and never bridges a gap', () => {
   assert.deepEqual(buildTraceGeometry([]), { lines: [], areas: [], dotY: null });
   const one = buildTraceGeometry([{ t: 0, v: 50, gapMs: 15_000 }]);
-  assert.deepEqual(one.lines, []);
+  assert.deepEqual(one.lines, ['M95.83,14L100,14'], 'a first sample is a short level stroke into the dot');
+  assert.deepEqual(one.areas, []);
   assert.equal(one.dotY, 14);
   const samples = [0, 5, 10, 15, 40, 45].map((s, i) => ({ t: s * 1000, v: i * 10, gapMs: 15_000 }));
   const geo = buildTraceGeometry(samples);
   assert.equal(geo.lines.length, 2, 'the 25 s gap splits the line');
+  const island = buildTraceGeometry([0, 40, 45].map((s) => ({ t: s * 1000, v: 20, gapMs: 15_000 })));
+  assert.equal(island.lines.length, 2, 'a sample alone between gaps is its own short stroke');
+  assert.match(island.lines[0], /^M58\.33,21\.2L62\.5,21\.2$/);
   assert.match(geo.lines[1], /L100,/);
   assert.equal(geo.dotY, buildTraceGeometry([{ t: 0, v: 50 }]).dotY - (50 - 50));
   const full = buildTraceGeometry([

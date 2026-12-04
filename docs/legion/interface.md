@@ -117,11 +117,12 @@ battery are how full something is.
   percent, no axes or labels. The line is 1.5 px in the text colour at 70 percent opacity, with
   the area under it at 8 percent once there are three samples. The newest sample sits at the right
   edge with a 5 px dot; on a new sample the path is redrawn (it never slides) and only the dot
-  eases to its new height over 400 ms. A hairline baseline at 20 percent runs the full width under
-  every trace, always, so a trace that has only just started is never a lone dot. A pause longer
-  than three refresh intervals is drawn as a gap, never bridged. The trace is amber with its row
-  and `aria-hidden`; the row carries `role="img"` and a label such as "Processor, 34 percent, 64
-  degrees".
+  eases to its new height over 400 ms. A sample with no neighbour, such as the first one, is drawn
+  as a level stroke one refresh wide ending in the dot, and a hairline baseline at 20 percent runs
+  the full width under every trace, always, so a trace that has only just started is never a lone
+  dot. A pause longer than three refresh intervals is drawn as a gap, never bridged. The trace is
+  amber with its row and `aria-hidden`; the row carries `role="img"` and a label such as
+  "Processor, 34 percent, 64 degrees".
 - **Bar:** 5 px. Its width eases over 400 ms when a value changes, never on first paint.
 - **Values** are mono with tabular digits, so a changing number never moves its neighbours.
 - Reduced motion turns the easing, the attention strip's fade and the row pulse off.

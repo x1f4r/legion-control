@@ -125,6 +125,10 @@ browserTest(
         assert.equal(await page.locator('.ov-line.warn').count(), 1, 'only the nearly full disk is amber');
         assert.equal(await page.locator('.trace').count(), 2, 'processor and graphics draw traces');
         assert.equal(await page.locator('.trace[aria-hidden="true"]').count(), 2);
+        const stroked = await page.locator('.trace').evaluateAll((traces) =>
+          traces.map((t) => (t.querySelector('.trace-dot') ? t.querySelectorAll('.trace-line').length : 1)),
+        );
+        assert.ok(stroked.every((n) => n > 0), `a trace with a dot always has a stroke into it: ${stroked}`);
         const mainText = await page.locator('main.main').innerText();
         assert.doesNotMatch(mainText, PLAIN_JARGON_RE, `plain mode leaked jargon: ${mainText}`);
         assert.doesNotMatch(mainText, /Temperature|Health/, 'no separate temperature row or Health label');
