@@ -767,6 +767,51 @@ async fn requests_after_a_resume_never_get_a_session_opened_before_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_read_is_not_asked_again_because_another_one_slept() {
+    let (machine, mut headers) = Machine::new(vec![Answer::Never]);
+    let link = machine.link();
+    let start_second = Arc::new(Notify::new());
+
+    // Both reads run on one task, as two files shown side by side may be.
+    let reads = {
+        let link = link.clone();
+        let start_second = Arc::clone(&start_second);
+        tokio::spawn(async move {
+            let first = async {
+                let result = link.open_content("tower", PATH, 0, Some(0)).await;
+                result.map(|stream| stream.size())
+            };
+            let second = async {
+                start_second.notified().await;
+                let started = Instant::now();
+                let result = link.open_content("tower", PATH, 0, Some(0)).await;
+                (result.map(|stream| stream.size()), started.elapsed())
+            };
+            tokio::join!(first, second)
+        })
+    };
+    assert_eq!(headers.recv().await, Some(0));
+    suspend_for(76).await;
+    // The first read slept, so it is asked again on a fresh session, and the app freezes again.
+    assert_eq!(headers.recv().await, Some(1));
+    suspend_for(76).await;
+    // A second read starts as the app comes back, before the first gives up for good.
+    start_second.notify_one();
+    assert_eq!(headers.recv().await, Some(1));
+
+    let (first, (second, waited)) = reads.await.unwrap();
+    assert_eq!(first.unwrap_err().message, GET_TIMED_OUT);
+    assert_eq!(second.unwrap_err().message, GET_TIMED_OUT);
+    assert_eq!(
+        waited,
+        Duration::from_secs(10),
+        "the second read did not sleep, so it had one try"
+    );
+    assert_eq!(machine.opens(), 2);
+    assert!(headers.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn sessions_set_aside_on_resume_are_closed_side_by_side() {
     let (machine, _headers) = Machine::new(vec![Answer::Now]);
     *machine.close_takes.lock().unwrap() = Duration::from_millis(500);
