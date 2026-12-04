@@ -57,6 +57,25 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Share to Legion: the "Legion" entry in Android's share sheet. An alias of the one
+             activity, so MainActivity tells a share from a normal launch by intent.component, and
+             the entry can be switched off on its own. Only SEND and SEND_MULTIPLE. -->
+        <activity-alias
+            android:name=".ShareTarget"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity-alias>
         <receiver
             android:name=".UpdateInstallReceiver"
             android:exported="false" />

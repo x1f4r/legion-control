@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: a helper that shares files at Legion the way another app would, for the
+     emulator tests. Never part of a release build. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".ShareTestActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="com.x1f4r.sharetest"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <!-- Its authority deliberately does not start with the application id, so Legion treats
+             it like any other app's files. -->
+        <provider
+            android:name=".ShareTestProvider"
+            android:authorities="com.x1f4r.sharetest.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

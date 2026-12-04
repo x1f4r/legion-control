@@ -40,6 +40,12 @@
  * @property {boolean} [canOpen] - Whether tapping the finished row opens the local file.
  * @property {{ code?: string, message: string, hint?: string, reason?: string, details?: object } | null} [openError] - Error if opening externally failed after finishing.
  * @property {boolean} [openExternally] - True when started by "Open in another app" into the cache.
+ * @property {'user' | 'wifi_only' | 'background' | 'fgs_timeout' | 'stalled'} [pausedReason] - Why a paused transfer waits.
+ * @property {string} [batch] - Batch of uploads started together (a share, or several picked files):
+ *   its members post one notification between them when the last one ends.
+ * @property {'preparing' | 'sending'} [phase] - While an upload runs: `preparing` is the check of the
+ *   file before any byte is sent (`bytes_done` stays 0), then `sending`.
+ * @property {number} [phase_bytes] - Bytes of the file checked so far while `phase` is `preparing`.
  *
  * @typedef {Object} ContentUrlStatus
  * @property {number} request_count - Number of requests served for this ticket URL.
@@ -88,6 +94,19 @@
  *
  * @property {(listener: (transfers: DeviceTransfer[]) => void) => () => void} [onTransferEvent]
  *   Subscribe to live device transfer queue progress and state updates. Returns an unsubscribe fn.
+ *
+ * @property {{
+ *   pending: () => Promise<object | null>,
+ *   send: (req: { id: string, machine: string, dir: string }) => Promise<{ batch: string, ids: string[], count: number, notifications: boolean }>,
+ *   discard: (id: string) => Promise<void>,
+ *   watch: (listener: () => void) => () => void,
+ *   leave: () => void,
+ * }} [share]
+ *   Android only: what another app shared with Legion. `pending` returns the held share's summary
+ *   (names, sizes, and where it was last sent; never a device path), `send` queues its items as
+ *   one batch to `machine:dir` and returns their transfer ids in item order, `discard` cancels
+ *   what is unfinished and lets the share go, `watch` calls back when a new share arrives, and
+ *   `leave` returns to the app the person shared from.
  *
  * @property {(on: boolean, options?: { orientation?: 'landscape' | 'portrait' | 'none', element?: Element | null, video?: HTMLVideoElement | null }) => Promise<{ active: boolean, mode?: string, fullscreen?: boolean } | boolean | void>} [immersive]
  *   Enter or leave full-screen / hidden-system-bars mode for the viewer.
