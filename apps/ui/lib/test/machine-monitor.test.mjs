@@ -513,6 +513,13 @@ test('trace geometry puts the newest sample at the right edge and never bridges 
     { t: 5_000, v: 0 },
   ]);
   assert.match(full.lines[0], /,2L100,26$/, 'y runs from 0 to 100 percent inside the inset');
+  assert.equal(full.baseline, false, 'a line one refresh long replaces the baseline');
+  const refreshed = buildTraceGeometry([
+    { t: 0, v: 40 },
+    { t: 600, v: 42 },
+  ]);
+  assert.equal(refreshed.lines.length, 1);
+  assert.equal(refreshed.baseline, true, 'a line hidden under the dot keeps the baseline');
 });
 
 // ── Polling ───────────────────────────────────────────────────────────────────────────────────

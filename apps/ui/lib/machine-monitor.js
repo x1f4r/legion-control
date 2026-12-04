@@ -1035,15 +1035,19 @@ export function buildTraceGeometry(samples, { width = 100, height = 28, inset = 
   const lines = [];
   const areas = [];
   const bottom = height;
+  let drawnFrom = null;
   for (const seg of segments) {
     if (seg.length < 2) continue;
+    if (drawnFrom == null) drawnFrom = seg[0].t;
     const pts = seg.map((s) => `${xOf(s.t)},${yOf(s.v)}`);
     lines.push(`M${pts.join('L')}`);
     // Two points make a sliver, not an area: the fill waits for a third.
     if (seg.length < 3) continue;
     areas.push(`M${xOf(seg[0].t)},${bottom}L${pts.join('L')}L${xOf(seg[seg.length - 1].t)},${bottom}Z`);
   }
-  return { lines, areas, dotY, baseline: lines.length === 0 };
+  // A line shorter than one refresh hides under the dot, so the baseline stays until it is longer.
+  const baseline = drawnFrom == null || newest.t - drawnFrom < windowMs / TRACE_POINTS;
+  return { lines, areas, dotY, baseline };
 }
 
 // ── Polling ───────────────────────────────────────────────────────────────────────────────────
