@@ -41,6 +41,10 @@ use serde_json::{Value, json};
 
 use super::audio_tags::{AudioFormat, CoverExtractMode, ParsedAudioTags, parse_audio};
 use super::cancelled_error;
+use super::decode_guard::{guard_decode, silence_panic_messages};
+use super::picture::{
+    CapPolicy, PictureContainer, PictureRender, PictureRequest, render_container_picture,
+};
 use super::tags::{audio_format_cli_name, parse_audio_format_cli_name};
 use super::thumb::{ThumbFit, decode_and_render_image_checked, select_decode_source};
 use super::thumb_cache::CachedThumb;
@@ -52,6 +56,7 @@ const PROBE_BASELINE_ARG: &str = "--probe-baseline";
 const PROBE_SANDBOX_ARG: &str = "--probe-sandbox";
 const AUDIO_TAGS_ARG: &str = "--audio-tags";
 const AUDIO_COVER_ARG: &str = "--audio-cover";
+const PICTURE_ARG: &str = "--picture";
 #[cfg(debug_assertions)]
 const SIMULATE_SANDBOX_UNAVAILABLE_ENV: &str = "LEGION_TEST_SIMULATE_SANDBOX_UNAVAILABLE";
 
@@ -116,6 +121,7 @@ static TEST_FORCE_TIMEOUT_CPU_BUSY: AtomicU8 = AtomicU8::new(0);
 static BASELINE_INIT: OnceLock<u64> = OnceLock::new();
 static OBSERVED_BASELINE_BYTES: AtomicU64 = AtomicU64::new(0);
 static PEAK_WORKER_RSS_FOR_TEST: AtomicU64 = AtomicU64::new(0);
+static LARGEST_PICTURE_HEAP_CAP_FOR_TEST: AtomicU64 = AtomicU64::new(0);
 #[cfg(debug_assertions)]
 static TEST_SIMULATE_SANDBOX_UNAVAILABLE: std::sync::Mutex<Option<String>> =
     std::sync::Mutex::new(None);
@@ -316,12 +322,21 @@ pub(crate) async fn probe_worker_sandbox(cancel: CancellationToken) -> SandboxRe
 #[doc(hidden)]
 pub fn reset_peak_worker_rss_for_test() {
     PEAK_WORKER_RSS_FOR_TEST.store(0, Ordering::Release);
+    LARGEST_PICTURE_HEAP_CAP_FOR_TEST.store(0, Ordering::Release);
 }
 
 /// Test-only helper returning the highest worker peak RSS observed since the last reset.
 #[doc(hidden)]
 pub fn peak_worker_rss_for_test() -> u64 {
     PEAK_WORKER_RSS_FOR_TEST.load(Ordering::Acquire)
+}
+
+/// Test-only helper returning the largest heap cap a picture worker was launched with since the
+/// last [`reset_peak_worker_rss_for_test`]. Unlike peak RSS, it does not depend on how the
+/// platform counts memory.
+#[doc(hidden)]
+pub fn largest_picture_heap_cap_for_test() -> u64 {
+    LARGEST_PICTURE_HEAP_CAP_FOR_TEST.load(Ordering::Acquire)
 }
 
 /// Returns a per-platform fallback startup RSS estimate used only when out-of-process worker
@@ -489,6 +504,19 @@ pub fn set_thumb_timeout_cpu_busy_for_test(forced: Option<bool>) {
     TEST_FORCE_TIMEOUT_CPU_BUSY.store(val, Ordering::Release);
 }
 
+/// The error for a worker decode that ran past its time limit of `limit`.
+pub(crate) fn decode_timeout_error(display_path: &Path, limit: Duration) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Timeout,
+        format!(
+            "Decoding a thumbnail for {} exceeded the {}-second time limit.",
+            display_path.display(),
+            limit.as_secs().max(1)
+        ),
+    )
+    .with_hint("The image may be malformed or too expensive to decode quickly.")
+}
+
 pub(crate) fn effective_decode_timeout(default: Duration) -> Duration {
     match TEST_DECODE_TIMEOUT_MS.load(Ordering::Acquire) {
         0 => default,
@@ -536,6 +564,23 @@ pub(crate) enum AudioCoverWorkerOutcome {
     /// can populate the shared tags cache and check for a folder cover.
     NoEmbeddedCover(ParsedAudioTags),
     /// Embedded cover header probe requires a larger live-heap cap than the initial reservation.
+    NeedsCap(u64),
+    Rejected(ErrorBody),
+    MemoryLimitExceeded {
+        error: ErrorBody,
+    },
+    TimedOut {
+        error: ErrorBody,
+        cpu_busy: bool,
+    },
+    TransientFailure(ErrorBody),
+}
+
+/// Result of running one out-of-process `--picture` worker.
+#[derive(Debug)]
+pub(crate) enum PictureWorkerOutcome {
+    Ok(CachedThumb),
+    /// The chosen picture or preview needs a larger live-heap cap than this launch armed.
     NeedsCap(u64),
     Rejected(ErrorBody),
     MemoryLimitExceeded {
@@ -705,9 +750,10 @@ fn parse_audio_tags_worker_args(args: &[OsString]) -> Result<AudioTagsWorkerArgs
     })
 }
 
+/// The arguments shared by the worker modes that may ask for a larger heap cap: target size and
+/// fit, the armed heap cap, whether a `NEEDS_CAP` reply is allowed, and the label for messages.
 #[derive(Debug)]
-struct AudioCoverWorkerArgs {
-    format: AudioFormat,
+struct CappedRenderArgs {
     size: u32,
     fit: ThumbFit,
     heap_cap_bytes: u64,
@@ -716,82 +762,117 @@ struct AudioCoverWorkerArgs {
     display_label: String,
 }
 
-fn parse_audio_cover_worker_args(args: &[OsString]) -> Result<AudioCoverWorkerArgs, ErrorBody> {
-    // Expect: <format> <size> <fit> <heap_cap_bytes> <allow_needs_cap> <display_label>
-    if args.len() < 6 {
+/// Parses `<size> <fit> <heap_cap_bytes> <allow_needs_cap> <display_label>`; `what` names the mode
+/// in messages.
+fn parse_capped_render_args(args: &[OsString], what: &str) -> Result<CappedRenderArgs, ErrorBody> {
+    if args.len() < 5 {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
-            "Invalid audio cover worker arguments.",
+            format!("Invalid {what} worker arguments."),
         ));
     }
-    let format =
-        parse_audio_format_cli_name(args[0].to_string_lossy().as_ref()).ok_or_else(|| {
-            ErrorBody::new(
-                ErrorCode::InvalidArgs,
-                "Invalid audio cover format argument.",
-            )
-        })?;
-    let size = args[1].to_string_lossy().parse::<u32>().map_err(|_| {
+    let size = args[0].to_string_lossy().parse::<u32>().map_err(|_| {
         ErrorBody::new(
             ErrorCode::InvalidArgs,
-            "Invalid audio cover worker size argument.",
+            format!("Invalid {what} worker size argument."),
         )
     })?;
     if !(WORKER_MIN_SIZE..=WORKER_MAX_SIZE).contains(&size) {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
             format!(
-                "Audio cover worker size must be between {WORKER_MIN_SIZE} and {WORKER_MAX_SIZE}, got {size}."
+                "The {what} worker size must be between {WORKER_MIN_SIZE} and {WORKER_MAX_SIZE}, got {size}."
             ),
         ));
     }
-    let fit = match args[2].to_string_lossy().as_ref() {
+    let fit = match args[1].to_string_lossy().as_ref() {
         "contain" => ThumbFit::Contain,
         "cover" => ThumbFit::Cover,
         _ => {
             return Err(ErrorBody::new(
                 ErrorCode::InvalidArgs,
-                "Invalid audio cover worker fit argument.",
+                format!("Invalid {what} worker fit argument."),
             ));
         }
     };
-    let heap_cap_bytes = args[3].to_string_lossy().parse::<u64>().map_err(|_| {
+    let heap_cap_bytes = args[2].to_string_lossy().parse::<u64>().map_err(|_| {
         ErrorBody::new(
             ErrorCode::InvalidArgs,
-            "Invalid audio cover worker heap_cap_bytes argument.",
+            format!("Invalid {what} worker heap_cap_bytes argument."),
         )
     })?;
     if heap_cap_bytes == 0 || heap_cap_bytes > WORKER_HARD_MAX_HEAP_CAP_BYTES {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
-            format!("Audio cover worker heap_cap_bytes ({heap_cap_bytes}) is out of range."),
+            format!("The {what} worker heap_cap_bytes ({heap_cap_bytes}) is out of range."),
         ));
     }
     let heap_cap_usize = usize::try_from(heap_cap_bytes).map_err(|_| {
         ErrorBody::new(
             ErrorCode::InvalidArgs,
-            "Audio cover worker heap_cap_bytes exceeds addressable range.",
+            format!("The {what} worker heap_cap_bytes exceeds the addressable range."),
         )
     })?;
-    let allow_needs_cap = match args[4].to_string_lossy().as_ref() {
+    let allow_needs_cap = match args[3].to_string_lossy().as_ref() {
         "0" => false,
         "1" => true,
         _ => {
             return Err(ErrorBody::new(
                 ErrorCode::InvalidArgs,
-                "Invalid audio cover worker allow_needs_cap argument.",
+                format!("Invalid {what} worker allow_needs_cap argument."),
             ));
         }
     };
-    Ok(AudioCoverWorkerArgs {
-        format,
+    Ok(CappedRenderArgs {
         size,
         fit,
         heap_cap_bytes,
         heap_cap_usize,
         allow_needs_cap,
-        display_label: args[5].to_string_lossy().into_owned(),
+        display_label: args[4].to_string_lossy().into_owned(),
     })
+}
+
+#[derive(Debug)]
+struct AudioCoverWorkerArgs {
+    format: AudioFormat,
+    render: CappedRenderArgs,
+}
+
+fn parse_audio_cover_worker_args(args: &[OsString]) -> Result<AudioCoverWorkerArgs, ErrorBody> {
+    // Expect: <format> <size> <fit> <heap_cap_bytes> <allow_needs_cap> <display_label>
+    let format = args
+        .first()
+        .and_then(|a| parse_audio_format_cli_name(a.to_string_lossy().as_ref()))
+        .ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                "Invalid audio cover format argument.",
+            )
+        })?;
+    let render = parse_capped_render_args(&args[1..], "audio cover")?;
+    Ok(AudioCoverWorkerArgs { format, render })
+}
+
+#[derive(Debug)]
+struct PictureWorkerArgs {
+    container: PictureContainer,
+    render: CappedRenderArgs,
+}
+
+fn parse_picture_worker_args(args: &[OsString]) -> Result<PictureWorkerArgs, ErrorBody> {
+    // Expect: <container> <size> <fit> <heap_cap_bytes> <allow_needs_cap> <display_label>
+    let container = args
+        .first()
+        .and_then(|a| PictureContainer::from_cli_name(a.to_string_lossy().as_ref()))
+        .ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                "Invalid picture container argument.",
+            )
+        })?;
+    let render = parse_capped_render_args(&args[1..], "picture")?;
+    Ok(PictureWorkerArgs { container, render })
 }
 
 /// Duplicates the already-opened regular file handle inherited on `stdin` into a seekable [`File`]
@@ -813,7 +894,7 @@ fn open_inherited_stdin_regular_file(label_path: &Path) -> Result<(File, u64), E
         ErrorBody::new(
             ErrorCode::Failed,
             format!(
-                "Audio worker could not access inherited file handle for {}: {err}.",
+                "The decode worker could not access the file handle it was given for {}: {err}.",
                 label_path.display()
             ),
         )
@@ -822,7 +903,7 @@ fn open_inherited_stdin_regular_file(label_path: &Path) -> Result<(File, u64), E
         ErrorBody::new(
             ErrorCode::Failed,
             format!(
-                "Audio worker could not inspect inherited handle for {}: {err}.",
+                "The decode worker could not inspect the file handle it was given for {}: {err}.",
                 label_path.display()
             ),
         )
@@ -840,7 +921,7 @@ fn open_inherited_stdin_regular_file(label_path: &Path) -> Result<(File, u64), E
         ErrorBody::new(
             ErrorCode::Failed,
             format!(
-                "Audio worker could not seek {}: {err}.",
+                "The decode worker could not seek {}: {err}.",
                 label_path.display()
             ),
         )
@@ -849,6 +930,9 @@ fn open_inherited_stdin_regular_file(label_path: &Path) -> Result<(File, u64), E
 }
 
 fn run_worker_main(args: &[OsString]) -> ExitCode {
+    // A decoder panic the guards below cannot contain still ends the worker, but must not write
+    // the decoder's source locations where the parent reads.
+    silence_panic_messages();
     if args.first().is_some_and(|a| a == PROBE_BASELINE_ARG) {
         let baseline = process_rss_bytes(std::process::id()).unwrap_or(0);
         let _ = write_baseline_frame(baseline);
@@ -870,6 +954,9 @@ fn run_worker_main(args: &[OsString]) -> ExitCode {
     }
     if args.first().is_some_and(|a| a == AUDIO_COVER_ARG) {
         return run_audio_cover_worker_main(&args[1..]);
+    }
+    if args.first().is_some_and(|a| a == PICTURE_ARG) {
+        return run_picture_worker_main(&args[1..]);
     }
 
     let parsed = match parse_worker_args(args) {
@@ -942,20 +1029,22 @@ fn run_worker_main(args: &[OsString]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let outcome = select_decode_source(label_path, bytes).and_then(
-        |(decode_bytes, profile, override_orientation)| {
-            let no_abort = AtomicBool::new(false);
-            decode_and_render_image_checked(
-                label_path,
-                decode_bytes,
-                profile,
-                override_orientation,
-                size,
-                fit,
-                &no_abort,
-            )
-        },
-    );
+    let outcome = guard_decode(|| {
+        select_decode_source(label_path, bytes).and_then(
+            |(decode_bytes, profile, override_orientation)| {
+                let no_abort = AtomicBool::new(false);
+                decode_and_render_image_checked(
+                    label_path,
+                    decode_bytes,
+                    profile,
+                    override_orientation,
+                    size,
+                    fit,
+                    &no_abort,
+                )
+            },
+        )
+    });
 
     match outcome {
         Ok(thumb) => {
@@ -1002,13 +1091,15 @@ fn run_audio_tags_worker_main(args: &[OsString]) -> ExitCode {
 
     capped_alloc::set_memory_cap(parsed.heap_cap_usize);
 
-    match parse_audio(
-        &mut file,
-        file_len,
-        parsed.format,
-        CoverExtractMode::CheckOnly,
-        label_path,
-    ) {
+    match guard_decode(|| {
+        parse_audio(
+            &mut file,
+            file_len,
+            parsed.format,
+            CoverExtractMode::CheckOnly,
+            label_path,
+        )
+    }) {
         Ok(extracted) => {
             if write_tags_frame(STATUS_TAGS_OK, &extracted.tags).is_err() {
                 return ExitCode::from(1);
@@ -1024,8 +1115,8 @@ fn run_audio_tags_worker_main(args: &[OsString]) -> ExitCode {
 }
 
 fn run_audio_cover_worker_main(args: &[OsString]) -> ExitCode {
-    let parsed = match parse_audio_cover_worker_args(args) {
-        Ok(parsed) => parsed,
+    let (format, parsed) = match parse_audio_cover_worker_args(args) {
+        Ok(parsed) => (parsed.format, parsed.render),
         Err(err) => {
             let _ = write_err_frame(&err);
             return ExitCode::from(2);
@@ -1053,13 +1144,15 @@ fn run_audio_cover_worker_main(args: &[OsString]) -> ExitCode {
 
     capped_alloc::set_memory_cap(parsed.heap_cap_usize);
 
-    let extracted = match parse_audio(
-        &mut file,
-        file_len,
-        parsed.format,
-        CoverExtractMode::ExtractBytes,
-        label_path,
-    ) {
+    let extracted = match guard_decode(|| {
+        parse_audio(
+            &mut file,
+            file_len,
+            format,
+            CoverExtractMode::ExtractBytes,
+            label_path,
+        )
+    }) {
         Ok(extracted) => extracted,
         Err(err) => {
             if write_err_frame(&err).is_err() {
@@ -1079,7 +1172,7 @@ fn run_audio_cover_worker_main(args: &[OsString]) -> ExitCode {
     drop(extracted.tags);
 
     let (decode_bytes, profile, override_orientation) =
-        match select_decode_source(label_path, cover_bytes) {
+        match guard_decode(|| select_decode_source(label_path, cover_bytes)) {
             Ok(selected) => selected,
             Err(err) => {
                 if write_err_frame(&err).is_err() {
@@ -1108,15 +1201,17 @@ fn run_audio_cover_worker_main(args: &[OsString]) -> ExitCode {
     }
 
     let no_abort = AtomicBool::new(false);
-    match decode_and_render_image_checked(
-        label_path,
-        decode_bytes,
-        profile,
-        override_orientation,
-        parsed.size,
-        parsed.fit,
-        &no_abort,
-    ) {
+    match guard_decode(|| {
+        decode_and_render_image_checked(
+            label_path,
+            decode_bytes,
+            profile,
+            override_orientation,
+            parsed.size,
+            parsed.fit,
+            &no_abort,
+        )
+    }) {
         Ok(thumb) => {
             if write_ok_frame(&thumb).is_err() {
                 return ExitCode::from(1);
@@ -1127,6 +1222,62 @@ fn run_audio_cover_worker_main(args: &[OsString]) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `--picture`: walks a TIFF, camera raw or HEIF container read through the inherited handle and
+/// renders its picture or embedded preview, or replies `NEEDS_CAP` when that needs a larger heap
+/// cap than this launch armed.
+fn run_picture_worker_main(args: &[OsString]) -> ExitCode {
+    let (container, parsed) = match parse_picture_worker_args(args) {
+        Ok(parsed) => (parsed.container, parsed.render),
+        Err(err) => {
+            let _ = write_err_frame(&err);
+            return ExitCode::from(2);
+        }
+    };
+    let startup_rss = process_rss_bytes(std::process::id()).unwrap_or(0);
+    let _ = write_baseline_frame(startup_rss);
+
+    // Duplicate/stat/seek the already-open stdin handle BEFORE entering the sandbox (reads zero
+    // untrusted bytes).
+    let label_path = Path::new(&parsed.display_label);
+    let (mut file, file_len) = match open_inherited_stdin_regular_file(label_path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = write_err_frame(&err);
+            return ExitCode::SUCCESS;
+        }
+    };
+
+    // Enter/verify the OS sandbox BEFORE reading byte 0 of the untrusted file.
+    if let Err(err) = enter_worker_sandbox_or_fail_closed() {
+        let _ = write_err_frame(&err);
+        return ExitCode::SUCCESS;
+    }
+
+    capped_alloc::set_memory_cap(parsed.heap_cap_usize);
+
+    let request = PictureRequest {
+        label: label_path,
+        size: parsed.size,
+        fit: parsed.fit,
+        policy: CapPolicy {
+            heap_cap: Some(parsed.heap_cap_bytes),
+            allow_needs_cap: parsed.allow_needs_cap,
+        },
+    };
+    let no_abort = AtomicBool::new(false);
+    let written = match guard_decode(|| {
+        render_container_picture(&mut file, file_len, container, request, &no_abort)
+    }) {
+        Ok(PictureRender::Thumb(thumb)) => write_ok_frame(&thumb),
+        Ok(PictureRender::NeedsCap(needed)) => write_needs_cap_frame(needed),
+        Err(err) => write_err_frame(&err),
+    };
+    if written.is_err() {
+        return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }
@@ -1454,45 +1605,31 @@ pub(crate) async fn run_audio_tags_worker(
     )
 }
 
-/// Runs the out-of-process `__thumb-worker --audio-cover` on the already-opened audio `file`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_audio_cover_worker(
+/// Starts one capped-render worker (`--audio-cover` or `--picture`) on the already-opened `file`
+/// with the mode's own arguments, under the same limits and sandbox as image decodes.
+async fn run_capped_render_worker(
+    kind: &str,
     display_path: &Path,
     file: File,
-    format: AudioFormat,
-    size: u32,
-    fit: ThumbFit,
-    heap_cap_bytes: u64,
-    allow_needs_cap: bool,
+    mode_args: Vec<OsString>,
     rss_limit_bytes: u64,
-    baseline_rss_bytes: u64,
     timeout: Duration,
     cancel: CancellationToken,
-) -> Result<AudioCoverWorkerOutcome, ErrorBody> {
+) -> Result<RunOutput, ErrorBody> {
     let exe = legion_core::current_exe()
         .or_else(|_| std::env::current_exe())
         .map_err(|err| {
             ErrorBody::new(
                 ErrorCode::Internal,
-                format!("Cannot locate the legion binary to start an audio cover worker: {err}."),
+                format!("Cannot locate the legion binary to start an {kind}: {err}."),
             )
         })?;
-    let fit_str = match fit {
-        ThumbFit::Contain => "contain",
-        ThumbFit::Cover => "cover",
-    };
+    let mut args = Vec::with_capacity(mode_args.len() + 1);
+    args.push(OsString::from(THUMB_WORKER_MODE));
+    args.extend(mode_args);
     let mut options = RunOptions::new(CommandSpec::Argv {
         program: exe.into_os_string(),
-        args: vec![
-            OsString::from(THUMB_WORKER_MODE),
-            OsString::from(AUDIO_COVER_ARG),
-            OsString::from(audio_format_cli_name(format)),
-            OsString::from(size.to_string()),
-            OsString::from(fit_str),
-            OsString::from(heap_cap_bytes.to_string()),
-            OsString::from(if allow_needs_cap { "1" } else { "0" }),
-            display_path.as_os_str().to_os_string(),
-        ],
+        args,
     })
     .env_clear(true)
     .envs(minimal_system_env())
@@ -1508,8 +1645,68 @@ pub(crate) async fn run_audio_cover_worker(
 
     let output = run(options)
         .await
-        .map_err(|err| map_worker_spawn_error("audio cover worker", display_path, err))?;
+        .map_err(|err| map_worker_spawn_error(kind, display_path, err))?;
     PEAK_WORKER_RSS_FOR_TEST.fetch_max(output.peak_rss_bytes, Ordering::Relaxed);
+    Ok(output)
+}
+
+/// The tail of a capped-render worker's command line.
+fn capped_render_cli_args(
+    size: u32,
+    fit: ThumbFit,
+    heap_cap_bytes: u64,
+    allow_needs_cap: bool,
+    display_path: &Path,
+) -> [OsString; 5] {
+    let fit_str = match fit {
+        ThumbFit::Contain => "contain",
+        ThumbFit::Cover => "cover",
+    };
+    [
+        OsString::from(size.to_string()),
+        OsString::from(fit_str),
+        OsString::from(heap_cap_bytes.to_string()),
+        OsString::from(if allow_needs_cap { "1" } else { "0" }),
+        display_path.as_os_str().to_os_string(),
+    ]
+}
+
+/// Runs the out-of-process `__thumb-worker --audio-cover` on the already-opened audio `file`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_audio_cover_worker(
+    display_path: &Path,
+    file: File,
+    format: AudioFormat,
+    size: u32,
+    fit: ThumbFit,
+    heap_cap_bytes: u64,
+    allow_needs_cap: bool,
+    rss_limit_bytes: u64,
+    baseline_rss_bytes: u64,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<AudioCoverWorkerOutcome, ErrorBody> {
+    let mut mode_args = vec![
+        OsString::from(AUDIO_COVER_ARG),
+        OsString::from(audio_format_cli_name(format)),
+    ];
+    mode_args.extend(capped_render_cli_args(
+        size,
+        fit,
+        heap_cap_bytes,
+        allow_needs_cap,
+        display_path,
+    ));
+    let output = run_capped_render_worker(
+        "audio cover worker",
+        display_path,
+        file,
+        mode_args,
+        rss_limit_bytes,
+        timeout,
+        cancel,
+    )
+    .await?;
 
     classify_audio_cover_output(
         display_path,
@@ -1519,6 +1716,75 @@ pub(crate) async fn run_audio_cover_worker(
         baseline_rss_bytes,
         timeout,
     )
+}
+
+/// Runs the out-of-process `__thumb-worker --picture` on the already-opened picture `file`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_picture_worker(
+    display_path: &Path,
+    file: File,
+    container: PictureContainer,
+    size: u32,
+    fit: ThumbFit,
+    heap_cap_bytes: u64,
+    allow_needs_cap: bool,
+    rss_limit_bytes: u64,
+    baseline_rss_bytes: u64,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<PictureWorkerOutcome, ErrorBody> {
+    LARGEST_PICTURE_HEAP_CAP_FOR_TEST.fetch_max(heap_cap_bytes, Ordering::AcqRel);
+    let mut mode_args = vec![
+        OsString::from(PICTURE_ARG),
+        OsString::from(container.cli_name()),
+    ];
+    mode_args.extend(capped_render_cli_args(
+        size,
+        fit,
+        heap_cap_bytes,
+        allow_needs_cap,
+        display_path,
+    ));
+    let output = run_capped_render_worker(
+        "picture decode worker",
+        display_path,
+        file,
+        mode_args,
+        rss_limit_bytes,
+        timeout,
+        cancel,
+    )
+    .await?;
+
+    if let Some(stop) = classify_common_worker_stop(
+        "fs.thumb",
+        display_path,
+        &output,
+        heap_cap_bytes,
+        rss_limit_bytes,
+        baseline_rss_bytes,
+        timeout,
+    )? {
+        return Ok(match stop {
+            CommonWorkerStop::TimedOut { error, cpu_busy } => {
+                PictureWorkerOutcome::TimedOut { error, cpu_busy }
+            }
+            CommonWorkerStop::MemoryLimitExceeded { error } => {
+                PictureWorkerOutcome::MemoryLimitExceeded { error }
+            }
+            CommonWorkerStop::TransientFailure(err) => PictureWorkerOutcome::TransientFailure(err),
+        });
+    }
+    Ok(match parse_worker_frame_any(&output.stdout_bytes) {
+        Some(ParsedWorkerFrame::Thumb(thumb)) => PictureWorkerOutcome::Ok(thumb),
+        Some(ParsedWorkerFrame::NeedsCap(cap)) => PictureWorkerOutcome::NeedsCap(cap),
+        Some(ParsedWorkerFrame::Err(err)) => PictureWorkerOutcome::Rejected(err),
+        _ => PictureWorkerOutcome::TransientFailure(unexpected_worker_stop_error(
+            "fs.thumb",
+            display_path,
+            &output,
+        )),
+    })
 }
 
 enum CommonWorkerStop {
@@ -1634,16 +1900,7 @@ fn classify_common_worker_stop(
 }
 
 fn unexpected_worker_stop_error(tool: &str, display_path: &Path, output: &RunOutput) -> ErrorBody {
-    let detail = output.stderr.text.trim();
-    let summary = if let Some(sig) = output.signal {
-        format!("terminated by signal {sig}")
-    } else if !detail.is_empty() {
-        detail.lines().next().unwrap_or(detail).trim().to_owned()
-    } else if let Some(code) = output.exit_code {
-        format!("exited with status {code}")
-    } else {
-        "terminated unexpectedly".to_owned()
-    };
+    let summary = worker_stop_summary(tool, display_path, output);
     ErrorBody::new(
         ErrorCode::Failed,
         format!(
@@ -1654,6 +1911,35 @@ fn unexpected_worker_stop_error(tool: &str, display_path: &Path, output: &RunOut
     .with_hint(format!(
         "This failure was not caused by the memory limit; retry {tool}."
     ))
+}
+
+/// How a worker that wrote no reply ended, for an error message.
+///
+/// Only the signal or exit status is described. What the worker wrote to stderr comes from the
+/// decoders' own source (a stray debug print, say) and goes to this process's log, never into a
+/// reply.
+fn worker_stop_summary(tool: &str, display_path: &Path, output: &RunOutput) -> String {
+    let summary = if let Some(sig) = output.signal {
+        format!("terminated by signal {sig}")
+    } else if let Some(code) = output.exit_code {
+        format!("exited with status {code}")
+    } else {
+        "terminated unexpectedly".to_owned()
+    };
+    if let Some(first) = output
+        .stderr
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "legion: {tool} worker for {} {summary}; it wrote: {first}",
+            display_path.display()
+        );
+    }
+    summary
 }
 
 fn classify_audio_tags_output(
@@ -1763,17 +2049,8 @@ fn classify_worker_output(
                 .cpu_time
                 .is_some_and(|cpu| cpu.mul_f32(2.0) >= timeout),
         };
-        let err = ErrorBody::new(
-            ErrorCode::Timeout,
-            format!(
-                "Decoding a thumbnail for {} exceeded the {}-second time limit.",
-                display_path.display(),
-                timeout.as_secs().max(1)
-            ),
-        )
-        .with_hint("The image may be malformed or too expensive to decode quickly.");
         return Ok(WorkerOutcome::TimedOut {
-            error: err,
+            error: decode_timeout_error(display_path, timeout),
             cpu_busy,
         });
     }
@@ -1854,16 +2131,7 @@ fn classify_worker_output(
     // Worker died for an external or unexpected reason (e.g. external SIGKILL/SIGTERM, host OOM
     // killer under unrelated memory pressure, or crash). Report truthfully and do NOT mark the
     // file bad in cache.
-    let detail = output.stderr.text.trim();
-    let summary = if let Some(sig) = output.signal {
-        format!("terminated by signal {sig}")
-    } else if !detail.is_empty() {
-        detail.lines().next().unwrap_or(detail).trim().to_owned()
-    } else if let Some(code) = output.exit_code {
-        format!("exited with status {code}")
-    } else {
-        "terminated unexpectedly".to_owned()
-    };
+    let summary = worker_stop_summary("fs.thumb", display_path, output);
     let err = ErrorBody::new(
         ErrorCode::Failed,
         format!(
@@ -2116,6 +2384,38 @@ mod tests {
             ])
             .unwrap_err()
             .code,
+            ErrorCode::InvalidArgs
+        );
+        let picture_args = |container: &str, size: &str, cap: &str, allow: &str| {
+            parse_picture_worker_args(&[
+                OsString::from(container),
+                OsString::from(size),
+                OsString::from("contain"),
+                OsString::from(cap),
+                OsString::from(allow),
+                OsString::from("/a.heic"),
+            ])
+        };
+        let ok = picture_args("heif", "512", "117440512", "1").unwrap();
+        assert_eq!(ok.container, PictureContainer::Heif);
+        assert!(ok.render.allow_needs_cap);
+        for (container, size, cap, allow) in [
+            ("jpeg", "512", "117440512", "1"),
+            ("heif", "64", "117440512", "1"),
+            ("heif", "512", "0", "1"),
+            ("heif", "512", "999999999999", "1"),
+            ("heif", "512", "117440512", "yes"),
+        ] {
+            assert_eq!(
+                picture_args(container, size, cap, allow).unwrap_err().code,
+                ErrorCode::InvalidArgs,
+                "{container} {size} {cap} {allow}"
+            );
+        }
+        assert_eq!(
+            parse_picture_worker_args(&[OsString::from("tiff")])
+                .unwrap_err()
+                .code,
             ErrorCode::InvalidArgs
         );
         assert_eq!(

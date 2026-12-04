@@ -115,7 +115,22 @@ node.
   receives the already-opened file handle on `stdin`, starts with a cleared minimal environment,
   validates its CLI arguments strictly before allocating, and opens nothing by path (JPEG, PNG, GIF
   first frame, WebP, BMP; EXIF orientation applied; target sizes above 512 add 8 MiB of output
-  buffer headroom to admission sizing). Audio files (including audio-only MP4) extract their
+  buffer headroom to admission sizing). TIFF, HEIC/HEIF and camera raw files are recognised by
+  their first bytes, not their name, and the same sandboxed worker walks their container: TIFF
+  decodes its first image (orientation tag applied); HEIC/HEIF decodes with the pure-Rust
+  `heic-rs` (grids, 8–16-bit, alpha; `irot`/`imir` applied and the EXIF orientation inside ignored),
+  using the file's thumbnail item when that already covers the requested size; camera raw files
+  (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF, SRW and other TIFF-based raws) show the smallest
+  embedded JPEG preview that covers the size, with the container's orientation, and never touch
+  sensor data. Raw files are read by position and may be up to 1 GiB; HEIC/HEIF and TIFF read
+  whole keep the 64 MiB limit. Before any decoder runs, the worker refuses layouts no real picture
+  needs: TIFF with a compression other than none, LZW, Deflate or PackBits, more than five samples
+  per pixel, tiles far larger than the picture or more strips or tiles than its size implies;
+  HEIC/HEIF whose item catalogue is over 256 KiB, lists more than 4096 items, locations, property
+  associations or references (or 16384 extents), or codes frames larger than the size it declares. The worker starts
+  with a 112 MiB heap cap and, when what it chose needs more, asks once for exactly that; the
+  relaunch runs on what is left of the same 10-second limit. `meta.doctor` lists what this machine
+  previews in `picture previews`, and says that video posters run `ffmpeg` outside the worker. Audio files (including audio-only MP4) extract their
   embedded cover (front cover preferred, else first valid picture; at most 16 MiB of tag data)
   inside the same worker and decode it through the exact same picture probe, tightened allocator
   cap and limits; when no embedded cover exists or the embedded cover fails to decode (recorded as
@@ -124,7 +139,7 @@ node.
   `cover`, `folder`, `front` or `album` (`jpg`, `jpeg`, `png` or `webp`, any case, allowed when
   `fs.read` of that file is), advancing to the next candidate when a candidate fails to decode, and
   returns per-path `not_found` only when none decodes.
-  Admission caps source image files at 64 MiB and
+  Admission caps source image files read whole at 64 MiB and
   estimated peak decode memory at 256 MiB per image (admitting 48–61 MP baseline JPEGs while
   capping heavier progressive/16-bit/interlaced encodings). Over-cap JPEGs fall back to a validated
   embedded MPF preview (preferred) or EXIF IFD1 thumbnail through the same limits with the main
