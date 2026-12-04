@@ -239,6 +239,37 @@ browserTest('Share screen: every state at three sizes keeps the header, summary,
       await ctx.close();
     }
 
+    // Phone on its side: too short for a floating sheet, so a full-height 480 column whose status
+    // card shows whole while sending, with the system bars a Pixel has there (52 top, 24 bottom).
+    {
+      tracker.setStep('landscape phone');
+      const { ctx, page } = await openShare(browser, tracker, errors, { width: 915, height: 412 });
+      await page.evaluate(() => {
+        document.documentElement.style.setProperty('--safe-area-inset-top', '52px');
+        document.documentElement.style.setProperty('--safe-area-inset-bottom', '24px');
+      });
+      await waitForRows(page);
+      const col = await page.locator('.share').boundingBox();
+      assert.equal(Math.round(col.width), 480);
+      assert.ok(Math.abs(col.x + col.width / 2 - 915 / 2) < 1, 'The landscape column is centred');
+      assert.ok(col.y < 0.5 && Math.abs(col.height - 412) < 1, `The landscape column keeps the full height (${col.y}, ${col.height})`);
+      await page.evaluate(() => window.__LEGION_MOCK_SHARE__.manual(true));
+      await page.locator('.share-bar .btn.primary').click();
+      await page.locator('.share-card').waitFor();
+      const [, sending, sendingTitle] = STATES.find(([name]) => name === 'sending');
+      await applyState(page, sending);
+      await page.locator('.share-card-title', { hasText: sendingTitle }).waitFor({ timeout: 5_000 });
+      await waitForLayoutSettled(page, 2);
+      const hidden = await page.evaluate(() => {
+        const card = document.querySelector('.share-card').getBoundingClientRect();
+        const body = document.querySelector('.share-body').getBoundingClientRect();
+        return card.bottom - body.bottom;
+      });
+      assert.ok(hidden <= 0.5, `The landscape status card is cut off by ${hidden}px`);
+      await shot(page, 'landscape-sending');
+      await ctx.close();
+    }
+
     assert.deepEqual(errors.page, [], `Page errors: ${errors.page.join('\n')}`);
     assert.deepEqual(errors.console, [], `Console errors: ${errors.console.join('\n')}`);
   } finally {

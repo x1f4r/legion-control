@@ -454,7 +454,7 @@
 
 /* ── Large phone, tablet, unfolded: a centred 480 column on the dimmed app ──────────────────── */
 
-@media (min-width: 600px) {
+@media (min-width: 600px) and (min-height: 560px) {
   .share-layer {
     place-items: center;
     padding: calc(var(--safe-top) + 24px) 24px calc(var(--safe-bottom) + 24px);
@@ -481,6 +481,55 @@
 
   .share-bar {
     padding: 12px var(--pad);
+  }
+}
+
+/* A short screen (a phone on its side, a split screen) tightens the vertical rhythm so the summary
+   and the whole status card still fit between the header and the bar, system bars included. Every
+   state uses the same sizes, so nothing moves between states. */
+@media (max-height: 559.98px) {
+  .share-head {
+    min-height: 48px;
+  }
+
+  .share-body {
+    padding-bottom: 8px;
+  }
+
+  .share-summary {
+    min-height: 56px;
+  }
+
+  .share-card {
+    margin-top: 10px;
+  }
+
+  .share-bar {
+    padding-top: 8px;
+    padding-bottom: calc(8px + var(--safe-bottom));
+  }
+}
+
+/* A phone on its side is wide but short: a floating sheet would hide the status card under the
+   bar, so the 480 column keeps the full height instead. Side insets stay at the screen's edges. */
+@media (min-width: 600px) and (max-height: 559.98px) {
+  .share {
+    justify-self: center;
+    width: min(480px, 100%);
+  }
+
+  .share-head {
+    padding-left: 4px;
+  }
+
+  .share-body {
+    padding-left: var(--pad);
+    padding-right: var(--pad);
+  }
+
+  .share-bar {
+    padding-left: var(--pad);
+    padding-right: var(--pad);
   }
 }
 
