@@ -1019,8 +1019,10 @@ where
     let spawned = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            let _guard = guard;
             let value = work();
+            // Free the slot before answering, so a caller that sees the answer can start the
+            // next read on this slot at once.
+            drop(guard);
             let _ = tx.send(value);
         });
     if spawned.is_err() {
