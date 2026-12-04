@@ -19,6 +19,12 @@ MCowBQYDK2VwAyEAB8q1DNamFF0ShMi6Wzps/0UIGEkLmHDDvQqOvuv98zg=
 
 TMP_DIR=''
 STAGED_FILE=''
+PROBE_FILE=''
+
+# How long the login-shell PATH probe may run, as `meta.doctor`'s PROBE_TIMEOUT, and the sentinel
+# both wrap the printed PATH in, so a banner from a profile cannot be mistaken for it.
+LOGIN_PROBE_TIMEOUT=5
+LOGIN_PATH_MARKER='__LEGION_LOGIN_PATH__'
 
 cleanup() {
   if [ -n "$STAGED_FILE" ] && [ -e "$STAGED_FILE" ]; then
@@ -26,6 +32,9 @@ cleanup() {
   fi
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
+  fi
+  if [ -n "$PROBE_FILE" ] && [ -e "$PROBE_FILE" ]; then
+    rm -f "$PROBE_FILE"
   fi
 }
 
@@ -325,6 +334,113 @@ EOF
   exit 1
 }
 
+# Print a directory with repeated slashes collapsed and a trailing slash dropped, as
+# `meta.doctor` compares them, so `/home/me//.local/bin/` and `/home/me/.local/bin` are one place.
+normalize_dir() {
+  dir="$1"
+  while :; do
+    case "$dir" in
+      *//*) dir="${dir%%//*}/${dir#*//}" ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "$dir" in
+      / | '') break ;;
+      */) dir="${dir%/}" ;;
+      *) break ;;
+    esac
+  done
+  printf '%s' "$dir"
+}
+
+# Whether the colon-separated list $1 names directory $2: the same text after normalize_dir, or,
+# when both exist, the same physical directory (doctor canonicalizes symlinks the same way).
+path_list_has() {
+  want="$(normalize_dir "$2")"
+  want_physical="$(CDPATH='' cd -P -- "$2" 2>/dev/null && pwd -P)" || want_physical=''
+  rest="$1:"
+  while [ -n "$rest" ]; do
+    entry="${rest%%:*}"
+    rest="${rest#*:}"
+    [ -n "$entry" ] || continue
+    if [ "$(normalize_dir "$entry")" = "$want" ]; then
+      return 0
+    fi
+    if [ -n "$want_physical" ] && [ -d "$entry" ] \
+      && [ "$(CDPATH='' cd -P -- "$entry" 2>/dev/null && pwd -P)" = "$want_physical" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Run "$@" with stdout into PROBE_FILE, killing it after LOGIN_PROBE_TIMEOUT seconds. stdin is
+# /dev/null so a profile cannot read the rest of a piped installer. A login profile can prompt
+# on /dev/tty (ssh-add, gpg, keychain), `exec tmux`, or wait on the network, and the install has
+# already succeeded by then, so it must not hang. Where util-linux `setsid -w` exists, the probe
+# runs in a session of its own: with no controlling terminal a prompt fails at once instead of
+# waiting, and the watchdog kills everything the profile started as one process group. Elsewhere
+# (macOS, BusyBox) the watchdog kills the shell itself. The watchdog is plain sh, so the bound
+# holds on every system; `timeout` is missing on macOS and would kill only the shell, not what
+# its profile started.
+run_login_probe() {
+  if setsid -w true </dev/null >/dev/null 2>&1; then
+    set -- setsid -w "$@"
+  fi
+  "$@" </dev/null >"$PROBE_FILE" 2>/dev/null &
+  probe_pid=$!
+  (
+    # Stopped early, take the sleep along rather than leave it running after the installer.
+    trap 'kill "$sleep_pid" 2>/dev/null; exit 0' TERM
+    sleep "$LOGIN_PROBE_TIMEOUT" &
+    sleep_pid=$!
+    wait "$sleep_pid"
+    # The group first (dash's kill takes no `--`, so the pid follows the signal directly).
+    kill -KILL -"$probe_pid" 2>/dev/null || kill -KILL "$probe_pid" 2>/dev/null
+  ) </dev/null >/dev/null 2>&1 &
+  watchdog_pid=$!
+  probe_status=0
+  wait "$probe_pid" 2>/dev/null || probe_status=$?
+  kill "$watchdog_pid" 2>/dev/null || :
+  wait "$watchdog_pid" 2>/dev/null || :
+  return "$probe_status"
+}
+
+# Whether a new login shell has directory $1 on PATH, read the way `legion meta.doctor` reads it.
+# Debian's and Ubuntu's default ~/.profile adds ~/.local/bin once it exists, so a shell started
+# before the install can lack a directory that every later login has. Only shells whose login
+# startup and syntax are known are asked; /bin/sh stands in only when SHELL is unset or empty.
+# Anything else (tcsh, nu, elvish, pwsh) is "not known", and the caller shows the standard note.
+login_path_has() {
+  login_shell="${SHELL:-}"
+  [ -n "$login_shell" ] || login_shell=/bin/sh
+  case "${login_shell##*/}" in
+    fish)
+      probe_command="printf '${LOGIN_PATH_MARKER}%s${LOGIN_PATH_MARKER}' (string join : \$PATH)"
+      ;;
+    sh | ash | bash | dash | ksh | mksh | oksh | yash | zsh)
+      probe_command="printf '${LOGIN_PATH_MARKER}%s${LOGIN_PATH_MARKER}' \"\$PATH\""
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  PROBE_FILE="$(mktemp "${TMPDIR:-/tmp}/legion-login-path.XXXXXX")" || return 1
+  run_login_probe "$login_shell" -l -c "$probe_command" || return 1
+  login_output="$(cat "$PROBE_FILE")" || return 1
+  rm -f "$PROBE_FILE"
+  PROBE_FILE=''
+  # Only what sits between the two markers is the PATH; a banner around it is not.
+  case "$login_output" in
+    *"$LOGIN_PATH_MARKER"*"$LOGIN_PATH_MARKER"*) ;;
+    *) return 1 ;;
+  esac
+  login_path="${login_output#*"$LOGIN_PATH_MARKER"}"
+  login_path="${login_path%%"$LOGIN_PATH_MARKER"*}"
+  path_list_has "$login_path" "$1"
+}
+
 main() {
   trap cleanup EXIT HUP INT TERM
 
@@ -433,14 +549,17 @@ main() {
     || die "Installed $DEST, but running it with --version failed."
   printf 'Installed %s to %s\n' "$INSTALLED_VERSION" "$DEST"
 
-  case ":${PATH:-}:" in
-    *":${INSTALL_DIR}:"*) ;;
-    *)
+  if ! path_list_has "${PATH:-}" "$INSTALL_DIR"; then
+    if login_path_has "$INSTALL_DIR"; then
+      printf '\nNote: %s is not on this shell'"'"'s PATH yet, but your login profile adds it,\n' "$INSTALL_DIR"
+      printf 'so legion runs by name after you log in again. For this shell only:\n'
+      printf '  export PATH="$HOME/.local/bin:$PATH"\n'
+    else
       printf '\nNote: %s is not on your PATH.\n' "$INSTALL_DIR"
       printf 'Add it to your shell profile so legion can be run by name:\n'
       printf '  export PATH="$HOME/.local/bin:$PATH"\n'
-      ;;
-  esac
+    fi
+  fi
 }
 
 main "$@"

@@ -26,6 +26,22 @@ in the background:
 systemctl --user enable --now legion-serve.service
 ```
 
+Without systemd user lingering, the user unit runs only while your account has an active login
+session (starting again after a reboot once you log in). On a headless machine where `legion serve`
+should start at boot before any login, also enable lingering once:
+
+```sh
+sudo loginctl enable-linger "$USER"
+```
+
+An upgrade replaces `/usr/bin/legion` but leaves a running `legion serve` on the old binary, because
+packages never restart user services. Restart it once the upgrade is done:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart legion-serve.service
+```
+
 ## Debian and Ubuntu (`.deb`)
 
 ### Build
@@ -85,7 +101,17 @@ For the prebuilt binary node variant or desktop app, run the same command inside
 
 ### Build from a local checkout (before a release tag exists)
 
-Run `packaging/arch/build-local.sh` as a non-root user on Arch:
+Run `packaging/arch/build-local.sh` as a non-root user on Arch. It runs `makepkg --nodeps`, so
+install what the build needs first: `base-devel`, a Rust toolchain (`rustup`, then
+`rustup toolchain install` inside the checkout), and for `app` the `depends` of
+`packaging/arch/legion-app/PKGBUILD`:
+
+```sh
+sudo pacman -S --needed base-devel rustup
+rustup toolchain install
+# Only for the desktop app package:
+sudo pacman -S --needed cairo dbus gdk-pixbuf2 glib2 gtk3 hicolor-icon-theme libsoup3 webkit2gtk-4.1
+```
 
 ```sh
 # Build the source node package from this working tree

@@ -665,6 +665,26 @@ async fn logind_is_asked_even_with_sudo_and_root_decides_the_rest() {
 }
 
 #[tokio::test]
+async fn a_logind_that_cannot_be_asked_is_not_blamed_on_sudo() {
+    if here() != Platform::Linux {
+        return;
+    }
+    // Without polkit, logind refuses the question itself to an unprivileged account, sudo or not.
+    let denied = Reply {
+        stderr: "Call failed: Access denied\n".to_owned(),
+        ..Reply::new(&["busctl", "call"], 1, "")
+    };
+    let fixture = Fixture::with_node_toml(RecordingActuator::new().reply(denied), IDLE_WITH_SUDO);
+    let error = fixture.call("power.restart", json!({})).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Failed);
+    assert!(error.message.contains("Access denied"), "{}", error.message);
+    let hint = error.hint.as_deref().unwrap();
+    assert!(hint.contains("polkit"), "{hint}");
+    assert!(!hint.contains("Set sudo = true"), "{hint}");
+    assert!(fixture.fake.schedules().is_empty());
+}
+
+#[tokio::test]
 async fn a_dry_run_shows_the_commands_and_what_would_refuse_them() {
     // Unmonitored: the gate would refuse, and the dry run says so beside the commands.
     let fixture = Fixture::with_node_toml(RecordingActuator::new(), "[power]\nsudo = true\n");
