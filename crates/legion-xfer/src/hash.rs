@@ -35,6 +35,9 @@ const PARALLEL_PIECE_LEN: u64 = 4 * 1024 * 1024;
 /// The most threads one file is hashed on.
 const PARALLEL_THREADS: usize = 8;
 
+/// Threads helping to hash big files right now, across every hash in the process.
+static HASH_HELPERS: AtomicUsize = AtomicUsize::new(0);
+
 /// How many bytes each hashing thread reads at a time.
 const PARALLEL_BUFFER_SIZE: usize = 256 * 1024;
 
@@ -195,18 +198,19 @@ pub fn hash_file(path: &Path) -> Result<Hash> {
             },
             legion_os::open_regular::OpenRegularError::Io(io_err) => classify_io(path, io_err),
         })?;
-    let threads = thread::available_parallelism()
-        .map_or(1, NonZeroUsize::get)
-        .min(PARALLEL_THREADS);
-    if meta.len() >= PARALLEL_MIN_LEN && threads > 1 {
-        match hash_in_pieces(&file, meta.len(), PARALLEL_PIECE_LEN, threads) {
-            Ok(Some(hash)) => return Ok(hash),
-            // The file changed length while it was read: hash what it holds now in one pass.
-            Ok(None) => file.rewind().map_err(|e| classify_io(path, e))?,
-            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                file.rewind().map_err(|e| classify_io(path, e))?;
+    if meta.len() >= PARALLEL_MIN_LEN {
+        let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let helpers = Helpers::take(&HASH_HELPERS, helper_budget(cores));
+        if helpers.0 > 0 {
+            match hash_in_pieces(&file, meta.len(), PARALLEL_PIECE_LEN, helpers.0 + 1) {
+                Ok(Some(hash)) => return Ok(hash),
+                // The file changed length while it was read: hash what it holds now in one pass.
+                Ok(None) => file.rewind().map_err(|e| classify_io(path, e))?,
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                    file.rewind().map_err(|e| classify_io(path, e))?;
+                }
+                Err(err) => return Err(classify_io(path, err)),
             }
-            Err(err) => return Err(classify_io(path, err)),
         }
     }
     let mut hasher = blake3::Hasher::new();
@@ -219,6 +223,44 @@ pub fn hash_file(path: &Path) -> Result<Hash> {
         hasher.update(&buf[..n]);
     }
     Ok(Hash(hasher.finalize()))
+}
+
+/// How many threads may help hash big files at once, across the process, on a machine with
+/// `cores` cores. With the thread each hash runs on, a hash leaves one core to the rest of the
+/// node, and hashes running at once share the helpers rather than each starting their own.
+fn helper_budget(cores: usize) -> usize {
+    cores.saturating_sub(2).min(PARALLEL_THREADS - 1)
+}
+
+/// Helper threads one hash holds from a shared count, given back when it is dropped.
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    /// Takes the helpers `held` leaves free under `budget`, none if every one is taken.
+    fn take(held: &'a AtomicUsize, budget: usize) -> Self {
+        let mut taken = held.load(AtomicOrdering::Relaxed);
+        loop {
+            let free = budget.saturating_sub(taken);
+            if free == 0 {
+                return Self(0, held);
+            }
+            match held.compare_exchange_weak(
+                taken,
+                taken + free,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => return Self(free, held),
+                Err(now) => taken = now,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        self.1.fetch_sub(self.0, AtomicOrdering::Relaxed);
+    }
 }
 
 /// Hashes the first `len` bytes of `file` on up to `threads` threads, `piece_len` bytes at most to
@@ -693,6 +735,26 @@ mod tests {
         assert_eq!(hash_in_pieces(&file, 50_000, 4096, 4).unwrap(), None);
         // Longer than expected: bytes follow the last piece.
         assert_eq!(hash_in_pieces(&file, 30_000, 4096, 4).unwrap(), None);
+    }
+
+    #[test]
+    fn hashes_leave_a_core_free_and_share_their_helpers() {
+        assert_eq!(
+            [1, 2, 3, 4, 8, 9, 16, 64].map(helper_budget),
+            [0, 0, 1, 2, 6, 7, 7, 7]
+        );
+
+        let held = AtomicUsize::new(0);
+        let first = Helpers::take(&held, 2);
+        assert_eq!(first.0, 2);
+        assert_eq!(Helpers::take(&held, 2).0, 0);
+        drop(first);
+        let second = Helpers::take(&held, 1);
+        assert_eq!(second.0, 1);
+        let third = Helpers::take(&held, 3);
+        assert_eq!(third.0, 2);
+        drop((second, third));
+        assert_eq!(held.load(AtomicOrdering::Relaxed), 0);
     }
 
     #[test]
