@@ -479,3 +479,25 @@ test('capabilities store exposes hasTags, hasAudioThumb, and thumbMaxSize and tr
 
   store.dispose();
 });
+
+test('cancelling one view during reconnect leaves the shared catalogue available to other views', async () => {
+  let release;
+  const stale = new Promise((resolve) => { release = resolve; });
+  let calls = 0;
+  const store = createCapabilitiesStore({
+    tools: () => (++calls === 1 ? stale : NEW_TOOLS),
+  });
+  store.syncMachineMeta('pi', { reachable: false });
+  const firstView = new AbortController();
+  const first = store.ensure('pi', { signal: firstView.signal });
+  const folder = store.ensure('pi');
+  firstView.abort();
+  await assert.rejects(first, { code: 'cancelled' });
+  store.syncMachineMeta('pi', { reachable: true });
+  release(OLD_FIXTURE_TOOLS);
+  const entry = await folder;
+  assert.equal(entry.tools, NEW_TOOLS);
+  assert.equal(store.hasTool('pi', 'fs.thumb'), true);
+  assert.equal(calls, 2);
+  store.dispose();
+});

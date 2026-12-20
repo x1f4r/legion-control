@@ -758,7 +758,9 @@ export function createCapabilitiesStore(link, options = {}) {
           if (gen !== generationOf(k)) {
             const current = entries.get(k);
             if (current?.status === 'known') return current;
-            return ensure(k, { signal, timeoutMs });
+            // The replacement lookup is shared. Each waiter already has its own
+            // signal and deadline in withBoundedWait, including across this retry.
+            return ensure(k, { timeoutMs: 0 });
           }
           const toolMap = buildToolMap(res.tools);
           const entry = {
