@@ -66,8 +66,8 @@ jobs:
             !target/release/build/legion-*/**
             target/*-unknown-linux-musl/release/build/
             !target/*-unknown-linux-musl/release/build/legion-*/**
-          key: cargo-pkg-amd64-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-pkg-amd64-
+          key: cargo-pkg-amd64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-pkg-amd64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-
       - name: Install musl-tools
         shell: bash
         run: |
@@ -115,24 +115,12 @@ jobs:
           if-no-files-found: error
 
   verify-amd64:
-    name: Verify (${{ matrix.image }})
+    name: Verify (${{ matrix.mode }})
     needs: build-amd64
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: debian:12
-            mode: deb
-          - image: debian:13
-            mode: deb
-          - image: ubuntu:22.04
-            mode: deb
-          - image: ubuntu:24.04
-            mode: deb
-          - image: ubuntu:26.04
-            mode: deb
-          - image: archlinux:latest
-            mode: pkgbuild
+        mode: [pkgbuild, deb]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -153,11 +141,13 @@ jobs:
           set -euo pipefail
           if [[ "${{ matrix.mode }}" == "deb" ]]; then
             deb="$(find target/pkg-artifact -type f -name 'legion_*_amd64.deb' | head -n 1)"
-            bash scripts/legion-distro-test.sh "${{ matrix.image }}" "$deb"
+            # Independent containers, one artifact download. Propagate every failure.
+            printf '%s\n' debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 |
+              xargs -P 3 -I '{}' bash scripts/legion-distro-test.sh '{}' "$deb"
           else
             static_bin="$(find target/pkg-artifact -type f -name 'legion' | head -n 1)"
             chmod 0755 "$static_bin"
-            LEGION_STATIC_BIN="$static_bin" bash scripts/legion-distro-test.sh "${{ matrix.image }}" pkgbuild
+            LEGION_STATIC_BIN="$static_bin" bash scripts/legion-distro-test.sh archlinux:latest pkgbuild
           fi
 
   verify-arm64:
@@ -188,8 +178,8 @@ jobs:
             !target/release/build/legion-*/**
             target/*-unknown-linux-musl/release/build/
             !target/*-unknown-linux-musl/release/build/legion-*/**
-          key: cargo-pkg-arm64-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-pkg-arm64-
+          key: cargo-pkg-arm64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-pkg-arm64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-
       - name: Install musl-tools
         shell: bash
         run: |

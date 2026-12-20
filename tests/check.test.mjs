@@ -92,11 +92,11 @@ test('parallel Cargo jobs preserve active targets and report failures after all 
   write('bin/node', '#!/bin/sh\nif [ "$1" = scripts/check-rust-tests.mjs ]; then exec "$LEGION_TEST_NODE" "$@"; fi\n', 0o755);
   const target = name => ({ name, kind: ['test'] });
   const packages = [
-    { id: 'cli', name: 'cli', targets: [target('pairing'), target('shared')] },
+    { id: 'cli', name: 'cli', targets: [target('pairing'), target('shared'), target('transfer')] },
     { id: 'link', name: 'link', targets: [target('pairing'), target('shared')] },
   ];
   const artifacts = [
-    ['cli', 'pairing'], ['cli', 'shared'], ['link', 'shared'],
+    ['cli', 'transfer'], ['cli', 'pairing'], ['cli', 'shared'], ['link', 'shared'],
   ].map(([package_id, name]) => JSON.stringify({
     reason: 'compiler-artifact', profile: { test: true }, package_id, target: target(name), executable: name,
   }));
@@ -114,8 +114,9 @@ esac
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /Failed: cargo test --workspace --test pairing/);
   const prefix = 'test --workspace --locked --no-fail-fast ';
+  assert.equal(result.calls.find(call => call.startsWith(prefix)), prefix + '--test transfer');
   assert.deepEqual(result.calls.filter(call => call.startsWith(prefix)).sort(), [
-    '--lib --bins', '--doc', '--test pairing --exclude link', '--test shared',
+    '--lib --bins', '--doc', '--test pairing --exclude link', '--test shared', '--test transfer',
   ].map(args => prefix + args).sort());
 
   const partial = run('rust', { LEGION_TEST_JOBS: '2', TRUNCATE: '1' });

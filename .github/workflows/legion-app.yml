@@ -99,7 +99,8 @@ jobs:
             sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
             sudo rm -f /usr/sbin/policy-rc.d
           fi
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The Linux bundle job already caches the host debug app and media node.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -108,17 +109,13 @@ jobs:
             apps/legion-app/src-tauri/target/*/build/
             apps/legion-app/src-tauri/target/*/*/build/
             !apps/legion-app/src-tauri/target/**/build/legion-*/**
-            target/debug/build/
-            !target/debug/build/legion-*/**
-          key: legion-app-check-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.lock') }}
-          restore-keys: |
-            legion-app-check-${{ runner.os }}-
-            cargo-${{ runner.os }}-
+          key: legion-app-linux-${{ github.event_name == 'pull_request' && 'bundle' || 'full' }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.lock') }}
+          restore-keys: legion-app-linux-${{ github.event_name == 'pull_request' && 'bundle' || 'full' }}-${{ runner.os }}-
       - name: Build legion binary for real-binary app tests
-        run: cargo build --locked --bin legion
+        run: CARGO_TARGET_DIR="$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target" cargo build --locked --bin legion
       - name: Format, clippy and unit tests
         env:
-          LEGION_BIN: ${{ github.workspace }}/target/debug/legion
+          LEGION_BIN: ${{ github.workspace }}/apps/legion-app/src-tauri/target/debug/legion
           LEGION_REQUIRE_REAL_BINARY: '1'
         run: |
           set -euo pipefail
@@ -1115,16 +1112,11 @@ jobs:
           if-no-files-found: error
 
   ios:
-    name: iOS and iPadOS (${{ matrix.device }})
+    name: iOS and iPadOS
     if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'ios'
     runs-on: macos-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        device: [iphone, ipad]
     env:
-      SIM_KIND: ${{ matrix.device }}
       IOS_CACHE_PATHS: |
         ~/.cargo/registry/index/
         ~/.cargo/registry/cache/
@@ -1151,10 +1143,13 @@ jobs:
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
-      - name: Build iOS debug simulator app
+      - name: Build the simulator app and local media node once
         working-directory: apps/legion-app
         run: |
           set -euo pipefail
+          # Xcode and the node have distinct target directories.
+          (cd ../.. && cargo build --locked --bin legion) &
+          node_pid=$!
           rm -rf src-tauri/gen/apple/build
           export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
           # Xcode's build service does not forward arbitrary shell env vars to Run Script phases,
@@ -1162,7 +1157,7 @@ jobs:
           trap 'rm -f src-tauri/gen/apple/.build-env' EXIT
           printf 'LEGION_BUILD_SEQUENCE=%s\n' "$LEGION_BUILD_SEQUENCE" > src-tauri/gen/apple/.build-env
           cargo tauri ios build --debug --target aarch64-sim --no-sign --ci 2>&1 | tee "$RUNNER_TEMP/ios-sim-build.log"
-          SIM_APP="$(find src-tauri/gen/apple/build -maxdepth 4 -name 'Legion.app' | head -n 1)"
+          SIM_APP="$(find src-tauri/gen/apple/build -maxdepth 4 -name 'Legion.app' -print | sed -n '1p')"
           test -d "$SIM_APP"
           node ../../scripts/make-update-set.mjs check-artifact \
             --file "$SIM_APP" \
@@ -1170,10 +1165,15 @@ jobs:
             --sequence "$LEGION_BUILD_SEQUENCE" \
             --forbid-preview-key \
             --build-log "$RUNNER_TEMP/ios-sim-build.log"
-      - name: Start ${{ matrix.device }} simulator during node compilation
+          wait "$node_pid"
+      - name: Verify ready marker, pairing, media, resume, backup exclusion and screenshots
         run: |
           set -euo pipefail
-          read -r udid name < <(python3 - "$SIM_KIND" << 'PY'
+          SIM_APP="$(find apps/legion-app/src-tauri/gen/apple/build -maxdepth 4 -name 'Legion.app' -print | sed -n '1p')"
+          LEGION_BIN="$GITHUB_WORKSPACE/target/debug/legion"
+          test -d "$SIM_APP"
+          test -x "$LEGION_BIN"
+          python3 - > "$RUNNER_TEMP/simulators" << 'PYTHON'
           import json, re, subprocess, sys
 
           data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"], text=True))
@@ -1192,46 +1192,40 @@ jobs:
               if iphones and ipads:
                   iphones.sort(key=lambda d: (0 if "Pro" not in d["name"] and "SE" not in d["name"] and "e" not in d["name"].split()[-1] else 1, d["name"]))
                   ipads.sort(key=lambda d: (0 if "Air" in d["name"] or "Pro" in d["name"] else 1, d["name"]))
-                  selected = iphones[0] if sys.argv[1] == "iphone" else ipads[0]
-                  print(selected["udid"], selected["name"].replace(" ", "_"))
+                  for kind, device in [('iphone', iphones[0]), ('ipad', ipads[0])]:
+                      print(kind, device["udid"], device["name"].replace(" ", "_"))
                   sys.exit(0)
           sys.exit("No available iOS simulator runtime with both iPhone and iPad devices found.")
-          PY
-          )
+          PYTHON
 
-          echo "Selected $name ($udid)"
-          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
-          echo "SIM_NAME=$name" >> "$GITHUB_ENV"
-          # The harness still waits for bootstatus and handles a failed early boot.
-          nohup xcrun simctl boot "$udid" >"$RUNNER_TEMP/ios-boot.log" 2>&1 </dev/null &
-      - name: Build local legion node binary for iOS simulator content-media check
-        run: cargo build --locked --bin legion
-      - name: Verify ready marker, pairing, media, resume, backup exclusion and screenshots
-        run: |
-          set -euo pipefail
-          cat "$RUNNER_TEMP/ios-boot.log" || true
-          SIM_APP="$(find apps/legion-app/src-tauri/gen/apple/build -maxdepth 4 -name 'Legion.app' | head -n 1)"
-          LEGION_BIN="$GITHUB_WORKSPACE/target/debug/legion"
-          test -d "$SIM_APP"
-          test -x "$LEGION_BIN"
-          echo "Using simulator app: $SIM_APP"
-
-          bash scripts/ios-sim-check.sh \
-            --kind "$SIM_KIND" \
-            --udid "$SIM_UDID" \
-            --dev-name "$SIM_NAME" \
-            --sim-app "$SIM_APP" \
-            --legion-bin "$LEGION_BIN" \
-            --runner-temp "$RUNNER_TEMP" \
-            --shots-dir ci-shots/ios
-          ls -lh ci-shots/ios/
+          # Each device gets its own app container, fixture, logs and screenshots.
+          pids=()
+          while read -r kind udid name; do
+            bash scripts/ios-sim-check.sh \
+              --kind "$kind" --udid "$udid" --dev-name "$name" \
+              --sim-app "$SIM_APP" --legion-bin "$LEGION_BIN" \
+              --runner-temp "$RUNNER_TEMP/$kind" --shots-dir "ci-shots/ios/$kind" &
+            pids+=("$!")
+          done < "$RUNNER_TEMP/simulators"
+          status=0
+          for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+          for kind in iphone ipad; do
+            test -s "ci-shots/ios/$kind/$kind-dark.png"
+            test -s "ci-shots/ios/$kind/$kind-light.png"
+          done
+          exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: legion-ios-screenshots-${{ matrix.device }}
-          path: ci-shots/ios/*.png
+          name: legion-ios-screenshots-iphone
+          path: ci-shots/ios/iphone/*.png
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: legion-ios-screenshots-ipad
+          path: ci-shots/ios/ipad/*.png
           if-no-files-found: error
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.device == 'iphone' && steps.ios_cache.outputs.cache-hit != 'true'
+        if: steps.ios_cache.outputs.cache-hit != 'true'
         with:
           path: ${{ env.IOS_CACHE_PATHS }}
           key: ${{ steps.ios_cache.outputs.cache-primary-key }}

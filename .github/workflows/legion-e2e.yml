@@ -87,8 +87,10 @@ jobs:
       - name: Install Rust
         shell: bash
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      # One writer for both Windows shells. A PowerShell-only dispatch can still populate it.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+        if: matrix.shell != 'powershell' || (inputs.target_os == 'windows' && inputs.windows_shell == 'powershell')
+        with: &e2e_deps
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
@@ -99,6 +101,9 @@ jobs:
             !target/release/build/legion-*/**
           key: cargo-e2e-${{ runner.os }}-${{ env.E2E_PROFILE }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-e2e-${{ runner.os }}-${{ env.E2E_PROFILE }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.shell == 'powershell' && (inputs.target_os != 'windows' || inputs.windows_shell != 'powershell')
+        with: *e2e_deps
       - name: Use parallel release code generation on pull requests
         if: github.event_name == 'pull_request'
         shell: bash

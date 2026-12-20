@@ -508,10 +508,6 @@ jobs:
             cargo test --locked -p legion-tools --test job --test exec --test sys
             cargo test --locked -p legion-cli --test pairing
           done
-      # Verify that the generated tool reference matches the built binary's registry.
-      - name: Check generated Legion tool reference
-        if: runner.os == 'Linux'
-        run: node scripts/legion-tools-doc.mjs --bin target/debug/legion --check
       # Cross-check legion-link with in-process SSH for iOS device and simulator targets.
       - name: Cross-check legion-link for iOS
         if: runner.os == 'macOS'
@@ -569,7 +565,8 @@ jobs:
       - run: bash scripts/check.sh rust
         env:
           LEGION_TEST_GROUP: disk
-          LEGION_TEST_JOBS: '2'
+          # Parallel writers contend for disk on Windows.
+          LEGION_TEST_JOBS: '1'
 
   # Use an idle runner for the real-disk benchmark. Its full release build
   # shares no test dependencies with debug Rust and used to run last.
@@ -693,22 +690,8 @@ jobs:
         env:
           LEGION_PRIVATE_TERMS: ${{ secrets.LEGION_PRIVATE_TERMS }}
 
-  shellcheck:
-    name: ShellCheck
-    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # Every shell script in the repository.
-      - run: |
-          shellcheck --version
-          git ls-files -z -- '*.sh' | xargs -0 shellcheck -S warning
-
-  powershell:
-    name: PSScriptAnalyzer
+  script-lint:
+    name: ShellCheck and PSScriptAnalyzer
     if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -725,6 +708,11 @@ jobs:
         run: |
           Import-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0
           ./scripts/check-powershell.ps1
+      - name: Run ShellCheck even if PowerShell analysis failed
+        if: ${{ !cancelled() }}
+        run: |
+          shellcheck --version
+          git ls-files -z -- '*.sh' | xargs -0 shellcheck -S warning
 
   ui-browser:
     name: UI browser
@@ -740,15 +728,19 @@ jobs:
           node-version: 24
       - name: Install Rust
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Reuse the Linux e2e release dependencies without a second upload.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
+            target/debug/build/
+            !target/debug/build/legion-*/**
             target/release/build/
             !target/release/build/legion-*/**
-          key: cargo-browser-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: cargo-e2e-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-e2e-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-
       - name: Use faster compilation for the PR browser test
         if: github.event_name == 'pull_request'
         shell: bash
@@ -758,7 +750,7 @@ jobs:
       - name: Install browser test driver
         run: sh scripts/retry-fetch.sh -- npm --prefix apps/ui/test ci
       - name: Run headless browser end-to-end test
-        run: node --test apps/ui/test/browser.test.mjs
+        run: node --test apps/ui/test/browser-ci.mjs
 
   rust-move-between-places:
     name: Rust move-between-places (ubuntu-latest)

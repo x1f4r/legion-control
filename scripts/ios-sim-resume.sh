@@ -87,10 +87,8 @@ check_other_frontmost() {
   predicate="subsystem == \"com.apple.runningboard\" AND (eventMessage CONTAINS \"${OTHER_BUNDLE}\" OR eventMessage CONTAINS \"${APP_BUNDLE}\")"
   log_out="$(perl -e 'alarm shift; exec @ARGV' "$CMD_TIMEOUT" \
     xcrun simctl spawn "$UDID" log show --start "$since_ts" --style compact --predicate "$predicate" 2>/dev/null || true)"
-  if printf '%s\n' "$log_out" | grep -Eq "${OTHER_BUNDLE}.*running-active-Visible|${APP_BUNDLE}.*(running-suspended|NotVisible)"; then
-    return 0
-  fi
-  return 1
+  # grep -q can close the pipe early on a long log, making printf fail under pipefail.
+  grep -Eq "${OTHER_BUNDLE}.*running-active-Visible|${APP_BUNDLE}.*(running-suspended|NotVisible)" <<<"$log_out"
 }
 
 any_frontmost_confirmed=0

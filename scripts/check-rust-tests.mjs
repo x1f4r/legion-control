@@ -51,10 +51,14 @@ for (const [name, active] of targets) {
 }
 
 async function run(selection) {
-  const child = spawn('cargo', ['test', '--workspace', '--locked', '--no-fail-fast', ...selection], { stdio: 'inherit' });
+  const child = spawn('cargo', ['test', '--workspace', '--locked', '--no-fail-fast', ...selection], {
+    stdio: ['inherit', 'pipe', 'inherit'],
+  });
+  // Concurrent harnesses can otherwise splice partial test results into one line.
+  createInterface({ input: child.stdout }).on('line', line => console.log(line));
   const status = await new Promise((resolve, reject) => {
     child.once('error', reject);
-    child.once('exit', resolve);
+    child.once('close', resolve);
   });
   if (status !== 0) {
     console.error(`Failed: cargo test --workspace ${selection.join(' ')}`);
@@ -63,8 +67,8 @@ async function run(selection) {
 }
 
 // The transfer harness checks a real five-second auto-push deadline. Give it
-// the runner to itself on Windows instead of relaxing that deadline or retrying.
-if (group === 'native') {
+// the runner to itself on every platform without changing the deadline.
+if (group !== 'disk') {
   const index = queue.findIndex(args => args[1] === 'transfer');
   if (index < 0) throw new Error('Missing transfer suite');
   await run(queue.splice(index, 1)[0]);

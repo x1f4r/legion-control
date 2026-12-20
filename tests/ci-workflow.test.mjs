@@ -76,12 +76,13 @@ test('the scripts and Rust legs run across Linux, macOS and Windows, and UI brow
   const rust = job('rust');
   assert.match(rust, /'?\["ubuntu-latest", "macos-latest", "windows-latest"\]'?|\[ubuntu-latest, macos-latest, windows-latest\]/);
   assert.match(rust, /bash scripts\/check\.sh rust/);
-  assert.match(rust, /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
+  assert.match(read('scripts/check.sh'), /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
   assert.match(job('rust-link'), /cargo build --lib -p legion-link --features ssh --locked --target aarch64-linux-android/);
   assert.match(rust, /cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios/);
 
   const ui = job('ui-browser');
-  assert.match(ui, /node --test apps\/ui\/test\/browser\.test\.mjs/);
+  assert.match(ui, /node --test apps\/ui\/test\/browser-ci\.mjs/);
+  assert.match(read('apps/ui/test/browser-ci.mjs'), /await import\('\.\/browser\.test\.mjs'\)/);
 });
 
 test('Rust CI keeps all native tests, isolated builds and release throughput checks', () => {
@@ -93,7 +94,7 @@ test('Rust CI keeps all native tests, isolated builds and release throughput che
   assert.equal(disk.match(/^    if: .+$/m)?.[0], native.match(/^    if: .+$/m)?.[0]);
   assert.match(disk, /bash scripts\/check\.sh rust/);
   assert.match(disk, /LEGION_TEST_GROUP: disk/);
-  assert.match(disk, /LEGION_TEST_JOBS: '2'/);
+  assert.match(disk, /LEGION_TEST_JOBS: '1'/);
   const throughput = job('rust-throughput');
   assert.match(throughput, /\["ubuntu-latest", "windows-latest"\]/);
   assert.equal(throughput.match(/^    if: .+$/m)?.[0], native.match(/^    if: .+$/m)?.[0]);
@@ -137,8 +138,8 @@ test('only private-data reads a repository secret in checks.yml', () => {
 });
 
 test('every shell script goes through ShellCheck, and every PowerShell script through a pinned PSScriptAnalyzer', () => {
-  assert.match(job('shellcheck'), /git ls-files -z -- '\*\.sh' \| xargs -0 shellcheck -S warning/);
-  const powershell = job('powershell');
+  assert.match(job('script-lint'), /git ls-files -z -- '\*\.sh' \| xargs -0 shellcheck -S warning/);
+  const powershell = job('script-lint');
   const versions = [...powershell.matchAll(/PSScriptAnalyzer -RequiredVersion (\S+)/g)].map(match => match[1]);
   assert.equal(versions.length, 2, 'installed and imported at a version named both times');
   assert.equal(versions[0], versions[1]);
