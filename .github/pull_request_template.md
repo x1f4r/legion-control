@@ -1,0 +1,1 @@
+- [ ] Works on all clients, or exception added to the [matrix](https://github.com/x1f4r/legion-control/blob/main/docs/legion/platforms.md#feature-matrix).

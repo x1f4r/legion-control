@@ -20,7 +20,7 @@ differs:
 | Controller | Pipe to a node | Who it acts as |
 | --- | --- | --- |
 | Android, iOS, iPadOS app | ssh from inside the app to `legion rpc` on a paired node | the principal its key is pinned to by `legion gate` |
-| Desktop app (macOS, Windows, Linux) | a child process, `legion rpc`, on the same machine | the local owner |
+| Desktop app (macOS, Windows, Linux) | local `legion rpc` when installed, or ssh to a paired node | the local owner or the paired principal |
 | Browser, or the interface added to a home screen | HTTPS to `legion serve` | the principal of its bearer token |
 
 So there is one interface, one protocol, three pipes, and nothing new to keep running: the phone
@@ -79,6 +79,35 @@ services, projects, power), and this device (who it acts as, what it may do, its
 Calls whose effect is `destroy` or `power` always ask first and say exactly what will happen;
 power calls offer the dry run before the real thing. What the role does not allow is shown as
 unavailable rather than hidden, with the reason.
+
+## Feature matrix
+
+Every client offers the same tools subject to the node's capabilities and the caller's role.
+When a platform blocks a feature, show it as unavailable and explain why. Record the reason
+and any alternative here. An implementation gap stays open until it has an equivalent.
+
+| Feature | Android | iOS and iPadOS | macOS | Windows | Linux | Browser and home screen |
+| --- | --- | --- | --- | --- | --- | --- |
+| Run tools on this device | Controller only | Controller only | Local node | Local node | Local node | Served node only |
+| Pair with an invite | Camera or text | Camera or text | QR image or text | QR image or text | QR image or text | Token instead |
+| Background music and system controls | Native session | Native Now Playing | Media Session | Media Session | Media Session | Media Session |
+| Keep screen awake during video | Window flag | Idle timer | caffeinate | Display request | Portal or ScreenSaver | Screen Wake Lock |
+| Picture in picture | Native | WebKit | Web view | Web view | Web view | Browser API |
+| Automatic app updates | APK when permitted | Apple distribution | App bundle | Per-user installer | AppImage only | Reload from node |
+
+- **Local control and pairing.** Mobile apps run in a sandbox without the node's system access.
+  A browser connects over HTTPS with a token and has no local process or SSH pipe. Desktop apps
+  can import an invite image without a camera. Live camera capture is still mobile-only.
+- **[Playback](player.md).** Desktop and browser music continues across views. Hiding or closing
+  the desktop window pauses it. Browsers can suspend a tab. System controls and floating video
+  depend on the actions and APIs exposed by the browser or embedded web view. Android also
+  supports automatic picture in picture when leaving during playback.
+- **Screen wake.** A browser needs a visible, secure page and may deny the request to save power.
+  Linux needs a session service that supports idle inhibition. Playback still works without it.
+- **[Updates](updates.md).** Supported desktop installs can apply verified updates at startup or
+  when the last window closes. Linux packages stay under package manager control. Android may
+  require installer confirmation. Apple controls iOS and iPadOS installation, and the browser
+  receives its interface from the node.
 
 ## Pairing a phone or tablet
 

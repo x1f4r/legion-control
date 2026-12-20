@@ -14,7 +14,7 @@ export function StartView({
   pairingState = null,
 }) {
   const [token, setToken] = useState('');
-  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteOpen, setPasteOpen] = useState(linkState?.can_scan === false);
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState(linkState?.error || null);
   const [archivedInfo, setArchivedInfo] = useState(null);
@@ -56,11 +56,11 @@ export function StartView({
   }
 
   useEffect(() => {
-    if (pasteOpen && inviteInputRef.current) {
+    if (pasteOpen && linkState?.can_scan !== false && inviteInputRef.current) {
       inviteInputRef.current.focus();
       inviteInputRef.current.scrollIntoView({ block: 'nearest', behavior: 'auto' });
     }
-  }, [pasteOpen]);
+  }, [pasteOpen, linkState?.can_scan]);
 
   const nodeName = linkState?.health?.node || 'this machine';
   const needsRepair = linkState?.needs === 'repair';
@@ -104,6 +104,12 @@ export function StartView({
     setBusy(true);
     try {
       const scanned = await link.scanInvite();
+      if (scanned && linkState?.can_scan === false) {
+        // Preview the target before using an invite from a screenshot.
+        ctrl.setInvite(scanned);
+        setPasteOpen(true);
+        return;
+      }
       if (scanned) {
         setBusy(false);
         await ctrl.startPair({
@@ -257,17 +263,11 @@ export function StartView({
                   </div>
                 `
               : null}
-            <h2 class="start-heading">Connect to one of your machines.</h2>
-            ${isDesktopFirstStart
-              ? html`
-                  <p class="lede">
-                    No local <code>legion</code> installation was found on this computer — see
-                    <code>docs/legion/getting-started.md</code> to install it here, or pair with
-                    another machine below.
-                  </p>
-                `
-              : null}
-            <p class="lede">One is enough: through it you reach the others. On that machine, run</p>
+            <h2 class="start-heading">Connect to a machine</h2>
+            <p class="lede">
+              ${isDesktopFirstStart ? 'No local Legion node was found. ' : ''}
+              Run this on a machine you trust to create a one-time invite.
+            </p>
             <div class="code">
               <code>legion pair</code>
               <${CopyButton} text="legion pair" label="Copy command" iconOnly=${true} />
@@ -275,7 +275,7 @@ export function StartView({
             <p class="lede spaced">
               ${canScan
                 ? 'It shows a code. Scan it here, or paste the line under it.'
-                : 'It prints an invite line. Paste it below.'}
+                : 'Paste the invite below or open a screenshot of its QR code.'}
             </p>
             <label class="field">
               <span>Name this device</span>
@@ -367,15 +367,14 @@ export function StartView({
                     </button>
                   `
                 : null}
-              <button
-                type="button"
-                class=${canScan ? 'btn' : 'btn primary'}
-                disabled=${controlsDisabled}
-                onClick=${() => setPasteOpen((v) => !v)}
-              >
-                Paste invite
-              </button>
-              ${pairing && !pasteOpen
+              ${canScan
+                ? html`<button type="button" class="btn" disabled=${controlsDisabled} onClick=${() => setPasteOpen((v) => !v)}>
+                    Paste invite
+                  </button>`
+                : html`<button type="button" class="btn" disabled=${controlsDisabled} onClick=${onScan}>
+                    Open QR image
+                  </button>`}
+              ${pairing && !pasteOpen && canScan
                 ? html`
                     <button type="button" class="btn" disabled=${cancelling} onClick=${cancelPairing}>
                       ${cancelling ? 'Stopping…' : 'Cancel'}
@@ -383,7 +382,7 @@ export function StartView({
                   `
                 : null}
             </div>
-            ${pasteOpen
+            ${pasteOpen || !canScan
               ? html`
                   <form onSubmit=${submitInvite}>
                     <label class="field">
@@ -399,7 +398,7 @@ export function StartView({
                     </label>
                     <div class="actions">
                       <button type="submit" class="btn primary" disabled=${controlsDisabled}>
-                        ${pairing ? 'Pairing…' : 'Pair device'}
+                        ${pairing ? 'Pairing…' : pairingNode ? 'Pair with ' + pairingNode : 'Pair device'}
                       </button>
                       ${pairing
                         ? html`
@@ -415,8 +414,8 @@ export function StartView({
             <div class="notice spaced-lg">
               <strong>What pairing allows</strong>
               <span>
-                This device gets its own key. It can only use Legion on that machine, as the role you
-                name, and you can remove it there at any time.
+                This device gets its own key and the role set by the invite. It can reach other
+                machines that sync the device list. You can revoke access in Connections.
               </span>
             </div>
           </div>

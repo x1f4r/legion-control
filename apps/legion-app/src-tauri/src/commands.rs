@@ -100,7 +100,7 @@ static READY_LOGGED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ScanInviteResult {
-    /// A QR code was scanned directly by the native command (Android).
+    /// A QR code was scanned directly by the native command (Android camera or desktop image).
     Scanned {
         /// Trimmed QR code payload.
         content: String,

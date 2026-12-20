@@ -2127,7 +2127,7 @@ export function createMockLink(mode = '') {
         ready: false,
         nodes: [],
         needs: isPair || isRepair ? 'pairing' : 'token',
-        can_scan: true,
+        can_scan: !flags.has('desktop'),
         health: { ok: true, node: activeNode, version: '0.1.0' },
       };
     }
@@ -2292,7 +2292,7 @@ export function createMockLink(mode = '') {
     return {
       ready: true,
       needs: null,
-      can_scan: kind === 'app',
+      can_scan: kind === 'app' && !flags.has('desktop'),
       health: { ok: true, node: activeNode, version: '0.1.0' },
       nodes,
       routes,
@@ -2454,10 +2454,11 @@ export function createMockLink(mode = '') {
   }
 
   async function deviceName() {
-    return 'My phone';
+    return flags.has('desktop') ? 'Laptop' : 'My phone';
   }
 
   async function scanInvite() {
+    if (flags.has('desktop')) return 'legion-invite-1.' + btoa(JSON.stringify({ node: 'tower' }));
     return 'legion-invite-1.mock.scanned';
   }
 

@@ -687,6 +687,22 @@ test('createBrowserImmersive requests fullscreen on viewer element, falls back t
   });
   assert.equal(await deniedWakeApi.keepScreenOn(true), false);
 
+  let attempts = 0;
+  const retryWakeApi = createBrowserImmersive({
+    doc: fakeDoc,
+    nav: {
+      wakeLock: {
+        request() {
+          if (++attempts === 1) throw new Error('Wake lock unavailable');
+          return fakeNav.wakeLock.request();
+        },
+      },
+    },
+  });
+  assert.equal(await retryWakeApi.keepScreenOn(true), false);
+  assert.equal(await retryWakeApi.keepScreenOn(true), true);
+  await retryWakeApi.keepScreenOn(false);
+
   const hiddenWakeApi = createBrowserImmersive({
     doc: { visibilityState: 'hidden', addEventListener() {}, removeEventListener() {} },
     nav: fakeNav,

@@ -165,12 +165,11 @@ export function createBrowserImmersive({
         );
       } catch {
         // Wake Lock can be refused (battery saver, background tab); fail silently.
-      } finally {
-        if (wakeInFlight === req) {
-          wakeInFlight = null;
-        }
       }
-    })();
+    })().finally(() => {
+      // Clear after assignment even if the platform throws synchronously.
+      wakeInFlight = null;
+    });
     wakeInFlight = req;
     return req;
   }

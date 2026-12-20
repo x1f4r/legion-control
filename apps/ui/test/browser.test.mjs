@@ -17,6 +17,7 @@ import {
   seekAndWait,
   setTheme,
   startLegionServer,
+  startStaticUiServer,
   TEST_DIR,
   waitForImageLoaded,
   waitForLayoutSettled,
@@ -3033,3 +3034,21 @@ browserTest(
     }
   },
 );
+
+browserTest('Desktop pairing previews an imported QR invite before connecting', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = tracker.attach(await browser.newPage({ viewport: { width: 1100, height: 720 } }));
+    await page.goto(`${server.url}/?mock=pair,desktop`);
+    await page.getByRole('button', { name: 'Open QR image' }).click();
+    const confirm = page.getByRole('button', { name: 'Pair with tower' });
+    await confirm.waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'Pair this device' }).count(), 1);
+    await confirm.click();
+    await page.getByText('Paired with tower and shared with pi.').waitFor();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

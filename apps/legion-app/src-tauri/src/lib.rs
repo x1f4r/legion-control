@@ -6,6 +6,8 @@ pub mod backend;
 pub mod child_env;
 pub mod commands;
 pub mod content;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod invite_image;
 pub mod keep_screen_on;
 pub mod link_backend;
 pub mod store;
@@ -788,6 +790,7 @@ pub fn run() {
         commands::debug_set_window_fullscreen,
         commands::audio_debug_trace,
         commands::transfer_upload_test_files,
+        invite_image::scan_invite,
         commands::reveal_local_file,
     ));
 
@@ -801,6 +804,7 @@ pub fn run() {
         commands::media_check_report,
         commands::debug_set_window_fullscreen,
         commands::audio_debug_trace,
+        invite_image::scan_invite,
         commands::reveal_local_file,
     ));
 
@@ -808,7 +812,10 @@ pub fn run() {
         not(any(target_os = "android", target_os = "ios")),
         not(debug_assertions)
     ))]
-    let builder = builder.invoke_handler(legion_invoke_handler!(commands::reveal_local_file));
+    let builder = builder.invoke_handler(legion_invoke_handler!(
+        invite_image::scan_invite,
+        commands::reveal_local_file
+    ));
 
     #[allow(clippy::expect_used)]
     // Fatal startup failure before any UI can render; Tauri applications terminate here.

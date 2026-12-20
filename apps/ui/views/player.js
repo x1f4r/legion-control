@@ -1234,6 +1234,35 @@ export function VideoPlayer({
     }
   }, [link, syncAndroidPipConfig]);
 
+  // The system clock advances between updates. Re-anchor it when playback changes.
+  useEffect(() => {
+    if (mobileNative || !mediaUrl || typeof navigator === 'undefined') return;
+    const ms = navigator.mediaSession;
+    const video = videoRef.current;
+    if (!ms || !video) return;
+    const syncPosition = () => {
+      const { duration, currentTime, playbackRate } = video;
+      if (!Number.isFinite(duration) || duration <= 0) return;
+      try {
+        ms.setPositionState?.({ duration, position: Math.min(duration, Math.max(0, currentTime)), playbackRate });
+      } catch {
+        // Some web views expose only a subset of Media Session.
+      }
+    };
+    const events = ['durationchange', 'playing', 'pause', 'seeked', 'ratechange'];
+    for (const event of events) video.addEventListener(event, syncPosition);
+    syncPosition();
+    return () => {
+      for (const event of events) video.removeEventListener(event, syncPosition);
+      try {
+        ms.metadata = null;
+        ms.setPositionState?.();
+      } catch {
+        // Ignore unsupported cleanup operations.
+      }
+    };
+  }, [mobileNative, mediaUrl]);
+
   // Desktop & Browser MediaSession metadata and actions while video plays.
   useEffect(() => {
     if (mobileNative || typeof navigator === 'undefined' || !navigator.mediaSession) return undefined;
