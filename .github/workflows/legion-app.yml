@@ -194,10 +194,22 @@ jobs:
             apps/legion-app/src-tauri/target/*/build/
             apps/legion-app/src-tauri/target/*/*/build/
             !apps/legion-app/src-tauri/target/**/build/legion-*/**
-            target/debug/build/
-            !target/debug/build/legion-*/**
           key: legion-app-android-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: legion-app-android-${{ runner.os }}-
+      # Both mobile test jobs run a host CLI built from the native Rust dependencies.
+      - &restore_media_node
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &native_debug
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/build/
+            !target/debug/build/legion-*/**
+            target/aarch64-apple-ios*/debug/build/
+            !target/aarch64-apple-ios*/debug/build/legion-*/**
+          key: cargo-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-native-${{ runner.os }}-${{ runner.arch }}-
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
@@ -206,6 +218,9 @@ jobs:
         working-directory: apps/legion-app
         run: |
           set -euo pipefail
+          (cd ../.. && cargo build --locked --bin legion) &
+          node_pid=$!
+          trap 'kill "$node_pid" 2>/dev/null || true' ERR
           rm -rf src-tauri/gen/android/app/build/outputs/apk
           export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
           bash "$GITHUB_WORKSPACE/scripts/retry-gradle.sh" \
@@ -219,6 +234,8 @@ jobs:
             --sequence "$LEGION_BUILD_SEQUENCE" \
             --forbid-preview-key \
             --build-log "$RUNNER_TEMP/android-build.log"
+          wait "$node_pid"
+          trap - ERR
           echo "apk_path=$APK_REL" >> "$GITHUB_OUTPUT"
       - id: android-kotlin-tests
         name: Run Android Kotlin unit tests
@@ -271,9 +288,6 @@ jobs:
             !~/.gradle/caches/**/*.lock
             !~/.gradle/caches/**/gc.properties
           key: ${{ steps.gradle-deps-cache.outputs.cache-primary-key }}
-      - name: Build local legion node binary for emulator content-media check
-        run: |
-          cargo build --locked --bin legion
       - name: Enable KVM for the Android emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -412,7 +426,8 @@ jobs:
             dbus-x11 \
             gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: linux_deps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -423,6 +438,20 @@ jobs:
             !apps/legion-app/src-tauri/target/**/build/legion-*/**
           key: legion-app-linux-${{ matrix.phase }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: legion-app-linux-${{ matrix.phase }}-${{ runner.os }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.phase == 'bundle' && steps.linux_deps.outputs.cache-hit != 'true'
+        with: *native_debug
+      - &seed_app_deps
+        name: Reuse native Rust dependencies in the app target directory
+        if: matrix.phase == 'bundle'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest=apps/legion-app/src-tauri/target/debug
+          if [[ -d target/debug/build && ! -e "$dest/build" ]]; then
+            mkdir -p "$dest"
+            mv target/debug/build "$dest/build"
+          fi
       - &restore_update_deps
         name: Restore e2e dependencies for the preview node
         if: matrix.phase == 'update'
@@ -488,20 +517,23 @@ jobs:
             --build-log "$RUNNER_TEMP/linux-build.log"
           echo "deb_path=apps/legion-app/${DEB_FILE#./}" >> "$GITHUB_OUTPUT"
           echo "appimage_path=apps/legion-app/${IMG_FILE#./}" >> "$GITHUB_OUTPUT"
-      - name: Build media node while verifying deb and AppImage on Debian and Ubuntu
+      - name: Build media node and debug app while verifying deb and AppImage on Debian and Ubuntu
         if: matrix.phase != 'update'
         run: |
           set -euo pipefail
           DEB="${{ steps.build.outputs.deb_path }}"
           IMG="${{ steps.build.outputs.appimage_path }}"
-          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target" cargo build --locked --bin legion &
-          node_pid=$!
+          (
+            CARGO_TARGET_DIR="$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target" cargo build --locked --bin legion
+            cargo build --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
+          ) &
+          debug_pid=$!
           # Each container has its own package database and read-only mounts.
           # xargs waits for every child and fails if any verification failed.
           status=0
           printf '%s\n' debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 |
-            xargs -P 3 -I '{}' bash scripts/legion-app-distro-test.sh '{}' "$DEB" "$IMG" || status=1
-          wait "$node_pid" || status=1
+            xargs -P 3 -I '{}' bash -c 'bash scripts/legion-app-distro-test.sh "$@" || exit 1' _ '{}' "$DEB" "$IMG" || status=1
+          wait "$debug_pid" || status=1
           exit "$status"
       - name: Verify deb package metadata does not collide with node package
         if: matrix.phase != 'update'
@@ -599,7 +631,6 @@ jobs:
           fi
 
           # 2) Debug binary: verify content media decoding + HTML/SVG IPC isolation.
-          cargo build --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
           rm -f "$READY_FILE" "$MEDIA_WORK/result.json"
           PATH="$MEDIA_WORK/bin:$PATH" \
           LEGION_HOME="$MEDIA_WORK/node" \
@@ -787,9 +818,9 @@ jobs:
             --public-key "$WORK/preview.pub.pem"
 
           LEGION_PREVIEW_UPDATE_KEY="$WORK/preview.pub.pem" \
-            cargo build --release --locked --bin legion
-          cp "$GITHUB_WORKSPACE/target/release/legion" "$WORK/bin/legion"
-          chmod 755 "$WORK/bin/legion"
+            cargo build --release --locked --bin legion &
+          node_pid=$!
+          trap 'kill "$node_pid" 2>/dev/null || true' ERR
 
           SEQ1="$(node -e 'import("./scripts/make-update-set.mjs").then(m => console.log(m.currentSequence(new Date(Date.now() - 10 * 60_000))))')"
           SEQ2="$(node scripts/make-update-set.mjs sequence)"
@@ -834,6 +865,10 @@ jobs:
             --key "$WORK/preview.key" \
             --artifact "$WORK/Legion-linux-x86_64.AppImage:program=app,os=linux,arch=x86_64,kind=appimage,name=Legion-linux-x86_64.AppImage"
 
+          wait "$node_pid"
+          trap - ERR
+          cp "$GITHUB_WORKSPACE/target/release/legion" "$WORK/bin/legion"
+          chmod 755 "$WORK/bin/legion"
           LEGION_HOME="$WORK/node" "$WORK/bin/legion" init --name tower >/dev/null
           LEGION_HOME="$WORK/node" "$WORK/bin/legion" update.publish "from=$WORK/set-2" --json
           LEGION_HOME="$WORK/node" "$WORK/bin/legion" update.list --json > "$DIAG/node-update-list.json"
@@ -1152,19 +1187,7 @@ jobs:
           path: ${{ env.IOS_CACHE_PATHS }}
           key: legion-app-ios-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: legion-app-ios-${{ runner.os }}-
-      # The simulator's media node uses the same debug dependencies as native Rust.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: &native_debug
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
-            target/aarch64-apple-ios*/debug/build/
-            !target/aarch64-apple-ios*/debug/build/legion-*/**
-          key: cargo-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-native-${{ runner.os }}-${{ runner.arch }}-
+      - *restore_media_node
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
@@ -1175,6 +1198,7 @@ jobs:
           # Xcode and the node have distinct target directories.
           (cd ../.. && cargo build --locked --bin legion) &
           node_pid=$!
+          trap 'kill "$node_pid" 2>/dev/null || true' ERR
           rm -rf src-tauri/gen/apple/build
           export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
           # Xcode's build service does not forward arbitrary shell env vars to Run Script phases,
@@ -1191,6 +1215,7 @@ jobs:
             --forbid-preview-key \
             --build-log "$RUNNER_TEMP/ios-sim-build.log"
           wait "$node_pid"
+          trap - ERR
           # Preserve executable bits and bundle symlinks across runners.
           tar -cf "$RUNNER_TEMP/ios-test.tar" -C "$(dirname "$SIM_APP")" Legion.app -C "$GITHUB_WORKSPACE/target/debug" legion
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1405,17 +1430,7 @@ jobs:
         if: matrix.phase == 'bundle'
         with: *native_debug
       - *restore_update_deps
-      - &seed_app_deps
-        name: Reuse native Rust dependencies in the app target directory
-        if: matrix.phase == 'bundle'
-        shell: bash
-        run: |
-          set -euo pipefail
-          dest=apps/legion-app/src-tauri/target/debug
-          if [[ -d target/debug/build && ! -e "$dest/build" ]]; then
-            mkdir -p "$dest"
-            mv target/debug/build "$dest/build"
-          fi
+      - *seed_app_deps
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
@@ -1436,6 +1451,7 @@ jobs:
           # Start it before exporting the app's build sequence.
           (cd ../.. && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target" cargo build --locked --bin legion) &
           node_pid=$!
+          trap 'kill "$node_pid" 2>/dev/null || true' ERR
           rm -rf src-tauri/target/release/bundle
           export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
           BASE_VER="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' src-tauri/Cargo.toml)"
@@ -1468,6 +1484,7 @@ jobs:
             --forbid-preview-key \
             --build-log "$RUNNER_TEMP/macos-build.log"
           wait "$node_pid"
+          trap - ERR
           echo "app_path=apps/legion-app/${APP_FILE#./}" >> "$GITHUB_OUTPUT"
           echo "dmg_path=apps/legion-app/${DMG_FILE#./}" >> "$GITHUB_OUTPUT"
       - name: Launch macOS app, verify window, ready marker and content media decoding
@@ -1697,9 +1714,9 @@ jobs:
             --public-key "$WORK/preview.pub.pem"
 
           LEGION_PREVIEW_UPDATE_KEY="$WORK/preview.pub.pem" \
-            cargo build --release --locked --bin legion
-          cp "$GITHUB_WORKSPACE/target/release/legion" "$WORK/bin/legion"
-          chmod 755 "$WORK/bin/legion"
+            cargo build --release --locked --bin legion &
+          node_pid=$!
+          trap 'kill "$node_pid" 2>/dev/null || true' ERR
 
           SEQ1="$(node -e 'import("./scripts/make-update-set.mjs").then(m => console.log(m.currentSequence(new Date(Date.now() - 10 * 60_000))))')"
           SEQ2="$(node scripts/make-update-set.mjs sequence)"
@@ -1742,6 +1759,10 @@ jobs:
             --key "$WORK/preview.key" \
             --artifact "$WORK/Legion-macos-aarch64.app.tar.gz:program=app,os=macos,arch=aarch64,kind=app-tar,name=Legion-macos-aarch64.app.tar.gz"
 
+          wait "$node_pid"
+          trap - ERR
+          cp "$GITHUB_WORKSPACE/target/release/legion" "$WORK/bin/legion"
+          chmod 755 "$WORK/bin/legion"
           LEGION_HOME="$WORK/node" "$WORK/bin/legion" init --name tower >/dev/null
           LEGION_HOME="$WORK/node" "$WORK/bin/legion" update.publish "from=$WORK/set-2" --json
           LEGION_HOME="$WORK/node" "$WORK/bin/legion" update.list --json > "$DIAG/node-update-list.json"
@@ -1985,17 +2006,24 @@ jobs:
           Remove-Item -LiteralPath 'src-tauri\target\release\bundle' -Recurse -Force -ErrorAction SilentlyContinue
           $seq = (node ..\..\scripts\make-update-set.mjs sequence).Trim()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:LEGION_BUILD_SEQUENCE = $seq
           $baseVer = ((Get-Content -LiteralPath src-tauri\Cargo.toml) | Where-Object { $_ -match '^version\s*=' } | Select-Object -First 1) -replace '^[^"]*"([^"]+)".*$', '$1'
           $cfg = (node ..\..\scripts\make-update-set.mjs tauri-config --os windows --version $baseVer --sequence $seq)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $buildLog = Join-Path $env:RUNNER_TEMP 'windows-build.log'
+          $mediaBuild = Start-Process cargo -NoNewWindow -PassThru -WorkingDirectory $env:GITHUB_WORKSPACE `
+            -ArgumentList 'build --locked --bin legion --target-dir apps/legion-app/src-tauri/target'
+          $env:LEGION_BUILD_SEQUENCE = $seq
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          & cargo tauri build --bundles nsis --config $cfg 2>&1 | Tee-Object -FilePath $buildLog
-          $buildExit = $LASTEXITCODE
-          $ErrorActionPreference = $prevEap
+          try {
+            & cargo tauri build --bundles nsis --config $cfg 2>&1 | Tee-Object -FilePath $buildLog
+            $buildExit = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $prevEap
+            $mediaBuild.WaitForExit()
+          }
           if ($buildExit -ne 0) { exit $buildExit }
+          if ($mediaBuild.ExitCode -ne 0) { throw "Media node build failed ($($mediaBuild.ExitCode))" }
           Get-ChildItem src-tauri\target\release\bundle\nsis\
           $exes = @(Get-ChildItem -Path 'src-tauri\target\release\bundle\nsis' -Filter '*.exe' -File)
           if ($exes.Count -ne 1) { throw "Expected exactly 1 NSIS installer, found $($exes.Count)." }
@@ -2025,12 +2053,8 @@ jobs:
           Remove-Item -LiteralPath $mediaWork -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path $mediaBin -Force | Out-Null
 
-          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'apps/legion-app/src-tauri/target'
-          cargo build --locked --bin legion
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $legionExe = Join-Path $mediaBin 'legion.exe'
-          Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'debug\legion.exe') -Destination $legionExe -Force
-          Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+          Copy-Item -LiteralPath 'apps\legion-app\src-tauri\target\debug\legion.exe' -Destination $legionExe -Force
 
           $mediaOut = Join-Path $mediaWork 'result.json'
           node scripts/ci-media-fixture.mjs local --work $mediaWork --legion $legionExe --out $mediaOut | Out-Null
@@ -2237,10 +2261,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             $env:LEGION_PREVIEW_UPDATE_KEY = $pubKey
-            cargo build --release --locked --bin legion
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $legionBin = Join-Path $work 'bin\legion.exe'
-            Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'target\release\legion.exe') -Destination $legionBin -Force
+            # Inherit the preview key before setting either installer's revision and sequence.
+            $nodeBuild = Start-Process cargo -NoNewWindow -PassThru -WorkingDirectory $env:GITHUB_WORKSPACE `
+              -ArgumentList 'build --release --locked --bin legion'
 
             $seq1 = [int64](node -e 'import("./scripts/make-update-set.mjs").then(m => console.log(m.currentSequence(new Date(Date.now() - 10 * 60_000))))').Trim()
             $seq2 = [int64](node scripts/make-update-set.mjs sequence).Trim()
@@ -2285,6 +2308,11 @@ jobs:
               --key $privKey `
               --artifact "${installer2}:program=app,os=windows,arch=x86_64,kind=nsis,name=Legion-windows-x86_64-setup.exe"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $nodeBuild.WaitForExit()
+            if ($nodeBuild.ExitCode -ne 0) { throw "Preview node build failed ($($nodeBuild.ExitCode))" }
+            $legionBin = Join-Path $work 'bin\legion.exe'
+            Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'target\release\legion.exe') -Destination $legionBin -Force
 
             $nodeHome = Join-Path $work 'node'
             $env:LEGION_HOME = $nodeHome
@@ -2467,6 +2495,7 @@ jobs:
             Write-Host "FAIL (Windows self-update): $failReason"
             throw
           } finally {
+            if ($nodeBuild -and !$nodeBuild.HasExited) { $nodeBuild.WaitForExit() }
             Dump-Diagnostics $failed $failReason
             Get-Process -ErrorAction SilentlyContinue | Where-Object {
               $p = $null

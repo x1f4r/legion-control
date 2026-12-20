@@ -105,6 +105,10 @@ test('Rust CI keeps all native tests, isolated builds and release throughput che
   assert.match(throughput, /\["ubuntu-latest", "windows-latest"\]/);
   assert.equal(throughput.match(/^    if: .+$/m)?.[0], native.match(/^    if: .+$/m)?.[0]);
   assert.match(throughput, /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk/);
+  const resilience = throughput.split('- name: Run Windows sync resilience tests')[1];
+  assert.ok(resilience && !resilience.includes('Measure 1,000-file apply throughput'));
+  assert.ok(resilience.includes("if: ${{ !cancelled() && runner.os == 'Windows' }}"));
+  assert.match(resilience, /bash scripts\/check\.sh rust-tests\s+env:\s+LEGION_TEST_GROUP: resilience\s+LEGION_TEST_JOBS: '1'/);
   assert.doesNotMatch(native + throughput, /ci-pr-profile|CARGO_PROFILE_RELEASE/);
   const isolated = job('rust-move-between-places');
   assert.match(isolated, /cargo test -p legion-net -p legion-cli --features move-between-places --locked/);

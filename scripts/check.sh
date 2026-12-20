@@ -23,22 +23,27 @@ if [[ "$component" == all || "$component" == scripts ]]; then
 fi
 if [[ "$component" == all || "$component" == rust || "$component" == rust-tests ]]; then
   # The Windows real-disk suites compete with short CLI sync deadlines.
-  # Use --workspace for both groups so Cargo resolves the same features.
-  case "${LEGION_TEST_GROUP:-all}" in
-    native|disk)
-      [[ "$component" != all && -n "${LEGION_TEST_JOBS:-}" ]] || exit 2
-      set -- review3_resilience review4_resilience review5_resilience review6_resilience \
-        review_probes real_disk simulator placement_races deletion_brake
-      if [[ "$LEGION_TEST_GROUP" == disk ]]; then
-        selection=()
-        for name in "$@"; do selection+=(--test "$name"); done
-        cargo test --workspace --locked --no-run --message-format=json-render-diagnostics "${selection[@]}" |
-          node scripts/check-rust-tests.mjs "$@"
-        exit 0
-      fi ;;
+  # Use --workspace for every group so Cargo resolves the same features.
+  group="${LEGION_TEST_GROUP:-all}"
+  resilience=(review3_resilience review4_resilience)
+  disk=(review5_resilience review6_resilience review_probes real_disk simulator placement_races deletion_brake)
+  case "$group" in
+    native) set -- "${resilience[@]}" "${disk[@]}" ;;
+    disk) set -- "${disk[@]}" ;;
+    resilience) set -- "${resilience[@]}" ;;
     all) set -- ;;
     *) echo "Invalid LEGION_TEST_GROUP" >&2; exit 2 ;;
   esac
+  if [[ "$group" != all ]]; then
+    [[ "$component" != all && -n "${LEGION_TEST_JOBS:-}" ]] || exit 2
+    if [[ "$group" != native ]]; then
+      selection=()
+      for name in "$@"; do selection+=(--test "$name"); done
+      cargo test --workspace --locked --no-run --message-format=json-render-diagnostics "${selection[@]}" |
+        node scripts/check-rust-tests.mjs "$@"
+      exit 0
+    fi
+  fi
   # --locked holds the build to the committed Cargo.lock, so a check never resolves a dependency anew.
   # In rust-tests jobs, CI runs formatting and Clippy on a separate runner.
   if [[ "$component" != rust-tests ]]; then

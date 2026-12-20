@@ -142,25 +142,39 @@ case "$*" in
     done
     echo '{"reason":"build-finished","success":true}' ;;
   *"--test transfer") exit 42 ;;
+  *"--test review4_resilience") if [ -n "$FAIL_REVIEW" ]; then exit 42; fi ;;
 esac
 `, 0o755);
-  const disk = 'review3_resilience review4_resilience review5_resilience review6_resilience review_probes real_disk simulator placement_races deletion_brake';
-  const check = (group, targets, component = 'rust') => run(component, { LEGION_TEST_JOBS: '2', LEGION_TEST_GROUP: group, TARGETS: targets });
+  const resilience = 'review3_resilience review4_resilience';
+  const disk = 'review5_resilience review6_resilience review_probes real_disk simulator placement_races deletion_brake';
+  const check = (group, targets, component = 'rust', env = {}) => run(component, {
+    LEGION_TEST_JOBS: group === 'native' ? '3' : '1', LEGION_TEST_GROUP: group, TARGETS: targets, ...env,
+  });
   const executed = result => result.calls.filter(call => call.includes('--no-fail-fast')).map(call => call.split('--no-fail-fast ')[1]);
-  const heavy = check('disk', disk);
-  assert.equal(heavy.status, 0, heavy.stderr);
-  const selections = disk.split(' ').map(name => '--test ' + name);
-  assert.ok(heavy.calls.find(call => call.includes('--no-run')).endsWith(selections.join(' ')));
-  assert.deepEqual(executed(heavy).sort(), selections.sort());
+  for (const [group, targets, component] of [['disk', disk, 'rust'], ['resilience', resilience, 'rust-tests']]) {
+    const heavy = check(group, targets, component);
+    assert.equal(heavy.status, 0, heavy.stderr);
+    const selections = targets.split(' ').map(name => '--test ' + name);
+    assert.ok(heavy.calls.includes('test --workspace --locked --no-run --message-format=json-render-diagnostics ' + selections.join(' ')));
+    assert.deepEqual(executed(heavy).sort(), selections.sort());
+    const extra = check(group, targets + ' other', component);
+    assert.match(extra.stderr, /Unexpected disk test: other/);
+    assert.notEqual(extra.status, 0);
+    assert.deepEqual(executed(extra), []);
+  }
+  const failed = check('resilience', resilience, 'rust-tests', { FAIL_REVIEW: '1' });
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stderr, /Failed: cargo test --workspace --test review4_resilience/);
+  assert.deepEqual(executed(failed).sort(), ['--test review3_resilience', '--test review4_resilience']);
 
   for (const component of ['rust', 'rust-tests']) {
-    const native = check('native', `other ${disk} transfer thumb_worker`, component);
+    const native = check('native', `other ${disk} ${resilience} transfer thumb_worker`, component);
     assert.equal(native.status, 1, native.stderr);
     assert.match(native.stderr, /Failed: cargo test --workspace --test transfer/);
     assert.equal(executed(native)[0], '--test transfer');
     assert.deepEqual(executed(native).slice(1).sort(), ['--doc', '--lib --bins', '--test other', '--test thumb_worker']);
   }
-  for (const group of ['native', 'disk']) {
+  for (const group of ['native', 'disk', 'resilience']) {
     const missing = check(group, 'review3_resilience');
     assert.notEqual(missing.status, 0);
     assert.match(missing.stderr, /Missing disk test/);
