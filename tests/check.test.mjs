@@ -95,11 +95,11 @@ test('parallel Cargo jobs preserve active targets and report failures after all 
   write('bin/node', '#!/bin/sh\nif [ "$1" = scripts/check-rust-tests.mjs ]; then exec "$LEGION_TEST_NODE" "$@"; fi\n', 0o755);
   const target = name => ({ name, kind: ['test'] });
   const packages = [
-    { id: 'cli', name: 'cli', targets: [target('pairing'), target('shared'), target('transfer')] },
+    { id: 'cli', name: 'cli', targets: [target('pairing'), target('shared'), target('transfer'), target('keep_open')] },
     { id: 'link', name: 'link', targets: [target('pairing'), target('shared')] },
   ];
   const artifacts = [
-    ['cli', 'transfer'], ['cli', 'pairing'], ['cli', 'shared'], ['link', 'shared'],
+    ['cli', 'transfer'], ['cli', 'pairing'], ['cli', 'keep_open'], ['cli', 'shared'], ['link', 'shared'],
   ].map(([package_id, name]) => JSON.stringify({
     reason: 'compiler-artifact', profile: { test: true }, package_id, target: target(name), executable: name,
   }));
@@ -117,11 +117,11 @@ esac
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /Failed: cargo test --workspace --test pairing/);
   const prefix = 'test --workspace --locked --no-fail-fast ';
-  assert.deepEqual(result.calls.filter(call => call.startsWith(prefix)).slice(0, 2), [
-    prefix + '--test transfer', prefix + '--test pairing --exclude link',
+  assert.deepEqual(result.calls.filter(call => call.startsWith(prefix)).slice(0, 3), [
+    prefix + '--test transfer', prefix + '--test pairing --exclude link', prefix + '--test keep_open',
   ]);
   assert.deepEqual(result.calls.filter(call => call.startsWith(prefix)).sort(), [
-    '--lib --bins', '--doc', '--test pairing --exclude link', '--test shared', '--test transfer',
+    '--lib --bins', '--doc', '--test pairing --exclude link', '--test shared', '--test transfer', '--test keep_open',
   ].map(args => prefix + args).sort());
 
   const partial = run('rust', { LEGION_TEST_JOBS: '2', TRUNCATE: '1' });
@@ -130,7 +130,7 @@ esac
   assert.equal(partial.calls.some(call => call.startsWith(prefix)), false);
 });
 
-test('Windows shards run the full suite once and isolate transfer and pairing', { skip: process.platform === 'win32' }, (t) => {
+test('Windows shards run the full suite once and isolate the three deadline-sensitive suites', { skip: process.platform === 'win32' }, (t) => {
   const { run, write } = scratch(t);
   write('scripts/check-rust-tests.mjs', fs.readFileSync(path.join(repository, 'scripts', 'check-rust-tests.mjs')));
   write('bin/node', '#!/bin/sh\nif [ "$1" = scripts/check-rust-tests.mjs ]; then exec "$LEGION_TEST_NODE" "$@"; fi\n', 0o755);
@@ -170,11 +170,11 @@ esac
   assert.deepEqual(executed(failed), ['--test review4_resilience', '--test review_probes']);
 
   for (const component of ['rust', 'rust-tests']) {
-    const native = check('native', `other ${disk} ${resilience} transfer pairing thumb_worker`, component);
+    const native = check('native', `other ${disk} ${resilience} transfer pairing keep_open thumb_worker`, component);
     assert.equal(native.status, 1, native.stderr);
     assert.match(native.stderr, /Failed: cargo test --workspace --test transfer/);
-    assert.deepEqual(executed(native).slice(0, 2), ['--test transfer', '--test pairing']);
-    assert.deepEqual(executed(native).slice(2).sort(), ['--doc', '--lib --bins', '--test other', '--test thumb_worker']);
+    assert.deepEqual(executed(native).slice(0, 3), ['--test transfer', '--test pairing', '--test keep_open']);
+    assert.deepEqual(executed(native).slice(3).sort(), ['--doc', '--lib --bins', '--test other', '--test thumb_worker']);
   }
   for (const group of ['native', 'disk', 'resilience']) {
     const missing = check(group, 'review3_resilience');

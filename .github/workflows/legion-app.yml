@@ -1177,13 +1177,58 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install Rust and iOS simulator target
+        run: |
+          sh scripts/retry-fetch.sh -- rustup toolchain install
+          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios-sim
+      - *read_registry
+      - id: ios_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *app_paths
+          key: legion-app-ios-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
+      - *restore_media_node
+      - name: Install verified Tauri CLI
+        shell: bash
+        run: bash scripts/ci-tauri.sh
+      - name: Build the simulator app and local media node
+        working-directory: apps/legion-app
+        run: |
+          set -euo pipefail
+          # Overlap cold device discovery with compilation. Defer boot to the smoke test.
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/sim-devices.json" &
+          list_pid=$!
+          # Xcode and the node have distinct target directories.
+          (cd ../.. && cargo build --locked --bin legion) &
+          node_pid=$!
+          trap 'kill "$node_pid" "$list_pid" 2>/dev/null || true' ERR
+          rm -rf src-tauri/gen/apple/build
+          export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
+          # Xcode's build service does not forward arbitrary shell env vars to Run Script phases,
+          # so pass LEGION_BUILD_SEQUENCE via the gitignored gen/apple/.build-env read by "Build Rust Code".
+          trap 'rm -f src-tauri/gen/apple/.build-env' EXIT
+          printf 'LEGION_BUILD_SEQUENCE=%s\n' "$LEGION_BUILD_SEQUENCE" > src-tauri/gen/apple/.build-env
+          cargo tauri ios build --debug --target aarch64-sim --no-sign --ci 2>&1 | tee "$RUNNER_TEMP/ios-sim-build.log"
+          SIM_APP="$(find src-tauri/gen/apple/build -maxdepth 4 -name 'Legion.app' -print | sed -n '1p')"
+          test -d "$SIM_APP"
+          node ../../scripts/make-update-set.mjs check-artifact \
+            --file "$SIM_APP" \
+            --kind app-bundle \
+            --sequence "$LEGION_BUILD_SEQUENCE" \
+            --forbid-preview-key \
+            --build-log "$RUNNER_TEMP/ios-sim-build.log"
+          wait "$node_pid"
+          wait "$list_pid"
+          trap - ERR
+          printf 'SIM_APP=%s/%s\n' "$PWD" "$SIM_APP" >> "$GITHUB_ENV"
       - name: Select ${{ matrix.device }} simulator
         run: |
           set -euo pipefail
-          read -r udid name < <(python3 - "$SIM_KIND" << 'PY'
-          import json, re, subprocess, sys
+          read -r udid name < <(python3 - "$SIM_KIND" "$RUNNER_TEMP/sim-devices.json" << 'PY'
+          import json, re, sys
 
-          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"], text=True))
+          with open(sys.argv[2]) as devices:
+              data = json.load(devices)
           def runtime_key(rt):
               return [int(x) for x in re.findall(r'\d+', rt)]
 
@@ -1209,46 +1254,6 @@ jobs:
           echo "Selected $name ($udid)"
           echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
           echo "SIM_NAME=$name" >> "$GITHUB_ENV"
-      - name: Install Rust and iOS simulator target
-        run: |
-          sh scripts/retry-fetch.sh -- rustup toolchain install
-          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios-sim
-      - *read_registry
-      - id: ios_cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: *app_paths
-          key: legion-app-ios-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
-      - *restore_media_node
-      - name: Install verified Tauri CLI
-        shell: bash
-        run: bash scripts/ci-tauri.sh
-      - name: Build the simulator app and local media node
-        working-directory: apps/legion-app
-        run: |
-          set -euo pipefail
-          # Xcode and the node have distinct target directories.
-          (cd ../.. && cargo build --locked --bin legion) &
-          node_pid=$!
-          trap 'kill "$node_pid" 2>/dev/null || true' ERR
-          rm -rf src-tauri/gen/apple/build
-          export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
-          # Xcode's build service does not forward arbitrary shell env vars to Run Script phases,
-          # so pass LEGION_BUILD_SEQUENCE via the gitignored gen/apple/.build-env read by "Build Rust Code".
-          trap 'rm -f src-tauri/gen/apple/.build-env' EXIT
-          printf 'LEGION_BUILD_SEQUENCE=%s\n' "$LEGION_BUILD_SEQUENCE" > src-tauri/gen/apple/.build-env
-          cargo tauri ios build --debug --target aarch64-sim --no-sign --ci 2>&1 | tee "$RUNNER_TEMP/ios-sim-build.log"
-          SIM_APP="$(find src-tauri/gen/apple/build -maxdepth 4 -name 'Legion.app' -print | sed -n '1p')"
-          test -d "$SIM_APP"
-          node ../../scripts/make-update-set.mjs check-artifact \
-            --file "$SIM_APP" \
-            --kind app-bundle \
-            --sequence "$LEGION_BUILD_SEQUENCE" \
-            --forbid-preview-key \
-            --build-log "$RUNNER_TEMP/ios-sim-build.log"
-          wait "$node_pid"
-          trap - ERR
-          printf 'SIM_APP=%s/%s\n' "$PWD" "$SIM_APP" >> "$GITHUB_ENV"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.device == 'iphone' && steps.ios_cache.outputs.cache-hit != 'true'
         with:

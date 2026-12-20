@@ -53,10 +53,11 @@ for (const [name, active] of targets) {
 
 async function run(selection) {
   const child = spawn('cargo', ['test', '--workspace', '--locked', '--no-fail-fast', ...selection], {
-    stdio: ['inherit', 'pipe', 'inherit'],
+    stdio: ['inherit', 'pipe', 'pipe'],
   });
   // Concurrent harnesses can otherwise splice partial test results into one line.
   createInterface({ input: child.stdout }).on('line', line => console.log(line));
+  createInterface({ input: child.stderr }).on('line', line => console.error(line));
   const status = await new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', resolve);
@@ -67,10 +68,10 @@ async function run(selection) {
   }
 }
 
-// Transfer and pairing exercise five-second sync deadlines. Run each alone
-// before starting the parallel workers, including when a previous suite failed.
+// Sync deadlines and the one-second watchdog check are sensitive to disk load.
+// Run each alone before starting the parallel workers, including when a previous suite failed.
 if (!diskOnly) {
-  for (const name of ['transfer', 'pairing']) {
+  for (const name of ['transfer', 'pairing', 'keep_open']) {
     const index = queue.findIndex(args => args[1] === name);
     if (index < 0) throw new Error(`Missing ${name} suite`);
     await run(queue.splice(index, 1)[0]);

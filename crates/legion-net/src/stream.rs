@@ -6274,48 +6274,7 @@ mod tests {
         );
         assert!(!abort.is_cancelled());
 
-        // 2. A keep_open session serving 30 sequential get frames with abort_on_revoke armed must
-        //    not incur 250 ms stalls per frame.
-        let mut reqs = String::new();
-        for _ in 0..30 {
-            reqs.push_str(
-                &json!({
-                    "protocol": STREAM_PROTOCOL,
-                    "op": "get",
-                    "path": data_file.to_string_lossy(),
-                    "offset": 0,
-                    "length": 1024,
-                    "keep_open": true,
-                })
-                .to_string(),
-            );
-            reqs.push('\n');
-        }
-        let keep_abort = CancellationToken::new();
-        let opts = StreamServeOptions {
-            abort_on_revoke: Some(keep_abort.clone()),
-            ..StreamServeOptions::default()
-        };
-        let mut out = Vec::new();
-        let batch_started = Instant::now();
-        serve_with_options(
-            &host,
-            Some("reader"),
-            Door::Stream,
-            None,
-            opts,
-            io::Cursor::new(reqs.into_bytes()),
-            &mut out,
-        )
-        .unwrap();
-        assert!(
-            batch_started.elapsed() < Duration::from_secs(1),
-            "30 keep_open gets with watchdog took {:?} (expected well under 1s)",
-            batch_started.elapsed()
-        );
-        assert!(!keep_abort.is_cancelled());
-
-        // 3. While armed with an expired check interval, revoking policy must still cancel
+        // 2. While armed with an expired check interval, revoking policy must still cancel
         //    `abort_on_revoke` promptly even when no bytes are flowing.
         let revoke_abort = CancellationToken::new();
         let reusable = RevokeWatchdog::start_reusable(Some(revoke_abort.clone()));
