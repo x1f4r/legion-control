@@ -1590,10 +1590,19 @@ fn set_file_metadata(
     #[cfg(unix)]
     let file = open_sync_file(path, label)?;
     #[cfg(not(unix))]
-    let file = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(map_error)?;
+    let file = {
+        let mut options = OpenOptions::new();
+        // Staging must allow FlushFileBuffers. Live metadata updates need only
+        // FILE_WRITE_ATTRIBUTES, which also works on read-only files.
+        options.write(true);
+        #[cfg(windows)]
+        if !sync {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            options.access_mode(FILE_WRITE_ATTRIBUTES);
+        }
+        options.open(path).map_err(map_error)?
+    };
     #[cfg(unix)]
     if let Some(bits) = mode {
         use std::os::unix::fs::PermissionsExt;

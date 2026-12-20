@@ -951,3 +951,160 @@ fn w6_real_windows_exclusive_handle_defers_and_converges() {
     assert!(pi.store().list_deferrals().unwrap().is_empty());
     assert!(!where_is(&t.join("pi"), b"tower edit v2").is_empty());
 }
+
+#[test]
+fn blocked_windows_preflight_keeps_the_rest_of_the_batch_moving() {
+    for (op, nth, error) in [
+        ("available_space_for", 1, FsErrorKind::PermissionDenied),
+        ("available_space_for", 3, FsErrorKind::Busy),
+        ("needs_local_staging", 1, FsErrorKind::PermissionDenied),
+    ] {
+        let tmp = scratch();
+        let t = tmp.path();
+        let (mut tower, mut pi) = two_members(t);
+        configure_simulated_windows_replace(&mut pi);
+        for name in ["a", "b"] {
+            fs::write(t.join("tower").join(name), name).unwrap();
+        }
+        tower.scan(ts(10)).unwrap();
+        pi.fs().add(op, When::Before, nth, move || Act::Err(error));
+        let peer = EnginePeer::new(&tower, "pi");
+        let report = pi.pull_from_peer(&peer, ts(20)).unwrap();
+        assert!(pi.fs().all_fired());
+        assert_eq!(report.held_back + report.deferred, 1, "{report:?}");
+        assert_ne!(t.join("pi/a").exists(), t.join("pi/b").exists());
+        assert!(pi.store().list_staged_tmps().unwrap().is_empty());
+        pi.fs().clear();
+        pi.pull_from_peer(&peer, ts(30)).unwrap();
+        for name in ["a", "b"] {
+            assert_eq!(fs::read(t.join("pi").join(name)).unwrap(), name.as_bytes());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn blocked_rename_target_does_not_stop_a_pull_or_follow_a_symlink() {
+    let tmp = scratch();
+    let t = tmp.path();
+    let (mut tower, mut pi) = two_members(t);
+    fs::create_dir(t.join("tower/d")).unwrap();
+    fs::rename(t.join("tower/doc.txt"), t.join("tower/d/new")).unwrap();
+    fs::write(t.join("tower/ok"), b"ok").unwrap();
+    fs::create_dir(t.join("outside")).unwrap();
+    std::os::unix::fs::symlink(t.join("outside"), t.join("pi/d")).unwrap();
+    tower.scan(ts(10)).unwrap();
+    tower.flush_settled_deletions(ts(100)).unwrap();
+    let peer = EnginePeer::new(&tower, "pi");
+    let report = pi.pull_from_peer(&peer, ts(110)).unwrap();
+    assert!(report.held_back > 0, "{report:?}");
+    assert_eq!(fs::read(t.join("pi/ok")).unwrap(), b"ok");
+    assert!(!t.join("outside/new").exists());
+    assert!(t.join("pi/d").is_symlink());
+    fs::remove_file(t.join("pi/d")).unwrap();
+    pi.pull_from_peer(&peer, ts(120)).unwrap();
+    assert_eq!(fs::read(t.join("pi/d/new")).unwrap(), b"v1 original");
+    assert!(!t.join("pi/doc.txt").exists());
+}
+
+#[test]
+fn blocked_directory_inspection_retries_delete_and_file_replacement() {
+    for replace in [false, true] {
+        let tmp = scratch();
+        let t = tmp.path();
+        let (mut tower, mut pi) = two_members(t);
+        fs::create_dir(t.join("tower/d")).unwrap();
+        tower.scan(ts(10)).unwrap();
+        pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(20))
+            .unwrap();
+        fs::remove_dir(t.join("tower/d")).unwrap();
+        if replace {
+            fs::write(t.join("tower/d"), b"new file").unwrap();
+        }
+        fs::write(t.join("tower/ok"), b"ok").unwrap();
+        tower.scan(ts(30)).unwrap();
+        tower.flush_settled_deletions(ts(100)).unwrap();
+        pi.fs().clear();
+        pi.fs_mut().capabilities_override = Some(FsCapabilities::unix());
+        pi.fs().add("list_dir_live", When::Before, 1, || {
+            Act::Err(FsErrorKind::PermissionDenied)
+        });
+        let peer = EnginePeer::new(&tower, "pi");
+        let report = pi.pull_from_peer(&peer, ts(110)).unwrap();
+        assert!(pi.fs().all_fired());
+        assert!(report.held_back > 0, "{report:?}");
+        assert!(t.join("pi/d").is_dir());
+        assert_eq!(fs::read(t.join("pi/ok")).unwrap(), b"ok");
+        assert!(pi.store().list_staged_tmps().unwrap().is_empty());
+        assert!(pi.fs().list_tmp().unwrap().is_empty());
+        pi.fs().clear();
+        pi.pull_from_peer(&peer, ts(120)).unwrap();
+        if replace {
+            assert_eq!(fs::read(t.join("pi/d")).unwrap(), b"new file");
+        } else {
+            assert!(!t.join("pi/d").exists());
+        }
+    }
+}
+
+#[test]
+fn blocked_metadata_check_keeps_the_old_record_until_retry() {
+    let tmp = scratch();
+    let t = tmp.path();
+    let (mut tower, mut pi) = two_members(t);
+    let old = pi.store().get_record("doc.txt").unwrap().unwrap().mtime;
+    // Two edits return to the original bytes with a newer version vector.
+    fs::write(t.join("tower/doc.txt"), b"intermediate").unwrap();
+    tower.scan(ts(5)).unwrap();
+    fs::write(t.join("tower/doc.txt"), b"v1 original").unwrap();
+    let new = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_770_000_000);
+    fs::File::options()
+        .write(true)
+        .open(t.join("tower/doc.txt"))
+        .unwrap()
+        .set_modified(new)
+        .unwrap();
+    tower.scan(ts(10)).unwrap();
+    let target = tower.store().get_record("doc.txt").unwrap().unwrap().mtime;
+    assert_ne!(old, target);
+    pi.fs().clear();
+    pi.fs_mut().capabilities_override = Some(FsCapabilities::unix());
+    pi.fs().add("stat_live", When::Before, 1, || {
+        Act::Err(FsErrorKind::PermissionDenied)
+    });
+    let peer = EnginePeer::new(&tower, "pi");
+    let report = pi.pull_from_peer(&peer, ts(20)).unwrap();
+    assert!(pi.fs().all_fired());
+    assert!(report.held_back > 0, "{report:?}");
+    assert_eq!(
+        pi.store().get_record("doc.txt").unwrap().unwrap().mtime,
+        old
+    );
+    pi.fs().clear();
+    pi.pull_from_peer(&peer, ts(30)).unwrap();
+    assert_eq!(
+        pi.store().get_record("doc.txt").unwrap().unwrap().mtime,
+        target
+    );
+}
+
+#[test]
+fn blocked_rename_source_falls_back_to_individual_records() {
+    let tmp = scratch();
+    let t = tmp.path();
+    let (mut tower, mut pi) = two_members(t);
+    fs::rename(t.join("tower/doc.txt"), t.join("tower/new")).unwrap();
+    tower.scan(ts(10)).unwrap();
+    tower.flush_settled_deletions(ts(100)).unwrap();
+    pi.fs().clear();
+    pi.fs_mut().capabilities_override = Some(FsCapabilities::unix());
+    pi.fs().add("hash_live", When::Before, 1, || {
+        Act::Err(FsErrorKind::PermissionDenied)
+    });
+    let peer = EnginePeer::new(&tower, "pi");
+    let report = pi.pull_from_peer(&peer, ts(110)).unwrap();
+    assert!(pi.fs().all_fired());
+    assert_eq!(report.local_renames, 0);
+    assert_eq!(fs::read(t.join("pi/new")).unwrap(), b"v1 original");
+    assert!(pi.store().load_pending_op().unwrap().is_none());
+}
