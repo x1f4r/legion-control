@@ -2719,7 +2719,8 @@ export function FolderBrowser({
   const savedMode = readFolderViewMode(safeStorage(), machine, resolvedPath);
   const effectiveMode = viewModeOverride || savedMode || (shouldDefaultToGrid(rawEntries) ? 'grid' : 'list');
 
-  useEffect(() => {
+  // The folder and its dock must show the same mode on the first frame after loading.
+  useLayoutEffect(() => {
     if (onViewModeResolved) onViewModeResolved(effectiveMode, resolvedPath);
   }, [effectiveMode, resolvedPath]);
 
