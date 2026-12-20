@@ -50,7 +50,11 @@ test('every action is pinned to the full commit of the release named beside it',
 test('every job has a time limit, and every checkout leaves no credentials behind', () => {
   assert.ok(all.size >= 6, [...all.keys()].join(', '));
   for (const [id, lines] of all) {
-    assert.ok(lines.some(line => /^ {4}timeout-minutes: \d+$/.test(line)), `${id} has no timeout-minutes`);
+    if (id === 'rust') {
+      assert.ok(lines.includes("    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 30 }}"), 'allow time for a cold Windows build and cache upload');
+    } else {
+      assert.ok(lines.some(line => /^ {4}timeout-minutes: \d+$/.test(line)), `${id} has no timeout-minutes`);
+    }
     lines.forEach((line, at) => {
       if (/uses: actions\/checkout@/.test(line)) assert.match(lines.slice(at + 1, at + 3).join('\n'), /persist-credentials: false/, `${id} keeps the checkout's token`);
     });
