@@ -32,13 +32,15 @@ if [[ $RUNNER_OS == macOS ]]; then
 else
   echo "$digest  $archive" | sha256sum -c -
 fi
-case "$archive" in
-  *.tgz) tar -xzf "$archive" "$exe" ;;
-  *.zip) unzip -q "$archive" "$exe" ;;
-esac
 bin="${CARGO_HOME:-$HOME/.cargo}/bin"
 mkdir -p "$bin"
-install -m 755 "$exe" "$bin/$exe"
+if [[ $RUNNER_OS == Windows ]]; then
+  # Git Bash lacks unzip and its GNU tar cannot read ZIP. Use Windows' bsdtar.
+  "${SYSTEMROOT:-${SystemRoot:?}}/System32/tar.exe" -xf "$archive" -C "$bin" "$exe"
+else
+  tar -xf "$archive" "$exe"
+  install -m 755 "$exe" "$bin/$exe"
+fi
 if [[ $RUNNER_OS == Linux ]]; then
   # The upstream binary requires glibc 2.34. The container provides 2.35.
   install -Dm755 "$exe" "$HOME/.cache/legion-app-u22/tauri-cli/bin/$exe"
