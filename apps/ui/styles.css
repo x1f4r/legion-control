@@ -23,6 +23,8 @@
   --accent: #b6f24a;
   --accent-ink: #11160a;
   --warn: #f2b84a;
+  /* Amber for text, which needs 4.5:1; the light theme darkens it. */
+  --warn-ink: #f2b84a;
   --bad: #ff6b5e;
   /* Accent swatch colours in dark theme (paired below for light theme). */
   --sw-green: #b6f24a;
@@ -96,6 +98,7 @@
   --accent: #3b7a00;
   --accent-ink: #ffffff;
   --warn: #a86a00;
+  --warn-ink: #8f5a00;
   --bad: #c8281b;
   --sw-green: #3b7a00;
   --sw-blue: #0b66a8;
@@ -151,6 +154,7 @@
     --accent: #3b7a00;
     --accent-ink: #ffffff;
     --warn: #a86a00;
+    --warn-ink: #8f5a00;
     --bad: #c8281b;
     --sw-green: #3b7a00;
     --sw-blue: #0b66a8;
@@ -1511,6 +1515,24 @@ button.row:active {
   color: var(--dim);
   font-weight: 450;
   font-size: var(--text-sub);
+}
+
+/* A program's name gives way before its "× 12", which always stays readable. */
+.row .title.proc-title {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.proc-title .proc-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proc-title .proc-count {
+  flex: none;
 }
 
 .wake-elapsed {
@@ -4582,5 +4604,541 @@ button.row:active {
   .btn.icon::before,
   .update-note-dismiss::before {
     transform: translate(-50%, -50%) !important;
+  }
+}
+
+/* ── Machine Overview ───────────────────────────────────────────────────────────────────────── */
+
+/* Two columns once the Overview is 680 px wide: Now on the left, programs, jobs and About on the
+   right. The query container wraps the content only, so a sheet (position: fixed) is outside it. */
+.ov-wrap {
+  container: overview / inline-size;
+}
+
+.ov-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+
+.ov-col {
+  min-width: 0;
+}
+
+/* In one column the side column's first label follows the rows, so it keeps a section's spacing. */
+.ov-col-now:not(:empty) + .ov-col-side > .label:first-child {
+  margin-top: 22px;
+}
+
+.ov-status {
+  margin: 8px 2px 0;
+  color: var(--dim);
+  font-size: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+}
+
+/* A part with its numbers: label and value on one line, then a trace (activity) or a bar (how
+   full). Values are mono, so digits hold still in their slot. */
+.ov-rows .gauge {
+  padding: 12px 14px;
+}
+
+.ov-line + .ov-line {
+  margin-top: 12px;
+}
+
+.ov-line {
+  border-radius: 8px;
+}
+
+.ov-line header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.ov-line header:last-child {
+  margin-bottom: 0;
+}
+
+.ov-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-value {
+  flex: none;
+  color: var(--dim);
+  font: var(--text-sub) var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ov-line.warn .ov-value {
+  color: var(--warn-ink);
+}
+
+.ov-tech {
+  margin: 6px 0 0;
+  color: var(--faint);
+  font: var(--text-small)/1.35 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.ov-line.pulse {
+  animation: ov-pulse 300ms ease-out;
+}
+
+@keyframes ov-pulse {
+  from {
+    background-color: color-mix(in srgb, var(--warn) 22%, transparent);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--warn) 22%, transparent);
+  }
+
+  to {
+    background-color: transparent;
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+
+/* Bars slide to a new value, never on first paint (the class arrives a frame later). */
+.meter.ease i {
+  transition: width 400ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Two minutes of activity, 28 px tall, newest at the right edge. Only the dot moves. */
+.trace {
+  position: relative;
+  display: block;
+  height: 28px;
+  padding-right: 3px;
+  color: var(--text);
+}
+
+.trace svg {
+  display: block;
+  width: 100%;
+  height: 28px;
+  overflow: visible;
+}
+
+.trace-line {
+  fill: none;
+  stroke: currentColor;
+  stroke-opacity: 0.7;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.trace-area {
+  fill: currentColor;
+  fill-opacity: 0.08;
+  stroke: none;
+}
+
+.trace-base {
+  stroke: currentColor;
+  stroke-opacity: 0.2;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.trace-dot {
+  position: absolute;
+  top: 0;
+  right: 0.5px;
+  width: 5px;
+  height: 5px;
+  margin-top: -2.5px;
+  border-radius: 50%;
+  background: currentColor;
+  transform: translateY(var(--y, 26px));
+}
+
+.trace-dot.ease {
+  transition: transform 400ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.trace.warn {
+  color: var(--warn);
+}
+
+/* "2 more disks": a row inside the Storage block that opens every disk. */
+.ov-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: calc(100% + 28px);
+  min-height: var(--tap);
+  margin: 4px -14px -12px;
+  padding: 0 14px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: none;
+  color: var(--dim);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 120ms ease;
+}
+
+.ov-line + .ov-more {
+  margin-top: 12px;
+}
+
+.ov-more:active {
+  background-color: var(--raised);
+  transition-duration: 0ms;
+}
+
+/* The row sits flush inside a clipped list, so its ring goes inside. */
+.ov-more:focus-visible {
+  outline-offset: -2px;
+}
+
+/* What the machine cannot say, named once under the rows. */
+.ov-unreported {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--tap);
+  margin: 0;
+  padding: 0 2px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  color: var(--dim);
+  font: 400 13px/1.3 var(--sans);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+
+.ov-unreported > span:first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.ov-unreported:active {
+  transform: scale(0.97);
+  background-color: var(--raised);
+  transition-duration: 0ms;
+}
+
+.ov-unreported-item .sub.mono {
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: var(--text-small);
+  color: var(--faint);
+}
+
+/* The attention strip: there only while a row is amber; it points at that row. */
+.ov-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: var(--tap);
+  margin: 8px 0 12px;
+  padding: 0 14px;
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--line));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warn) 9%, var(--surface));
+  color: var(--warn-ink);
+  font: inherit;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 160ms ease, transform 160ms ease, background-color 120ms ease;
+}
+
+.ov-strip.shown {
+  opacity: 1;
+  transform: none;
+}
+
+.ov-strip.shown:active {
+  transform: scale(0.97);
+  background-color: color-mix(in srgb, var(--warn) 16%, var(--surface));
+  transition-duration: 0ms;
+}
+
+.ov-strip-mark {
+  flex: none;
+  width: 20px;
+  height: 20px;
+}
+
+.ov-strip-mark svg {
+  display: block;
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.ov-strip-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-strip .chev,
+.ov-pending .chev,
+.ov-unreported .chev {
+  flex: none;
+  color: var(--faint);
+  font: 18px var(--mono);
+}
+
+.ov-strip .chev {
+  color: inherit;
+  opacity: 0.7;
+}
+
+/* A sleep, restart or shutdown on its way; opens the Power tab. */
+.ov-pending {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: var(--tap);
+  margin: 8px 0 12px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 550;
+  text-decoration: none;
+  touch-action: manipulation;
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+
+.ov-pending:active {
+  transform: scale(0.97);
+  background-color: var(--raised);
+  transition-duration: 0ms;
+}
+
+/* Programs: on a phone a name and its largest figure; in two columns a table with sortable
+   figure columns, 72 px each, right-aligned. */
+.ov-programs .chev {
+  flex: none;
+  width: 12px;
+  text-align: center;
+}
+
+.ov-thead,
+.ov-cell {
+  display: none;
+}
+
+.ov-prog.leaving {
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+.ov-all-row .title {
+  font-weight: 500;
+}
+
+/* The All programs sheet: full height on a phone, its list scrolls under a fixed sort control. */
+.sheet.tall {
+  display: flex;
+  flex-direction: column;
+  height: calc(100% - var(--safe-top) - 24px);
+  max-height: none;
+  overflow: hidden;
+}
+
+.sheet.tall > .list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.ov-sort {
+  margin: 6px 0 12px;
+}
+
+@container shell (min-width: 820px) {
+  .sheet.tall {
+    height: min(720px, 86%);
+  }
+}
+
+@container overview (min-width: 680px) {
+  .ov-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 24px;
+  }
+
+  .ov-col-now:not(:empty) + .ov-col-side > .label:first-child {
+    margin-top: 8px;
+  }
+
+  /* In the split view the label row above already says "Using it now". */
+  .split-body .ov-grid.has-programs .ov-using-label {
+    display: none;
+  }
+
+  /* With no "Now" label above it, a strip or pending line starts level with the other column. */
+  .split-body .ov-col-now > .ov-strip:first-child,
+  .split-body .ov-col-now > .ov-pending:first-child {
+    margin-top: 0;
+  }
+
+  .split-body .ov-grid.has-programs .ov-using-label + .list {
+    margin-top: 0;
+  }
+
+  /* The table: no chevrons (the whole row opens the sheet), tighter gaps, so names keep room. */
+  .ov-thead {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 34px;
+    padding: 0 var(--row-px);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .ov-thead-name {
+    flex: 1;
+  }
+
+  .ov-thead .chev,
+  .ov-programs .ov-prog .chev {
+    display: none;
+  }
+
+  .ov-programs .ov-prog {
+    gap: 8px;
+  }
+
+  .ov-th {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    width: 68px;
+    padding: 6px 0;
+    border: 0;
+    background: none;
+    color: var(--dim);
+    font: 500 12px/16px var(--sans);
+    white-space: nowrap;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: transform 120ms ease, color 120ms ease;
+  }
+
+  .ov-th[aria-pressed="true"] {
+    color: var(--text);
+  }
+
+  .ov-th:active {
+    transform: scale(0.97);
+    color: var(--text);
+    transition-duration: 0ms;
+  }
+
+  .ov-th:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+
+  .ov-prog .ov-cell {
+    display: block;
+    flex: none;
+    width: 68px;
+    color: var(--dim);
+    font: var(--text-sub) var(--mono);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  /* "Graphics mem" needs a little more than the figure columns. */
+  .ov-th[data-col="gpu_memory"],
+  .ov-prog .ov-cell[data-col="gpu_memory"] {
+    width: 84px;
+  }
+
+  .ov-prog .ov-prog-sub {
+    display: none;
+  }
+}
+
+/* The split view's label row: "Now" and its fact over the left column, "Using it now" over the
+   right one, on the same grid as the Overview below it. */
+.ov-split-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  container: ovlabel / inline-size;
+}
+
+.ov-split-inner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: baseline;
+}
+
+.ov-split-now {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.ov-split-using {
+  display: none;
+}
+
+@container ovlabel (min-width: 680px) {
+  .ov-split-label.has-programs .ov-split-inner {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 24px;
+  }
+
+  .ov-split-label.has-programs .ov-split-using {
+    display: block;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ov-strip,
+  .ov-strip.shown:active,
+  .ov-unreported:active,
+  .ov-pending:active,
+  .ov-th:active {
+    transform: none !important;
+  }
+
+  .ov-line.pulse {
+    animation: none !important;
+  }
+
+  .ov-strip,
+  .trace-dot,
+  .meter.ease i {
+    transition: none !important;
   }
 }

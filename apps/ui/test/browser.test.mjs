@@ -27,6 +27,7 @@ import './files-browser.mjs';
 import './live-refresh-browser.mjs';
 import './long-names-browser.mjs';
 import './machine-browser.mjs';
+import './machine-overview-browser.mjs';
 import './player-background-browser.mjs';
 import './player-browser.mjs';
 import './player-pip-browser.mjs';
@@ -276,7 +277,7 @@ browserTest(
     // Back to Machines and open tower.
     await page.locator('header.top button[aria-label="Back"]').click();
     await page.locator('a.machine', { hasText: 'tower' }).click();
-    await page.getByText('Health').waitFor();
+    await page.locator('.ov-rows').waitFor();
     assert.equal(
       await page.locator('.older-note').count(),
       0,
@@ -714,7 +715,7 @@ browserTest(
 
       if (SHOTS_DIR) {
         await p.goto(`${server.url}/?mock#/machines/tower`, { waitUntil: 'domcontentloaded' });
-        await p.getByText('Health').waitFor();
+        await p.locator('.ov-rows').waitFor();
         await setTheme(p, 'dark');
         await maybeShot(p, `mock-${label}-dark-overview`);
         await setTheme(p, 'light');
