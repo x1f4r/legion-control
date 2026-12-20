@@ -79,13 +79,17 @@ const FAV_PUSH_MIN_INTERVAL: Duration = Duration::from_millis(500);
 /// Maximum time to wait for `<state_dir>/sync/favorites.lock`.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Shorter lock wait used by node-side path-change maintenance (`fs.move`, `fs.remove`, stream
+/// `rename`, identity following) so a busy favourites lock never stalls a completed file operation.
+const PATH_CHANGE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Registers `fav.list`, `fav.add`, `fav.set`, `fav.remove` and `favorites.toml`.
 pub fn register(registry: &mut Registry) {
     registry.add_document::<FavoritesFile>();
     registry.add_fn(
         "fav.list",
         Effect::Read,
-        "List fleet-wide starred and pinned files and folders from `favorites.toml`. Filter by `machine` or `pinned`. Returns `{id, machine, path, kind, category?, label?, pinned, added_at, added_by}` and, cheaply, `exists` for entries on this node. Omits entries outside the caller's `paths`.",
+        "List fleet-wide starred and pinned files and folders from `favorites.toml`. Filter by `machine` or `pinned`. Returns `{id, machine, path, kind, category?, label?, pinned, added_at, added_by}` and, cheaply, `exists` and `gone?` (`bin`, `volume`, or `missing`) for entries on this node. Omits entries outside the caller's `paths`.",
         list,
     );
     registry.add_fn(
@@ -828,6 +832,11 @@ where
     let backup = write_backup_if_present(paths, bytes_before.as_deref())?;
     write_favorites_atomically(&target, &canonical_toml)?;
 
+    let removed_ids: Vec<String> = merged.removed.keys().cloned().collect();
+    if !removed_ids.is_empty() {
+        crate::fav_identity::remove_entries_blocking(paths, &removed_ids);
+    }
+
     Ok(FavoritesMergeOutcome {
         bytes_before,
         canonical_toml,
@@ -842,6 +851,13 @@ fn favorites_lock_path(paths: &Paths) -> PathBuf {
 }
 
 fn acquire_favorites_lock(lock_path: &Path) -> Result<FileLock, ErrorBody> {
+    acquire_favorites_lock_timeout(lock_path, LOCK_TIMEOUT)
+}
+
+fn acquire_favorites_lock_timeout(
+    lock_path: &Path,
+    timeout: Duration,
+) -> Result<FileLock, ErrorBody> {
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
             ErrorBody::new(
@@ -850,8 +866,7 @@ fn acquire_favorites_lock(lock_path: &Path) -> Result<FileLock, ErrorBody> {
             )
         })?;
     }
-    FileLock::acquire_timeout(lock_path, LockMode::Exclusive, LOCK_TIMEOUT).map_err(|err| match err
-    {
+    FileLock::acquire_timeout(lock_path, LockMode::Exclusive, timeout).map_err(|err| match err {
         OsError::TimedOut { .. } => ErrorBody::new(
             ErrorCode::Busy,
             "Another call has been updating favorites.toml for too long.",
@@ -862,6 +877,550 @@ fn acquire_favorites_lock(lock_path: &Path) -> Result<FileLock, ErrorBody> {
             format!("{} cannot be locked: {other}.", lock_path.display()),
         ),
     })
+}
+
+/// A filesystem path mutation performed on this node that may require rewriting or tombstoning
+/// local favourites.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathChange {
+    /// An entry (file, symbolic link, or directory) moved or renamed from `from` to `to`.
+    Moved {
+        /// Previous absolute or `~`-prefixed path on this node.
+        from: String,
+        /// New absolute or `~`-prefixed path on this node.
+        to: String,
+        /// Whether the moved entry is a directory (also rewrites nested favourites under `from`).
+        is_dir: bool,
+    },
+    /// An entry (file, symbolic link, or directory) was permanently removed.
+    Removed {
+        /// Removed absolute or `~`-prefixed path on this node.
+        path: String,
+        /// Whether the removed entry was a directory (also removes nested favourites under `path`).
+        is_dir: bool,
+    },
+}
+
+/// Outcome summary returned by [`apply_path_change_blocking`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathChangeReport {
+    /// Number of live favourites rewritten to a new path (or merged onto an existing target).
+    pub moved: usize,
+    /// Number of live favourites removed (tombstoned).
+    pub removed: usize,
+    /// Pairs of `(old_id, new_id)` for rewritten entries.
+    pub rewritten_ids: Vec<(String, String)>,
+    /// Favourite ids that were removed (tombstoned).
+    pub removed_ids: Vec<String>,
+}
+
+impl PathChangeReport {
+    /// Total number of favourites modified (`moved + removed`).
+    pub fn total_changed(&self) -> usize {
+        self.moved + self.removed
+    }
+}
+
+fn advance_stamp_past_record(
+    mut stamp_ts: Timestamp,
+    rec: &FavoriteRecord,
+    floor: Timestamp,
+) -> Timestamp {
+    stamp_ts = effective_stamp(stamp_ts, Some(&rec.added_at), floor);
+    stamp_ts = effective_stamp(stamp_ts, Some(&rec.updated_at), floor);
+    stamp_ts = effective_stamp(stamp_ts, Some(&rec.label_updated_at), floor);
+    effective_stamp(stamp_ts, Some(&rec.pinned_updated_at), floor)
+}
+
+/// Rewrites one live favourite `old_id` to `(new_machine, new_path)` in `file` using the CRDT
+/// incarnation rules shared by machine-rename migration and path-change rewrites.
+///
+/// - When `old_id == new_id` (for example a case-only rename on Windows where normalized ids
+///   match), updates the record in place with a fresh incarnation stamp without adding a tombstone.
+/// - When `new_id` already holds a live record (move with overwrite), tombstones `old_id` and
+///   merges into the existing `new_id` record: `pinned` is true if either was pinned, and the
+///   existing label is kept unless empty.
+/// - Otherwise tombstones `old_id` and writes a new live incarnation at `new_id`, carrying over
+///   `kind`, `label`, `pinned`, and `added_by`, with stamps strictly newer than the old record and
+///   any previous tombstone at `new_id`.
+///
+/// Returns `Some((new_id, updated_record))` when `old_id` was live in `file`.
+pub fn rewrite_favorite_incarnation(
+    file: &mut FavoritesFile,
+    old_id: &str,
+    new_machine: &str,
+    new_path: String,
+    writer_node: &str,
+    now: Timestamp,
+    floor: Timestamp,
+) -> Option<(String, FavoriteRecord)> {
+    let old_rec = file.entries.remove(old_id)?;
+    let new_id = favorite_id(new_machine, &new_path);
+
+    let prev_tomb = file.removed.remove(&new_id);
+    let mut stamp_ts = advance_stamp_past_record(now, &old_rec, floor);
+    if let Some(ref tomb) = prev_tomb {
+        stamp_ts = effective_stamp(stamp_ts, Some(&tomb.removed_at), floor);
+    }
+
+    if old_id == new_id {
+        let stamp = format_timestamp(stamp_ts);
+        let updated = FavoriteRecord {
+            machine: new_machine.to_owned(),
+            path: new_path,
+            kind: old_rec.kind,
+            label: old_rec.label,
+            pinned: old_rec.pinned,
+            added_at: stamp.clone(),
+            added_by: old_rec.added_by,
+            updated_at: stamp.clone(),
+            updated_on: writer_node.to_owned(),
+            label_updated_at: stamp.clone(),
+            label_updated_on: writer_node.to_owned(),
+            pinned_updated_at: stamp,
+            pinned_updated_on: writer_node.to_owned(),
+        };
+        file.entries.insert(new_id.clone(), updated.clone());
+        return Some((new_id, updated));
+    }
+
+    if let Some(existing) = file.entries.get_mut(&new_id) {
+        stamp_ts = advance_stamp_past_record(stamp_ts, existing, floor);
+        let stamp = format_timestamp(stamp_ts);
+
+        file.removed.insert(
+            old_id.to_owned(),
+            FavoriteTombstone {
+                removed_at: stamp.clone(),
+                removed_on: writer_node.to_owned(),
+            },
+        );
+
+        let path_changed = existing.path != new_path;
+        existing.path = new_path;
+        if path_changed {
+            // Advance the incarnation stamp so case-only path changes at an existing Windows id
+            // also win deterministically across merges.
+            existing.added_at = stamp.clone();
+            existing.label_updated_at = stamp.clone();
+            existing.label_updated_on = writer_node.to_owned();
+            existing.pinned_updated_at = stamp.clone();
+            existing.pinned_updated_on = writer_node.to_owned();
+        }
+        let merged_pinned = existing.pinned || old_rec.pinned;
+        if merged_pinned != existing.pinned {
+            existing.pinned = merged_pinned;
+            existing.pinned_updated_at = stamp.clone();
+            existing.pinned_updated_on = writer_node.to_owned();
+        }
+        let has_existing_label = existing
+            .label
+            .as_deref()
+            .is_some_and(|label| !label.trim().is_empty());
+        if !has_existing_label
+            && let Some(old_label) = old_rec.label
+            && !old_label.trim().is_empty()
+        {
+            existing.label = Some(old_label);
+            existing.label_updated_at = stamp.clone();
+            existing.label_updated_on = writer_node.to_owned();
+        }
+        existing.updated_at = stamp;
+        existing.updated_on = writer_node.to_owned();
+        return Some((new_id, existing.clone()));
+    }
+
+    let stamp = format_timestamp(stamp_ts);
+    file.removed.insert(
+        old_id.to_owned(),
+        FavoriteTombstone {
+            removed_at: stamp.clone(),
+            removed_on: writer_node.to_owned(),
+        },
+    );
+    // Preserve original `added_at` so renamed pinned items keep their position in the strip.
+    // Only re-stamp `added_at` when a tombstone at `new_id` is newer than or equal to the
+    // original `added_at` (otherwise the tombstone would beat the live record on merge).
+    let needs_fresh_added_at = prev_tomb.as_ref().is_some_and(|tomb| {
+        let old_nanos = old_rec
+            .added_at
+            .parse::<Timestamp>()
+            .map(|t| t.as_nanosecond())
+            .unwrap_or(i128::MIN);
+        let tomb_nanos = tomb
+            .removed_at
+            .parse::<Timestamp>()
+            .map(|t| t.as_nanosecond())
+            .unwrap_or(i128::MAX);
+        tomb_nanos >= old_nanos
+    });
+    let added_at = if needs_fresh_added_at {
+        stamp.clone()
+    } else {
+        old_rec.added_at
+    };
+    let migrated = FavoriteRecord {
+        machine: new_machine.to_owned(),
+        path: new_path,
+        kind: old_rec.kind,
+        label: old_rec.label,
+        pinned: old_rec.pinned,
+        added_at,
+        added_by: old_rec.added_by,
+        updated_at: stamp.clone(),
+        updated_on: writer_node.to_owned(),
+        label_updated_at: stamp.clone(),
+        label_updated_on: writer_node.to_owned(),
+        pinned_updated_at: stamp,
+        pinned_updated_on: writer_node.to_owned(),
+    };
+    file.entries.insert(new_id.clone(), migrated.clone());
+    Some((new_id, migrated))
+}
+
+#[cfg(test)]
+thread_local! {
+    #[allow(clippy::type_complexity)]
+    static PATH_CHANGE_BEFORE_WRITE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_path_change_before_write_hook(lock_path: &Path) {
+    PATH_CHANGE_BEFORE_WRITE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(lock_path);
+        }
+    });
+}
+
+/// Rewrites or tombstones local favourites on `node` affected by `change`, under
+/// `<state_dir>/sync/favorites.lock`, writing `favorites.toml` atomically when anything changed.
+///
+/// Only entries whose `machine == node` are considered. Callers that want fleet propagation should
+/// call [`push_favorites_to_fleet`] when [`PathChangeReport::total_changed`] is non-zero.
+pub fn apply_path_change_blocking(
+    paths: &Paths,
+    node: &str,
+    change: PathChange,
+) -> Result<PathChangeReport, ErrorBody> {
+    apply_path_change_with_aliases_blocking(paths, node, change, None)
+}
+
+/// Like [`apply_path_change_blocking`], also considering an optional caller-supplied raw path
+/// alias (for example a path through a symlinked parent folder or a Windows 8.3 short path before
+/// canonicalisation) so favourites stored in either form are rewritten cleanly.
+pub fn apply_path_change_with_aliases_blocking(
+    paths: &Paths,
+    node: &str,
+    change: PathChange,
+    raw_alias: Option<PathChange>,
+) -> Result<PathChangeReport, ErrorBody> {
+    apply_path_change_blocking_with_timeout(
+        paths,
+        node,
+        change,
+        raw_alias,
+        PATH_CHANGE_LOCK_TIMEOUT,
+    )
+}
+
+fn is_lexically_clean_favorite_path(path: &str) -> bool {
+    if validate_path_for_os(path, None).is_err() {
+        return false;
+    }
+    if path == "~" {
+        return true;
+    }
+    let rest = if let Some(r) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        r
+    } else if is_windows_unc_path(path) {
+        &path[2..]
+    } else if is_windows_drive_path(path) {
+        path[2..].strip_prefix(['/', '\\']).unwrap_or(&path[2..])
+    } else if let Some(r) = path.strip_prefix('/') {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if rest.ends_with(['/', '\\']) {
+        return false;
+    }
+    rest.split(['/', '\\'])
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn apply_path_change_blocking_with_timeout(
+    paths: &Paths,
+    node: &str,
+    change: PathChange,
+    raw_alias: Option<PathChange>,
+    lock_timeout: Duration,
+) -> Result<PathChangeReport, ErrorBody> {
+    let target = paths.config_file(FavoritesFile::FILE);
+    let Some(preview_bytes) = read_optional_bytes(&target)? else {
+        return Ok(PathChangeReport::default());
+    };
+    let home = paths.home().and_then(|p| p.to_str());
+
+    // Pre-compute canonical target paths and per-entry canonical paths outside `favorites.lock`
+    // using the sidecar's recorded `canonical_path` as a candidate filter, so holding the lock
+    // never performs disk I/O on other favourites' filesystems (such as a hung network mount).
+    let (fold_case, is_dir_target, canon_from, canon_to) = match &change {
+        PathChange::Moved { from, to, is_dir } => (
+            volume_case_insensitive(from, home),
+            *is_dir,
+            canonicalize_existing_ancestor(&expand_tilde_with_home(from, home))
+                .unwrap_or_else(|| expand_tilde_with_home(from, home)),
+            canonicalize_existing_ancestor(&expand_tilde_with_home(to, home))
+                .unwrap_or_else(|| expand_tilde_with_home(to, home)),
+        ),
+        PathChange::Removed { path, is_dir } => (
+            volume_case_insensitive(path, home),
+            *is_dir,
+            canonicalize_existing_ancestor(&expand_tilde_with_home(path, home))
+                .unwrap_or_else(|| expand_tilde_with_home(path, home)),
+            String::new(),
+        ),
+    };
+    let sidecar = crate::fav_identity::load_sidecar(paths);
+    let mut cached_canon: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Ok(preview_file) = parse_favorites_bytes_lenient(&target, &preview_bytes) {
+        // The 50 ms pre-lock bound is checked between uncached entries (so a single hung hard
+        // mount on an uncached favourite can still block this call outside `favorites.lock`, and
+        // any uncached alias stars past the deadline are left for the background follower).
+        let pre_deadline = std::time::Instant::now() + Duration::from_millis(50);
+        for (id, rec) in &preview_file.entries {
+            if rec.machine != node {
+                continue;
+            }
+            if let Some(cached_cp) = sidecar
+                .entries
+                .get(id)
+                .and_then(|entry| entry.canonical_path.as_deref())
+            {
+                // Normalize the cached path the same way as `from` (strip `\\?\`, case-fold on
+                // case-insensitive volumes) and treat a cache hit as a candidate only: re-resolve
+                // the stored path before the lock so a retargeted symlink cannot match a stale
+                // cache entry. Entries that do not match `from` never touch the filesystem.
+                let cp_clean = strip_windows_verbatim_prefix_str(cached_cp);
+                if !path_matches_target_with_case(
+                    cp_clean.as_ref(),
+                    &canon_from,
+                    is_dir_target,
+                    home,
+                    fold_case,
+                ) {
+                    continue;
+                }
+                let expanded = expand_tilde_with_home(&rec.path, home);
+                if let Some(fresh) = canonicalize_existing_ancestor(&expanded)
+                    && normalize_path_for_match(&fresh, fold_case)
+                        == normalize_path_for_match(cp_clean.as_ref(), fold_case)
+                {
+                    cached_canon.insert(id.clone(), fresh);
+                }
+                continue;
+            }
+            if sidecar
+                .entries
+                .get(id)
+                .is_some_and(|s| s.gone.as_deref() == Some("volume"))
+            {
+                continue;
+            }
+            if std::time::Instant::now() >= pre_deadline {
+                break;
+            }
+            let expanded = expand_tilde_with_home(&rec.path, home);
+            if let Some(canon_rec) = canonicalize_existing_ancestor(&expanded) {
+                cached_canon.insert(id.clone(), canon_rec);
+            }
+        }
+    }
+
+    let lock_path = favorites_lock_path(paths);
+    let _held = acquire_favorites_lock_timeout(&lock_path, lock_timeout)?;
+
+    let Some(bytes_before) = read_optional_bytes(&target)? else {
+        return Ok(PathChangeReport::default());
+    };
+    let mut file = parse_favorites_bytes_lenient(&target, &bytes_before)?;
+    let now = Timestamp::now();
+    let floor = build_time_floor();
+    let mut report = PathChangeReport::default();
+
+    match change {
+        PathChange::Moved { from, to, is_dir } => {
+            let raw_pair = match raw_alias {
+                Some(PathChange::Moved {
+                    from: rf, to: rt, ..
+                }) => Some((rf, rt)),
+                _ => None,
+            };
+            let mut matched: Vec<(String, String, bool)> = file
+                .entries
+                .iter()
+                .filter(|(_, rec)| rec.machine == node)
+                .filter_map(|(id, rec)| {
+                    // 1. Prefer the caller's raw form so symlinked folders and Windows 8.3 paths
+                    //    keep the stored path spelling the user expects, but only when the
+                    //    rewritten path is valid and lexically clean (no `.`, `..`, or `//`).
+                    let rewritten = raw_pair
+                        .as_ref()
+                        .and_then(|(rf, rt)| {
+                            rewrite_path_for_move_with_case(
+                                &rec.path, rf, rt, is_dir, home, fold_case,
+                            )
+                        })
+                        .filter(|(new_p, _)| is_lexically_clean_favorite_path(new_p))
+                        // 2. Match the canonical path directly.
+                        .or_else(|| {
+                            rewrite_path_for_move_with_case(
+                                &rec.path, &from, &to, is_dir, home, fold_case,
+                            )
+                        })
+                        // 3. Compare both sides in one canonical form using the pre-resolved
+                        //    canonical path (sidecar cache or pre-lock lookup), case-folded only
+                        //    when the volume is case-insensitive.
+                        .or_else(|| {
+                            let canon_rec = cached_canon.get(id)?;
+                            let (mut new_p, is_exact) = rewrite_path_for_move_with_case(
+                                canon_rec,
+                                &canon_from,
+                                &canon_to,
+                                is_dir,
+                                home,
+                                fold_case,
+                            )?;
+                            if rec.path == "~"
+                                || rec.path.starts_with("~/")
+                                || rec.path.starts_with("~\\")
+                            {
+                                new_p = prefer_tilde_base(&rec.path, &new_p, home);
+                            }
+                            Some((new_p, is_exact))
+                        })?;
+                    let (new_path, is_exact) = rewritten;
+                    if new_path == rec.path {
+                        return None;
+                    }
+                    Some((id.clone(), new_path, is_exact))
+                })
+                .collect();
+            if matched.is_empty() {
+                return Ok(report);
+            }
+            matched.sort();
+            for (old_id, new_path, is_exact) in matched {
+                if is_exact
+                    && let Some(rec) = file.entries.get_mut(&old_id)
+                    && rec
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label_matches_old_name(label, &rec.path, home))
+                {
+                    rec.label = None;
+                }
+                if let Some((new_id, _)) = rewrite_favorite_incarnation(
+                    &mut file, &old_id, node, new_path, node, now, floor,
+                ) {
+                    report.moved += 1;
+                    report.rewritten_ids.push((old_id, new_id));
+                }
+            }
+        }
+        PathChange::Removed { path, is_dir } => {
+            let canon_target = canon_from;
+            let raw_path = match raw_alias {
+                Some(PathChange::Removed { path: rp, .. }) => Some(rp),
+                _ => None,
+            };
+            let mut matched: Vec<String> = file
+                .entries
+                .iter()
+                .filter(|(_, rec)| rec.machine == node)
+                .filter(|(id, rec)| {
+                    if raw_path.as_deref().is_some_and(|rp| {
+                        path_matches_target_with_case(&rec.path, rp, is_dir, home, fold_case)
+                    }) {
+                        return true;
+                    }
+                    if path_matches_target_with_case(&rec.path, &path, is_dir, home, fold_case) {
+                        return true;
+                    }
+                    cached_canon.get(*id).is_some_and(|canon_rec| {
+                        path_matches_target_with_case(
+                            canon_rec,
+                            &canon_target,
+                            is_dir,
+                            home,
+                            fold_case,
+                        )
+                    })
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if matched.is_empty() {
+                return Ok(report);
+            }
+            matched.sort();
+            for old_id in matched {
+                let Some(old_rec) = file.entries.remove(&old_id) else {
+                    continue;
+                };
+                let stamp_ts = advance_stamp_past_record(now, &old_rec, floor);
+                let stamp = format_timestamp(stamp_ts);
+                file.removed.insert(
+                    old_id.clone(),
+                    FavoriteTombstone {
+                        removed_at: stamp,
+                        removed_on: node.to_owned(),
+                    },
+                );
+                report.removed += 1;
+                report.removed_ids.push(old_id);
+            }
+        }
+    }
+
+    if report.total_changed() == 0 {
+        return Ok(report);
+    }
+
+    let compact = compact_favorites(&mut file);
+    if compact.dropped_live_for_size > 0 {
+        record_truncation_notice(paths, compact.dropped_live_for_size);
+    } else if file.entries.len() < MAX_LOCAL_LIVE_FAVORITES {
+        clear_truncation_notice(paths);
+    }
+    file.validate().map_err(|reason| {
+        ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            format!("favorites.toml validation failed: {reason}."),
+        )
+    })?;
+    let canonical = file.to_toml_string();
+    #[cfg(test)]
+    run_path_change_before_write_hook(&lock_path);
+    write_backup_if_present(paths, Some(&bytes_before))?;
+    write_favorites_atomically(&target, &canonical)?;
+    if !report.rewritten_ids.is_empty() {
+        crate::fav_identity::apply_rewritten_ids_blocking(
+            paths,
+            &report.rewritten_ids,
+            &file,
+            node,
+        );
+    }
+    if !report.removed_ids.is_empty() {
+        crate::fav_identity::remove_entries_blocking(paths, &report.removed_ids);
+    }
+    Ok(report)
 }
 
 fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, ErrorBody> {
@@ -926,6 +1485,21 @@ fn load_favorites(paths: &Paths) -> Result<FavoritesFile, ErrorBody> {
     Ok(file)
 }
 
+pub(crate) fn load_favorites_snapshot(paths: &Paths) -> Result<FavoritesFile, ErrorBody> {
+    load_favorites(paths)
+}
+
+pub(crate) fn expand_tilde_for_host(path: &str, home: Option<&Path>) -> PathBuf {
+    let home_str = home.and_then(|p| p.to_str());
+    PathBuf::from(expand_tilde_with_home(path, home_str))
+}
+
+#[cfg(test)]
+pub(crate) fn write_favorites_for_test(paths: &Paths, file: &FavoritesFile) {
+    let target = paths.config_file(FavoritesFile::FILE);
+    let _ = write_favorites_atomically(&target, &file.to_toml_string());
+}
+
 fn load_favorites_compacted(paths: &Paths) -> Result<(FavoritesFile, CompactReport), ErrorBody> {
     let target = paths.config_file(FavoritesFile::FILE);
     let mut file = match read_optional_bytes(&target)? {
@@ -963,6 +1537,10 @@ pub struct FavoriteView {
     /// Whether the path currently exists on disk, reported cheaply when `machine` is this node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exists: Option<bool>,
+    /// Missing reason (`"bin"`, `"volume"`, or `"missing"`), reported only for entries on this
+    /// node when `exists` is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gone: Option<String>,
     /// Optional human-readable note (for example when an existing entry's stored path is not valid
     /// on the operating system currently running this node).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1010,12 +1588,36 @@ fn view_of(
     record: &FavoriteRecord,
     here: &str,
     local_checked: Option<&Path>,
+    sidecar_gone: Option<&str>,
     note: Option<String>,
 ) -> FavoriteView {
-    let exists = if record.machine == here {
-        local_checked.map(|p| std::fs::metadata(p).is_ok())
+    let (exists, gone) = if record.machine == here {
+        match local_checked {
+            Some(p) => match std::fs::metadata(p) {
+                Ok(meta) => {
+                    let kind_ok = match record.kind {
+                        FavoriteKind::Dir => meta.is_dir(),
+                        FavoriteKind::File => !meta.is_dir(),
+                    };
+                    if kind_ok {
+                        (Some(true), None)
+                    } else {
+                        (
+                            Some(false),
+                            Some(sidecar_gone.unwrap_or("missing").to_owned()),
+                        )
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => (None, None),
+                Err(_) => (
+                    Some(false),
+                    Some(sidecar_gone.unwrap_or("missing").to_owned()),
+                ),
+            },
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
     FavoriteView {
         id: id.to_owned(),
@@ -1028,6 +1630,7 @@ fn view_of(
         added_at: record.added_at.clone(),
         added_by: record.added_by.clone(),
         exists,
+        gone,
         note,
     }
 }
@@ -1156,14 +1759,37 @@ fn check_visibility_for_os(
     let invalid_os_note = "Path is not valid on this operating system.".to_owned();
     if record.machine == node_name {
         let valid_for_host = validate_path_for_os(&record.path, Some(host_os)).is_ok();
-        if valid_for_host
-            && host_os == TargetOs::HOST
-            && let Ok(checked) = grant.check_path(&record.path, Access::Read)
-        {
-            return Some(EntryVisibility {
-                local_checked: Some(checked),
-                note: None,
-            });
+        if valid_for_host && host_os == TargetOs::HOST {
+            match grant.check_path(&record.path, Access::Read) {
+                Ok(checked) => {
+                    return Some(EntryVisibility {
+                        local_checked: Some(checked),
+                        note: None,
+                    });
+                }
+                Err(err) if err.code == ErrorCode::Denied => {
+                    // Hide local entries denied by secret-location, own-dir, or root rules,
+                    // regardless of whether the role configures `paths`. Only fall through for
+                    // a confined role whose favourite's parent directory is missing when its
+                    // nearest existing ancestor is allowed.
+                    let expanded = expand_tilde_for_host(&record.path, paths.home());
+                    let parent_missing = expanded.parent().is_some_and(|p| !p.exists());
+                    if !parent_missing || grant.roots().is_none() {
+                        return None;
+                    }
+                    let mut anc = expanded.parent();
+                    while let Some(dir) = anc {
+                        if dir.exists() {
+                            if grant.check_path(dir, Access::Read).is_err() {
+                                return None;
+                            }
+                            break;
+                        }
+                        anc = dir.parent();
+                    }
+                }
+                Err(_) => {}
+            }
         }
         if let Some(roots) = grant.roots() {
             let root_strs: Vec<&str> = roots.iter().map(|r| r.as_str()).collect();
@@ -1233,15 +1859,67 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<ListResult, ToolError> {
         })?;
     }
     let paths = ctx.paths().clone();
-    let (favorites, dropped) = blocking("fav.list", move || {
-        let (file, report) = load_favorites_compacted(&paths)?;
-        let dropped = report
-            .dropped_live_for_size
-            .max(read_truncation_notice(&paths));
-        Ok((file, dropped))
-    })
-    .await?;
-    let here = ctx.node_name();
+    let here = ctx.node_name().to_owned();
+    let (mut favorites, mut dropped, mut sidecar, has_newly_missing_local) =
+        blocking("fav.list", {
+            let paths = paths.clone();
+            let here = here.clone();
+            move || {
+                let (file, report) = load_favorites_compacted(&paths)?;
+                let dropped = report
+                    .dropped_live_for_size
+                    .max(read_truncation_notice(&paths));
+                let _ =
+                    crate::fav_identity::record_uncaptured_entries_blocking(&paths, &file, &here);
+                let sidecar = crate::fav_identity::load_sidecar(&paths);
+                let has_newly_missing = file.entries.iter().any(|(id, rec)| {
+                    if rec.machine != here {
+                        return false;
+                    }
+                    let Some(stored) = sidecar.entries.get(id) else {
+                        return false;
+                    };
+                    if !stored.has_followable_identity() || stored.gone.is_some() {
+                        return false;
+                    }
+                    let lp = expand_tilde_for_host(&rec.path, paths.home());
+                    match std::fs::metadata(&lp) {
+                        Ok(meta) => (rec.kind == FavoriteKind::Dir) != meta.is_dir(),
+                        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                    }
+                });
+                Ok((file, dropped, sidecar, has_newly_missing))
+            }
+        })
+        .await?;
+
+    let waited = crate::fav_identity::maybe_refresh_for_list(
+        ctx.node(),
+        ctx.door(),
+        ctx.device().map(str::to_owned),
+        ctx.credential_expires(),
+        has_newly_missing_local,
+    )
+    .await;
+    if waited {
+        let paths_reload = ctx.paths().clone();
+        if let Ok((reloaded_file, reloaded_dropped, reloaded_sidecar)) =
+            blocking("fav.list", move || {
+                let (file, report) = load_favorites_compacted(&paths_reload)?;
+                let dropped = report
+                    .dropped_live_for_size
+                    .max(read_truncation_notice(&paths_reload));
+                let sidecar = crate::fav_identity::load_sidecar(&paths_reload);
+                Ok((file, dropped, sidecar))
+            })
+            .await
+        {
+            favorites = reloaded_file;
+            dropped = reloaded_dropped;
+            sidecar = reloaded_sidecar;
+        }
+    }
+
     let mut entries = Vec::new();
     for (id, record) in &favorites.entries {
         if let Some(ref want_machine) = args.machine
@@ -1257,11 +1935,13 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<ListResult, ToolError> {
         let Some(vis) = check_visibility(ctx, record) else {
             continue;
         };
+        let sidecar_gone = sidecar.entries.get(id).and_then(|s| s.gone.as_deref());
         entries.push(view_of(
             id,
             record,
-            here,
+            &here,
             vis.local_checked.as_deref(),
+            sidecar_gone,
             vis.note,
         ));
     }
@@ -1495,6 +2175,18 @@ async fn add(ctx: &Ctx, args: AddArgs) -> Result<AddResult, ToolError> {
     })
     .await?;
 
+    if let Some(ref local_path) = local_checked {
+        let paths_id = ctx.paths().clone();
+        let id_copy = id.clone();
+        let rec_copy = record.clone();
+        let lp_copy = local_path.clone();
+        let _ = blocking("fav.add.identity", move || {
+            crate::fav_identity::record_entry_blocking(&paths_id, &id_copy, &rec_copy, &lp_copy);
+            Ok(())
+        })
+        .await;
+    }
+
     let fleet = push_favorites_to_fleet(
         ctx.node(),
         ctx.door(),
@@ -1504,7 +2196,7 @@ async fn add(ctx: &Ctx, args: AddArgs) -> Result<AddResult, ToolError> {
     .await;
 
     Ok(AddResult {
-        entry: view_of(&id, &record, &here, local_checked.as_deref(), None),
+        entry: view_of(&id, &record, &here, local_checked.as_deref(), None, None),
         existing,
         fleet,
     })
@@ -1626,6 +2318,18 @@ async fn set(ctx: &Ctx, args: SetArgs) -> Result<SetResult, ToolError> {
     })
     .await?;
 
+    if let Some(ref local_path) = vis.local_checked {
+        let paths_id = ctx.paths().clone();
+        let id_copy = args.id.clone();
+        let rec_copy = updated.clone();
+        let lp_copy = local_path.clone();
+        let _ = blocking("fav.set.identity", move || {
+            crate::fav_identity::record_entry_blocking(&paths_id, &id_copy, &rec_copy, &lp_copy);
+            Ok(())
+        })
+        .await;
+    }
+
     let fleet = push_favorites_to_fleet(
         ctx.node(),
         ctx.door(),
@@ -1640,6 +2344,7 @@ async fn set(ctx: &Ctx, args: SetArgs) -> Result<SetResult, ToolError> {
             &updated,
             &here,
             vis.local_checked.as_deref(),
+            None,
             vis.note,
         ),
         fleet,
@@ -1698,6 +2403,7 @@ async fn remove(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolError> 
         let _ = compact_favorites(&mut file);
 
         if let Some(prev) = file.entries.remove(&id) {
+            let removed_id = id.clone();
             let stamp = format_timestamp(effective_stamp(now, Some(&prev.updated_at), floor));
             file.removed.insert(
                 id,
@@ -1716,6 +2422,7 @@ async fn remove(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolError> 
             let canonical = file.to_toml_string();
             write_backup_if_present(&paths, bytes_before.as_deref())?;
             write_favorites_atomically(&target, &canonical)?;
+            crate::fav_identity::remove_entries_blocking(&paths, &[removed_id]);
             if compact.dropped_live_for_size == 0 && file.entries.len() < MAX_LOCAL_LIVE_FAVORITES {
                 clear_truncation_notice(&paths);
             }
@@ -2085,12 +2792,109 @@ pub fn effective_stamp(now: Timestamp, prev: Option<&str>, build_floor: Timestam
     chosen
 }
 
+/// Strips a Windows extended-length verbatim prefix (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share\...` -> `\\server\share\...`) when present.
+pub(crate) fn strip_windows_verbatim_prefix_str(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return std::borrow::Cow::Owned(format!(r"\\{}", &rest[4..]));
+        }
+        if is_windows_drive_path(rest) {
+            return std::borrow::Cow::Borrowed(rest);
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Canonicalizes the longest existing ancestor of `path_str` on disk (stripping any Windows
+/// `\\?\` prefix) and re-appends the remaining tail components. Returns `None` if no ancestor
+/// exists or canonicalization fails.
+fn canonicalize_existing_ancestor(path_str: &str) -> Option<String> {
+    let cleaned = strip_windows_verbatim_prefix_str(path_str);
+    let p = Path::new(cleaned.as_ref());
+    let mut cur = p;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = PathBuf::from(legion_os::file_id::strip_windows_verbatim_prefix(
+                canon.to_str()?,
+            ));
+            for comp in tail.iter().rev() {
+                out.push(comp);
+            }
+            return out.to_str().map(str::to_owned);
+        }
+        let name = cur.file_name()?.to_os_string();
+        tail.push(name);
+        cur = cur.parent()?;
+    }
+}
+
+fn path_base_name(path: &str) -> Option<&str> {
+    let cleaned = strip_windows_verbatim_prefix_str(path);
+    let trimmed = trim_redundant_trailing_sep(cleaned.as_ref());
+    if trimmed == "/" || trimmed == "~" || (is_windows_drive_path(trimmed) && trimmed.len() <= 3) {
+        return None;
+    }
+    let sep_pos = if is_windows_drive_path(trimmed) || is_windows_unc_path(trimmed) {
+        trimmed.rfind(['\\', '/'])
+    } else {
+        trimmed.rfind('/')
+    };
+    let tail = match sep_pos {
+        Some(idx) => &trimmed[idx + 1..],
+        None => trimmed,
+    };
+    if tail.is_empty() {
+        return None;
+    }
+    let trimmed_orig = path.trim_end_matches(['/', '\\']);
+    trimmed_orig.get(trimmed_orig.len().saturating_sub(tail.len())..)
+}
+
+/// Returns true when `label` is an automatic default label equal to the old file's base name or
+/// folder display name (such as `"Home"` for `~` or the user's home directory), so rewriting the
+/// moved entry itself drops the stale default label rather than freezing the old name.
+fn label_matches_old_name(label: &str, old_path: &str, home: Option<&str>) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let cleaned = strip_windows_verbatim_prefix_str(old_path);
+    let trimmed_path = trim_redundant_trailing_sep(cleaned.as_ref());
+    if trimmed == trimmed_path {
+        return true;
+    }
+    let is_home = trimmed_path == "~"
+        || home.is_some_and(|h| {
+            normalize_path_for_id(&expand_tilde_with_home(trimmed_path, Some(h)))
+                == normalize_path_for_id(h)
+        });
+    if is_home && (trimmed == "Home" || trimmed == "~") {
+        return true;
+    }
+    if let Some(base) = path_base_name(old_path) {
+        if trimmed == base {
+            return true;
+        }
+        if (is_windows_drive_path(trimmed_path) || is_windows_unc_path(trimmed_path))
+            && trimmed.eq_ignore_ascii_case(base)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Normalizes a favourite path for deterministic ID derivation without altering the verbatim
 /// stored path string.
 ///
-/// Strips redundant trailing path separators (preserving roots like `/`, `~`, `C:/`), collapses
-/// repeated separators, and normalizes Windows separators and drive/UNC host case.
+/// Strips Windows verbatim prefixes (`\\?\`) and redundant trailing path separators (preserving
+/// roots like `/`, `~`, `C:/`), collapses repeated separators, and normalizes Windows separators
+/// and drive/UNC host case.
 fn normalize_path_for_id(path: &str) -> String {
+    let stripped = strip_windows_verbatim_prefix_str(path);
+    let path = stripped.as_ref();
     if path == "~" {
         return "~".to_owned();
     }
@@ -2147,6 +2951,239 @@ fn normalize_path_for_id(path: &str) -> String {
         return format!("/{}", segs.join("/"));
     }
     path.to_owned()
+}
+
+fn expand_tilde_with_home(path: &str, home: Option<&str>) -> String {
+    let stripped = strip_windows_verbatim_prefix_str(path);
+    let path = stripped.as_ref();
+    let Some(home_raw) = home.filter(|h| !h.is_empty()) else {
+        return path.to_owned();
+    };
+    let home_stripped = strip_windows_verbatim_prefix_str(home_raw);
+    let home = home_stripped.as_ref();
+    if path == "~" {
+        return home.to_owned();
+    }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        let trimmed_home = home.trim_end_matches(['/', '\\']);
+        let sep = if is_windows_drive_path(home) || is_windows_unc_path(home) {
+            '\\'
+        } else {
+            '/'
+        };
+        if rest.is_empty() {
+            return home.to_owned();
+        }
+        return format!("{trimmed_home}{sep}{rest}");
+    }
+    path.to_owned()
+}
+
+/// Extracts the path segments after its root (`/` / `~` / `C:/` / `\\server\share`), preserving
+/// each segment's original casing.
+fn path_segments_after_root(path: &str) -> Vec<&str> {
+    let path = if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return rest[4..]
+                .split(['\\', '/'])
+                .filter(|s| !s.is_empty() && *s != ".")
+                .skip(2)
+                .collect();
+        } else if is_windows_drive_path(rest) {
+            rest
+        } else {
+            path
+        }
+    } else {
+        path
+    };
+    if path == "~" {
+        return Vec::new();
+    }
+    if is_windows_unc_path(path) {
+        let rest = path.strip_prefix("\\\\").unwrap_or(path);
+        return rest
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .skip(2)
+            .collect();
+    }
+    if is_windows_drive_path(path) {
+        return path[3..]
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+    }
+    if let Some(rest) = path.strip_prefix("~\\") {
+        return rest
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return rest
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+    }
+    if let Some(rest) = path.strip_prefix('/') {
+        return rest
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+    }
+    Vec::new()
+}
+
+fn trim_redundant_trailing_sep(path: &str) -> &str {
+    if path == "/" || path == "~" {
+        return path;
+    }
+    if is_windows_drive_path(path) && path.len() == 3 {
+        return path;
+    }
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return "/";
+    }
+    if is_windows_drive_path(path) && trimmed.len() == 2 {
+        return &path[..3];
+    }
+    trimmed
+}
+
+fn volume_case_insensitive(path_str: &str, home: Option<&str>) -> bool {
+    let cleaned = strip_windows_verbatim_prefix_str(path_str);
+    if is_windows_drive_path(cleaned.as_ref()) || is_windows_unc_path(cleaned.as_ref()) {
+        return true;
+    }
+    let expanded = expand_tilde_with_home(cleaned.as_ref(), home);
+    legion_xfer::case_insensitive(Path::new(&expanded)).unwrap_or(cfg!(target_os = "macos"))
+}
+
+fn normalize_path_for_match(path: &str, fold_case: bool) -> String {
+    let norm = normalize_path_for_id(path);
+    if fold_case { norm.to_lowercase() } else { norm }
+}
+
+fn path_matches_target_with_case(
+    stored: &str,
+    target: &str,
+    is_dir: bool,
+    home: Option<&str>,
+    fold_case: bool,
+) -> bool {
+    let s_exp = expand_tilde_with_home(stored, home);
+    let t_exp = expand_tilde_with_home(target, home);
+    let s_norm = normalize_path_for_match(&s_exp, fold_case);
+    let t_norm = normalize_path_for_match(&t_exp, fold_case);
+    if s_norm == t_norm {
+        return true;
+    }
+    if !is_dir {
+        return false;
+    }
+    if t_norm == "/" || t_norm.ends_with(":/") {
+        s_norm.starts_with(&t_norm) && s_norm.len() > t_norm.len()
+    } else {
+        s_norm
+            .strip_prefix(&t_norm)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+fn prefer_tilde_base(stored: &str, to: &str, home: Option<&str>) -> String {
+    let to_stripped = strip_windows_verbatim_prefix_str(to);
+    let to_clean = to_stripped.as_ref();
+    let stored_tilde_sep = if stored == "~" || stored.starts_with("~/") {
+        Some('/')
+    } else if stored.starts_with("~\\") {
+        Some('\\')
+    } else {
+        None
+    };
+    let (Some(tilde_sep), Some(home)) = (stored_tilde_sep, home.filter(|h| !h.is_empty())) else {
+        let expanded = expand_tilde_with_home(to_clean, home);
+        return trim_redundant_trailing_sep(&expanded).to_owned();
+    };
+    let to_exp = expand_tilde_with_home(to_clean, Some(home));
+    let to_norm = normalize_path_for_id(&to_exp);
+    let home_norm = normalize_path_for_id(home);
+    if to_norm == home_norm {
+        return "~".to_owned();
+    }
+    let is_under_home = if home_norm == "/" || home_norm.ends_with(":/") {
+        to_norm.starts_with(&home_norm) && to_norm.len() > home_norm.len()
+    } else {
+        to_norm
+            .strip_prefix(&home_norm)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    if !is_under_home {
+        return trim_redundant_trailing_sep(&to_exp).to_owned();
+    }
+    let home_stripped = strip_windows_verbatim_prefix_str(home);
+    let home_segs = path_segments_after_root(home_stripped.as_ref());
+    let to_segs = path_segments_after_root(&to_exp);
+    let rel = &to_segs[home_segs.len().min(to_segs.len())..];
+    if rel.is_empty() {
+        return "~".to_owned();
+    }
+    let mut out = String::from("~");
+    for seg in rel {
+        out.push(tilde_sep);
+        out.push_str(seg);
+    }
+    out
+}
+
+/// Returns `(new_path, is_exact_target)` when `stored` matches `from` (either directly or, when
+/// `is_dir`, as a descendant of `from`).
+fn rewrite_path_for_move_with_case(
+    stored: &str,
+    from: &str,
+    to: &str,
+    is_dir: bool,
+    home: Option<&str>,
+    fold_case: bool,
+) -> Option<(String, bool)> {
+    if !path_matches_target_with_case(stored, from, is_dir, home, fold_case) {
+        return None;
+    }
+    let s_exp = expand_tilde_with_home(stored, home);
+    let f_exp = expand_tilde_with_home(from, home);
+    let s_norm = normalize_path_for_match(&s_exp, fold_case);
+    let f_norm = normalize_path_for_match(&f_exp, fold_case);
+
+    let base_to = prefer_tilde_base(stored, to, home);
+    if s_norm == f_norm {
+        return Some((base_to, true));
+    }
+
+    let s_segs = path_segments_after_root(&s_exp);
+    let f_segs = path_segments_after_root(&f_exp);
+    let remaining = &s_segs[f_segs.len().min(s_segs.len())..];
+    if remaining.is_empty() {
+        return Some((base_to, true));
+    }
+
+    let sep = if (is_windows_drive_path(&base_to)
+        || is_windows_unc_path(&base_to)
+        || base_to.starts_with("~\\"))
+        && (base_to.contains('\\') || stored.contains('\\'))
+    {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut out = base_to;
+    for seg in remaining {
+        if !out.ends_with(['/', '\\']) {
+            out.push(sep);
+        }
+        out.push_str(seg);
+    }
+    Some((out, false))
 }
 
 /// Derives the deterministic favourite identifier for `(machine, path)` as a shortened BLAKE3 digest
@@ -4696,5 +5733,1073 @@ target = "unknown_peer"
                 assert!(parsed.removed.len() <= MAX_RECEIVED_TOMBSTONES);
             }
         }
+    }
+
+    #[test]
+    fn apply_path_change_file_folder_boundary_windows_case_collision_and_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = Paths::under(dir.path()).with_home(&home);
+        let target = paths.config_file(FavoritesFile::FILE);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        let t1 = "2026-01-10T10:00:00.000Z";
+        let t2 = "2026-01-10T11:00:00.000Z";
+        let mut initial = FavoritesFile::default();
+        let mut add_entry =
+            |machine: &str, path: &str, kind: FavoriteKind, label: Option<&str>, pinned: bool| {
+                let id = favorite_id(machine, path);
+                let mut rec = sample_record(path, t1, machine);
+                rec.machine = machine.to_owned();
+                rec.path = path.to_owned();
+                rec.kind = kind;
+                rec.label = label.map(str::to_owned);
+                rec.pinned = pinned;
+                rec.added_by = "owner".to_owned();
+                initial.entries.insert(id.clone(), rec);
+                id
+            };
+
+        // Entries on `tower`:
+        let id_dir = add_entry(
+            "tower",
+            "/home/me/a",
+            FavoriteKind::Dir,
+            Some("Folder A"),
+            false,
+        );
+        let id_child = add_entry(
+            "tower",
+            "/home/me/a/plan.md",
+            FavoriteKind::File,
+            Some("Plan"),
+            true,
+        );
+        let id_boundary = add_entry(
+            "tower",
+            "/home/me/ab/other.md",
+            FavoriteKind::File,
+            None,
+            false,
+        );
+        let id_peer = add_entry(
+            "pi",
+            "/home/me/a/plan.md",
+            FavoriteKind::File,
+            Some("Pi Copy"),
+            true,
+        );
+        let id_win_nested = add_entry(
+            "tower",
+            "c:/users/me/NOTES/Sub/Plan.md",
+            FavoriteKind::File,
+            Some("Win"),
+            true,
+        );
+        let id_win_case = add_entry(
+            "tower",
+            r"C:\Users\me\Case.md",
+            FavoriteKind::File,
+            Some("CaseLabel"),
+            false,
+        );
+        let id_src_overwrite = add_entry(
+            "tower",
+            "/home/me/src.md",
+            FavoriteKind::File,
+            Some("From Src"),
+            true,
+        );
+        let id_dst_overwrite = add_entry(
+            "tower",
+            "/home/me/dst.md",
+            FavoriteKind::File,
+            Some("Keep Dst"),
+            false,
+        );
+        let id_src_overwrite2 = add_entry(
+            "tower",
+            "/home/me/src2.md",
+            FavoriteKind::File,
+            Some("Carry Label"),
+            false,
+        );
+        let id_dst_overwrite2 =
+            add_entry("tower", "/home/me/dst2.md", FavoriteKind::File, None, false);
+        // Prior tombstone at a destination id must be superseded cleanly.
+        let new_child_id = favorite_id("tower", "/home/me/b/plan.md");
+        initial.removed.insert(
+            new_child_id.clone(),
+            FavoriteTombstone {
+                removed_at: t2.to_owned(),
+                removed_on: "pi".to_owned(),
+            },
+        );
+        // Tilde entry matching home-expanded move.
+        let id_tilde = add_entry(
+            "tower",
+            "~/docs/guide.md",
+            FavoriteKind::File,
+            Some("Guide"),
+            false,
+        );
+
+        let peer_snapshot = initial.clone();
+        write_favorites_atomically(&target, &initial.to_toml_string()).unwrap();
+
+        // 1. Folder rename `/home/me/a` -> `/home/me/b` moves folder + child, ignores `/home/me/ab` and `pi`.
+        let r1 = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: "/home/me/a".to_owned(),
+                to: "/home/me/b".to_owned(),
+                is_dir: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(r1.moved, 2);
+        let after1 = load_favorites(&paths).unwrap();
+        assert!(!after1.entries.contains_key(&id_dir));
+        assert!(!after1.entries.contains_key(&id_child));
+        assert!(after1.removed.contains_key(&id_dir));
+        assert!(after1.removed.contains_key(&id_child));
+        assert!(after1.entries.contains_key(&id_boundary));
+        assert!(after1.entries.contains_key(&id_peer));
+        let moved_child = after1.entries.get(&new_child_id).unwrap();
+        assert_eq!(moved_child.path, "/home/me/b/plan.md");
+        assert_eq!(moved_child.label.as_deref(), Some("Plan"));
+        assert!(moved_child.pinned);
+        assert!(moved_child.added_at.as_str() > t2);
+
+        // Merge with a peer that still had the old snapshot converges to the moved entries.
+        let merged = merge_favorites(&peer_snapshot, &after1);
+        assert!(!merged.entries.contains_key(&id_child));
+        assert!(merged.entries.contains_key(&new_child_id));
+        assert_eq!(merged.entries[&new_child_id].path, "/home/me/b/plan.md");
+        assert_eq!(merged.entries[&id_peer].path, "/home/me/a/plan.md");
+
+        // 2. Windows-style case- and separator-insensitive folder rename preserves descendant case.
+        let r_win = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: r"C:\Users\me\Notes".to_owned(),
+                to: r"C:\Users\me\Writing".to_owned(),
+                is_dir: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_win.moved, 1);
+        let after_win = load_favorites(&paths).unwrap();
+        assert!(!after_win.entries.contains_key(&id_win_nested));
+        let new_win_id = favorite_id("tower", r"C:\Users\me\Writing\Sub\Plan.md");
+        assert_eq!(
+            after_win.entries[&new_win_id].path,
+            r"C:\Users\me\Writing\Sub\Plan.md"
+        );
+
+        // 3. Windows case-only rename updates in place without creating a tombstone.
+        let r_case = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: r"C:\Users\me\Case.md".to_owned(),
+                to: r"C:\Users\me\case.md".to_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_case.moved, 1);
+        let after_case = load_favorites(&paths).unwrap();
+        assert!(after_case.entries.contains_key(&id_win_case));
+        assert!(!after_case.removed.contains_key(&id_win_case));
+        assert_eq!(
+            after_case.entries[&id_win_case].path,
+            r"C:\Users\me\case.md"
+        );
+        assert_eq!(
+            after_case.entries[&id_win_case].label.as_deref(),
+            Some("CaseLabel")
+        );
+        // Merge with old snapshot keeps the new case.
+        let merged_case = merge_favorites(&peer_snapshot, &after_case);
+        assert_eq!(
+            merged_case.entries[&id_win_case].path,
+            r"C:\Users\me\case.md"
+        );
+
+        // 4. Collision merge: pinned is OR'd, existing non-empty label kept, empty label adopts source's.
+        let r_col1 = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: "/home/me/src.md".to_owned(),
+                to: "/home/me/dst.md".to_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_col1.moved, 1);
+        let r_col2 = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: "/home/me/src2.md".to_owned(),
+                to: "/home/me/dst2.md".to_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_col2.moved, 1);
+        let after_col = load_favorites(&paths).unwrap();
+        assert!(!after_col.entries.contains_key(&id_src_overwrite));
+        assert!(after_col.removed.contains_key(&id_src_overwrite));
+        assert!(after_col.entries[&id_dst_overwrite].pinned);
+        assert_eq!(
+            after_col.entries[&id_dst_overwrite].label.as_deref(),
+            Some("Keep Dst")
+        );
+        assert!(!after_col.entries.contains_key(&id_src_overwrite2));
+        assert_eq!(
+            after_col.entries[&id_dst_overwrite2].label.as_deref(),
+            Some("Carry Label")
+        );
+
+        // 5. Tilde-stored favourite rewritten when home-expanded path moves.
+        let from_abs = home.join("docs/guide.md").to_string_lossy().into_owned();
+        let to_abs = home.join("docs/handbook.md").to_string_lossy().into_owned();
+        let r_tilde = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: from_abs,
+                to: to_abs,
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_tilde.moved, 1);
+        let after_tilde = load_favorites(&paths).unwrap();
+        assert!(!after_tilde.entries.contains_key(&id_tilde));
+        let new_tilde_id = favorite_id("tower", "~/docs/handbook.md");
+        assert_eq!(
+            after_tilde.entries[&new_tilde_id].path,
+            "~/docs/handbook.md"
+        );
+
+        // 6. Removed drops exact and nested favourites, leaves boundary and other machines untouched.
+        let r_rm = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Removed {
+                path: "/home/me/b".to_owned(),
+                is_dir: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_rm.removed, 2);
+        let after_rm = load_favorites(&paths).unwrap();
+        assert!(!after_rm.entries.contains_key(&new_child_id));
+        assert!(after_rm.removed.contains_key(&new_child_id));
+        assert!(after_rm.entries.contains_key(&id_boundary));
+        assert!(after_rm.entries.contains_key(&id_peer));
+    }
+
+    #[test]
+    fn apply_path_change_500_entry_folder_rename_and_lock_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let target = paths.config_file(FavoritesFile::FILE);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        let t1 = "2026-01-10T10:00:00.000Z";
+        let mut initial = FavoritesFile::default();
+        for i in 0..500 {
+            let p = format!("/home/me/bulk/item-{i:03}.txt");
+            let id = favorite_id("tower", &p);
+            let mut rec = sample_record(&p, t1, "tower");
+            rec.machine = "tower".to_owned();
+            rec.path = p;
+            initial.entries.insert(id, rec);
+        }
+        write_favorites_atomically(&target, &initial.to_toml_string()).unwrap();
+
+        let report = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: "/home/me/bulk".to_owned(),
+                to: "/home/me/bulk-moved".to_owned(),
+                is_dir: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.moved, 500);
+        let after = load_favorites(&paths).unwrap();
+        assert_eq!(after.entries.len(), 500);
+        assert_eq!(after.removed.len(), 500);
+        assert!(
+            after
+                .entries
+                .values()
+                .all(|rec| rec.path.starts_with("/home/me/bulk-moved/"))
+        );
+
+        // Busy lock times out cleanly with ErrorCode::Busy.
+        let lock_path = favorites_lock_path(&paths);
+        let _held =
+            FileLock::acquire_timeout(&lock_path, LockMode::Exclusive, Duration::from_secs(2))
+                .unwrap();
+        let err = apply_path_change_blocking_with_timeout(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: "/home/me/bulk-moved".to_owned(),
+                to: "/home/me/bulk-2".to_owned(),
+                is_dir: true,
+            },
+            None,
+            Duration::from_millis(25),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+    }
+
+    #[test]
+    fn apply_path_change_handles_windows_verbatim_and_short_aliases_and_preserves_added_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = Paths::under(dir.path()).with_home(&home);
+        let target = paths.config_file(FavoritesFile::FILE);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        let t1 = "2026-01-10T10:00:00.000Z";
+        let mut initial = FavoritesFile::default();
+
+        // 1. Stored without \\?\ prefix; moved with \\?\ verbatim prefix (as Windows canonicalize returns).
+        let stored_win = r"C:\Users\me\notes\plan.md";
+        let id_win = favorite_id("tower", stored_win);
+        let mut rec_win = sample_record("win", t1, "tower");
+        rec_win.machine = "tower".to_owned();
+        rec_win.path = stored_win.to_owned();
+        rec_win.label = Some("plan.md".to_owned());
+        rec_win.pinned = true;
+        initial.entries.insert(id_win.clone(), rec_win);
+
+        // 2. Stored with Windows 8.3 short path; case-only rename passes both canonical and raw.
+        let stored_short = r"C:\Users\me\AppData\Local\LONGFO~1\Plan.md";
+        let id_short = favorite_id("tower", stored_short);
+        let mut rec_short = sample_record("short", t1, "tower");
+        rec_short.machine = "tower".to_owned();
+        rec_short.path = stored_short.to_owned();
+        rec_short.label = Some("Custom Plan".to_owned());
+        rec_short.pinned = true;
+        initial.entries.insert(id_short.clone(), rec_short);
+
+        // 3. Folder with auto-label matching folder name -> dropped on rename; nested file keeps its label.
+        let folder_path = "/home/me/notes";
+        let id_folder = favorite_id("tower", folder_path);
+        let mut rec_folder = sample_record("folder", t1, "tower");
+        rec_folder.machine = "tower".to_owned();
+        rec_folder.path = folder_path.to_owned();
+        rec_folder.kind = FavoriteKind::Dir;
+        rec_folder.label = Some("notes".to_owned());
+        rec_folder.pinned = true;
+        initial.entries.insert(id_folder.clone(), rec_folder);
+
+        let nested_path = "/home/me/notes/alpha.md";
+        let id_nested = favorite_id("tower", nested_path);
+        let mut rec_nested = sample_record("nested", t1, "tower");
+        rec_nested.machine = "tower".to_owned();
+        rec_nested.path = nested_path.to_owned();
+        rec_nested.label = Some("alpha.md".to_owned());
+        initial.entries.insert(id_nested.clone(), rec_nested);
+
+        write_favorites_atomically(&target, &initial.to_toml_string()).unwrap();
+
+        // Move with \\?\ verbatim paths: matches stored path, strips \\?\, drops stale "plan.md" label,
+        // and preserves original `added_at` because no tombstone sits at the destination.
+        let r_verb = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: r"\\?\C:\Users\me\notes\plan.md".to_owned(),
+                to: r"\\?\C:\Users\me\notes\roadmap.md".to_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_verb.moved, 1);
+        let after_verb = load_favorites(&paths).unwrap();
+        let new_win_id = favorite_id("tower", r"C:\Users\me\notes\roadmap.md");
+        let moved_win = after_verb.entries.get(&new_win_id).unwrap();
+        assert_eq!(moved_win.path, r"C:\Users\me\notes\roadmap.md");
+        assert_eq!(moved_win.label, None);
+        assert_eq!(moved_win.added_at, t1);
+
+        // Case-only rename with 8.3 raw alias and canonical long-name primary: updates spelling in place.
+        let r_short = apply_path_change_with_aliases_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: r"\\?\C:\Users\me\AppData\Local\LongFolderName\Plan.md".to_owned(),
+                to: r"\\?\C:\Users\me\AppData\Local\LongFolderName\plan.md".to_owned(),
+                is_dir: false,
+            },
+            Some(PathChange::Moved {
+                from: r"C:\Users\me\AppData\Local\LONGFO~1\Plan.md".to_owned(),
+                to: r"C:\Users\me\AppData\Local\LONGFO~1\plan.md".to_owned(),
+                is_dir: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_short.moved, 1);
+        let after_short = load_favorites(&paths).unwrap();
+        let moved_short = after_short.entries.get(&id_short).unwrap();
+        assert_eq!(
+            moved_short.path,
+            r"C:\Users\me\AppData\Local\LONGFO~1\plan.md"
+        );
+        assert_eq!(moved_short.label.as_deref(), Some("Custom Plan"));
+        assert!(moved_short.added_at.as_str() > t1);
+
+        // Folder rename drops stale folder-name label on the folder itself, keeps descendant label,
+        // and preserves original `added_at` for both.
+        let r_dir = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: "/home/me/notes".to_owned(),
+                to: "/home/me/writing".to_owned(),
+                is_dir: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_dir.moved, 2);
+        let after_dir = load_favorites(&paths).unwrap();
+        let new_folder_id = favorite_id("tower", "/home/me/writing");
+        let new_nested_id = favorite_id("tower", "/home/me/writing/alpha.md");
+        assert_eq!(after_dir.entries[&new_folder_id].label, None);
+        assert_eq!(after_dir.entries[&new_folder_id].added_at, t1);
+        assert_eq!(
+            after_dir.entries[&new_nested_id].label.as_deref(),
+            Some("alpha.md")
+        );
+        assert_eq!(after_dir.entries[&new_nested_id].added_at, t1);
+    }
+
+    #[test]
+    fn apply_path_change_keeps_favorites_lock_held_across_write() {
+        // Verifies the exclusive lock is STILL held at the moment favorites.toml is written
+        // (kills M4b: releasing the lock before the write).
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let target = paths.config_file(FavoritesFile::FILE);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        let t1 = "2026-01-10T10:00:00.000Z";
+        let mut initial = FavoritesFile::default();
+        let old_p = "/home/me/lock-check.md";
+        let id = favorite_id("tower", old_p);
+        let mut rec = sample_record("lock", t1, "tower");
+        rec.machine = "tower".to_owned();
+        rec.path = old_p.to_owned();
+        initial.entries.insert(id, rec);
+        write_favorites_atomically(&target, &initial.to_toml_string()).unwrap();
+
+        let saw_lock_still_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&saw_lock_still_held);
+        PATH_CHANGE_BEFORE_WRITE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |lock_path: &Path| {
+                let contender = FileLock::acquire_timeout(
+                    lock_path,
+                    LockMode::Exclusive,
+                    Duration::from_millis(15),
+                );
+                flag.store(contender.is_err(), std::sync::atomic::Ordering::SeqCst);
+            }));
+        });
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                PATH_CHANGE_BEFORE_WRITE_HOOK.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+        let _clear = ClearHook;
+
+        let report = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: old_p.to_owned(),
+                to: "/home/me/lock-check-renamed.md".to_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.moved, 1);
+        assert!(
+            saw_lock_still_held.load(std::sync::atomic::Ordering::SeqCst),
+            "favorites.lock must stay held across the atomic write"
+        );
+    }
+
+    #[test]
+    fn canonical_and_case_folding_matching_handles_symlinked_roots_and_case_only_renames() {
+        // Case-insensitive Unix volume (such as default macOS APFS): case-folded comparison matches
+        // differing case and rewrites case-only renames cleanly.
+        assert_eq!(
+            rewrite_path_for_move_with_case(
+                "/var/folders/tmp/PLAN.MD",
+                "/var/folders/tmp/plan.md",
+                "/var/folders/tmp/roadmap.md",
+                false,
+                None,
+                true,
+            ),
+            Some(("/var/folders/tmp/roadmap.md".to_owned(), true))
+        );
+        assert_eq!(
+            rewrite_path_for_move_with_case(
+                "/var/folders/tmp/Plan.md",
+                "/var/folders/tmp/Plan.md",
+                "/var/folders/tmp/plan.md",
+                false,
+                None,
+                true,
+            ),
+            Some(("/var/folders/tmp/plan.md".to_owned(), true))
+        );
+        // Case-sensitive Unix volume (Linux ext4): differing case must NOT match.
+        assert_eq!(
+            rewrite_path_for_move_with_case(
+                "/home/me/PLAN.MD",
+                "/home/me/plan.md",
+                "/home/me/roadmap.md",
+                false,
+                None,
+                false,
+            ),
+            None
+        );
+
+        // Cross-form canonical match (simulating macOS `/var` -> `/private/var` symlink):
+        // favourite stored via symlinked root, move reported via canonical target (and vice versa).
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real_root = dir.path().join("private_var");
+            let notes = real_root.join("notes");
+            std::fs::create_dir_all(&notes).unwrap();
+            let link_root = dir.path().join("var_link");
+            std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+            let paths = Paths::under(dir.path().join("legion"));
+            let target = paths.config_file(FavoritesFile::FILE);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+            let stored_via_link = link_root.join("notes").join("plan.md");
+            let canon_from = real_root.join("notes").join("plan.md");
+            let canon_to = real_root.join("notes").join("roadmap.md");
+            std::fs::write(&canon_to, b"moved").unwrap();
+
+            let t1 = "2026-01-10T10:00:00.000Z";
+            let mut initial = FavoritesFile::default();
+            let stored_str = stored_via_link.to_string_lossy().into_owned();
+            let id = favorite_id("tower", &stored_str);
+            let mut rec = sample_record("mac", t1, "tower");
+            rec.machine = "tower".to_owned();
+            rec.path = stored_str;
+            initial.entries.insert(id, rec);
+            write_favorites_atomically(&target, &initial.to_toml_string()).unwrap();
+
+            // Move given only with canonical paths (no raw alias) still matches symlink-stored fav!
+            let r = apply_path_change_blocking(
+                &paths,
+                "tower",
+                PathChange::Moved {
+                    from: canon_from.to_string_lossy().into_owned(),
+                    to: canon_to.to_string_lossy().into_owned(),
+                    is_dir: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(r.moved, 1);
+            let after = load_favorites(&paths).unwrap();
+            let canon_to_resolved = std::fs::canonicalize(&canon_to).unwrap();
+            let expected_id = favorite_id("tower", &canon_to_resolved.to_string_lossy());
+            assert!(after.entries.contains_key(&expected_id));
+        }
+    }
+
+    #[test]
+    fn apply_path_change_rejects_unclean_raw_alias_and_uses_sidecar_canonical_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let notes = home.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(&home);
+        let target = paths.config_file(FavoritesFile::FILE);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        let t1 = "2026-01-10T10:00:00.000Z";
+        let mut initial = FavoritesFile::default();
+
+        // N2: Stored `~/notes/a.md`, raw `to` contains `..` (`~/notes/../notes/b.md`), plus
+        // `~/notes/c.md` moved with raw `to` containing `.//` (`~/notes/.//d.md`). Both must fall
+        // back to the clean canonical spelling instead of failing `favorites.toml` validation.
+        let id_a = favorite_id("tower", "~/notes/a.md");
+        let mut rec_a = sample_record("a", t1, "tower");
+        rec_a.machine = "tower".to_owned();
+        rec_a.path = "~/notes/a.md".to_owned();
+        initial.entries.insert(id_a, rec_a);
+
+        let id_c = favorite_id("tower", "~/notes/c.md");
+        let mut rec_c = sample_record("c", t1, "tower");
+        rec_c.machine = "tower".to_owned();
+        rec_c.path = "~/notes/c.md".to_owned();
+        initial.entries.insert(id_c, rec_c);
+
+        // N3: Capture records a real `canonical_path` (verbatim prefix stripped on Windows) and
+        // matches moves using the normalized canonical path.
+        let canon_src = notes.join("real-plan.md");
+        let canon_dst = notes.join("real-roadmap.md");
+        std::fs::write(&canon_src, b"plan").unwrap();
+        let stored_real = "~/notes/real-plan.md";
+        let id_real = favorite_id("tower", stored_real);
+        let mut rec_real = sample_record("real", t1, "tower");
+        rec_real.machine = "tower".to_owned();
+        rec_real.path = stored_real.to_owned();
+        initial.entries.insert(id_real.clone(), rec_real.clone());
+
+        write_favorites_atomically(&target, &initial.to_toml_string()).unwrap();
+
+        // Verify capture itself populates `canonical_path` (kills N3b-no-capture-canonical).
+        crate::fav_identity::record_entry_blocking(&paths, &id_real, &rec_real, &canon_src);
+        let captured_canon = crate::fav_identity::load_sidecar(&paths)
+            .entries
+            .get(&id_real)
+            .and_then(|e| e.canonical_path.clone())
+            .expect("record_entry_blocking must store canonical_path in sidecar");
+        let expected_src_canon = strip_windows_verbatim_prefix_str(
+            &std::fs::canonicalize(&canon_src).unwrap().to_string_lossy(),
+        )
+        .into_owned();
+        assert_eq!(captured_canon, expected_src_canon);
+
+        // N2 case 1: raw `to` has `..`.
+        let r_dotdot = apply_path_change_with_aliases_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: notes.join("a.md").to_string_lossy().into_owned(),
+                to: notes.join("b.md").to_string_lossy().into_owned(),
+                is_dir: false,
+            },
+            Some(PathChange::Moved {
+                from: "~/notes/a.md".to_owned(),
+                to: "~/notes/../notes/b.md".to_owned(),
+                is_dir: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_dotdot.moved, 1);
+        let after1 = load_favorites(&paths).unwrap();
+        assert!(
+            after1
+                .entries
+                .contains_key(&favorite_id("tower", "~/notes/b.md"))
+        );
+
+        // N2 case 2: raw `to` has `.//`.
+        let r_slash = apply_path_change_with_aliases_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: notes.join("c.md").to_string_lossy().into_owned(),
+                to: notes.join("d.md").to_string_lossy().into_owned(),
+                is_dir: false,
+            },
+            Some(PathChange::Moved {
+                from: "~/notes/c.md".to_owned(),
+                to: "~/notes/.//d.md".to_owned(),
+                is_dir: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_slash.moved, 1);
+        let after2 = load_favorites(&paths).unwrap();
+        assert!(
+            after2
+                .entries
+                .contains_key(&favorite_id("tower", "~/notes/d.md"))
+        );
+
+        // N3: On Windows, even if the cached `canonical_path` carries a `\\?\` verbatim prefix,
+        // the matcher normalizes it the same way as `from` and matches the move cleanly.
+        #[cfg(windows)]
+        {
+            let mut sc_verb = crate::fav_identity::load_sidecar(&paths);
+            if let Some(entry) = sc_verb.entries.get_mut(&id_real) {
+                entry.canonical_path = Some(format!(r"\\?\{expected_src_canon}"));
+            }
+            crate::fav_identity::save_sidecar(&paths, &sc_verb).unwrap();
+        }
+
+        std::fs::rename(&canon_src, &canon_dst).unwrap();
+        let r_sidecar = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: expected_src_canon,
+                to: strip_windows_verbatim_prefix_str(
+                    &std::fs::canonicalize(&canon_dst).unwrap().to_string_lossy(),
+                )
+                .into_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_sidecar.moved, 1);
+        assert_eq!(r_sidecar.rewritten_ids.len(), 1);
+        let (old_id, new_id) = &r_sidecar.rewritten_ids[0];
+        assert_eq!(old_id, &id_real);
+        let after3 = load_favorites(&paths).unwrap();
+        assert!(
+            !after3.entries.contains_key(&id_real),
+            "old favourite id must be rewritten: {:?}",
+            after3.entries
+        );
+        let rewritten = after3
+            .entries
+            .get(new_id)
+            .expect("sidecar canonical_path must write new favourite entry");
+        let home_str = paths.home().map(|p| p.to_string_lossy().into_owned());
+        let fold_case = cfg!(windows)
+            || volume_case_insensitive(&canon_dst.to_string_lossy(), home_str.as_deref());
+        let actual_expanded = expand_tilde_with_home(&rewritten.path, home_str.as_deref());
+        let actual_canon =
+            canonicalize_existing_ancestor(&actual_expanded).unwrap_or(actual_expanded);
+        let expected_dst_canon = canonicalize_existing_ancestor(&canon_dst.to_string_lossy())
+            .unwrap_or_else(|| canon_dst.to_string_lossy().into_owned());
+        assert_eq!(
+            normalize_path_for_match(
+                strip_windows_verbatim_prefix_str(&actual_canon).as_ref(),
+                fold_case,
+            ),
+            normalize_path_for_match(
+                strip_windows_verbatim_prefix_str(&expected_dst_canon).as_ref(),
+                fold_case,
+            ),
+            "sidecar canonical_path must rewrite favourite to canon_dst: {:?}",
+            after3.entries
+        );
+    }
+
+    #[cfg(unix)]
+    fn setup_unchanged_symlink_star(
+        dir: &std::path::Path,
+    ) -> (Paths, std::path::PathBuf, String, String) {
+        let home = dir.join("home");
+        let x = home.join("data-x");
+        std::fs::create_dir_all(&x).unwrap();
+        std::fs::write(x.join("a.md"), b"x").unwrap();
+        std::os::unix::fs::symlink(&x, home.join("link")).unwrap();
+        let paths = Paths::under(dir.join("legion")).with_home(&home);
+        let target = paths.config_file(FavoritesFile::FILE);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let mut favs = FavoritesFile::default();
+        let id = favorite_id("tower", "~/link/a.md");
+        let mut rec = sample_record("a", "2026-01-10T10:00:00.000Z", "tower");
+        rec.machine = "tower".to_owned();
+        rec.path = "~/link/a.md".to_owned();
+        favs.entries.insert(id.clone(), rec.clone());
+        write_favorites_atomically(&target, &favs.to_toml_string()).unwrap();
+        crate::fav_identity::record_entry_blocking(&paths, &id, &rec, &home.join("link/a.md"));
+        (
+            paths,
+            home,
+            id,
+            x.join("a.md").to_string_lossy().into_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_canonical_cache_matches_unchanged_symlink_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _home, id, x_a) = setup_unchanged_symlink_star(dir.path());
+        std::fs::remove_file(&x_a).unwrap();
+        let r = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Removed {
+                path: x_a,
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.removed, 1);
+        let after = load_favorites(&paths).unwrap();
+        assert!(
+            !after.entries.contains_key(&id),
+            "unchanged symlink star must be tombstoned via verified canonical cache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_canonical_cache_matches_unchanged_symlink_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, home, id, x_a) = setup_unchanged_symlink_star(dir.path());
+        let x_b = home.join("data-x/b.md");
+        std::fs::rename(&x_a, &x_b).unwrap();
+        let r = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: x_a,
+                to: x_b.to_string_lossy().into_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.moved, 1);
+        assert_eq!(r.rewritten_ids.len(), 1);
+        let (old_id, new_id) = &r.rewritten_ids[0];
+        assert_eq!(old_id, &id);
+        let after = load_favorites(&paths).unwrap();
+        assert!(!after.entries.contains_key(&id));
+        let rewritten = after
+            .entries
+            .get(new_id)
+            .expect("unchanged symlink star must be rewritten via verified canonical cache");
+        let home_str = paths.home().map(|p| p.to_string_lossy().into_owned());
+        let fold_case = volume_case_insensitive(&x_b.to_string_lossy(), home_str.as_deref());
+        let actual_expanded = expand_tilde_with_home(&rewritten.path, home_str.as_deref());
+        let actual_canon =
+            canonicalize_existing_ancestor(&actual_expanded).unwrap_or(actual_expanded);
+        let expected_canon = canonicalize_existing_ancestor(&x_b.to_string_lossy())
+            .unwrap_or_else(|| x_b.to_string_lossy().into_owned());
+        assert_eq!(
+            normalize_path_for_match(&actual_canon, fold_case),
+            normalize_path_for_match(&expected_canon, fold_case)
+        );
+    }
+
+    #[cfg(unix)]
+    fn setup_retargeted_symlink_star(
+        dir: &std::path::Path,
+    ) -> (Paths, std::path::PathBuf, String, String) {
+        let home = dir.join("home");
+        let x = home.join("data-x");
+        let y = home.join("data-y");
+        std::fs::create_dir_all(&x).unwrap();
+        std::fs::create_dir_all(&y).unwrap();
+        std::fs::write(x.join("a.md"), b"x").unwrap();
+        std::fs::write(y.join("a.md"), b"y").unwrap();
+        std::os::unix::fs::symlink(&x, home.join("link")).unwrap();
+        let paths = Paths::under(dir.join("legion")).with_home(&home);
+        let target = paths.config_file(FavoritesFile::FILE);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let mut favs = FavoritesFile::default();
+        let id = favorite_id("tower", "~/link/a.md");
+        let mut rec = sample_record("a", "2026-01-10T10:00:00.000Z", "tower");
+        rec.machine = "tower".to_owned();
+        rec.path = "~/link/a.md".to_owned();
+        favs.entries.insert(id.clone(), rec.clone());
+        write_favorites_atomically(&target, &favs.to_toml_string()).unwrap();
+        // Capture identity while `~/link` points to `data-x`.
+        crate::fav_identity::record_entry_blocking(&paths, &id, &rec, &home.join("link/a.md"));
+        // Retarget `~/link` -> `data-y` where `a.md` is a different live file.
+        std::fs::remove_file(home.join("link")).unwrap();
+        std::os::unix::fs::symlink(&y, home.join("link")).unwrap();
+        (
+            paths,
+            home,
+            id,
+            x.join("a.md").to_string_lossy().into_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_canonical_cache_does_not_tombstone_live_retargeted_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _home, id, x_a) = setup_retargeted_symlink_star(dir.path());
+        std::fs::remove_file(&x_a).unwrap();
+        let r = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Removed {
+                path: x_a,
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.removed, 0);
+        let after = load_favorites(&paths).unwrap();
+        assert!(
+            after.entries.contains_key(&id),
+            "stale canonical_path cache must not tombstone a live retargeted symlink star"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_canonical_cache_does_not_move_live_retargeted_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, home, id, x_a) = setup_retargeted_symlink_star(dir.path());
+        let x_b = home.join("data-x/b.md");
+        std::fs::rename(&x_a, &x_b).unwrap();
+        let r = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: x_a,
+                to: x_b.to_string_lossy().into_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.moved, 0);
+        let after = load_favorites(&paths).unwrap();
+        assert!(
+            after.entries.contains_key(&id),
+            "stale canonical_path cache must not move a live retargeted symlink star"
+        );
+    }
+
+    #[tokio::test]
+    async fn fav_list_hides_denied_local_secrets_and_captures_identities_while_debounced() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let notes = home.join("notes");
+        let ssh_dir = home.join(".ssh");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(&home);
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
+        std::fs::write(
+            paths.config_file("policy.toml"),
+            r#"default = "owner"
+
+[roles.observer_unconfined]
+allow = ["effect:read"]
+
+[roles.observer_home]
+allow = ["effect:read"]
+paths = ["~/**"]
+
+[principals."phone:unconfined"]
+role = "observer_unconfined"
+
+[principals."phone:home"]
+role = "observer_home"
+"#,
+        )
+        .unwrap();
+
+        let live_file = notes.join("plan.md");
+        let secret_file = ssh_dir.join("id_backup");
+        std::fs::write(&live_file, b"ok").unwrap();
+        std::fs::write(&secret_file, b"secret").unwrap();
+
+        let t1 = "2026-01-10T10:00:00.000Z";
+        let mut favs = FavoritesFile::default();
+
+        let id_live = favorite_id("tower", &live_file.to_string_lossy());
+        let mut rec_live = sample_record("live", t1, "tower");
+        rec_live.machine = "tower".to_owned();
+        rec_live.path = live_file.to_string_lossy().into_owned();
+        favs.entries.insert(id_live.clone(), rec_live);
+
+        let id_secret = favorite_id("tower", &secret_file.to_string_lossy());
+        let mut rec_secret = sample_record("secret", t1, "tower");
+        rec_secret.machine = "tower".to_owned();
+        rec_secret.path = secret_file.to_string_lossy().into_owned();
+        favs.entries.insert(id_secret, rec_secret);
+
+        let missing_note = notes.join("missing.md");
+        let id_missing = favorite_id("tower", &missing_note.to_string_lossy());
+        let mut rec_missing = sample_record("missing", t1, "tower");
+        rec_missing.machine = "tower".to_owned();
+        rec_missing.path = missing_note.to_string_lossy().into_owned();
+        favs.entries.insert(id_missing, rec_missing);
+
+        write_favorites_atomically(
+            &paths.config_file(FavoritesFile::FILE),
+            &favs.to_toml_string(),
+        )
+        .unwrap();
+
+        // Pre-stamp `last_pass_unix_ms` to now so `maybe_refresh_for_list` is debounced (60 s),
+        // proving `fav.list` captures `id_live` directly via `record_uncaptured_entries_blocking`
+        // (kills U1).
+        let sc = crate::fav_identity::IdentitySidecar {
+            last_pass_unix_ms: Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+            ),
+            ..Default::default()
+        };
+        crate::fav_identity::save_sidecar(&paths, &sc).unwrap();
+
+        let mut reg = Registry::new();
+        register(&mut reg);
+        let node = Node::new(paths.clone(), reg);
+
+        // N4: Unconfined non-admin role must NOT see ~/.ssh/id_backup, but MUST see live + missing.
+        let mut call_unconfined = Call::new(Door::Cli, "fav.list", json!({}));
+        call_unconfined.as_principal = Some("phone:unconfined".to_owned());
+        let list_unconfined = node.call(call_unconfined).await.unwrap();
+        let paths_unconfined: Vec<&str> = list_unconfined["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert!(
+            !paths_unconfined.iter().any(|p| p.contains("id_backup")),
+            "unconfined non-admin role must not see secret favourite: {paths_unconfined:?}"
+        );
+        assert!(
+            paths_unconfined.iter().any(|p| p.ends_with("plan.md")),
+            "unconfined non-admin role must still see normal favourite: {paths_unconfined:?}"
+        );
+        assert!(
+            paths_unconfined.iter().any(|p| p.ends_with("missing.md")),
+            "unconfined non-admin role must still see missing normal favourite: {paths_unconfined:?}"
+        );
+
+        // N4: Confined role (`paths = ["~/**"]`) must ALSO not see ~/.ssh/id_backup.
+        let mut call_home = Call::new(Door::Cli, "fav.list", json!({}));
+        call_home.as_principal = Some("phone:home".to_owned());
+        let list_home = node.call(call_home).await.unwrap();
+        let paths_home: Vec<&str> = list_home["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert!(
+            !paths_home.iter().any(|p| p.contains("id_backup")),
+            "confined ~/** role must not see secret favourite: {paths_home:?}"
+        );
+
+        // U1: Even though `maybe_refresh_for_list` was debounced, `fav.list` captured `id_live`.
+        let sidecar_after = crate::fav_identity::load_sidecar(&paths);
+        assert!(
+            sidecar_after.entries.contains_key(&id_live),
+            "fav.list must capture uncaptured local favourite identity even while debounced"
+        );
     }
 }

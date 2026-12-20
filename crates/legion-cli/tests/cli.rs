@@ -486,3 +486,93 @@ fn thumb_reports_unsupported_with_hint_when_ffmpeg_is_not_on_path() {
     let hint = err["hint"].as_str().unwrap_or_default();
     assert!(hint.contains("ffmpeg"), "expected ffmpeg hint: {reply}");
 }
+
+#[test]
+fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
+    let home = Home::new_strict();
+    let notes = home.home().join("projects").join("app");
+    let plan = notes.join("plan.md");
+    std::fs::write(&plan, "# Plan\n").unwrap();
+
+    // Skip only if the runner's filesystem does not report birth times or stable identity.
+    if legion_os::file_id::birth_time(&plan).is_none()
+        || !legion_os::fs_kind::supports_stable_file_identity(&plan)
+    {
+        return;
+    }
+
+    let plan_str = plan.to_string_lossy().into_owned();
+    let add_args = json!({
+        "path": plan_str,
+        "label": "Roadmap",
+        "pinned": true,
+    })
+    .to_string();
+    let added = home.run(&["fav.add", "--args", &add_args]);
+    assert_eq!(added.code, 0, "stderr: {}", added.stderr);
+
+    // Rename outside Legion.
+    let roadmap = notes.join("roadmap.md");
+    let roadmap_str = roadmap.to_string_lossy().into_owned();
+    std::fs::rename(&plan, &roadmap).unwrap();
+
+    let mut followed = false;
+    for _ in 0..10 {
+        let listed = home.run(&["fav.list"]);
+        assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
+        let entries = listed.json()["entries"].as_array().unwrap().clone();
+        if let Some(entry) = entries.iter().find(|e| e["path"] == json!(roadmap_str)) {
+            assert_eq!(entry["label"], json!("Roadmap"));
+            assert_eq!(entry["pinned"], json!(true));
+            assert_eq!(entry["exists"], json!(true));
+            assert!(entry.get("gone").is_none(), "{entry:?}");
+            followed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        followed,
+        "expected fav.list to follow external rename to {roadmap_str}"
+    );
+
+    // Move into an OS-appropriate bin-shaped folder -> reported as `gone: "bin"`, never followed.
+    let bin_dir = if cfg!(windows) {
+        home.home().join("$Recycle.Bin")
+    } else if cfg!(target_os = "macos") {
+        home.home().join(".Trash")
+    } else {
+        home.home()
+            .join(".local")
+            .join("share")
+            .join("Trash")
+            .join("files")
+    };
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let trashed = bin_dir.join("roadmap.md");
+    std::fs::rename(&roadmap, &trashed).unwrap();
+
+    // Wait past the persisted newly-missing debounce (250 ms) stamped by the follow pass above,
+    // then verify `fav.list` reports `gone: "bin"` without following into trash.
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    let mut saw_bin = false;
+    let mut last_entries = Vec::new();
+    for _ in 0..20 {
+        let listed = home.run(&["fav.list"]);
+        assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
+        let entries = listed.json()["entries"].as_array().unwrap().clone();
+        if let Some(entry) = entries.iter().find(|e| e["path"] == json!(roadmap_str))
+            && entry["exists"] == json!(false)
+            && entry["gone"] == json!("bin")
+        {
+            saw_bin = true;
+            break;
+        }
+        last_entries = entries;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        saw_bin,
+        "expected fav.list to report gone=\"bin\" without following into trash; last entries: {last_entries:?}"
+    );
+}

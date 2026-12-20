@@ -5554,3 +5554,268 @@ async fn tags_reads_in_progress_wav_and_aiff_recordings_with_oversized_data_chun
     assert_eq!(arr[1]["ok"]["artist"], json!("Someone"));
     assert!((arr[1]["ok"]["duration_s"].as_f64().unwrap() - 2.0).abs() < 0.05);
 }
+
+#[tokio::test]
+async fn fs_move_and_remove_update_favorites_and_copy_does_not() {
+    let f = Fixture::new();
+    let notes = f.work.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let plan = notes.join("plan.md");
+    std::fs::write(&plan, "# Plan\n").unwrap();
+
+    // Star the folder and the file inside it.
+    let starred_file = f
+        .call(
+            "fav.add",
+            json!({"path": f.p(&plan), "label": "Roadmap", "pinned": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(starred_file["entry"]["path"], json!(f.p(&plan)));
+    let starred_dir = f
+        .call("fav.add", json!({"path": f.p(&notes)}))
+        .await
+        .unwrap();
+    assert_eq!(starred_dir["entry"]["path"], json!(f.p(&notes)));
+
+    // 1. Rename the file via fs.move -> favourite follows with label & pin kept.
+    let roadmap = notes.join("roadmap.md");
+    let mv_file = f
+        .call("fs.move", json!({"from": f.p(&plan), "to": f.p(&roadmap)}))
+        .await
+        .unwrap();
+    assert_eq!(mv_file["favorites_moved"], json!(1));
+
+    let list_after_file = f.call("fav.list", json!({})).await.unwrap();
+    let paths: Vec<&str> = list_after_file["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        paths.contains(&f.p(&roadmap).as_str()),
+        "expected renamed file favourite in {paths:?}"
+    );
+    assert!(
+        !paths.contains(&f.p(&plan).as_str()),
+        "old file favourite must be tombstoned: {paths:?}"
+    );
+    let moved_entry = list_after_file["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == json!(f.p(&roadmap)))
+        .unwrap();
+    assert_eq!(moved_entry["label"], json!("Roadmap"));
+    assert_eq!(moved_entry["pinned"], json!(true));
+
+    // 2. Rename the folder via fs.move -> both folder and nested file favourites follow.
+    let writing = f.work.join("writing");
+    let mv_dir = f
+        .call("fs.move", json!({"from": f.p(&notes), "to": f.p(&writing)}))
+        .await
+        .unwrap();
+    assert_eq!(mv_dir["favorites_moved"], json!(2));
+
+    let writing_roadmap = writing.join("roadmap.md");
+    let list_after_dir = f.call("fav.list", json!({})).await.unwrap();
+    let dir_paths: Vec<&str> = list_after_dir["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert!(dir_paths.contains(&f.p(&writing).as_str()), "{dir_paths:?}");
+    assert!(
+        dir_paths.contains(&f.p(&writing_roadmap).as_str()),
+        "{dir_paths:?}"
+    );
+
+    // 3. Copy the file -> favourites are unchanged (copy does not gain a star).
+    let copy_dst = writing.join("copy.md");
+    f.call(
+        "fs.copy",
+        json!({"from": f.p(&writing_roadmap), "to": f.p(&copy_dst)}),
+    )
+    .await
+    .unwrap();
+    let list_after_copy = f.call("fav.list", json!({})).await.unwrap();
+    assert_eq!(list_after_copy["entries"].as_array().unwrap().len(), 2);
+
+    // 4. Dry-run remove does not drop favourites; real recursive remove drops both.
+    f.call(
+        "fs.remove",
+        json!({"path": f.p(&writing), "recursive": true, "dry_run": true}),
+    )
+    .await
+    .unwrap();
+    let list_after_dry = f.call("fav.list", json!({})).await.unwrap();
+    assert_eq!(list_after_dry["entries"].as_array().unwrap().len(), 2);
+
+    f.call(
+        "fs.remove",
+        json!({"path": f.p(&writing), "recursive": true}),
+    )
+    .await
+    .unwrap();
+    let list_after_rm = f.call("fav.list", json!({})).await.unwrap();
+    assert!(
+        list_after_rm["entries"].as_array().unwrap().is_empty(),
+        "expected favourites removed after fs.remove, got {list_after_rm:?}"
+    );
+}
+
+#[tokio::test]
+async fn fs_move_rewrites_favorites_without_fav_set_and_never_fails_when_favorites_unreadable() {
+    let f = Fixture::new();
+    f.write_config(
+        "policy.toml",
+        r#"
+[principals.mover]
+role = "mover"
+
+[roles.mover]
+allow = ["fs.move", "fs.stat"]
+"#,
+    );
+    let src = f.work.join("alpha.md");
+    let dst = f.work.join("beta.md");
+    std::fs::write(&src, "hello").unwrap();
+
+    // Owner stars the file; `mover` has NO fav.set or fav.add grant.
+    f.call("fav.add", json!({"path": f.p(&src), "pinned": true}))
+        .await
+        .unwrap();
+
+    let mv = f
+        .call_as(
+            "mover",
+            "fs.move",
+            json!({"from": f.p(&src), "to": f.p(&dst)}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mv["favorites_moved"], json!(1));
+    assert!(dst.exists() && !src.exists());
+
+    let listed = f.call("fav.list", json!({})).await.unwrap();
+    let entries = listed["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["path"], json!(f.p(&dst)));
+    assert_eq!(entries[0]["pinned"], json!(true));
+
+    // Corrupt favorites.toml -> fs.move still succeeds and returns a note with favorites_moved omitted.
+    f.write_config("favorites.toml", "not valid toml [[[");
+    let dst2 = f.work.join("gamma.md");
+    let mv2 = f
+        .call("fs.move", json!({"from": f.p(&dst), "to": f.p(&dst2)}))
+        .await
+        .unwrap();
+    assert!(dst2.exists() && !dst.exists());
+    assert!(mv2.get("favorites_moved").is_none(), "{mv2:?}");
+    assert!(
+        mv2["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("favourites")),
+        "expected note explaining favourites update error, got {mv2:?}"
+    );
+}
+
+#[tokio::test]
+async fn fs_move_drops_auto_label_keeps_custom_label_and_follows_symlinked_folder_favorites() {
+    let f = Fixture::new();
+    let notes = f.work.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let plan = notes.join("plan.md");
+    std::fs::write(&plan, "# Plan\n").unwrap();
+
+    // Add star with label == filename (the way the shipped app sets it).
+    f.call(
+        "fav.add",
+        json!({"path": f.p(&plan), "label": "plan.md", "pinned": true}),
+    )
+    .await
+    .unwrap();
+
+    // Also add a second pinned favourite afterwards so we can verify pinned ordering doesn't jump.
+    let other = notes.join("other.md");
+    std::fs::write(&other, "# Other\n").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    f.call(
+        "fav.add",
+        json!({"path": f.p(&other), "label": "Custom", "pinned": true}),
+    )
+    .await
+    .unwrap();
+
+    let before = f.call("fav.list", json!({})).await.unwrap();
+    let before_entries = before["entries"].as_array().unwrap();
+    let plan_added_before = before_entries
+        .iter()
+        .find(|e| e["path"] == json!(f.p(&plan)))
+        .unwrap()["added_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let roadmap = notes.join("roadmap.md");
+    let mv = f
+        .call("fs.move", json!({"from": f.p(&plan), "to": f.p(&roadmap)}))
+        .await
+        .unwrap();
+    assert_eq!(mv["favorites_moved"], json!(1));
+
+    let after = f.call("fav.list", json!({})).await.unwrap();
+    let after_entries = after["entries"].as_array().unwrap();
+    let roadmap_entry = after_entries
+        .iter()
+        .find(|e| e["path"] == json!(f.p(&roadmap)))
+        .unwrap();
+    assert!(
+        roadmap_entry.get("label").is_none() || roadmap_entry["label"].is_null(),
+        "stale auto-label matching old file name must be dropped, got {roadmap_entry:?}"
+    );
+    assert_eq!(
+        roadmap_entry["added_at"].as_str(),
+        Some(plan_added_before.as_str()),
+        "renamed pinned item must keep its original added_at so it does not jump to the front"
+    );
+
+    // Move through a symlinked parent folder rewrites the stored symlink-form favourite too.
+    #[cfg(unix)]
+    {
+        let real_dir = f.work.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = f.work.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let doc = real_dir.join("doc.md");
+        std::fs::write(&doc, "hello").unwrap();
+
+        let link_doc = link_dir.join("doc.md");
+        let link_doc2 = link_dir.join("doc2.md");
+        f.call("fav.add", json!({"path": f.p(&link_doc)}))
+            .await
+            .unwrap();
+        let mv_link = f
+            .call(
+                "fs.move",
+                json!({"from": f.p(&link_doc), "to": f.p(&link_doc2)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mv_link["favorites_moved"], json!(1));
+        let listed = f.call("fav.list", json!({})).await.unwrap();
+        let link_paths: Vec<&str> = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
+        assert!(
+            link_paths.contains(&f.p(&link_doc2).as_str()),
+            "expected symlink-form favourite updated to {}, got {link_paths:?}",
+            f.p(&link_doc2)
+        );
+    }
+}

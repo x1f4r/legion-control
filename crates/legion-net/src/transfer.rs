@@ -3881,7 +3881,8 @@ impl Conn {
         } else {
             let (client_out, server_in) = tokio::io::duplex(CHUNK);
             let (server_out, client_in) = tokio::io::duplex(CHUNK);
-            let host = Host::new(ctx.paths().clone(), ctx.node_name());
+            let host =
+                Host::new(ctx.paths().clone(), ctx.node_name()).with_node(ctx.node().clone());
             let principal = ctx.principal().to_owned();
             let device = ctx.device().map(str::to_owned);
             let pairing_id = ctx.pairing_id().map(str::to_owned);
