@@ -406,6 +406,7 @@ fn recover_pending_at<F: SyncFs, S: IndexStore>(
                 winner_record,
                 loser_record,
                 winner_tmp,
+                claim_tmp,
                 conflict_already_present,
                 expected_local,
             } => {
@@ -415,6 +416,7 @@ fn recover_pending_at<F: SyncFs, S: IndexStore>(
                     winner_record,
                     loser_record,
                     winner_tmp,
+                    claim_tmp,
                     conflict_already_present,
                     expected_local,
                     now,
@@ -919,6 +921,7 @@ fn recover_conflict_local_loses<F: SyncFs, S: IndexStore>(
     mut winner_record: IndexRecord,
     mut loser_record: IndexRecord,
     winner_tmp: Option<String>,
+    claim_tmp: Option<String>,
     conflict_already_present: bool,
     expected_local: ExpectedLocalSnapshot,
     now: Timestamp,
@@ -926,6 +929,14 @@ fn recover_conflict_local_loses<F: SyncFs, S: IndexStore>(
     let orig_path = winner_record.path.clone();
     let conflict_path = loser_record.path.clone();
     let expected_staged = winner_record.hash.map(|h| (h, winner_record.size));
+
+    // A save may have raced the claim. Restore those bytes before deciding
+    // whether the winner can be installed, even for a beside-destination tmp.
+    if let Some(claim) = claim_tmp
+        && fs.stat_tmp(&claim)?.is_some()
+    {
+        put_back_or_preserve_tmp(fs, store, &claim, &orig_path, None, now)?;
+    }
 
     let winner_done = disk_matches_record(fs, &orig_path, &winner_record)?;
     let loser_done = disk_matches_record(fs, &conflict_path, &loser_record)?;
@@ -1541,6 +1552,7 @@ pub fn apply_local_rename<F: SyncFs, S: IndexStore>(
     let to_size = to_record.size;
 
     match ensure_ancestors_are_dirs(fs, store, &to_path, now) {
+        Err(err) if err.is_crash() || store.load_pending_op()?.is_some() => return Err(err),
         Ok(AncestorOutcome::Ready) => {}
         Ok(AncestorOutcome::ChangedRetry) => return Ok(ApplyOutcome::LocalChangedRetry),
         Ok(AncestorOutcome::Unstable) => {
@@ -1576,7 +1588,7 @@ pub fn apply_local_rename<F: SyncFs, S: IndexStore>(
         to_record: to_record.clone(),
         expected_from,
     };
-    write_pending_op(store, pending)?;
+    write_pending_op(store, pending, None, None)?;
 
     let res: Result<ApplyOutcome> = (|| {
         match fs.rename_live_to_live_no_replace(&from_path, &to_path) {
@@ -1790,6 +1802,9 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                     }
                 }
                 match ensure_ancestors_are_dirs(fs, store, &path, now) {
+                    Err(err) if err.is_crash() || store.load_pending_op()?.is_some() => {
+                        return Err(err);
+                    }
                     Ok(AncestorOutcome::Ready) => {
                         created_ancestors.insert(anc.to_string());
                     }
@@ -2251,6 +2266,7 @@ fn apply_fetch<F: SyncFs, S: IndexStore>(
 
     // 2. Ensure ancestors are live directories.
     match ensure_ancestors_are_dirs(fs, store, &path, now) {
+        Err(err) if err.is_crash() || store.load_pending_op()?.is_some() => return Err(err),
         Ok(AncestorOutcome::Ready) => {}
         Ok(AncestorOutcome::ChangedRetry) => {
             discard_staged_tmp(fs, store, staged_tmp.as_deref())?;
@@ -2357,7 +2373,7 @@ fn apply_fetch<F: SyncFs, S: IndexStore>(
         bin_entry: bin_entry.clone(),
         expected_local,
     };
-    write_pending_op_and_unregister_tmps(store, pending, staged_tmp.iter().cloned().collect())?;
+    write_pending_op(store, pending, None, staged_tmp.as_deref())?;
 
     let target_size = target.size;
     let res: Result<ApplyOutcome> = (|| {
@@ -2846,7 +2862,7 @@ fn apply_delete<F: SyncFs, S: IndexStore>(
         bin_entry: bin_entry.clone(),
         expected_local,
     };
-    write_pending_op(store, pending)?;
+    write_pending_op(store, pending, None, None)?;
 
     let res: Result<ApplyOutcome> = (|| {
         let mut persisted_bins = Vec::new();
@@ -3068,14 +3084,20 @@ fn apply_conflict_local_loses<F: SyncFs, S: IndexStore>(
     finalize_independent_conflict_version(store, &mut loser_record)?;
 
     let expected_local = snapshot_local(existing.as_ref());
+    let claim_tmp = if conflict_already_present && loser_record.kind == EntryKind::File {
+        Some(alloc_tmp_name_for(fs, "confclaim", &orig_path)?)
+    } else {
+        None
+    };
     let pending = PendingOp::ConflictLocalLoses {
         winner_record: winner_record.clone(),
         loser_record: loser_record.clone(),
         winner_tmp: winner_tmp.clone(),
+        claim_tmp: claim_tmp.clone(),
         conflict_already_present,
         expected_local,
     };
-    write_pending_op_and_unregister_tmps(store, pending, winner_tmp.iter().cloned().collect())?;
+    write_pending_op(store, pending, None, winner_tmp.as_deref())?;
 
     let res: Result<ApplyOutcome> = (|| {
         let mut persisted_bins = Vec::new();
@@ -3226,7 +3248,10 @@ fn apply_conflict_local_loses<F: SyncFs, S: IndexStore>(
                     let _ = fs.remove_empty_dir_live(&orig_path);
                 }
                 EntryKind::File => {
-                    let claim = alloc_tmp_name_for(fs, "confclaim", &orig_path)?;
+                    let claim = claim_tmp.ok_or_else(|| SyncError::CorruptData {
+                        context: "conflict placement".into(),
+                        detail: "missing claim for existing conflict copy".into(),
+                    })?;
                     match fs.move_live_to_tmp_no_replace(&orig_path, &claim) {
                         Ok(()) => {}
                         Err(err) if is_mid_apply_race_error(&err) => {
@@ -3532,7 +3557,7 @@ fn apply_conflict_remote_loses<F: SyncFs, S: IndexStore>(
         conflict_already_present,
         expected_local,
     };
-    write_pending_op_and_unregister_tmps(store, pending, loser_tmp.iter().cloned().collect())?;
+    write_pending_op(store, pending, None, loser_tmp.as_deref())?;
 
     let res: Result<ApplyOutcome> = (|| {
         if !conflict_already_present {
@@ -3716,14 +3741,20 @@ fn ensure_ancestors_are_dirs<F: SyncFs, S: IndexStore>(
                 if already {
                     record_disk_stat(fs, &conflict_path, &mut loser)?;
                 }
+                let claim_tmp = if already && loser.kind == EntryKind::File {
+                    Some(alloc_tmp_name_for(fs, "ancclaim", anc)?)
+                } else {
+                    None
+                };
                 let pending = PendingOp::ConflictLocalLoses {
                     winner_record: dir_record.clone(),
                     loser_record: loser.clone(),
                     winner_tmp: None,
+                    claim_tmp: claim_tmp.clone(),
                     conflict_already_present: already,
                     expected_local: snapshot_local(Some(&rec)),
                 };
-                write_pending_op(store, pending)?;
+                write_pending_op(store, pending, None, None)?;
 
                 let anc_res: Result<AncestorOutcome> = (|| {
                     let mut persisted_bins = Vec::new();
@@ -3822,7 +3853,10 @@ fn ensure_ancestors_are_dirs<F: SyncFs, S: IndexStore>(
                     } else {
                         match loser.kind {
                             EntryKind::File => {
-                                let claim = alloc_tmp_name_for(fs, "ancclaim", anc)?;
+                                let claim = claim_tmp.ok_or_else(|| SyncError::CorruptData {
+                                    context: "conflict placement".into(),
+                                    detail: "missing claim for existing conflict copy".into(),
+                                })?;
                                 match fs.move_live_to_tmp_no_replace(anc, &claim) {
                                     Ok(()) => {}
                                     Err(err) if is_mid_apply_race_error(&err) => {
@@ -4516,13 +4550,7 @@ pub fn restore_from_bin<F: SyncFs, S: IndexStore>(
         replacement_bin: replacement_bin.clone(),
         expected_local,
     };
-    let pre_batch = StoreBatch {
-        folder_meta: Some(meta),
-        set_pending_op: Some(Some(pending)),
-        remove_staged_tmps: staged_tmp.iter().cloned().collect(),
-        ..StoreBatch::default()
-    };
-    store.apply_batch(pre_batch)?;
+    write_pending_op(store, pending, Some(meta), staged_tmp.as_deref())?;
 
     let res: Result<String> = (|| {
         let mut persisted_bins = Vec::new();
@@ -4828,12 +4856,7 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
                 bin_entry: bin_entry.clone(),
                 expected_local: snapshot_local(Some(&conflict_rec)),
             };
-            let pre_batch = StoreBatch {
-                folder_meta: Some(meta),
-                set_pending_op: Some(Some(pending)),
-                ..StoreBatch::default()
-            };
-            store.apply_batch(pre_batch)?;
+            write_pending_op(store, pending, Some(meta), None)?;
 
             let res: Result<()> = (|| {
                 let mut persisted_bins = Vec::new();
@@ -5028,12 +5051,7 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
                 expected_orig: snapshot_local(orig_rec.as_ref()),
                 expected_conflict: snapshot_local(Some(&conflict_rec)),
             };
-            let pre_batch = StoreBatch {
-                folder_meta: Some(meta),
-                set_pending_op: Some(Some(pending)),
-                ..StoreBatch::default()
-            };
-            store.apply_batch(pre_batch)?;
+            write_pending_op(store, pending, Some(meta), None)?;
 
             let res: Result<()> = (|| {
                 let mut persisted_bins = Vec::new();
@@ -6110,19 +6128,6 @@ fn unregister_staged_tmp<S: IndexStore>(store: &mut S, tmp_name: &str) -> Result
     })
 }
 
-fn write_pending_op_and_unregister_tmps<S: IndexStore>(
-    store: &mut S,
-    op: PendingOp,
-    remove_staged_tmps: Vec<String>,
-) -> Result<()> {
-    let batch = StoreBatch {
-        set_pending_op: Some(Some(op)),
-        remove_staged_tmps,
-        ..StoreBatch::default()
-    };
-    store.apply_batch(batch)
-}
-
 fn mark_needs_rescan<S: IndexStore>(store: &mut S, paths: &[&str]) -> Result<()> {
     let mut meta = load_meta_required(store)?;
     let mut changed = false;
@@ -6470,12 +6475,27 @@ fn bin_entry_if_present<F: SyncFs>(
     }
 }
 
-fn write_pending_op<S: IndexStore>(store: &mut S, op: PendingOp) -> Result<()> {
-    let batch = StoreBatch {
+// The store has a single recovery slot. Never replace a live intent, even
+// if a caller continues after an interrupted apply. Commit the new ownership
+// and any associated clock update together.
+fn write_pending_op<S: IndexStore>(
+    store: &mut S,
+    op: PendingOp,
+    folder_meta: Option<FolderMeta>,
+    staged_tmp: Option<&str>,
+) -> Result<()> {
+    if store.load_pending_op()?.is_some() {
+        return Err(SyncError::Storage {
+            context: "start sync placement".into(),
+            detail: "the previous operation still needs recovery".into(),
+        });
+    }
+    store.apply_batch(StoreBatch {
+        folder_meta,
         set_pending_op: Some(Some(op)),
+        remove_staged_tmps: staged_tmp.into_iter().map(str::to_owned).collect(),
         ..StoreBatch::default()
-    };
-    store.apply_batch(batch)
+    })
 }
 
 fn clear_pending_op<S: IndexStore>(store: &mut S) -> Result<()> {

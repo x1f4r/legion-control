@@ -6,7 +6,7 @@ mod safety_common;
 
 use std::fs;
 
-use legion_sync::IndexStore;
+use legion_sync::{IndexStore, SyncFs};
 use safety_common::*;
 
 /// pi has not yet heard that nas joined; it pulls records nas touched from tower.
@@ -621,4 +621,148 @@ fn m8_joining_member_mid_page_deferral_after_pruning_preserves_fingerprints() {
         fs::read_to_string(t.join("laptop/f4.txt")).unwrap(),
         "unscanned-newer-bytes"
     );
+}
+
+fn interrupted_replacement(
+    t: &std::path::Path,
+) -> legion_sync::SyncEngine<HookFs, legion_sync::RedbIndexStore> {
+    let members = ["tower", "pi"];
+    let mut tower = open_real(&t.join("tower"), &t.join("tower.redb"), "tower", &members);
+    let mut pi = open_hook(&t.join("pi"), &t.join("pi.redb"), "pi", &members);
+    fs::write(t.join("tower/doc"), b"original").unwrap();
+    tower.scan(ts(0)).unwrap();
+    pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(1))
+        .unwrap();
+    fs::write(t.join("tower/doc"), b"remote replacement").unwrap();
+    tower.scan(ts(10)).unwrap();
+
+    // Force the claim-then-rename path on every platform. Both versions are now
+    // in temporary files and only the pending operation knows which is which.
+    pi.fs_mut().no_exchange = true;
+    pi.fs_mut().no_replace_backup = true;
+    pi.fs()
+        .add("move_live_to_tmp_no_replace", When::After, 1, || Act::Crash);
+    assert!(
+        pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(11))
+            .unwrap_err()
+            .is_crash()
+    );
+    assert!(pi.fs().all_fired());
+    assert!(pi.store().load_pending_op().unwrap().is_some());
+    assert!(!t.join("pi/doc").exists());
+    pi.fs().clear();
+    pi
+}
+
+#[test]
+fn rotation_recovers_interrupted_replacement_before_resequencing() {
+    for (lost_token, reopen) in [(true, true), (false, true), (false, false)] {
+        let tmp = scratch();
+        let t = tmp.path();
+        let root = t.join("pi");
+        let mut pi = interrupted_replacement(t);
+        let mut marker = pi.fs().read_marker().unwrap().unwrap();
+        let old_inc = marker.incarnation;
+        if lost_token {
+            fs::remove_dir_all(token_store_dir(&root, "pi")).unwrap();
+        } else {
+            marker.incarnation = if old_inc == 1 { 2 } else { 1 };
+            pi.fs().write_marker(&marker).unwrap();
+        }
+        if reopen {
+            drop(pi);
+            pi = open_hook(&root, &t.join("pi.redb"), "pi", &["tower", "pi"]);
+        } else {
+            pi.retry_held_back_local(ts(20)).unwrap();
+        }
+
+        let meta = pi.meta().unwrap();
+        assert_ne!(meta.incarnation, old_inc);
+        assert_ne!(meta.incarnation, marker.incarnation);
+        assert!(pi.store().load_pending_op().unwrap().is_none());
+        assert_eq!(fs::read(root.join("doc")).unwrap(), b"remote replacement");
+        let bin = pi.list_bin().unwrap();
+        assert_eq!(bin.len(), 1);
+        assert_eq!(
+            fs::read(root.join(".legion-sync/bin").join(&bin[0].storage_name)).unwrap(),
+            b"original"
+        );
+        assert!(pi.fs().list_tmp().unwrap().is_empty());
+        let doc = pi.store().get_record("doc").unwrap().unwrap();
+        assert_eq!(doc.hash, Some(pi.fs().hash_live("doc").unwrap().0));
+        assert_eq!((doc.seq, meta.local_seq), (1, 1));
+        assert_eq!(
+            meta.head_fingerprint,
+            Some(legion_sync::chain_fingerprint(
+                None,
+                1,
+                doc.head_fingerprint()
+            ))
+        );
+        assert_eq!(
+            pi.store().get_seq_fingerprint(1).unwrap(),
+            meta.head_fingerprint
+        );
+        assert_eq!(pi.store().get_seq_fingerprint(2).unwrap(), None);
+    }
+}
+
+#[test]
+fn rotation_stops_if_recovery_cannot_inspect_the_claim() {
+    let tmp = scratch();
+    let mut pi = interrupted_replacement(tmp.path());
+    let pending = pi.store().load_pending_op().unwrap();
+    let old = pi.meta().unwrap();
+    let mut marker = pi.fs().read_marker().unwrap().unwrap();
+    marker.incarnation = if old.incarnation == 1 { 2 } else { 1 };
+    pi.fs().write_marker(&marker).unwrap();
+    pi.fs().add("stat_live", When::Before, 1, || {
+        Act::Err(legion_sync::FsErrorKind::PermissionDenied)
+    });
+    assert!(pi.retry_held_back_local(ts(20)).is_err());
+    assert!(pi.fs().all_fired());
+    assert_eq!(pi.meta().unwrap(), old);
+    assert_eq!(pi.fs().read_marker().unwrap(), Some(marker));
+    assert_eq!(pi.store().load_pending_op().unwrap(), pending);
+}
+
+#[test]
+fn rotation_never_replays_a_claim_on_an_unidentified_folder() {
+    let tmp = scratch();
+    let t = tmp.path();
+    let root = t.join("pi");
+    let mut pi = interrupted_replacement(t);
+    let pending = pi.store().load_pending_op().unwrap();
+    let original = pi.fs().read_marker().unwrap().unwrap();
+    let mut wrong = original.clone();
+    wrong.member_id = "tower".to_string();
+    pi.fs().write_marker(&wrong).unwrap();
+    assert!(matches!(
+        pi.recover(),
+        Err(legion_sync::SyncError::FolderUnavailable { .. })
+    ));
+    assert_eq!(pi.store().load_pending_op().unwrap(), pending);
+    drop(pi);
+    fs::remove_dir_all(token_store_dir(&root, "pi")).unwrap();
+    fs::write(root.join("unrelated"), b"other folder").unwrap();
+    for marker in [Some(wrong), None] {
+        if marker.is_none() {
+            fs::remove_file(root.join(legion_sync::SYNC_MARKER_FILE)).unwrap();
+        }
+        let mut pi = open_hook(&root, &t.join("pi.redb"), "pi", &["tower", "pi"]);
+        assert!(matches!(
+            pi.scan(ts(20)),
+            Err(legion_sync::SyncError::FolderUnavailable { .. })
+        ));
+        assert_eq!(pi.store().load_pending_op().unwrap(), pending);
+        assert_eq!(pi.fs().read_marker().unwrap(), marker);
+        assert!(!root.join("doc").exists());
+        if marker.is_none() {
+            // The drive returns without a restart. The lost token still requires rotation.
+            pi.fs().write_marker(&original).unwrap();
+            assert!(pi.recover().unwrap().recovered_pending_op);
+            assert_ne!(pi.meta().unwrap().incarnation, original.incarnation);
+            assert_eq!(fs::read(root.join("doc")).unwrap(), b"remote replacement");
+        }
+    }
 }

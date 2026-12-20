@@ -1810,6 +1810,10 @@ pub enum PendingOp {
         loser_record: IndexRecord,
         /// Staged filename inside `.legion-sync/tmp/` for the winning remote file, if a file.
         winner_tmp: Option<String>,
+        /// The local file claimed when an identical conflict copy already exists.
+        /// May be beside the destination, outside the central temporary directory.
+        #[serde(default)]
+        claim_tmp: Option<String>,
         /// `true` if `loser_record.path` already held identical bytes before this op.
         conflict_already_present: bool,
         /// Expected disk state at `winner_record.path` prior to mutation.

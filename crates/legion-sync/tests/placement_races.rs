@@ -1624,3 +1624,122 @@ fn held_retries_continue_after_a_path_error_without_pending_work() {
         assert!(!t.join("pi/other").exists());
     }
 }
+
+#[test]
+fn ancestor_recovery_failure_stops_placement_until_restart() {
+    use legion_sync::{BinReason, ReconcileDecision, apply};
+
+    let tmp = scratch();
+    let t = tmp.path();
+    let (mut tower, mut pi) = two_members(t);
+    fs::create_dir_all(t.join("tower/a/b")).unwrap();
+    tower.scan(ts(10)).unwrap();
+    fs::write(t.join("pi/a"), b"local file").unwrap();
+    pi.scan(ts(10)).unwrap();
+    let disk = HookFs::new(&t.join("pi"));
+    // Both the change to a directory and the immediate recovery fail.
+    for _ in 0..2 {
+        disk.add_matching(
+            "create_dir_all_live",
+            When::Before,
+            |p, _| p == "a",
+            || Act::Err(FsErrorKind::PermissionDenied),
+        );
+    }
+    let result = apply::apply_decision(
+        &disk,
+        pi.store_mut(),
+        &EnginePeer::new(&tower, "pi"),
+        ReconcileDecision::Fetch {
+            record: tower.store().get_record("a/b").unwrap().unwrap(),
+            bin_reason: BinReason::ReplacedByPeer,
+            bump_clock: false,
+        },
+        &Default::default(),
+        &Default::default(),
+        ts(20),
+    );
+    assert!(disk.all_fired(), "{:?}", disk.log.borrow());
+    assert!(result.is_err(), "{result:?}");
+    let pending = pi.store().load_pending_op().unwrap().unwrap();
+    // Even a direct second apply must not overwrite the outstanding intent.
+    let mut next = tower.store().get_record("a/b").unwrap().unwrap();
+    next.path = "c".into();
+    assert!(
+        apply::apply_decision(
+            &disk,
+            pi.store_mut(),
+            &EnginePeer::new(&tower, "pi"),
+            ReconcileDecision::Fetch {
+                record: next,
+                bin_reason: BinReason::ReplacedByPeer,
+                bump_clock: false
+            },
+            &Default::default(),
+            &Default::default(),
+            ts(21)
+        )
+        .is_err()
+    );
+    assert_eq!(pi.store().load_pending_op().unwrap(), Some(pending));
+    assert!(!t.join("pi/c").exists());
+    drop(pi);
+    let pi = open_hook(&t.join("pi"), &t.join("pi.redb"), "pi", &["tower", "pi"]);
+    assert!(pi.store().load_pending_op().unwrap().is_none());
+    assert!(t.join("pi/a").is_dir());
+    assert_eq!(where_is(&t.join("pi"), b"local file").len(), 1);
+}
+
+#[test]
+fn conflict_claim_beside_destination_survives_crash_and_racing_save() {
+    use legion_sync::{ReconcileDecision, apply};
+
+    let tmp = scratch();
+    let t = tmp.path();
+    let (mut tower, mut pi) = two_members(t);
+    for root in ["tower", "pi"] {
+        fs::create_dir(t.join(root).join("nested")).unwrap();
+    }
+    fs::write(t.join("tower/nested/doc"), b"remote winner").unwrap();
+    fs::write(t.join("pi/nested/doc"), b"local loser").unwrap();
+    tower.scan(ts(10)).unwrap();
+    pi.scan(ts(10)).unwrap();
+    let mut loser_record = pi.store().get_record("nested/doc").unwrap().unwrap();
+    loser_record.path = "nested/conflict".into();
+    fs::write(t.join("pi/nested/conflict"), b"local loser").unwrap();
+
+    let mut disk = HookFs::new(&t.join("pi"));
+    disk.force_local_staging = true;
+    let original = t.join("pi/nested/doc");
+    disk.add("move_live_to_tmp_no_replace", When::Before, 1, move || {
+        fs::write(&original, b"newest local save").unwrap();
+        Act::Continue
+    });
+    disk.add("move_live_to_tmp_no_replace", When::After, 1, || Act::Crash);
+    let result = apply::apply_decision(
+        &disk,
+        pi.store_mut(),
+        &EnginePeer::new(&tower, "pi"),
+        ReconcileDecision::ConflictLocalLoses {
+            winner_record: tower.store().get_record("nested/doc").unwrap().unwrap(),
+            loser_record,
+            bump_winner_clock: false,
+        },
+        &Default::default(),
+        &Default::default(),
+        ts(20),
+    );
+    assert!(disk.all_fired() && result.unwrap_err().is_crash());
+    drop(pi);
+    let pi = open_hook(&t.join("pi"), &t.join("pi.redb"), "pi", &["tower", "pi"]);
+    assert!(pi.store().load_pending_op().unwrap().is_none());
+    assert_eq!(
+        fs::read(t.join("pi/nested/conflict")).unwrap(),
+        b"local loser"
+    );
+    assert_eq!(
+        fs::read(t.join("pi/nested/doc")).unwrap(),
+        b"newest local save"
+    );
+    assert_eq!(fs::read_dir(t.join("pi/nested")).unwrap().count(), 2);
+}
