@@ -1176,8 +1176,7 @@ impl SyncFs for RealFs {
 
     fn hash_bin(&self, bin_name: &str) -> Result<(Hash, u64)> {
         let full = self.resolve_bin(bin_name)?;
-        let mut file = File::open(&full)
-            .map_err(|e| SyncError::from_io(Some(format!("{SYNC_BIN_DIR}/{bin_name}")), e))?;
+        let mut file = open_sync_file(&full, &format!("{SYNC_BIN_DIR}/{bin_name}"))?;
         hash_reader(&mut file).map_err(SyncError::from)
     }
 
@@ -1185,8 +1184,7 @@ impl SyncFs for RealFs {
         let src_path = self.resolve_bin(bin_data_name)?;
         let dst_path = self.resolve_tmp(tmp_name, true)?;
         let label = Self::tmp_label(tmp_name);
-        let mut src = File::open(&src_path)
-            .map_err(|e| SyncError::from_io(Some(format!("{SYNC_BIN_DIR}/{bin_data_name}")), e))?;
+        let mut src = open_sync_file(&src_path, &format!("{SYNC_BIN_DIR}/{bin_data_name}"))?;
         let mut dst = create_private_file(&dst_path)
             .map_err(|e| SyncError::from_io(Some(label.clone()), e))?;
         io::copy(&mut src, &mut dst).map_err(|e| SyncError::from_io(Some(label.clone()), e))?;
@@ -1563,7 +1561,11 @@ fn create_private_file(path: &Path) -> io::Result<File> {
 }
 
 fn open_sync_file(path: &Path, label: &str) -> Result<File> {
-    use legion_os::open_regular::{OpenRegularError, open_regular_read};
+    use legion_os::open_regular::OpenRegularError;
+    #[cfg(not(unix))]
+    use legion_os::open_regular::open_regular_read;
+    #[cfg(unix)]
+    use legion_os::open_regular::open_regular_read_nofollow as open_regular_read;
     match open_regular_read(path) {
         Ok((file, _)) => Ok(file),
         Err(OpenRegularError::Io(err)) => Err(SyncError::from_io(Some(label.to_string()), err)),

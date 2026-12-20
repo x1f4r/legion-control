@@ -36,6 +36,13 @@ pub fn open_regular_read(path: &Path) -> std::result::Result<(File, Metadata), O
     platform::open_regular_read_impl(path)
 }
 
+/// Like [`open_regular_read`], but also refuses a symlink in the final path component
+/// at open time. The caller is responsible for the parent directories.
+#[cfg(unix)]
+pub fn open_regular_read_nofollow(path: &Path) -> Result<(File, Metadata), OpenRegularError> {
+    platform::open_unix(path, false)
+}
+
 #[cfg(unix)]
 mod platform {
     use std::fs::{self, File, Metadata, OpenOptions};
@@ -49,12 +56,15 @@ mod platform {
 
     const EWOULDBLOCK_RETRY_DELAYS_MS: [u64; 5] = [5, 10, 20, 40, 80];
 
-    fn precheck_regular_type(path: &Path) -> std::result::Result<(), OpenRegularError> {
+    fn precheck_regular_type(
+        path: &Path,
+        follow: bool,
+    ) -> std::result::Result<(), OpenRegularError> {
         // No-follow stat first so FIFOs, sockets, and device nodes (such as serial ports) are
         // refused before ever calling `open()` — avoiding side effects like waking a blocked FIFO
         // writer or toggling modem control lines.
         let lmeta = fs::symlink_metadata(path).map_err(OpenRegularError::Io)?;
-        let meta = if lmeta.file_type().is_symlink() {
+        let meta = if follow && lmeta.file_type().is_symlink() {
             fs::metadata(path).map_err(OpenRegularError::Io)?
         } else {
             lmeta
@@ -71,17 +81,24 @@ mod platform {
     pub(super) fn open_regular_read_impl(
         path: &Path,
     ) -> std::result::Result<(File, Metadata), OpenRegularError> {
+        open_unix(path, true)
+    }
+
+    pub(super) fn open_unix(
+        path: &Path,
+        follow: bool,
+    ) -> Result<(File, Metadata), OpenRegularError> {
+        let flags = libc::O_NONBLOCK | libc::O_NOCTTY | if follow { 0 } else { libc::O_NOFOLLOW };
         let mut attempt = 0usize;
         let file = loop {
-            precheck_regular_type(path)?;
+            precheck_regular_type(path, follow)?;
 
-            match OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-                .open(path)
-            {
+            match OpenOptions::new().read(true).custom_flags(flags).open(path) {
                 Ok(file) => break file,
                 Err(err) => {
+                    if !follow && err.raw_os_error() == Some(libc::ELOOP) {
+                        return Err(OpenRegularError::NotRegularFile);
+                    }
                     // Opening a regular file under a write lease with `O_NONBLOCK` can return
                     // `EWOULDBLOCK`/`EAGAIN` briefly while the lease breaks; retry with short
                     // backoff while re-checking the file type on every attempt.
@@ -231,6 +248,22 @@ mod tests {
         assert!(matches!(
             open_regular_read(dir.path()),
             Err(OpenRegularError::IsDirectory)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_opt_in_open_refuses_a_symlink_to_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("regular");
+        let link = dir.path().join("alias");
+        fs::write(&target, b"example").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_regular_read(&link).is_ok());
+        assert!(open_regular_read_nofollow(&target).is_ok());
+        assert!(matches!(
+            open_regular_read_nofollow(&link),
+            Err(OpenRegularError::NotRegularFile)
         ));
     }
 
