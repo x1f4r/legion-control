@@ -22,13 +22,30 @@ if [[ "$component" == all || "$component" == scripts ]]; then
   node scripts/check-private-data.mjs
 fi
 if [[ "$component" == all || "$component" == rust ]]; then
+  # The Windows real-disk suites compete with short CLI sync deadlines.
+  # Use --workspace for both groups so Cargo resolves the same features.
+  case "${LEGION_TEST_GROUP:-all}" in
+    native|disk)
+      [[ "$component" == rust && -n "${LEGION_TEST_JOBS:-}" ]] || exit 2
+      set -- review3_resilience review4_resilience review5_resilience review6_resilience \
+        review_probes real_disk simulator placement_races
+      if [[ "$LEGION_TEST_GROUP" == disk ]]; then
+        selection=()
+        for name in "$@"; do selection+=(--test "$name"); done
+        cargo test --workspace --locked --no-run --message-format=json-render-diagnostics "${selection[@]}" |
+          node scripts/check-rust-tests.mjs "$@"
+        exit 0
+      fi ;;
+    all) set -- ;;
+    *) echo "Invalid LEGION_TEST_GROUP" >&2; exit 2 ;;
+  esac
   # --locked holds the build to the committed Cargo.lock, so a check never resolves a dependency anew.
   cargo fmt --all --check
   cargo clippy --workspace --all-targets --locked -- -D warnings
   # --no-fail-fast: one failing crate must not hide what every later crate would have said on this system.
   if [[ -n "${LEGION_TEST_JOBS:-}" ]]; then
     cargo test --workspace --locked --no-run --message-format=json-render-diagnostics |
-      node scripts/check-rust-tests.mjs
+      node scripts/check-rust-tests.mjs "$@"
   else
     cargo test --workspace --locked --no-fail-fast
   fi

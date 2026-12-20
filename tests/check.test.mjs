@@ -123,3 +123,41 @@ esac
   assert.match(partial.stderr, /Incomplete Cargo test build/);
   assert.equal(partial.calls.some(call => call.startsWith(prefix)), false);
 });
+
+test('Windows shards run the full suite once and isolate transfer failures', { skip: process.platform === 'win32' }, (t) => {
+  const { run, write } = scratch(t);
+  write('scripts/check-rust-tests.mjs', fs.readFileSync(path.join(repository, 'scripts', 'check-rust-tests.mjs')));
+  write('bin/node', '#!/bin/sh\nif [ "$1" = scripts/check-rust-tests.mjs ]; then exec "$LEGION_TEST_NODE" "$@"; fi\n', 0o755);
+  write('bin/cargo', `#!/bin/sh
+printf '%s\\n' "$*" >> "$LEGION_TEST_CALLS"
+case "$*" in
+  "metadata "*) echo '{"packages":[]}' ;;
+  *--no-run*)
+    for name in $TARGETS; do
+      printf '{"reason":"compiler-artifact","profile":{"test":true},"package_id":"cli","target":{"name":"%s","kind":["test"]},"executable":"test"}\\n' "$name"
+    done
+    echo '{"reason":"build-finished","success":true}' ;;
+  *"--test transfer") exit 42 ;;
+esac
+`, 0o755);
+  const disk = 'review3_resilience review4_resilience review5_resilience review6_resilience review_probes real_disk simulator placement_races';
+  const check = (group, targets) => run('rust', { LEGION_TEST_JOBS: '2', LEGION_TEST_GROUP: group, TARGETS: targets });
+  const executed = result => result.calls.filter(call => call.includes('--no-fail-fast')).map(call => call.split('--no-fail-fast ')[1]);
+  const heavy = check('disk', disk);
+  assert.equal(heavy.status, 0, heavy.stderr);
+  const selections = disk.split(' ').map(name => '--test ' + name);
+  assert.ok(heavy.calls.find(call => call.includes('--no-run')).endsWith(selections.join(' ')));
+  assert.deepEqual(executed(heavy).sort(), selections.sort());
+
+  const native = check('native', `other ${disk} transfer`);
+  assert.equal(native.status, 1, native.stderr);
+  assert.match(native.stderr, /Failed: cargo test --workspace --test transfer/);
+  assert.equal(executed(native)[0], '--test transfer');
+  assert.deepEqual(executed(native).slice(1).sort(), ['--doc', '--lib --bins', '--test other']);
+  for (const group of ['native', 'disk']) {
+    const missing = check(group, 'review3_resilience');
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /Missing disk test/);
+    assert.deepEqual(executed(missing), []);
+  }
+});

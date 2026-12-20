@@ -86,7 +86,14 @@ test('the scripts and Rust legs run across Linux, macOS and Windows, and UI brow
 
 test('Rust CI keeps all native tests, isolated builds and release throughput checks', () => {
   const native = job('rust');
-  assert.match(native, /LEGION_TEST_JOBS: '[2-9]'/);
+  assert.match(native, /LEGION_TEST_JOBS: .*runner.os == 'Windows' && '3' \|\| '5'/);
+  assert.match(native, /LEGION_TEST_GROUP: .*runner.os == 'Windows' && 'native' \|\| 'all'/);
+  const disk = job('windows-disk');
+  assert.match(disk, /runs-on: windows-latest/);
+  assert.equal(disk.match(/^    if: .+$/m)?.[0], native.match(/^    if: .+$/m)?.[0]);
+  assert.match(disk, /bash scripts\/check\.sh rust/);
+  assert.match(disk, /LEGION_TEST_GROUP: disk/);
+  assert.match(disk, /LEGION_TEST_JOBS: '2'/);
   const throughput = job('rust-throughput');
   assert.match(throughput, /\["ubuntu-latest", "windows-latest"\]/);
   assert.equal(throughput.match(/^    if: .+$/m)?.[0], native.match(/^    if: .+$/m)?.[0]);
@@ -153,7 +160,7 @@ test('Dependabot proposes weekly updates for the actions, Cargo and the UI brows
 test('legion-app.yml covers every platform with timeouts, credential-free checkouts, and no secrets', () => {
   const appWorkflow = read('.github/workflows/legion-app.yml');
   const appJobs = jobs(appWorkflow);
-  for (const id of ['rust-check', 'android', 'linux-desktop', 'ios', 'macos-desktop', 'windows-desktop']) {
+  for (const id of ['rust-check', 'android', 'linux-desktop', 'ios', 'ios-ipa', 'macos-desktop', 'windows-desktop']) {
     assert.ok(appJobs.has(id), `legion-app.yml has no job ${id}`);
   }
   for (const [id, lines] of appJobs) {
@@ -168,7 +175,7 @@ test('legion-app.yml covers every platform with timeouts, credential-free checko
   assert.match(appWorkflow, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \|\| \(github\.event_name == 'push' && github\.ref != 'refs\/heads\/main'\) \}\}/);
 
   // Every platform build job in legion-app.yml and legion-release.yml must stamp LEGION_BUILD_SEQUENCE.
-  for (const id of ['android', 'linux-desktop', 'ios', 'macos-desktop', 'windows-desktop']) {
+  for (const id of ['android', 'linux-desktop', 'ios', 'ios-ipa', 'macos-desktop', 'windows-desktop']) {
     const body = appJobs.get(id).join('\n');
     assert.match(body, /LEGION_BUILD_SEQUENCE/, `legion-app.yml:${id} does not stamp LEGION_BUILD_SEQUENCE`);
     assert.match(
@@ -214,6 +221,12 @@ test('legion-app.yml covers every platform with timeouts, credential-free checko
     'scripts/build-desktop-preview.mjs must build the static x86_64-unknown-linux-musl Linux node binary',
   );
   assert.match(appJobs.get('ios').join('\n'), /rm -rf src-tauri\/gen\/apple\/build/);
+  const ipa = appJobs.get('ios-ipa').join('\n');
+  assert.equal(ipa.match(/^    if: .+$/m)?.[0], appJobs.get('ios').find(line => line.startsWith('    if: ')));
+  assert.match(ipa, /rm -rf src-tauri\/gen\/apple\/build/);
+  assert.match(ipa, /cargo tauri ios build --target aarch64 --no-sign --ci/);
+  assert.match(ipa, /check-binary-paths\.mjs/);
+  assert.match(ipa, /path: \$\{\{ steps\.build_ipa\.outputs\.ipa_path \}\}/);
   assert.match(appJobs.get('macos-desktop').join('\n'), /rm -rf src-tauri\/target\/release\/bundle/);
   assert.match(
     appJobs.get('windows-desktop').join('\n'),
@@ -367,7 +380,7 @@ test('legion-app.yml preview desktop builds are workflow_dispatch-only, use vars
   assert.match(dispatchBlock, / {6}sequence:\n(?: {8}.*\n)*? {8}type: string\n {8}default: ''/);
 
   // Non-desktop jobs never read LEGION_PREVIEW_UPDATE_PUBKEY.
-  for (const id of ['rust-check', 'android', 'ios']) {
+  for (const id of ['rust-check', 'android', 'ios', 'ios-ipa']) {
     assert.doesNotMatch(
       appJobs.get(id).join('\n'),
       /LEGION_PREVIEW_UPDATE_PUBKEY|build-desktop-preview\.mjs/,

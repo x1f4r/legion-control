@@ -449,10 +449,11 @@ jobs:
         shell: bash
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
       # Cargo 1.100 groups artifacts by package. Cache dependencies, leaving out the
-      # workspace's own binaries, which are rebuilt after each checkout. Use separate
-      # keys so partial builds cannot claim the native build's immutable cache.
+      # workspace's own binaries, which are rebuilt after each checkout.
+      # Only the native job saves. Other test jobs reuse the same dependencies
+      # without uploading gigabytes of overlapping or partial builds.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+        with: &native_deps
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
@@ -478,7 +479,8 @@ jobs:
       # paths, its locks and its line endings are exercised.
       - run: bash scripts/check.sh rust
         env:
-          LEGION_TEST_JOBS: '5'
+          LEGION_TEST_JOBS: ${{ runner.os == 'Windows' && '3' || '5' }}
+          LEGION_TEST_GROUP: ${{ runner.os == 'Windows' && 'native' || 'all' }}
           LEGION_REQUIRE_REAL_BINARY: ${{ runner.os == 'Linux' && '1' || '' }}
       # Optional repeat loop for Windows process, job, and pairing tests when dispatched manually.
       - name: Repeat Windows process and job tests
@@ -550,6 +552,25 @@ jobs:
             Remove-Item -LiteralPath $tmpLocal -Recurse -Force -ErrorAction SilentlyContinue
           }
 
+  windows-disk:
+    name: Windows sync disk tests
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *native_deps
+      - run: bash scripts/check.sh rust
+        env:
+          LEGION_TEST_GROUP: disk
+          LEGION_TEST_JOBS: '2'
+
   # Use an idle runner for the real-disk benchmark. Its full release build
   # shares no test dependencies with debug Rust and used to run last.
   rust-throughput:
@@ -582,19 +603,8 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
-            target/*-linux-android/debug/build/
-            !target/*-linux-android/debug/build/legion-*/**
-            target/main-base/debug/build/
-            !target/main-base/debug/build/legion-*/**
-          key: cargo-link-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *native_deps
       - name: Ensure sshd is installed (Linux)
         run: |
           set -euo pipefail
@@ -611,7 +621,7 @@ jobs:
       # sessions, as relay and as target, to prove an older peer never hangs either side. The
       # base is pinned to the last main commit without sealed sessions: main itself has them now,
       # so it no longer stands in for an older peer. Its build gets a target directory of its own
-      # under target/, so it can cache the older dependencies independently.
+      # under target/ to keep older outputs separate from current ones.
       - name: Build a pre-sealed legion for the interop tests
         env:
           INTEROP_BASE: b0221979d9e1d34912feda1890501f44256f9f27
@@ -761,15 +771,8 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
-          key: cargo-isolated-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *native_deps
       - name: Check and test move-between-places feature
         run: |
           set -euo pipefail

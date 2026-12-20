@@ -29,8 +29,17 @@ const { packages } = JSON.parse(execFileSync('cargo', ['metadata', '--no-deps', 
 // These binaries each take roughly a minute or more on hosted Windows runners.
 // Start them early instead of letting one run alone after the queue drains.
 const longTests = new Set(['thumb_worker', 'review3_resilience', 'review4_resilience']);
-const queue = [['--lib', '--bins'], ['--doc']];
+// Require both jobs to see all delegated targets. A stale selection must fail CI.
+const group = process.env.LEGION_TEST_GROUP || 'all';
+const disk = new Set(process.argv.slice(2));
+if ((group === 'all') !== (disk.size === 0)) throw new Error('Invalid disk selection');
+for (const name of disk) {
+  if (!targets.has(name)) throw new Error(`Missing disk test: ${name}`);
+}
+const queue = group === 'disk' ? [] : [['--lib', '--bins'], ['--doc']];
 for (const [name, active] of targets) {
+  if (group === 'native' && disk.has(name)) continue;
+  if (group === 'disk' && !disk.has(name)) throw new Error(`Unexpected disk test: ${name}`);
   const args = ['--test', name];
   for (const pkg of packages) {
     if (!active.has(pkg.id) && pkg.targets.some(t => t.kind.includes('test') && t.name === name)) {
@@ -41,19 +50,27 @@ for (const [name, active] of targets) {
   else queue.push(args);
 }
 
-async function worker() {
-  while (queue.length) {
-    const selection = queue.shift();
-    const child = spawn('cargo', ['test', '--workspace', '--locked', '--no-fail-fast', ...selection], { stdio: 'inherit' });
-    const status = await new Promise((resolve, reject) => {
-      child.once('error', reject);
-      child.once('exit', resolve);
-    });
-    if (status !== 0) {
-      console.error(`Failed: cargo test --workspace ${selection.join(' ')}`);
-      process.exitCode = 1;
-    }
+async function run(selection) {
+  const child = spawn('cargo', ['test', '--workspace', '--locked', '--no-fail-fast', ...selection], { stdio: 'inherit' });
+  const status = await new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', resolve);
+  });
+  if (status !== 0) {
+    console.error(`Failed: cargo test --workspace ${selection.join(' ')}`);
+    process.exitCode = 1;
   }
+}
+
+// The transfer harness checks a real five-second auto-push deadline. Give it
+// the runner to itself on Windows instead of relaxing that deadline or retrying.
+if (group === 'native') {
+  const index = queue.findIndex(args => args[1] === 'transfer');
+  if (index < 0) throw new Error('Missing transfer suite');
+  await run(queue.splice(index, 1)[0]);
+}
+async function worker() {
+  while (queue.length) await run(queue.shift());
 }
 
 await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, worker));
