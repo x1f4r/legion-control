@@ -99,6 +99,23 @@ const PSEUDO_FUSE: &[&str] = &[
     "fuse.xdg-document-portal",
 ];
 
+/// FUSE file systems that mount a read-only image rather than storage. They always report full, so
+/// listing them would make a machine look out of space.
+const IMAGE_FUSE: &[&str] = &["fuse.squashfuse", "fuse.squashfuse_ll"];
+
+/// Whether a mount holds no data of its own. `fs` is already lowercased. A running AppImage mounts
+/// itself at `$TMPDIR/.mount_<name><random>` with a FUSE type named after its file
+/// (`fuse.WisprFlow.AppImage`), so it is recognised by either, even when the file was renamed.
+fn is_pseudo(fs: &str, mount: &str) -> bool {
+    let app_image = fs.starts_with("fuse")
+        && (fs.ends_with(".appimage")
+            || mount
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with(".mount_")));
+    PSEUDO.contains(&fs) || PSEUDO_FUSE.contains(&fs) || IMAGE_FUSE.contains(&fs) || app_image
+}
+
 /// File systems that pool one store across several volumes, each mount reporting the whole pool.
 const POOLED: &[&str] = &["apfs", "btrfs", "zfs"];
 
@@ -112,10 +129,7 @@ pub(super) fn summarise(mounts: impl IntoIterator<Item = Mounted>) -> Vec<Disk> 
     let mut mounts: Vec<Mounted> = mounts
         .into_iter()
         .filter(|mount| mount.total > 0)
-        .filter(|mount| {
-            let fs = mount.fs.to_ascii_lowercase();
-            !PSEUDO.contains(&fs.as_str()) && !PSEUDO_FUSE.contains(&fs.as_str())
-        })
+        .filter(|mount| !is_pseudo(&mount.fs.to_ascii_lowercase(), &mount.mount))
         .collect();
     mounts.sort_by(|a, b| {
         a.mount
@@ -181,6 +195,31 @@ mod tests {
             mounted("/dev/loop0", "squashfs", "/snap/core/1", 100, 0),
             mounted("/dev/sda1", "ext4", "/", 1000, 400),
             mounted("/dev/sdb1", "vfat", "/media/usb", 0, 0),
+        ]);
+        let mounts: Vec<&str> = disks.iter().map(|disk| disk.mount.as_str()).collect();
+        assert_eq!(mounts, ["/"]);
+    }
+
+    #[test]
+    fn mounted_app_images_are_left_out() {
+        let disks = summarise([
+            mounted(
+                "WisprFlow.AppImage",
+                "fuse.WisprFlow.AppImage",
+                "/tmp/.mount_WisprFCDoagm",
+                315_490_304,
+                0,
+            ),
+            mounted("squashfuse", "fuse.squashfuse", "/run/images/tool", 100, 0),
+            // Renamed without its extension: still the runtime's mount point.
+            mounted(
+                "wisprflow",
+                "fuse.wisprflow",
+                "/tmp/.mount_wisprfXyZ12",
+                100,
+                0,
+            ),
+            mounted("/dev/nvme1n1p5", "btrfs", "/", 2000, 1100),
         ]);
         let mounts: Vec<&str> = disks.iter().map(|disk| disk.mount.as_str()).collect();
         assert_eq!(mounts, ["/"]);
