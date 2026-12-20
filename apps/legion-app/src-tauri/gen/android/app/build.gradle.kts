@@ -68,7 +68,7 @@ android {
         minSdk = 30
         targetSdk = 37
         versionCode = resolvedVersionCode
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionName = "0.2.0"
     }
     buildTypes {
         getByName("debug") {

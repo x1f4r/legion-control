@@ -473,3 +473,18 @@ test('legion-app.yml:android restores and saves slim Gradle wrapper/dependency c
   const triggerMatches = appWorkflow.match(/'scripts\/retry-gradle\.sh'/g) ?? [];
   assert.equal(triggerMatches.length, 2, 'legion-app.yml push and pull_request paths must both watch scripts/retry-gradle.sh');
 });
+
+test('the node, UI and native app packages advertise the same release version', () => {
+  const app = 'apps/legion-app/src-tauri';
+  const version = read('Cargo.toml').match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+  assert.ok(version, 'missing workspace version');
+  for (const [file, pattern] of [
+    [app + '/Cargo.toml', /^version\s*=\s*"([^"]+)"/m],
+    ['apps/ui/views/settings.js', /export const UI_VERSION = '([^']+)'/],
+    [app + '/gen/android/app/build.gradle.kts', /^\s*versionName\s*=\s*"([^"]+)"/m],
+    [app + '/gen/apple/project.yml', /CFBundleShortVersionString:\s*(\S+)/],
+    [app + '/gen/apple/legion-app_iOS/Info.plist', /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/],
+  ]) {
+    assert.equal(read(file).match(pattern)?.[1], version, file);
+  }
+});
