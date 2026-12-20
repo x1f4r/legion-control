@@ -88,10 +88,12 @@ pub enum Act {
     Err(FsErrorKind),
 }
 
+type HookMatch = Box<dyn Fn(&str, usize) -> bool>;
+
 pub struct Hook {
     pub op: &'static str,
     pub when: When,
-    pub nth: usize,
+    matches: HookMatch,
     pub action: Box<dyn FnMut() -> Act>,
     pub fired: bool,
 }
@@ -132,10 +134,19 @@ impl HookFs {
         nth: usize,
         action: impl FnMut() -> Act + 'static,
     ) {
+        self.add_matching(op, when, move |_, n| n == nth, action);
+    }
+    pub fn add_matching(
+        &self,
+        op: &'static str,
+        when: When,
+        matches: impl Fn(&str, usize) -> bool + 'static,
+        action: impl FnMut() -> Act + 'static,
+    ) {
         self.hooks.borrow_mut().push(Hook {
             op,
             when,
-            nth,
+            matches: Box::new(matches),
             action: Box::new(action),
             fired: false,
         });
@@ -157,10 +168,10 @@ impl HookFs {
     pub fn all_fired(&self) -> bool {
         self.hooks.borrow().iter().all(|h| h.fired)
     }
-    fn fire(&self, op: &'static str, when: When, n: usize) -> legion_sync::Result<()> {
+    fn fire(&self, op: &'static str, arg: &str, when: When, n: usize) -> legion_sync::Result<()> {
         let mut hooks = self.hooks.borrow_mut();
         for h in hooks.iter_mut() {
-            if h.op == op && h.when == when && h.nth == n && !h.fired {
+            if h.op == op && h.when == when && !h.fired && (h.matches)(arg, n) {
                 h.fired = true;
                 self.log
                     .borrow_mut()
@@ -199,10 +210,10 @@ impl HookFs {
             *e
         };
         self.log.borrow_mut().push(format!("{op}({arg}) #{n}"));
-        self.fire(op, When::Before, n)?;
+        self.fire(op, arg, When::Before, n)?;
         let r = f(&self.inner);
         if r.is_ok() {
-            self.fire(op, When::After, n)?;
+            self.fire(op, arg, When::After, n)?;
         }
         r
     }
@@ -219,10 +230,10 @@ impl HookFs {
             *e
         };
         self.log.borrow_mut().push(format!("{op}({arg}) #{n}"));
-        self.fire(op, When::Before, n)?;
+        self.fire(op, arg, When::Before, n)?;
         let r = f(&self.inner);
         if matches!(r, Ok(true)) {
-            self.fire(op, When::After, n)?;
+            self.fire(op, arg, When::After, n)?;
         }
         r
     }
