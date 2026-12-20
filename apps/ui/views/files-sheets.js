@@ -9,6 +9,7 @@ import {
   folderDisplayName,
   formatPathForDisplay,
   joinFilePath,
+  localSendResultToast,
   parentFilePath,
   plainCategoryLabel,
   revealLabel,
@@ -279,17 +280,31 @@ export function SendToSheet({
       const folderName = folderDisplayName(targetDir, { technical });
       const runLocal = async () => {
         const touchedSources = new Set();
-        let anySucceeded = false;
+        const attempted = [];
+        const skipped = [];
+        let done = 0;
+        let firstError = null;
         for (let idx = 0; idx < items.length; idx += 1) {
           const item = items[idx];
+          const itemName = item.name || baseFileName(item.path);
           const destPath = buildTransferDestination(targetDir, item.path);
-          if (destPath === item.path) continue;
+          if (destPath === item.path) {
+            skipped.push(itemName);
+            continue;
+          }
+          attempted.push(itemName);
           const callPromise = capsStore
             ? capsStore.call(toolName, { from: item.path, to: destPath }, { on: sourceMachine })
             : link.call(toolName, { from: item.path, to: destPath }, { on: sourceMachine });
-          const ok = await callPromise.then(() => true, () => false);
+          const ok = await callPromise.then(
+            () => true,
+            (err) => {
+              if (!firstError) firstError = err;
+              return false;
+            },
+          );
           if (ok) {
-            anySucceeded = true;
+            done += 1;
             const srcParent = parentFilePath(item.path) || '~';
             if (isMove) touchedSources.add(srcParent);
             if (idx < items.length - 1 && folderChanges) {
@@ -306,7 +321,7 @@ export function SendToSheet({
             }
           }
         }
-        if (anySucceeded && folderChanges) {
+        if (done > 0 && folderChanges) {
           folderChanges.changed(sourceMachine, targetDir, {
             throttle: false,
             reason: isMove ? 'move' : 'copy',
@@ -318,16 +333,24 @@ export function SendToSheet({
             });
           }
         }
-        if (onLocalDone) onLocalDone();
+        // Only now, with the machine's answer in, does the toast say what happened.
+        if (onLocalDone) {
+          onLocalDone(
+            localSendResultToast({
+              isMove,
+              folderName,
+              attempted,
+              skipped,
+              done,
+              error: firstError,
+              technical,
+              deviceNoun,
+            }),
+          );
+        }
       };
       runLocal();
-      if (onStarted) {
-        onStarted({
-          kind: isMove ? 'move' : 'copy',
-          local: true,
-          message: `${isMove ? 'Moved' : 'Copied'} ${what} to ${folderName}.`,
-        });
-      }
+      if (onStarted) onStarted({ kind: isMove ? 'move' : 'copy', local: true });
       return;
     }
 

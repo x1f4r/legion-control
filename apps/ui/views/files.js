@@ -5245,12 +5245,15 @@ export function FilesView({
               link=${link}
               onEnsureAwake=${onEnsureAwake}
               onRefreshFleet=${onRefreshFleet}
-              onLocalDone=${() => {
+              onLocalDone=${(result) => {
                 if (!folderChanges) setReloadToken((n) => n + 1);
+                if (onToast && result?.message) {
+                  onToast(result.message, result.tone ? { tone: result.tone } : {});
+                }
               }}
               onStarted=${(info) => {
                 filesActions.finishBulkAction();
-                if (onToast) {
+                if (onToast && info.message) {
                   onToast(
                     info.message,
                     info.local

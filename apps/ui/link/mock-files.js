@@ -1909,7 +1909,7 @@ export function createMockFilesState({
           throw { code: 'not_found', message: `${from} does not exist.`, hint: null, machine: machineName };
         }
         if (toList.some((e) => e.path === to) && !args?.overwrite) {
-          throw { code: 'conflict', message: `${baseFileName(to)} already exists.`, hint: 'Choose a different name.', machine: machineName };
+          throw { code: 'exists', message: `${to} already exists.`, hint: 'Pass overwrite: true to replace it.', machine: machineName };
         }
         const copied = { ...item, name: baseFileName(to), path: to, mtime: new Date().toISOString() };
         const existingIdx = toList.findIndex((e) => e.path === to);
@@ -1944,7 +1944,7 @@ export function createMockFilesState({
           throw { code: 'not_found', message: `${from} does not exist.`, hint: null, machine: machineName };
         }
         if (toList.some((e) => e.path === to) && !args?.overwrite) {
-          throw { code: 'conflict', message: `${baseFileName(to)} already exists.`, hint: 'Choose a different name.', machine: machineName };
+          throw { code: 'exists', message: `${to} already exists.`, hint: 'Pass overwrite: true to replace it.', machine: machineName };
         }
         const [item] = fromList.splice(idx, 1);
         const updated = { ...item, name: baseFileName(to), path: to, mtime: new Date().toISOString() };
