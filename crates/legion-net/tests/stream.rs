@@ -2052,9 +2052,11 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
     let host = node.host.clone();
     let options = StreamServeOptions {
         audit_coalesce_window: Duration::from_millis(120),
-        keep_open_idle_timeout: Duration::from_millis(450),
+        keep_open_idle_timeout: Duration::from_secs(1),
         ..StreamServeOptions::default()
     };
+    let window = options.audit_coalesce_window;
+    let idle = options.keep_open_idle_timeout;
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let mut output = Vec::new();
@@ -2074,8 +2076,7 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
         let _ = done_tx.send(res);
     });
 
-    // Send two ranged gets, then hold stdin open and idle.
-    for (offset, length) in [(0, 10), (10, 6)] {
+    let send_range = |offset, length| {
         let line = format!(
             "{}\n",
             json!({
@@ -2088,37 +2089,48 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
             })
         );
         tx.send(line.into_bytes()).unwrap();
-    }
+    };
 
-    // Before idle timeout fires, the periodic audit flush writes the coalesced entry while the
-    // stream is still open and idle.
+    // Wait for a timer flush, then prove this same connection still serves requests.
+    // Back-to-back reads need not share a 120 ms window on a busy runner. The
+    // multi-range test above covers coalescing within the default window.
+    let first = Instant::now();
+    send_range(0, 10);
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let ok_gets: Vec<Value> = node
-            .audit()
-            .into_iter()
-            .filter(|e| e["tool"] == "stream.get" && e["outcome"] == "ok")
-            .collect();
-        if !ok_gets.is_empty() {
-            assert_eq!(ok_gets.len(), 1, "{ok_gets:?}");
-            assert_eq!(ok_gets[0]["args"]["requests"], 2);
-            assert_eq!(ok_gets[0]["args"]["bytes_served"], 16);
-            break;
-        }
+    while node.audit().is_empty() {
         assert!(
             Instant::now() < deadline,
-            "coalesced stream.get audit was not flushed on timer while idle"
+            "stream.get audit was not flushed on timer while idle"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(
+        first.elapsed() >= window,
+        "audit flushed before the window closed"
+    );
+    let second = Instant::now();
+    send_range(10, 6);
 
-    // Even while `tx` stays open, the server-side idle timeout exits cleanly.
+    // Keep stdin open until the server closes the idle session.
     let result = done_rx
         .recv_timeout(Duration::from_secs(3))
         .expect("keep_open stream did not exit after keep_open_idle_timeout");
     assert!(result.is_ok(), "{result:?}");
+    assert!(
+        second.elapsed() >= idle,
+        "session closed before its idle timeout"
+    );
     drop(tx);
     server.join().unwrap();
+
+    let audit = node.audit();
+    assert_eq!(audit.len(), 2, "{audit:?}");
+    for (entry, bytes) in audit.iter().zip([10, 6]) {
+        assert_eq!(entry["tool"], "stream.get");
+        assert_eq!(entry["outcome"], "ok");
+        assert_eq!(entry["args"]["requests"], 1);
+        assert_eq!(entry["args"]["bytes_served"], bytes);
+    }
 }
 
 #[test]
