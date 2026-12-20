@@ -78,6 +78,11 @@ function buildButtonFixtureHtml() {
       <span>Resumed at 12:40</span>
       <button type="button" class="player-resume-btn" data-kind="player-resume-btn">Start over</button>
     </div>
+    <div style="width:320px;">
+      <button type="button" class="ov-strip shown" data-kind="ov-strip"><span class="ov-strip-text">Storage almost full on Photos</span></button>
+      <button type="button" class="ov-unreported" data-kind="ov-unreported"><span>Not reported by studio: fan speed</span></button>
+      <a class="ov-pending" href="#" data-kind="ov-pending"><span>Restarting in 2 min</span></a>
+    </div>
     <div class="viewer-bar" style="padding:0;background:none;">
       <div class="bar4" style="width:180px;">
         <button type="button" data-kind="viewer-bar4-btn">${icon('download')}Download</button>
@@ -357,7 +362,18 @@ browserTest(
       document.documentElement.dataset.theme = 'dark';
     });
     await waitForLayoutSettled(page, 2);
-    for (const kind of ['btn', 'btn-primary', 'btn-icon', 'chip-btn', 'tabs-btn', 'swipe-danger', 'update-note-dismiss']) {
+    for (const kind of [
+      'btn',
+      'btn-primary',
+      'btn-icon',
+      'chip-btn',
+      'tabs-btn',
+      'swipe-danger',
+      'update-note-dismiss',
+      'ov-strip',
+      'ov-unreported',
+      'ov-pending',
+    ]) {
       const loc = page.locator(`[data-kind="${kind}"]`);
       const usesBefore = (await loc.getAttribute('data-uses-before')) === '1';
       await loc.scrollIntoViewIfNeeded();

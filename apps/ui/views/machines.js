@@ -7,15 +7,11 @@ import {
   formatMachineStatusPhrase,
 } from '../lib/activity.js';
 import { machineMetrics } from '../lib/format.js';
-import {
-  buildOverviewMeters,
-  formatOverviewStateLine,
-  isOverviewBusy,
-  machineAttentionLabel,
-} from '../lib/machine-monitor.js';
+import { machineAttentionLabel } from '../lib/machine-monitor.js';
 import { routeHref, WIDE_MACHINE_TABS } from '../lib/route.js';
 import { formatPairSyncNotice } from '../lib/settings.js';
 import { MachineDetail, WIDE_TAB_LABELS } from './machine.js';
+import { OverviewLabelRow } from './machine-overview.js';
 import { SplitView } from './split-view.js';
 
 function OnlineMachineCard({ machine, selected, showMetrics }) {
@@ -347,17 +343,8 @@ export function MachinesView({
     let rightLabelFact = null;
     if (selectedMachine) {
       if (effectiveTab === 'overview' && selectedMachine.reachable) {
-        const overviewMeters = buildOverviewMeters(selectedMachine.sys, {
-          technical: Boolean(settings?.technical),
-        });
-        const overviewBusy = isOverviewBusy(selectedMachine.sys);
-        const stateLine = formatOverviewStateLine(selectedMachine.sys);
-        rightLabel = overviewMeters.length > 0 ? 'Health' : 'Overview';
-        rightLabelFact = html`
-          <span class="machine-state">
-            <span class=${overviewBusy ? 'dot busy' : 'dot'} aria-hidden="true"></span>
-            <span>${stateLine}</span>
-          </span>
+        rightLabel = html`
+          <${OverviewLabelRow} machine=${selectedMachine} link=${link} capsStore=${capsStore} allowedSet=${allowedSet} />
         `;
       } else {
         rightLabel = selectedMachine.reachable ? WIDE_TAB_LABELS[effectiveTab] || 'Overview' : 'Status';
