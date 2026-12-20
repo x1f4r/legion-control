@@ -226,3 +226,21 @@ pub(crate) fn create_symlink_no_replace(_target: &Path, _dest: &Path) -> io::Res
 pub(crate) fn create_symlink_atomic(_target: &Path, _dest: &Path) -> Result<bool> {
     Ok(false)
 }
+
+/// Reads from `file` at `offset` without moving a cursor another thread relies on.
+#[cfg(unix)]
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+/// Reads from `file` at `offset`; Windows moves the file pointer, which no caller relies on.
+#[cfg(windows)]
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+}
+
+/// Positioned reads are unavailable here, so callers read the file in one pass instead.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn read_at(_file: &File, _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
