@@ -568,16 +568,11 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             last_now: Timestamp::from_system_time(std::time::SystemTime::now()),
         };
         if needs_recover {
-            match engine.recover() {
-                Ok(_) => {
-                    if let Ok(count) =
-                        engine.guard_ref("held_back_count", |e| e.store.held_back_count())
-                        && count > 0
-                    {
-                        let now = engine.last_now;
-                        let _ = engine.retry_held_back_local(now);
-                    }
-                }
+            match engine.guard_mut("recover", |e| {
+                recover_pending(&e.fs, &mut e.store)?;
+                e.retry_held_back_local_inner(e.last_now)
+            }) {
+                Ok(_) => {}
                 Err(SyncError::IndexDamaged { .. }) => {
                     // Already transitioned cleanly into stopped damaged state.
                 }
@@ -998,6 +993,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
     /// Adds a member to this folder's member list and immediately retries locally resolvable
     /// unapplied records that were waiting for this member to become known.
+    /// A retry failure leaves the membership change in place.
     pub fn add_member(&mut self, member: impl Into<MemberId>) -> Result<()> {
         let member = member.into();
         validate_member_id(&member)?;
@@ -1030,8 +1026,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 e.store.apply_batch(batch)?;
             }
             if e.store.held_back_count()? > 0 {
-                let now = e.last_now;
-                let _ = e.retry_held_back_local(now);
+                e.verify_folder_marker()?;
+                e.retry_held_back_local_inner(e.last_now)?;
             }
             Ok(())
         })
@@ -3270,6 +3266,13 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     /// bytes from a peer (deletions, metadata merges, superseding tombstones, directory revivals,
     /// and now-obsolete records), updating each affected peer's `applied_ack_seq`.
     pub fn retry_held_back_local(&mut self, now: Timestamp) -> Result<usize> {
+        self.guard_mut("retry_held_back_local", |e| {
+            e.verify_folder_marker()?;
+            e.retry_held_back_local_inner(now)
+        })
+    }
+
+    fn retry_held_back_local_inner(&mut self, now: Timestamp) -> Result<usize> {
         if self.store.held_back_count()? == 0 {
             return Ok(0);
         }
@@ -3332,19 +3335,8 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             touched_peers.insert(item.from_peer);
                             resolved += 1;
                         }
-                        Err(err)
-                            if err.is_crash()
-                                || matches!(
-                                    err,
-                                    SyncError::Storage { .. }
-                                        | SyncError::IndexDamaged { .. }
-                                        | SyncError::FolderUnavailable { .. }
-                                        | SyncError::Cancelled { .. }
-                                ) =>
-                        {
-                            return Err(err);
-                        }
-                        Ok(_) | Err(_) => {}
+                        Ok(_) => {}
+                        Err(err) => self.check_retry_error(err)?,
                     }
                 }
                 ReconcileDecision::Fetch { .. }
@@ -3438,19 +3430,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             }
                         }
                         Ok(ApplyOutcome::LocalChangedRetry | ApplyOutcome::Deferred { .. }) => {}
-                        Err(err)
-                            if err.is_crash()
-                                || matches!(
-                                    err,
-                                    SyncError::Storage { .. }
-                                        | SyncError::IndexDamaged { .. }
-                                        | SyncError::FolderUnavailable { .. }
-                                        | SyncError::Cancelled { .. }
-                                ) =>
-                        {
-                            return Err(err);
-                        }
-                        Err(_) => {}
+                        Err(err) => self.check_retry_error(err)?,
                     }
                 }
             }
@@ -3461,6 +3441,24 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             self.recompute_acks_for_peers(&set)?;
         }
         Ok(resolved)
+    }
+
+    fn check_retry_error(&self, err: SyncError) -> Result<()> {
+        // A path error can be retried later only if recovery finished. The
+        // next apply would overwrite the intent for any outstanding claim.
+        if err.is_crash()
+            || matches!(
+                err,
+                SyncError::Storage { .. }
+                    | SyncError::IndexDamaged { .. }
+                    | SyncError::FolderUnavailable { .. }
+                    | SyncError::Cancelled { .. }
+            )
+            || self.store.load_pending_op()?.is_some()
+        {
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn recompute_acks_for_peers(&mut self, peers: &BTreeSet<MemberId>) -> Result<()> {
