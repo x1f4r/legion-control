@@ -14,6 +14,26 @@ use serde_json::Value;
 /// How long a test waits for a line before calling the binary stuck.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
+/// The fleet and relay harnesses split out individual timing tests on Windows CI.
+/// Require a unique exact name in both halves so a rename cannot silently lose coverage.
+pub fn test_filter<'a>(args: &'a [String], tests: &[(&str, fn())]) -> impl Fn(&str) -> bool + 'a {
+    let filter = args.iter().find(|arg| !arg.starts_with('-'));
+    let split = match args {
+        [flag, name] if flag == "--exact" || flag == "--skip" => {
+            assert_eq!(tests.iter().filter(|(n, _)| n == name).count(), 1, "{name}");
+            Some((name, flag == "--exact"))
+        }
+        _ if args.iter().any(|arg| arg == "--skip" || arg == "--exact") => {
+            panic!("expected --exact NAME or --skip NAME, got {args:?}")
+        }
+        _ => None,
+    };
+    move |test| match split {
+        Some((name, include)) => (test == name) == include,
+        None => filter.is_none_or(|part| test.contains(part.as_str())),
+    }
+}
+
 pub struct Home {
     dir: tempfile::TempDir,
 }

@@ -29,10 +29,6 @@ fn main() -> ExitCode {
         return run_helper(&args[1..]);
     }
 
-    let filter = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
     let tests: &[Test] = &[
         (
             "routes_call_to_remote_node_via_cli_rpc_and_mcp",
@@ -131,11 +127,12 @@ fn main() -> ExitCode {
             pipe_handle_drop_is_non_blocking_and_kills_lingering_child,
         ),
     ];
+    let selected = common::test_filter(&args, tests);
 
     let mut failed = Vec::new();
     let mut ran = 0;
     for (name, test) in tests {
-        if filter.is_some_and(|f| !name.contains(f)) {
+        if !selected(name) {
             continue;
         }
         ran += 1;

@@ -30,10 +30,6 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(HELPER_FLAG) {
         return helper(&args[1..]);
     }
-    let filter = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
     let tests: &[Test] = &[
         (
             "relayed_get_ranges_keep_open_and_dual_audit",
@@ -116,13 +112,12 @@ fn main() -> ExitCode {
             tunnel_admission_follows_how_the_session_arrived_not_hops,
         ),
     ];
+    let selected = common::test_filter(&args, tests);
 
     let mut passed = 0usize;
     let mut failed = 0usize;
     for &(name, body) in tests {
-        if let Some(f) = filter
-            && !name.contains(f)
-        {
+        if !selected(name) {
             continue;
         }
         let started = Instant::now();
