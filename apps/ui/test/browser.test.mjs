@@ -32,6 +32,7 @@ import './machine-overview-browser.mjs';
 import './player-background-browser.mjs';
 import './player-browser.mjs';
 import './player-pip-browser.mjs';
+import './share-browser.mjs';
 import './split-view-browser.mjs';
 import './ui-craft-browser.mjs';
 

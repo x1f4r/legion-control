@@ -27,8 +27,9 @@ use crate::transfers::RevealResult;
 #[cfg(all(debug_assertions, feature = "test-upload-paths"))]
 use crate::transfers::UploadFileInput;
 use crate::transfers::{
-    DeviceTransfer, OpenExternallyResult, OpenTransferResult, PickedUploadHandle, SharedTransfers,
-    TransferControlAction, TransferIdResult, TransferSettings, UploadEnqueueResult,
+    DeviceTransfer, OpenExternallyResult, OpenTransferResult, PickedUploadHandle, ShareSendResult,
+    ShareSummary, SharedTransfers, TransferControlAction, TransferIdResult, TransferSettings,
+    UploadEnqueueResult,
 };
 #[cfg(target_os = "android")]
 use crate::updater::android::AndroidUpdaterHandle;
@@ -835,6 +836,39 @@ pub async fn transfer_upload(
         }
     }
     transfers.0.enqueue_upload(machine, dir, handles).await
+}
+
+/// Returns the share another app handed to Legion (or the newest share still held), as names and
+/// sizes only. `None` when there is none, and always on desktop and iOS.
+#[tauri::command]
+pub async fn share_pending(
+    transfers: State<'_, SharedTransfers>,
+) -> Result<Option<ShareSummary>, AppError> {
+    transfers.0.share_pending().await
+}
+
+/// Sends held share `id` to `machine:dir` as one batch. Serves Send, Retry and sending somewhere
+/// else; refused while any item of the share is still being sent.
+#[tauri::command]
+pub async fn share_send(
+    transfers: State<'_, SharedTransfers>,
+    id: String,
+    machine: String,
+    dir: String,
+) -> Result<ShareSendResult, AppError> {
+    validate_label_size("Share", &id)?;
+    validate_label_size("Machine name", &machine)?;
+    transfers.0.share_send(&id, machine, dir).await
+}
+
+/// Lets go of held share `id`, cancelling whatever of it is unfinished.
+#[tauri::command]
+pub async fn share_discard(
+    transfers: State<'_, SharedTransfers>,
+    id: String,
+) -> Result<(), AppError> {
+    validate_label_size("Share", &id)?;
+    transfers.0.share_discard(&id).await
 }
 
 /// Debug/test-only upload command accepting pre-selected local file paths. Compiled ONLY when

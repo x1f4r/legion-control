@@ -206,6 +206,7 @@ class TransferForegroundService : Service() {
     private const val TIMEOUT_NOTIFICATION_ID = 4102
     private const val PAUSED_NOTIFICATION_ID = 4103
     private const val COMPLETE_NOTIFICATION_BASE = 4200
+    private const val BATCH_NOTIFICATION_BASE = 40000
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -375,6 +376,68 @@ class TransferForegroundService : Service() {
         .build()
       notifySafely(context, nm, requestCode, notification)
     }
+
+    /**
+     * Posts the one notification a batch (a share, or several picked files) gets when its last
+     * member ends. Rust writes the words; tapping opens the folder in Legion when everything
+     * arrived, otherwise Legion itself, and Retry sends the batch again to the same place.
+     */
+    fun notifyBatch(context: Context, params: JSONObject) {
+      ensureChannels(context)
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        ?: return
+      val batch = params.optString("batch", "").trim()
+      val title = params.optString("title", "").trim()
+      if (batch.isEmpty() || batch.length > 64 || title.isEmpty()) return
+      val id = batchNotificationId(batch)
+      val tap = Intent(context, MainActivity::class.java).apply {
+        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        if (params.optBoolean("openFolder", false)) {
+          putExtra(MainActivity.EXTRA_OPEN_FILES_MACHINE, params.optString("machine", ""))
+          putExtra(MainActivity.EXTRA_OPEN_FILES_DIR, params.optString("dir", ""))
+        }
+      }
+      val builder = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle(title)
+        .setContentText(params.optString("text", ""))
+        .setAutoCancel(true)
+        .setContentIntent(
+          PendingIntent.getActivity(
+            context,
+            id,
+            tap,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          ),
+        )
+      if (params.optBoolean("retry", false)) {
+        val retry = Intent(context, TransferActionReceiver::class.java).apply {
+          action = TransferActionReceiver.ACTION_RETRY_BATCH
+          putExtra(TransferActionReceiver.EXTRA_BATCH, batch)
+        }
+        builder.addAction(
+          0,
+          "Retry",
+          PendingIntent.getBroadcast(
+            context,
+            id,
+            retry,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          ),
+        )
+      }
+      notifySafely(context, nm, id, builder.build())
+    }
+
+    /** Removes batch [batch]'s notification (its Retry was pressed). */
+    fun cancelBatchNotification(context: Context, batch: String) {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        ?: return
+      runCatching { nm.cancel(batchNotificationId(batch)) }
+    }
+
+    private fun batchNotificationId(batch: String): Int =
+      BATCH_NOTIFICATION_BASE + (batch.hashCode() and 0x7FFF)
 
     private fun postTimeoutNotice(context: Context) {
       ensureChannels(context)
