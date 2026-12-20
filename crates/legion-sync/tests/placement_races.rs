@@ -1243,32 +1243,36 @@ fn blocked_litter_cleanup_persists_each_completed_move() {
     }
 }
 
+fn write_conflicting_edits(t: &std::path::Path, local_wins: bool) {
+    for (dir, bytes, newer) in [
+        ("pi", "local change", local_wins),
+        ("tower", "remote change", !local_wins),
+    ] {
+        let path = t.join(dir).join("doc.txt");
+        fs::write(&path, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(if newer {
+                        1_780_000_000
+                    } else {
+                        1_770_000_000
+                    }),
+            )
+            .unwrap();
+    }
+}
+
 #[test]
 fn blocked_conflict_inspection_cleans_download_in_both_directions() {
     for local_wins in [false, true] {
         let tmp = scratch();
         let t = tmp.path();
         let (mut tower, mut pi) = two_members(t);
-        for (dir, bytes, newer) in [
-            ("pi", "local change", local_wins),
-            ("tower", "remote change", !local_wins),
-        ] {
-            let path = t.join(dir).join("doc.txt");
-            fs::write(&path, bytes).unwrap();
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(
-                    std::time::UNIX_EPOCH
-                        + std::time::Duration::from_secs(if newer {
-                            1_780_000_000
-                        } else {
-                            1_770_000_000
-                        }),
-                )
-                .unwrap();
-        }
+        write_conflicting_edits(t, local_wins);
         fs::write(t.join("tower/ok"), b"ok").unwrap();
         tower.scan(ts(30)).unwrap();
         pi.scan(ts(30)).unwrap();
@@ -1301,6 +1305,85 @@ fn blocked_conflict_inspection_cleans_download_in_both_directions() {
             assert_eq!(where_is(&t.join("pi"), bytes.as_bytes()).len(), 1);
         }
     }
+}
+
+#[test]
+fn locked_download_is_not_rescued_as_a_user_save_on_restart() {
+    // ReplaceFileW failure, and both directions of a concurrent edit.
+    for local_wins in [None, Some(true), Some(false)] {
+        let tmp = scratch();
+        let t = tmp.path();
+        let (mut tower, mut pi) = two_members(t);
+        configure_simulated_windows_replace(&mut pi);
+        if let Some(local_wins) = local_wins {
+            write_conflicting_edits(t, local_wins);
+            pi.scan(ts(30)).unwrap();
+            pi.fs()
+                .add("commit_tmp_to_live_no_replace", When::Before, 1, || {
+                    Act::Err(FsErrorKind::Busy)
+                });
+        } else {
+            fs::write(t.join("tower/doc.txt"), b"remote change").unwrap();
+            pi.fs()
+                .add("replace_live_with_tmp_backup", When::Before, 1, || {
+                    Act::Err(FsErrorKind::ReplaceUnableToRemoveReplaced)
+                });
+        }
+        tower.scan(ts(30)).unwrap();
+        pi.fs().add("remove_tmp", When::Before, 1, || {
+            Act::Err(FsErrorKind::Busy)
+        });
+        pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(40))
+            .unwrap();
+        assert!(pi.fs().all_fired(), "{local_wins:?}");
+        assert!(pi.store().load_pending_op().unwrap().is_none());
+        assert_eq!(
+            pi.store().list_staged_tmps().unwrap().len(),
+            1,
+            "{local_wins:?}"
+        );
+        drop(pi);
+        let pi = open_hook(&t.join("pi"), &t.join("pi.redb"), "pi", &["tower", "pi"]);
+        assert!(pi.fs().list_tmp().unwrap().is_empty());
+        assert!(pi.store().list_staged_tmps().unwrap().is_empty());
+        assert!(where_is(&t.join("pi"), b"remote change").is_empty());
+        let local: &[u8] = if local_wins.is_some() {
+            b"local change"
+        } else {
+            b"v1 original"
+        };
+        assert_eq!(where_is(&t.join("pi"), local).len(), 1);
+    }
+}
+
+#[test]
+fn locked_putback_copy_stays_registered_when_placement_and_rollback_are_busy() {
+    let tmp = scratch();
+    let t = tmp.path();
+    let (mut tower, mut pi) = two_members(t);
+    pi.fs().clear();
+    pi.fs_mut().no_exchange = true;
+    pi.fs_mut().no_replace_backup = true;
+    fs::write(t.join("tower/doc.txt"), b"remote change").unwrap();
+    tower.scan(ts(30)).unwrap();
+    for n in [1, 2] {
+        pi.fs()
+            .add("commit_tmp_to_live_no_replace", When::Before, n, || {
+                Act::Err(FsErrorKind::Busy)
+            });
+    }
+    pi.fs().add("remove_tmp", When::Before, 2, || {
+        Act::Err(FsErrorKind::Busy)
+    });
+    pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(40))
+        .unwrap();
+    assert!(pi.fs().all_fired());
+    assert_eq!(pi.store().list_staged_tmps().unwrap().len(), 1);
+    drop(pi);
+    let pi = open_hook(&t.join("pi"), &t.join("pi.redb"), "pi", &["tower", "pi"]);
+    assert!(pi.fs().list_tmp().unwrap().is_empty());
+    assert_eq!(where_is(&t.join("pi"), b"v1 original").len(), 1);
+    assert!(where_is(&t.join("pi"), b"remote change").is_empty());
 }
 
 #[test]
@@ -1393,4 +1476,151 @@ fn blocked_batch_cleanup_retains_download_ownership_until_removal() {
     assert!(where_is(&t.join("pi"), b"new payload").is_empty());
     pi.pull_from_peer(&peer, ts(50)).unwrap();
     assert_eq!(fs::read(t.join("pi/new")).unwrap(), b"new payload");
+}
+
+fn held_deletions(
+    t: &std::path::Path,
+) -> (
+    legion_sync::SyncEngine<legion_sync::RealFs, legion_sync::RedbIndexStore>,
+    legion_sync::SyncEngine<HookFs, legion_sync::RedbIndexStore>,
+) {
+    let (mut tower, mut pi) = two_members(t);
+    fs::write(t.join("tower/other"), b"second").unwrap();
+    tower.scan(ts(10)).unwrap();
+    pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(20))
+        .unwrap();
+    pi.fs_mut().capabilities_override = Some(FsCapabilities::unix());
+    for name in ["doc.txt", "other"] {
+        fs::remove_file(t.join("tower").join(name)).unwrap();
+        pi.fs().add_matching(
+            "stat_live",
+            When::Before,
+            move |path, _| path == name,
+            || Act::Err(FsErrorKind::PermissionDenied),
+        );
+    }
+    tower.scan(ts(30)).unwrap();
+    tower.flush_settled_deletions(ts(100)).unwrap();
+    pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(110))
+        .unwrap();
+    assert_eq!(pi.store().held_back_count().unwrap(), 2);
+    pi.fs().clear();
+    (tower, pi)
+}
+
+fn block_delete_recovery(fs: &HookFs) {
+    // Fail the first inspection after the claim, regardless of earlier platform-specific stats.
+    let claimed = Arc::new(AtomicBool::new(false));
+    let after_move = Arc::clone(&claimed);
+    fs.add("move_live_to_tmp_no_replace", When::After, 1, move || {
+        after_move.store(true, Ordering::Relaxed);
+        Act::Err(FsErrorKind::PermissionDenied)
+    });
+    fs.add_matching(
+        "stat_live",
+        When::Before,
+        move |path, _| path == "doc.txt" && claimed.load(Ordering::Relaxed),
+        || Act::Err(FsErrorKind::PermissionDenied),
+    );
+}
+
+#[test]
+fn held_retries_stop_when_claim_recovery_fails() {
+    for local in [false, true] {
+        let tmp = scratch();
+        let t = tmp.path();
+        let (tower, mut pi) = held_deletions(t);
+        block_delete_recovery(pi.fs());
+        let result = if local {
+            pi.retry_held_back_local(ts(120)).map(|_| ())
+        } else {
+            pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(120))
+                .map(|_| ())
+        };
+        assert!(pi.fs().all_fired());
+        assert!(result.is_err(), "local={local}: {result:?}");
+        let pending = pi.store().load_pending_op().unwrap();
+        assert!(pending.is_some());
+        assert_eq!(pi.store().held_back_count().unwrap(), 2);
+        assert_eq!(fs::read(t.join("pi/other")).unwrap(), b"second");
+
+        let marker = t.join("pi").join(legion_sync::SYNC_MARKER_FILE);
+        let saved = fs::read(&marker).unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert!(matches!(
+            pi.retry_held_back_local(ts(125)),
+            Err(SyncError::FolderUnavailable { .. })
+        ));
+        assert_eq!(pi.store().load_pending_op().unwrap(), pending);
+        fs::write(marker, saved).unwrap();
+
+        pi.fs().clear();
+        pi.fs().add("stat_live", When::Before, 1, || {
+            Act::Err(FsErrorKind::PermissionDenied)
+        });
+        assert!(pi.retry_held_back_local(ts(130)).is_err());
+        assert_eq!(pi.store().load_pending_op().unwrap(), pending);
+        pi.fs().clear();
+        pi.retry_held_back_local(ts(140)).unwrap();
+        assert!(pi.store().load_pending_op().unwrap().is_none());
+        assert_eq!(pi.store().held_back_count().unwrap(), 0);
+        assert_eq!(pi.list_bin().unwrap().len(), 2);
+        assert_eq!(where_is(&t.join("pi"), b"v1 original").len(), 1);
+        assert_eq!(where_is(&t.join("pi"), b"second").len(), 1);
+        assert!(pi.fs().list_tmp().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn adding_a_member_propagates_held_retry_recovery_errors() {
+    let tmp = scratch();
+    let (_, mut pi) = held_deletions(tmp.path());
+    block_delete_recovery(pi.fs());
+    assert!(pi.add_member("nas").is_err());
+    assert!(pi.fs().all_fired());
+    assert!(pi.store().load_pending_op().unwrap().is_some());
+}
+
+#[test]
+fn reopening_propagates_held_retry_recovery_errors() {
+    let tmp = scratch();
+    let t = tmp.path();
+    drop(held_deletions(t));
+    let root = t.join("pi");
+    let mut fs = HookFs::new(&root);
+    fs.capabilities_override = Some(FsCapabilities::unix());
+    block_delete_recovery(&fs);
+    let result = legion_sync::SyncEngine::open(
+        cfg("pi", &["tower", "pi"]),
+        fs,
+        legion_sync::RedbIndexStore::open(t.join("pi.redb")).unwrap(),
+        token_store_for(&root, "pi"),
+    );
+    assert!(matches!(result, Err(SyncError::Fs { .. })));
+    let pi = open_hook(&root, &t.join("pi.redb"), "pi", &["tower", "pi"]);
+    assert_eq!(pi.list_bin().unwrap().len(), 2);
+    assert!(pi.fs().list_tmp().unwrap().is_empty());
+}
+
+#[test]
+fn held_retries_continue_after_a_path_error_without_pending_work() {
+    for local in [false, true] {
+        let tmp = scratch();
+        let t = tmp.path();
+        let (tower, mut pi) = held_deletions(t);
+        pi.fs().add("stat_live", When::Before, 1, || {
+            Act::Err(FsErrorKind::Other)
+        });
+        if local {
+            assert_eq!(pi.retry_held_back_local(ts(120)).unwrap(), 1);
+        } else {
+            let report = pi
+                .pull_from_peer(&EnginePeer::new(&tower, "pi"), ts(120))
+                .unwrap();
+            assert_eq!(report.held_back_resolved, 1);
+        }
+        assert_eq!(pi.store().held_back_count().unwrap(), 1);
+        assert_eq!(fs::read(t.join("pi/doc.txt")).unwrap(), b"v1 original");
+        assert!(!t.join("pi/other").exists());
+    }
 }
