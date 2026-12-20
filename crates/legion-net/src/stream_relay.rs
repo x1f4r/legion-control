@@ -1068,6 +1068,19 @@ struct OpenedDownstream {
     chained: bool,
 }
 
+// The CLI's short test timeout exercises inactivity *after* startup. Keep the
+// normal greeting budget for a cold process and for opening its tunnel.
+#[cfg(debug_assertions)]
+fn startup_options(options: &StreamServeOptions) -> StreamServeOptions {
+    let mut setup = options.clone();
+    if setup.downstream_read_timeout < DOWNSTREAM_GREETING_TIMEOUT
+        && std::env::var_os("LEGION_TEST_RELAY_TIMEOUT_MS").is_some()
+    {
+        setup.downstream_read_timeout = DOWNSTREAM_GREETING_TIMEOUT;
+    }
+    setup
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn open_and_greet_downstream(
     fleet: &Fleet,
@@ -1115,6 +1128,8 @@ async fn open_and_greet_downstream(
     let (stdin, stdout, handle) = pipe.into_parts();
     let mut stdout = AsyncBufReader::with_capacity(OUTPUT_BUFFER, stdout);
 
+    #[cfg(debug_assertions)]
+    let options = &startup_options(options);
     let greet_timeout = DOWNSTREAM_GREETING_TIMEOUT.min(options.downstream_read_timeout);
     let greet_res = match wait_downstream(
         read_downstream_greeting(&mut stdout, &next_hop, target, chained, is_tunnel, &stderr),
@@ -3112,13 +3127,17 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
         chained,
     } = opened;
 
+    #[cfg(debug_assertions)]
+    let setup = &startup_options(options);
+    #[cfg(not(debug_assertions))]
+    let setup = options;
     let header_bytes = build_downstream_header(&inner_map, &principal, target, chained, next_hops);
     let header_err = match wait_downstream(
         async {
             stdin.write_all(&header_bytes).await?;
             stdin.flush().await
         },
-        options.downstream_read_timeout,
+        setup.downstream_read_timeout,
         options.shutdown.as_ref(),
         options.client_gone.as_ref(),
         Some(auth_check.revoke_token()),
@@ -3140,7 +3159,7 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
         DownstreamWait::ClientGone => Some(client_gone_error(host.name())),
         DownstreamWait::TimedOut => Some(downstream_timeout_error(
             target,
-            options.downstream_read_timeout,
+            setup.downstream_read_timeout,
         )),
     };
     if let Some(error) = header_err {
@@ -3166,7 +3185,7 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
         &mut stdout,
         host,
         target,
-        options,
+        setup,
         auth_check,
         None,
         None,

@@ -77,20 +77,6 @@ if (!diskOnly) {
     await run(queue.splice(index, 1)[0]);
   }
 }
-// These Windows cases check RPC ordering against a 400 ms sleep and relay startup within 250 ms.
-// Isolate only those cases, keeping the rest of both binaries in the parallel queue.
-if (group === 'native') {
-  for (const [suite, name] of [
-    ['fleet', 'multiplexes_concurrent_calls_and_reuses_one_session'],
-    ['stream_relay', 'relayed_tunnel_idle_survives_short_timeout_revocation_and_teardown'],
-  ]) {
-    const selection = queue.find(args => args[0] === '--test' && args[1] === suite);
-    if (!selection) throw new Error(`Missing ${suite} suite`);
-    await run([...selection, '--', '--exact', name]);
-    selection.push('--', '--skip', name);
-  }
-}
-
 async function worker() {
   while (queue.length) await run(queue.shift());
 }

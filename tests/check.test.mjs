@@ -130,7 +130,7 @@ esac
   assert.equal(partial.calls.some(call => call.startsWith(prefix)), false);
 });
 
-test('Windows shards run the full suite once and isolate deadline-sensitive suites and cases', { skip: process.platform === 'win32' }, (t) => {
+test('Windows shards run the full suite once and isolate the three deadline-sensitive suites', { skip: process.platform === 'win32' }, (t) => {
   const { run, write } = scratch(t);
   write('scripts/check-rust-tests.mjs', fs.readFileSync(path.join(repository, 'scripts', 'check-rust-tests.mjs')));
   write('bin/node', '#!/bin/sh\nif [ "$1" = scripts/check-rust-tests.mjs ]; then exec "$LEGION_TEST_NODE" "$@"; fi\n', 0o755);
@@ -144,7 +144,6 @@ case "$*" in
     done
     echo '{"reason":"build-finished","success":true}' ;;
   *"--test transfer") exit 42 ;;
-  *"--test fleet -- --exact "*) exit 42 ;;
   *"--test review4_resilience") if [ -n "$FAIL_REVIEW" ]; then exit 42; fi ;;
 esac
 `, 0o755);
@@ -170,25 +169,13 @@ esac
   assert.match(failed.stderr, /Failed: cargo test --workspace --test review4_resilience/);
   assert.deepEqual(executed(failed), ['--test review4_resilience', '--test review_probes']);
 
-  const fleet = 'multiplexes_concurrent_calls_and_reuses_one_session';
-  const relay = 'relayed_tunnel_idle_survives_short_timeout_revocation_and_teardown';
-  const targets = `other ${disk} ${resilience} transfer pairing keep_open thumb_worker fleet stream_relay`;
   for (const component of ['rust', 'rust-tests']) {
-    const native = check('native', targets, component);
+    const native = check('native', `other ${disk} ${resilience} transfer pairing keep_open thumb_worker`, component);
     assert.equal(native.status, 1, native.stderr);
     assert.match(native.stderr, /Failed: cargo test --workspace --test transfer/);
-    assert.match(native.stderr, /Failed: cargo test --workspace --test fleet -- --exact/);
-    assert.deepEqual(executed(native).slice(0, 5), [
-      '--test transfer', '--test pairing', '--test keep_open',
-      `--test fleet -- --exact ${fleet}`, `--test stream_relay -- --exact ${relay}`,
-    ]);
-    assert.deepEqual(executed(native).slice(5).sort(), [
-      '--doc', '--lib --bins', '--test other', '--test thumb_worker',
-      `--test fleet -- --skip ${fleet}`, `--test stream_relay -- --skip ${relay}`,
-    ].sort());
+    assert.deepEqual(executed(native).slice(0, 3), ['--test transfer', '--test pairing', '--test keep_open']);
+    assert.deepEqual(executed(native).slice(3).sort(), ['--doc', '--lib --bins', '--test other', '--test thumb_worker']);
   }
-  const renamed = check('native', targets.replace('stream_relay', 'renamed'));
-  assert.match(renamed.stderr, /Missing stream_relay suite/);
   for (const group of ['native', 'disk', 'resilience']) {
     const missing = check(group, 'review3_resilience');
     assert.notEqual(missing.status, 0);
