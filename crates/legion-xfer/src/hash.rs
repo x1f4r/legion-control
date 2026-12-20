@@ -148,7 +148,9 @@ pub fn hash_bytes(bytes: &[u8]) -> Hash {
 /// Hashes an already open stream for the sync engine, counting only bytes actually read.
 pub fn hash_reader(reader: &mut impl Read) -> Result<(Hash, u64)> {
     let mut reader = HashingReader::new(reader);
-    io::copy(&mut reader, &mut io::sink())?;
+    // Without an explicit buffer io::copy requests only 8 KiB per file read.
+    let mut buffered = io::BufReader::with_capacity(STREAM_BUFFER_SIZE, &mut reader);
+    io::copy(&mut buffered, &mut io::sink())?;
     Ok((reader.hash(), reader.bytes_read()))
 }
 
@@ -356,6 +358,35 @@ mod tests {
         assert_eq!(json, format!("\"{h}\""));
         let decoded: Hash = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, h);
+    }
+
+    #[test]
+    fn hash_reader_uses_large_reads_and_retries_interruptions() {
+        struct Probe<'a> {
+            remaining: &'a [u8],
+            requests: Vec<usize>,
+        }
+
+        impl Read for Probe<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.requests.push(buf.len());
+                if self.requests.len() == 1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.remaining.read(buf)
+            }
+        }
+
+        let bytes = vec![42; 2 * STREAM_BUFFER_SIZE + 17];
+        let mut probe = Probe {
+            remaining: &bytes,
+            requests: vec![],
+        };
+        let (digest, count) = hash_reader(&mut probe).unwrap();
+        assert_eq!(digest, hash_bytes(&bytes));
+        assert_eq!(count, bytes.len() as u64);
+        // Interrupted, two full buffers, a short read and EOF.
+        assert_eq!(probe.requests, [64 * 1024; 5]);
     }
 
     #[test]
