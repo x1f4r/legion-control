@@ -442,8 +442,14 @@ run_simulator_once() {
   backup_pid=$!
   capture_screenshots || checks_rc=1
   wait "$backup_pid" || checks_rc=1
-  xcrun simctl terminate "$UDID" "$APP_BUNDLE" || true
-  xcrun simctl shutdown "$UDID" || true
+  # CoreSimulator can stall long after both screenshots are saved. Limit
+  # only best-effort cleanup on a disposable runner after all checks pass.
+  local -a cleanup=(xcrun simctl)
+  if [ "$checks_rc" -eq 0 ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    cleanup=(perl -e 'alarm 10; exec @ARGV' xcrun simctl)
+  fi
+  "${cleanup[@]}" terminate "$UDID" "$APP_BUNDLE" || true
+  "${cleanup[@]}" shutdown "$UDID" || true
   return "$checks_rc"
 }
 

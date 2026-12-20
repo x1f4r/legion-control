@@ -70,8 +70,7 @@ env:
 jobs:
   rust-check:
     name: Rust check (Linux)
-    needs: ios
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'rust-check') }}
+    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'rust-check'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -199,7 +198,6 @@ jobs:
         with:
           path: *app_paths
           key: legion-app-android-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
-          restore-keys: legion-app-android-${{ runner.os }}-
       # Both mobile test jobs run a host CLI built from the native Rust dependencies.
       - &restore_media_node
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -441,7 +439,6 @@ jobs:
         with:
           path: *app_paths
           key: legion-app-linux-${{ matrix.phase }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
-          restore-keys: legion-app-linux-${{ matrix.phase }}-${{ runner.os }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.phase == 'bundle' && steps.linux_deps.outputs.cache-hit != 'true'
         with: *native_debug
@@ -1163,76 +1160,13 @@ jobs:
           path: ci-preview/linux/
           if-no-files-found: error
 
+  # Boot each simulator while building on its own Mac. This avoids
+  # queueing two more Macs and transferring a debug app between jobs.
   ios:
-    name: Build iOS simulator app and media node
+    name: iOS and iPadOS (${{ matrix.device }})
     if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'ios'
     runs-on: macos-latest
     timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust and iOS simulator target
-        run: |
-          sh scripts/retry-fetch.sh -- rustup toolchain install
-          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios-sim
-      - *read_registry
-      - id: ios_cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: *app_paths
-          key: legion-app-ios-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
-          restore-keys: legion-app-ios-${{ runner.os }}-
-      - *restore_media_node
-      - name: Install verified Tauri CLI
-        shell: bash
-        run: bash scripts/ci-tauri.sh
-      - name: Build the simulator app and local media node once
-        working-directory: apps/legion-app
-        run: |
-          set -euo pipefail
-          # Xcode and the node have distinct target directories.
-          (cd ../.. && cargo build --locked --bin legion) &
-          node_pid=$!
-          trap 'kill "$node_pid" 2>/dev/null || true' ERR
-          rm -rf src-tauri/gen/apple/build
-          export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
-          # Xcode's build service does not forward arbitrary shell env vars to Run Script phases,
-          # so pass LEGION_BUILD_SEQUENCE via the gitignored gen/apple/.build-env read by "Build Rust Code".
-          trap 'rm -f src-tauri/gen/apple/.build-env' EXIT
-          printf 'LEGION_BUILD_SEQUENCE=%s\n' "$LEGION_BUILD_SEQUENCE" > src-tauri/gen/apple/.build-env
-          cargo tauri ios build --debug --target aarch64-sim --no-sign --ci 2>&1 | tee "$RUNNER_TEMP/ios-sim-build.log"
-          SIM_APP="$(find src-tauri/gen/apple/build -maxdepth 4 -name 'Legion.app' -print | sed -n '1p')"
-          test -d "$SIM_APP"
-          node ../../scripts/make-update-set.mjs check-artifact \
-            --file "$SIM_APP" \
-            --kind app-bundle \
-            --sequence "$LEGION_BUILD_SEQUENCE" \
-            --forbid-preview-key \
-            --build-log "$RUNNER_TEMP/ios-sim-build.log"
-          wait "$node_pid"
-          trap - ERR
-          # Preserve executable bits and bundle symlinks across runners.
-          tar -cf "$RUNNER_TEMP/ios-test.tar" -C "$(dirname "$SIM_APP")" Legion.app -C "$GITHUB_WORKSPACE/target/debug" legion
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: legion-ios-test
-          path: ${{ runner.temp }}/ios-test.tar
-          if-no-files-found: error
-          retention-days: 7
-          overwrite: true
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.ios_cache.outputs.cache-hit != 'true'
-        with:
-          path: *app_paths
-          key: ${{ steps.ios_cache.outputs.cache-primary-key }}
-
-  # Running two simulators on one host stalled boot and pairing under load.
-  ios-smoke:
-    name: iOS and iPadOS (${{ matrix.device }})
-    needs: ios
-    runs-on: macos-latest
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -1243,7 +1177,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Start ${{ matrix.device }} simulator during artifact download
+      - name: Start ${{ matrix.device }} simulator during the build
         run: |
           set -euo pipefail
           read -r udid name < <(python3 - "$SIM_KIND" << 'PY'
@@ -1277,17 +1211,55 @@ jobs:
           echo "SIM_NAME=$name" >> "$GITHUB_ENV"
           # The harness still waits for bootstatus and handles a failed early boot.
           nohup xcrun simctl boot "$udid" >"$RUNNER_TEMP/ios-boot.log" 2>&1 </dev/null &
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Install Rust and iOS simulator target
+        run: |
+          sh scripts/retry-fetch.sh -- rustup toolchain install
+          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios-sim
+      - *read_registry
+      - id: ios_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: legion-ios-test
-          path: ${{ runner.temp }}
+          path: *app_paths
+          key: legion-app-ios-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
+      - *restore_media_node
+      - name: Install verified Tauri CLI
+        shell: bash
+        run: bash scripts/ci-tauri.sh
+      - name: Build the simulator app and local media node
+        working-directory: apps/legion-app
+        run: |
+          set -euo pipefail
+          # Xcode and the node have distinct target directories.
+          (cd ../.. && cargo build --locked --bin legion) &
+          node_pid=$!
+          trap 'kill "$node_pid" 2>/dev/null || true' ERR
+          rm -rf src-tauri/gen/apple/build
+          export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
+          # Xcode's build service does not forward arbitrary shell env vars to Run Script phases,
+          # so pass LEGION_BUILD_SEQUENCE via the gitignored gen/apple/.build-env read by "Build Rust Code".
+          trap 'rm -f src-tauri/gen/apple/.build-env' EXIT
+          printf 'LEGION_BUILD_SEQUENCE=%s\n' "$LEGION_BUILD_SEQUENCE" > src-tauri/gen/apple/.build-env
+          cargo tauri ios build --debug --target aarch64-sim --no-sign --ci 2>&1 | tee "$RUNNER_TEMP/ios-sim-build.log"
+          SIM_APP="$(find src-tauri/gen/apple/build -maxdepth 4 -name 'Legion.app' -print | sed -n '1p')"
+          test -d "$SIM_APP"
+          node ../../scripts/make-update-set.mjs check-artifact \
+            --file "$SIM_APP" \
+            --kind app-bundle \
+            --sequence "$LEGION_BUILD_SEQUENCE" \
+            --forbid-preview-key \
+            --build-log "$RUNNER_TEMP/ios-sim-build.log"
+          wait "$node_pid"
+          trap - ERR
+          printf 'SIM_APP=%s/%s\n' "$PWD" "$SIM_APP" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.device == 'iphone' && steps.ios_cache.outputs.cache-hit != 'true'
+        with:
+          path: *app_paths
+          key: ${{ steps.ios_cache.outputs.cache-primary-key }}
       - name: Verify ready marker, pairing, media, resume, backup exclusion and screenshots
         run: |
           set -euo pipefail
-          mkdir "$RUNNER_TEMP/ios-test"
-          tar -xf "$RUNNER_TEMP/ios-test.tar" -C "$RUNNER_TEMP/ios-test"
-          SIM_APP="$RUNNER_TEMP/ios-test/Legion.app"
-          LEGION_BIN="$RUNNER_TEMP/ios-test/legion"
+          LEGION_BIN="$GITHUB_WORKSPACE/target/debug/legion"
           test -d "$SIM_APP"
           test -x "$LEGION_BIN"
           bash scripts/ios-sim-check.sh \
@@ -1306,11 +1278,11 @@ jobs:
           path: ci-shots/ios/*.png
           if-no-files-found: error
 
-  # Leave a Mac available for the long desktop build at startup. Neither
-  # this job nor rust-check requires the simulator build to succeed.
+  # Reserve the first Mac slots for native tests, desktop and both
+  # simulators. A failed or skipped Linux check must not block the IPA.
   ios-ipa:
     name: Unsigned iOS device IPA
-    needs: ios
+    needs: rust-check
     if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'ios') }}
     runs-on: macos-latest
     timeout-minutes: 60
@@ -1327,7 +1299,6 @@ jobs:
         with:
           path: *app_paths
           key: legion-app-ipa-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
-          restore-keys: legion-app-ipa-${{ runner.os }}-
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
@@ -1410,7 +1381,6 @@ jobs:
         with: &macos_desktop_deps
           path: *app_paths
           key: legion-app-macos-${{ matrix.phase == 'full' && 'full' || 'update' }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
-          restore-keys: legion-app-macos-${{ matrix.phase == 'full' && 'full' || 'update' }}-${{ runner.os }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.phase == 'bundle'
         with: *macos_desktop_deps
@@ -1969,7 +1939,6 @@ jobs:
         with: &windows_desktop_deps
           path: *app_paths
           key: legion-app-windows-${{ matrix.phase == 'full' && 'full' || 'update' }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
-          restore-keys: legion-app-windows-${{ matrix.phase == 'full' && 'full' || 'update' }}-${{ runner.os }}-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.phase == 'bundle'
         with: *windows_desktop_deps

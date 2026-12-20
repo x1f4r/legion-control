@@ -147,8 +147,8 @@ case "$*" in
   *"--test review4_resilience") if [ -n "$FAIL_REVIEW" ]; then exit 42; fi ;;
 esac
 `, 0o755);
-  const resilience = 'review4_resilience';
-  const disk = 'review3_resilience review5_resilience review6_resilience review_probes real_disk simulator placement_races deletion_brake';
+  const resilience = 'review4_resilience review_probes';
+  const disk = 'review3_resilience review5_resilience review6_resilience real_disk simulator placement_races deletion_brake';
   const check = (group, targets, component = 'rust', env = {}) => run(component, {
     LEGION_TEST_JOBS: group === 'native' ? '3' : '1', LEGION_TEST_GROUP: group, TARGETS: targets, ...env,
   });
@@ -167,7 +167,7 @@ esac
   const failed = check('resilience', resilience, 'rust-tests', { FAIL_REVIEW: '1' });
   assert.equal(failed.status, 1, failed.stderr);
   assert.match(failed.stderr, /Failed: cargo test --workspace --test review4_resilience/);
-  assert.deepEqual(executed(failed).sort(), ['--test review4_resilience']);
+  assert.deepEqual(executed(failed), ['--test review4_resilience', '--test review_probes']);
 
   for (const component of ['rust', 'rust-tests']) {
     const native = check('native', `other ${disk} ${resilience} transfer pairing thumb_worker`, component);

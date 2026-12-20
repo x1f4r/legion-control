@@ -51,8 +51,53 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # Every action is pinned to the commit of the release named beside it, as in checks.yml.
 jobs:
+  # Both Windows shells exercise the same executable on separate VMs.
+  # Stage the shorter scenarios after this build to free three startup
+  # slots for the native tests, desktop builds and simulators.
+  windows-cli:
+    name: Build Windows CLI for both shells
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      E2E_PROFILE: pr
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &e2e_deps
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/build/
+            !target/debug/build/legion-*/**
+            target/release/build/
+            !target/release/build/legion-*/**
+          key: cargo-e2e-${{ runner.os }}-${{ env.E2E_PROFILE }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+      - name: Use parallel release code generation on pull requests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash scripts/ci-pr-profile.sh
+      - run: cargo build --release --locked -p legion-cli
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: legion-windows-cli
+          path: target/release/legion.exe
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
   e2e:
     name: Legion e2e (${{ matrix.name }})
+    # Linux and macOS still run if the Windows build fails. Dispatches
+    # skip the shared build and retain the original platform/profile choices.
+    needs: windows-cli
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -85,35 +130,30 @@ jobs:
         with:
           node-version: 24
       - name: Install Rust
+        if: runner.os != 'Windows' || github.event_name != 'pull_request'
         shell: bash
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      # One writer for both Windows shells. A PowerShell-only dispatch can still populate it.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.shell != 'powershell' || (inputs.target_os == 'windows' && inputs.windows_shell == 'powershell')
-        with: &e2e_deps
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
-            target/release/build/
-            !target/release/build/legion-*/**
-          key: cargo-e2e-${{ runner.os }}-${{ env.E2E_PROFILE }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: cargo-e2e-${{ runner.os }}-${{ env.E2E_PROFILE }}-
+        if: runner.os != 'Windows' || (github.event_name == 'workflow_dispatch' && (matrix.shell != 'powershell' || (inputs.target_os == 'windows' && inputs.windows_shell == 'powershell')))
+        with: *e2e_deps
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.shell == 'powershell' && (inputs.target_os != 'windows' || inputs.windows_shell != 'powershell')
+        if: github.event_name == 'workflow_dispatch' && matrix.shell == 'powershell' && (inputs.target_os != 'windows' || inputs.windows_shell != 'powershell')
         with: *e2e_deps
       - name: Use parallel release code generation on pull requests
         if: github.event_name == 'pull_request'
         shell: bash
         run: bash scripts/ci-pr-profile.sh
       - name: Build legion (release)
-        if: inputs.build_profile != 'debug'
+        if: inputs.build_profile != 'debug' && (runner.os != 'Windows' || github.event_name != 'pull_request')
         run: cargo build --release --locked -p legion-cli
       - name: Build legion (debug)
         if: inputs.build_profile == 'debug'
         run: cargo build --locked -p legion-cli
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        with:
+          name: legion-windows-cli
+          path: target/release
 
       # Linux and macOS: a second sshd of the system's own, started for this job on a loopback
       # port with a configuration, host key and authorized_keys made here, so nothing about the

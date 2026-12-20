@@ -67,7 +67,6 @@ jobs:
             target/*-unknown-linux-musl/release/build/
             !target/*-unknown-linux-musl/release/build/legion-*/**
           key: cargo-pkg-amd64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: cargo-pkg-amd64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-
       - name: Install musl-tools
         shell: bash
         run: |
@@ -158,7 +157,6 @@ jobs:
             target/*-unknown-linux-musl/release/build/
             !target/*-unknown-linux-musl/release/build/legion-*/**
           key: cargo-pkg-arm64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: cargo-pkg-arm64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-
       - name: Install musl-tools
         shell: bash
         run: |

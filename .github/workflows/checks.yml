@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       windows_rust_only:
-        description: Run only the Windows Rust and throughput jobs
+        description: Run only the Windows Rust, disk and throughput jobs
         type: boolean
         default: false
       macos_pipe_relay_only:
@@ -135,7 +135,6 @@ jobs:
             target/debug/build/
             !target/debug/build/legion-*/**
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-
       - name: Run macOS pipe and stream_relay tests
         env:
           REPEAT_COUNT: ${{ inputs.repeat_count }}
@@ -177,7 +176,6 @@ jobs:
             target/debug/build/
             !target/debug/build/legion-*/**
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-
       - name: Run macOS fleet tests
         env:
           REPEAT_COUNT: ${{ inputs.repeat_count }}
@@ -223,7 +221,6 @@ jobs:
             target/debug/build/
             !target/debug/build/legion-*/**
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-
       - name: Ensure ffmpeg for benchmark (Linux)
         if: ${{ inputs.bench_thumb }}
         run: |
@@ -309,7 +306,6 @@ jobs:
             target/debug/build/
             !target/debug/build/legion-*/**
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-
       - name: Ensure ffmpeg for benchmark (macOS)
         if: ${{ inputs.bench_thumb }}
         run: |
@@ -395,7 +391,6 @@ jobs:
             target/debug/build/
             !target/debug/build/legion-*/**
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-
       - name: Ensure ffmpeg for benchmark (Windows)
         if: ${{ inputs.bench_thumb }}
         shell: pwsh
@@ -600,7 +595,8 @@ jobs:
   # shares no test dependencies with debug Rust and used to run last.
   rust-throughput:
     name: Sync throughput (${{ matrix.os }})
-    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
+    needs: private-data
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (!inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only)) }}
     strategy:
       fail-fast: false
       matrix:
@@ -790,7 +786,6 @@ jobs:
             target/release/build/
             !target/release/build/legion-*/**
           key: cargo-e2e-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: cargo-e2e-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push'
         with: *browser_deps
