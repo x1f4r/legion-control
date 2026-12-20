@@ -130,7 +130,8 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
                     "The move succeeded, but favourites could not be updated: {}",
                     err.message
                 );
-                let _ = io::Write::write_all(&mut io::stderr(), format!("fs.move: {msg}\n").as_bytes());
+                let _ =
+                    io::Write::write_all(&mut io::stderr(), format!("fs.move: {msg}\n").as_bytes());
                 (0, Some(msg))
             }
         };
