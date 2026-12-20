@@ -17,7 +17,7 @@ running `legion serve`.
 - **Compact mode (`legion mcp --as <principal> --compact`)**: exposes four meta-tools instead of
   the full registry:
   - `legion_tools` (`readOnlyHint: true`) — list the tools this principal may call, each with its
-    effect (optional `family` filter such as `"fs"` or `"power"`).
+    effect (optional `family` and `effect` filters).
   - `legion_describe` (`readOnlyHint: true`) — return one tool's description, effect, and input
     JSON Schema.
   - `legion_read` (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`) — run
@@ -55,6 +55,15 @@ Over HTTP (`legion serve`), request compact mode with `/mcp?compact=1` or the he
 Long-lived MCP sessions watch the registry dynamically, so extension tools added or removed in
 `tools.d/` appear without restarting the session; full-mode sessions also emit
 `notifications/tools/list_changed` when `tools.d/` changes.
+
+## Finding tools
+
+Use the same filters to narrow the tool list in a shell, over HTTP or in compact MCP.
+For read-only file tools, use `legion tools family=fs effect=read --json`,
+`GET /v1/tools?family=fs&effect=read` or `legion_tools` with `{"family":"fs","effect":"read"}`.
+Omit either filter to broaden the list. Effects are `read`, `write`, `exec`, `destroy`, `power` and
+`admin`. Filters never grant access. HTTP and MCP return the tools your principal can use by
+default. The local CLI lists the registry, and policy is checked when you call a tool.
 
 ## Registering agents with `legion agents`
 

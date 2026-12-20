@@ -103,7 +103,7 @@ fn indent_lines(text: &str, indent: usize) -> String {
 }
 
 /// `legion tools` as a table: name, effect, and the first sentence of the description.
-pub fn tools(specs: &[ToolSpec]) -> String {
+pub fn tools(specs: &[std::borrow::Cow<'_, ToolSpec>]) -> String {
     let width = specs.iter().map(|spec| spec.name.len()).max().unwrap_or(0);
     let mut out = String::new();
     for spec in specs {
@@ -319,7 +319,7 @@ empty    -
             }),
         };
         assert_eq!(
-            tools(std::slice::from_ref(&spec)),
+            tools(&[std::borrow::Cow::Borrowed(&spec)]),
             "audit.tail  read     Show the calls.\n"
         );
         let text = help(&spec);

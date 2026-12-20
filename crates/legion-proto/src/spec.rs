@@ -82,3 +82,26 @@ pub struct ToolSpec {
     /// A JSON Schema for the one object the tool takes.
     pub input_schema: Value,
 }
+
+/// Optional constraints on tool discovery. Filters only narrow a caller's existing list.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolFilter {
+    /// Match a dotted family prefix, such as `fs` or `fs.*`.
+    pub family: Option<String>,
+    /// Match one exact policy effect.
+    pub effect: Option<Effect>,
+}
+
+impl ToolFilter {
+    /// Both constraints must match when supplied together.
+    pub fn matches(&self, spec: &ToolSpec) -> bool {
+        self.effect.is_none_or(|effect| spec.effect == effect)
+            && self.family.as_deref().is_none_or(|family| {
+                let prefix = family.trim().trim_end_matches(".*").trim_end_matches('.');
+                spec.name
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            })
+    }
+}

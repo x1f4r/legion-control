@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use legion_core::policy::Principal;
-use legion_core::proto::Target;
+use legion_core::proto::{Target, ToolFilter};
 use serde_json::{Map, Value};
 
 /// What the program was asked to do.
@@ -16,6 +16,8 @@ pub enum Command {
     Call(CallCommand),
     /// `legion tools`: list the tools.
     Tools {
+        /// Narrow discovery by family and effect.
+        filter: ToolFilter,
         /// Print JSON even on a terminal.
         json: bool,
     },
@@ -194,7 +196,7 @@ impl fmt::Display for UsageError {
 pub const USAGE: &str = "\
 Usage:
   legion <tool> [key=value ...] [--args JSON | --args -] [--as PRINCIPAL] [--on MACHINE] [--json]
-  legion tools [--json]
+  legion tools [family=fs] [effect=read] [--json]
   legion help [<tool>] [--json]
   legion cp <from> <to> [--delete] [--checksum] [--exclude GLOB]... [--dry-run] [--as PRINCIPAL] [--json]
   legion rpc [--as PRINCIPAL]
@@ -354,9 +356,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
             json: false,
         }),
         "tools" => {
-            let mut flags = Flags::read(rest, &["--json"])?;
-            flags.no_pairs("tools")?;
-            Ok(Command::Tools { json: flags.json })
+            let flags = Flags::read(rest, &["--json"])?;
+            if !flags.positional.is_empty() || flags.pairs.values().any(|v| !v.is_string()) {
+                return Err(UsageError(
+                    "Use legion tools [family=fs] [effect=read].".to_owned(),
+                ));
+            }
+            let filter = serde_json::from_value(Value::Object(flags.pairs))
+                .map_err(|err| UsageError(format!("Invalid tool filter: {err}")))?;
+            Ok(Command::Tools {
+                json: flags.json,
+                filter,
+            })
         }
         "help" => {
             let mut flags = Flags::read(rest, &["--json"])?;
@@ -1583,8 +1594,20 @@ mod tests {
 
     #[test]
     fn commands() {
-        assert_eq!(run(&["tools"]), Ok(Command::Tools { json: false }));
-        assert_eq!(run(&["tools", "--json"]), Ok(Command::Tools { json: true }));
+        assert_eq!(
+            run(&["tools"]),
+            Ok(Command::Tools {
+                json: false,
+                filter: ToolFilter::default()
+            })
+        );
+        assert_eq!(
+            run(&["tools", "--json"]),
+            Ok(Command::Tools {
+                json: true,
+                filter: ToolFilter::default()
+            })
+        );
         assert_eq!(
             run(&["help"]),
             Ok(Command::Help {

@@ -143,36 +143,38 @@ impl Notification {
 
 /// The reply to a request: its result or its error, never both.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Response {
+pub struct Response<T = Value> {
     /// Always `"2.0"`.
     pub jsonrpc: Version,
     /// The id of the request this answers; `null` when the request was too broken to have one.
     pub id: Option<Id>,
     /// What the request came to.
     #[serde(flatten)]
-    pub outcome: Outcome,
+    pub outcome: Outcome<T>,
 }
 
 /// Either half of a [`Response`], written as its `result` or its `error` member.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Outcome {
+pub enum Outcome<T = Value> {
     /// The method's result.
-    Result(Value),
+    Result(T),
     /// Why there is none.
     Error(RpcError),
 }
 
-impl Response {
-    /// A successful reply.
-    pub fn ok(id: Option<Id>, result: Value) -> Self {
+impl<T> Response<T> {
+    /// A successful reply. Typed results can serialize without an intermediate JSON tree.
+    pub fn ok(id: Option<Id>, result: T) -> Self {
         Response {
             jsonrpc: Version,
             id,
             outcome: Outcome::Result(result),
         }
     }
+}
 
+impl Response {
     /// A failed reply.
     pub fn error(id: Option<Id>, error: RpcError) -> Self {
         Response {

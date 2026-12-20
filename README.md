@@ -26,6 +26,7 @@ Linux `.deb` and Arch packaging.
 ```sh
 legion init --name tower                       # create starter node.toml and policy.toml
 legion tools                                   # list every built-in and extension tool
+legion tools family=fs effect=read              # show read-only file tools
 legion meta.doctor                             # check local config, tools, and fleet reachability
 
 legion fleet.add name=pi ssh=pi                # add another machine (or use fleet.discover on Tailscale)

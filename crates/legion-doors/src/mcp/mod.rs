@@ -419,8 +419,8 @@ impl McpDoor {
         let catalog = self.catalog.current(&self.node);
         match name {
             compact::TOOLS => RouteOutcome::One(
-                compact::parse::<compact::ToolsArgs>(name, args)
-                    .and_then(|args| self.list_compact(&catalog, args.family.as_deref(), context)),
+                compact::parse::<legion_core::proto::ToolFilter>(name, args)
+                    .and_then(|args| self.list_compact(&catalog, args, context)),
             ),
             compact::DESCRIBE => RouteOutcome::One(
                 compact::parse::<compact::DescribeArgs>(name, args).and_then(|args| {
@@ -544,7 +544,7 @@ impl McpDoor {
     fn list_compact(
         &self,
         catalog: &Catalog,
-        family: Option<&str>,
+        filter: legion_core::proto::ToolFilter,
         context: &RequestContext<RoleServer>,
     ) -> Result<Value, ErrorBody> {
         #[derive(Serialize)]
@@ -565,19 +565,16 @@ impl McpDoor {
             .collect();
         let chosen: Vec<Listed<'_>> = allowed
             .iter()
-            .filter(|entry| {
-                family.is_none_or(|family| {
-                    compact::in_family(&entry.spec.name, compact::family(family))
-                })
-            })
+            .filter(|entry| filter.matches(&entry.spec))
             .map(|entry| Listed {
                 name: &entry.spec.name,
                 effect: entry.spec.effect.as_str(),
                 description: summary(&entry.spec.description),
             })
             .collect();
-        if let Some(family) = family
+        if let Some(family) = filter.family
             && chosen.is_empty()
+            && filter.effect.is_none()
         {
             if allowed.is_empty() {
                 return Err(self

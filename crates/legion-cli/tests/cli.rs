@@ -62,6 +62,17 @@ fn tools_and_help_describe_the_registry() {
         );
     }
 
+    let reads = home
+        .run(&["tools", "family=fs", "effect=read", "--json"])
+        .json();
+    let matches = reads["tools"].as_array().unwrap();
+    assert!(matches.iter().any(|s| s["name"] == "fs.read"));
+    assert!(
+        matches
+            .iter()
+            .all(|s| s["effect"] == "read" && s["name"].as_str().unwrap().starts_with("fs."))
+    );
+    assert_ne!(home.run(&["tools", "effect=bogus"]).code, 0);
     let help = home.run(&["help", "audit.tail"]);
     assert_eq!(help.code, 0);
     let spec = help.json();

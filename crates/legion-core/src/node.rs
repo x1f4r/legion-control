@@ -1,7 +1,7 @@
 //! The node: the one place a call is resolved, authorised, run and audited, whichever door it came
 //! through.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -168,27 +168,39 @@ impl Node {
     /// Every tool's spec, sorted by name: built-in tools first, then any reloadable sources.
     /// Built-in tools always win if a source offers the same name.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        let mut by_name: BTreeMap<String, ToolSpec> = self
-            .inner
-            .registry
-            .specs()
-            .into_iter()
-            .map(|spec| (spec.name.clone(), spec))
-            .collect();
-        for source in self.inner.registry.sources() {
-            for spec in source.specs(&self.inner.paths, &self.inner.registry) {
-                by_name.entry(spec.name.clone()).or_insert(spec);
-            }
+        self.tool_specs().into_iter().map(Cow::into_owned).collect()
+    }
+
+    /// Like [`Self::specs`], borrowing built-ins for callers that only read or serialize them.
+    /// Each request still gets a fresh snapshot of every reloadable source.
+    pub fn tool_specs(&self) -> Vec<Cow<'_, ToolSpec>> {
+        let registry = self.registry();
+        let mut specs: Vec<_> = registry.spec_refs().map(Cow::Borrowed).collect();
+        let builtins = specs.len();
+        for source in registry.sources() {
+            specs.extend(
+                source
+                    .specs(self.paths(), registry)
+                    .into_iter()
+                    .map(Cow::Owned),
+            );
         }
-        by_name.into_values().collect()
+        if specs.len() > builtins {
+            // Stable sorting keeps built-ins first, then sources in registration order.
+            specs.sort_by(|a, b| a.name.cmp(&b.name));
+            specs.dedup_by(|a, b| a.name == b.name);
+        }
+        specs
     }
 
     /// One tool's spec, or the `unknown_tool` error a call to it would get.
     pub fn spec(&self, tool: &str) -> Result<ToolSpec, ErrorBody> {
-        let name = self.name();
         match self.resolve_tool(tool) {
             Some(found) => Ok(found.spec().clone()),
-            None => Err(self.unknown_tool(tool, &name).with_machine(name)),
+            None => {
+                let name = self.name();
+                Err(self.unknown_tool(tool, &name).with_machine(name))
+            }
         }
     }
 
@@ -517,12 +529,22 @@ impl Node {
 
     fn unknown_tool(&self, tool: &str, name: &str) -> ErrorBody {
         let family = tool.split('.').next().unwrap_or_default();
-        let siblings: Vec<String> = self
-            .specs()
-            .into_iter()
-            .map(|spec| spec.name)
-            .filter(|known| known.split('.').next() == Some(family))
+        let registry = self.registry();
+        let same_family = |known: &str| known.split('.').next() == Some(family);
+        let mut siblings: Vec<_> = registry
+            .names()
+            .filter(|known| same_family(known))
+            .map(str::to_owned)
             .collect();
+        for source in registry.sources() {
+            for spec in source.specs(self.paths(), registry) {
+                if same_family(&spec.name) {
+                    siblings.push(spec.name);
+                }
+            }
+        }
+        siblings.sort_unstable();
+        siblings.dedup();
         let hint = if siblings.is_empty() {
             "`legion tools` lists the tools there are.".to_owned()
         } else {

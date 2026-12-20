@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use legion_core::proto::{ErrorBody, ErrorCode, Target, ToolsResult};
+use legion_core::proto::{ErrorBody, ErrorCode, Target, ToolList};
 use legion_core::{
     BUILD, CANCEL_GRACE, Call, CancellationToken, Door, EventSink, Node, Paths, RouteOutcome,
     Router, VERSION, format_version_line,
@@ -77,10 +77,7 @@ fn main() -> ExitCode {
             out(&format!("{}\n", command_help(&name).unwrap_or_default()));
             ExitCode::SUCCESS
         }
-        command => match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
+        command => match runtime_for(&command).enable_all().build() {
             Ok(runtime) => {
                 let code = runtime.block_on(run(command));
                 // A read of stdin cannot be cancelled, and would keep the runtime from shutting
@@ -98,12 +95,27 @@ fn main() -> ExitCode {
     }
 }
 
+fn runtime_for(command: &Command) -> tokio::runtime::Builder {
+    if matches!(command, Command::Help { .. } | Command::Tools { .. }) {
+        return tokio::runtime::Builder::new_current_thread();
+    }
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // A single local call needs workers for cancellation and background I/O, but
+    // starting one per CPU can cost more than the call. Keep server and fan-out defaults.
+    if matches!(command, Command::Call(CallCommand { on: None, .. }))
+        && std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+    {
+        builder.worker_threads(2);
+    }
+    builder
+}
+
 async fn run(command: Command) -> ExitCode {
     let json = match &command {
         Command::Call(call) => call.json,
         Command::Cp(cp) => cp.json,
         Command::Pair(pair) => pair.json,
-        Command::Tools { json } | Command::Help { json, .. } => *json,
+        Command::Tools { json, .. } | Command::Help { json, .. } => *json,
         _ => false,
     };
     let paths_result = match &command {
@@ -187,12 +199,13 @@ async fn run(command: Command) -> ExitCode {
             router.shutdown().await;
             code
         }
-        Command::Tools { json } => {
-            let specs = node.specs();
+        Command::Tools { json, filter } => {
+            let mut tools = node.tool_specs();
+            tools.retain(|spec| filter.matches(spec));
             if wants_json(json) {
-                print_json(&ToolsResult { tools: specs }, json);
+                print_json(&ToolList { tools }, json);
             } else {
-                out(&render::tools(&specs));
+                out(&render::tools(&tools));
             }
             ExitCode::SUCCESS
         }

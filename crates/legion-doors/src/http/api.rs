@@ -10,7 +10,7 @@ use axum::extract::{Request, State};
 use axum::http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use axum::http::{HeaderMap, Response, StatusCode};
 use http_body::Frame;
-use legion_core::proto::{ErrorBody, ErrorCode, ToolsResult};
+use legion_core::proto::{ErrorBody, ErrorCode, ToolFilter, ToolList};
 use legion_core::{Call, Door, Event, EventSink, RouteOutcome, VERSION};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -49,16 +49,23 @@ pub(crate) async fn tools(State(shared): State<Arc<Shared>>, request: Request) -
     let include_all = wants_all(&request);
     match crate::grant(&shared.node, Some(principal)) {
         Ok(grant) => {
-            let specs = shared.node.specs();
-            let tools = if include_all {
-                specs
-            } else {
-                specs
-                    .into_iter()
-                    .filter(|spec| grant.allows(spec))
-                    .collect()
-            };
-            reply::json(StatusCode::OK, &ToolsResult { tools })
+            let mut filter = ToolFilter::default();
+            for pair in request.uri().query().unwrap_or_default().split('&') {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                match name {
+                    "family" => filter.family = Some(value.to_owned()),
+                    "effect" => match value.parse() {
+                        Ok(effect) => filter.effect = Some(effect),
+                        Err(reason) => {
+                            return reply::error(&ErrorBody::new(ErrorCode::InvalidArgs, reason));
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            let mut tools = shared.node.tool_specs();
+            tools.retain(|spec| (include_all || grant.allows(spec)) && filter.matches(spec));
+            reply::json(StatusCode::OK, &ToolList { tools })
         }
         Err(error) => reply::error(&error),
     }

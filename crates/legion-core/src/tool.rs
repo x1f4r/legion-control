@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::sync::LazyLock;
 
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use schemars::JsonSchema;
@@ -88,7 +89,8 @@ where
 
 /// A tool made from a [`Handler`].
 pub(crate) struct FnTool<A, O, F> {
-    spec: ToolSpec,
+    // Most CLI invocations need just one schema. Authorisation and discovery share it.
+    spec: LazyLock<ToolSpec, Box<dyn FnOnce() -> ToolSpec + Send + Sync>>,
     handler: F,
     types: PhantomData<fn(A) -> O>,
 }
@@ -100,13 +102,15 @@ where
     F: for<'a> Handler<'a, A, O>,
 {
     pub(crate) fn new(name: &str, effect: Effect, description: &str, handler: F) -> Self {
+        let name = name.to_owned();
+        let description = description.to_owned();
         FnTool {
-            spec: ToolSpec {
-                name: name.to_owned(),
-                description: description.to_owned(),
+            spec: LazyLock::new(Box::new(move || ToolSpec {
+                name,
+                description,
                 effect,
                 input_schema: input_schema::<A>(),
-            },
+            })),
             handler,
             types: PhantomData,
         }

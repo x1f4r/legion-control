@@ -532,6 +532,14 @@ fn compact_mode_serves_four_tools_that_reach_every_other() {
                 .iter()
                 .all(|tool| tool["name"].as_str().unwrap().starts_with("meta."))
         );
+        let reads = ok(&mcp.call("legion_tools", json!({"family":"fs.*","effect":"read"})));
+        let matches = reads["tools"].as_array().unwrap();
+        assert!(matches.iter().any(|s| s["name"] == "fs.read"));
+        assert!(
+            matches
+                .iter()
+                .all(|s| s["effect"] == "read" && s["name"].as_str().unwrap().starts_with("fs."))
+        );
         let none = failed(&mcp.call("legion_tools", json!({"family": "nope"})));
         assert_eq!(none["code"], json!("not_found"));
         assert!(none["hint"].as_str().unwrap().contains("meta"), "{none}");
