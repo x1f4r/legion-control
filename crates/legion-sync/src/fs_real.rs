@@ -759,7 +759,7 @@ impl SyncFs for RealFs {
                 reason: "expected a regular file when hashing".to_string(),
             });
         }
-        let mut file = File::open(&full).map_err(|e| SyncError::from_io(Some(clean.clone()), e))?;
+        let mut file = open_sync_file(&full, &clean)?;
         hash_reader(&mut file).map_err(SyncError::from)
     }
 
@@ -776,7 +776,7 @@ impl SyncFs for RealFs {
                 reason: "expected a regular file to stream to peer".to_string(),
             });
         }
-        let mut file = File::open(&full).map_err(|e| SyncError::from_io(Some(clean.clone()), e))?;
+        let mut file = open_sync_file(&full, &clean)?;
         if offset > 0 {
             file.seek(SeekFrom::Start(offset))
                 .map_err(|e| SyncError::from_io(Some(clean), e))?;
@@ -891,18 +891,7 @@ impl SyncFs for RealFs {
             return Ok(());
         }
         if meta.file_type().is_file() {
-            if let Some(mode_bits) = mode {
-                set_unix_mode(&full, mode_bits & 0o777, &clean)?;
-            }
-            if let Some(st) = timestamp_to_system_time(mtime) {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&full)
-                    .map_err(|e| SyncError::from_io(Some(clean.clone()), e))?;
-                let times = FileTimes::new().set_modified(st);
-                file.set_times(times)
-                    .map_err(|e| SyncError::from_io(Some(clean), e))?;
-            }
+            set_file_metadata(&full, &clean, mtime, mode, false)?;
         }
         Ok(())
     }
@@ -974,27 +963,14 @@ impl SyncFs for RealFs {
         let meta =
             fs::symlink_metadata(&full).map_err(|e| SyncError::from_io(Some(label.clone()), e))?;
         if meta.file_type().is_file() {
-            let effective_mode = mode.unwrap_or(0o644) & 0o777;
-            set_unix_mode(&full, effective_mode, &label)?;
-            if let Some(st) = timestamp_to_system_time(mtime) {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&full)
-                    .map_err(|e| SyncError::from_io(Some(label.clone()), e))?;
-                let times = FileTimes::new().set_modified(st);
-                file.set_times(times)
-                    .map_err(|e| SyncError::from_io(Some(label.clone()), e))?;
-                file.sync_all()
-                    .map_err(|e| SyncError::from_io(Some(label), e))?;
-            }
+            set_file_metadata(&full, &label, mtime, Some(mode.unwrap_or(0o644)), true)?;
         }
         Ok(())
     }
 
     fn hash_tmp(&self, tmp_name: &str) -> Result<(Hash, u64)> {
         let full = self.resolve_tmp(tmp_name, false)?;
-        let mut file = File::open(&full)
-            .map_err(|e| SyncError::from_io(Some(Self::tmp_label(tmp_name)), e))?;
+        let mut file = open_sync_file(&full, &Self::tmp_label(tmp_name))?;
         hash_reader(&mut file).map_err(SyncError::from)
     }
 
@@ -1586,15 +1562,51 @@ fn create_private_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-#[cfg(unix)]
-fn set_unix_mode(path: &Path, mode: u32, label: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))
-        .map_err(|e| SyncError::from_io(Some(label.to_string()), e))
+fn open_sync_file(path: &Path, label: &str) -> Result<File> {
+    use legion_os::open_regular::{OpenRegularError, open_regular_read};
+    match open_regular_read(path) {
+        Ok((file, _)) => Ok(file),
+        Err(OpenRegularError::Io(err)) => Err(SyncError::from_io(Some(label.to_string()), err)),
+        Err(OpenRegularError::IsDirectory | OpenRegularError::NotRegularFile) => {
+            Err(SyncError::Conflict {
+                path: label.to_string(),
+                reason: "expected a regular file".to_string(),
+            })
+        }
+    }
 }
 
-#[cfg(not(unix))]
-fn set_unix_mode(_path: &Path, _mode: u32, _label: &str) -> Result<()> {
+fn set_file_metadata(
+    path: &Path,
+    label: &str,
+    mtime: Timestamp,
+    mode: Option<u32>,
+    sync: bool,
+) -> Result<()> {
+    let map_error = |err| SyncError::from_io(Some(label.to_string()), err);
+    // Keep the handle across chmod. A read-only mode must not prevent timestamps or fsync.
+    #[cfg(unix)]
+    let file = open_sync_file(path, label)?;
+    #[cfg(not(unix))]
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(map_error)?;
+    #[cfg(unix)]
+    if let Some(bits) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(bits & 0o777))
+            .map_err(map_error)?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    if let Some(st) = timestamp_to_system_time(mtime) {
+        file.set_times(FileTimes::new().set_modified(st))
+            .map_err(map_error)?;
+    }
+    if sync {
+        file.sync_all().map_err(map_error)?;
+    }
     Ok(())
 }
 

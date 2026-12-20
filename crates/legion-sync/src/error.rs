@@ -460,8 +460,6 @@ fn classify_io_error(err: &std::io::Error) -> FsErrorKind {
     #[cfg(unix)]
     if let Some(code) = err.raw_os_error() {
         match code {
-            // ENOSPC (28) / EDQUOT (122 on Linux)
-            28 | 122 => return FsErrorKind::NoSpace,
             // EXDEV (18)
             18 => return FsErrorKind::CrossDevice,
             // EBUSY (16) / ETXTBSY (26)
@@ -476,7 +474,7 @@ fn classify_io_error(err: &std::io::Error) -> FsErrorKind {
         ErrorKind::AlreadyExists => FsErrorKind::AlreadyExists,
         ErrorKind::DirectoryNotEmpty => FsErrorKind::DirectoryNotEmpty,
         ErrorKind::ResourceBusy => FsErrorKind::Busy,
-        ErrorKind::StorageFull => FsErrorKind::NoSpace,
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => FsErrorKind::NoSpace,
         ErrorKind::CrossesDevices => FsErrorKind::CrossDevice,
         _ => FsErrorKind::Other,
     }

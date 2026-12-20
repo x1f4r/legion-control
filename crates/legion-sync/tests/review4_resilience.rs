@@ -1191,6 +1191,16 @@ fn p10_file_dir_swaps_against_concurrent_edits() {
 /// problem naming `d/blocked.txt`, and resolves cleanly once the blocker is cleared.
 #[test]
 fn p10b_unplaceable_non_dir_ancestor_held_back_without_aborting_pull() {
+    check_blocked_ancestor(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_ancestor_does_not_stop_the_batch() {
+    check_blocked_ancestor(true);
+}
+
+fn check_blocked_ancestor(deny_stat: bool) {
     use legion_sync::{
         FolderConfig, FsCapabilities, FsMeta, FsWalkResult, IgnoreMatcher, SyncError, SyncFs,
         SyncWrite,
@@ -1201,6 +1211,7 @@ fn p10b_unplaceable_non_dir_ancestor_held_back_without_aborting_pull() {
     struct BlockingAncestorFs {
         inner: RealFs,
         block_d: Arc<AtomicBool>,
+        deny_stat: bool,
     }
     impl SyncFs for BlockingAncestorFs {
         fn capabilities(&self) -> FsCapabilities {
@@ -1237,6 +1248,12 @@ fn p10b_unplaceable_non_dir_ancestor_held_back_without_aborting_pull() {
             self.inner.walk_subtree(r, i)
         }
         fn stat_live(&self, p: &str) -> legion_sync::Result<Option<FsMeta>> {
+            if self.deny_stat && self.block_d.load(Ordering::SeqCst) && p.starts_with("d/") {
+                return Err(SyncError::from_io(
+                    Some(p.to_string()),
+                    std::io::ErrorKind::PermissionDenied.into(),
+                ));
+            }
             self.inner.stat_live(p)
         }
         fn hash_live(&self, p: &str) -> legion_sync::Result<(legion_xfer::Hash, u64)> {
@@ -1360,6 +1377,7 @@ fn p10b_unplaceable_non_dir_ancestor_held_back_without_aborting_pull() {
         BlockingAncestorFs {
             inner: RealFs::open(t.join("tower")).unwrap(),
             block_d: Arc::clone(&block_d),
+            deny_stat,
         },
         RedbIndexStore::open(t.join("tower.redb")).unwrap(),
         token_store_for(&t.join("tower"), "tower"),

@@ -2352,14 +2352,18 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             let disk_absent = match self.fs.stat_live(&record.path) {
                                 Ok(None) => true,
                                 Ok(Some(_)) => false,
-                                Err(SyncError::Fs {
-                                    kind: crate::error::FsErrorKind::Busy,
-                                    ..
-                                }) => false,
-                                Err(SyncError::Fs {
-                                    kind: crate::error::FsErrorKind::PermissionDenied,
-                                    ..
-                                }) if caps.windows_naming => false,
+                                // Only batch definitely absent paths. The ordinary placement
+                                // path can hold back a blocked item without stalling its peers.
+                                Err(
+                                    SyncError::Fs {
+                                        kind:
+                                            crate::error::FsErrorKind::Busy
+                                            | crate::error::FsErrorKind::PermissionDenied,
+                                        ..
+                                    }
+                                    | SyncError::InvalidPath { .. }
+                                    | SyncError::Conflict { .. },
+                                ) => false,
                                 Err(err) => return Err(err),
                             };
                             if local_absent && !anc_clash && disk_absent {

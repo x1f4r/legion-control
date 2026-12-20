@@ -1604,3 +1604,60 @@ fn real_disk_holds_back_file_mutating_during_scan_hash() {
     let rec = engine.store().get_record("growing.bin").unwrap().unwrap();
     assert_eq!(rec.hash, Some(hash_bytes(b"initial-more-bytes")));
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_ancestor_does_not_block_unrelated_files_in_the_same_pull() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let open = |id: &str| {
+        open_real_engine(
+            &t.join(id),
+            &t.join(format!("{id}.redb")),
+            id,
+            &["tower", "pi"],
+            vec![],
+            None,
+        )
+    };
+    let mut tower = open("tower");
+    let mut pi = open("pi");
+    fs::create_dir(t.join("tower/d")).unwrap();
+    fs::write(t.join("tower/d/blocked"), b"blocked").unwrap();
+    fs::write(t.join("tower/ok"), b"ok").unwrap();
+    fs::create_dir(t.join("outside")).unwrap();
+    std::os::unix::fs::symlink(t.join("outside"), t.join("pi/d")).unwrap();
+    let now = Timestamp::new(1_795_608_000, 0);
+    tower.scan(now).unwrap();
+    let report = pi
+        .pull_from_peer(&EnginePeer::new(&tower, "pi"), now)
+        .unwrap();
+    assert!(report.held_back > 0, "{report:?}");
+    assert_eq!(fs::read(t.join("pi/ok")).unwrap(), b"ok");
+    assert!(!t.join("outside/blocked").exists());
+    assert!(t.join("pi/d").is_symlink());
+    fs::remove_file(t.join("pi/d")).unwrap();
+    pi.pull_from_peer(&EnginePeer::new(&tower, "pi"), now)
+        .unwrap();
+    assert_eq!(fs::read(t.join("pi/d/blocked")).unwrap(), b"blocked");
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_metadata_survives_staging_and_another_update() {
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = RealFs::open(tmp.path()).unwrap();
+    disk.ensure_internal_dirs().unwrap();
+    let time = Timestamp::new(1_795_608_000, 0);
+    disk.create_tmp("readonly").unwrap().finish_sync().unwrap();
+    disk.set_tmp_metadata("readonly", time, Some(0o444))
+        .unwrap();
+    assert_eq!(disk.stat_tmp("readonly").unwrap().unwrap().mtime, time);
+    disk.commit_tmp_to_live_no_replace("readonly", "file")
+        .unwrap();
+    let later = Timestamp::new(time.secs + 60, 0);
+    disk.set_live_metadata("file", later, Some(0o444)).unwrap();
+    let meta = disk.stat_live("file").unwrap().unwrap();
+    assert_eq!(meta.mtime, later);
+    assert_eq!(meta.mode, Some(0o444));
+}
