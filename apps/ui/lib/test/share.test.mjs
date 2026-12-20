@@ -440,7 +440,7 @@ test('problem strings and the one way forward each offers', () => {
   const p2 = shareView({ kind: 'denied' }, { ...ctx, role: 'editor' });
   assert.equal(p2.title, "This phone can't add files to Downloads on tower");
   assert.equal(p2.sentence, 'Its role there is editor.');
-  assert.deepEqual(p2.bar.map((b) => b.label), ['Cancel', 'Choose another machine']);
+  assert.deepEqual(p2.bar.map((b) => b.label), ['Cancel', 'Change machine']);
 
   const p3 = shareView({ kind: 'view_only' }, ctx);
   assert.equal(p3.title, 'This phone can only look at tower');

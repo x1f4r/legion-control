@@ -536,13 +536,13 @@ export function shareView(screen, ctx = {}) {
         ctx.role ? `Its role there is ${ctx.role}.` : '',
         [
           { action: 'cancel', label: 'Cancel' },
-          { action: 'choose_machine', label: 'Choose another machine', primary: true },
+          { action: 'choose_machine', label: 'Change machine', primary: true },
         ],
       );
     case 'view_only':
       return problem(`This ${noun} can only look at ${machine}`, ctx.role ? `Its role there is ${ctx.role}.` : '', [
         { action: 'cancel', label: 'Cancel' },
-        { action: 'choose_machine', label: 'Choose another machine', primary: true },
+        { action: 'choose_machine', label: 'Change machine', primary: true },
       ]);
     case 'failed':
       return problem(
