@@ -476,16 +476,21 @@ jobs:
             --build-log "$RUNNER_TEMP/linux-build.log"
           echo "deb_path=apps/legion-app/${DEB_FILE#./}" >> "$GITHUB_OUTPUT"
           echo "appimage_path=apps/legion-app/${IMG_FILE#./}" >> "$GITHUB_OUTPUT"
-      - name: Verify deb and AppImage across Debian and Ubuntu containers
+      - name: Build media node while verifying deb and AppImage on Debian and Ubuntu
         if: matrix.phase != 'update'
         run: |
           set -euo pipefail
           DEB="${{ steps.build.outputs.deb_path }}"
           IMG="${{ steps.build.outputs.appimage_path }}"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target" cargo build --locked --bin legion &
+          node_pid=$!
           # Each container has its own package database and read-only mounts.
           # xargs waits for every child and fails if any verification failed.
+          status=0
           printf '%s\n' debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 |
-            xargs -P 3 -I '{}' bash scripts/legion-app-distro-test.sh '{}' "$DEB" "$IMG"
+            xargs -P 3 -I '{}' bash scripts/legion-app-distro-test.sh '{}' "$DEB" "$IMG" || status=1
+          wait "$node_pid" || status=1
+          exit "$status"
       - name: Verify deb package metadata does not collide with node package
         if: matrix.phase != 'update'
         run: |
@@ -508,7 +513,6 @@ jobs:
           MEDIA_WORK="$RUNNER_TEMP/linux-media"
           rm -rf "$MEDIA_WORK"
           mkdir -p "$MEDIA_WORK/bin"
-          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target" cargo build --locked --bin legion
           cp "$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target/debug/legion" "$MEDIA_WORK/bin/legion"
           chmod 755 "$MEDIA_WORK/bin/legion"
           node scripts/ci-media-fixture.mjs local \
@@ -1134,7 +1138,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Start ${{ matrix.device }} simulator during toolchain setup and builds
+      - name: Install Rust and iOS targets
+        run: |
+          sh scripts/retry-fetch.sh -- rustup toolchain install
+          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - id: ios_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.IOS_CACHE_PATHS }}
+          key: legion-app-ios-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.lock') }}
+          restore-keys: legion-app-ios-${{ runner.os }}-
+      - name: Install verified Tauri CLI
+        shell: bash
+        run: bash scripts/ci-tauri.sh
+      - name: Start ${{ matrix.device }} simulator during builds
         run: |
           set -euo pipefail
           read -r udid name < <(python3 - "$SIM_KIND" << 'PY'
@@ -1168,19 +1185,6 @@ jobs:
           echo "SIM_NAME=$name" >> "$GITHUB_ENV"
           # The harness still waits for bootstatus and handles a failed early boot.
           nohup xcrun simctl boot "$udid" >"$RUNNER_TEMP/ios-boot.log" 2>&1 </dev/null &
-      - name: Install Rust and iOS targets
-        run: |
-          sh scripts/retry-fetch.sh -- rustup toolchain install
-          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-      - id: ios_cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.IOS_CACHE_PATHS }}
-          key: legion-app-ios-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.lock') }}
-          restore-keys: legion-app-ios-${{ runner.os }}-
-      - name: Install verified Tauri CLI
-        shell: bash
-        run: bash scripts/ci-tauri.sh
       - name: Build iOS debug simulator app
         working-directory: apps/legion-app
         run: |

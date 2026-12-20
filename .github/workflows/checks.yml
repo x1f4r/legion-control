@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       windows_rust_only:
-        description: Run only the Windows Rust job
+        description: Run only the Windows Rust and throughput jobs
         type: boolean
         default: false
       macos_pipe_relay_only:
@@ -459,8 +459,6 @@ jobs:
             ~/.cargo/git/db/
             target/debug/build/
             !target/debug/build/legion-*/**
-            target/release/build/
-            !target/release/build/legion-*/**
             target/aarch64-apple-ios*/debug/build/
             !target/aarch64-apple-ios*/debug/build/legion-*/**
           key: cargo-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
@@ -551,9 +549,26 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $tmpLocal -Recurse -Force -ErrorAction SilentlyContinue
           }
-      # Report 1,000-file real-disk apply throughput and write-through rename cost on Linux and Windows.
+
+  # Use an idle runner for the real-disk benchmark. Its full release build
+  # shares no test dependencies with debug Rust and used to run last.
+  rust-throughput:
+    name: Sync throughput (${{ matrix.os }})
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.windows_rust_only && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
       - name: Measure 1,000-file apply throughput
-        if: ${{ !cancelled() && (runner.os == 'Linux' || runner.os == 'Windows') }}
         run: cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk -- --ignored --nocapture
 
   rust-link:

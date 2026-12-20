@@ -87,8 +87,11 @@ test('the scripts and Rust legs run across Linux, macOS and Windows, and UI brow
 test('Rust CI keeps all native tests, isolated builds and release throughput checks', () => {
   const native = job('rust');
   assert.match(native, /LEGION_TEST_JOBS: '[2-9]'/);
-  assert.match(native, /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk/);
-  assert.doesNotMatch(native, /ci-pr-profile|CARGO_PROFILE_RELEASE/);
+  const throughput = job('rust-throughput');
+  assert.match(throughput, /\["ubuntu-latest", "windows-latest"\]/);
+  assert.equal(throughput.match(/^    if: .+$/m)?.[0], native.match(/^    if: .+$/m)?.[0]);
+  assert.match(throughput, /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk/);
+  assert.doesNotMatch(native + throughput, /ci-pr-profile|CARGO_PROFILE_RELEASE/);
   const isolated = job('rust-move-between-places');
   assert.match(isolated, /cargo test -p legion-net -p legion-cli --features move-between-places --locked/);
   assert.match(isolated, /for dir in crates\/\*\/; do[\s\S]*cargo test -p "\$crate" --no-run --locked/);
