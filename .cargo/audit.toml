@@ -2,7 +2,7 @@
 # `apps/legion-app/src-tauri/deny.toml`, where each entry's justification is enforced by tests.
 [advisories]
 ignore = [
-    # chrono 0.4.45 unmaintained (rmcp/schemars/russh-util transitive; Legion uses jiff)
+    # chrono 0.4.45 unmaintained (app lockfile via tauri-utils and serde_with)
     "RUSTSEC-2026-0543",
     # proc-macro-error 1.0.4 unmaintained (build-time only; gtk/glib-macros via Tauri/wry)
     "RUSTSEC-2024-0370",
