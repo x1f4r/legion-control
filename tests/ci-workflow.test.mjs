@@ -113,8 +113,10 @@ test('Rust CI keeps all native tests, isolated builds and release throughput che
   const isolated = job('rust-move-between-places');
   assert.match(isolated, /cargo test -p legion-net -p legion-cli --features move-between-places --locked/);
   assert.match(isolated, /for dir in crates\/\*\/; do[\s\S]*cargo test -p "\$crate" --no-run --locked/);
-  for (const id of ['rust-link', 'rust-move-between-places']) {
-    assert.equal(job(id).match(/^    if: .+$/m)?.[0], job('scripts').match(/^    if: .+$/m)?.[0]);
+  // The staggered jobs still run after failures and keep the dispatch filters.
+  const gate = isolated.match(/^    if: \$\{\{ (.+) \}\}$/m)[1];
+  for (const id of ['scripts', 'rust-link', 'script-lint', 'ui-browser', 'audit']) {
+    assert.equal(job(id).match(/^    if: .+$/m)?.[0], '    if: ${{ !cancelled() && (' + gate + ') }}');
   }
 });
 
@@ -233,7 +235,8 @@ test('legion-app.yml covers every platform with timeouts, credential-free checko
   );
   assert.match(appJobs.get('ios').join('\n'), /rm -rf src-tauri\/gen\/apple\/build/);
   const ipa = appJobs.get('ios-ipa').join('\n');
-  assert.equal(ipa.match(/^    if: .+$/m)?.[0], appJobs.get('ios').find(line => line.startsWith('    if: ')));
+  const iosGate = appJobs.get('ios').find(line => line.startsWith('    if: ')).slice(8);
+  assert.equal(ipa.match(/^    if: .+$/m)?.[0], '    if: ${{ !cancelled() && (' + iosGate + ') }}');
   assert.match(ipa, /rm -rf src-tauri\/gen\/apple\/build/);
   assert.match(ipa, /cargo tauri ios build --target aarch64 --no-sign --ci/);
   assert.match(ipa, /check-binary-paths\.mjs/);

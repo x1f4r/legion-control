@@ -25,8 +25,8 @@ if [[ "$component" == all || "$component" == rust || "$component" == rust-tests 
   # The Windows real-disk suites compete with short CLI sync deadlines.
   # Use --workspace for every group so Cargo resolves the same features.
   group="${LEGION_TEST_GROUP:-all}"
-  resilience=(review3_resilience review4_resilience)
-  disk=(review5_resilience review6_resilience review_probes real_disk simulator placement_races deletion_brake)
+  resilience=(review4_resilience)
+  disk=(review3_resilience review5_resilience review6_resilience review_probes real_disk simulator placement_races deletion_brake)
   case "$group" in
     native) set -- "${resilience[@]}" "${disk[@]}" ;;
     disk) set -- "${disk[@]}" ;;
