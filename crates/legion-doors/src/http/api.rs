@@ -46,23 +46,13 @@ pub(crate) async fn tools(State(shared): State<Arc<Shared>>, request: Request) -
     let Some(Authenticated { principal, .. }) = request.extensions().get::<Authenticated>() else {
         return reply::error(&no_principal());
     };
-    let include_all = wants_all(&request);
     match crate::grant(&shared.node, Some(principal)) {
         Ok(grant) => {
-            let mut filter = ToolFilter::default();
-            for pair in request.uri().query().unwrap_or_default().split('&') {
-                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-                match name {
-                    "family" => filter.family = Some(value.to_owned()),
-                    "effect" => match value.parse() {
-                        Ok(effect) => filter.effect = Some(effect),
-                        Err(reason) => {
-                            return reply::error(&ErrorBody::new(ErrorCode::InvalidArgs, reason));
-                        }
-                    },
-                    _ => {}
-                }
-            }
+            let (include_all, filter) = match tool_query(request.uri().query().unwrap_or_default())
+            {
+                Ok(query) => query,
+                Err(error) => return reply::error(&error),
+            };
             let mut tools = shared.node.tool_specs();
             tools.retain(|spec| (include_all || grant.allows(spec)) && filter.matches(spec));
             reply::json(StatusCode::OK, &ToolList { tools })
@@ -71,13 +61,34 @@ pub(crate) async fn tools(State(shared): State<Arc<Shared>>, request: Request) -
     }
 }
 
-fn wants_all(request: &Request) -> bool {
-    request.uri().query().is_some_and(|query| {
-        query.split('&').any(|pair| match pair.split_once('=') {
-            Some((name, value)) => name == "all" && matches!(value.trim(), "1" | "true" | "yes"),
-            None => pair == "all",
-        })
-    })
+fn tool_query(query: &str) -> Result<(bool, ToolFilter), ErrorBody> {
+    let mut all = None;
+    let mut filter = ToolFilter::default();
+    for (name, value) in form_urlencoded::parse(query.as_bytes()) {
+        match name.as_ref() {
+            "all" if all.is_none() => {
+                // Preserve both the bare ?all flag and the existing explicit opt-in values.
+                all = Some(
+                    matches!(value.trim(), "1" | "true" | "yes")
+                        || (value.is_empty() && query.split('&').any(|pair| pair == "all")),
+                );
+            }
+            "family" if filter.family.is_none() => filter.family = Some(value.into_owned()),
+            "effect" if filter.effect.is_none() => {
+                filter.effect =
+                    Some(value.parse().map_err(|reason: String| {
+                        ErrorBody::new(ErrorCode::InvalidArgs, reason)
+                    })?);
+            }
+            _ => {
+                return Err(ErrorBody::new(
+                    ErrorCode::InvalidArgs,
+                    "Use only all, family and effect, at most once each.",
+                ));
+            }
+        }
+    }
+    Ok((all.unwrap_or(false), filter))
 }
 
 /// The body of `POST /v1/call`.

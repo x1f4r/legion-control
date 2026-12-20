@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+form_urlencoded.workspace = true
 http-body.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
