@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant, SystemTime};
 
 use legion_xfer::{EntryKind, Hash, Timestamp};
@@ -486,26 +487,26 @@ fn recover_pending_at<F: SyncFs, S: IndexStore>(
     // Only files explicitly recorded in `STAGED_TMPS` are unlinked; any other file remaining in
     // `.legion-sync/tmp/` is preserved as a conflict copy in the live tree.
     let staged_tmps = store.list_staged_tmps()?;
-    let mut cleared_staged = Vec::new();
     for tmp_name in fs.list_tmp()? {
-        if staged_tmps.contains(&tmp_name) {
-            let _ = fs.remove_tmp(&tmp_name);
-            cleared_staged.push(tmp_name);
-            report.cleaned_tmp_files += 1;
-        } else if store.load_meta()?.is_some() {
+        if !staged_tmps.contains(&tmp_name) && store.load_meta()?.is_some() {
             rescue_orphan_tmp(fs, store, &tmp_name, now)?;
         }
     }
-    // Clear any remaining `STAGED_TMPS` records (including beside-destination `.legion-*.tmp`
-    // files staged on separate subvolumes/mounts that do not appear in `list_tmp()`).
+    // Include beside-destination files on separate mounts. Keep ownership recorded
+    // until removal succeeds, so a busy download cannot become an orphan on restart.
+    let mut cleared_staged = Vec::new();
     for tmp_name in staged_tmps {
-        if !cleared_staged.contains(&tmp_name) {
-            if fs.stat_tmp(&tmp_name).ok().flatten().is_some() {
-                let _ = fs.remove_tmp(&tmp_name);
-                report.cleaned_tmp_files += 1;
-            }
-            cleared_staged.push(tmp_name);
+        match fs.stat_tmp(&tmp_name) {
+            Ok(None) => {}
+            Ok(Some(_)) => match fs.remove_tmp(&tmp_name) {
+                Ok(()) => report.cleaned_tmp_files += 1,
+                Err(err) if err.is_crash() => return Err(err),
+                Err(_) => continue,
+            },
+            Err(err) if err.is_crash() => return Err(err),
+            Err(_) => continue,
         }
+        cleared_staged.push(tmp_name);
     }
     if !cleared_staged.is_empty() {
         store.apply_batch(StoreBatch {
@@ -561,11 +562,10 @@ fn recover_place<F: SyncFs, S: IndexStore>(
         return Ok(());
     }
 
-    // Case 2: disk still holds the untouched pre-apply entry -> safely roll back without deleting
-    // any non-staged tmp bytes.
-    if disk_matches_snapshot(fs, &path, &expected_local)?
-        && !matches!(expected_local, ExpectedLocalSnapshot::Missing)
-    {
+    // Case 2: the pre-apply state is intact, including a still-absent new entry.
+    // No cursor has acknowledged it. Roll back so persistent write denial doesn't
+    // force another failing placement on every restart. Salvage unknown bytes below.
+    if disk_matches_snapshot(fs, &path, &expected_local)? {
         let mut displaced_binned = false;
         for cand in [claim_tmp.as_deref(), staged_tmp.as_deref()]
             .into_iter()
@@ -1644,7 +1644,7 @@ pub fn apply_local_rename<F: SyncFs, S: IndexStore>(
         Ok(ApplyOutcome::Applied)
     })();
 
-    let res = recover_on_non_crash_error(fs, store, res, now);
+    recover_on_non_crash_error(fs, store, &res, now)?;
     map_local_placement_result(fs, &to_path, to_size, peer_member, res)
 }
 
@@ -1834,12 +1834,10 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
         }
 
         // Write-ahead prove EVERY staged download filename in this chunk in ONE transaction!
-        let chunk_tmp_names: Vec<String> = chunk_specs.iter().map(|s| s.3.clone()).collect();
         store.apply_batch(StoreBatch {
-            add_staged_tmps: chunk_tmp_names.clone(),
+            add_staged_tmps: chunk_specs.iter().map(|s| s.3.clone()).collect(),
             ..StoreBatch::default()
         })?;
-        tmps_to_unregister.extend(chunk_tmp_names);
 
         let mut staged: Vec<(u64, IndexRecord, String, Box<dyn SyncWrite>)> =
             Vec::with_capacity(chunk_specs.len());
@@ -1847,6 +1845,7 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
             let path = target.path.clone();
             if let Some(prob) = check_free_space_for_file(fs, &path, target.size, peer.member_id())?
             {
+                tmps_to_unregister.push(tmp_name);
                 out.held_back_local.push((remote_seq, path, prob));
                 continue;
             }
@@ -1863,17 +1862,21 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                     staged.push((remote_seq, target, tmp_name, writer));
                 }
                 Err(err) if is_peer_file_changed_error(&err) => {
+                    discard_batch_tmp(fs, tmp_name, &mut tmps_to_unregister)?;
                     out.deferred.push((remote_seq, path, err.to_string()));
                 }
                 Err(err) => {
-                    let _ = fs.remove_tmp(&tmp_name);
+                    discard_batch_tmp(fs, tmp_name, &mut tmps_to_unregister)?;
                     if let Some(prob) =
                         classify_local_placement_problem(&path, target.size, peer.member_id(), &err)
                     {
                         out.held_back_local.push((remote_seq, path, prob));
                         continue;
                     }
-                    cleanup_staged_writers(fs, staged);
+                    for (_, _, tmp, writer) in staged {
+                        drop(writer);
+                        discard_batch_tmp(fs, tmp, &mut tmps_to_unregister)?;
+                    }
                     if !err.is_crash() {
                         let _ = flush_group_commit_records(
                             fs,
@@ -1923,14 +1926,15 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
     Ok(out)
 }
 
-fn cleanup_staged_writers<F: SyncFs>(
-    fs: &F,
-    staged: Vec<(u64, IndexRecord, String, Box<dyn SyncWrite>)>,
-) {
-    for (_, _, tmp, writer) in staged {
-        drop(writer);
-        let _ = fs.remove_tmp(&tmp);
+// Keep the durable registration if the OS still has the download locked.
+// Otherwise recovery would mistake it for a person's untracked save.
+fn discard_batch_tmp<F: SyncFs>(fs: &F, tmp: String, removed: &mut Vec<String>) -> Result<()> {
+    match fs.remove_tmp(&tmp) {
+        Ok(()) => removed.push(tmp),
+        Err(err) if err.is_crash() => return Err(err),
+        Err(_) => {}
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1956,7 +1960,7 @@ fn place_staged_chunk<F: SyncFs, S: IndexStore>(
         let metadata_applied = match writer.finish_sync_with_metadata(target.mtime, target.mode) {
             Ok(applied) => applied,
             Err(err) => {
-                let _ = fs.remove_tmp(&tmp);
+                discard_batch_tmp(fs, tmp, tmps_to_unregister)?;
                 if let Some(prob) =
                     classify_local_placement_problem(&path, target.size, peer_id, &err)
                 {
@@ -1965,10 +1969,10 @@ fn place_staged_chunk<F: SyncFs, S: IndexStore>(
                 }
                 for (_, _, rem_tmp, rem_w) in iter {
                     drop(rem_w);
-                    let _ = fs.remove_tmp(&rem_tmp);
+                    discard_batch_tmp(fs, rem_tmp, tmps_to_unregister)?;
                 }
                 for (_, _, done_tmp, _) in synced {
-                    let _ = fs.remove_tmp(&done_tmp);
+                    discard_batch_tmp(fs, done_tmp, tmps_to_unregister)?;
                 }
                 if !err.is_crash() {
                     let _ = flush_group_commit_records(
@@ -1993,7 +1997,7 @@ fn place_staged_chunk<F: SyncFs, S: IndexStore>(
         let staged_meta = match staged_meta_res {
             Ok(m) => m,
             Err(err) => {
-                let _ = fs.remove_tmp(&tmp);
+                discard_batch_tmp(fs, tmp, tmps_to_unregister)?;
                 if let Some(prob) =
                     classify_local_placement_problem(&path, target.size, peer_id, &err)
                 {
@@ -2002,10 +2006,10 @@ fn place_staged_chunk<F: SyncFs, S: IndexStore>(
                 }
                 for (_, _, rem_tmp, rem_w) in iter {
                     drop(rem_w);
-                    let _ = fs.remove_tmp(&rem_tmp);
+                    discard_batch_tmp(fs, rem_tmp, tmps_to_unregister)?;
                 }
                 for (_, _, done_tmp, _) in synced {
-                    let _ = fs.remove_tmp(&done_tmp);
+                    discard_batch_tmp(fs, done_tmp, tmps_to_unregister)?;
                 }
                 if !err.is_crash() {
                     let _ = flush_group_commit_records(
@@ -2031,20 +2035,20 @@ fn place_staged_chunk<F: SyncFs, S: IndexStore>(
     while let Some((remote_seq, mut target, tmp, staged_meta)) = synced_iter.next() {
         let path = target.path.clone();
         match fs.commit_tmp_to_live_no_replace_deferred_dir_sync(&tmp, &path) {
-            Ok(()) => {}
+            Ok(()) => tmps_to_unregister.push(tmp),
             Err(err) if is_mid_apply_race_error(&err) => {
-                let _ = fs.remove_tmp(&tmp);
+                discard_batch_tmp(fs, tmp, tmps_to_unregister)?;
                 out.fallback_records.push(target);
                 continue;
             }
             Err(err) if is_live_busy_error(fs, &err) => {
-                let _ = fs.remove_tmp(&tmp);
+                discard_batch_tmp(fs, tmp, tmps_to_unregister)?;
                 out.deferred
                     .push((remote_seq, path.clone(), busy_defer_reason(&path)));
                 continue;
             }
             Err(err) => {
-                let _ = fs.remove_tmp(&tmp);
+                discard_batch_tmp(fs, tmp, tmps_to_unregister)?;
                 if let Some(prob) =
                     classify_local_placement_problem(&path, target.size, peer_id, &err)
                 {
@@ -2052,7 +2056,7 @@ fn place_staged_chunk<F: SyncFs, S: IndexStore>(
                     continue;
                 }
                 for (_, _, rem_tmp, _) in synced_iter {
-                    let _ = fs.remove_tmp(&rem_tmp);
+                    discard_batch_tmp(fs, rem_tmp, tmps_to_unregister)?;
                 }
                 if !err.is_crash() {
                     let _ = flush_group_commit_records(
@@ -2079,9 +2083,10 @@ fn place_staged_chunk<F: SyncFs, S: IndexStore>(
             now,
         ) {
             Ok(v) => v,
+            Err(err) if is_blocked_inspection(&err) => false,
             Err(err) => {
                 for (_, _, rem_tmp, _) in synced_iter {
-                    let _ = fs.remove_tmp(&rem_tmp);
+                    discard_batch_tmp(fs, rem_tmp, tmps_to_unregister)?;
                 }
                 if !err.is_crash() {
                     let _ = flush_group_commit_records(
@@ -2616,7 +2621,7 @@ fn apply_fetch<F: SyncFs, S: IndexStore>(
         Ok(ApplyOutcome::Applied)
     })();
 
-    let res = recover_on_non_crash_error(fs, store, res, now);
+    recover_on_non_crash_error(fs, store, &res, now)?;
     map_local_placement_result(fs, &path, target_size, peer.member_id(), res)
 }
 
@@ -2707,7 +2712,10 @@ fn apply_delete<F: SyncFs, S: IndexStore>(
             if !unscanned_synced.is_empty() {
                 // Rescan unscanned synced children so we never lose user data!
                 for child_path in unscanned_synced {
-                    let _ = rescan_single_path(fs, store, &child_path, now)?;
+                    match handle_local_changed(fs, store, &child_path, now)? {
+                        ApplyOutcome::LocalChangedRetry => {}
+                        outcome => return Ok(outcome),
+                    }
                 }
                 return Ok(ApplyOutcome::LocalChangedRetry);
             }
@@ -2745,94 +2753,59 @@ fn apply_delete<F: SyncFs, S: IndexStore>(
             // Directory holds ONLY fixed OS litter (`.DS_Store`, `Thumbs.db`, `desktop.ini`):
             // move each litter file to the local bin and remove the directory!
             let mut litter_bins = Vec::new();
-            for (child_rel, cm) in litter_files {
-                let (h, sz) = match fs.hash_live(&child_rel) {
-                    Ok(pair) => pair,
-                    Err(err) if is_mid_apply_race_error(&err) => {
-                        if !litter_bins.is_empty() {
-                            let _ = store.apply_batch(StoreBatch {
-                                upsert_bin: litter_bins,
-                                ..StoreBatch::default()
-                            });
+            let cleanup = (|| {
+                for (child_rel, cm) in litter_files {
+                    let (h, sz) = fs.hash_live(&child_rel)?;
+                    let entry = build_raw_bin_entry(
+                        &child_rel,
+                        EntryKind::File,
+                        sz,
+                        cm.mtime,
+                        cm.mode,
+                        Some(h),
+                        None,
+                        BinReason::OsLitterInDeletedDir,
+                        peer_member,
+                        now,
+                    );
+                    write_bin_meta_file(fs, &entry)?;
+                    if let Err(err) =
+                        fs.move_live_to_bin_no_replace(&child_rel, &entry.storage_name)
+                    {
+                        if !err.is_crash() {
+                            // A directory sync can fail after the rename has succeeded.
+                            if fs.stat_bin(&entry.storage_name)?.is_some() {
+                                litter_bins.push(entry);
+                            } else {
+                                fs.remove_bin_file(&bin_meta_name(&entry.id))?;
+                            }
                         }
-                        return Ok(ApplyOutcome::LocalChangedRetry);
+                        return Err(err);
                     }
-                    Err(err) => return Err(err),
-                };
-                let entry = build_raw_bin_entry(
-                    &child_rel,
-                    EntryKind::File,
-                    sz,
-                    cm.mtime,
-                    cm.mode,
-                    Some(h),
-                    None,
-                    BinReason::OsLitterInDeletedDir,
-                    peer_member,
-                    now,
-                );
-                write_bin_meta_file(fs, &entry)?;
-                match fs.move_live_to_bin_no_replace(&child_rel, &entry.storage_name) {
-                    Ok(()) => litter_bins.push(entry),
-                    Err(err) if is_mid_apply_race_error(&err) => {
-                        let _ = fs.remove_bin_file(&bin_meta_name(&entry.id));
-                        if !litter_bins.is_empty() {
-                            let _ = store.apply_batch(StoreBatch {
-                                upsert_bin: litter_bins,
-                                ..StoreBatch::default()
-                            });
-                        }
-                        return Ok(ApplyOutcome::LocalChangedRetry);
-                    }
-                    Err(err) if is_live_busy_error(fs, &err) => {
-                        let _ = fs.remove_bin_file(&bin_meta_name(&entry.id));
-                        if !litter_bins.is_empty() {
-                            let _ = store.apply_batch(StoreBatch {
-                                upsert_bin: litter_bins,
-                                ..StoreBatch::default()
-                            });
-                        }
-                        return Ok(ApplyOutcome::Deferred {
-                            reason: busy_defer_reason(&child_rel),
-                        });
-                    }
-                    Err(err) => return Err(err),
+                    litter_bins.push(entry);
                 }
-            }
-
-            match fs.remove_empty_dir_live(&path) {
-                Ok(()) => {}
-                Err(SyncError::Fs {
-                    kind: FsErrorKind::NotFound,
-                    ..
-                }) => {}
-                Err(SyncError::Fs {
-                    kind: FsErrorKind::DirectoryNotEmpty,
-                    ..
-                })
-                | Err(SyncError::Conflict { .. }) => {
-                    // Another file appeared concurrently; save litter bin records and retry.
-                    if !litter_bins.is_empty() {
-                        let batch = StoreBatch {
-                            upsert_bin: litter_bins,
-                            ..StoreBatch::default()
-                        };
-                        store.apply_batch(batch)?;
-                    }
+                match fs.remove_empty_dir_live(&path) {
+                    Err(SyncError::Fs {
+                        kind: FsErrorKind::NotFound,
+                        ..
+                    }) => Ok(()),
+                    result => result,
+                }
+            })();
+            if let Err(err) = cleanup {
+                if err.is_crash() {
+                    return Err(err);
+                }
+                if !litter_bins.is_empty() {
+                    store.apply_batch(StoreBatch {
+                        upsert_bin: litter_bins,
+                        ..StoreBatch::default()
+                    })?;
+                }
+                if is_mid_apply_race_error(&err) {
                     return Ok(ApplyOutcome::LocalChangedRetry);
                 }
-                Err(err) if is_live_busy_error(fs, &err) => {
-                    if !litter_bins.is_empty() {
-                        let _ = store.apply_batch(StoreBatch {
-                            upsert_bin: litter_bins,
-                            ..StoreBatch::default()
-                        });
-                    }
-                    return Ok(ApplyOutcome::Deferred {
-                        reason: busy_defer_reason(&path),
-                    });
-                }
-                Err(err) => return Err(err),
+                return blocked(err);
             }
 
             commit_records_and_clear_pending(
@@ -2953,8 +2926,51 @@ fn apply_delete<F: SyncFs, S: IndexStore>(
         Ok(ApplyOutcome::Applied)
     })();
 
-    let res = recover_on_non_crash_error(fs, store, res, now);
+    recover_on_non_crash_error(fs, store, &res, now)?;
     map_local_placement_result(fs, &path, 0, peer_member, res)
+}
+
+/// Check both paths before advancing either clock or handing the download to
+/// the journal. Both conflict directions own exactly one staged download.
+fn check_conflict_paths<F: SyncFs, S: IndexStore>(
+    fs: &F,
+    store: &mut S,
+    orig_path: &str,
+    loser: &mut IndexRecord,
+    staged: Option<&str>,
+    peer: &str,
+    now: Timestamp,
+) -> Result<ControlFlow<ApplyOutcome, (Option<IndexRecord>, bool)>> {
+    let mut path = orig_path;
+    let conflict_path = loser.path.clone();
+    let check: Result<_> = (|| {
+        let existing = store.get_record(orig_path)?;
+        if !disk_matches_index(fs, orig_path, existing.as_ref())? {
+            return Ok(None);
+        }
+        path = &conflict_path;
+        let present = disk_matches_record(fs, path, loser)?;
+        if present {
+            // Capture stat immediately after verifying the hash, before further writes.
+            record_disk_stat(fs, path, loser)?;
+        } else if fs.stat_live(path)?.is_some() {
+            // Never replace an unscanned file at the chosen conflict path.
+            return Ok(None);
+        }
+        Ok(Some((existing, present)))
+    })();
+    match check {
+        Ok(Some(state)) => Ok(ControlFlow::Continue(state)),
+        Err(err) if err.is_crash() => Err(err),
+        result => {
+            cleanup_staged_tmps(fs, store, &[staged])?;
+            let outcome = match result {
+                Err(err) => map_local_placement_result(fs, path, loser.size, peer, Err(err))?,
+                Ok(_) => handle_local_changed(fs, store, path, now)?,
+            };
+            Ok(ControlFlow::Break(outcome))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3016,33 +3032,18 @@ fn apply_conflict_local_loses<F: SyncFs, S: IndexStore>(
         (None, None)
     };
 
-    // 2. Re-check local disk at `orig_path` did not change since scan.
-    let existing = store.get_record(&orig_path)?;
-    match disk_matches_index(fs, &orig_path, existing.as_ref()) {
-        Ok(true) => {}
-        Ok(false) => {
-            cleanup_staged_tmps(fs, store, &[winner_tmp.as_deref()])?;
-            return handle_local_changed(fs, store, &orig_path, now);
-        }
-        Err(err) if is_live_busy_error(fs, &err) => {
-            cleanup_staged_tmps(fs, store, &[winner_tmp.as_deref()])?;
-            return Ok(ApplyOutcome::Deferred {
-                reason: busy_defer_reason(&orig_path),
-            });
-        }
-        Err(err) => {
-            if !err.is_crash() {
-                let _ = cleanup_staged_tmps(fs, store, &[winner_tmp.as_deref()]);
-            }
-            return map_local_placement_result(
-                fs,
-                &orig_path,
-                winner_size,
-                peer.member_id(),
-                Err(err),
-            );
-        }
-    }
+    let (existing, conflict_already_present) = match check_conflict_paths(
+        fs,
+        store,
+        &orig_path,
+        &mut loser_record,
+        winner_tmp.as_deref(),
+        peer.member_id(),
+        now,
+    )? {
+        ControlFlow::Continue(state) => state,
+        ControlFlow::Break(outcome) => return Ok(outcome),
+    };
 
     if bump_winner_clock {
         let mut meta = load_meta_required(store)?;
@@ -3060,21 +3061,7 @@ fn apply_conflict_local_loses<F: SyncFs, S: IndexStore>(
     // 3. Assign a fresh independent version vector to the conflict copy (Item A).
     finalize_independent_conflict_version(store, &mut loser_record)?;
 
-    let conflict_already_present = disk_matches_record(fs, &conflict_path, &loser_record)?;
-    if !conflict_already_present && fs.stat_live(&conflict_path)?.is_some() {
-        // An unscanned or different file appeared at `conflict_path`! Never overwrite it.
-        cleanup_staged_tmps(fs, store, &[winner_tmp.as_deref()])?;
-        return handle_local_changed(fs, store, &conflict_path, now);
-    }
-    if conflict_already_present {
-        // Capture `conflict_path`'s disk stat right after verifying its hash so a concurrent edit
-        // to `conflict_path` during Steps 5-6 is never masked on the next scan.
-        record_disk_stat(fs, &conflict_path, &mut loser_record)?;
-    }
-
     let expected_local = snapshot_local(existing.as_ref());
-
-    // 4. Write-ahead intent before touching working tree.
     let pending = PendingOp::ConflictLocalLoses {
         winner_record: winner_record.clone(),
         loser_record: loser_record.clone(),
@@ -3466,7 +3453,7 @@ fn apply_conflict_local_loses<F: SyncFs, S: IndexStore>(
         Ok(ApplyOutcome::Applied)
     })();
 
-    let res = recover_on_non_crash_error(fs, store, res, now);
+    recover_on_non_crash_error(fs, store, &res, now)?;
     map_local_placement_result(fs, &orig_path, winner_size, peer.member_id(), res)
 }
 
@@ -3529,33 +3516,18 @@ fn apply_conflict_remote_loses<F: SyncFs, S: IndexStore>(
         (None, None)
     };
 
-    // 2. Re-check local winner at `orig_path` did not change since scan.
-    let existing = store.get_record(&orig_path)?;
-    match disk_matches_index(fs, &orig_path, existing.as_ref()) {
-        Ok(true) => {}
-        Ok(false) => {
-            cleanup_staged_tmps(fs, store, &[loser_tmp.as_deref()])?;
-            return handle_local_changed(fs, store, &orig_path, now);
-        }
-        Err(err) if is_live_busy_error(fs, &err) => {
-            cleanup_staged_tmps(fs, store, &[loser_tmp.as_deref()])?;
-            return Ok(ApplyOutcome::Deferred {
-                reason: busy_defer_reason(&orig_path),
-            });
-        }
-        Err(err) => {
-            if !err.is_crash() {
-                let _ = cleanup_staged_tmps(fs, store, &[loser_tmp.as_deref()]);
-            }
-            return map_local_placement_result(
-                fs,
-                &orig_path,
-                loser_size,
-                peer.member_id(),
-                Err(err),
-            );
-        }
-    }
+    let (existing, conflict_already_present) = match check_conflict_paths(
+        fs,
+        store,
+        &orig_path,
+        &mut loser_record,
+        loser_tmp.as_deref(),
+        peer.member_id(),
+        now,
+    )? {
+        ControlFlow::Continue(state) => state,
+        ControlFlow::Break(outcome) => return Ok(outcome),
+    };
 
     if bump_winner_clock {
         let mut meta = load_meta_required(store)?;
@@ -3572,17 +3544,7 @@ fn apply_conflict_remote_loses<F: SyncFs, S: IndexStore>(
     // 3. Assign a fresh independent version vector to the conflict copy (Item A).
     finalize_independent_conflict_version(store, &mut loser_record)?;
 
-    let conflict_already_present = disk_matches_record(fs, &conflict_path, &loser_record)?;
-    if !conflict_already_present && fs.stat_live(&conflict_path)?.is_some() {
-        cleanup_staged_tmps(fs, store, &[loser_tmp.as_deref()])?;
-        return handle_local_changed(fs, store, &conflict_path, now);
-    }
-    if conflict_already_present {
-        record_disk_stat(fs, &conflict_path, &mut loser_record)?;
-    }
-
     let expected_local = snapshot_local(existing.as_ref());
-
     let pending = PendingOp::ConflictRemoteLoses {
         winner_record: winner_record.clone(),
         loser_record: loser_record.clone(),
@@ -3681,7 +3643,7 @@ fn apply_conflict_remote_loses<F: SyncFs, S: IndexStore>(
         Ok(ApplyOutcome::Applied)
     })();
 
-    let res = recover_on_non_crash_error(fs, store, res, now);
+    recover_on_non_crash_error(fs, store, &res, now)?;
     map_local_placement_result(fs, &conflict_path, loser_size, peer.member_id(), res)
 }
 
@@ -4002,7 +3964,8 @@ fn ensure_ancestors_are_dirs<F: SyncFs, S: IndexStore>(
                     }
                     Ok(AncestorOutcome::Ready)
                 })();
-                match recover_on_non_crash_error(fs, store, anc_res, now)? {
+                recover_on_non_crash_error(fs, store, &anc_res, now)?;
+                match anc_res? {
                     AncestorOutcome::Ready => {}
                     other => return Ok(other),
                 }
@@ -4801,7 +4764,8 @@ pub fn restore_from_bin<F: SyncFs, S: IndexStore>(
         Ok(target_path)
     })();
 
-    recover_on_non_crash_error(fs, store, res, now)
+    recover_on_non_crash_error(fs, store, &res, now)?;
+    res
 }
 
 /// Resolves a file with two versions according to `choice`, checking path safety, verifying that
@@ -4959,7 +4923,8 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
                 Ok(())
             })();
 
-            recover_on_non_crash_error(fs, store, res, now)
+            recover_on_non_crash_error(fs, store, &res, now)?;
+            res
         }
         ConflictChoice::KeepConflict => {
             // Item F: verify target `orig_path` is representable on this filesystem.
@@ -5193,7 +5158,8 @@ pub fn resolve_conflict<F: SyncFs, S: IndexStore>(
                 Ok(())
             })();
 
-            recover_on_non_crash_error(fs, store, res, now)
+            recover_on_non_crash_error(fs, store, &res, now)?;
+            res
         }
         ConflictChoice::KeepBoth => {
             let mut meta = load_meta_required(store)?;
@@ -5555,18 +5521,17 @@ fn safe_delete_live_file<F: SyncFs, S: IndexStore>(
 fn recover_on_non_crash_error<F: SyncFs, S: IndexStore, T>(
     fs: &F,
     store: &mut S,
-    result: Result<T>,
+    result: &Result<T>,
     now: Timestamp,
-) -> Result<T> {
-    match result {
-        Ok(val) => Ok(val),
-        Err(err) => {
-            if !err.is_crash() {
-                let _ = recover_pending_at(fs, store, now);
-            }
-            Err(err)
-        }
+) -> Result<()> {
+    // Recovery failures must bypass path-level holdback. Otherwise the next
+    // placement can overwrite the only durable record of displaced user bytes.
+    if let Err(err) = result
+        && !err.is_crash()
+    {
+        recover_pending_at(fs, store, now)?;
     }
+    Ok(())
 }
 
 fn resolve_restore_destination<F: SyncFs, S: IndexStore>(
@@ -5919,14 +5884,7 @@ fn handle_local_changed<F: SyncFs, S: IndexStore>(
     path: &str,
     now: Timestamp,
 ) -> Result<ApplyOutcome> {
-    match rescan_single_path(fs, store, path, now)? {
-        SingleRescanOutcome::Updated(_) | SingleRescanOutcome::Unchanged => {
-            Ok(ApplyOutcome::LocalChangedRetry)
-        }
-        SingleRescanOutcome::Unstable => Ok(ApplyOutcome::Deferred {
-            reason: format!("'{path}' is actively changing on disk"),
-        }),
-    }
+    rescan_outcome(path, rescan_single_path(fs, store, path, now))
 }
 
 fn handle_local_changed_after_displace<F: SyncFs, S: IndexStore>(
@@ -5935,13 +5893,34 @@ fn handle_local_changed_after_displace<F: SyncFs, S: IndexStore>(
     path: &str,
     now: Timestamp,
 ) -> Result<ApplyOutcome> {
-    match rescan_single_path_with_force(fs, store, path, now, true)? {
-        SingleRescanOutcome::Updated(_) | SingleRescanOutcome::Unchanged => {
+    rescan_outcome(
+        path,
+        rescan_single_path_with_force(fs, store, path, now, true),
+    )
+}
+
+fn is_blocked_inspection(err: &SyncError) -> bool {
+    matches!(
+        err,
+        SyncError::Fs {
+            kind: FsErrorKind::PermissionDenied | FsErrorKind::Busy,
+            ..
+        } | SyncError::InvalidPath { .. }
+    )
+}
+
+fn rescan_outcome(path: &str, result: Result<SingleRescanOutcome>) -> Result<ApplyOutcome> {
+    match result {
+        Ok(SingleRescanOutcome::Updated(_) | SingleRescanOutcome::Unchanged) => {
             Ok(ApplyOutcome::LocalChangedRetry)
         }
-        SingleRescanOutcome::Unstable => Ok(ApplyOutcome::Deferred {
+        Ok(SingleRescanOutcome::Unstable) => Ok(ApplyOutcome::Deferred {
             reason: format!("'{path}' is actively changing on disk"),
         }),
+        Err(err) if is_blocked_inspection(&err) => Ok(ApplyOutcome::Deferred {
+            reason: format!("Could not rescan '{path}': {err}"),
+        }),
+        Err(err) => Err(err),
     }
 }
 
@@ -6495,8 +6474,11 @@ fn salvage_pending_tmp<F: SyncFs, S: IndexStore>(
         return Ok(true);
     }
     if expected_staged == Some((actual_hash, actual_size)) {
-        let _ = fs.remove_tmp(tmp_name);
-        let _ = unregister_staged_tmp(store, tmp_name);
+        match fs.remove_tmp(tmp_name) {
+            Ok(()) => unregister_staged_tmp(store, tmp_name)?,
+            Err(err) if err.is_crash() => return Err(err),
+            Err(_) => register_staged_tmp(store, tmp_name)?,
+        }
         return Ok(false);
     }
     preserve_tmp_as_conflict_copy_with_hash(

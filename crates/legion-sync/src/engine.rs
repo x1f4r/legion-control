@@ -4231,6 +4231,17 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     }
 
     fn verify_folder_marker(&mut self) -> Result<FolderMeta> {
+        let meta = self.check_folder_identity()?;
+        // A previous apply may have failed during recovery. Resolve its intent
+        // before any further mutation, only after confirming the folder identity.
+        if self.store.load_pending_op()?.is_some() {
+            recover_pending(&self.fs, &mut self.store)?;
+            return self.meta();
+        }
+        Ok(meta)
+    }
+
+    fn check_folder_identity(&mut self) -> Result<FolderMeta> {
         let meta = self.meta()?;
         match self.fs.read_marker()? {
             None => {
