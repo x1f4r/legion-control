@@ -17,11 +17,11 @@
 //!
 //! ## SSH crypto backend choice
 //!
-//! The `ssh` feature configures `russh` with `default-features = false, features = ["ring", "rsa"]`
-//! rather than `aws-lc-rs`. `ring` builds its pre-generated assembly with only a C compiler (`cc`),
+//! The `ssh` feature disables `russh` defaults and selects `ring` and the algorithms used by
+//! `ssh::open`. `ring` builds its pre-generated assembly with only a C compiler (`cc`),
 //! requiring no `cmake`, `nasm`, `perl`, or `bindgen` — which makes cross-compiling for Android
 //! (`aarch64-linux-android`, `x86_64-linux-android` with the Android NDK) and iOS
-//! (`aarch64-apple-ios`, `aarch64-apple-ios-sim` with Xcode) straightforward. Enabling `rsa` adds
+//! (`aarch64-apple-ios`, `aarch64-apple-ios-sim` with Xcode) straightforward. Enabling `key-rsa` adds
 //! pure-Rust support for RSA server host keys alongside Ed25519 and ECDSA. The negotiated algorithm
 //! list is restricted to modern algorithms accepted by default by OpenSSH 8+ and Windows OpenSSH.
 //!

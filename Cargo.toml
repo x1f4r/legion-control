@@ -4,7 +4,7 @@ exclude = ["apps/legion-app/src-tauri"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -32,14 +32,16 @@ process-wrap = { version = "11.1.0", default-features = false }
 # In-process SSH client for mobile and app controllers (behind legion-link's `ssh` feature).
 # Uses the `ring` crypto backend rather than `aws-lc-rs` so cross-compilation to Android NDK and
 # iOS needs only a C compiler and no cmake or bindgen.
-russh = { version = "0.66.1", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring", "key-rsa", "key-ecdsa", "kex-dh", "kex-mlkem", "cipher-aes-ctr", "cipher-aes-gcm",
+] }
 same-file = "1.0.6"
 schemars = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_ignored = "0.1.14"
 # preserve_order keeps a result's fields in the order its type declares them, which is the order a
 # person reads them in.
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_path_to_error = "0.1.20"
 sha2 = "0.11.1"
 socket2 = "0.6.5"

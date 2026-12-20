@@ -1390,10 +1390,7 @@ const _: () = {
     assert!(WBEM_E_INVALID_OBJECT_PATH.0 == wmi_hresult::WBEM_E_INVALID_OBJECT_PATH);
     assert!(WBEM_E_SERVER_TOO_BUSY.0 == wmi_hresult::WBEM_E_SERVER_TOO_BUSY);
     assert!(RPC_E_DISCONNECTED.0 == wmi_hresult::RPC_E_DISCONNECTED);
-    assert!(
-        HRESULT::from_win32(RPC_S_SERVER_UNAVAILABLE.0 as u32).0
-            == wmi_hresult::RPC_S_SERVER_UNAVAILABLE_HR
-    );
+    assert!(RPC_S_SERVER_UNAVAILABLE.to_hresult().0 == wmi_hresult::RPC_S_SERVER_UNAVAILABLE_HR);
 };
 
 fn is_transient_wmi_connect_hresult(hr: HRESULT) -> bool {

@@ -5,7 +5,7 @@
 //! or a concurrent reader holds the destination open. Retrying the rename preserves atomicity
 //! without ever deleting the destination first.
 
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
 

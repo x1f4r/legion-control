@@ -558,7 +558,7 @@ pub(super) fn configure_containment(wrapped: &mut CommandWrap, suspend_for_memor
         CREATE_NO_WINDOW
     };
     wrapped
-        .wrap(CreationFlags(flags))
+        .wrap(CreationFlags(flags.0))
         .wrap(JobObject)
         .wrap(KillOnDrop);
 }
