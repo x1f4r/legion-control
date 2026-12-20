@@ -52,8 +52,6 @@ concurrency:
 # Every action is pinned to the commit of the release named beside it, as in checks.yml.
 jobs:
   # Both Windows shells exercise the same executable on separate VMs.
-  # Stage the shorter scenarios after this build to free three startup
-  # slots for the native tests, desktop builds and simulators.
   windows-cli:
     name: Build Windows CLI for both shells
     if: github.event_name == 'pull_request'
@@ -94,24 +92,24 @@ jobs:
 
   e2e:
     name: Legion e2e (${{ matrix.name }})
-    # Linux and macOS still run if the Windows build fails. Dispatches
-    # skip the shared build and retain the original platform/profile choices.
-    needs: windows-cli
-    if: ${{ !cancelled() }}
+    # Unix runners build locally. Manual dispatch also builds locally
+    # on Windows, with the selected shell and profile.
     strategy:
       fail-fast: false
       matrix:
         include: >-
           ${{ fromJSON(
-            github.event_name == 'workflow_dispatch' && inputs.target_os == 'linux'
-              && '[{"name":"Linux","os":"ubuntu-latest"}]'
-            || (github.event_name == 'workflow_dispatch' && inputs.target_os == 'macos'
+            github.event_name == 'pull_request'
+              && '[{"name":"Linux","os":"ubuntu-latest"},{"name":"macOS","os":"macos-latest"}]'
+            || (inputs.target_os == 'linux'
+              && '[{"name":"Linux","os":"ubuntu-latest"}]')
+            || (inputs.target_os == 'macos'
               && '[{"name":"macOS","os":"macos-latest"}]')
-            || (github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows' && inputs.windows_shell == 'powershell'
+            || (inputs.target_os == 'windows' && inputs.windows_shell == 'powershell'
               && '[{"name":"Windows, PowerShell","os":"windows-latest","shell":"powershell"}]')
-            || (github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows' && inputs.windows_shell == 'cmd'
+            || (inputs.target_os == 'windows' && inputs.windows_shell == 'cmd'
               && '[{"name":"Windows, cmd","os":"windows-latest","shell":"cmd"}]')
-            || (github.event_name == 'workflow_dispatch' && inputs.target_os == 'windows'
+            || (inputs.target_os == 'windows'
               && '[{"name":"Windows, cmd","os":"windows-latest","shell":"cmd"},{"name":"Windows, PowerShell","os":"windows-latest","shell":"powershell"}]')
             || '[{"name":"Linux","os":"ubuntu-latest"},{"name":"macOS","os":"macos-latest"},{"name":"Windows, cmd","os":"windows-latest","shell":"cmd"},{"name":"Windows, PowerShell","os":"windows-latest","shell":"powershell"}]'
           ) }}
@@ -120,7 +118,7 @@ jobs:
     timeout-minutes: 60
     env:
       E2E_PROFILE: ${{ github.event_name == 'pull_request' && 'pr' || inputs.build_profile }}
-    steps:
+    steps: &scenarios
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -511,3 +509,18 @@ jobs:
           path: ${{ env.E2E_DIR }}/work/artifacts
           if-no-files-found: ignore
           retention-days: 14
+
+  # On PRs only these two runners consume the shared executable. The
+  # default success gate also applies when the producer is rerun.
+  windows-e2e:
+    name: Legion e2e (${{ matrix.name }})
+    needs: windows-cli
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 'Windows, cmd', os: windows-latest, shell: cmd }
+          - { name: 'Windows, PowerShell', os: windows-latest, shell: powershell }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps: *scenarios

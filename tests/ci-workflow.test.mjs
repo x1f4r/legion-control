@@ -553,7 +553,16 @@ test('only PR checks use the fast profile and desktop PRs still exercise both pa
   for (const platform of ['linux', 'macos', 'windows']) {
     const desktop = app.get(`${platform}-desktop`).join('\n');
     assert.match(desktop, /fail-fast: false/);
-    assert.ok(desktop.includes(`github.event_name == 'pull_request' && '["bundle","update"]' || '["full"]'`));
+    if (platform === 'macos') {
+      const bundle = app.get('macos-bundle').join('\n');
+      assert.ok(desktop.includes(`github.event_name == 'pull_request' && '["update"]' || '["full"]'`));
+      assert.match(desktop, /steps: &macos_steps/);
+      assert.match(bundle, /^    if: github\.event_name == 'pull_request'$/m);
+      assert.match(bundle, /phase: \[bundle\]/);
+      assert.match(bundle, /steps: \*macos_steps/);
+    } else {
+      assert.ok(desktop.includes(`github.event_name == 'pull_request' && '["bundle","update"]' || '["full"]'`));
+    }
     assert.match(desktop, /- id: build\n +if: matrix.phase != 'update'/);
     assert.match(desktop, /- name: Verify .* self-update from local node .*\n +if: matrix.phase != 'bundle'/);
   }

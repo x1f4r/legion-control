@@ -1160,8 +1160,8 @@ jobs:
           path: ci-preview/linux/
           if-no-files-found: error
 
-  # Boot each simulator while building on its own Mac. This avoids
-  # queueing two more Macs and transferring a debug app between jobs.
+  # Each device gets its own Mac. Booting CoreSimulator earlier starved
+  # rustup, cache restores and the two concurrent builds on these VMs.
   ios:
     name: iOS and iPadOS (${{ matrix.device }})
     if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'ios'
@@ -1177,7 +1177,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Start ${{ matrix.device }} simulator during the build
+      - name: Select ${{ matrix.device }} simulator
         run: |
           set -euo pipefail
           read -r udid name < <(python3 - "$SIM_KIND" << 'PY'
@@ -1209,8 +1209,6 @@ jobs:
           echo "Selected $name ($udid)"
           echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
           echo "SIM_NAME=$name" >> "$GITHUB_ENV"
-          # The harness still waits for bootstatus and handles a failed early boot.
-          nohup xcrun simctl boot "$udid" >"$RUNNER_TEMP/ios-boot.log" 2>&1 </dev/null &
       - name: Install Rust and iOS simulator target
         run: |
           sh scripts/retry-fetch.sh -- rustup toolchain install
@@ -1278,11 +1276,11 @@ jobs:
           path: ci-shots/ios/*.png
           if-no-files-found: error
 
-  # Reserve the first Mac slots for native tests, desktop and both
-  # simulators. A failed or skipped Linux check must not block the IPA.
+  # Give the short IPA the next slot after the PR bundle. A skipped
+  # or failed bundle must not suppress the independent device build.
   ios-ipa:
     name: Unsigned iOS device IPA
-    needs: rust-check
+    needs: macos-bundle
     if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'ios') }}
     runs-on: macos-latest
     timeout-minutes: 60
@@ -1348,16 +1346,19 @@ jobs:
           path: ${{ steps.build_ipa.outputs.ipa_path }}
           if-no-files-found: error
 
+  # The PR bundle starts alongside Mac e2e and the simulators. Queue the
+  # updater behind the shorter Linux check so they don't compete at startup.
   macos-desktop:
     name: macOS desktop bundle${{ matrix.phase == 'update' && ' (self-update)' || '' }}
+    needs: rust-check
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'macos-desktop') }}
     strategy:
       fail-fast: false
       matrix:
-        phase: ${{ fromJSON(github.event_name == 'pull_request' && '["bundle","update"]' || '["full"]') }}
-    if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'macos-desktop'
+        phase: ${{ fromJSON(github.event_name == 'pull_request' && '["update"]' || '["full"]') }}
     runs-on: macos-latest
     timeout-minutes: 70
-    steps:
+    steps: &macos_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1901,6 +1902,16 @@ jobs:
           name: legion-macos-preview
           path: ci-preview/macos/
           if-no-files-found: error
+
+  macos-bundle:
+    name: macOS desktop bundle
+    if: github.event_name == 'pull_request'
+    strategy:
+      matrix:
+        phase: [bundle]
+    runs-on: macos-latest
+    timeout-minutes: 70
+    steps: *macos_steps
 
   windows-desktop:
     name: Windows desktop installer${{ matrix.phase == 'update' && ' (self-update)' || '' }}

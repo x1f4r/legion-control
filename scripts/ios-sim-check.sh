@@ -232,7 +232,7 @@ run_simulator_once() {
   local stage_t0 elapsed status_line reason
 
   echo "=== Running on ${KIND} (${DEV_NAME} / ${UDID}) [attempt ${attempt}/2] ==="
-  # -b also boots a cold device if the workflow's speculative boot failed.
+  # -b starts the device if needed and waits for it to be ready.
   if ! perl -e 'alarm shift; exec @ARGV' "$BOOT_TIMEOUT" xcrun simctl bootstatus "$UDID" -b; then
     echo "Failed ${KIND} at stage: boot (ready=0, pairing=0, media_check=0, resume=0)"
     xcrun simctl shutdown "$UDID" || true
