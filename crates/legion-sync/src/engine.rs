@@ -389,56 +389,45 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                             // another machine, or restored onto a new machine). Rotate to a fresh
                             // incarnation and token while keeping every record, deletion, and
                             // version vector intact.
-                            match fs.read_marker()? {
+                            let marker = fs.read_marker()?;
+                            // On a copy the marker can name the source member. Pending
+                            // operations belong to that index, never an unidentified tree.
+                            let unavailable = match &marker {
+                                Some(m) => {
+                                    m.folder_id != existing.folder_id
+                                        || (m.member_id != existing.local_member
+                                            && store.load_pending_op()?.is_some())
+                                }
                                 None => {
-                                    if store.record_count()? > 0
-                                        && fs.walk(&IgnoreMatcher::default())?.entries.is_empty()
-                                    {
-                                        folder_problem = Some(SyncProblem {
-                                            path: String::new(),
-                                            kind: ProblemKind::FolderMarkerMissing,
-                                            peer: None,
-                                            sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                                        });
-                                        needs_recover = false;
-                                    } else {
-                                        fs.ensure_internal_dirs()?;
-                                        rotate_preserving_history(
-                                            &fs,
-                                            &mut store,
-                                            &*token_store,
-                                            &config,
-                                            existing,
-                                            None,
-                                            false,
-                                            None,
-                                        )?;
-                                    }
+                                    store.load_pending_op()?.is_some()
+                                        || (store.record_count()? > 0
+                                            && fs
+                                                .walk(&IgnoreMatcher::default())?
+                                                .entries
+                                                .is_empty())
                                 }
-                                Some(marker) => {
-                                    if marker.folder_id != existing.folder_id {
-                                        folder_problem = Some(SyncProblem {
-                                            path: String::new(),
-                                            kind: ProblemKind::FolderMarkerMissing,
-                                            peer: None,
-                                            sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                                        });
-                                        needs_recover = false;
-                                    } else {
-                                        fs.ensure_internal_dirs()?;
-                                        rotate_preserving_history(
-                                            &fs,
-                                            &mut store,
-                                            &*token_store,
-                                            &config,
-                                            existing,
-                                            Some(marker.incarnation),
-                                            false,
-                                            None,
-                                        )?;
-                                    }
-                                }
+                            };
+                            if unavailable {
+                                folder_problem = Some(SyncProblem {
+                                    path: String::new(),
+                                    kind: ProblemKind::FolderMarkerMissing,
+                                    peer: None,
+                                    sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
+                                });
+                            } else {
+                                fs.ensure_internal_dirs()?;
+                                rotate_preserving_history(
+                                    &fs,
+                                    &mut store,
+                                    &*token_store,
+                                    &config,
+                                    marker.map(|m| m.incarnation),
+                                    false,
+                                    None,
+                                )?;
                             }
+                            // Rotation includes recovery and clears the old held-back queue.
+                            needs_recover = false;
                         } else {
                             if existing.local_member != config.local_member {
                                 return Err(SyncError::InvalidConfig {
@@ -454,7 +443,9 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
                             match fs.read_marker()? {
                                 None => {
-                                    if store.record_count()? > 0 {
+                                    if store.record_count()? > 0
+                                        || store.load_pending_op()?.is_some()
+                                    {
                                         folder_problem = Some(SyncProblem {
                                             path: String::new(),
                                             kind: ProblemKind::FolderMarkerMissing,
@@ -499,11 +490,11 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                             &mut store,
                                             &*token_store,
                                             &config,
-                                            existing,
                                             Some(marker.incarnation),
                                             false,
                                             None,
                                         )?;
+                                        needs_recover = false;
                                     } else {
                                         fs.ensure_internal_dirs()?;
                                         if migrated_same_install {
@@ -763,7 +754,9 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
     /// Runs crash recovery for any incomplete write-ahead operation and cleans `.legion-sync/tmp`.
     pub fn recover(&mut self) -> Result<RecoveryReport> {
-        self.guard_mut("recover", |e| recover_pending(&e.fs, &mut e.store))
+        self.guard_mut("recover", |e| {
+            e.verify_and_recover(true).map(|(_, report)| report)
+        })
     }
 
     /// Borrows the underlying filesystem implementation.
@@ -788,12 +781,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
     /// Returns the folder's current persistent metadata.
     pub fn meta(&self) -> Result<FolderMeta> {
-        self.guard_ref("meta", |e| {
-            e.store.load_meta()?.ok_or_else(|| SyncError::Storage {
-                context: "load folder metadata".to_string(),
-                detail: "index store is uninitialized".to_string(),
-            })
-        })
+        self.guard_ref("meta", |e| load_folder_meta(&e.store))
     }
 
     /// Updates the folder's custom ignore glob patterns.
@@ -3761,7 +3749,6 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             &mut self.store,
             &*self.token_store,
             &self.config,
-            meta.clone(),
             None,
             true,
             Some((peer_id.to_string(), updated_state)),
@@ -4229,74 +4216,64 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
     }
 
     fn verify_folder_marker(&mut self) -> Result<FolderMeta> {
-        let meta = self.check_folder_identity()?;
-        // A previous apply may have failed during recovery. Resolve its intent
-        // before any further mutation, only after confirming the folder identity.
-        if self.store.load_pending_op()?.is_some() {
-            recover_pending(&self.fs, &mut self.store)?;
-            return self.meta();
-        }
-        Ok(meta)
+        self.verify_and_recover(false).map(|(meta, _)| meta)
     }
 
-    fn check_folder_identity(&mut self) -> Result<FolderMeta> {
+    /// Check the folder identity before touching pending work. Explicit recovery
+    /// also cleans temporary files when there is no interrupted operation.
+    fn verify_and_recover(&mut self, clean_tmp: bool) -> Result<(FolderMeta, RecoveryReport)> {
         let meta = self.meta()?;
-        match self.fs.read_marker()? {
-            None => {
-                if self.store.record_count()? > 0 {
-                    self.folder_problem = Some(SyncProblem {
-                        path: String::new(),
-                        kind: ProblemKind::FolderMarkerMissing,
-                        peer: None,
-                        sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                    });
-                    return Err(SyncError::FolderUnavailable {
-                        folder_id: meta.folder_id,
-                        sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                    });
-                }
+        let marker_inc = match self.fs.read_marker()? {
+            Some(m) if m.folder_id == meta.folder_id && m.member_id == meta.local_member => {
+                m.incarnation
+            }
+            None if self.store.record_count()? == 0 && self.store.load_pending_op()?.is_none() => {
                 self.fs.ensure_internal_dirs()?;
-                let marker = FolderMarker::new(
+                self.fs.write_marker(&FolderMarker::new(
                     meta.folder_id.clone(),
                     meta.local_member.clone(),
                     meta.incarnation,
-                );
-                self.fs.write_marker(&marker)?;
-                self.folder_problem = None;
-                Ok(meta)
+                ))?;
+                meta.incarnation
             }
-            Some(marker) => {
-                if marker.folder_id != meta.folder_id || marker.member_id != meta.local_member {
-                    self.folder_problem = Some(SyncProblem {
-                        path: String::new(),
-                        kind: ProblemKind::FolderMarkerMissing,
-                        peer: None,
-                        sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                    });
-                    return Err(SyncError::FolderUnavailable {
-                        folder_id: meta.folder_id,
-                        sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
-                    });
-                }
-                if marker.incarnation != meta.incarnation {
-                    self.fs.ensure_internal_dirs()?;
-                    rotate_preserving_history(
-                        &self.fs,
-                        &mut self.store,
-                        &*self.token_store,
-                        &self.config,
-                        meta,
-                        Some(marker.incarnation),
-                        false,
-                        None,
-                    )?;
-                    self.folder_problem = None;
-                    return self.meta();
-                }
-                self.folder_problem = None;
-                Ok(meta)
+            _ => {
+                self.folder_problem = Some(SyncProblem {
+                    path: String::new(),
+                    kind: ProblemKind::FolderMarkerMissing,
+                    peer: None,
+                    sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
+                });
+                return Err(SyncError::FolderUnavailable {
+                    folder_id: meta.folder_id,
+                    sentence: FOLDER_MARKER_PROBLEM_SENTENCE.to_string(),
+                });
             }
-        }
+        };
+
+        // Open may have deferred a token-loss rotation until this drive returned.
+        let token_changed = self.folder_problem.is_some()
+            && self.token_store.read_token(&meta.folder_id)?.as_deref()
+                != Some(meta.instance_token.as_str());
+        let result = if marker_inc != meta.incarnation || token_changed {
+            self.fs.ensure_internal_dirs()?;
+            let report = rotate_preserving_history(
+                &self.fs,
+                &mut self.store,
+                &*self.token_store,
+                &self.config,
+                Some(marker_inc),
+                false,
+                None,
+            )?;
+            (self.meta()?, report)
+        } else if clean_tmp || self.store.load_pending_op()?.is_some() {
+            let report = recover_pending(&self.fs, &mut self.store)?;
+            (self.meta()?, report)
+        } else {
+            (meta, RecoveryReport::default())
+        };
+        self.folder_problem = None;
+        Ok(result)
     }
 
     /// Lists all entries currently stored in `.legion-sync/bin`.
@@ -5116,6 +5093,13 @@ fn choose_fresh_incarnation(explicit: Option<u64>, avoid: Option<u64>) -> Result
     Ok(avoid.unwrap_or(0).wrapping_add(1).max(1))
 }
 
+fn load_folder_meta<S: IndexStore>(store: &S) -> Result<FolderMeta> {
+    store.load_meta()?.ok_or_else(|| SyncError::Storage {
+        context: "load folder metadata".to_string(),
+        detail: "index store is uninitialized".to_string(),
+    })
+}
+
 /// Decision 2 rotation: mints a fresh incarnation and machine-local instance token while keeping
 /// every record, every deletion, every version vector, and every bin entry intact. Never enters
 /// join mode and never discards history.
@@ -5125,17 +5109,19 @@ fn choose_fresh_incarnation(explicit: Option<u64>, avoid: Option<u64>) -> Result
 /// `(old_member, old_inc)` key has that forked key replaced by a fresh counter under the new
 /// incarnation so post-restore edits made before first exchange cannot collide with pre-restore
 /// counters held by peers.
-#[allow(clippy::too_many_arguments)]
 fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     fs: &F,
     store: &mut S,
     token_store: &dyn InstanceTokenStore,
     config: &FolderConfig,
-    mut meta: FolderMeta,
     extra_avoid_inc: Option<u64>,
     rekey_unacked_fork: bool,
     rollback_claim_update: Option<(MemberId, crate::model::PeerRollbackClaimState)>,
-) -> Result<()> {
+) -> Result<RecoveryReport> {
+    // Resolve the old incarnation's journal before touching either identity.
+    // Recovery can commit records and advance the clock, so read the snapshot afterwards.
+    let report = recover_pending(fs, store)?;
+    let mut meta = load_folder_meta(store)?;
     let old_member = meta.local_member.clone();
     let old_inc = meta.incarnation;
     let old_own_key = VersionKey::new(old_member.clone(), old_inc);
@@ -5192,7 +5178,6 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
         clear_seq_fingerprints: true,
         clear_held_back: true,
         clear_deferrals: true,
-        set_pending_op: Some(None),
         ..StoreBatch::default()
     };
 
@@ -5215,7 +5200,8 @@ fn rotate_preserving_history<F: SyncFs, S: IndexStore>(
     }
 
     batch.folder_meta = Some(meta);
-    store.apply_batch(batch)
+    store.apply_batch(batch)?;
+    Ok(report)
 }
 
 fn duplicate_member_sentence(peer_id: &str) -> String {

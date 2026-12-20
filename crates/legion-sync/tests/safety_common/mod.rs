@@ -107,6 +107,7 @@ pub struct HookFs {
     pub counts: RefCell<BTreeMap<&'static str, usize>>,
     pub log: RefCell<Vec<String>>,
     pub no_exchange: bool,
+    pub force_local_staging: bool,
     pub no_replace_backup: bool,
     pub simulate_replace_with_backup: bool,
     pub capabilities_override: Option<FsCapabilities>,
@@ -121,6 +122,7 @@ impl HookFs {
             counts: RefCell::new(BTreeMap::new()),
             log: RefCell::new(Vec::new()),
             no_exchange: false,
+            force_local_staging: false,
             no_replace_backup: false,
             simulate_replace_with_backup: false,
             capabilities_override: None,
@@ -423,6 +425,9 @@ impl SyncFs for HookFs {
         })
     }
     fn needs_local_staging(&self, rel_path: &str) -> legion_sync::Result<bool> {
+        if self.force_local_staging {
+            return Ok(true);
+        }
         self.w("needs_local_staging", rel_path, |f| {
             f.needs_local_staging(rel_path)
         })
