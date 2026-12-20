@@ -67,12 +67,14 @@ async function run(selection) {
   }
 }
 
-// The transfer harness checks a real five-second auto-push deadline. Give it
-// the runner to itself on every platform without changing the deadline.
+// Transfer and pairing exercise five-second sync deadlines. Run each alone
+// before starting the parallel workers, including when a previous suite failed.
 if (!diskOnly) {
-  const index = queue.findIndex(args => args[1] === 'transfer');
-  if (index < 0) throw new Error('Missing transfer suite');
-  await run(queue.splice(index, 1)[0]);
+  for (const name of ['transfer', 'pairing']) {
+    const index = queue.findIndex(args => args[1] === name);
+    if (index < 0) throw new Error(`Missing ${name} suite`);
+    await run(queue.splice(index, 1)[0]);
+  }
 }
 async function worker() {
   while (queue.length) await run(queue.shift());

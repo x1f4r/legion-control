@@ -137,6 +137,19 @@ opt-level = 3
 [profile.dev.package.color_quant]
 opt-level = 3
 
+# Large device and favorites registries stress TOML parsing under real sync
+# deadlines. Keep debug assertions and overflow checks in the test profile.
+[profile.test.package.toml]
+opt-level = 2
+[profile.test.package.toml_edit]
+opt-level = 2
+[profile.test.package.toml_parser]
+opt-level = 2
+[profile.test.package.toml_writer]
+opt-level = 2
+[profile.test.package.winnow]
+opt-level = 2
+
 [profile.release]
 # Produce a small, stripped static binary for fleet distribution. `panic` is intentionally left at
 # the default `unwind` rather than `abort` because a long-lived server (`legion serve`, `legion

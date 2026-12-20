@@ -117,7 +117,9 @@ esac
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /Failed: cargo test --workspace --test pairing/);
   const prefix = 'test --workspace --locked --no-fail-fast ';
-  assert.equal(result.calls.find(call => call.startsWith(prefix)), prefix + '--test transfer');
+  assert.deepEqual(result.calls.filter(call => call.startsWith(prefix)).slice(0, 2), [
+    prefix + '--test transfer', prefix + '--test pairing --exclude link',
+  ]);
   assert.deepEqual(result.calls.filter(call => call.startsWith(prefix)).sort(), [
     '--lib --bins', '--doc', '--test pairing --exclude link', '--test shared', '--test transfer',
   ].map(args => prefix + args).sort());
@@ -128,7 +130,7 @@ esac
   assert.equal(partial.calls.some(call => call.startsWith(prefix)), false);
 });
 
-test('Windows shards run the full suite once and isolate transfer failures', { skip: process.platform === 'win32' }, (t) => {
+test('Windows shards run the full suite once and isolate transfer and pairing', { skip: process.platform === 'win32' }, (t) => {
   const { run, write } = scratch(t);
   write('scripts/check-rust-tests.mjs', fs.readFileSync(path.join(repository, 'scripts', 'check-rust-tests.mjs')));
   write('bin/node', '#!/bin/sh\nif [ "$1" = scripts/check-rust-tests.mjs ]; then exec "$LEGION_TEST_NODE" "$@"; fi\n', 0o755);
@@ -168,11 +170,11 @@ esac
   assert.deepEqual(executed(failed).sort(), ['--test review3_resilience', '--test review4_resilience']);
 
   for (const component of ['rust', 'rust-tests']) {
-    const native = check('native', `other ${disk} ${resilience} transfer thumb_worker`, component);
+    const native = check('native', `other ${disk} ${resilience} transfer pairing thumb_worker`, component);
     assert.equal(native.status, 1, native.stderr);
     assert.match(native.stderr, /Failed: cargo test --workspace --test transfer/);
-    assert.equal(executed(native)[0], '--test transfer');
-    assert.deepEqual(executed(native).slice(1).sort(), ['--doc', '--lib --bins', '--test other', '--test thumb_worker']);
+    assert.deepEqual(executed(native).slice(0, 2), ['--test transfer', '--test pairing']);
+    assert.deepEqual(executed(native).slice(2).sort(), ['--doc', '--lib --bins', '--test other', '--test thumb_worker']);
   }
   for (const group of ['native', 'disk', 'resilience']) {
     const missing = check(group, 'review3_resilience');
