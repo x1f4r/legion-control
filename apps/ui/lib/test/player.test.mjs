@@ -1772,6 +1772,40 @@ test('iOS/iPadOS background audio declares UIBackgroundModes audio, links AVFoun
   assert.match(audioSwift, /securityOrigin\.host == "localhost"/);
 });
 
+test('reopening a track shares pending tags, but switching tracks cancels them and failures can retry', async (t) => {
+  const calls = [];
+  const ctrl = createMusicController({
+    storage: createMemoryStorage(),
+    link: {
+      async contentUrl({ path }) {
+        return { url: path };
+      },
+      call(tool, _args, { signal }) {
+        return new Promise((resolve, reject) => calls.push({ tool, signal, resolve, reject }));
+      },
+    },
+  });
+  t.after(() => ctrl.dispose());
+  const caps = { hasTags: true, hasContentUrl: true };
+  const open = (path) => ctrl.openTrack({ machine: 'tower', path, caps });
+  open('/a.wav');
+  open('/b.wav');
+  assert.equal(calls[0].signal.aborted, true);
+  calls[0].resolve({ results: [{ path: '/a.wav', ok: { title: 'Old' } }] });
+  await Promise.resolve();
+  open('/b.wav');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].signal.aborted, false);
+  assert.equal(ctrl.getState().tags, null);
+  calls[1].reject(new Error('temporarily unavailable'));
+  await Promise.resolve();
+  open('/b.wav');
+  assert.deepEqual(calls.map((c) => c.tool), ['fs.tags', 'fs.tags', 'fs.tags']);
+  calls[2].resolve({ results: [{ path: '/b.wav', ok: { title: 'New', cover: false } }] });
+  await Promise.resolve();
+  assert.equal(ctrl.getState().tags.title, 'New');
+});
+
 test('createMusicController preserves started playback when loadedmetadata fires late, and respects explicit pause while loading', async () => {
   const clock = createFakeClock();
   const storage = createMemoryStorage();

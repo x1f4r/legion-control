@@ -180,6 +180,7 @@ export function createMusicController({
   let audioEl = null;
   let loadAbort = null;
   let metaAbort = null;
+  let tagsInFlightKey = null;
   let mintedUrl = null;
   let mintInFlightKey = null;
   let autoPlayTarget = null; // { path, play: true } | null
@@ -507,6 +508,7 @@ export function createMusicController({
     const ctrl = new AbortController();
     metaAbort = ctrl;
     const targetKey = fileKeyOf(machine, path);
+    tagsInFlightKey = caps?.hasTags ? targetKey : null;
 
     const runCall = (tool, args) =>
       capsStore
@@ -559,6 +561,8 @@ export function createMusicController({
           }
         } catch {
           // Silently show filename when tags are unavailable.
+        } finally {
+          if (metaAbort === ctrl) tagsInFlightKey = null;
         }
       }
       if (ctrl.signal.aborted || fileKeyOf(state.machine, state.path) !== targetKey) return;
@@ -683,6 +687,14 @@ export function createMusicController({
         repeat: state.repeat,
       });
       const mergedCaps = caps || state.caps;
+      // Next/previous opens the song before the viewer follows its URL. Keep
+      // the first request alive unless the file or cover options changed.
+      const loadingTags =
+        tagsInFlightKey === targetKey &&
+        state.entry?.mtime === effectiveEntry.mtime &&
+        state.entry?.size === effectiveEntry.size &&
+        state.caps?.hasAudioThumb === mergedCaps?.hasAudioThumb &&
+        state.caps?.thumbMaxSize === mergedCaps?.thumbMaxSize;
       const nextCapsReady = Boolean(mergedCaps?.known !== false && mergedCaps?.hasContentUrl);
       const patch = {
         entry: effectiveEntry,
@@ -695,7 +707,7 @@ export function createMusicController({
       if (!usingNative && !state.mediaUrl && nextCapsReady && mintInFlightKey !== targetKey) {
         mintTrackUrl(machine, path, mergedCaps);
       }
-      if (!state.tags && mergedCaps?.hasTags) {
+      if (!state.tags && mergedCaps?.hasTags && !loadingTags) {
         loadTrackMetadata(machine, path, effectiveEntry, mergedCaps);
       }
       return;
@@ -1597,6 +1609,7 @@ export function createMusicController({
     if (metaAbort) {
       metaAbort.abort();
       metaAbort = null;
+      tagsInFlightKey = null;
     }
     autoPlayTarget = null;
     pendingResume = null;
