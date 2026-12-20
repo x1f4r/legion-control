@@ -50,9 +50,8 @@ browserTest(
       await page.goto(`${server.url}/?mock=minimal#/machines/pi`, { waitUntil: 'domcontentloaded' });
       await page.getByText('Nothing much is running.').waitFor({ timeout: 10_000 });
       assert.equal(await page.locator('.gauge').count(), 0, 'Minimal machine must render zero empty meters');
-      assert.equal(await page.locator('p.label', { hasText: 'Health' }).count(), 0, 'Health heading omitted when no meters exist');
+      assert.equal(await page.locator('p.label', { hasText: /^Now$/ }).count(), 0, 'Now heading omitted when no rows exist');
       assert.equal(await page.locator('.machine-state').count(), 0, 'Phone already shows state in header subtitle');
-      assert.equal(await page.locator('dt', { hasText: 'On for' }).count(), 0, 'About must not repeat On for');
       assert.equal(await page.locator('dt', { hasText: 'Status' }).count(), 0, 'About must not repeat Status');
       await captureShot(page, 'phone-minimal-overview');
       await ctx.close();
@@ -74,7 +73,7 @@ browserTest(
       await page.getByText('Using it now').waitFor({ timeout: 10_000 });
       await page.getByText('62% of the processor').waitFor();
       await page.getByText('9.1 GB of graphics memory').waitFor();
-      await page.getByText('Temperature').waitFor();
+      await page.locator('.ov-rows').waitFor();
       await page.getByText('Storage').waitFor();
       assert.equal(await page.locator('.machine-state').count(), 0, 'Phone must not duplicate state under header');
 
@@ -154,9 +153,10 @@ browserTest(
       });
 
       await deskPage.goto(`${server.url}/?mock=amber#/machines/tower`, { waitUntil: 'domcontentloaded' });
-      await deskPage.getByText('Running hot').waitFor({ timeout: 10_000 });
-      await deskPage.locator('.machine-state', { hasText: 'On for 11 hours · Busy' }).waitFor();
-      await deskPage.getByText('62% of the processor').waitFor();
+      await deskPage.locator('.ov-strip', { hasText: /running hot/ }).waitFor({ timeout: 10_000 });
+      await deskPage.locator('.machine-state', { hasText: 'Busy · on for 11 hours' }).waitFor();
+      // Wide is a table: the figure sits in the Processor column, not in a line of words.
+      await deskPage.locator('button.ov-prog', { hasText: 'rustc' }).locator('.ov-cell[data-col="cpu"]', { hasText: '62%' }).waitFor();
       await captureShot(deskPage, 'desktop-overview-busy');
 
       await deskPage.locator('button.row', { hasText: 'rustc' }).click();

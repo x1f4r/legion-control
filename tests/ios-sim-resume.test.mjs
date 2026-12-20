@@ -105,6 +105,7 @@ if (args[0] === "simctl" && args[1] === "spawn" && args[3] === "log" && args[4] 
   fs.writeFileSync(stateFile, JSON.stringify(st));
   if (frontmostOnPoll > 0 && st.logPollsInCycle >= frontmostOnPoll) {
     console.log("2026-11-25 16:00:01.000 Df SpringBoard[1:1] [com.apple.runningboard:monitor] Received state update for 2001 (app<com.apple.Preferences((null))>, running-active-Visible");
+    fs.writeSync(1, "other log line\\n".repeat(20000));
   }
   process.exit(0);
 }

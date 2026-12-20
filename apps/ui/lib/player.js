@@ -2,6 +2,7 @@
 // 200-file resume store, folder queue helpers, music metadata formatting, and key mapping.
 
 import { baseFileName, entryCategory } from './files.js';
+import { pathMatchesTarget, rewriteMatchedPath } from './path-change.js';
 
 export const OVERLAY_HIDE_DELAY_MS = 3000;
 export const DOUBLE_TAP_WINDOW_MS = 300;
@@ -535,11 +536,73 @@ export function createResumeStore(
     return changed;
   }
 
+  function renamePath(machine, from, to, isDir = false, { matchMachine = null } = {}) {
+    const matches = typeof matchMachine === 'function' ? matchMachine : (c) => c === machine;
+    const map = readAll();
+    let changed = false;
+    const next = { ...map };
+    for (const key of Object.keys(map)) {
+      const parts = key.split('\0');
+      if (parts.length < 4) continue;
+      const [keyMachine, keyPath, ...rest] = parts;
+      if (!matches(keyMachine)) continue;
+      const rewritten = rewriteMatchedPath(keyPath, from, to, isDir);
+      if (!rewritten || rewritten === keyPath) continue;
+      const destKey = [keyMachine, rewritten, ...rest].join('\0');
+      if (!Object.prototype.hasOwnProperty.call(next, destKey)) {
+        next[destKey] = map[key];
+      }
+      delete next[key];
+      changed = true;
+    }
+    if (lastWriteKey) {
+      const parts = lastWriteKey.split('\0');
+      if (parts.length >= 4 && matches(parts[0])) {
+        const rewritten = rewriteMatchedPath(parts[1], from, to, isDir);
+        if (rewritten && rewritten !== parts[1]) {
+          lastWriteKey = [parts[0], rewritten, ...parts.slice(2)].join('\0');
+        }
+      }
+    }
+    if (changed) {
+      writeAll(prune(next));
+    }
+    return changed;
+  }
+
+  function removePath(machine, path, isDir = false, { matchMachine = null } = {}) {
+    const matches = typeof matchMachine === 'function' ? matchMachine : (c) => c === machine;
+    const map = readAll();
+    let changed = false;
+    const next = { ...map };
+    for (const key of Object.keys(map)) {
+      const parts = key.split('\0');
+      if (parts.length < 4) continue;
+      const [keyMachine, keyPath] = parts;
+      if (!matches(keyMachine)) continue;
+      if (pathMatchesTarget(keyPath, path, isDir)) {
+        delete next[key];
+        changed = true;
+      }
+    }
+    if (lastWriteKey) {
+      const parts = lastWriteKey.split('\0');
+      if (parts.length >= 4 && matches(parts[0]) && pathMatchesTarget(parts[1], path, isDir)) {
+        lastWriteKey = null;
+        lastWriteAt = -Infinity;
+      }
+    }
+    if (changed) {
+      writeAll(next);
+    }
+    return changed;
+  }
+
   function count() {
     return Object.keys(readAll()).length;
   }
 
-  return { load, save, savePeriodic, clear, renameMachine, count };
+  return { load, save, savePeriodic, clear, renameMachine, renamePath, removePath, count };
 }
 
 // ── Controlled-clock video overlay, tap/double-tap, pending-seek, and stall controller ───────

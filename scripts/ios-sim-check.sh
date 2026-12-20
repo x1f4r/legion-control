@@ -226,13 +226,13 @@ try {
 run_simulator_once() {
   local attempt="$1"
   local data_dir="" ready_file media_work media_spec media_out stdout_log stderr_log
-  local launch_out app_pid app_data_dir
+  local launch_out app_pid fixture_pid backup_pid checks_rc=0
   local found=0 pair_ok=0 media_ok=0 resume_ok=0 reached_media=0
   local missing_stage=""
   local stage_t0 elapsed status_line reason
 
   echo "=== Running on ${KIND} (${DEV_NAME} / ${UDID}) [attempt ${attempt}/2] ==="
-  xcrun simctl boot "$UDID" || true
+  # -b starts the device if needed and waits for it to be ready.
   if ! perl -e 'alarm shift; exec @ARGV' "$BOOT_TIMEOUT" xcrun simctl bootstatus "$UDID" -b; then
     echo "Failed ${KIND} at stage: boot (ready=0, pairing=0, media_check=0, resume=0)"
     xcrun simctl shutdown "$UDID" || true
@@ -263,12 +263,15 @@ run_simulator_once() {
   stderr_log="$RUNNER_TEMP_DIR/legion-${KIND}-stderr.log"
   rm -rf "$media_work" "$ready_file" "$media_spec" "$media_out" "$stdout_log" "$stderr_log"
 
-  if ! node "$FIXTURE_SCRIPT" ssh \
+  node "$FIXTURE_SCRIPT" ssh \
     --work "$media_work" \
     --legion "$LEGION_BIN" \
     --host 127.0.0.1 \
     --verify-resume \
-    --out "$media_out" >/dev/null; then
+    --out "$media_out" >/dev/null &
+  fixture_pid=$!
+  xcrun simctl ui "$UDID" appearance dark || true
+  if ! wait "$fixture_pid"; then
     echo "Failed ${KIND} at stage: fixture setup (ready=0, pairing=0, media_check=0, resume=0)"
     stop_fixture_sshd "$media_work"
     xcrun simctl shutdown "$UDID" || true
@@ -280,7 +283,6 @@ run_simulator_once() {
     return 2
   }
 
-  xcrun simctl ui "$UDID" appearance dark || true
   if ! launch_out="$(SIMCTL_CHILD_LEGION_APP_READY_FILE="$ready_file" \
     SIMCTL_CHILD_LEGION_APP_MEDIA_CHECK_FILE="$media_spec" \
     SIMCTL_CHILD_LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS=1 \
@@ -417,6 +419,11 @@ run_simulator_once() {
     fi
     echo "Failed ${KIND} at stage: ${missing_stage} (ready=${found}, pairing=${pair_ok}, media_check=${media_ok}, resume=${resume_ok})"
     dump_diagnostics "$data_dir" "$media_work" "$media_out" "$stdout_log" "$stderr_log"
+    # Keep a responsive simulator warm. reset_app_data terminates the first
+    # app before a fresh install and a new pairing fixture.
+    if [ "$attempt" -eq 1 ] && [ "$missing_stage" = "pairing" ]; then
+      return 2
+    fi
     xcrun simctl terminate "$UDID" "$APP_BUNDLE" || true
     xcrun simctl shutdown "$UDID" || true
     if [ "$reached_media" -eq 0 ]; then
@@ -430,8 +437,24 @@ run_simulator_once() {
   echo "--- ${KIND} stderr ---"
   cat "$stderr_log" 2>/dev/null || true
 
-  # Confirm the app data directory is excluded from iCloud/iTunes backups.
-  app_data_dir="$data_dir/Library/Application Support/$APP_BUNDLE"
+  # Swift reads host filesystem metadata while the simulator takes screenshots.
+  verify_backup_exclusion "$data_dir/Library/Application Support/$APP_BUNDLE" &
+  backup_pid=$!
+  capture_screenshots || checks_rc=1
+  wait "$backup_pid" || checks_rc=1
+  # CoreSimulator can stall long after both screenshots are saved. Limit
+  # only best-effort cleanup on a disposable runner after all checks pass.
+  local -a cleanup=(xcrun simctl)
+  if [ "$checks_rc" -eq 0 ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    cleanup=(perl -e 'alarm 10; exec @ARGV' xcrun simctl)
+  fi
+  "${cleanup[@]}" terminate "$UDID" "$APP_BUNDLE" || true
+  "${cleanup[@]}" shutdown "$UDID" || true
+  return "$checks_rc"
+}
+
+verify_backup_exclusion() {
+  local app_data_dir="$1"
   test -d "$app_data_dir" || return 1
   swift - "$app_data_dir" <<'SWIFT' || return 1
 import Foundation
@@ -444,7 +467,9 @@ guard values.isExcludedFromBackup == true else {
 }
 print("Verified isExcludedFromBackup == true for \(path)")
 SWIFT
+}
 
+capture_screenshots() {
   if [ "$SCREENSHOT_SETTLE" != "0" ]; then
     sleep "$SCREENSHOT_SETTLE"
   fi
@@ -454,11 +479,7 @@ SWIFT
   if [ "$SCREENSHOT_SETTLE" != "0" ]; then
     sleep "$SCREENSHOT_SETTLE"
   fi
-  shoot "$UDID" "${SHOTS_DIR}/${KIND}-light.png" || return 1
-
-  xcrun simctl terminate "$UDID" "$APP_BUNDLE" || true
-  xcrun simctl shutdown "$UDID" || true
-  return 0
+  shoot "$UDID" "${SHOTS_DIR}/${KIND}-light.png"
 }
 
 rc=0

@@ -59,6 +59,7 @@ class MainActivity : TauriActivity() {
   private var pendingPipDismissPauseRunnable: Runnable? = null
   @Volatile
   private var pendingOpenMusicPlayer = false
+  private var pendingOpenFiles: JSONObject? = null
 
   private val pipControlReceiver = object : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -244,6 +245,14 @@ class MainActivity : TauriActivity() {
           val openMsg = JSONObject().put("type", "open_music_player").toString()
           runCatching { replyProxy.postMessage(openMsg) }
         }
+        pendingOpenFiles?.let { openFiles ->
+          pendingOpenFiles = null
+          runCatching { replyProxy.postMessage(openFiles.toString()) }
+        }
+      }
+      "leave_app" -> {
+        // Leaving the share screen returns the person to the app they shared from.
+        runOnUiThread { moveTaskToBack(true) }
       }
       "request_local_network" -> {
         bridgeReplyProxy = replyProxy
@@ -492,6 +501,13 @@ class MainActivity : TauriActivity() {
     if (intent?.getBooleanExtra(EXTRA_OPEN_MUSIC_PLAYER, false) == true) {
       pendingOpenMusicPlayer = true
     }
+    pendingOpenFiles = openFilesMessage(intent)
+    // A restored or re-opened task never replays an old share.
+    val launchedFromHistory =
+      ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+    if (savedInstanceState == null && !launchedFromHistory && ShareInbox.isShareIntent(intent)) {
+      ShareInbox.accept(this, intent!!)
+    }
     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     applySystemBarStyle(resources.configuration)
@@ -597,6 +613,20 @@ class MainActivity : TauriActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
+    if (
+      ShareInbox.isShareIntent(intent) &&
+      (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+    ) {
+      ShareInbox.accept(this, intent)
+    }
+    openFilesMessage(intent)?.let { openFiles ->
+      val proxy = bridgeReplyProxy
+      if (proxy != null) {
+        runOnUiThread { runCatching { proxy.postMessage(openFiles.toString()) } }
+      } else {
+        pendingOpenFiles = openFiles
+      }
+    }
     if (intent.getBooleanExtra(EXTRA_OPEN_MUSIC_PLAYER, false)) {
       val proxy = bridgeReplyProxy
       if (proxy != null) {
@@ -768,8 +798,20 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  /** The page message for a finished batch's notification tap: open that folder in Files. */
+  private fun openFilesMessage(intent: Intent?): JSONObject? {
+    val machine = intent?.getStringExtra(EXTRA_OPEN_FILES_MACHINE)?.trim().orEmpty()
+    val dir = intent?.getStringExtra(EXTRA_OPEN_FILES_DIR)?.trim().orEmpty()
+    if (machine.isEmpty() || dir.isEmpty() || machine.length > 255 || dir.length > 4096) return null
+    intent?.removeExtra(EXTRA_OPEN_FILES_MACHINE)
+    intent?.removeExtra(EXTRA_OPEN_FILES_DIR)
+    return JSONObject().put("type", "open_files").put("machine", machine).put("dir", dir)
+  }
+
   companion object {
     const val EXTRA_OPEN_MUSIC_PLAYER = "com.x1f4r.legion.OPEN_MUSIC_PLAYER"
+    const val EXTRA_OPEN_FILES_MACHINE = "com.x1f4r.legion.OPEN_FILES_MACHINE"
+    const val EXTRA_OPEN_FILES_DIR = "com.x1f4r.legion.OPEN_FILES_DIR"
     private const val ACTION_PIP_CONTROL = "com.x1f4r.legion.PIP_CONTROL"
     private const val EXTRA_PIP_ACTION = "action"
     private const val PIP_REQ_SEEK_BACK = 1001
@@ -853,6 +895,10 @@ class MainActivity : TauriActivity() {
             }));
           } else if (msg.type === 'open_music_player') {
             window.dispatchEvent(new Event('legion:open-music-player'));
+          } else if (msg.type === 'open_files') {
+            window.dispatchEvent(new CustomEvent('legion:open-files', {
+              detail: { machine: String(msg.machine || ''), dir: String(msg.dir || '') }
+            }));
           }
         };
 
@@ -949,6 +995,13 @@ class MainActivity : TauriActivity() {
           ackPipDismiss: function(){
             try {
               bridge.postMessage(JSON.stringify({ type: 'pip_dismiss_ack' }));
+            } catch (_) {
+              // Ignore if bridge is unavailable.
+            }
+          },
+          leaveApp: function(){
+            try {
+              bridge.postMessage(JSON.stringify({ type: 'leave_app' }));
             } catch (_) {
               // Ignore if bridge is unavailable.
             }

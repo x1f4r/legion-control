@@ -13,6 +13,7 @@ legion \- remote control node and CLI for managing machines
 .br
 .B legion
 .B tools
+[family=fs] [effect=read]
 [\fB\-\-json\fR]
 .br
 .B legion
@@ -50,7 +51,7 @@ already exist.
 .TP
 .B legion tools
 List every tool registered on this node, including local extensions in
-\fItools.d/\fR.
+\fItools.d/\fR. Filter by family or effect, or combine both.
 .TP
 .B legion help \fR[\fItool\fR]
 Show usage or the full description and argument schema for one tool.

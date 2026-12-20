@@ -14,7 +14,7 @@ use std::time::Duration;
 use legion_core::proto::{
     CallParams, CancelParams, CancelResult, ErrorBody, ErrorCode, EventParams, HelloParams,
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Id, METHOD_NOT_FOUND, Notification,
-    PARSE_ERROR, Request, Response, RpcError, TOOL_ERROR, ToolsParams, ToolsResult, method,
+    PARSE_ERROR, Request, Response, RpcError, TOOL_ERROR, ToolList, ToolsParams, method,
 };
 use legion_core::{CANCEL_GRACE, Call, CancellationToken, Door, EventSink, Node, Router};
 use serde::Serialize;
@@ -363,14 +363,15 @@ impl Session {
                 });
                 self.reply(Some(id), result).await;
             }
-            method::TOOLS => {
-                let result = params::<ToolsParams>(request.params).and_then(|_| {
-                    to_value(&ToolsResult {
-                        tools: self.node.specs(),
-                    })
-                });
-                self.reply(Some(id), result).await;
-            }
+            method::TOOLS => match params::<ToolsParams>(request.params) {
+                Ok(_) => {
+                    let result = ToolList {
+                        tools: self.node.tool_specs(),
+                    };
+                    send(&self.out, &Response::ok(Some(id), result)).await;
+                }
+                Err(error) => self.reply(Some(id), Err(error)).await,
+            },
             method::CANCEL => {
                 let result = params::<CancelParams>(request.params).and_then(|params| {
                     self.cancel(&params.id);

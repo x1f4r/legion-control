@@ -23,15 +23,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 
 use crate::backend::{AppError, BoxFuture, ErrorCode};
+use crate::transfers::share::{
+    NativeShare, parse_share_path, share_no_space_error, share_source_gone_error,
+};
 use crate::transfers::{
-    DeviceTransfer, PauseReason, PickedUploadFile, QueueNotificationSummary, TransferControlAction,
-    TransferManager, TransferPlatform, UploadByteSource,
+    BatchNotice, DeviceTransfer, PauseReason, PickedUploadFile, QueueNotificationSummary,
+    TransferControlAction, TransferManager, TransferPlatform, UploadByteSource,
 };
 
 /// Managed Tauri plugin handle for `com.x1f4r.legion.FilesTransferPlugin` on Android.
@@ -138,6 +141,7 @@ pub struct AndroidTransferPlatform {
     client_generation: AtomicU64,
     unmetered_wifi: AtomicBool,
     notification_permission_asked: AtomicBool,
+    tablet: AtomicBool,
     latest_summary: Mutex<Option<(u64, QueueNotificationSummary)>>,
     summary_seq: AtomicU64,
     sync_notify: Notify,
@@ -179,6 +183,7 @@ impl AndroidTransferPlatform {
             client_generation: AtomicU64::new(0),
             unmetered_wifi: AtomicBool::new(true),
             notification_permission_asked: AtomicBool::new(false),
+            tablet: AtomicBool::new(false),
             latest_summary: Mutex::new(None),
             summary_seq: AtomicU64::new(0),
             sync_notify: Notify::new(),
@@ -308,6 +313,9 @@ impl AndroidTransferPlatform {
         if let Some(wifi) = hello.get("unmeteredWifi").and_then(Value::as_bool) {
             self.unmetered_wifi.store(wifi, Ordering::Release);
         }
+        if let Some(tablet) = hello.get("tablet").and_then(Value::as_bool) {
+            self.tablet.store(tablet, Ordering::Release);
+        }
 
         let client = Arc::new(BridgeClient {
             writer: AsyncMutex::new(write_half),
@@ -354,6 +362,8 @@ impl AndroidTransferPlatform {
                                 Some("not_found") => {
                                     AppError::new(ErrorCode::NotFound, err_msg.to_owned())
                                 }
+                                Some("share_source_gone") => share_source_gone_error(),
+                                Some("no_space") => share_no_space_error(err_msg.to_owned()),
                                 _ => AppError::new(ErrorCode::Failed, err_msg.to_owned()),
                             };
                             client.resolve(id, Err(err));
@@ -385,6 +395,24 @@ impl AndroidTransferPlatform {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .upgrade();
         match event {
+            "notification_action"
+                if msg.get("action").and_then(Value::as_str) == Some("retry_batch") =>
+            {
+                let batch = msg
+                    .get("batch")
+                    .and_then(Value::as_str)
+                    .filter(|b| !b.is_empty() && b.len() <= 64)
+                    .map(str::to_owned);
+                if let (Some(mgr), Some(batch)) = (manager, batch) {
+                    tokio::spawn(async move {
+                        mgr.retry_batch(&batch).await;
+                    });
+                }
+            }
+            "share_received" => {
+                // The page asks for the share itself; this only tells a running page to ask now.
+                let _ = self.app_handle.emit("legion://share", json!({}));
+            }
             "notification_action" => {
                 let action_str = msg.get("action").and_then(Value::as_str).unwrap_or("");
                 let action = match action_str {
@@ -691,14 +719,24 @@ impl TransferPlatform for AndroidTransferPlatform {
         local_path: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn UploadByteSource>, AppError>> {
         Box::pin(async move {
-            if !local_path.starts_with("content://") {
+            let share_item = parse_share_path(local_path);
+            if share_item.is_none() && !local_path.starts_with("content://") {
                 let src = crate::transfers::FileUploadSource::open(Path::new(local_path)).await?;
                 return Ok(Box::new(src) as Box<dyn UploadByteSource>);
             }
             let client = self.wait_for_client().await?;
-            let resp = client
-                .call("openUriRead", json!({ "uri": local_path }))
-                .await?;
+            let resp = match share_item {
+                Some((share_id, n)) => {
+                    client
+                        .call("openShareRead", json!({ "shareId": share_id, "n": n }))
+                        .await?
+                }
+                None => {
+                    client
+                        .call("openUriRead", json!({ "uri": local_path }))
+                        .await?
+                }
+            };
             let handle = resp.get("handle").and_then(Value::as_u64).ok_or_else(|| {
                 AppError::new(
                     ErrorCode::Failed,
@@ -717,6 +755,14 @@ impl TransferPlatform for AndroidTransferPlatform {
 
     fn release_upload_source<'a>(&'a self, local_path: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            if let Some((share_id, n)) = parse_share_path(local_path) {
+                if let Ok(client) = self.wait_for_client().await {
+                    let _ = client
+                        .call("releaseShare", json!({ "shareId": share_id, "n": n }))
+                        .await;
+                }
+                return;
+            }
             if !local_path.starts_with("content://") {
                 return;
             }
@@ -726,6 +772,76 @@ impl TransferPlatform for AndroidTransferPlatform {
                     .await;
             }
         })
+    }
+
+    fn take_pending_share(
+        &self,
+        wait: bool,
+    ) -> BoxFuture<'_, Result<Option<NativeShare>, AppError>> {
+        Box::pin(async move {
+            let client = self.wait_for_client().await?;
+            let resp = client
+                .call("takePendingShare", json!({ "wait": wait }))
+                .await?;
+            match resp.get("share") {
+                None | Some(Value::Null) => Ok(None),
+                Some(share) => serde_json::from_value(share.clone())
+                    .map(Some)
+                    .map_err(|err| {
+                        AppError::new(
+                            ErrorCode::Internal,
+                            format!(
+                                "Android described the share in a way Legion cannot read: {err}."
+                            ),
+                        )
+                    }),
+            }
+        })
+    }
+
+    fn release_share<'a>(&'a self, share_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Ok(client) = self.wait_for_client().await {
+                let _ = client
+                    .call("releaseShare", json!({ "shareId": share_id }))
+                    .await;
+            }
+        })
+    }
+
+    fn notifications_allowed(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let Ok(client) = self.wait_for_client().await else {
+                return true;
+            };
+            client
+                .call("notificationsEnabled", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+                .unwrap_or(true)
+        })
+    }
+
+    fn device_noun(&self) -> String {
+        if self.tablet.load(Ordering::Acquire) {
+            "tablet".to_owned()
+        } else {
+            "phone".to_owned()
+        }
+    }
+
+    fn on_batch_finished(&self, notice: &BatchNotice) {
+        let client = self
+            .client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let (Some(client), Ok(payload)) = (client, serde_json::to_value(notice)) {
+            crate::transfers::spawn_bg(async move {
+                let _ = client.call("notifyBatch", payload).await;
+            });
+        }
     }
 
     fn finalize_download<'a>(

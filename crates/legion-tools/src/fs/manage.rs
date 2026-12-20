@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode};
 use legion_core::{Access, CancellationToken, CreateKind, Ctx, Grant, Registry, ToolError};
 use legion_os::OsError;
-use legion_os::atomic::{WriteOptions, replace_file, write_atomic_from_reader};
+use legion_os::atomic::{
+    MoveNoReplaceError, WriteOptions, move_no_replace, replace_file, write_atomic_from_reader,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -54,11 +56,19 @@ struct MoveArgs {
     overwrite: bool,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Result of `fs.move`.
 #[derive(Debug, Serialize)]
 struct MoveResult {
     from: String,
     to: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    favorites_moved: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> {
@@ -68,120 +78,248 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
     let allows_destroy = ctx.grant().allows_effect(Effect::Destroy);
     let principal = ctx.principal().to_owned();
     let overwrite = args.overwrite;
+    let raw_from = args.from.clone();
+    let raw_to = args.to.clone();
+    let paths = ctx.paths().clone();
+    let node_name = ctx.node_name().to_owned();
 
-    run_blocking(ctx, "fs.move", move |cancel, mut progress| {
-        if cancel.is_cancelled() {
-            return Err(cancelled_error("fs.move"));
-        }
-        let from_meta = fs::symlink_metadata(&from)
-            .map_err(|error| map_io_error("move", &from, error))?;
-        grant.check_create(&to, create_kind_for(&from_meta), false)?;
+    let (result, favs_changed) = run_blocking(ctx, "fs.move", move |cancel, mut progress| {
+        let from_meta = move_path_with_rename(
+            &from,
+            &to,
+            overwrite,
+            allows_destroy,
+            &principal,
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || move_no_replace(&from, &to),
+        )?;
         if from.as_os_str() == to.as_os_str() {
-            return Ok(MoveResult {
-                from: path_to_string(&from),
-                to: path_to_string(&to),
-            });
+            return Ok((
+                MoveResult {
+                    from: path_to_string(&from),
+                    to: path_to_string(&to),
+                    favorites_moved: 0,
+                    note: None,
+                },
+                false,
+            ));
         }
-        if from_meta.is_dir() && is_strict_ancestor(&from, &to) {
-            return Err(ErrorBody::new(
-                ErrorCode::InvalidArgs,
-                format!(
-                    "Cannot move {} inside itself ({}).",
-                    from.display(),
-                    to.display()
-                ),
-            )
-            .with_hint("Choose a destination outside the source directory."));
-        }
-        ensure_parent_exists(&to)?;
 
-        let mut to_was_empty_dir = false;
-        match fs::symlink_metadata(&to) {
-            Ok(to_meta) => {
-                if !overwrite {
-                    return Err(ErrorBody::new(
-                        ErrorCode::Exists,
-                        format!("{} already exists.", to.display()),
-                    )
-                    .with_hint("Pass overwrite: true to replace it."));
-                }
-                if to_meta.is_dir() && !allows_destroy {
-                    return Err(deny_replace_directory(&principal, &to));
-                }
-                if from_meta.is_dir() != to_meta.is_dir() {
+        let from_str = path_to_string(&from);
+        let to_str = path_to_string(&to);
+        let (favorites_moved, note) = match crate::fav::apply_path_change_with_aliases_blocking(
+            &paths,
+            &node_name,
+            crate::fav::PathChange::Moved {
+                from: from_str.clone(),
+                to: to_str.clone(),
+                is_dir: from_meta.is_dir(),
+            },
+            Some(crate::fav::PathChange::Moved {
+                from: raw_from,
+                to: raw_to,
+                is_dir: from_meta.is_dir(),
+            }),
+        ) {
+            Ok(report) => (report.moved, None),
+            Err(err) => {
+                let msg = format!(
+                    "The move succeeded, but favourites could not be updated: {}",
+                    err.message
+                );
+                let _ =
+                    io::Write::write_all(&mut io::stderr(), format!("fs.move: {msg}\n").as_bytes());
+                (0, Some(msg))
+            }
+        };
+
+        Ok((
+            MoveResult {
+                from: from_str,
+                to: to_str,
+                favorites_moved,
+                note,
+            },
+            favorites_moved > 0,
+        ))
+    })
+    .await?;
+
+    if favs_changed {
+        let _ = crate::fav::push_favorites_to_fleet(
+            ctx.node(),
+            ctx.door(),
+            ctx.device().map(str::to_owned),
+            ctx.credential_expires(),
+        )
+        .await;
+    }
+
+    Ok(result)
+}
+
+/// Tests inject a racing writer or an unsupported filesystem at the exclusive rename step.
+#[allow(clippy::too_many_arguments)]
+fn move_path_with_rename(
+    from: &Path,
+    to: &Path,
+    overwrite: bool,
+    allows_destroy: bool,
+    principal: &str,
+    grant: &Grant,
+    own_dirs: &OwnDirFilter,
+    cancel: &CancellationToken,
+    progress: &mut Progress,
+    exclusive_rename: impl FnOnce() -> Result<(), MoveNoReplaceError>,
+) -> Result<Metadata, ToolError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_error("fs.move"));
+    }
+    let from_meta =
+        fs::symlink_metadata(from).map_err(|error| map_io_error("move", from, error))?;
+    grant.check_create(to, create_kind_for(&from_meta), false)?;
+    if from.as_os_str() == to.as_os_str() {
+        return Ok(from_meta);
+    }
+    if from_meta.is_dir() && is_strict_ancestor(from, to) {
+        return Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            format!(
+                "Cannot move {} inside itself ({}).",
+                from.display(),
+                to.display()
+            ),
+        )
+        .with_hint("Choose a destination outside the source directory."));
+    }
+    ensure_parent_exists(to)?;
+
+    let mut to_was_empty_dir = false;
+    match fs::symlink_metadata(to) {
+        Ok(to_meta) => {
+            if !overwrite {
+                return Err(move_target_exists(to));
+            }
+            if to_meta.is_dir() && !allows_destroy {
+                return Err(deny_replace_directory(principal, to));
+            }
+            if from_meta.is_dir() != to_meta.is_dir() {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "Cannot overwrite {} with {} because one is a directory and the other is not.",
+                        to.display(),
+                        from.display()
+                    ),
+                )
+                .with_hint("Remove the destination first with fs.remove, or choose another path."));
+            }
+            if to_meta.is_dir() {
+                if dir_is_non_empty(to)? {
                     return Err(ErrorBody::new(
                         ErrorCode::Conflict,
-                        format!(
-                            "Cannot overwrite {} with {} because one is a directory and the other is not.",
-                            to.display(),
-                            from.display()
-                        ),
+                        format!("Destination directory {} is not empty.", to.display()),
                     )
-                    .with_hint("Remove the destination first with fs.remove, or choose another path."));
+                    .with_hint(
+                        "Remove the destination directory first with fs.remove if you intend to replace it.",
+                    ));
                 }
-                if to_meta.is_dir() {
-                    if dir_is_non_empty(&to)? {
-                        return Err(ErrorBody::new(
-                            ErrorCode::Conflict,
-                            format!("Destination directory {} is not empty.", to.display()),
-                        )
-                        .with_hint(
-                            "Remove the destination directory first with fs.remove if you intend to replace it.",
-                        ));
-                    }
-                    to_was_empty_dir = true;
-                }
+                to_was_empty_dir = true;
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(map_io_error("inspect", &to, error)),
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(map_io_error("inspect", to, error)),
+    }
 
-        let rename_result = match replace_file(&from, &to) {
+    // Without `overwrite` the look above only gives a clear early answer. The rename itself must
+    // refuse an entry that appears after it, so it never replaces.
+    let rename_result = if overwrite {
+        match replace_file(from, to) {
             Ok(()) => Ok(()),
             // Windows cannot rename a directory onto an existing empty directory without removing
             // the empty target first.
-            Err(OsError::Io { ref source, .. } | OsError::PermissionDenied { source: Some(ref source), .. })
-                if to_was_empty_dir
-                    && matches!(
-                        source.kind(),
-                        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
-                    ) =>
+            Err(
+                OsError::Io { ref source, .. }
+                | OsError::PermissionDenied {
+                    source: Some(ref source),
+                    ..
+                },
+            ) if to_was_empty_dir
+                && matches!(
+                    source.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ) =>
             {
-                fs::remove_dir(&to)
-                    .map_err(|error| map_io_error("replace empty directory", &to, error))?;
-                replace_file(&from, &to)
+                fs::remove_dir(to)
+                    .map_err(|error| map_io_error("replace empty directory", to, error))?;
+                replace_file(from, to)
             }
             Err(other) => Err(other),
-        };
-
-        match rename_result {
-            Ok(()) => {}
-            Err(OsError::Io { source, .. }) if source.kind() == io::ErrorKind::CrossesDevices => {
-                let root_dev = platform::device_id(&from, &from_meta);
-                let same_dev = |p: &Path, m: &Metadata| platform::same_device(&root_dev, p, m);
-                move_across_devices(
-                    &from,
-                    &to,
-                    &from_meta,
-                    overwrite,
-                    allows_destroy,
-                    &principal,
-                    &grant,
-                    &own_dirs,
-                    &same_dev,
-                    &cancel,
-                    &mut progress,
-                )?;
-            }
-            Err(error) => return Err(map_os_error("move", &from, error)),
         }
+    } else {
+        match exclusive_rename() {
+            Ok(()) => Ok(()),
+            Err(MoveNoReplaceError::AlreadyExists) => return Err(move_target_exists(to)),
+            Err(MoveNoReplaceError::Changed) => {
+                return Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "{} changed during the move, so both versions were kept: the earlier one is now at {}.",
+                        from.display(),
+                        to.display()
+                    ),
+                )
+                .with_hint("Keep the version you want and remove the other one."));
+            }
+            Err(MoveNoReplaceError::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {
+                Err(OsError::Io {
+                    context: format!("cannot rename {} to {}", from.display(), to.display()),
+                    source: error,
+                })
+            }
+            Err(MoveNoReplaceError::Io(error)) => return Err(map_io_error("move", from, error)),
+            Err(MoveNoReplaceError::Unsupported) => {
+                return Err(ErrorBody::new(
+                    ErrorCode::Unsupported,
+                    "This filesystem cannot safely move the file without replacing an existing target.",
+                ).with_hint("Copy to a new location and verify the copy before removing the source."));
+            }
+        }
+    };
 
-        Ok(MoveResult {
-            from: path_to_string(&from),
-            to: path_to_string(&to),
-        })
-    })
-    .await
+    match rename_result {
+        Ok(()) => {}
+        Err(OsError::Io { source, .. }) if source.kind() == io::ErrorKind::CrossesDevices => {
+            let root_dev = platform::device_id(from, &from_meta);
+            let same_dev = |p: &Path, m: &Metadata| platform::same_device(&root_dev, p, m);
+            move_across_devices(
+                from,
+                to,
+                &from_meta,
+                overwrite,
+                allows_destroy,
+                principal,
+                grant,
+                own_dirs,
+                &same_dev,
+                cancel,
+                progress,
+            )?;
+        }
+        Err(error) => return Err(map_os_error("move", from, error)),
+    }
+    Ok(from_meta)
+}
+
+fn move_target_exists(to: &Path) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Exists,
+        format!("{} already exists.", to.display()),
+    )
+    .with_hint("Pass overwrite: true to replace it.")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -844,6 +982,10 @@ struct RemoveResult {
     sample: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skipped: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    favorites_removed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 async fn remove_entry(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolError> {
@@ -851,8 +993,11 @@ async fn remove_entry(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolE
     check_not_protected_tree(ctx.grant(), &path)?;
     let recursive = args.recursive;
     let dry_run = args.dry_run;
+    let raw_path = args.path.clone();
+    let paths = ctx.paths().clone();
+    let node_name = ctx.node_name().to_owned();
 
-    run_blocking(ctx, "fs.remove", move |cancel, mut progress| {
+    let (result, favs_changed) = run_blocking(ctx, "fs.remove", move |cancel, mut progress| {
         if cancel.is_cancelled() {
             return Err(cancelled_error("fs.remove"));
         }
@@ -861,7 +1006,7 @@ async fn remove_entry(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolE
             fs::symlink_metadata(&path).map_err(|error| map_io_error("remove", &path, error))?;
         let root_dev = platform::device_id(&path, &meta);
         let same_dev = |p: &Path, m: &Metadata| platform::same_device(&root_dev, p, m);
-        execute_remove(
+        let mut res = execute_remove(
             &path,
             &meta,
             recursive,
@@ -869,9 +1014,53 @@ async fn remove_entry(ctx: &Ctx, args: RemoveArgs) -> Result<RemoveResult, ToolE
             &same_dev,
             &cancel,
             &mut progress,
-        )
+        )?;
+        let mut favs_changed = false;
+        if !dry_run {
+            match crate::fav::apply_path_change_with_aliases_blocking(
+                &paths,
+                &node_name,
+                crate::fav::PathChange::Removed {
+                    path: res.path.clone(),
+                    is_dir: meta.is_dir(),
+                },
+                Some(crate::fav::PathChange::Removed {
+                    path: raw_path,
+                    is_dir: meta.is_dir(),
+                }),
+            ) {
+                Ok(report) => {
+                    res.favorites_removed = report.removed;
+                    favs_changed = report.removed > 0;
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "The delete succeeded, but favourites could not be updated: {}",
+                        err.message
+                    );
+                    let _ = io::Write::write_all(
+                        &mut io::stderr(),
+                        format!("fs.remove: {msg}\n").as_bytes(),
+                    );
+                    res.note = Some(msg);
+                }
+            }
+        }
+        Ok((res, favs_changed))
     })
-    .await
+    .await?;
+
+    if favs_changed {
+        let _ = crate::fav::push_favorites_to_fleet(
+            ctx.node(),
+            ctx.door(),
+            ctx.device().map(str::to_owned),
+            ctx.credential_expires(),
+        )
+        .await;
+    }
+
+    Ok(result)
 }
 
 fn execute_remove(
@@ -932,6 +1121,8 @@ fn execute_remove(
         dry_run,
         sample: totals.sample,
         skipped: totals.skipped,
+        favorites_removed: 0,
+        note: None,
     })
 }
 
@@ -1412,5 +1603,136 @@ mod tests {
         assert_eq!(d4["copy_completed"], json!(true));
         assert_eq!(d4["files_copied"], json!(1));
         assert_eq!(fs::read_to_string(&dst4).unwrap(), "payload");
+    }
+
+    #[test]
+    fn move_without_overwrite_keeps_a_target_that_appears_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let grant = Grant::owner(&legion_core::Paths::under(dir.path()));
+        let own_dirs = OwnDirFilter::allow_all_for_test();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut progress = Progress::for_test(tx);
+        let cancel = CancellationToken::new();
+        let archive = dir.path().join("Archive");
+        fs::create_dir(&archive).unwrap();
+
+        // Another program saves a file at the destination after fs.move found the name free and
+        // before it renames: the move is refused and both files keep their content.
+        let from = dir.path().join("report.txt");
+        let to = archive.join("report.txt");
+        fs::write(&from, "mine").unwrap();
+        let err = move_path_with_rename(
+            &from,
+            &to,
+            false,
+            true,
+            "owner",
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || {
+                fs::write(&to, "theirs").unwrap();
+                move_no_replace(&from, &to)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Exists, "{err}");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(&from).unwrap(), "mine");
+
+        // The same for a folder meeting a new folder of the same name.
+        let folder = dir.path().join("Holiday");
+        let folder_to = archive.join("Holiday");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("beach.jpg"), "beach").unwrap();
+        let result = move_path_with_rename(
+            &folder,
+            &folder_to,
+            false,
+            true,
+            "owner",
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || {
+                fs::create_dir(&folder_to).unwrap();
+                fs::write(folder_to.join("theirs.txt"), "theirs").unwrap();
+                move_no_replace(&folder, &folder_to)
+            },
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Exists, "{err}");
+        assert_eq!(
+            fs::read_to_string(folder_to.join("theirs.txt")).unwrap(),
+            "theirs"
+        );
+        assert!(fs::symlink_metadata(folder_to.join("beach.jpg")).is_err());
+        assert_eq!(
+            fs::read_to_string(folder.join("beach.jpg")).unwrap(),
+            "beach"
+        );
+
+        // An empty folder made at the destination in that moment is not replaced either.
+        let empty_to = archive.join("Empty");
+        let result = move_path_with_rename(
+            &folder,
+            &empty_to,
+            false,
+            true,
+            "owner",
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || {
+                fs::create_dir(&empty_to).unwrap();
+                move_no_replace(&folder, &empty_to)
+            },
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Exists, "{err}");
+        assert!(fs::read_dir(&empty_to).unwrap().next().is_none());
+        assert_eq!(
+            fs::read_to_string(folder.join("beach.jpg")).unwrap(),
+            "beach"
+        );
+
+        // Without an exclusive rename or hard links, a plain rename could clobber a late writer.
+        let free = archive.join("report-2.txt");
+        let err = move_path_with_rename(
+            &from,
+            &free,
+            false,
+            true,
+            "owner",
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || Err(MoveNoReplaceError::Unsupported),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unsupported);
+        assert_eq!(fs::read_to_string(&from).unwrap(), "mine");
+        assert!(!free.try_exists().unwrap());
+
+        // With the name still free when the rename happens, the move goes ahead.
+        move_path_with_rename(
+            &from,
+            &free,
+            false,
+            true,
+            "owner",
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || move_no_replace(&from, &free),
+        )
+        .unwrap();
+        assert!(fs::symlink_metadata(&from).is_err());
+        assert_eq!(fs::read_to_string(&free).unwrap(), "mine");
     }
 }

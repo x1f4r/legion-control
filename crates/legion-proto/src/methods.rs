@@ -64,11 +64,14 @@ pub struct HelloResult {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolsParams {}
 
-/// `tools` result.
+/// Owned `tools` result.
+pub type ToolsResult = ToolList<ToolSpec>;
+
+/// The same result can be written directly from borrowed specs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolsResult {
+pub struct ToolList<T> {
     /// Every tool the node offers, sorted by name.
-    pub tools: Vec<ToolSpec>,
+    pub tools: Vec<T>,
 }
 
 /// `call` params: which tool, with what, as whom and where.

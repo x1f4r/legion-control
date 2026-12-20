@@ -181,6 +181,13 @@ export function IconSprite() {
         <path d="M7.1 20.3 4.5 17.7l2.6-2.6" />
         <path d="M10.9 10.7 12.3 9.5v5" stroke-width="1.9" />
       </symbol>
+      <symbol id="i-check" viewBox="0 0 24 24">
+        <path d="M5 11.6l4.4 4.4L19 6.6" />
+      </symbol>
+      <symbol id="i-link" viewBox="0 0 24 24">
+        <path d="M10.3 13.7a3.6 3.6 0 0 0 5.1 0l3.3-3.3a3.6 3.6 0 0 0-5.1-5.1l-1.2 1.2" />
+        <path d="M13.7 10.3a3.6 3.6 0 0 0-5.1 0l-3.3 3.3a3.6 3.6 0 0 0 5.1 5.1l1.2-1.2" />
+      </symbol>
     </svg>
   `;
 }

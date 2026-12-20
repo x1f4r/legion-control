@@ -10,40 +10,44 @@
 //! left out when it has none, never sent as `null`, so a caller tests for presence and never for
 //! both.
 
-mod disks;
+pub(crate) mod disks;
 mod probe;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use legion_core::proto::{Effect, ErrorBody, ErrorCode};
-use legion_core::{Ctx, NoArgs, Registry, ToolError, audit};
+use legion_core::{Ctx, Registry, ToolError, audit};
 use legion_os::OsError;
-use legion_os::hardware::{self, Battery, Gpu};
+use legion_os::hardware::{self, Battery, Gpu, ProbeConfig, ProbeParts, Sensors, Unreported};
 use legion_os::procid::{self, ProcessId, SignalOutcome};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sysinfo::{
-    CpuRefreshKind, Disks, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate,
-    RefreshKind, System, ThreadKind, UpdateKind, Users,
+    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
+    System, ThreadKind, UpdateKind, Users,
 };
 
 pub use disks::Disk;
-pub use legion_os::hardware::{Battery as SysBattery, BatteryState, Gpu as SysGpu};
+pub use legion_os::hardware::{
+    Battery as SysBattery, BatteryState, FanSensor, Gpu as SysGpu, SensorKind,
+    Sensors as SysSensors, TemperatureSensor, Unreported as SysUnreported, UnreportedPart,
+    UnreportedReason,
+};
 
 /// Adds the `sys` tools.
 pub fn register(registry: &mut Registry) {
     registry.add_fn(
         "sys.info",
         Effect::Read,
-        "Describe this machine: host name, operating system, uptime and boot id, CPU model, core count, usage and temperature, memory and swap, disks, graphics cards, and battery. Sizes are bytes.",
+        "Describe this machine: host name, operating system, uptime and boot id, CPU model, core count, usage and temperature, memory and swap, disks, graphics cards, sensors (fans and other temperatures), battery, and any unreported readings with reasons. Pass `parts` to ask for only specific sections (`os`, `cpu`, `memory`, `disks`, `gpus`, `sensors`, `battery`) and skip probing the rest. Sizes are bytes.",
         info,
     );
     registry.add_fn(
         "sys.procs",
         Effect::Read,
-        "List the processes running on this machine, busiest first, with their id, parent, name, command line, user, CPU usage (percent of one core), memory and graphics memory in bytes, start time, and whether the process is legion itself or an ancestor. `group` combines processes with the same name and user into one row. `filter` keeps those whose name or command line contains it. Command lines are shown with secret-looking values (passwords, tokens, credentials in URLs) replaced by [redacted].",
+        "List the processes running on this machine, busiest first, with their id, parent, name, command line, user, CPU usage (percent of one core), memory and graphics memory in bytes, start time, whether the process is legion itself or an ancestor, and why it is `protected` (`self`, `system`, or `other_user`) when `sys.kill` would refuse it. `group` combines processes with the same name and user into one row. `filter` keeps those whose name or command line contains it. Command lines are shown with secret-looking values (passwords, tokens, credentials in URLs) replaced by [redacted].",
         procs,
     );
     registry.add_fn(
@@ -74,6 +78,36 @@ const TARGETS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Maximum number of targets accepted by `sys.kill` `targets` and members listed per grouped row.
 const MAX_TARGETS: usize = 64;
 
+/// One section `sys.info` can return when `parts` is specified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum InfoPart {
+    /// Operating system and host name.
+    Os,
+    /// Processor model, cores, usage, load average, and temperature.
+    Cpu,
+    /// Memory and swap figures.
+    Memory,
+    /// Mounted file systems.
+    Disks,
+    /// Graphics cards.
+    Gpus,
+    /// Non-CPU/non-GPU temperatures and system fans.
+    Sensors,
+    /// System battery state.
+    Battery,
+}
+
+/// Arguments of `sys.info`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InfoArgs {
+    /// Sections to include (`os`, `cpu`, `memory`, `disks`, `gpus`, `sensors`, `battery`). When
+    /// omitted, every section is returned.
+    #[serde(default)]
+    pub parts: Option<Vec<InfoPart>>,
+}
+
 /// What `sys.info` returns.
 #[derive(Debug, Serialize)]
 pub struct Info {
@@ -83,23 +117,34 @@ pub struct Info {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
     /// The operating system.
-    pub os: Os,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<Os>,
     /// Seconds since the machine booted.
     pub uptime_s: u64,
     /// An identifier that changes on every boot, so a reboot can be told apart from a dropped link.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boot_id: Option<String>,
     /// The processor.
-    pub cpu: Cpu,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<Cpu>,
     /// Memory and swap, in bytes.
-    pub memory: Memory,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Memory>,
     /// Mounted file systems that hold data, each once.
-    pub disks: Vec<Disk>,
-    /// Graphics cards reported by `nvidia-smi` or Linux `/sys/class/drm`.
-    pub gpus: Vec<Gpu>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disks: Option<Vec<Disk>>,
+    /// Graphics cards reported by `nvidia-smi`, Linux `/sys/class/drm`, or macOS `ioreg`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<Vec<Gpu>>,
+    /// Non-CPU, non-GPU temperatures and system fans, omitted when both lists are empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensors: Option<Sensors>,
     /// System battery state, absent on machines without a battery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery: Option<Battery>,
+    /// Requested hardware readings that this machine could not report, with reasons.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreported: Vec<Unreported>,
 }
 
 /// The operating system part of [`Info`].
@@ -152,85 +197,200 @@ pub struct Memory {
     pub swap_used: u64,
 }
 
-async fn info(ctx: &Ctx, _args: NoArgs) -> Result<Info, ToolError> {
-    // Hardware probes (CPU temp, NVIDIA GPUs, DRM GPUs, battery) each have a 1s limit and run
-    // concurrently side by side while the CPU usage interval elapses.
-    let hw = tokio::spawn(hardware::probe_all(hardware::ProbeConfig::default()));
-    let mut system = blocking(|| {
-        let mut system = System::new_with_specifics(
-            RefreshKind::nothing()
-                .with_cpu(CpuRefreshKind::nothing().with_usage())
-                .with_memory(MemoryRefreshKind::everything()),
-        )
-        .map_err(|error| failed("read the processor and memory figures", &error))?;
-        system.refresh_cpu_usage();
-        Ok(system)
-    })
-    .await?;
-    tokio::time::sleep(CPU_SAMPLE_INTERVAL).await;
+async fn info(ctx: &Ctx, args: InfoArgs) -> Result<Info, ToolError> {
+    collect_info(ctx, args, ProbeConfig::default()).await
+}
+
+/// Collects `sys.info` sections using `probe_config` so tests can inject fixture roots and fake
+/// commands without touching the host.
+pub async fn collect_info(
+    ctx: &Ctx,
+    args: InfoArgs,
+    probe_config: ProbeConfig,
+) -> Result<Info, ToolError> {
+    collect_info_with_sample_interval(ctx, args, probe_config, CPU_SAMPLE_INTERVAL).await
+}
+
+async fn collect_info_with_sample_interval(
+    ctx: &Ctx,
+    args: InfoArgs,
+    probe_config: ProbeConfig,
+    cpu_sample_interval: Duration,
+) -> Result<Info, ToolError> {
+    let selected: Option<HashSet<InfoPart>> = args.parts.map(|list| list.into_iter().collect());
+    let want = |part: InfoPart| selected.as_ref().is_none_or(|set| set.contains(&part));
+
+    let want_os = want(InfoPart::Os);
+    let want_cpu = want(InfoPart::Cpu);
+    let want_memory = want(InfoPart::Memory);
+    let want_disks = want(InfoPart::Disks);
+    let want_gpus = want(InfoPart::Gpus);
+    let want_sensors = want(InfoPart::Sensors);
+    let want_battery = want(InfoPart::Battery);
+
+    let probe_parts = ProbeParts {
+        cpu: want_cpu,
+        gpus: want_gpus,
+        sensors: want_sensors,
+        battery: want_battery,
+    };
+    let need_hw = probe_parts.cpu || probe_parts.gpus || probe_parts.sensors || probe_parts.battery;
+
+    // Only spawn the probes that were asked for; unselected probes cost nothing.
+    let hw = need_hw.then(|| tokio::spawn(hardware::probe_selected(probe_config, probe_parts)));
+    let disk_task =
+        want_disks.then(|| tokio::spawn(disks::probe_disks_bounded(disks::DISK_PROBE_TIMEOUT)));
+
+    let system = if want_cpu || want_memory {
+        let mut kind = RefreshKind::nothing();
+        if want_cpu {
+            kind = kind.with_cpu(CpuRefreshKind::nothing().with_usage());
+        }
+        if want_memory {
+            kind = kind.with_memory(MemoryRefreshKind::everything());
+        }
+        let sys = blocking(move || {
+            let mut system = System::new_with_specifics(kind)
+                .map_err(|error| failed("read the processor and memory figures", &error))?;
+            if want_cpu {
+                system.refresh_cpu_usage();
+            }
+            Ok(system)
+        })
+        .await?;
+        if want_cpu {
+            tokio::time::sleep(cpu_sample_interval).await;
+        }
+        Some(sys)
+    } else {
+        None
+    };
+
     let windows = ctx.os() == "windows";
-    let (mut cpu, memory, disks, os, hostname, uptime_s, boot_id) = blocking(move || {
-        system.refresh_cpu_usage();
-        let model = system
-            .cpus()
-            .first()
-            .map(|cpu| cpu.brand().trim().to_owned())
-            .unwrap_or_default();
-        let load = if windows {
-            None
+    let (mut cpu, memory, os_parts, hostname, uptime_s, boot_id) = blocking(move || {
+        let mut system = system;
+        let cpu = if want_cpu {
+            let sys = system.as_mut().ok_or_else(|| {
+                ErrorBody::new(ErrorCode::Internal, "CPU state was not initialised.")
+            })?;
+            sys.refresh_cpu_usage();
+            let model = sys
+                .cpus()
+                .first()
+                .map(|cpu| cpu.brand().trim().to_owned())
+                .unwrap_or_default();
+            let load = if windows {
+                None
+            } else {
+                System::load_average()
+                    .ok()
+                    .map(|load| [round2(load.one), round2(load.five), round2(load.fifteen)])
+            };
+            Some(Cpu {
+                model,
+                cores: sys.cpus().len(),
+                usage_pct: round1(f64::from(sys.global_cpu_usage())),
+                load,
+                temperature_c: None,
+            })
         } else {
-            System::load_average()
-                .ok()
-                .map(|load| [round2(load.one), round2(load.five), round2(load.fifteen)])
+            None
         };
-        let cpu = Cpu {
-            model,
-            cores: system.cpus().len(),
-            usage_pct: round1(f64::from(system.global_cpu_usage())),
-            load,
-            temperature_c: None,
+        let memory = if want_memory {
+            let sys = system.as_ref().ok_or_else(|| {
+                ErrorBody::new(ErrorCode::Internal, "Memory state was not initialised.")
+            })?;
+            Some(Memory {
+                total: sys.total_memory(),
+                used: sys.used_memory(),
+                available: sys.available_memory(),
+                swap_total: sys.total_swap(),
+                swap_used: sys.used_swap(),
+            })
+        } else {
+            None
         };
-        let memory = Memory {
-            total: system.total_memory(),
-            used: system.used_memory(),
-            available: system.available_memory(),
-            swap_total: system.total_swap(),
-            swap_used: system.used_swap(),
+        let (os_parts, hostname) = if want_os {
+            (
+                Some((
+                    System::name().ok(),
+                    System::os_version().ok(),
+                    System::kernel_version().ok(),
+                )),
+                System::host_name().ok(),
+            )
+        } else {
+            (None, None)
         };
-        let disks = Disks::new_with_refreshed_list()
-            .map(|list| disks::summarise(list.iter().map(disks::Mounted::from)))
-            .unwrap_or_default();
-        let os = (
-            System::name().ok(),
-            System::os_version().ok(),
-            System::kernel_version().ok(),
-        );
-        let hostname = System::host_name().ok();
         let uptime_s = System::uptime().unwrap_or_default();
         let boot_id = procid::boot_id().ok();
-        Ok((cpu, memory, disks, os, hostname, uptime_s, boot_id))
+        Ok((cpu, memory, os_parts, hostname, uptime_s, boot_id))
     })
     .await?;
-    let hw = hw.await.unwrap_or_default();
-    cpu.temperature_c = hw.cpu_temperature_c;
-    let (name, version, kernel) = os;
+
+    let disk_probe = match disk_task {
+        Some(handle) => Some(handle.await.unwrap_or_default()),
+        None => None,
+    };
+
+    let hw = match hw {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => hardware::HardwareSnapshot::default(),
+    };
+
+    let mut unreported = hw.unreported;
+    let disks = match disk_probe {
+        Some(probe) => {
+            if probe.timed_out {
+                let item = Unreported {
+                    part: UnreportedPart::Disks,
+                    reason: UnreportedReason::TimedOut,
+                };
+                if !unreported.contains(&item) {
+                    unreported.push(item);
+                }
+            } else if probe.busy {
+                let item = Unreported {
+                    part: UnreportedPart::Disks,
+                    reason: UnreportedReason::Busy,
+                };
+                if !unreported.contains(&item) {
+                    unreported.push(item);
+                }
+            }
+            Some(probe.disks)
+        }
+        None => None,
+    };
+
+    if let Some(ref mut cpu) = cpu {
+        cpu.temperature_c = hw.cpu_temperature_c;
+    }
+
+    let os = os_parts.map(|(name, version, kernel)| Os {
+        family: ctx.os(),
+        name,
+        version,
+        kernel,
+        arch: ctx.arch(),
+    });
+    let gpus = want_gpus.then_some(hw.gpus);
+    let sensors = (want_sensors && !hw.sensors.is_empty()).then_some(hw.sensors);
+    let battery = want_battery.then_some(hw.battery).flatten();
+
     Ok(Info {
         node: ctx.node_name().to_owned(),
         hostname,
-        os: Os {
-            family: ctx.os(),
-            name,
-            version,
-            kernel,
-            arch: ctx.arch(),
-        },
+        os,
         uptime_s,
         boot_id,
         cpu,
         memory,
         disks,
-        gpus: hw.gpus,
-        battery: hw.battery,
+        gpus,
+        sensors,
+        battery,
+        unreported,
     })
 }
 
@@ -286,6 +446,20 @@ pub enum ProcRow {
     Group(ProcGroup),
 }
 
+/// Why `sys.kill` will refuse to stop a process on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectedReason {
+    /// The node's own process or an ancestor.
+    #[serde(rename = "self")]
+    SelfProc,
+    /// A process required by the operating system (PID 0, PID 1 on Unix, PID 4 or core session
+    /// processes on Windows).
+    System,
+    /// A process belonging to another account while Legion is not root or elevated.
+    OtherUser,
+}
+
 /// One process in [`Procs`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Proc {
@@ -317,6 +491,10 @@ pub struct Proc {
     /// Present and `true` on the node's own process and its ancestors.
     #[serde(rename = "self", skip_serializing_if = "is_false")]
     pub is_self: bool,
+    /// Why this process is protected (`self`, `system`, or `other_user`); absent when Legion could
+    /// stop it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected: Option<ProtectedReason>,
 }
 
 /// One `{pid, start_time}` member inside a [`ProcGroup`].
@@ -352,6 +530,10 @@ pub struct ProcGroup {
     /// Present and `true` when any member is the node's own process or an ancestor.
     #[serde(rename = "self", skip_serializing_if = "is_false")]
     pub is_self: bool,
+    /// Present only when every member is protected, with the highest-priority reason (`self`,
+    /// `system`, then `other_user`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected: Option<ProtectedReason>,
     /// Up to 64 `{pid, start_time}` pairs, busiest first.
     pub members: Vec<ProcMember>,
     /// How many members were omitted past the 64-member cap.
@@ -379,7 +561,8 @@ async fn procs(_ctx: &Ctx, args: ProcsArgs) -> Result<Procs, ToolError> {
         )
         .with_hint("Narrow the list with `filter` instead of asking for more."));
     }
-    let gpu_mem_task = tokio::spawn(hardware::probe_gpu_process_memory(
+    let gpu_mem_task = tokio::spawn(hardware::probe_gpu_process_memory_for_os(
+        std::path::PathBuf::from("/sys"),
         hardware::default_nvidia_pmon_procs_command(),
         hardware::DEFAULT_PROBE_TIMEOUT,
     ));
@@ -402,6 +585,12 @@ async fn procs(_ctx: &Ctx, args: ProcsArgs) -> Result<Procs, ToolError> {
     let mut list = blocking(move || {
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
         let self_pids = procid::self_and_ancestors();
+        let self_uid = legion_os::user::effective_uid()
+            .map(|u| u.to_string())
+            .or_else(legion_os::user::current_windows_sid);
+        let self_user = legion_os::user::current_username().ok();
+        let is_privileged = legion_os::user::is_privileged();
+        let os = std::env::consts::OS;
         let users = Users::new_with_refreshed_list().ok();
         let names: HashMap<String, String> = users
             .iter()
@@ -421,19 +610,42 @@ async fn procs(_ctx: &Ctx, args: ProcsArgs) -> Result<Procs, ToolError> {
                     .collect();
                 let cmd = audit::redact_command(&words).join(" ");
                 let pid = process.pid().as_u32();
+                let name = process.name().to_string_lossy().into_owned();
+                let uid_str = process.user_id().map(|uid| uid.to_string());
+                let user = uid_str.as_deref().and_then(|uid| names.get(uid).cloned());
+                let is_self = self_pids.contains(&pid);
+                let protected = classify_protected(
+                    pid,
+                    &name,
+                    is_self,
+                    uid_str.as_deref(),
+                    user.as_deref(),
+                    self_uid.as_deref(),
+                    self_user.as_deref(),
+                    is_privileged,
+                    os,
+                );
+                let protected = if protected.is_none() && !is_privileged && os == "windows" {
+                    apply_terminate_access(
+                        protected,
+                        is_privileged,
+                        legion_os::user::can_open_for_terminate(pid),
+                    )
+                } else {
+                    protected
+                };
                 Proc {
                     pid,
                     ppid: process.parent().map(Pid::as_u32),
-                    name: process.name().to_string_lossy().into_owned(),
+                    name,
                     cmd,
-                    user: process
-                        .user_id()
-                        .and_then(|uid| names.get(&uid.to_string()).cloned()),
+                    user,
                     cpu_pct: round1(f64::from(process.cpu_usage())),
                     memory: process.memory(),
                     gpu_memory: gpu_mem.get(&pid).copied(),
                     start_time: rfc3339(process.start_time()),
-                    is_self: self_pids.contains(&pid),
+                    is_self,
+                    protected,
                 }
             })
             .filter(|proc| filter.as_deref().is_none_or(|filter| matches(proc, filter)))
@@ -523,6 +735,7 @@ fn group_procs(procs: Vec<Proc>, sort: SortBy) -> Vec<ProcGroup> {
                 }
             }
             let is_self = items.iter().any(|p| p.is_self);
+            let protected = group_protected(&items);
             let cmd = items
                 .first()
                 .map(|p| p.cmd.as_str())
@@ -546,6 +759,7 @@ fn group_procs(procs: Vec<Proc>, sort: SortBy) -> Vec<ProcGroup> {
                 gpu_memory: gpu_sum,
                 cmd,
                 is_self,
+                protected,
                 members,
                 more,
             }
@@ -574,6 +788,87 @@ fn group_procs(procs: Vec<Proc>, sort: SortBy) -> Vec<ProcGroup> {
         busier.then(a.name.cmp(&b.name)).then(a.user.cmp(&b.user))
     });
     groups
+}
+
+/// Classifies whether a process is protected from `sys.kill`, as display advice.
+#[allow(clippy::too_many_arguments)]
+fn classify_protected(
+    pid: u32,
+    name: &str,
+    is_self: bool,
+    proc_uid: Option<&str>,
+    proc_user: Option<&str>,
+    self_uid: Option<&str>,
+    self_user: Option<&str>,
+    is_privileged: bool,
+    os: &str,
+) -> Option<ProtectedReason> {
+    if is_self {
+        return Some(ProtectedReason::SelfProc);
+    }
+    if is_system_protected_proc(pid, name, os) {
+        return Some(ProtectedReason::System);
+    }
+    if !is_privileged {
+        if let (Some(p_uid), Some(s_uid)) = (proc_uid, self_uid) {
+            let same = if os == "windows" {
+                p_uid.eq_ignore_ascii_case(s_uid)
+            } else {
+                p_uid == s_uid
+            };
+            if !same {
+                return Some(ProtectedReason::OtherUser);
+            }
+        } else if let (Some(p_user), Some(s_user)) = (proc_user, self_user) {
+            let same = if os == "windows" {
+                p_user.eq_ignore_ascii_case(s_user)
+            } else {
+                p_user == s_user
+            };
+            if !same {
+                return Some(ProtectedReason::OtherUser);
+            }
+        } else if proc_uid.is_none() && proc_user.is_none() {
+            // When the node is not root/elevated and cannot read the process's owner (such as
+            // SYSTEM, service, or high-integrity processes on unelevated Windows), `sys.kill`
+            // refuses it too. Never claim a process is stoppable when the owner cannot be read.
+            return Some(ProtectedReason::OtherUser);
+        }
+    }
+    None
+}
+
+fn apply_terminate_access(
+    existing: Option<ProtectedReason>,
+    is_privileged: bool,
+    can_terminate: bool,
+) -> Option<ProtectedReason> {
+    if existing.is_some() || is_privileged || can_terminate {
+        return existing;
+    }
+    // On an unelevated Windows node, a same-user elevated (high-integrity) process has a matching
+    // SID but refuses `OpenProcess(PROCESS_TERMINATE)`. Report `other_user` so the UI never offers
+    // Stop where `sys.kill` will deny it.
+    Some(ProtectedReason::OtherUser)
+}
+
+fn is_system_protected_proc(pid: u32, name: &str, os: &str) -> bool {
+    match pid {
+        0 => true,
+        1 if os != "windows" => true,
+        4 if os == "windows" => true,
+        _ if os == "windows" => procid::is_windows_core_session_image(name),
+        _ => false,
+    }
+}
+
+/// On a grouped row, `protected` is present only when every member is protected, taking the first
+/// reason in `self`, `system`, `other_user` order.
+fn group_protected(items: &[Proc]) -> Option<ProtectedReason> {
+    if items.is_empty() || items.iter().any(|p| p.protected.is_none()) {
+        return None;
+    }
+    items.iter().filter_map(|p| p.protected).min()
 }
 
 /// The first `max` characters of `text`, with an ellipsis when something was cut.
@@ -1339,6 +1634,7 @@ mod tests {
             gpu_memory: None,
             start_time: rfc3339(0),
             is_self: false,
+            protected: None,
         }
     }
 
@@ -1380,6 +1676,7 @@ mod tests {
                 gpu_memory: None,
                 start_time: rfc3339(1_700_000_000 + u64::from(i)),
                 is_self: false,
+                protected: None,
             });
         }
         // Separate user "other" with same name stays a distinct row.
@@ -1394,6 +1691,7 @@ mod tests {
             gpu_memory: None,
             start_time: rfc3339(1_700_000_500),
             is_self: false,
+            protected: None,
         });
         // GPU-heavy python process.
         list.push(Proc {
@@ -1407,6 +1705,7 @@ mod tests {
             gpu_memory: Some(9_000_000_000),
             start_time: rfc3339(1_700_000_600),
             is_self: false,
+            protected: None,
         });
 
         let by_cpu = group_procs(list.clone(), SortBy::Cpu);
@@ -1580,5 +1879,367 @@ mod tests {
             Some(1_700_000_000)
         );
         assert_eq!(parse_rfc3339("yesterday"), None);
+    }
+
+    #[test]
+    fn procs_protected_covers_self_system_other_user_root_and_groups() {
+        // Self takes priority over everything.
+        assert_eq!(
+            classify_protected(
+                42,
+                "legion",
+                true,
+                Some("1000"),
+                Some("me"),
+                Some("1000"),
+                Some("me"),
+                false,
+                "linux"
+            ),
+            Some(ProtectedReason::SelfProc)
+        );
+        // PID 1 on Unix and PID 4 / core session on Windows are system.
+        assert_eq!(
+            classify_protected(
+                1,
+                "systemd",
+                false,
+                Some("0"),
+                Some("root"),
+                Some("0"),
+                Some("root"),
+                true,
+                "linux"
+            ),
+            Some(ProtectedReason::System)
+        );
+        assert_eq!(
+            classify_protected(
+                4,
+                "System",
+                false,
+                None,
+                Some("SYSTEM"),
+                None,
+                Some("me"),
+                true,
+                "windows"
+            ),
+            Some(ProtectedReason::System)
+        );
+        assert_eq!(
+            classify_protected(
+                320,
+                "lsass.exe",
+                false,
+                None,
+                Some("SYSTEM"),
+                None,
+                Some("me"),
+                true,
+                "windows"
+            ),
+            Some(ProtectedReason::System)
+        );
+        // Another user's process as a normal account is other_user; as root/elevated it is not.
+        assert_eq!(
+            classify_protected(
+                200,
+                "sshd",
+                false,
+                Some("0"),
+                Some("root"),
+                Some("1000"),
+                Some("me"),
+                false,
+                "linux"
+            ),
+            Some(ProtectedReason::OtherUser)
+        );
+        assert_eq!(
+            classify_protected(
+                200,
+                "sshd",
+                false,
+                Some("1000"),
+                Some("me"),
+                Some("0"),
+                Some("root"),
+                true,
+                "linux"
+            ),
+            None
+        );
+        // Same user is not protected.
+        assert_eq!(
+            classify_protected(
+                201,
+                "rustc",
+                false,
+                Some("1000"),
+                Some("me"),
+                Some("1000"),
+                Some("me"),
+                false,
+                "linux"
+            ),
+            None
+        );
+        // Windows case-insensitive username match when unprivileged.
+        assert_eq!(
+            classify_protected(
+                202,
+                "notepad.exe",
+                false,
+                None,
+                Some("ME"),
+                None,
+                Some("me"),
+                false,
+                "windows"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_protected(
+                203,
+                "svc.exe",
+                false,
+                None,
+                Some("other"),
+                None,
+                Some("me"),
+                false,
+                "windows"
+            ),
+            Some(ProtectedReason::OtherUser)
+        );
+
+        // Windows SID comparison when unprivileged (preferred over user names).
+        assert_eq!(
+            classify_protected(
+                204,
+                "svchost.exe",
+                false,
+                Some("S-1-5-18"),
+                None,
+                Some("S-1-5-21-1000-2000-3000-1001"),
+                Some("me"),
+                false,
+                "windows"
+            ),
+            Some(ProtectedReason::OtherUser)
+        );
+        assert_eq!(
+            classify_protected(
+                205,
+                "editor.exe",
+                false,
+                Some("S-1-5-21-1000-2000-3000-1001"),
+                Some("me"),
+                Some("s-1-5-21-1000-2000-3000-1001"),
+                Some("me"),
+                false,
+                "windows"
+            ),
+            None
+        );
+        // Unelevated Windows where SYSTEM / service / high-integrity owner cannot be read at all
+        // must report other_user so the screen never offers Stop where sys.kill refuses.
+        assert_eq!(
+            classify_protected(
+                206,
+                "spoolsv.exe",
+                false,
+                None,
+                None,
+                Some("S-1-5-21-1000-2000-3000-1001"),
+                Some("me"),
+                false,
+                "windows"
+            ),
+            Some(ProtectedReason::OtherUser)
+        );
+        // Elevated Windows administrator can stop non-system processes even without owner info.
+        assert_eq!(
+            classify_protected(
+                207,
+                "spoolsv.exe",
+                false,
+                None,
+                None,
+                Some("S-1-5-21-1000-2000-3000-1001"),
+                Some("me"),
+                true,
+                "windows"
+            ),
+            None
+        );
+        // Same-user elevated process on an unelevated Windows node: SIDs match, but
+        // OpenProcess(PROCESS_TERMINATE) is denied -> protected as other_user.
+        assert_eq!(
+            apply_terminate_access(None, false, false),
+            Some(ProtectedReason::OtherUser)
+        );
+        assert_eq!(apply_terminate_access(None, false, true), None);
+        assert_eq!(apply_terminate_access(None, true, false), None);
+
+        // Grouped rows: all protected picks first in self > system > other_user order.
+        let mut p_self = proc(10, 1.0, 100);
+        p_self.is_self = true;
+        p_self.protected = Some(ProtectedReason::SelfProc);
+        let mut p_sys = proc(1, 0.5, 100);
+        p_sys.protected = Some(ProtectedReason::System);
+        let mut p_other = proc(20, 0.5, 100);
+        p_other.protected = Some(ProtectedReason::OtherUser);
+        let p_open = proc(30, 0.5, 100);
+
+        assert_eq!(
+            group_protected(&[p_other.clone(), p_self.clone()]),
+            Some(ProtectedReason::SelfProc)
+        );
+        assert_eq!(
+            group_protected(&[p_other.clone(), p_sys.clone()]),
+            Some(ProtectedReason::System)
+        );
+        assert_eq!(
+            group_protected(&[p_other.clone()]),
+            Some(ProtectedReason::OtherUser)
+        );
+        // Mixed group (some protected, some not) leaves `protected` absent.
+        assert_eq!(group_protected(&[p_self, p_open]), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn info_parts_skips_unasked_probes_and_cpu_sleep() {
+        use legion_core::proto::ToolSpec;
+        use legion_core::{BoxFuture, Call, Door, Node, Paths, Registry, Tool, input_schema};
+        use legion_os::shell::CommandSpec;
+        use std::sync::Arc;
+
+        struct TestInfoTool {
+            spec: ToolSpec,
+            cfg: ProbeConfig,
+            sample_interval: Duration,
+        }
+
+        impl Tool for TestInfoTool {
+            fn spec(&self) -> &ToolSpec {
+                &self.spec
+            }
+            fn call<'a>(
+                &'a self,
+                ctx: &'a Ctx,
+                args: serde_json::Value,
+            ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+                Box::pin(async move {
+                    let parsed: InfoArgs = legion_core::parse_args("sys.info", args)?;
+                    let out = collect_info_with_sample_interval(
+                        ctx,
+                        parsed,
+                        self.cfg.clone(),
+                        self.sample_interval,
+                    )
+                    .await?;
+                    Ok(serde_json::to_value(out).unwrap())
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let drm_dev = dir.path().join("class/drm/card0/device");
+            std::fs::create_dir_all(&drm_dev).unwrap();
+            std::fs::write(drm_dev.join("vendor"), "0x10de\n").unwrap();
+        }
+        let counter = dir.path().join("gpu-invocations.log");
+        let counter_cmd = CommandSpec::argv(
+            "sh",
+            [
+                "-c",
+                &format!("echo call >> '{}' && exit 1", counter.display()),
+            ],
+        );
+        let cfg = ProbeConfig {
+            sys_root: dir.path().to_path_buf(),
+            nvidia_gpu_cmd: counter_cmd.clone(),
+            macos_gpu_cmd: counter_cmd,
+            macos_battery_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
+            timeout: Duration::from_millis(200),
+        };
+
+        let mut registry = Registry::new();
+        registry.add(TestInfoTool {
+            spec: ToolSpec {
+                name: "sys.info".to_owned(),
+                description: "Test info.".to_owned(),
+                effect: Effect::Read,
+                input_schema: input_schema::<InfoArgs>(),
+            },
+            cfg,
+            // Use a 5 s CPU sample interval so any accidental sleep fails deterministically
+            // even on slow CI runners, while a skipped sleep finishes well under 2 s.
+            sample_interval: Duration::from_secs(5),
+        });
+        let node = Arc::new(Node::new(Paths::under(dir.path()), registry));
+
+        // Asking for memory only must not sleep the CPU sample interval and must not run GPU probes.
+        let started = Instant::now();
+        let mem_only = node
+            .call(Call::new(
+                Door::Cli,
+                "sys.info",
+                json!({"parts": ["memory"]}),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "memory-only call slept unexpectedly: {:?}",
+            started.elapsed()
+        );
+        assert!(!counter.exists(), "GPU command ran when gpus was not asked");
+        assert!(mem_only["memory"]["total"].as_u64().unwrap() > 0);
+        assert!(mem_only.get("cpu").is_none());
+        assert!(mem_only.get("disks").is_none());
+        assert!(mem_only.get("gpus").is_none());
+        assert!(mem_only.get("os").is_none());
+        assert!(mem_only.get("unreported").is_none());
+        assert!(mem_only["node"].is_string());
+        assert!(mem_only["uptime_s"].is_u64());
+
+        // Asking for gpus invokes the GPU probe command and leaves cpu/memory/disks out.
+        let gpus_only = node
+            .call(Call::new(Door::Cli, "sys.info", json!({"parts": ["gpus"]})))
+            .await
+            .unwrap();
+        assert!(
+            counter.exists(),
+            "GPU command should run when gpus is asked"
+        );
+        assert!(gpus_only["gpus"].is_array());
+        assert!(gpus_only.get("cpu").is_none());
+        assert!(gpus_only.get("memory").is_none());
+        assert!(gpus_only.get("disks").is_none());
+
+        // Unknown part name is refused with invalid_args listing valid names.
+        let err = node
+            .call(Call::new(
+                Door::Cli,
+                "sys.info",
+                json!({"parts": ["bogus"]}),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgs);
+        for valid in ["os", "cpu", "memory", "disks", "gpus", "sensors", "battery"] {
+            assert!(
+                err.message.contains(valid),
+                "expected {valid:?} in error message: {}",
+                err.message
+            );
+        }
     }
 }

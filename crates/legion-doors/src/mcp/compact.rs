@@ -32,6 +32,11 @@ pub(crate) fn tools() -> Vec<Tool> {
                 "family": {
                     "type": "string",
                     "description": "Only the tools of this family, such as fs or meta."
+                },
+                "effect": {
+                    "type": "string",
+                    "enum": legion_core::proto::Effect::ALL,
+                    "description": "Limit the list to one effect, such as read."
                 }
             }), &[]),
         )
@@ -105,15 +110,6 @@ fn schema(properties: Value, required: &[&str]) -> JsonObject {
     schema
 }
 
-/// `legion_tools` arguments.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ToolsArgs {
-    /// Only this family.
-    #[serde(default)]
-    pub(crate) family: Option<String>,
-}
-
 /// `legion_describe` arguments.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,17 +142,6 @@ pub(crate) fn parse<A: serde::de::DeserializeOwned>(
             "tools/list shows the arguments {tool} takes in its input schema."
         ))
     })
-}
-
-/// The family a `family` argument names: `fs`, whether written `fs`, `fs.` or `fs.*`.
-pub(crate) fn family(given: &str) -> &str {
-    given.trim().trim_end_matches(".*").trim_end_matches('.')
-}
-
-/// Whether a tool belongs to a family.
-pub(crate) fn in_family(tool: &str, family: &str) -> bool {
-    tool.strip_prefix(family)
-        .is_some_and(|rest| rest.starts_with('.'))
 }
 
 #[cfg(test)]
@@ -229,12 +214,24 @@ mod tests {
 
     #[test]
     fn families_match_whole_parts() {
-        assert_eq!(family("fs"), "fs");
-        assert_eq!(family("fs."), "fs");
-        assert_eq!(family(" fs.* "), "fs");
-        assert!(in_family("fs.read", "fs"));
-        assert!(!in_family("fsx.read", "fs"));
-        assert!(!in_family("fs", "fs"));
-        assert!(in_family("a.b.c", "a.b"));
+        use legion_core::proto::{Effect, ToolFilter, ToolSpec};
+        let matches = |name: &str, family: &str| {
+            ToolFilter {
+                family: Some(family.into()),
+                effect: None,
+            }
+            .matches(&ToolSpec {
+                name: name.into(),
+                effect: Effect::Read,
+                description: String::new(),
+                input_schema: json!({}),
+            })
+        };
+        for family in ["fs", "fs.", " fs.* "] {
+            assert!(matches("fs.read", family));
+            assert!(!matches("fsx.read", family));
+            assert!(!matches("fs", family));
+        }
+        assert!(matches("a.b.c", "a.b"));
     }
 }

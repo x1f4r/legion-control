@@ -738,6 +738,65 @@ fn tools_are_filtered_by_role() {
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect()
     };
+    let filtered = server
+        .get("/v1/tools?family=meta&effect=read", Some(&fixture.phone))
+        .json();
+    assert_eq!(
+        server
+            .get(
+                "/v1/tools?fam%69ly=meta.%2A&effect=%72ead",
+                Some(&fixture.phone)
+            )
+            .json(),
+        filtered
+    );
+    for query in [
+        "famly=meta",
+        "effect=read&effect=exec",
+        "family=fs&family=meta",
+        "all=0&all=1",
+    ] {
+        assert_eq!(
+            server
+                .get(&format!("/v1/tools?{query}"), Some(&fixture.phone))
+                .status,
+            400
+        );
+    }
+    for query in ["all", "all=1", "all=true", "all=yes"] {
+        let catalog = server
+            .get(
+                &format!("/v1/tools?{query}&family=exec"),
+                Some(&fixture.phone),
+            )
+            .json();
+        assert!(
+            catalog["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "exec.run")
+        );
+    }
+    let matches = filtered["tools"].as_array().unwrap();
+    assert!(matches.iter().any(|s| s["name"] == "meta.whoami"));
+    assert!(
+        matches
+            .iter()
+            .all(|s| s["effect"] == "read" && s["name"].as_str().unwrap().starts_with("meta."))
+    );
+    assert_eq!(
+        server
+            .get("/v1/tools?family=exec&effect=exec", Some(&fixture.phone))
+            .json()["tools"],
+        json!([])
+    );
+    assert_eq!(
+        server
+            .get("/v1/tools?effect=bogus", Some(&fixture.phone))
+            .status,
+        400
+    );
     let phone = names(&fixture.phone);
     assert!(phone.contains(&"meta.whoami".to_owned()));
     assert!(!phone.contains(&"exec.run".to_owned()), "{phone:?}");

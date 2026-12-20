@@ -130,7 +130,11 @@ impl Registry {
         O: Serialize + 'static,
         F: for<'a> Handler<'a, A, O>,
     {
-        self.add(FnTool::new(name, effect, description, handler));
+        // The name is known without forcing this function's schema.
+        self.add_named(
+            name.to_owned(),
+            FnTool::new(name, effect, description, handler),
+        );
     }
 
     /// Adds a tool that implements [`Tool`] itself.
@@ -138,12 +142,16 @@ impl Registry {
     /// # Panics
     ///
     /// As [`Registry::add_fn`]. Tools defined at run time go through [`Registry::try_add`].
+    pub fn add(&mut self, tool: impl Tool) {
+        self.add_named(tool.spec().name.clone(), tool);
+    }
+
     #[allow(
         clippy::panic,
         reason = "a built-in tool's name is fixed in the code that adds it"
     )]
-    pub fn add(&mut self, tool: impl Tool) {
-        if let Err(error) = self.try_add(tool) {
+    fn add_named(&mut self, name: String, tool: impl Tool) {
+        if let Err(error) = self.insert(name, tool) {
             panic!("{}", error.message);
         }
     }
@@ -151,7 +159,10 @@ impl Registry {
     /// Adds a tool, or says why it cannot be added: its name is not `family.verb` in lower case,
     /// or a tool already has it.
     pub fn try_add(&mut self, tool: impl Tool) -> Result<(), ErrorBody> {
-        let name = tool.spec().name.clone();
+        self.insert(tool.spec().name.clone(), tool)
+    }
+
+    fn insert(&mut self, name: String, tool: impl Tool) -> Result<(), ErrorBody> {
         if !is_tool_name(&name) {
             return Err(ErrorBody::new(
                 legion_proto::ErrorCode::InvalidArgs,
@@ -195,10 +206,11 @@ impl Registry {
 
     /// Every tool's spec, sorted by name.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools
-            .values()
-            .map(|tool| tool.spec().clone())
-            .collect()
+        self.spec_refs().cloned().collect()
+    }
+
+    pub(crate) fn spec_refs(&self) -> impl Iterator<Item = &ToolSpec> {
+        self.tools.values().map(|tool| tool.spec())
     }
 
     /// Every tool's name, sorted.
@@ -290,6 +302,74 @@ mod tests {
 
     async fn ping(_ctx: &Ctx, _args: NoArgs) -> Result<Pong, ToolError> {
         Ok(Pong { pong: true })
+    }
+
+    #[test]
+    fn function_schemas_are_generated_once_on_demand() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static GENERATED: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(serde::Deserialize, JsonSchema)]
+        struct Args {
+            #[schemars(schema_with = "count_schema")]
+            answer: bool,
+        }
+
+        fn count_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            GENERATED.fetch_add(1, Ordering::Relaxed);
+            bool::json_schema(generator)
+        }
+
+        async fn echo(_ctx: &Ctx, args: Args) -> Result<Pong, ToolError> {
+            Ok(Pong { pong: args.answer })
+        }
+
+        let mut registry = Registry::new();
+        registry.add_fn("test.echo", Effect::Read, "Echo.", echo);
+        registry.add_fn("test.ping", Effect::Read, "Ping.", ping);
+        let echo = registry.get("test.echo").unwrap();
+        assert_eq!(registry.get("test.ping").unwrap().spec().name, "test.ping");
+        assert_eq!(GENERATED.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            echo.spec().input_schema["properties"]["answer"]["type"],
+            "boolean"
+        );
+        assert_eq!(echo.spec(), &registry.specs()[0]);
+        assert_eq!(GENERATED.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn discovery_borrows_builtins_and_keeps_the_first_spec_for_each_name() {
+        struct Source(&'static str);
+
+        impl ToolSource for Source {
+            fn get(&self, _: &Paths, _: &Registry, _: &str) -> Option<Arc<dyn Tool>> {
+                None
+            }
+
+            fn specs(&self, _: &Paths, builtins: &Registry) -> Vec<ToolSpec> {
+                let mut spec = builtins.specs().remove(0);
+                spec.description = self.0.to_owned();
+                let mut other = spec.clone();
+                other.name = "ext.ping".to_owned();
+                vec![spec, other]
+            }
+        }
+
+        let mut registry = Registry::new();
+        registry.add_fn("test.ping", Effect::Read, "Built-in.", ping);
+        registry.add_source(Source("First."));
+        registry.add_source(Source("Second."));
+        let dir = tempfile::tempdir().unwrap();
+        let node = crate::Node::new(Paths::under(dir.path()), registry);
+        let specs = node.tool_specs();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "ext.ping");
+        assert_eq!(specs[0].description, "First.");
+        assert_eq!(specs[1].description, "Built-in.");
+        assert!(matches!(specs[1], std::borrow::Cow::Borrowed(_)));
+        assert_eq!(serde_json::to_value(specs).unwrap(), json!(node.specs()));
     }
 
     #[test]

@@ -256,8 +256,36 @@ pub fn is_unc_path_str(raw: &str) -> bool {
 /// Extracts the filesystem type string for `target_path` from Linux `/proc/self/mountinfo` text
 /// by matching the longest mount-point prefix.
 pub fn linux_mountinfo_fstype(mountinfo: &str, target_path: &str) -> Option<String> {
+    linux_mountinfo_match(mountinfo, target_path).map(|(_, fs_type)| fs_type)
+}
+
+/// Extracts the mount point for `target_path` from Linux `/proc/self/mountinfo` text by matching
+/// the longest mount-point prefix.
+pub fn linux_mountinfo_mount_point(mountinfo: &str, target_path: &str) -> Option<String> {
+    linux_mountinfo_match(mountinfo, target_path).map(|(mount_point, _)| mount_point)
+}
+
+/// Returns `true` when `mount_point` currently appears as a mounted path in Linux
+/// `/proc/self/mountinfo` text.
+pub fn linux_mountinfo_has_mount(mountinfo: &str, mount_point: &str) -> bool {
+    for line in mountinfo.lines() {
+        let Some((left, _)) = line.split_once(" - ") else {
+            continue;
+        };
+        let left_fields: Vec<&str> = left.split_whitespace().collect();
+        if left_fields.len() < 5 {
+            continue;
+        }
+        if unescape_mountinfo(left_fields[4]) == mount_point {
+            return true;
+        }
+    }
+    false
+}
+
+fn linux_mountinfo_match(mountinfo: &str, target_path: &str) -> Option<(String, String)> {
     let mut best_len = 0usize;
-    let mut best_fs: Option<String> = None;
+    let mut best: Option<(String, String)> = None;
     for line in mountinfo.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
@@ -276,11 +304,29 @@ pub fn linux_mountinfo_fstype(mountinfo: &str, target_path: &str) -> Option<Stri
             let mut right_fields = right.split_whitespace();
             if let Some(fs_type) = right_fields.next() {
                 best_len = mount_point.len();
-                best_fs = Some(fs_type.to_owned());
+                best = Some((mount_point, fs_type.to_owned()));
             }
         }
     }
-    best_fs
+    best
+}
+
+/// Returns `true` when `fs_type` is a FAT/exFAT filesystem whose inode numbers are synthesized
+/// rather than stable across renames.
+pub fn is_denied_identity_fs_name(fs_type: &str) -> bool {
+    matches!(
+        fs_type.trim().to_ascii_lowercase().as_str(),
+        "vfat" | "msdos" | "exfat" | "fat" | "fat32" | "fat16" | "fat12"
+    )
+}
+
+/// Returns `true` when a Linux `statfs::f_type` magic belongs to a local filesystem with stable
+/// inode numbers (excluding `vfat`/`msdos` and `exfat`, whose inode numbers are synthesized).
+pub fn linux_magic_supports_stable_identity(f_type: i64) -> bool {
+    if matches!(f_type, 0x4D44 | 0x2011_BAB0) {
+        return false;
+    }
+    classify_linux_magic(f_type).is_local()
 }
 
 fn unescape_mountinfo(raw: &str) -> String {
@@ -310,7 +356,7 @@ fn unescape_mountinfo(raw: &str) -> String {
 ///
 /// Any error (missing path, failed `statfs`, unreadable mountinfo, or unknown FUSE/magic type)
 /// returns [`FsLocality::Unknown`] rather than assuming local.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn detect_fs_locality(path: &Path) -> FsLocality {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -347,7 +393,7 @@ pub fn detect_fs_locality(path: &Path) -> FsLocality {
 ///
 /// Any error or unverified filesystem (including `macfuse` / `osxfuse`) returns
 /// [`FsLocality::Unknown`].
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub fn detect_fs_locality(path: &Path) -> FsLocality {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -405,6 +451,254 @@ pub fn detect_fs_locality(path: &Path) -> FsLocality {
 /// Fallback filesystem locality detector on unsupported platforms: always [`FsLocality::Unknown`].
 pub fn detect_fs_locality(_path: &Path) -> FsLocality {
     FsLocality::Unknown("filesystem locality detection is unsupported on this platform".to_owned())
+}
+
+/// Returns `true` when `path` lies on a provably local filesystem with stable inode/file-index
+/// identity (never network, unverified FUSE, `vfat`, `msdos`, or `exfat`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn supports_stable_file_identity(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    #[allow(unsafe_code)]
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let magic = stat.f_type as i64;
+    if magic == LINUX_FUSE_SUPER_MAGIC {
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return false;
+        };
+        let Some(fs_type) = linux_mountinfo_fstype(&mountinfo, &canonical.to_string_lossy()) else {
+            return false;
+        };
+        return !is_denied_identity_fs_name(&fs_type) && classify_fuse_fstype(&fs_type).is_local();
+    }
+    linux_magic_supports_stable_identity(magic)
+}
+
+/// Returns `true` when `path` lies on a provably local filesystem with stable inode/file-index
+/// identity (never network, unverified FUSE, `vfat`, `msdos`, or `exfat`).
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+pub fn supports_stable_file_identity(path: &Path) -> bool {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    #[allow(unsafe_code)]
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return false;
+    }
+    #[allow(unsafe_code)]
+    let fs_name = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    !is_denied_identity_fs_name(&fs_name) && classify_unix_fs_name(&fs_name).is_local()
+}
+
+/// Queries the Windows filesystem name (for example `"NTFS"`, `"ReFS"`, `"FAT32"`, `"exFAT"`) for
+/// the volume holding `path`.
+#[cfg(windows)]
+pub(crate) fn windows_volume_fs_name(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut vol = vec![0u16; wide.len().max(260) + 16];
+    #[allow(unsafe_code)]
+    let ok = unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut vol) }.is_ok();
+    if !ok {
+        return None;
+    }
+    let mut fs_name = [0u16; 64];
+    #[allow(unsafe_code)]
+    let info_ok = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(vol.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+            Some(&mut fs_name),
+        )
+    }
+    .is_ok();
+    if !info_ok {
+        return None;
+    }
+    let len = fs_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name.len());
+    Some(String::from_utf16_lossy(&fs_name[..len]))
+}
+
+/// Returns `true` when `path` lies on a provably local filesystem with stable file-index identity
+/// (never network, UNC, `FAT`, `FAT32`, or `exFAT`).
+#[cfg(windows)]
+pub fn supports_stable_file_identity(path: &Path) -> bool {
+    if !detect_fs_locality(path).is_local() {
+        return false;
+    }
+    let Some(fs_name) = windows_volume_fs_name(path) else {
+        return false;
+    };
+    !is_denied_identity_fs_name(&fs_name)
+}
+
+#[cfg(not(any(unix, windows)))]
+/// Fallback: unsupported platforms do not support stable file identity following.
+pub fn supports_stable_file_identity(_path: &Path) -> bool {
+    false
+}
+
+/// Returns the mount point (Linux/macOS) or volume/drive root (Windows) holding `path`, used to
+/// distinguish a disconnected removable drive from a deleted file.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn mount_point_of(path: &Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    linux_mountinfo_mount_point(&mountinfo, &canonical.to_string_lossy())
+}
+
+/// Returns the mount point (`f_mntonname`) holding `path` on macOS / BSD.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+pub fn mount_point_of(path: &Path) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    #[allow(unsafe_code)]
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    #[allow(unsafe_code)]
+    let mnt = unsafe { CStr::from_ptr(stat.f_mntonname.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    (!mnt.is_empty()).then_some(mnt)
+}
+
+/// Returns the volume/drive root (for example `C:\` or `D:\`) holding `path` on Windows.
+#[cfg(windows)]
+pub fn mount_point_of(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut vol = vec![0u16; wide.len().max(260) + 16];
+    #[allow(unsafe_code)]
+    let ok = unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut vol) }.is_ok();
+    if !ok {
+        return None;
+    }
+    let len = vol.iter().position(|&c| c == 0).unwrap_or(vol.len());
+    let root = String::from_utf16_lossy(&vol[..len]);
+    (!root.is_empty()).then_some(root)
+}
+
+#[cfg(not(any(unix, windows)))]
+/// Fallback: mount points are not reported on unsupported platforms.
+pub fn mount_point_of(_path: &Path) -> Option<String> {
+    None
+}
+
+/// Returns `true` when `mount_point` is currently connected / mounted.
+///
+/// The root filesystem (`/`) never counts as disconnected. On Linux this checks
+/// `/proc/self/mountinfo`; on macOS it checks `statfs::f_mntonname`; on Windows it checks
+/// `GetDriveTypeW` and root existence.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn is_mount_point_connected(mount_point: &str) -> bool {
+    if mount_point.is_empty() || mount_point == "/" {
+        return true;
+    }
+    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return true;
+    };
+    linux_mountinfo_has_mount(&mountinfo, mount_point)
+}
+
+/// Returns `true` when `mount_point` is currently mounted on macOS / BSD.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+pub fn is_mount_point_connected(mount_point: &str) -> bool {
+    use std::ffi::{CStr, CString};
+
+    if mount_point.is_empty() || mount_point == "/" {
+        return true;
+    }
+    let Ok(c_path) = CString::new(mount_point.as_bytes()) else {
+        return false;
+    };
+    #[allow(unsafe_code)]
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return false;
+    }
+    #[allow(unsafe_code)]
+    let actual = unsafe { CStr::from_ptr(stat.f_mntonname.as_ptr()) }.to_string_lossy();
+    actual == mount_point
+}
+
+/// Returns `true` when Windows drive or volume root `mount_point` is currently connected.
+#[cfg(windows)]
+pub fn is_mount_point_connected(mount_point: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+
+    if mount_point.is_empty() {
+        return true;
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(mount_point)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    #[allow(unsafe_code)]
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+    if matches!(
+        drive_type,
+        WINDOWS_DRIVE_UNKNOWN | WINDOWS_DRIVE_NO_ROOT_DIR
+    ) {
+        return false;
+    }
+    std::fs::metadata(mount_point).is_ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+/// Fallback: mount points are treated as connected on unsupported platforms.
+pub fn is_mount_point_connected(_mount_point: &str) -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -587,5 +881,32 @@ mod tests {
             linux_mountinfo_fstype(mountinfo, "/home/me/file.txt").as_deref(),
             Some("ext4")
         );
+        assert_eq!(
+            linux_mountinfo_mount_point(mountinfo, "/mnt/local/file.txt").as_deref(),
+            Some("/mnt/local")
+        );
+        assert_eq!(
+            linux_mountinfo_mount_point(mountinfo, "/home/me/file.txt").as_deref(),
+            Some("/")
+        );
+        assert!(linux_mountinfo_has_mount(mountinfo, "/mnt/local"));
+        assert!(linux_mountinfo_has_mount(mountinfo, "/mnt/media share"));
+        assert!(!linux_mountinfo_has_mount(mountinfo, "/mnt/unplugged"));
+    }
+
+    #[test]
+    fn stable_identity_rejects_fat_exfat_and_network_filesystems() {
+        for denied in ["vfat", "msdos", "exfat", "FAT", "FAT32", "exFAT"] {
+            assert!(is_denied_identity_fs_name(denied), "{denied}");
+        }
+        for allowed in ["ext4", "btrfs", "xfs", "apfs", "NTFS", "zfs"] {
+            assert!(!is_denied_identity_fs_name(allowed), "{allowed}");
+        }
+        assert!(!linux_magic_supports_stable_identity(0x4D44)); // vfat/msdos
+        assert!(!linux_magic_supports_stable_identity(0x2011_BAB0)); // exfat
+        assert!(!linux_magic_supports_stable_identity(0x6969)); // nfs
+        assert!(linux_magic_supports_stable_identity(0xEF53)); // ext4
+        assert!(linux_magic_supports_stable_identity(0x9123_683E)); // btrfs
+        assert!(is_mount_point_connected("/"));
     }
 }

@@ -19,7 +19,6 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -258,20 +257,21 @@ fn file_stamp_key(
 /// still reconciling on startup, periodically, and whenever usage approaches `max_bytes`.
 #[derive(Debug)]
 struct CacheHints {
-    reconciled_once: AtomicBool,
-    puts_since_reconcile: AtomicU64,
-    approx_bytes: AtomicU64,
-    last_reconcile: Mutex<Option<Instant>>,
+    usage: Mutex<CacheUsage>,
     last_touch: Mutex<SystemTime>,
+}
+
+#[derive(Debug, Default)]
+struct CacheUsage {
+    puts_since_reconcile: u64,
+    approx_bytes: u64,
+    last_reconcile: Option<Instant>,
 }
 
 impl Default for CacheHints {
     fn default() -> Self {
         Self {
-            reconciled_once: AtomicBool::new(false),
-            puts_since_reconcile: AtomicU64::new(0),
-            approx_bytes: AtomicU64::new(0),
-            last_reconcile: Mutex::new(None),
+            usage: Mutex::default(),
             last_touch: Mutex::new(UNIX_EPOCH),
         }
     }
@@ -424,79 +424,74 @@ impl ThumbCache {
         }
         let _ = self.touch_recency(&entry_path);
 
-        let approx = self
-            .hints
-            .approx_bytes
-            .fetch_add(entry_size, Ordering::Relaxed)
-            .saturating_add(entry_size);
-        let puts = self
-            .hints
-            .puts_since_reconcile
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-
-        let need_reconcile = !self.hints.reconciled_once.load(Ordering::Relaxed)
-            || self.max_bytes <= 1024 * 1024
-            || approx > (self.max_bytes / 10).saturating_mul(9)
-            || puts >= RECONCILE_EVERY_PUTS
-            || self
-                .hints
+        // A batch can finish dozens of writes together. Decide whether to scan *after*
+        // joining the queue so one reconciliation serves the whole burst. Hits never take
+        // this mutex. A concurrent write counted by both the scan and the next increment
+        // can only trigger an early scan, never hide bytes from eviction.
+        let started = Instant::now();
+        let mut usage = self.hints.usage.lock().unwrap_or_else(|p| p.into_inner());
+        usage.approx_bytes = usage.approx_bytes.saturating_add(entry_size);
+        usage.puts_since_reconcile = usage.puts_since_reconcile.saturating_add(1);
+        if self.max_bytes <= 1024 * 1024
+            || usage.approx_bytes > (self.max_bytes / 10).saturating_mul(9)
+            || usage.puts_since_reconcile >= RECONCILE_EVERY_PUTS
+            || usage
                 .last_reconcile
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_none_or(|t| t.elapsed() >= RECONCILE_INTERVAL);
-
-        if need_reconcile {
-            self.reconcile(Some(key));
+                .is_none_or(|t| t.elapsed() >= RECONCILE_INTERVAL)
+        {
+            // Share the timeout with the process-local queue when another process owns the lock.
+            let remaining = LOCK_TIMEOUT.saturating_sub(started.elapsed());
+            if let Some(total) = self.reconcile(key, remaining) {
+                usage.approx_bytes = total;
+                usage.puts_since_reconcile = 0;
+                usage.last_reconcile = Some(Instant::now());
+            }
         }
     }
 
-    /// Scans the cache directory as the source of truth under `cache.lock`: counts every `.thumb`
-    /// file (including any orphaned entries from killed processes), evicts oldest-mtime entries
-    /// down to `self.max_bytes`, and removes stale temporary files and `tmp/` subdirectories.
-    pub(crate) fn reconcile(&self, keep_key: Option<&str>) {
-        if !self.dir.exists() {
-            return;
-        }
-        let Ok(_lock) = self.acquire_lock() else {
-            return;
-        };
+    /// The directory remains authoritative, including orphaned entries from killed processes.
+    fn reconcile(&self, keep_key: &str, timeout: Duration) -> Option<u64> {
+        let _lock = FileLock::acquire_private_timeout(
+            self.dir.join(LOCK_FILE),
+            LockMode::Exclusive,
+            timeout,
+        )
+        .ok()?;
 
         let now = SystemTime::now();
         let mut entries: Vec<(SystemTime, String, PathBuf, u64)> = Vec::new();
         let mut total: u64 = 0;
 
-        if let Ok(read_dir) = fs::read_dir(&self.dir) {
-            for item in read_dir.flatten() {
-                let path = item.path();
-                let name = item.file_name();
-                let name_str = name.to_string_lossy();
-                if name_str == LOCK_FILE || name_str == "tmp" {
-                    continue;
-                }
-                let Ok(meta) = item.metadata() else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                if let Some(key) = name_str.strip_suffix(".thumb")
-                    && is_valid_key(key)
-                {
-                    let size = meta.len();
-                    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-                    total = total.saturating_add(size);
-                    entries.push((mtime, key.to_owned(), path, size));
-                } else {
-                    // Clean up legacy index files or stale staging files left by interrupted writes.
-                    let is_stale = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| now.duration_since(t).ok())
-                        .is_some_and(|age| age >= self.stale_tmp_age);
-                    if name_str == "index.v1" || is_stale {
-                        let _ = fs::remove_file(&path);
-                    }
+        let read_dir = fs::read_dir(&self.dir).ok()?;
+        for item in read_dir.flatten() {
+            let path = item.path();
+            let name = item.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == LOCK_FILE || name_str == "tmp" {
+                continue;
+            }
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if let Some(key) = name_str.strip_suffix(".thumb")
+                && is_valid_key(key)
+            {
+                let size = meta.len();
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                total = total.saturating_add(size);
+                entries.push((mtime, key.to_owned(), path, size));
+            } else {
+                // Clean up legacy index files or stale staging files left by interrupted writes.
+                let is_stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= self.stale_tmp_age);
+                if name_str == "index.v1" || is_stale {
+                    let _ = fs::remove_file(&path);
                 }
             }
         }
@@ -507,7 +502,7 @@ impl ThumbCache {
                 if total <= self.max_bytes {
                     break;
                 }
-                if keep_key.is_some_and(|k| k == key) {
+                if keep_key == key {
                     continue;
                 }
                 if fs::remove_file(&path).is_ok() {
@@ -518,14 +513,7 @@ impl ThumbCache {
 
         self.cleanup_stale_tmp(now);
 
-        self.hints.approx_bytes.store(total, Ordering::Relaxed);
-        self.hints.puts_since_reconcile.store(0, Ordering::Relaxed);
-        self.hints.reconciled_once.store(true, Ordering::Relaxed);
-        *self
-            .hints
-            .last_reconcile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        Some(total)
     }
 
     fn cleanup_stale_tmp(&self, now: SystemTime) {
@@ -582,11 +570,6 @@ impl ThumbCache {
             let _ = platform::set_unix_mode(&self.dir, 0o700);
         }
         Ok(())
-    }
-
-    fn acquire_lock(&self) -> legion_os::Result<FileLock> {
-        let lock_path = self.dir.join(LOCK_FILE);
-        FileLock::acquire_private_timeout(&lock_path, LockMode::Exclusive, LOCK_TIMEOUT)
     }
 
     fn entry_path(&self, key: &str) -> PathBuf {
@@ -968,6 +951,27 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_puts_share_the_periodic_scan_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ThumbCache::new(dir.path().join("thumb-cache"));
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let cache = &cache;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    cache.put(&format!("{i:064x}"), &sample(i, 100));
+                });
+            }
+        });
+        let usage = cache.hints.usage.lock().unwrap();
+        assert!(usage.last_reconcile.is_some());
+        assert_eq!(usage.puts_since_reconcile, 7);
+        assert!(usage.approx_bytes >= 8 * (ENTRY_HEADER_LEN as u64 + 100));
+    }
+
+    #[test]
     fn cache_is_safe_under_concurrent_reads_and_writes() {
         let dir = tempfile::tempdir().unwrap();
         let cache =
@@ -1020,7 +1024,7 @@ mod tests {
         );
         a.put(&k, &sample(7, 64));
         assert!(
-            b.hints.reconciled_once.load(Ordering::Relaxed),
+            b.hints.usage.lock().unwrap().last_reconcile.is_some(),
             "reconciliation state must survive across separate handles"
         );
     }

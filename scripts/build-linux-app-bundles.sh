@@ -127,6 +127,10 @@ DOCKER_ENVS=(
   -e "LEGION_BUILD_SEQUENCE=${SEQUENCE}"
   -e "TAURI_CFG=${TAURI_CFG}"
 )
+# Only CI sets these overrides for disposable pull request builds.
+if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
+  DOCKER_ENVS+=(-e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e CARGO_PROFILE_RELEASE_OPT_LEVEL)
+fi
 if [[ -n "$PREVIEW_KEY" ]]; then
   [[ -f "$PREVIEW_KEY" ]] || die "Preview public key file does not exist: ${PREVIEW_KEY}"
   PREVIEW_KEY_ABS="$(cd -- "$(dirname -- "$PREVIEW_KEY")" && pwd -P)/$(basename -- "$PREVIEW_KEY")"

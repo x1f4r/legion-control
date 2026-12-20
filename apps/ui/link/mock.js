@@ -1,6 +1,7 @@
 import { formatBusyReasonLines } from '../lib/format.js';
 import { createBrowserImmersive } from '../lib/immersive-browser.js';
 import { createMockFilesState, FILES_EXTRA_TOOLS, OLD_FS_FIND_TOOL } from './mock-files.js';
+import { mountMockShare } from './mock-share.js';
 import {
   OLD_FIXTURE_BUILD,
   OLD_FIXTURE_TOOLS,
@@ -24,8 +25,16 @@ import {
 //   nosync    - hides sync.* tools so the Kept in sync section is omitted
 //   large     - adds a 5 000-entry folder (/home/me/Archive5000) for paging tests
 //   transfers - seeds live running machine & device transfers for Activity preview
-//   longnames - adds a machine and folder with very long names for truncation/alignment tests
+//   longnames - adds a machine, folder and grouped program with very long names for truncation/alignment tests
 //   longlist  - adds enough machines and Home items so both split panes scroll independently
+//   mac       - studio answers as an Apple-silicon Mac: shared graphics memory, fans not reported
+//   perrole   - owner on pi, observer on tower (roles differ per machine)
+//   disks     - tower reports four disks, one of them almost full
+//   rejectparts - every node lists `parts` on sys.info but refuses it, as a node from before it did
+//
+// Tests can set window.__LEGION_MOCK_FAIL_TOOLS__ to a list of tool names that then fail ("sys.info",
+// or "pi:sys.info" for one machine, "pi:tools" for its tool list), and call
+// window.__LEGION_MOCK_RESPAWN__(machine, name) to replace a program's processes with new ones.
 
 const isoAgo = (sec) => new Date(Date.now() - sec * 1000).toISOString();
 
@@ -461,8 +470,17 @@ const MOCK_TOOLS = [
   {
     name: 'sys.info',
     effect: 'read',
-    description: 'Describe this machine: host name, operating system, uptime, CPU, memory, disks, graphics cards, and battery.',
-    input_schema: { type: 'object', properties: {} },
+    description: 'Describe this machine: host name, operating system, uptime, CPU, memory, disks, graphics cards, sensors, battery, and any unreported readings with reasons.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        parts: {
+          type: 'array',
+          items: { type: 'string', enum: ['os', 'cpu', 'memory', 'disks', 'gpus', 'sensors', 'battery'] },
+          description: 'Sections to include. When omitted, every section is returned.',
+        },
+      },
+    },
   },
   {
     name: 'sys.procs',
@@ -599,6 +617,10 @@ export function createMockLink(mode = '') {
   const isWakeNever = flags.has('wake-never');
   const isLongNames = flags.has('longnames');
   const isLongList = flags.has('longlist');
+  const isMac = flags.has('mac');
+  const isPerRole = flags.has('perrole');
+  const isManyDisks = flags.has('disks');
+  const isRejectParts = flags.has('rejectparts');
   const LONG_MACHINE_NAME = 'studio-rendering-workstation-north-01';
   const extraListMachines = isLongList
     ? Array.from({ length: 12 }, (_, i) => `node-${String(i + 1).padStart(2, '0')}`)
@@ -739,6 +761,7 @@ export function createMockLink(mode = '') {
     : fullBaseTools;
 
   const role = isNone ? 'guest' : isLimited ? 'observer' : 'owner';
+  const roleFor = (machineName) => (isPerRole && machineName === 'tower' ? 'observer' : role);
   const toolsForMachine = (machineName) =>
     isMachineOld(machineName) ? OLD_FIXTURE_TOOLS : mockToolsList;
   const allowedToolsForMachine = (machineName) => {
@@ -746,7 +769,7 @@ export function createMockLink(mode = '') {
     if (isNone) {
       return ['meta.whoami', 'meta.version', 'fleet.list', 'sys.info', 'power.status'];
     }
-    if (isLimited) {
+    if (isLimited || roleFor(machineName) === 'observer') {
       return list.filter((t) => t.effect === 'read').map((t) => t.name);
     }
     return list.map((t) => t.name);
@@ -795,9 +818,17 @@ export function createMockLink(mode = '') {
           temperature_c: isAmber ? 89.0 : 72.4,
         },
         memory: { total: 60e9, used: 29e9, available: 31e9, swap_total: 32e9, swap_used: 0 },
-        disks: [{ mount: '/', fs: 'btrfs', total: 2.8e12, available: 2.553e12 }],
+        disks: isManyDisks
+          ? [
+              { mount: '/', fs: 'btrfs', total: 2.8e12, available: 0.71e12 },
+              { mount: '/mnt/Photos', fs: 'ext4', total: 2e12, available: 38e9 },
+              { mount: '/mnt/Backup', fs: 'ext4', total: 4e12, available: 1.2e12 },
+              { mount: '/mnt/Scratch', fs: 'xfs', total: 1e12, available: 0.9e12 },
+            ]
+          : [{ mount: '/', fs: 'btrfs', total: 2.8e12, available: 2.553e12 }],
         gpus: [
           {
+            id: 'nvidia:0',
             name: 'RTX 4070',
             vendor: 'nvidia',
             memory_total: 16e9,
@@ -805,8 +836,13 @@ export function createMockLink(mode = '') {
             utilization_pct: 69.0,
             temperature_c: isAmber ? 88.0 : 68.0,
             power_w: 245.5,
+            fan_pct: 34,
           },
         ],
+        sensors: {
+          temperatures: [{ chip: 'nvme', label: 'Composite', kind: 'disk', temperature_c: 41 }],
+          fans: [{ chip: 'nct6798', label: 'CPU fan', rpm: 1150 }],
+        },
       },
       procs: [
         {
@@ -854,8 +890,32 @@ export function createMockLink(mode = '') {
           cpu_pct: 2.0,
           memory: 45e6,
           self: true,
+          protected: 'self',
           cmd: 'legion serve --listen 127.0.0.1:7117',
           members: [{ pid: 1042, start_time: isoAgo(11 * 3600) }],
+          more: 0,
+        },
+        {
+          name: 'systemd',
+          user: 'root',
+          count: 1,
+          cpu_pct: 0.4,
+          memory: 18e6,
+          protected: 'system',
+          cmd: '/sbin/init',
+          members: [{ pid: 1, start_time: isoAgo(11 * 3600 + 26 * 60) }],
+          more: 0,
+        },
+        {
+          name: 'Xorg',
+          user: 'root',
+          count: 1,
+          cpu_pct: 196.0,
+          memory: 410e6,
+          gpu_memory: 0.3e9,
+          protected: 'other_user',
+          cmd: '/usr/lib/Xorg :0 -seat seat0',
+          members: [{ pid: 980, start_time: isoAgo(11 * 3600 + 25 * 60) }],
           more: 0,
         },
       ],
@@ -992,8 +1052,22 @@ export function createMockLink(mode = '') {
             memory: { total: 8e9, used: 2.5e9, available: 5.5e9, swap_total: 2e9, swap_used: 0 },
             disks: [{ mount: '/', fs: 'ext4', total: 128e9, available: isAmber ? 3.8e9 : 71.7e9 }],
             gpus: [],
+            unreported: [{ part: 'fans', reason: 'no_sensor' }],
           },
-      procs: [],
+      procs: isPerRole
+        ? [
+            {
+              name: 'restic',
+              user: 'me',
+              count: 1,
+              cpu_pct: 88.0,
+              memory: 420e6,
+              cmd: 'restic backup /srv/photos',
+              members: [{ pid: 2210, start_time: isoAgo(900) }],
+              more: 0,
+            },
+          ]
+        : [],
       jobs: [],
       services: [
         { name: 'tailscaled.service', scope: 'system', state: 'running', enabled: true, description: 'Tailscale node agent' },
@@ -1020,7 +1094,24 @@ export function createMockLink(mode = '') {
         cpu: { model: 'Apple M2 Pro', cores: 12, usage_pct: 12.0, load: [1.4, 1.2, 1.1] },
         memory: { total: 32e9, used: 22.4e9, available: 9.6e9, swap_total: 0, swap_used: 0 },
         disks: [{ mount: '/', fs: 'apfs', total: 2e12, available: 140e9 }],
-        gpus: [],
+        gpus: isMac
+          ? [
+              {
+                id: 'apple:0',
+                name: 'Apple M2 Pro',
+                vendor: 'apple',
+                memory_shared: true,
+                memory_used: 0.8e9,
+                utilization_pct: 26,
+              },
+            ]
+          : [],
+        unreported: isMac
+          ? [
+              { part: 'cpu.temperature', reason: 'not_exposed' },
+              { part: 'fans', reason: 'not_exposed' },
+            ]
+          : [],
         battery: {
           percent: isAmber ? 12 : 84,
           state: 'discharging',
@@ -1108,7 +1199,18 @@ export function createMockLink(mode = '') {
         disks: [{ mount: '/', fs: 'btrfs', total: 4e12, available: 1.8e12 }],
         gpus: [],
       },
-      procs: [],
+      procs: [
+        {
+          name: 'cycles-render-worker-for-the-north-studio-scene',
+          user: 'me',
+          count: 12,
+          cpu_pct: 960.0,
+          memory: 9.6e9,
+          cmd: 'cycles-render-worker-for-the-north-studio-scene --tile 64 --samples 512',
+          members: Array.from({ length: 12 }, (_, i) => ({ pid: 7100 + i, start_time: isoAgo(1800) })),
+          more: 0,
+        },
+      ],
       jobs: [],
       services: [],
       projects: [],
@@ -1205,6 +1307,90 @@ export function createMockLink(mode = '') {
       allowedToolsForMachine(machineName || activeNode).includes('fs.read') && !isDenyRead,
   });
 
+  // A deterministic load series per machine, so traces move the same way on every run.
+  const SYS_PART_KEYS = {
+    os: ['os', 'hostname'],
+    cpu: ['cpu'],
+    memory: ['memory'],
+    disks: ['disks'],
+    gpus: ['gpus'],
+    sensors: ['sensors'],
+    battery: ['battery'],
+  };
+  const UNREPORTED_SECTION = {
+    'cpu.temperature': 'cpu',
+    'gpu.load': 'gpus',
+    'gpu.memory': 'gpus',
+    'gpu.temperature': 'gpus',
+    fans: 'sensors',
+  };
+
+  // window.__LEGION_MOCK_FAIL_TOOLS__ names tools that fail everywhere ("sys.info") or on one
+  // machine ("pi:sys.info"); "tools" stands for listing a machine's tools.
+  function mockFails(machine, tool) {
+    const failing = typeof window !== 'undefined' ? window.__LEGION_MOCK_FAIL_TOOLS__ : null;
+    return Array.isArray(failing) && (failing.includes(tool) || failing.includes(`${machine}:${tool}`));
+  }
+
+  function mockSysInfo(name, m, args) {
+    const parts = Array.isArray(args?.parts) ? args.parts : null;
+    if (parts && isRejectParts) {
+      throw {
+        code: 'invalid_args',
+        message: 'sys.info: `parts`: unknown field `parts`, expected no arguments.',
+        hint: '`legion help sys.info` shows the arguments it takes.',
+        machine: name,
+      };
+    }
+    if (parts) {
+      const unknown = parts.filter((p) => !SYS_PART_KEYS[p]);
+      if (unknown.length > 0) {
+        throw {
+          code: 'invalid_args',
+          message: `Unknown part ${unknown[0]}; valid parts are os, cpu, memory, disks, gpus, sensors, battery.`,
+          hint: null,
+          machine: name,
+        };
+      }
+    }
+    const tick = (m.infoTick = (m.infoTick || 0) + 1);
+    const base = m.sys || {};
+    const live = { ...base };
+    if (base.cpu && Number.isFinite(base.cpu.usage_pct)) {
+      const swing = Math.max(2, Math.min(9, base.cpu.usage_pct / 8));
+      live.cpu = {
+        ...base.cpu,
+        usage_pct: Math.max(0, Math.min(100, Math.round((base.cpu.usage_pct + swing * Math.sin(tick * 0.9)) * 10) / 10)),
+      };
+    }
+    if (Array.isArray(base.gpus)) {
+      live.gpus = base.gpus.map((g, i) =>
+        Number.isFinite(g?.utilization_pct)
+          ? {
+              ...g,
+              utilization_pct: Math.max(
+                0,
+                Math.min(100, Math.round(g.utilization_pct + 6 * Math.sin(tick * 0.6 + 1 + i))),
+              ),
+            }
+          : g,
+      );
+    }
+    if (!parts) return live;
+    const out = { node: base.node, uptime_s: base.uptime_s };
+    if (base.boot_id) out.boot_id = base.boot_id;
+    for (const part of parts) {
+      for (const key of SYS_PART_KEYS[part]) {
+        if (live[key] !== undefined) out[key] = live[key];
+      }
+    }
+    if (Array.isArray(base.unreported)) {
+      const kept = base.unreported.filter((u) => parts.includes(UNREPORTED_SECTION[u.part]));
+      if (kept.length > 0) out.unreported = kept;
+    }
+    return out;
+  }
+
   function resolveOne(target, tool, args, onEvent) {
     const name = target || activeNode;
     const m = machines[name];
@@ -1213,6 +1399,10 @@ export function createMockLink(mode = '') {
     }
     if (!m.reachable) {
       throw m.error;
+    }
+
+    if (mockFails(name, tool)) {
+      throw { code: 'failed', message: `${name} did not finish ${tool}.`, hint: null, machine: name };
     }
 
     const machineTools = toolsForMachine(name);
@@ -1230,7 +1420,7 @@ export function createMockLink(mode = '') {
       if (!machineAllowed.includes(tool)) {
         throw {
           code: 'denied',
-          message: `Principal "phone" (role "${role}") may not call ${tool}.`,
+          message: `Principal "phone" (role "${roleFor(name)}") may not call ${tool}.`,
           hint: 'Ask the machine owner to grant access in policy.toml.',
           machine: name,
         };
@@ -1239,7 +1429,7 @@ export function createMockLink(mode = '') {
     } else if (spec && !machineAllowed.includes(tool)) {
       throw {
         code: 'denied',
-        message: `Principal "phone" (role "${role}") may not call ${tool}.`,
+        message: `Principal "phone" (role "${roleFor(name)}") may not call ${tool}.`,
         hint: 'Ask the machine owner to grant access in policy.toml.',
         machine: name,
       };
@@ -1271,7 +1461,7 @@ export function createMockLink(mode = '') {
       case 'meta.whoami':
         return {
           principal: 'phone',
-          role,
+          role: roleFor(name),
           door: kind === 'app' ? 'ssh' : 'http',
           node: name,
           delegate: false,
@@ -1341,7 +1531,7 @@ export function createMockLink(mode = '') {
           }
         }
         const all = [
-          isPrimaryOffline
+          isPrimaryOffline || !machines.tower.reachable
             ? { machine: 'tower', reachable: false, error: machines.tower.error }
             : {
                 machine: 'tower',
@@ -1354,32 +1544,38 @@ export function createMockLink(mode = '') {
                 arch: 'x86_64',
                 latency_ms: 0,
               },
-          {
-            machine: 'pi',
-            reachable: true,
-            node: 'pi',
-            system: 'linux',
-            version: isMachineOld('pi') ? OLD_FIXTURE_VERSION : isMixed ? '0.2.0' : '0.1.0',
-            build: isMachineOld('pi') ? OLD_FIXTURE_BUILD : 'mock00000000',
-            os: 'linux',
-            arch: 'aarch64',
-            latency_ms: 4,
-          },
-          {
-            machine: 'studio',
-            reachable: true,
-            node: 'studio',
-            system: 'macos',
-            version: isMachineOld('studio') ? OLD_FIXTURE_VERSION : '0.1.0',
-            build: isMachineOld('studio') ? OLD_FIXTURE_BUILD : 'mock00000000',
-            os: 'macos',
-            arch: 'aarch64',
-            latency_ms: 11,
-          },
+          machines.pi.reachable
+            ? {
+                machine: 'pi',
+                reachable: true,
+                node: 'pi',
+                system: 'linux',
+                version: isMachineOld('pi') ? OLD_FIXTURE_VERSION : isMixed ? '0.2.0' : '0.1.0',
+                build: isMachineOld('pi') ? OLD_FIXTURE_BUILD : 'mock00000000',
+                os: 'linux',
+                arch: 'aarch64',
+                latency_ms: 4,
+              }
+            : { machine: 'pi', reachable: false, error: machines.pi.error },
+          machines.studio.reachable
+            ? {
+                machine: 'studio',
+                reachable: true,
+                node: 'studio',
+                system: 'macos',
+                version: isMachineOld('studio') ? OLD_FIXTURE_VERSION : '0.1.0',
+                build: isMachineOld('studio') ? OLD_FIXTURE_BUILD : 'mock00000000',
+                os: 'macos',
+                arch: 'aarch64',
+                latency_ms: 11,
+              }
+            : { machine: 'studio', reachable: false, error: machines.studio.error },
           machines.laptop.reachable
             ? { machine: 'laptop', reachable: true, node: 'laptop', system: 'linux', version: '0.1.0', os: 'linux', arch: 'x86_64', latency_ms: 8 }
             : { machine: 'laptop', reachable: false, error: machines.laptop.error },
-          { machine: 'nas', reachable: false, error: machines.nas.error },
+          machines.nas.reachable
+            ? { machine: 'nas', reachable: true, node: 'nas', system: 'linux', version: '0.1.0', os: 'linux', arch: 'x86_64', latency_ms: 12 }
+            : { machine: 'nas', reachable: false, error: machines.nas.error },
         ];
         if (isFirst) {
           all.push({ machine: 'mini', reachable: false, error: machines.mini.error });
@@ -1571,7 +1767,7 @@ export function createMockLink(mode = '') {
         throw { code: 'invalid_args', message: 'Specify a device name or invite id.', hint: null, machine: name };
       }
       case 'sys.info':
-        return m.sys;
+        return mockSysInfo(name, m, args);
       case 'sys.procs': {
         const rawList = Array.isArray(m.procs) ? m.procs : [];
         const needle = args?.filter ? String(args.filter).toLowerCase() : '';
@@ -1868,6 +2064,10 @@ export function createMockLink(mode = '') {
       const recent = window.__LEGION_MOCK_CALLS__ || (window.__LEGION_MOCK_CALLS__ = []);
       recent.push({ tool, args, on: on ?? null });
       if (recent.length > 200) recent.splice(0, recent.length - 200);
+      // Tests that must see the screen before a machine answers hold the answer here.
+      if (typeof window.__LEGION_MOCK_CALL_GATE__ === 'function') {
+        await window.__LEGION_MOCK_CALL_GATE__({ tool, args, on: on ?? null });
+      }
     }
     if (kind === 'app' && !on && !MOCK_ANY_NODE_TOOLS.has(tool)) {
       throw {
@@ -1927,7 +2127,7 @@ export function createMockLink(mode = '') {
         ready: false,
         nodes: [],
         needs: isPair || isRepair ? 'pairing' : 'token',
-        can_scan: true,
+        can_scan: !flags.has('desktop'),
         health: { ok: true, node: activeNode, version: '0.1.0' },
       };
     }
@@ -2092,7 +2292,7 @@ export function createMockLink(mode = '') {
     return {
       ready: true,
       needs: null,
-      can_scan: kind === 'app',
+      can_scan: kind === 'app' && !flags.has('desktop'),
       health: { ok: true, node: activeNode, version: '0.1.0' },
       nodes,
       routes,
@@ -2129,6 +2329,9 @@ export function createMockLink(mode = '') {
       };
     }
     const target = options?.on || activeNode;
+    if (mockFails(target, 'tools')) {
+      throw { code: 'failed', message: `${target} did not list its tools.`, hint: null, machine: target };
+    }
     if (!machines[target] || !machines[target].reachable) {
       throw (
         machines[target]?.error || {
@@ -2251,10 +2454,11 @@ export function createMockLink(mode = '') {
   }
 
   async function deviceName() {
-    return 'My phone';
+    return flags.has('desktop') ? 'Laptop' : 'My phone';
   }
 
   async function scanInvite() {
+    if (flags.has('desktop')) return 'legion-invite-1.' + btoa(JSON.stringify({ node: 'tower' }));
     return 'legion-invite-1.mock.scanned';
   }
 
@@ -2445,6 +2649,13 @@ export function createMockLink(mode = '') {
     window.__LEGION_MOCK_IMMERSIVE_CALLS__ = immersiveCalls;
     window.__LEGION_MOCK_KEEP_SCREEN_ON_CALLS__ = keepScreenOnCalls;
     window.__LEGION_MOCK_HAPTIC_CALLS__ = hapticCalls;
+    // Tests call this to make a program's processes exit and new ones with the same name start.
+    window.__LEGION_MOCK_RESPAWN__ = (machine, name) => {
+      const group = (machines[machine]?.procs || []).find((g) => g.name === name);
+      if (!group) return false;
+      group.members = (group.members || []).map((mem) => ({ pid: mem.pid + 1000, start_time: isoAgo(2) }));
+      return true;
+    };
     window.__LEGION_MOCK_TRIGGER_WINDOW_HIDDEN__ = () => {
       if (mockImmersiveActive) {
         mockImmersiveActive = false;
@@ -2556,6 +2767,7 @@ export function createMockLink(mode = '') {
     keepScreenOnCalls,
     hapticCalls,
     ...filesState.optionalLinkMethods,
+    ...mountMockShare(flags, { call, ...filesState.optionalLinkMethods }),
   };
 
   if (kind === 'app') {

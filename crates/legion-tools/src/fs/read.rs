@@ -1016,31 +1016,32 @@ struct HashResult {
 
 async fn hash(ctx: &Ctx, args: HashArgs) -> Result<HashResult, ToolError> {
     let path = check_fs_path(ctx.grant(), &args.path, Access::Read)?;
-    run_blocking(ctx, "fs.hash", move |cancel, mut progress| {
+    run_blocking(ctx, "fs.hash", move |cancel, progress| {
         let (mut file, meta) =
             super::open_regular_file(&path, "hash", "Pass a file path to fs.hash.")?;
         let total = meta.len();
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = [0u8; STREAM_CHUNK_BYTES];
-        let mut hashed: u64 = 0;
-        loop {
+        let state = std::sync::Mutex::new((0_u64, progress));
+        let (digest, hashed) = legion_xfer::hash::hash_open_file(&mut file, total, |n| {
             if cancel.is_cancelled() {
-                return Err(cancelled_error("fs.hash"));
+                return Err(io::ErrorKind::Interrupted.into());
             }
-            let n = file
-                .read(&mut buf)
-                .map_err(|error| map_io_error("hash", &path, error))?;
-            if n == 0 {
-                break;
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            let (bytes, progress) = &mut *state;
+            *bytes = bytes.saturating_add(n as u64).min(total);
+            progress.maybe_emit(|| json!({"bytes": *bytes, "total": total}));
+            Ok(())
+        })
+        .map_err(|error| {
+            if cancel.is_cancelled() {
+                cancelled_error("fs.hash")
+            } else {
+                map_io_error("hash", &path, error)
             }
-            hasher.update(&buf[..n]);
-            hashed += n as u64;
-            progress.maybe_emit(|| json!({"bytes": hashed, "total": total}));
-        }
+        })?;
         Ok(HashResult {
             path: path_to_string(&path),
             size: hashed,
-            hash: format_blake3(hasher.finalize()),
+            hash: digest.to_string(),
         })
     })
     .await

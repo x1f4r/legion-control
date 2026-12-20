@@ -75,27 +75,58 @@ test('the scripts and Rust legs run across Linux, macOS and Windows, and UI brow
 
   const rust = job('rust');
   assert.match(rust, /'?\["ubuntu-latest", "macos-latest", "windows-latest"\]'?|\[ubuntu-latest, macos-latest, windows-latest\]/);
-  assert.match(rust, /bash scripts\/check\.sh rust/);
-  assert.match(rust, /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
-  assert.match(rust, /cargo build --lib -p legion-link --features ssh --locked --target aarch64-linux-android/);
-  assert.match(rust, /cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios/);
+  const split = "runner.os != 'Linux' && github.event_name != 'workflow_dispatch'";
+  assert.ok(rust.includes("bash scripts/check.sh ${{ " + split + " && 'rust-tests' || 'rust' }}"));
+  assert.ok(scripts.includes("Check formatting and Clippy\n        if: " + split));
+  assert.match(scripts, /cargo fmt --all --check\s+cargo clippy --workspace --all-targets --locked -- -D warnings/);
+  assert.match(read('scripts/check.sh'), /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
+  assert.match(job('rust-link'), /cargo build --lib -p legion-link --features ssh --locked --target aarch64-linux-android/);
+  assert.match(scripts, /Cross-check legion-link for iOS\n +if: runner.os == 'macOS'/);
+  for (const target of ['aarch64-apple-ios', 'aarch64-apple-ios-sim']) {
+    assert.ok(scripts.split('\n').some(line => line.trim() === `cargo build --lib -p legion-link --features ssh --locked --target ${target}`));
+  }
 
   const ui = job('ui-browser');
-  assert.match(ui, /node --test apps\/ui\/test\/browser\.test\.mjs/);
+  assert.match(ui, /node --test apps\/ui\/test\/browser-ci\.mjs/);
+  assert.match(read('apps/ui/test/browser-ci.mjs'), /await import\('\.\/browser\.test\.mjs'\)/);
 });
 
-test('sync throughput runs independently of native tests in the full release profile', () => {
+test('Rust CI keeps all native tests, isolated builds and release throughput checks', () => {
+  const native = job('rust');
+  assert.match(native, /LEGION_TEST_JOBS: .*runner.os == 'Windows' && '3' \|\| '5'/);
+  assert.match(native, /LEGION_TEST_GROUP: .*runner.os == 'Windows' && 'native' \|\| 'all'/);
+  const disk = job('windows-disk');
+  assert.match(disk, /runs-on: windows-latest/);
+  assert.equal(disk.match(/^    if: .+$/m)?.[0], native.match(/^    if: .+$/m)?.[0]);
+  assert.match(disk, /bash scripts\/check\.sh rust/);
+  assert.match(disk, /LEGION_TEST_GROUP: disk/);
+  assert.match(disk, /LEGION_TEST_JOBS: '1'/);
   const throughput = job('rust-throughput');
   assert.match(throughput, /\["ubuntu-latest", "windows-latest"\]/);
-  assert.equal(throughput.match(/^    if: .+$/m)?.[0], job('rust').match(/^    if: .+$/m)?.[0]);
-  assert.match(throughput, /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk -- --ignored --nocapture/);
-  assert.doesNotMatch(throughput, /ci-pr-profile|CARGO_PROFILE_RELEASE/);
+  const nativeGate = native.match(/^    if: \$\{\{ (.+) \}\}$/m)[1];
+  assert.equal(throughput.match(/^    if: .+$/m)?.[0], '    if: ${{ !cancelled() && (' + nativeGate + ') }}');
+  assert.match(throughput, /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk/);
+  const resilience = throughput.split('- name: Run Windows sync resilience tests')[1];
+  assert.ok(resilience && !resilience.includes('Measure 1,000-file apply throughput'));
+  assert.ok(resilience.includes("if: ${{ !cancelled() && runner.os == 'Windows' }}"));
+  assert.match(resilience, /bash scripts\/check\.sh rust-tests\s+env:\s+LEGION_TEST_GROUP: resilience\s+LEGION_TEST_JOBS: '1'/);
+  assert.doesNotMatch(native + throughput, /ci-pr-profile|CARGO_PROFILE_RELEASE/);
+  const isolated = job('rust-move-between-places');
+  assert.match(isolated, /cargo test -p legion-net -p legion-cli --features move-between-places --locked/);
+  assert.match(isolated, /for dir in crates\/\*\/; do[\s\S]*cargo test -p "\$crate" --no-run --locked/);
+  // The staggered jobs still run after failures and keep the dispatch filters.
+  const gate = isolated.match(/^    if: \$\{\{ (.+) \}\}$/m)[1];
+  for (const id of ['scripts', 'rust-link', 'script-lint', 'ui-browser', 'audit']) {
+    assert.equal(job(id).match(/^    if: .+$/m)?.[0], '    if: ${{ !cancelled() && (' + gate + ') }}');
+  }
 });
 
 test('the sealed-session interop test runs on Linux against a pinned pre-sealed legion, never skipped', () => {
-  const rust = job('rust');
+  const rust = job('rust-link');
+  assert.match(rust, /runs-on: ubuntu-latest/);
+  assert.match(rust, /cargo build --locked -p legion-cli --bin legion/);
   const build = /- name: Build a pre-sealed legion for the interop tests\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
-  assert.match(build, /if: runner\.os == 'Linux'/);
+  assert.doesNotMatch(build, /^ +if:/m);
   // Main has sealed sessions itself, so the older peer must be a fixed commit from before them.
   assert.match(build, /INTEROP_BASE: [0-9a-f]{40}\n/);
   assert.match(build, /git fetch --no-tags --depth=1 origin "\$INTEROP_BASE"/);
@@ -120,8 +151,8 @@ test('only private-data reads a repository secret in checks.yml', () => {
 });
 
 test('every shell script goes through ShellCheck, and every PowerShell script through a pinned PSScriptAnalyzer', () => {
-  assert.match(job('shellcheck'), /git ls-files -z -- '\*\.sh' \| xargs -0 shellcheck -S warning/);
-  const powershell = job('powershell');
+  assert.match(job('script-lint'), /git ls-files -z -- '\*\.sh' \| xargs -0 shellcheck -S warning/);
+  const powershell = job('script-lint');
   const versions = [...powershell.matchAll(/PSScriptAnalyzer -RequiredVersion (\S+)/g)].map(match => match[1]);
   assert.equal(versions.length, 2, 'installed and imported at a version named both times');
   assert.equal(versions[0], versions[1]);
@@ -143,7 +174,7 @@ test('Dependabot proposes weekly updates for the actions, Cargo and the UI brows
 test('legion-app.yml covers every platform with timeouts, credential-free checkouts, and no secrets', () => {
   const appWorkflow = read('.github/workflows/legion-app.yml');
   const appJobs = jobs(appWorkflow);
-  for (const id of ['rust-check', 'android', 'linux-desktop', 'ios', 'macos-desktop', 'windows-desktop']) {
+  for (const id of ['rust-check', 'android', 'linux-desktop', 'ios', 'ios-ipa', 'macos-desktop', 'windows-desktop']) {
     assert.ok(appJobs.has(id), `legion-app.yml has no job ${id}`);
   }
   for (const [id, lines] of appJobs) {
@@ -158,7 +189,7 @@ test('legion-app.yml covers every platform with timeouts, credential-free checko
   assert.match(appWorkflow, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \|\| \(github\.event_name == 'push' && github\.ref != 'refs\/heads\/main'\) \}\}/);
 
   // Every platform build job in legion-app.yml and legion-release.yml must stamp LEGION_BUILD_SEQUENCE.
-  for (const id of ['android', 'linux-desktop', 'ios', 'macos-desktop', 'windows-desktop']) {
+  for (const id of ['android', 'linux-desktop', 'ios', 'ios-ipa', 'macos-desktop', 'windows-desktop']) {
     const body = appJobs.get(id).join('\n');
     assert.match(body, /LEGION_BUILD_SEQUENCE/, `legion-app.yml:${id} does not stamp LEGION_BUILD_SEQUENCE`);
     assert.match(
@@ -204,6 +235,13 @@ test('legion-app.yml covers every platform with timeouts, credential-free checko
     'scripts/build-desktop-preview.mjs must build the static x86_64-unknown-linux-musl Linux node binary',
   );
   assert.match(appJobs.get('ios').join('\n'), /rm -rf src-tauri\/gen\/apple\/build/);
+  const ipa = appJobs.get('ios-ipa').join('\n');
+  const iosGate = appJobs.get('ios').find(line => line.startsWith('    if: ')).slice(8);
+  assert.equal(ipa.match(/^    if: .+$/m)?.[0], '    if: ${{ !cancelled() && (' + iosGate + ') }}');
+  assert.match(ipa, /rm -rf src-tauri\/gen\/apple\/build/);
+  assert.match(ipa, /cargo tauri ios build --target aarch64 --no-sign --ci/);
+  assert.match(ipa, /check-binary-paths\.mjs/);
+  assert.match(ipa, /path: \$\{\{ steps\.build_ipa\.outputs\.ipa_path \}\}/);
   assert.match(appJobs.get('macos-desktop').join('\n'), /rm -rf src-tauri\/target\/release\/bundle/);
   assert.match(
     appJobs.get('windows-desktop').join('\n'),
@@ -357,7 +395,7 @@ test('legion-app.yml preview desktop builds are workflow_dispatch-only, use vars
   assert.match(dispatchBlock, / {6}sequence:\n(?: {8}.*\n)*? {8}type: string\n {8}default: ''/);
 
   // Non-desktop jobs never read LEGION_PREVIEW_UPDATE_PUBKEY.
-  for (const id of ['rust-check', 'android', 'ios']) {
+  for (const id of ['rust-check', 'android', 'ios', 'ios-ipa']) {
     assert.doesNotMatch(
       appJobs.get(id).join('\n'),
       /LEGION_PREVIEW_UPDATE_PUBKEY|build-desktop-preview\.mjs/,
@@ -484,4 +522,48 @@ test('legion-app.yml:android restores and saves slim Gradle wrapper/dependency c
   assert.match(androidBody, /retry-gradle\.sh"? -- \.\/gradlew :app:testUniversalDebugUnitTest/);
   const triggerMatches = appWorkflow.match(/'scripts\/retry-gradle\.sh'/g) ?? [];
   assert.equal(triggerMatches.length, 2, 'legion-app.yml push and pull_request paths must both watch scripts/retry-gradle.sh');
+});
+
+test('the node, UI and native app packages advertise the same release version', () => {
+  const app = 'apps/legion-app/src-tauri';
+  const version = read('Cargo.toml').match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+  assert.ok(version, 'missing workspace version');
+  for (const [file, pattern] of [
+    [app + '/Cargo.toml', /^version\s*=\s*"([^"]+)"/m],
+    ['apps/ui/views/settings.js', /export const UI_VERSION = '([^']+)'/],
+    [app + '/gen/android/app/build.gradle.kts', /^\s*versionName\s*=\s*"([^"]+)"/m],
+    [app + '/gen/apple/project.yml', /CFBundleShortVersionString:\s*(\S+)/],
+    [app + '/gen/apple/legion-app_iOS/Info.plist', /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/],
+  ]) {
+    assert.equal(read(file).match(pattern)?.[1], version, file);
+  }
+});
+
+test('only PR checks use the fast profile and desktop PRs still exercise both packaging and updates', () => {
+  for (const file of workflows) {
+    for (const [id, lines] of jobs(read(file))) {
+      for (const step of lines.join('\n').split(/^      - /m)) {
+        if (step.includes('bash scripts/ci-pr-profile.sh')) {
+          assert.match(step, /^        if: github\.event_name == 'pull_request'$/m, `${file}: ${id}`);
+        }
+      }
+    }
+  }
+  const app = jobs(read('.github/workflows/legion-app.yml'));
+  for (const platform of ['linux', 'macos', 'windows']) {
+    const desktop = app.get(`${platform}-desktop`).join('\n');
+    assert.match(desktop, /fail-fast: false/);
+    if (platform === 'macos') {
+      const bundle = app.get('macos-bundle').join('\n');
+      assert.ok(desktop.includes(`github.event_name == 'pull_request' && '["update"]' || '["full"]'`));
+      assert.match(desktop, /steps: &macos_steps/);
+      assert.match(bundle, /^    if: github\.event_name == 'pull_request'$/m);
+      assert.match(bundle, /phase: \[bundle\]/);
+      assert.match(bundle, /steps: \*macos_steps/);
+    } else {
+      assert.ok(desktop.includes(`github.event_name == 'pull_request' && '["bundle","update"]' || '["full"]'`));
+    }
+    assert.match(desktop, /- id: build\n +if: matrix.phase != 'update'/);
+    assert.match(desktop, /- name: Verify .* self-update from local node .*\n +if: matrix.phase != 'bundle'/);
+  }
 });

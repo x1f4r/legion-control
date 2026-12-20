@@ -10,6 +10,7 @@ import {
   emergencyAbort,
   hasImageMagic,
   realPowerRefusal,
+  realPowerTiming,
   redactSecrets,
   shouldRunStep,
   validateThumbReply,
@@ -25,6 +26,28 @@ test('--real-power is refused unless CI=true says this is a throwaway runner', (
   }
   assert.equal(realPowerRefusal({ realPower: true }, { CI: 'true' }), null);
   assert.equal(realPowerRefusal({ realPower: false }, {}), null);
+  const github = { CI: 'true', GITHUB_ACTIONS: 'true' };
+  for (const runner of [undefined, 'self-hosted']) {
+    assert.match(realPowerRefusal({ realPower: true }, { ...github, RUNNER_ENVIRONMENT: runner }), /GitHub-hosted/);
+  }
+  assert.equal(realPowerRefusal({ realPower: true }, { ...github, RUNNER_ENVIRONMENT: 'github-hosted' }), null);
+});
+
+test('only hosted GitHub PR jobs shorten the real power countdown and bound each call', () => {
+  const pr = { CI: 'true', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', GITHUB_EVENT_NAME: 'pull_request' };
+  const timing = realPowerTiming(600, pr);
+  assert.deepEqual(timing, { maximum: 600, delay: 90, timeout: 10_000 });
+  assert.ok(timing.delay * 1000 - 6 * timing.timeout >= 30_000);
+  for (const env of [
+    {}, { CI: 'true' }, { ...pr, CI: 'false' }, { ...pr, GITHUB_ACTIONS: undefined },
+    { ...pr, RUNNER_ENVIRONMENT: 'self-hosted' }, { ...pr, RUNNER_ENVIRONMENT: undefined },
+    { ...pr, GITHUB_EVENT_NAME: 'workflow_dispatch' }, { ...pr, GITHUB_EVENT_NAME: 'push' },
+  ]) {
+    assert.deepEqual(realPowerTiming(600, env), { maximum: 600, delay: 600, timeout: undefined });
+  }
+  for (const invalid of [undefined, '600', 89, 90.5]) {
+    assert.throws(() => realPowerTiming(invalid, pr), /safe delay/);
+  }
 });
 
 test('the emergency abort is the operating system\'s own, and on Unix kills only the far node\'s runner', () => {

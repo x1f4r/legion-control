@@ -46,7 +46,7 @@ import {
   formatUpdateTechnicalRows,
 } from '../lib/updates.js';
 
-export const UI_VERSION = '0.1.0';
+export const UI_VERSION = '0.2.0';
 
 function capitalize(word) {
   const s = String(word || '');
@@ -238,6 +238,11 @@ function PairMachineSubpage({
     setScanning(true);
     try {
       const scanned = await link.scanInvite();
+      if (scanned && linkState?.can_scan === false) {
+        // Preview the target before using an invite from a screenshot.
+        ctrl.setInvite(scanned);
+        return;
+      }
       if (scanned) {
         setScanning(false);
         await ctrl.startPair({
@@ -271,8 +276,8 @@ function PairMachineSubpage({
   return html`
     <div>
       <p class="lede">
-        On the other machine, create an invite (or run <code>legion pair</code>), then scan its
-        code or paste the invite below.
+        On the other machine, create an invite (or run <code>legion pair</code>), then
+        ${canScan ? 'scan the code' : 'open a QR image'} or paste the invite below.
       </p>
       <label class="field">
         <span>Name for this device</span>
@@ -280,7 +285,7 @@ function PairMachineSubpage({
           type="text"
           value=${deviceName}
           onInput=${(e) => ctrl.setDeviceName(e.target.value)}
-          placeholder="phone"
+          placeholder=${canScan ? 'phone' : 'computer'}
           disabled=${busy}
         />
       </label>
@@ -356,15 +361,11 @@ function PairMachineSubpage({
             </div>
           `
         : null}
-      ${canScan
-        ? html`
-            <div class="actions">
-              <button type="button" class="btn primary full" disabled=${busy} onClick=${onScan}>
-                Scan QR code
-              </button>
-            </div>
-          `
-        : null}
+      <div class="actions">
+        <button type="button" class=${canScan ? 'btn primary full' : 'btn full'} disabled=${busy} onClick=${onScan}>
+          ${canScan ? 'Scan QR code' : 'Open QR image'}
+        </button>
+      </div>
       <form onSubmit=${onSubmit}>
         <label class="field">
           <span>Invite</span>
@@ -378,7 +379,7 @@ function PairMachineSubpage({
         </label>
         <div class="actions">
           <button type="submit" class=${canScan ? 'btn full' : 'btn primary full'} disabled=${busy}>
-            ${pairing ? 'Pairing…' : 'Pair machine'}
+            ${pairing ? 'Pairing…' : pairingNode ? 'Pair with ' + pairingNode : 'Pair machine'}
           </button>
           ${pairing
             ? html`

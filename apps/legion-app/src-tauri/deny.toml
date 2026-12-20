@@ -7,7 +7,7 @@ yanked = "deny"
 unmaintained = "all"
 unsound = "all"
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is unmaintained (no security vulnerability); pulled in transitively by russh-util 0.52.0 via russh 0.65.4. Legion itself uses jiff." },
+    { id = "RUSTSEC-2026-0543", reason = "The app lockfile includes unmaintained chrono 0.4.45 through tauri-utils and serde_with. Legion uses jiff." },
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error 1.0.4 is unmaintained (build-time proc-macro only, no runtime code); pulled in transitively by gtk/glib-macros 0.18 via tauri/wry on Linux." },
     { id = "RUSTSEC-2024-0429", reason = "glib 0.18.5 VariantStrIter unsoundness is pulled in transitively by gtk/webkit2gtk/wry/tauri on Linux; Legion never calls glib::VariantStrIter and cannot upgrade until Tauri moves off GTK3." },
     { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15.1 was merged into zbus 6.x (no security vulnerability); pulled in by zbus 5.19.0 and tauri-plugin-single-instance 2.5.5 until upstream migrates to zbus 6." },

@@ -41,11 +41,12 @@ use legion_tools::device::sessions::{
     DEFAULT_TERMINATE_GRACE, terminate_device_sessions_for_target,
 };
 use legion_tools::ext::def::parse_toml as parse_extension_toml;
+#[cfg(test)]
+use legion_tools::fav::FavoriteRecord;
 use legion_tools::fav::{
-    FavoriteRecord, FavoriteTombstone, FavoritesFile, MAX_FAVORITES_BYTES,
-    apply_favorites_merge_blocking, build_time_floor, compact_favorites, effective_stamp,
-    favorite_id, favorites_size_limit_error, format_timestamp, merge_favorites,
-    parse_favorites_bytes, sanitize_received_favorites,
+    FavoritesFile, MAX_FAVORITES_BYTES, apply_favorites_merge_blocking, build_time_floor,
+    compact_favorites, favorite_id, favorites_size_limit_error, merge_favorites,
+    parse_favorites_bytes, rewrite_favorite_incarnation, sanitize_received_favorites,
 };
 use legion_tools::proj::ProjectsFile;
 use legion_xfer::hash::{Hash, hash_bytes};
@@ -1266,6 +1267,31 @@ async fn apply_local_write(
             )
             .await;
 
+        if merge_outcome
+            .favorites
+            .entries
+            .values()
+            .any(|rec| rec.machine == ctx.node_name())
+        {
+            let paths_id = ctx.paths().clone();
+            let merged_favs = merge_outcome.favorites.clone();
+            let node_name = ctx.node_name().to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                legion_tools::fav_identity::record_uncaptured_entries_blocking(
+                    &paths_id,
+                    &merged_favs,
+                    &node_name,
+                );
+            })
+            .await;
+            legion_tools::fav_identity::spawn_post_merge_refresh(
+                ctx.node(),
+                ctx.door(),
+                ctx.device().map(str::to_owned),
+                ctx.credential_expires(),
+            );
+        }
+
         return Ok(WriteOutcome {
             document: "favorites.toml".to_owned(),
             hash_before,
@@ -1774,43 +1800,20 @@ fn plan_favorites_migration(
             continue;
         }
 
-        // Advance past both the old entry's updated_at and any prior tombstone at `new_id` so the
-        // tombstone for `old_id` and the new live incarnation at `new_id` win cleanly across CRDT
-        // merges.
-        let mut stamp_ts = effective_stamp(now, Some(&old_rec.updated_at), floor);
-        if let Some(prev_tomb) = file.removed.remove(&new_id) {
-            stamp_ts = effective_stamp(stamp_ts, Some(&prev_tomb.removed_at), floor);
+        if let Some((migrated_id, _)) = rewrite_favorite_incarnation(
+            &mut file,
+            &old_id,
+            new_name,
+            old_rec.path.clone(),
+            new_name,
+            now,
+            floor,
+        ) {
+            moved.push(format!(
+                "favorites.{old_id} -> {migrated_id} ({old_name} -> {new_name}: {})",
+                old_rec.path
+            ));
         }
-        let stamp = format_timestamp(stamp_ts);
-
-        file.entries.remove(&old_id);
-        file.removed.insert(
-            old_id.clone(),
-            FavoriteTombstone {
-                removed_at: stamp.clone(),
-                removed_on: new_name.to_owned(),
-            },
-        );
-        let migrated = FavoriteRecord {
-            machine: new_name.to_owned(),
-            path: old_rec.path.clone(),
-            kind: old_rec.kind,
-            label: old_rec.label.clone(),
-            pinned: old_rec.pinned,
-            added_at: stamp.clone(),
-            added_by: old_rec.added_by.clone(),
-            updated_at: stamp.clone(),
-            updated_on: new_name.to_owned(),
-            label_updated_at: stamp.clone(),
-            label_updated_on: new_name.to_owned(),
-            pinned_updated_at: stamp,
-            pinned_updated_on: new_name.to_owned(),
-        };
-        file.entries.insert(new_id.clone(), migrated);
-        moved.push(format!(
-            "favorites.{old_id} -> {new_id} ({old_name} -> {new_name}: {})",
-            old_rec.path
-        ));
     }
 
     if !moved.is_empty() && is_symlink {
@@ -8584,5 +8587,79 @@ removed_on = \"box-a\"
                 orig_fav
             );
         }
+    }
+
+    #[tokio::test]
+    async fn favorites_config_write_captures_identities_synchronously_while_debounced() {
+        use legion_core::{Call, Door, Node, Paths};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let notes = home.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(&home);
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+        std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
+
+        let target_file = notes.join("synced-doc.md");
+        std::fs::write(&target_file, b"hello").unwrap();
+
+        // Pre-stamp `last_pass_unix_ms` to now so `spawn_post_merge_refresh` is debounced,
+        // ensuring only the synchronous post-merge identity capture records `id` (kills U2).
+        let sc = legion_tools::fav_identity::IdentitySidecar {
+            last_pass_unix_ms: Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+            ),
+            ..Default::default()
+        };
+        legion_tools::fav_identity::save_sidecar(&paths, &sc).unwrap();
+
+        let path_str = target_file.to_string_lossy().into_owned();
+        let id = favorite_id("tower", &path_str);
+        let mut favs = FavoritesFile::default();
+        favs.entries.insert(
+            id.clone(),
+            FavoriteRecord {
+                machine: "tower".to_owned(),
+                path: path_str,
+                kind: legion_tools::fav::FavoriteKind::File,
+                label: None,
+                pinned: false,
+                added_at: "2026-11-24T10:00:00.000Z".to_owned(),
+                added_by: "owner".to_owned(),
+                updated_at: "2026-11-24T10:00:00.000Z".to_owned(),
+                updated_on: "pi".to_owned(),
+                label_updated_at: "2026-11-24T10:00:00.000Z".to_owned(),
+                label_updated_on: "pi".to_owned(),
+                pinned_updated_at: "2026-11-24T10:00:00.000Z".to_owned(),
+                pinned_updated_on: "pi".to_owned(),
+            },
+        );
+        let content = favs.to_toml_string();
+
+        let fleet = Fleet::new(&paths);
+        let mut reg = Registry::new();
+        register(&mut reg, fleet);
+        let node = Node::new(paths.clone(), reg);
+
+        node.call(Call::new(
+            Door::Cli,
+            "config.write",
+            json!({
+                "document": "favorites.toml",
+                "content": content,
+            }),
+        ))
+        .await
+        .unwrap();
+
+        let after = legion_tools::fav_identity::load_sidecar(&paths);
+        assert!(
+            after.entries.contains_key(&id),
+            "favorites.toml merge must synchronously record identity for newly synced local entries"
+        );
     }
 }

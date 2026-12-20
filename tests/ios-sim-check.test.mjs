@@ -21,7 +21,7 @@ const WORKFLOW = path.join(REPO_ROOT, '.github', 'workflows', 'legion-app.yml');
  *   so attempt 2 can prove `ios-sim-check.sh` wiped app data before relaunching
  * - `requireCleanData`: if true, fails pairing if the stale marker file still exists on launch
  */
-function makeFakeSimEnv(t, { attempts }) {
+function makeFakeSimEnv(t, { attempts, bootFailsOnce = false, backupFailure = false, screenshotFailure = false }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ios-sim-check-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -89,6 +89,7 @@ exit 0
     `#!/usr/bin/env bash
 set -euo pipefail
 cat >/dev/null
+if ${backupFailure}; then echo "Backup check failed" >&2; exit 1; fi
 echo "Verified isExcludedFromBackup == true for $2"
 exit 0
 `,
@@ -179,12 +180,18 @@ fs.appendFileSync(callLog, args.join(' ') + '\\n');
 if (args[0] !== 'simctl') process.exit(0);
 const sub = args[1];
 
+if (sub === 'bootstatus' && ${bootFailsOnce}) {
+  const calls = fs.readFileSync(callLog, 'utf8').match(/simctl bootstatus/g);
+  if (calls.length === 1) process.exit(1);
+}
+
 if (sub === 'get_app_container') {
   console.log(dataDir);
   process.exit(0);
 }
 
 if (sub === 'io' && args[3] === 'screenshot') {
+  if (${screenshotFailure}) process.exit(1);
   const out = args[4];
   fs.writeFileSync(out, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   process.exit(0);
@@ -273,6 +280,10 @@ test('ios-sim-check.sh has valid bash syntax and is wired into legion-app.yml', 
   const workflow = fs.readFileSync(WORKFLOW, 'utf8');
   assert.match(workflow, /bash scripts\/ios-sim-check\.sh/);
   assert.match(workflow, /'scripts\/ios-sim-check\.sh'/);
+  assert.match(workflow, /device: \[iphone, ipad\]/);
+  assert.match(workflow, /SIM_KIND: \$\{\{ matrix\.device \}\}/);
+  assert.match(workflow, /--kind "\$SIM_KIND"/);
+  assert.match(workflow, /name: legion-ios-screenshots-\$\{\{ matrix\.device \}\}/);
   assert.match(fs.readFileSync(SCRIPT, 'utf8'), /ios-sim-resume\.sh/);
 });
 
@@ -419,7 +430,51 @@ test('ios-sim-check.sh resets app data on simulator and passes on attempt 2/2 af
   assert.match(res.stdout, /iphone pairing completed after/);
   assert.match(res.stdout, /iphone initial media check passed after/);
   assert.equal(fs.existsSync(envSetup.staleMarker), false);
+
+  const calls = fs.readFileSync(envSetup.callLog, 'utf8');
+  assert.equal(calls.match(/simctl shutdown/g)?.length, 1, 'keep the simulator warm until final cleanup');
+  assert.match(calls, /simctl uninstall.*?simctl install.*?simctl launch.*?simctl shutdown/s);
+  assert.match(calls, /iphone-timeout\.png/);
+  assert.match(calls, /simctl spawn .* log show --last/);
 });
+
+const fastPass = {
+  readyDelayMs: 0,
+  steps: [{ report: { ok: true, image_width: 16, video_width: 64, ipc_isolation_ok: true } }],
+};
+
+test('ios-sim-check.sh still shuts down and retries a failed boot', (t) => {
+  if (process.platform === 'win32') return;
+  const env = makeFakeSimEnv(t, { attempts: [fastPass], bootFailsOnce: true });
+  const result = runCheckScript(env);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const calls = fs.readFileSync(env.callLog, 'utf8');
+  assert.match(calls, /simctl bootstatus .* -b\nsimctl shutdown .*\nsimctl bootstatus .* -b/);
+});
+
+test('ios-sim-check.sh waits for fixture setup and never launches against a failed fixture', (t) => {
+  if (process.platform === 'win32') return;
+  const env = makeFakeSimEnv(t, { attempts: [] });
+  fs.appendFileSync(env.fixtureScript, '\nprocess.exitCode = 1;\n');
+  const result = runCheckScript(env);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.equal(result.stdout.match(/Failed iphone at stage: fixture setup/g)?.length, 2);
+  assert.doesNotMatch(fs.readFileSync(env.callLog, 'utf8'), /simctl launch/);
+});
+
+for (const failure of ['backupFailure', 'screenshotFailure']) {
+  test(`ios-sim-check.sh fails and cleans up on ${failure}`, (t) => {
+    if (process.platform === 'win32') return;
+    const env = makeFakeSimEnv(t, { attempts: [fastPass], [failure]: true });
+    const result = runCheckScript(env);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, failure === 'backupFailure' ? /Backup check failed/ : /after three attempts/);
+    const calls = fs.readFileSync(env.callLog, 'utf8');
+    assert.match(calls, /iphone-dark\.png/);
+    assert.match(calls, /simctl terminate .*\nsimctl shutdown .*\n$/);
+    assert.doesNotMatch(result.stdout, /attempt 2\/2/);
+  });
+}
 
 test('ios-sim-check.sh does not retry when failure occurs after media stage was reached', (t) => {
   if (process.platform === 'win32') return;

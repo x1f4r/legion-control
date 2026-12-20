@@ -16,13 +16,13 @@ pub use error::{ErrorBody, ErrorCode};
 pub use events::{Event, EventSink};
 pub use methods::{
     CallParams, CancelParams, CancelResult, EventKind, EventParams, FanOut, HelloParams,
-    HelloResult, MachineOutcome, Target, ToolsParams, ToolsResult,
+    HelloResult, MachineOutcome, Target, ToolList, ToolsParams, ToolsResult,
 };
 pub use rpc::{
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Id, METHOD_NOT_FOUND, Notification, Outcome,
     PARSE_ERROR, Request, Response, RpcError, TOOL_ERROR, Version, method,
 };
-pub use spec::{Effect, ToolSpec};
+pub use spec::{Effect, ToolFilter, ToolSpec};
 
 /// The protocol this build speaks. A node refuses a `hello` naming another one, so it moves only
 /// when an old client could misread a new node; new tools and new optional fields leave it alone.

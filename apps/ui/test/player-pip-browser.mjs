@@ -220,6 +220,12 @@ browserTest(
         await ctx.addInitScript(() => {
           let pipEl = null;
           window.__pipAudit = { requestCalls: 0, exitCalls: 0 };
+          const session = navigator.mediaSession;
+          const setPosition = session.setPositionState.bind(session);
+          session.setPositionState = (state) => {
+            setPosition(state);
+            window.__pipAudit.position = state ?? null;
+          };
           Object.defineProperty(document, 'pictureInPictureEnabled', {
             configurable: true,
             get: () => true,
@@ -315,6 +321,12 @@ browserTest(
           null,
           'video playing at seeked position before PiP',
         );
+        await tracker.waitForFn(
+          page,
+          () => window.__pipAudit.position?.position >= 0.25,
+          null,
+          'system playback position updated after seek',
+        );
         const beforePip = await page.evaluate(() => {
           const v = document.querySelector('.player-video-wrap video');
           return {
@@ -396,6 +408,12 @@ browserTest(
         }));
         assert.equal(finalAudit.inPip, false, 'closing video viewer must exit active PiP');
         assert.equal(finalAudit.audit.exitCalls, 2);
+        await tracker.waitForFn(
+          page,
+          () => navigator.mediaSession.metadata === null && window.__pipAudit.position === null,
+          null,
+          'system title and position cleared on close',
+        );
 
         // Music player NEVER shows a PiP button even when pictureInPictureEnabled is true.
         await page.goto(`${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FMusic%2FAlbum`, {
@@ -467,7 +485,7 @@ browserTest(
       });
       await tracker.waitForLocator(page.locator('.split-left .split-label-fact', { hasText: /^2$/ }), 'fleet loaded');
       await page.goto(`${server.url}/#/machines/tower`, { waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(page.getByText('Health'), 'tower Overview visible');
+      await tracker.waitForLocator(page.locator('.ov-rows'), 'tower Overview visible');
 
       // Wait for at least one periodic 5 s Overview poll while visible to prove polling is active.
       const countAfterMount = readAuditEntries(fleet.auditPath).length;

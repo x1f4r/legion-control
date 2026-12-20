@@ -2386,7 +2386,7 @@ browserTest(
     const browser = await launchBrowser({ autoplay: true });
     const consoleErrors = [];
     const pageErrors = [];
-    const toolResponses = [];
+    const toolRequests = [];
 
     try {
       const context = await browser.newContext({ viewport: { width: 1100, height: 720 }, colorScheme: 'dark' });
@@ -2395,17 +2395,11 @@ browserTest(
         collectConsole: consoleErrors,
         collectPage: pageErrors,
       });
-      page.on('response', async (resp) => {
-        if (!resp.url().includes('/v1/call') || resp.request().method() !== 'POST') return;
-        try {
-          const reqBody = JSON.parse(resp.request().postData() || '{}');
-          if (reqBody.tool === 'fs.tags' || reqBody.tool === 'fs.thumb') {
-            const json = await resp.json();
-            toolResponses.push({ tool: reqBody.tool, args: reqBody.args, status: resp.status(), body: json });
-          }
-        } catch {
-          // Ignore aborted or non-JSON responses during teardown.
-        }
+      // Count requests even if a duplicate cancels the original before its body arrives.
+      page.on('request', (req) => {
+        if (!req.url().endsWith('/v1/call') || req.method() !== 'POST') return;
+        const { tool, args } = req.postDataJSON();
+        if (tool === 'fs.tags' || tool === 'fs.thumb') toolRequests.push({ tool, args });
       });
 
       tracker.setStep('real music folder listing embedded cover');
@@ -2545,6 +2539,8 @@ browserTest(
       await page.locator('.music-screen button[aria-label="Next track"]').click();
       await page.locator('.music-title', { hasText: '02 - plain_recording' }).waitFor();
       const untaggedTagsResp = await untaggedTagsRespPromise;
+      assert.equal(untaggedTagsResp.status(), 200);
+      const untaggedTagsJson = await untaggedTagsResp.json();
       await tracker.waitForFn(
         page,
         () => Boolean(document.querySelector('.music-cover-tile')) && !document.querySelector('img.music-cover'),
@@ -2555,18 +2551,9 @@ browserTest(
       assert.equal(await page.locator('.music-backdrop').count(), 0);
       assert.equal((await page.locator('.viewer').innerText()).includes('Unknown artist'), false);
 
-      const untaggedTagsJson = await untaggedTagsResp.json();
       const untaggedOk = untaggedTagsJson?.results?.find((item) => item.path === untaggedPath)?.ok;
       assert.equal(untaggedOk?.cover, false);
       assert.equal(untaggedOk?.title, undefined);
-      const untaggedHighResCall = toolResponses.find(
-        (r) =>
-          r.tool === 'fs.thumb' &&
-          r.args?.size === 1024 &&
-          Array.isArray(r.args?.paths) &&
-          r.args.paths.includes(untaggedPath),
-      );
-      assert.equal(untaggedHighResCall, undefined, 'Should skip high-res fs.thumb when real fs.tags reports cover: false');
 
       // 4. Folder-cover fallback: untagged track next to `cover.png` gets `cover: true` from real `fs.tags`
       //    and loads the decoded folder cover from real `fs.thumb`.
@@ -2626,6 +2613,12 @@ browserTest(
         'dusk_demo.wav folder cover image decoded',
       );
 
+      const untaggedCalls = toolRequests.filter(({ args }) => args.paths?.includes(untaggedPath));
+      assert.equal(untaggedCalls.filter(({ tool }) => tool === 'fs.tags').length, 1, 'Fetch tags once when advancing');
+      assert.ok(
+        !untaggedCalls.some(({ tool, args }) => tool === 'fs.thumb' && args.size === 1024),
+        'Should skip high-res fs.thumb when real fs.tags reports cover: false',
+      );
       assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);
       assert.deepEqual(pageErrors, [], `Page errors: ${pageErrors.join('; ')}`);
       await context.close();

@@ -4,7 +4,7 @@ exclude = ["apps/legion-app/src-tauri"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -28,18 +28,20 @@ ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast
 gethostname = "1.1.0"
 jiff = { version = "1.0.2", default-features = false, features = ["std"] }
 libc = "0.2.191"
-process-wrap = { version = "10.0.1", default-features = false }
+process-wrap = { version = "11.1.0", default-features = false }
 # In-process SSH client for mobile and app controllers (behind legion-link's `ssh` feature).
 # Uses the `ring` crypto backend rather than `aws-lc-rs` so cross-compilation to Android NDK and
 # iOS needs only a C compiler and no cmake or bindgen.
-russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring", "key-rsa", "key-ecdsa", "kex-dh", "kex-mlkem", "cipher-aes-ctr", "cipher-aes-gcm",
+] }
 same-file = "1.0.6"
 schemars = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_ignored = "0.1.14"
 # preserve_order keeps a result's fields in the order its type declares them, which is the order a
 # person reads them in.
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_path_to_error = "0.1.20"
 sha2 = "0.11.1"
 socket2 = "0.6.5"
@@ -52,10 +54,10 @@ toml = "1.2.2"
 # Edits fleet.toml and projects.toml in place, keeping the comments and layout a person gave them.
 toml_edit = { version = "0.25.20", default-features = false, features = ["parse", "display"] }
 unicode-normalization = "0.1.26"
-windows = { version = "0.62.2", default-features = false }
+windows = { version = "0.101.0", default-features = false }
 zeroize = "1.9.2"
 legion-os = { path = "crates/legion-os" }
-nix = { version = "0.31.1", default-features = false, features = ["signal"] }
+nix = { version = "0.32.0", default-features = false, features = ["signal"] }
 # Only what sys.info and sys.procs read: CPUs, memory and processes, disks, and user names.
 sysinfo = { version = "0.40.4", default-features = false, features = ["system", "disk", "user"] }
 base64 = "0.23.1"
@@ -82,6 +84,7 @@ rmcp = { version = "3.11.0", default-features = false }
 # The HTTP door: axum routes, hyper serves each connection so its timeouts and shutdown are ours,
 # http-body for the event stream's body. The versions are the ones rmcp's HTTP transport uses.
 axum = { version = "0.8.9", default-features = false }
+form_urlencoded = "1.2.3"
 http-body = "1.1.0"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["service", "tokio"] }
@@ -133,6 +136,19 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.color_quant]
 opt-level = 3
+
+# Large device and favorites registries stress TOML parsing under real sync
+# deadlines. Keep debug assertions and overflow checks in the test profile.
+[profile.test.package.toml]
+opt-level = 2
+[profile.test.package.toml_edit]
+opt-level = 2
+[profile.test.package.toml_parser]
+opt-level = 2
+[profile.test.package.toml_writer]
+opt-level = 2
+[profile.test.package.winnow]
+opt-level = 2
 
 [profile.release]
 # Produce a small, stripped static binary for fleet distribution. `panic` is intentionally left at

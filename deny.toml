@@ -9,9 +9,6 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 unmaintained = "all"
 unsound = "all"
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is unmaintained (no security vulnerability); pulled in transitively by rmcp 3.11.0 and schemars 1.2.3. Legion itself uses jiff and cannot drop chrono until upstream migrates." },
-]
 
 [licenses]
 confidence-threshold = 0.8

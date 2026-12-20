@@ -4439,9 +4439,14 @@ mod tests {
 
     #[tokio::test]
     async fn parked_streams_trim_buffers_cap_lru_and_stay_cheap_at_scale() {
-        fn pattern_byte(offset: u64) -> u8 {
-            ((offset.wrapping_mul(31).wrapping_add(17)) % 251) as u8
-        }
+        // A shared read-only fixture keeps the same byte at every file offset.
+        // Generate it once, outside the per-stream loops and RSS measurement.
+        static FILE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+            (0..8 * 1024 * 1024u64)
+                .map(|offset| ((offset * 31 + 17) % 251) as u8)
+                .collect()
+        });
+        let _ = std::sync::LazyLock::force(&FILE);
 
         #[cfg(target_os = "linux")]
         fn rss_bytes() -> u64 {
@@ -4502,7 +4507,6 @@ mod tests {
                         let _ = server_out.write_all(b"{\"protocol\":1}\n").await;
                         let mut reader = BufReader::new(server_in);
                         let mut line = String::new();
-                        let mut chunk = vec![0u8; 64 * 1024];
                         loop {
                             line.clear();
                             let n = tokio::select! {
@@ -4537,15 +4541,13 @@ mod tests {
                             let end = offset + actual;
                             let mut broken = false;
                             while pos < end {
-                                let step = usize::try_from(end - pos).unwrap().min(chunk.len());
-                                for (i, b) in chunk[..step].iter_mut().enumerate() {
-                                    *b = pattern_byte(pos + i as u64);
-                                }
+                                let step = usize::try_from(end - pos).unwrap().min(64 * 1024);
+                                let start = pos as usize;
                                 let write_ok = tokio::select! {
                                     biased;
                                     () = rx_cancel.cancelled() => false,
                                     () = rx_park.cancelled() => false,
-                                    res = server_out.write_all(&chunk[..step]) => res.is_ok(),
+                                    res = server_out.write_all(&FILE[start..start + step]) => res.is_ok(),
                                 };
                                 if !write_ok {
                                     broken = true;
@@ -4583,10 +4585,11 @@ mod tests {
                 let want = (len - done).min(scratch.len());
                 let n = stream.read(&mut scratch[..want]).await.unwrap();
                 assert!(n > 0, "unexpected EOF at offset {}", start + done as u64);
-                for (i, &b) in scratch[..n].iter().enumerate() {
-                    let off = start + (done + i) as u64;
-                    assert_eq!(b, pattern_byte(off), "byte mismatch at offset {off}");
-                }
+                let offset = start as usize + done;
+                assert!(
+                    scratch[..n] == FILE[offset..offset + n],
+                    "byte mismatch in {n} bytes at offset {offset}"
+                );
                 done += n;
             }
         }

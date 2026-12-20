@@ -17,6 +17,7 @@ import {
   seekAndWait,
   setTheme,
   startLegionServer,
+  startStaticUiServer,
   TEST_DIR,
   waitForImageLoaded,
   waitForLayoutSettled,
@@ -24,12 +25,15 @@ import {
 } from './browser-helpers.mjs';
 import { pictureContainerSet } from './picture-containers.mjs';
 import './files-browser.mjs';
+import './links-after-rename-browser.mjs';
 import './live-refresh-browser.mjs';
 import './long-names-browser.mjs';
 import './machine-browser.mjs';
+import './machine-overview-browser.mjs';
 import './player-background-browser.mjs';
 import './player-browser.mjs';
 import './player-pip-browser.mjs';
+import './share-browser.mjs';
 import './split-view-browser.mjs';
 import './ui-craft-browser.mjs';
 
@@ -276,7 +280,7 @@ browserTest(
     // Back to Machines and open tower.
     await page.locator('header.top button[aria-label="Back"]').click();
     await page.locator('a.machine', { hasText: 'tower' }).click();
-    await page.getByText('Health').waitFor();
+    await page.locator('.ov-rows').waitFor();
     assert.equal(
       await page.locator('.older-note').count(),
       0,
@@ -714,7 +718,7 @@ browserTest(
 
       if (SHOTS_DIR) {
         await p.goto(`${server.url}/?mock#/machines/tower`, { waitUntil: 'domcontentloaded' });
-        await p.getByText('Health').waitFor();
+        await p.locator('.ov-rows').waitFor();
         await setTheme(p, 'dark');
         await maybeShot(p, `mock-${label}-dark-overview`);
         await setTheme(p, 'light');
@@ -2178,13 +2182,13 @@ browserTest(
         'corrupt video must mint initial address plus at most one fresh recovery address (never loop)',
       );
 
-      // ── Part C2: Deleted/unreachable file -> honest "Couldn't reach this file" + Try again ───
+      // ── Part C2: Deleted file -> honest "No longer at this path" card (never codec or unreachable) ─
       const vanishedPath = path.join(mediaDir, 'vanished.webm');
       fs.writeFileSync(vanishedPath, paddedWebm);
       const vanishedHash = `${server.url}/${viewerHashFor('vanished.webm')}`;
       await openPlayAndPause(vanishedHash, 'Part C2 (vanished.webm)', { audit: false });
 
-      // Remove the file and restart the door so both the old ticket and fresh mint fail.
+      // Remove the file and restart the door so both the old ticket and fresh mint fail with not_found.
       tracker.setStep('Part C2: delete vanished.webm and restart door');
       fs.unlinkSync(vanishedPath);
       await server.stop();
@@ -2198,26 +2202,33 @@ browserTest(
         el.play().catch(() => {});
       });
       await tracker.waitForLocator(
-        page.locator('.viewer .said', { hasText: "Couldn't reach this file" }),
-        'Part C2 unreachable error message',
+        page.locator('.viewer .said', { hasText: 'No longer at this path' }),
+        'Part C2 not_found error message',
         { timeout: 20_000 },
       );
       assert.equal(
         await page.locator('.viewer .said', { hasText: "can't play this kind of video" }).count(),
         0,
-        'unreachable/missing file must not blame video codec',
+        'missing file must not blame video codec',
       );
-      await page.locator('.viewer').getByRole('button', { name: 'Try again' }).waitFor();
+      assert.equal(
+        await page.locator('.viewer .said', { hasText: "Couldn't reach this file" }).count(),
+        0,
+        'missing file must not claim unreachable',
+      );
+      await page.locator('.viewer .said .btn.primary', { hasText: 'Find it' }).waitFor();
+      await page.locator('.viewer .said .btn', { hasText: 'Open folder' }).waitFor();
+      await page.locator('.viewer .said .btn', { hasText: 'Back' }).waitFor();
       assert.equal(
         contentPosts.length - postsBeforeVanished,
         1,
-        'unreachable file recovery must attempt at most one fresh address',
+        'missing file recovery must attempt at most one fresh address',
       );
 
-      // Restore file on disk and click Try again -> video loads cleanly.
-      tracker.setStep('Part C2: restore vanished.webm and click Try again');
+      // Restore file on disk and reload -> video loads cleanly.
+      tracker.setStep('Part C2: restore vanished.webm and reload');
       fs.writeFileSync(vanishedPath, paddedWebm);
-      await page.locator('.viewer').getByRole('button', { name: 'Try again' }).click();
+      await page.reload({ waitUntil: 'domcontentloaded' });
       await tracker.waitForLocator(page.locator('.viewer video.viewer-video[src]'), 'restored vanished.webm video[src]');
       await tracker.waitForFn(
         page,
@@ -3023,3 +3034,21 @@ browserTest(
     }
   },
 );
+
+browserTest('Desktop pairing previews an imported QR invite before connecting', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = tracker.attach(await browser.newPage({ viewport: { width: 1100, height: 720 } }));
+    await page.goto(`${server.url}/?mock=pair,desktop`);
+    await page.getByRole('button', { name: 'Open QR image' }).click();
+    const confirm = page.getByRole('button', { name: 'Pair with tower' });
+    await confirm.waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'Pair this device' }).count(), 1);
+    await confirm.click();
+    await page.getByText('Paired with tower and shared with pi.').waitFor();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

@@ -60,6 +60,10 @@ esac
 DOCKER_MOUNTS=(-v "${SCRIPT_DIR}/retry-fetch.sh:/opt/retry-fetch.sh:ro")
 DOCKER_ENV=()
 
+# Only CI sets these overrides for disposable pull request builds.
+if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
+  DOCKER_ENV+=(-e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e CARGO_PROFILE_RELEASE_OPT_LEVEL)
+fi
 if [[ "$TARGET" == "pkgbuild" ]]; then
   [[ "$DISTRO_KIND" == "arch" ]] || die "'pkgbuild' mode is only supported with archlinux images."
   # Verify every source path required by `cargo build` and `package()` before launching the

@@ -62,6 +62,17 @@ fn tools_and_help_describe_the_registry() {
         );
     }
 
+    let reads = home
+        .run(&["tools", "family=fs", "effect=read", "--json"])
+        .json();
+    let matches = reads["tools"].as_array().unwrap();
+    assert!(matches.iter().any(|s| s["name"] == "fs.read"));
+    assert!(
+        matches
+            .iter()
+            .all(|s| s["effect"] == "read" && s["name"].as_str().unwrap().starts_with("fs."))
+    );
+    assert_ne!(home.run(&["tools", "effect=bogus"]).code, 0);
     let help = home.run(&["help", "audit.tail"]);
     assert_eq!(help.code, 0);
     let spec = help.json();
@@ -485,4 +496,217 @@ fn thumb_reports_unsupported_with_hint_when_ffmpeg_is_not_on_path() {
     assert_eq!(err["code"], json!("unsupported"), "{reply}");
     let hint = err["hint"].as_str().unwrap_or_default();
     assert!(hint.contains("ffmpeg"), "expected ffmpeg hint: {reply}");
+}
+
+#[test]
+fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
+    let home = Home::new_strict();
+    let notes = home.home().join("projects").join("app");
+    let plan = notes.join("plan.md");
+    std::fs::write(&plan, "# Plan\n").unwrap();
+
+    // Skip only if the runner's filesystem does not report birth times or stable identity.
+    if legion_os::file_id::birth_time(&plan).is_none()
+        || !legion_os::fs_kind::supports_stable_file_identity(&plan)
+    {
+        return;
+    }
+
+    let plan_str = plan.to_string_lossy().into_owned();
+    let add_args = json!({
+        "path": plan_str,
+        "label": "Roadmap",
+        "pinned": true,
+    })
+    .to_string();
+    let added = home.run(&["fav.add", "--args", &add_args]);
+    assert_eq!(added.code, 0, "stderr: {}", added.stderr);
+
+    // Rename outside Legion.
+    let roadmap = notes.join("roadmap.md");
+    let roadmap_str = roadmap.to_string_lossy().into_owned();
+    std::fs::rename(&plan, &roadmap).unwrap();
+
+    let mut followed = false;
+    for _ in 0..10 {
+        let listed = home.run(&["fav.list"]);
+        assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
+        let entries = listed.json()["entries"].as_array().unwrap().clone();
+        if let Some(entry) = entries.iter().find(|e| e["path"] == json!(roadmap_str)) {
+            assert_eq!(entry["label"], json!("Roadmap"));
+            assert_eq!(entry["pinned"], json!(true));
+            assert_eq!(entry["exists"], json!(true));
+            assert!(entry.get("gone").is_none(), "{entry:?}");
+            followed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        followed,
+        "expected fav.list to follow external rename to {roadmap_str}"
+    );
+
+    // Move into an OS-appropriate bin-shaped folder -> reported as `gone: "bin"`, never followed.
+    let bin_dir = if cfg!(windows) {
+        home.home().join("$Recycle.Bin")
+    } else if cfg!(target_os = "macos") {
+        home.home().join(".Trash")
+    } else {
+        home.home()
+            .join(".local")
+            .join("share")
+            .join("Trash")
+            .join("files")
+    };
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let trashed = bin_dir.join("roadmap.md");
+    std::fs::rename(&roadmap, &trashed).unwrap();
+
+    // Wait past the persisted newly-missing debounce (250 ms) stamped by the follow pass above,
+    // then verify `fav.list` reports `gone: "bin"` without following into trash.
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    let mut saw_bin = false;
+    let mut last_entries = Vec::new();
+    for _ in 0..20 {
+        let listed = home.run(&["fav.list"]);
+        assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
+        let entries = listed.json()["entries"].as_array().unwrap().clone();
+        if let Some(entry) = entries.iter().find(|e| e["path"] == json!(roadmap_str))
+            && entry["exists"] == json!(false)
+            && entry["gone"] == json!("bin")
+        {
+            saw_bin = true;
+            break;
+        }
+        last_entries = entries;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        saw_bin,
+        "expected fav.list to report gone=\"bin\" without following into trash; last entries: {last_entries:?}"
+    );
+}
+
+#[test]
+fn sys_and_doctor_new_args_fields_tool_count_and_legacy_call_shapes() {
+    use std::time::{Duration, Instant};
+
+    let home = Home::new();
+
+    // Built-in tool count stays at 88 (excluding test.* fixtures built under testing feature).
+    let tools = home.run(&["tools", "--json"]);
+    assert_eq!(tools.code, 0, "{}", tools.stderr);
+    let builtin_count = tools.json()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|spec| !spec["name"].as_str().unwrap().starts_with("test."))
+        .count();
+    assert_eq!(builtin_count, 88, "built-in tool count must stay at 88");
+
+    // Old call shape: `sys.info` with no args returns the full shape as before.
+    let full_info = home.run(&["sys.info"]);
+    assert_eq!(full_info.code, 0, "{}", full_info.stderr);
+    let full_json = full_info.json();
+    for key in ["node", "os", "uptime_s", "cpu", "memory", "disks", "gpus"] {
+        assert!(full_json.get(key).is_some(), "missing {key} in {full_json}");
+    }
+
+    // New arg: `sys.info parts=["memory","os"]` returns only requested parts plus always-present fields.
+    let partial_info = home.run(&["sys.info", r#"parts=["memory","os"]"#]);
+    assert_eq!(partial_info.code, 0, "{}", partial_info.stderr);
+    let partial_json = partial_info.json();
+    assert!(partial_json["node"].is_string());
+    assert!(partial_json["uptime_s"].is_u64());
+    assert!(partial_json.get("os").is_some());
+    assert!(partial_json.get("memory").is_some());
+    for omitted in ["cpu", "disks", "gpus", "sensors", "battery"] {
+        assert!(
+            partial_json.get(omitted).is_none(),
+            "unexpected {omitted} in {partial_json}"
+        );
+    }
+
+    // Unknown part name is rejected with invalid_args naming valid parts.
+    let bad_part = home.run(&["sys.info", r#"parts=["bogus"]"#]);
+    assert_eq!(bad_part.code, 1);
+    let bad_json = bad_part.json();
+    assert_eq!(bad_json["code"], json!("invalid_args"));
+    assert!(bad_json["message"].as_str().unwrap().contains("sensors"));
+
+    // Old call shape: `sys.procs` keeps its shape and adds optional `protected` on self.
+    let procs = home.run(&["sys.procs", "limit=5"]);
+    assert_eq!(procs.code, 0, "{}", procs.stderr);
+    let procs_json = procs.json();
+    assert!(procs_json["procs"].is_array());
+    assert!(procs_json["total"].is_u64());
+    assert!(procs_json["truncated"].is_boolean());
+
+    let self_procs = home.run(&["sys.procs", "filter=legion", "limit=50"]);
+    assert_eq!(self_procs.code, 0, "{}", self_procs.stderr);
+    let self_rows = self_procs.json()["procs"].as_array().unwrap().clone();
+    assert!(
+        self_rows
+            .iter()
+            .any(|row| row.get("self") == Some(&json!(true)) && row["protected"] == json!("self")),
+        "expected self process to carry self=true and protected=\"self\": {self_rows:?}"
+    );
+
+    // Old call shape: `meta.doctor quick=true` keeps ok/node/checks and adds now/legion/ids/groups.
+    let quick_doc = home.run(&["meta.doctor", "quick=true"]);
+    assert_eq!(quick_doc.code, 0, "{}", quick_doc.stderr);
+    let quick_json = quick_doc.json();
+    assert!(quick_json["ok"].is_boolean());
+    assert!(quick_json["node"].is_string());
+    assert!(quick_json["now"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(quick_json["legion"]["version"], json!(legion_core::VERSION));
+    assert!(quick_json["legion"]["sequence"].is_u64());
+    assert!(quick_json["legion"]["install"].is_string());
+    let quick_checks = quick_json["checks"].as_array().unwrap();
+    assert!(
+        quick_checks
+            .iter()
+            .all(|c| c["id"].is_string() && c["group"].is_string() && c["name"].is_string())
+    );
+
+    // New arg: `meta.doctor only=health` runs only health checks, stays well under fleet-ping
+    // timeout even on slow debug CI runners, and matches stream sealed-session capabilities.
+    let started = Instant::now();
+    let health_doc = home.run(&["meta.doctor", "only=health"]);
+    let elapsed = started.elapsed();
+    assert_eq!(health_doc.code, 0, "{}", health_doc.stderr);
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "meta.doctor only=health took {elapsed:?}, exceeding 10 s CI ceiling"
+    );
+    let health_json = health_doc.json();
+    let health_checks = health_json["checks"].as_array().unwrap();
+    assert!(
+        health_checks.iter().all(|c| c["group"] == json!("health")),
+        "{health_checks:?}"
+    );
+    let seal = health_checks
+        .iter()
+        .find(|c| c["id"] == json!("seal"))
+        .expect("missing seal check");
+    let stream_has_seal = legion_net::stream::STREAM_CAPABILITIES
+        .contains(&legion_net::stream::CAP_STREAM_TUNNEL)
+        && legion_net::stream::STREAM_CAPABILITIES
+            .contains(&legion_net::stream::CAP_STREAM_RELAY_TUNNEL);
+    assert_eq!(seal["data"]["supported"], json!(stream_has_seal));
+
+    // New arg: `meta.doctor only=setup` runs only setup checks.
+    let setup_doc = home.run(&["meta.doctor", "only=setup"]);
+    assert_eq!(setup_doc.code, 0, "{}", setup_doc.stderr);
+    let setup_checks = setup_doc.json()["checks"].as_array().unwrap().clone();
+    assert!(
+        setup_checks.iter().all(|c| c["group"] == json!("setup")),
+        "{setup_checks:?}"
+    );
+
+    // Invalid `only` is refused with invalid_args.
+    let bad_only = home.run(&["meta.doctor", "only=fleet"]);
+    assert_eq!(bad_only.code, 1);
+    assert_eq!(bad_only.json()["code"], json!("invalid_args"));
 }

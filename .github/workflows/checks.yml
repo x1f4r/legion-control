@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       windows_rust_only:
-        description: Run only the Windows Rust and throughput jobs
+        description: Run only the Windows Rust, disk and throughput jobs
         type: boolean
         default: false
       macos_pipe_relay_only:
@@ -53,23 +53,67 @@ concurrency:
 # Every action is pinned to the commit of the release named beside it, so a tag that moves cannot
 # change what runs here. Dependabot (.github/dependabot.yml) proposes the updates.
 jobs:
+  # Start the longest native jobs first. Stagger the short checks behind
+  # private-data and script-lint, even when either fails. No outputs are shared.
   scripts:
     name: Scripts and UI (${{ matrix.os }})
-    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
+    needs: script-lint
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only)) }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - run: bash scripts/check.sh scripts
+      # Keep the long native suites off the critical path of lint and cross-builds.
+      - name: Install Rust
+        if: runner.os == 'macOS' || (runner.os == 'Windows' && github.event_name != 'workflow_dispatch')
+        shell: bash
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'macOS' || (runner.os == 'Windows' && github.event_name != 'workflow_dispatch')
+        with: &native_deps
+          path: &native_paths |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/build/
+            !target/debug/build/legion-*/**
+          key: &native_key cargo-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: cargo-native-${{ runner.os }}-${{ runner.arch }}-
+      - name: Check formatting and Clippy
+        if: runner.os != 'Linux' && github.event_name != 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Only this job builds the cross-target dependencies. Keep them out of new host archives.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'macOS'
+        with:
+          path: |
+            target/aarch64-apple-ios*/debug/build/
+            !target/aarch64-apple-ios*/debug/build/legion-*/**
+          key: cargo-ios-link-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+      # Cross-check legion-link with in-process SSH for iOS device and simulator targets.
+      - name: Cross-check legion-link for iOS
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios
+          IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios-sim
 
   macos-pipe-relay:
     name: macOS pipe and stream_relay
@@ -88,9 +132,9 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+            target/debug/build/
+            !target/debug/build/legion-*/**
+          key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Run macOS pipe and stream_relay tests
         env:
           REPEAT_COUNT: ${{ inputs.repeat_count }}
@@ -129,9 +173,9 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+            target/debug/build/
+            !target/debug/build/legion-*/**
+          key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Run macOS fleet tests
         env:
           REPEAT_COUNT: ${{ inputs.repeat_count }}
@@ -162,7 +206,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ inputs.bench_thumb }}
         with:
           node-version: 24
@@ -174,9 +218,9 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+            target/debug/build/
+            !target/debug/build/legion-*/**
+          key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Ensure ffmpeg for benchmark (Linux)
         if: ${{ inputs.bench_thumb }}
         run: |
@@ -247,7 +291,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ inputs.bench_thumb }}
         with:
           node-version: 24
@@ -259,9 +303,9 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+            target/debug/build/
+            !target/debug/build/legion-*/**
+          key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Ensure ffmpeg for benchmark (macOS)
         if: ${{ inputs.bench_thumb }}
         run: |
@@ -331,7 +375,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ inputs.bench_thumb }}
         with:
           node-version: 24
@@ -344,9 +388,9 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+            target/debug/build/
+            !target/debug/build/legion-*/**
+          key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Ensure ffmpeg for benchmark (Windows)
         if: ${{ inputs.bench_thumb }}
         shell: pwsh
@@ -448,21 +492,12 @@ jobs:
       - name: Install Rust
         shell: bash
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      # Cargo 1.100 groups artifacts by package. Cache dependencies, leaving out the
-      # workspace's own binaries, which are rebuilt after each checkout.
-      # Only the native job saves. Other test jobs reuse the same dependencies
-      # without uploading gigabytes of overlapping or partial builds.
+      # Only read-only jobs fall back to another lockfile. Repacking old outputs
+      # alongside new dependencies inflated a single macOS cache to 1.3 GB.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: &native_deps
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
-            target/aarch64-apple-ios*/debug/build/
-            !target/aarch64-apple-ios*/debug/build/legion-*/**
-          key: cargo-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        with:
+          path: *native_paths
+          key: *native_key
       - name: Ensure sshd is installed (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -474,11 +509,11 @@ jobs:
             sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
             sudo rm -f /usr/sbin/policy-rc.d
           fi
-      # Formatting, clippy with warnings as errors, and the tests, as scripts/check.sh runs them. The
-      # tests run the built binary under a LEGION_HOME of their own, so Windows is the one place its
-      # paths, its locks and its line endings are exercised.
-      - run: bash scripts/check.sh rust
+      # A targeted dispatch may omit the scripts job, so keep its lints here.
+      - run: bash scripts/check.sh ${{ runner.os != 'Linux' && github.event_name != 'workflow_dispatch' && 'rust-tests' || 'rust' }}
         env:
+          LEGION_TEST_JOBS: ${{ runner.os == 'Windows' && '3' || '5' }}
+          LEGION_TEST_GROUP: ${{ runner.os == 'Windows' && 'native' || 'all' }}
           LEGION_REQUIRE_REAL_BINARY: ${{ runner.os == 'Linux' && '1' || '' }}
       # Optional repeat loop for Windows process, job, and pairing tests when dispatched manually.
       - name: Repeat Windows process and job tests
@@ -506,89 +541,6 @@ jobs:
             cargo test --locked -p legion-tools --test job --test exec --test sys
             cargo test --locked -p legion-cli --test pairing
           done
-      # Verify that the generated tool reference matches the built binary's registry.
-      - name: Check generated Legion tool reference
-        if: runner.os == 'Linux'
-        run: node scripts/legion-tools-doc.mjs --bin target/debug/legion --check
-      # Building each crate's tests on its own catches feature unification bugs where a crate only
-      # compiles because another workspace member enabled a dependency feature.
-      - name: Build each crate's tests alone
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          for dir in crates/*/; do
-            crate="$(basename "$dir")"
-            cargo test -p "$crate" --no-run --locked
-          done
-      # The sealed-session interop test runs this build against a legion from before sealed
-      # sessions, as relay and as target, to prove an older peer never hangs either side. The
-      # base is pinned to the last main commit without sealed sessions: main itself has them now,
-      # so it no longer stands in for an older peer. Its build gets a target directory of its own
-      # under target/ to keep older outputs separate from current ones.
-      - name: Build a pre-sealed legion for the interop tests
-        if: runner.os == 'Linux'
-        env:
-          INTEROP_BASE: b0221979d9e1d34912feda1890501f44256f9f27
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --depth=1 origin "$INTEROP_BASE"
-          main_src="$RUNNER_TEMP/legion-main"
-          rm -rf "$main_src"
-          mkdir -p "$main_src"
-          git archive FETCH_HEAD | tar -x -C "$main_src"
-          cargo build --manifest-path "$main_src/Cargo.toml" -p legion-cli --bin legion --locked \
-            --target-dir "$PWD/target/main-base"
-      # Check legion-link with all features (including the in-process SSH and local desktop pipes)
-      # and verify the node binary does not pull russh in. With LEGION_REQUIRE_REAL_BINARY set, a
-      # real-binary test that cannot find its binaries fails instead of skipping.
-      - name: Check legion-link with all features
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          cargo clippy -p legion-link --all-targets --all-features --locked -- -D warnings
-          LEGION_BIN="$PWD/target/debug/legion" LEGION_MAIN_BIN="$PWD/target/main-base/debug/legion" \
-            LEGION_REQUIRE_REAL_BINARY=1 cargo test -p legion-link --all-features --locked
-          # Search the captured tree: with pipefail, `grep -q` leaving the pipe at its first
-          # match can kill `cargo tree` and make the test read as "not found".
-          CLI_TREE="$(cargo tree -p legion-cli --locked)"
-          if grep -qi russh <<<"$CLI_TREE"; then
-            echo "russh must not be in legion-cli's dependency tree" >&2
-            exit 1
-          fi
-      # Cross-check legion-link with in-process SSH for Android targets using the runner's NDK.
-      - name: Cross-check legion-link for Android
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
-          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
-            echo "Android NDK not found in ANDROID_NDK_LATEST_HOME or ANDROID_NDK_HOME" >&2
-            exit 1
-          fi
-          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          sh scripts/retry-fetch.sh -- rustup target add aarch64-linux-android x86_64-linux-android
-          CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang" \
-          AR_aarch64_linux_android="$toolchain/llvm-ar" \
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang" \
-            cargo build --lib -p legion-link --no-default-features --locked --target aarch64-linux-android
-          CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang" \
-          AR_aarch64_linux_android="$toolchain/llvm-ar" \
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang" \
-            cargo build --lib -p legion-link --features ssh --locked --target aarch64-linux-android
-          CC_x86_64_linux_android="$toolchain/x86_64-linux-android24-clang" \
-          AR_x86_64_linux_android="$toolchain/llvm-ar" \
-          CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$toolchain/x86_64-linux-android24-clang" \
-            cargo build --lib -p legion-link --features ssh --locked --target x86_64-linux-android
-      # Cross-check legion-link with in-process SSH for iOS device and simulator targets.
-      - name: Cross-check legion-link for iOS
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-            cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios
-          IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-            cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios-sim
       # Exercise the Unix install script's offline path against the freshly built binary, including
       # idempotent re-installation over an existing copy, inside a throwaway HOME.
       - name: Test install/legion.sh with --from
@@ -619,17 +571,11 @@ jobs:
             Remove-Item -LiteralPath $tmpLocal -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-  # Use an idle runner for the real-disk benchmark. Its full release build
-  # shares no test dependencies with debug Rust and used to run last.
-  rust-throughput:
-    name: Sync throughput (${{ matrix.os }})
+  windows-disk:
+    name: Windows sync disk tests
     if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.windows_rust_only && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -637,8 +583,136 @@ jobs:
       - name: Install Rust
         shell: bash
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *native_deps
+      - run: bash scripts/check.sh rust
+        env:
+          LEGION_TEST_GROUP: disk
+          # Parallel writers contend for disk on Windows.
+          LEGION_TEST_JOBS: '1'
+
+  # Use an idle runner for the real-disk benchmark. Its full release build
+  # shares no test dependencies with debug Rust and used to run last.
+  rust-throughput:
+    name: Sync throughput (${{ matrix.os }})
+    needs: private-data
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (!inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only)) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.windows_rust_only && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'Windows'
+        with: *native_deps
+      # Only third-party release outputs. Never reuse the PR CLI profile
+      # or cache the benchmark, its working directory or a workspace crate.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/release/build/
+            !target/release/build/legion-*/**
+          key: sync-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Measure 1,000-file apply throughput
         run: cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk -- --ignored --nocapture
+      # Start disk work only after the benchmark, even if the benchmark fails.
+      - name: Run Windows sync resilience tests
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: bash scripts/check.sh rust-tests
+        env:
+          LEGION_TEST_GROUP: resilience
+          LEGION_TEST_JOBS: '1'
+
+  rust-link:
+    name: Rust link and Android (ubuntu-latest)
+    needs: private-data
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *native_deps
+      - name: Ensure sshd is installed (Linux)
+        run: |
+          set -euo pipefail
+          if [ ! -x /usr/sbin/sshd ] && ! command -v sshd >/dev/null 2>&1; then
+            printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
+            sudo chmod 755 /usr/sbin/policy-rc.d
+            sh scripts/retry-fetch.sh -- sudo apt-get update -q
+            sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
+            sudo rm -f /usr/sbin/policy-rc.d
+          fi
+      - name: Build current legion for the interop tests
+        run: cargo build --locked -p legion-cli --bin legion
+      # The sealed-session interop test runs this build against a legion from before sealed
+      # sessions, as relay and as target, to prove an older peer never hangs either side. The
+      # base is pinned to the last main commit without sealed sessions: main itself has them now,
+      # so it no longer stands in for an older peer. Its build gets a target directory of its own
+      # under target/ to keep older outputs separate from current ones.
+      - name: Build a pre-sealed legion for the interop tests
+        env:
+          INTEROP_BASE: b0221979d9e1d34912feda1890501f44256f9f27
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$INTEROP_BASE"
+          main_src="$RUNNER_TEMP/legion-main"
+          rm -rf "$main_src"
+          mkdir -p "$main_src"
+          git archive FETCH_HEAD | tar -x -C "$main_src"
+          cargo build --manifest-path "$main_src/Cargo.toml" -p legion-cli --bin legion --locked \
+            --target-dir "$PWD/target/main-base"
+      # Check legion-link with all features (including the in-process SSH and local desktop pipes)
+      # and verify the node binary does not pull russh in. With LEGION_REQUIRE_REAL_BINARY set, a
+      # real-binary test that cannot find its binaries fails instead of skipping.
+      - name: Check legion-link with all features
+        run: |
+          set -euo pipefail
+          cargo clippy -p legion-link --all-targets --all-features --locked -- -D warnings
+          LEGION_BIN="$PWD/target/debug/legion" LEGION_MAIN_BIN="$PWD/target/main-base/debug/legion" \
+            LEGION_REQUIRE_REAL_BINARY=1 cargo test -p legion-link --all-features --locked
+          # Search the captured tree: with pipefail, `grep -q` leaving the pipe at its first
+          # match can kill `cargo tree` and make the test read as "not found".
+          CLI_TREE="$(cargo tree -p legion-cli --locked)"
+          if grep -qi russh <<<"$CLI_TREE"; then
+            echo "russh must not be in legion-cli's dependency tree" >&2
+            exit 1
+          fi
+      # Cross-check legion-link with in-process SSH for Android targets using the runner's NDK.
+      - name: Cross-check legion-link for Android
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            echo "Android NDK not found in ANDROID_NDK_LATEST_HOME or ANDROID_NDK_HOME" >&2
+            exit 1
+          fi
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          sh scripts/retry-fetch.sh -- rustup target add aarch64-linux-android x86_64-linux-android
+          CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang" \
+          AR_aarch64_linux_android="$toolchain/llvm-ar" \
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang" \
+            cargo build --lib -p legion-link --no-default-features --locked --target aarch64-linux-android
+          CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang" \
+          AR_aarch64_linux_android="$toolchain/llvm-ar" \
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang" \
+            cargo build --lib -p legion-link --features ssh --locked --target aarch64-linux-android
+          CC_x86_64_linux_android="$toolchain/x86_64-linux-android24-clang" \
+          AR_x86_64_linux_android="$toolchain/llvm-ar" \
+          CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$toolchain/x86_64-linux-android24-clang" \
+            cargo build --lib -p legion-link --features ssh --locked --target x86_64-linux-android
 
   private-data:
     name: Private data
@@ -649,7 +723,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       # The scripts leg runs this too, without the private terms. Here they come from a repository
@@ -659,23 +733,10 @@ jobs:
         env:
           LEGION_PRIVATE_TERMS: ${{ secrets.LEGION_PRIVATE_TERMS }}
 
-  shellcheck:
-    name: ShellCheck
-    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # Every shell script in the repository.
-      - run: |
-          shellcheck --version
-          git ls-files -z -- '*.sh' | xargs -0 shellcheck -S warning
-
-  powershell:
-    name: PSScriptAnalyzer
-    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
+  script-lint:
+    name: ShellCheck and PSScriptAnalyzer
+    needs: private-data
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -691,36 +752,53 @@ jobs:
         run: |
           Import-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0
           ./scripts/check-powershell.ps1
+      - name: Run ShellCheck even if PowerShell analysis failed
+        if: ${{ !cancelled() }}
+        run: |
+          shellcheck --version
+          git ls-files -z -- '*.sh' | xargs -0 shellcheck -S warning
 
   ui-browser:
     name: UI browser
-    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
+    needs: private-data
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Install Rust
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+      # E2E writes the PR cache. Only the browser job runs on pushes to main.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'push'
+        with: &browser_deps
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: cargo-release-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-release-${{ runner.os }}-
+            target/debug/build/
+            !target/debug/build/legion-*/**
+            target/release/build/
+            !target/release/build/legion-*/**
+          key: cargo-e2e-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push'
+        with: *browser_deps
+      - name: Use faster compilation for the PR browser test
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash scripts/ci-pr-profile.sh
       - name: Build release legion binary
         run: cargo build --release --locked --bin legion
       - name: Install browser test driver
         run: sh scripts/retry-fetch.sh -- npm --prefix apps/ui/test ci
       - name: Run headless browser end-to-end test
-        run: node --test apps/ui/test/browser.test.mjs
+        run: node --test apps/ui/test/browser-ci.mjs
 
   rust-move-between-places:
     name: Rust move-between-places (ubuntu-latest)
@@ -740,17 +818,27 @@ jobs:
           set -euo pipefail
           cargo clippy -p legion-net -p legion-cli --all-targets --features move-between-places --locked -- -D warnings
           cargo test -p legion-net -p legion-cli --features move-between-places --locked
+      # Building each crate's tests on its own catches feature unification bugs where a crate only
+      # compiles because another workspace member enabled a dependency feature.
+      - name: Build each crate's tests alone
+        run: |
+          set -euo pipefail
+          for dir in crates/*/; do
+            crate="$(basename "$dir")"
+            cargo test -p "$crate" --no-run --locked
+          done
 
   audit:
     name: Dependency audit
-    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
+    needs: private-data
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Install Rust
