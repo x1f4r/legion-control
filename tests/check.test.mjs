@@ -76,13 +76,16 @@ test('the rust leg runs fmt, clippy, workspace tests, and the generated tool ref
     'cargo test --workspace --locked --no-fail-fast',
     'node scripts/legion-tools-doc.mjs --bin target/debug/legion --check',
   ]);
+  const tests = run('rust-tests');
+  assert.equal(tests.status, 0, tests.stderr);
+  assert.deepEqual(tests.calls, green.calls.slice(2), 'rust-tests skips only fmt and clippy');
 });
 
 test('an unknown component name is refused with usage and exit status 2', { skip: process.platform === 'win32' }, (t) => {
   const { run } = scratch(t);
   const bad = run('unknown');
   assert.equal(bad.status, 2);
-  assert.match(bad.stderr, /Usage: .* \[all\|scripts\|rust\]/);
+  assert.match(bad.stderr, /Usage: .* \[all\|scripts\|rust\|rust-tests\]/);
   assert.deepEqual(bad.calls, []);
 });
 
@@ -141,8 +144,8 @@ case "$*" in
   *"--test transfer") exit 42 ;;
 esac
 `, 0o755);
-  const disk = 'review3_resilience review4_resilience review5_resilience review6_resilience review_probes real_disk simulator placement_races';
-  const check = (group, targets) => run('rust', { LEGION_TEST_JOBS: '2', LEGION_TEST_GROUP: group, TARGETS: targets });
+  const disk = 'review3_resilience review4_resilience review5_resilience review6_resilience review_probes real_disk simulator placement_races deletion_brake';
+  const check = (group, targets, component = 'rust') => run(component, { LEGION_TEST_JOBS: '2', LEGION_TEST_GROUP: group, TARGETS: targets });
   const executed = result => result.calls.filter(call => call.includes('--no-fail-fast')).map(call => call.split('--no-fail-fast ')[1]);
   const heavy = check('disk', disk);
   assert.equal(heavy.status, 0, heavy.stderr);
@@ -150,11 +153,13 @@ esac
   assert.ok(heavy.calls.find(call => call.includes('--no-run')).endsWith(selections.join(' ')));
   assert.deepEqual(executed(heavy).sort(), selections.sort());
 
-  const native = check('native', `other ${disk} transfer`);
-  assert.equal(native.status, 1, native.stderr);
-  assert.match(native.stderr, /Failed: cargo test --workspace --test transfer/);
-  assert.equal(executed(native)[0], '--test transfer');
-  assert.deepEqual(executed(native).slice(1).sort(), ['--doc', '--lib --bins', '--test other']);
+  for (const component of ['rust', 'rust-tests']) {
+    const native = check('native', `other ${disk} transfer thumb_worker`, component);
+    assert.equal(native.status, 1, native.stderr);
+    assert.match(native.stderr, /Failed: cargo test --workspace --test transfer/);
+    assert.equal(executed(native)[0], '--test transfer');
+    assert.deepEqual(executed(native).slice(1).sort(), ['--doc', '--lib --bins', '--test other', '--test thumb_worker']);
+  }
   for (const group of ['native', 'disk']) {
     const missing = check(group, 'review3_resilience');
     assert.notEqual(missing.status, 0);

@@ -75,10 +75,16 @@ test('the scripts and Rust legs run across Linux, macOS and Windows, and UI brow
 
   const rust = job('rust');
   assert.match(rust, /'?\["ubuntu-latest", "macos-latest", "windows-latest"\]'?|\[ubuntu-latest, macos-latest, windows-latest\]/);
-  assert.match(rust, /bash scripts\/check\.sh rust/);
+  const split = "runner.os != 'Linux' && github.event_name != 'workflow_dispatch'";
+  assert.ok(rust.includes("bash scripts/check.sh ${{ " + split + " && 'rust-tests' || 'rust' }}"));
+  assert.ok(scripts.includes("Check formatting and Clippy\n        if: " + split));
+  assert.match(scripts, /cargo fmt --all --check\s+cargo clippy --workspace --all-targets --locked -- -D warnings/);
   assert.match(read('scripts/check.sh'), /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
   assert.match(job('rust-link'), /cargo build --lib -p legion-link --features ssh --locked --target aarch64-linux-android/);
-  assert.match(rust, /cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios/);
+  assert.match(scripts, /Cross-check legion-link for iOS\n +if: runner.os == 'macOS'/);
+  for (const target of ['aarch64-apple-ios', 'aarch64-apple-ios-sim']) {
+    assert.ok(scripts.split('\n').some(line => line.trim() === `cargo build --lib -p legion-link --features ssh --locked --target ${target}`));
+  }
 
   const ui = job('ui-browser');
   assert.match(ui, /node --test apps\/ui\/test\/browser-ci\.mjs/);

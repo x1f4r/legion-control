@@ -70,6 +70,42 @@ jobs:
         with:
           node-version: 24
       - run: bash scripts/check.sh scripts
+      # Keep the long native suites off the critical path of lint and cross-builds.
+      - name: Install Rust
+        if: runner.os == 'macOS' || (runner.os == 'Windows' && github.event_name != 'workflow_dispatch')
+        shell: bash
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os != 'Linux' && github.event_name != 'workflow_dispatch'
+        # Keep the iOS globs for compatibility with existing cross-build caches.
+        with: &native_deps
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/build/
+            !target/debug/build/legion-*/**
+            target/aarch64-apple-ios*/debug/build/
+            !target/aarch64-apple-ios*/debug/build/legion-*/**
+          key: cargo-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-native-${{ runner.os }}-${{ runner.arch }}-
+      - name: Check formatting and Clippy
+        if: runner.os != 'Linux' && github.event_name != 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Cross-check legion-link with in-process SSH for iOS device and simulator targets.
+      - name: Cross-check legion-link for iOS
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios
+          IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios-sim
 
   macos-pipe-relay:
     name: macOS pipe and stream_relay
@@ -91,6 +127,7 @@ jobs:
             target/debug/build/
             !target/debug/build/legion-*/**
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-
       - name: Run macOS pipe and stream_relay tests
         env:
           REPEAT_COUNT: ${{ inputs.repeat_count }}
@@ -132,6 +169,7 @@ jobs:
             target/debug/build/
             !target/debug/build/legion-*/**
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-
       - name: Run macOS fleet tests
         env:
           REPEAT_COUNT: ${{ inputs.repeat_count }}
@@ -177,6 +215,7 @@ jobs:
             target/debug/build/
             !target/debug/build/legion-*/**
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-
       - name: Ensure ffmpeg for benchmark (Linux)
         if: ${{ inputs.bench_thumb }}
         run: |
@@ -262,6 +301,7 @@ jobs:
             target/debug/build/
             !target/debug/build/legion-*/**
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-
       - name: Ensure ffmpeg for benchmark (macOS)
         if: ${{ inputs.bench_thumb }}
         run: |
@@ -347,6 +387,7 @@ jobs:
             target/debug/build/
             !target/debug/build/legion-*/**
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-
       - name: Ensure ffmpeg for benchmark (Windows)
         if: ${{ inputs.bench_thumb }}
         shell: pwsh
@@ -448,21 +489,9 @@ jobs:
       - name: Install Rust
         shell: bash
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      # Cargo 1.100 groups artifacts by package. Cache dependencies, leaving out the
-      # workspace's own binaries, which are rebuilt after each checkout.
-      # Only the native job saves. Other test jobs reuse the same dependencies
-      # without uploading gigabytes of overlapping or partial builds.
+      # Only this job saves the native dependencies. Always rebuild workspace binaries.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: &native_deps
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
-            target/aarch64-apple-ios*/debug/build/
-            !target/aarch64-apple-ios*/debug/build/legion-*/**
-          key: cargo-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        with: *native_deps
       - name: Ensure sshd is installed (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -474,10 +503,8 @@ jobs:
             sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
             sudo rm -f /usr/sbin/policy-rc.d
           fi
-      # Formatting, clippy with warnings as errors, and the tests, as scripts/check.sh runs them. The
-      # tests run the built binary under a LEGION_HOME of their own, so Windows is the one place its
-      # paths, its locks and its line endings are exercised.
-      - run: bash scripts/check.sh rust
+      # A targeted dispatch may omit the scripts job, so keep its lints here.
+      - run: bash scripts/check.sh ${{ runner.os != 'Linux' && github.event_name != 'workflow_dispatch' && 'rust-tests' || 'rust' }}
         env:
           LEGION_TEST_JOBS: ${{ runner.os == 'Windows' && '3' || '5' }}
           LEGION_TEST_GROUP: ${{ runner.os == 'Windows' && 'native' || 'all' }}
@@ -508,16 +535,6 @@ jobs:
             cargo test --locked -p legion-tools --test job --test exec --test sys
             cargo test --locked -p legion-cli --test pairing
           done
-      # Cross-check legion-link with in-process SSH for iOS device and simulator targets.
-      - name: Cross-check legion-link for iOS
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-            cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios
-          IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-            cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios-sim
       # Exercise the Unix install script's offline path against the freshly built binary, including
       # idempotent re-installation over an existing copy, inside a throwaway HOME.
       - name: Test install/legion.sh with --from

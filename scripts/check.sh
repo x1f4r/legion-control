@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 component="${1:-all}"
-case "$component" in all|scripts|rust) ;; *) echo "Usage: $0 [all|scripts|rust]" >&2; exit 2 ;; esac
+case "$component" in all|scripts|rust|rust-tests) ;; *) echo "Usage: $0 [all|scripts|rust|rust-tests]" >&2; exit 2 ;; esac
 
 if [[ "$component" == all || "$component" == scripts ]]; then
   # Parse every JavaScript file in the checkout.
@@ -21,14 +21,14 @@ if [[ "$component" == all || "$component" == scripts ]]; then
   # once more on its own, with the private terms from the repository's secret.
   node scripts/check-private-data.mjs
 fi
-if [[ "$component" == all || "$component" == rust ]]; then
+if [[ "$component" == all || "$component" == rust || "$component" == rust-tests ]]; then
   # The Windows real-disk suites compete with short CLI sync deadlines.
   # Use --workspace for both groups so Cargo resolves the same features.
   case "${LEGION_TEST_GROUP:-all}" in
     native|disk)
-      [[ "$component" == rust && -n "${LEGION_TEST_JOBS:-}" ]] || exit 2
+      [[ "$component" != all && -n "${LEGION_TEST_JOBS:-}" ]] || exit 2
       set -- review3_resilience review4_resilience review5_resilience review6_resilience \
-        review_probes real_disk simulator placement_races
+        review_probes real_disk simulator placement_races deletion_brake
       if [[ "$LEGION_TEST_GROUP" == disk ]]; then
         selection=()
         for name in "$@"; do selection+=(--test "$name"); done
@@ -40,8 +40,11 @@ if [[ "$component" == all || "$component" == rust ]]; then
     *) echo "Invalid LEGION_TEST_GROUP" >&2; exit 2 ;;
   esac
   # --locked holds the build to the committed Cargo.lock, so a check never resolves a dependency anew.
-  cargo fmt --all --check
-  cargo clippy --workspace --all-targets --locked -- -D warnings
+  # In rust-tests jobs, CI runs formatting and Clippy on a separate runner.
+  if [[ "$component" != rust-tests ]]; then
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+  fi
   # --no-fail-fast: one failing crate must not hide what every later crate would have said on this system.
   if [[ -n "${LEGION_TEST_JOBS:-}" ]]; then
     cargo test --workspace --locked --no-run --message-format=json-render-diagnostics |

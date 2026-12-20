@@ -41,7 +41,7 @@ jobs:
   build-amd64:
     name: Build Linux amd64 static binary and .deb
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,42 +113,21 @@ jobs:
             target/packages/legion_*_amd64.deb
             target/x86_64-unknown-linux-musl/release/legion
           if-no-files-found: error
-
-  verify-amd64:
-    name: Verify (${{ matrix.mode }})
-    needs: build-amd64
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [pkgbuild, deb]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: legion-pkg-amd64
-          path: target/pkg-artifact
-      - name: Use parallel release code generation on pull requests
-        if: github.event_name == 'pull_request'
+      - name: Verify amd64 .deb and Arch PKGBUILDs
         shell: bash
-        run: bash scripts/ci-pr-profile.sh
-      - name: Run distribution verification
-        shell: bash
+        env:
+          LEGION_STATIC_BIN: target/x86_64-unknown-linux-musl/release/legion
         run: |
           set -euo pipefail
-          if [[ "${{ matrix.mode }}" == "deb" ]]; then
-            deb="$(find target/pkg-artifact -type f -name 'legion_*_amd64.deb' | head -n 1)"
-            # Independent containers, one artifact download. Propagate every failure.
-            printf '%s\n' debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04 |
-              xargs -P 3 -I '{}' bash scripts/legion-distro-test.sh '{}' "$deb"
-          else
-            static_bin="$(find target/pkg-artifact -type f -name 'legion' | head -n 1)"
-            chmod 0755 "$static_bin"
-            LEGION_STATIC_BIN="$static_bin" bash scripts/legion-distro-test.sh archlinux:latest pkgbuild
-          fi
+          deb=(target/packages/legion_*_amd64.deb)
+          [[ ${#deb[@]} == 1 && -s "${deb[0]}" ]]
+          # Start the Arch source build first. Normalize exit 255 so xargs runs every check.
+          {
+            echo archlinux:latest pkgbuild
+            for image in debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04; do
+              echo "$image" "${deb[0]}"
+            done
+          } | xargs -n 2 -P 4 bash -c 'bash scripts/legion-distro-test.sh "$@" || exit 1' _
 
   verify-arm64:
     name: Verify arm64 .deb (ubuntu:24.04 on ubuntu-24.04-arm)

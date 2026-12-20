@@ -412,8 +412,7 @@ jobs:
             dbus-x11 \
             gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good
-      - id: desktop_deps
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -424,11 +423,9 @@ jobs:
             !apps/legion-app/src-tauri/target/**/build/legion-*/**
           key: legion-app-linux-${{ matrix.phase }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: legion-app-linux-${{ matrix.phase }}-${{ runner.os }}-
-      # A cold update build can use the PR e2e node's release dependencies.
-      # Never import a workspace binary or replace an existing build tree.
       - &restore_update_deps
-        name: Restore e2e dependencies for a cold update build
-        if: matrix.phase == 'update' && steps.desktop_deps.outputs.cache-hit != 'true'
+        name: Restore e2e dependencies for the preview node
+        if: matrix.phase == 'update'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -440,18 +437,7 @@ jobs:
             target/release/build/
             !target/release/build/legion-*/**
           key: cargo-e2e-${{ runner.os }}-pr-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - &seed_app_deps
-        name: Reuse Rust dependencies in the app target directory
-        if: matrix.phase != 'full'
-        shell: bash
-        run: |
-          set -euo pipefail
-          profile=${{ matrix.phase == 'update' && 'release' || 'debug' }}
-          dest=apps/legion-app/src-tauri/target/$profile
-          if [[ -d "target/$profile/build" && ! -e "$dest/build" ]]; then
-            mkdir -p "$dest"
-            mv "target/$profile/build" "$dest/build"
-          fi
+          restore-keys: cargo-e2e-${{ runner.os }}-pr-
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
@@ -801,9 +787,8 @@ jobs:
             --public-key "$WORK/preview.pub.pem"
 
           LEGION_PREVIEW_UPDATE_KEY="$WORK/preview.pub.pem" \
-          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target" \
             cargo build --release --locked --bin legion
-          cp "$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target/release/legion" "$WORK/bin/legion"
+          cp "$GITHUB_WORKSPACE/target/release/legion" "$WORK/bin/legion"
           chmod 755 "$WORK/bin/legion"
 
           SEQ1="$(node -e 'import("./scripts/make-update-set.mjs").then(m => console.log(m.currentSequence(new Date(Date.now() - 10 * 60_000))))')"
@@ -1153,8 +1138,6 @@ jobs:
         apps/legion-app/src-tauri/target/*/build/
         apps/legion-app/src-tauri/target/*/*/build/
         !apps/legion-app/src-tauri/target/**/build/legion-*/**
-        target/debug/build/
-        !target/debug/build/legion-*/**
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1169,6 +1152,19 @@ jobs:
           path: ${{ env.IOS_CACHE_PATHS }}
           key: legion-app-ios-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: legion-app-ios-${{ runner.os }}-
+      # The simulator's media node uses the same debug dependencies as native Rust.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &native_debug
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/build/
+            !target/debug/build/legion-*/**
+            target/aarch64-apple-ios*/debug/build/
+            !target/aarch64-apple-ios*/debug/build/legion-*/**
+          key: cargo-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-native-${{ runner.os }}-${{ runner.arch }}-
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
@@ -1388,10 +1384,8 @@ jobs:
             --sequence "$LEGION_PREVIEW_SEQUENCE"
       - name: Install Rust
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      # The updater builds both release dependency trees. Let it populate
-      # the PR cache once. Packaging can reuse it without a second upload.
-      - id: desktop_deps
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The updater saves the app release dependencies. Packaging reuses them read-only.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.phase != 'bundle'
         with: &macos_desktop_deps
           path: |
@@ -1406,24 +1400,22 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.phase == 'bundle'
         with: *macos_desktop_deps
-      # The updater only builds release dependencies. For debug app tests
-      # and the media node, reuse the native job's dependencies read-only.
       - &restore_native_debug
-        name: Restore native Rust dependencies
-        if: matrix.phase == 'bundle'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
-            target/aarch64-apple-ios*/debug/build/
-            !target/aarch64-apple-ios*/debug/build/legion-*/**
-          key: cargo-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        if: matrix.phase == 'bundle'
+        with: *native_debug
       - *restore_update_deps
-      - *seed_app_deps
+      - &seed_app_deps
+        name: Reuse native Rust dependencies in the app target directory
+        if: matrix.phase == 'bundle'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest=apps/legion-app/src-tauri/target/debug
+          if [[ -d target/debug/build && ! -e "$dest/build" ]]; then
+            mkdir -p "$dest"
+            mv target/debug/build "$dest/build"
+          fi
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
@@ -1440,6 +1432,10 @@ jobs:
         working-directory: apps/legion-app
         run: |
           set -euo pipefail
+          # The debug media node can build during release compilation and DMG creation.
+          # Start it before exporting the app's build sequence.
+          (cd ../.. && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target" cargo build --locked --bin legion) &
+          node_pid=$!
           rm -rf src-tauri/target/release/bundle
           export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
           BASE_VER="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' src-tauri/Cargo.toml)"
@@ -1471,6 +1467,7 @@ jobs:
             --sequence "$LEGION_BUILD_SEQUENCE" \
             --forbid-preview-key \
             --build-log "$RUNNER_TEMP/macos-build.log"
+          wait "$node_pid"
           echo "app_path=apps/legion-app/${APP_FILE#./}" >> "$GITHUB_OUTPUT"
           echo "dmg_path=apps/legion-app/${DMG_FILE#./}" >> "$GITHUB_OUTPUT"
       - name: Launch macOS app, verify window, ready marker and content media decoding
@@ -1500,7 +1497,6 @@ jobs:
           MEDIA_WORK="$RUNNER_TEMP/macos-media"
           rm -rf "$MEDIA_WORK"
           mkdir -p "$MEDIA_WORK/bin"
-          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target" cargo build --locked --bin legion
           cp "$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target/debug/legion" "$MEDIA_WORK/bin/legion"
           chmod 755 "$MEDIA_WORK/bin/legion"
           node scripts/ci-media-fixture.mjs local \
@@ -1701,9 +1697,8 @@ jobs:
             --public-key "$WORK/preview.pub.pem"
 
           LEGION_PREVIEW_UPDATE_KEY="$WORK/preview.pub.pem" \
-          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target" \
             cargo build --release --locked --bin legion
-          cp "$GITHUB_WORKSPACE/apps/legion-app/src-tauri/target/release/legion" "$WORK/bin/legion"
+          cp "$GITHUB_WORKSPACE/target/release/legion" "$WORK/bin/legion"
           chmod 755 "$WORK/bin/legion"
 
           SEQ1="$(node -e 'import("./scripts/make-update-set.mjs").then(m => console.log(m.currentSequence(new Date(Date.now() - 10 * 60_000))))')"
@@ -1947,10 +1942,8 @@ jobs:
       - name: Install Rust
         shell: pwsh
         run: ./scripts/retry-fetch.ps1 -- rustup toolchain install
-      # The updater builds both release dependency trees. Let it populate
-      # the PR cache once. Packaging can reuse it without a second upload.
-      - id: desktop_deps
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The updater saves the app release dependencies. Packaging reuses them read-only.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.phase != 'bundle'
         with: &windows_desktop_deps
           path: |
@@ -2244,12 +2237,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             $env:LEGION_PREVIEW_UPDATE_KEY = $pubKey
-            $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'apps/legion-app/src-tauri/target'
             cargo build --release --locked --bin legion
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $legionBin = Join-Path $work 'bin\legion.exe'
-            Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release\legion.exe') -Destination $legionBin -Force
-            Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+            Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'target\release\legion.exe') -Destination $legionBin -Force
 
             $seq1 = [int64](node -e 'import("./scripts/make-update-set.mjs").then(m => console.log(m.currentSequence(new Date(Date.now() - 10 * 60_000))))').Trim()
             $seq2 = [int64](node scripts/make-update-set.mjs sequence).Trim()
