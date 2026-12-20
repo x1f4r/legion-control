@@ -11,6 +11,7 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - crates/**
+      - scripts/ci-pr-profile.sh
       - scripts/pairing-openssh-test.sh
       - .github/workflows/legion-pairing.yml
   pull_request:
@@ -19,6 +20,7 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - crates/**
+      - scripts/ci-pr-profile.sh
       - scripts/pairing-openssh-test.sh
       - .github/workflows/legion-pairing.yml
   workflow_dispatch:
@@ -37,6 +39,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Use parallel release code generation on pull requests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash scripts/ci-pr-profile.sh
       - name: Install Rust and musl target
         shell: bash
         run: |
@@ -49,7 +55,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
+            target/release/build/
+            !target/release/build/legion-*/**
+            target/*-unknown-linux-musl/release/build/
+            !target/*-unknown-linux-musl/release/build/legion-*/**
           key: cargo-pairing-amd64-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-pairing-amd64-
       - name: Install musl-tools

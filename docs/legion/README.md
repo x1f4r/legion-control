@@ -209,12 +209,16 @@ device pairing (`device.invite`, `legion gate --enrol`, `device.list`, `device.r
 pairing from paths containing spaces under both `cmd` and PowerShell on Windows),
 services, MCP, and an extension tool; a companion Docker job (`scripts/pairing-openssh-test.sh`)
 verifies real-sshd pairing (including `ControlMaster` teardown and `legion-link`) against Ubuntu
-22.04 (OpenSSH 8.9) and Debian 12 (OpenSSH 9.2); it does not cover `via` relays or the HTTP door. Of power,
-that run schedules a real restart and a real shutdown on every leg, ten minutes out, calls each
-off with `power.cancel` and waits past the time to see the same boot: on Windows the operating
-system's own `shutdown /r /t` and `shutdown /a` (a second `shutdown /a` then finds nothing to
-abort), on macOS and Linux the delayed runner, started detached and stopped again; sleep only as
-`power.status`. By hand, Legion has run between real Linux and macOS machines, and its power tools
+22.04 (OpenSSH 8.9) and Debian 12 (OpenSSH 9.2); it does not cover `via` relays or the HTTP door.
+
+Every full e2e run schedules a real restart and a real shutdown on each runner. GitHub-hosted pull
+requests use a 90-second delay and also test the ten-minute maximum in dry runs. Manual runs use
+the full ten minutes. The driver calls each action off with `power.cancel` and checks for the same
+boot 30 seconds past the last deadline. Windows uses the operating system's own `shutdown /r /t`
+and `shutdown /a` (a second `shutdown /a` then finds nothing to abort). macOS and Linux start and
+stop a detached runner. Sleep is covered only by `power.status`.
+
+By hand, Legion has run between real Linux and macOS machines, and its power tools
 have run for real on a disposable Linux virtual machine (a restart confirmed by boot id, sleep and
 resume, shutdown, a one-time firmware boot entry, the busy gate). An actual restart, shutdown,
 sleep or wake on Windows or macOS, and switching a dual-boot machine to its other system there,

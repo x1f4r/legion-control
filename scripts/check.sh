@@ -26,6 +26,11 @@ if [[ "$component" == all || "$component" == rust ]]; then
   cargo fmt --all --check
   cargo clippy --workspace --all-targets --locked -- -D warnings
   # --no-fail-fast: one failing crate must not hide what every later crate would have said on this system.
-  cargo test --workspace --locked --no-fail-fast
+  if [[ -n "${LEGION_TEST_JOBS:-}" ]]; then
+    cargo test --workspace --locked --no-run --message-format=json-render-diagnostics |
+      node scripts/check-rust-tests.mjs
+  else
+    cargo test --workspace --locked --no-fail-fast
+  fi
   node scripts/legion-tools-doc.mjs --bin target/debug/legion --check
 fi

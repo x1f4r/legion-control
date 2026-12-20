@@ -77,17 +77,32 @@ test('the scripts and Rust legs run across Linux, macOS and Windows, and UI brow
   assert.match(rust, /'?\["ubuntu-latest", "macos-latest", "windows-latest"\]'?|\[ubuntu-latest, macos-latest, windows-latest\]/);
   assert.match(rust, /bash scripts\/check\.sh rust/);
   assert.match(rust, /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
-  assert.match(rust, /cargo build --lib -p legion-link --features ssh --locked --target aarch64-linux-android/);
+  assert.match(job('rust-link'), /cargo build --lib -p legion-link --features ssh --locked --target aarch64-linux-android/);
   assert.match(rust, /cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios/);
 
   const ui = job('ui-browser');
   assert.match(ui, /node --test apps\/ui\/test\/browser\.test\.mjs/);
 });
 
+test('Rust CI keeps all native tests, isolated builds and release throughput checks', () => {
+  const native = job('rust');
+  assert.match(native, /LEGION_TEST_JOBS: '[2-9]'/);
+  assert.match(native, /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk/);
+  assert.doesNotMatch(native, /ci-pr-profile|CARGO_PROFILE_RELEASE/);
+  const isolated = job('rust-move-between-places');
+  assert.match(isolated, /cargo test -p legion-net -p legion-cli --features move-between-places --locked/);
+  assert.match(isolated, /for dir in crates\/\*\/; do[\s\S]*cargo test -p "\$crate" --no-run --locked/);
+  for (const id of ['rust-link', 'rust-move-between-places']) {
+    assert.equal(job(id).match(/^    if: .+$/m)?.[0], job('scripts').match(/^    if: .+$/m)?.[0]);
+  }
+});
+
 test('the sealed-session interop test runs on Linux against a pinned pre-sealed legion, never skipped', () => {
-  const rust = job('rust');
+  const rust = job('rust-link');
+  assert.match(rust, /runs-on: ubuntu-latest/);
+  assert.match(rust, /cargo build --locked -p legion-cli --bin legion/);
   const build = /- name: Build a pre-sealed legion for the interop tests\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
-  assert.match(build, /if: runner\.os == 'Linux'/);
+  assert.doesNotMatch(build, /^ +if:/m);
   // Main has sealed sessions itself, so the older peer must be a fixed commit from before them.
   assert.match(build, /INTEROP_BASE: [0-9a-f]{40}\n/);
   assert.match(build, /git fetch --no-tags --depth=1 origin "\$INTEROP_BASE"/);
@@ -490,5 +505,25 @@ test('the node, UI and native app packages advertise the same release version', 
     [app + '/gen/apple/legion-app_iOS/Info.plist', /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/],
   ]) {
     assert.equal(read(file).match(pattern)?.[1], version, file);
+  }
+});
+
+test('only PR checks use the fast profile and desktop PRs still exercise both packaging and updates', () => {
+  for (const file of workflows) {
+    for (const [id, lines] of jobs(read(file))) {
+      for (const step of lines.join('\n').split(/^      - /m)) {
+        if (step.includes('bash scripts/ci-pr-profile.sh')) {
+          assert.match(step, /^        if: github\.event_name == 'pull_request'$/m, `${file}: ${id}`);
+        }
+      }
+    }
+  }
+  const app = jobs(read('.github/workflows/legion-app.yml'));
+  for (const platform of ['linux', 'macos', 'windows']) {
+    const desktop = app.get(`${platform}-desktop`).join('\n');
+    assert.match(desktop, /fail-fast: false/);
+    assert.ok(desktop.includes(`github.event_name == 'pull_request' && '["bundle","update"]' || '["full"]'`));
+    assert.match(desktop, /- id: build\n +if: matrix.phase != 'update'/);
+    assert.match(desktop, /- name: Verify .* self-update from local node .*\n +if: matrix.phase != 'bundle'/);
   }
 });

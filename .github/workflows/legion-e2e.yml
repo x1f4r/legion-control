@@ -10,6 +10,7 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - crates/**
+      - scripts/ci-pr-profile.sh
       - install/**
       - scripts/legion-e2e.mjs
       - .github/workflows/legion-e2e.yml
@@ -70,8 +71,10 @@ jobs:
             || '[{"name":"Linux","os":"ubuntu-latest"},{"name":"macOS","os":"macos-latest"},{"name":"Windows, cmd","os":"windows-latest","shell":"cmd"},{"name":"Windows, PowerShell","os":"windows-latest","shell":"powershell"}]'
           ) }}
     runs-on: ${{ matrix.os }}
-    # The real power steps wait out a cancelled restart's ten minutes on top of the rest.
+    # Manual runs still wait out the full ten-minute power delay.
     timeout-minutes: 60
+    env:
+      E2E_PROFILE: ${{ github.event_name == 'pull_request' && 'pr' || inputs.build_profile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,9 +93,16 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: cargo-e2e-${{ runner.os }}${{ inputs.build_profile == 'debug' && '-debug' || '' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: cargo-e2e-${{ runner.os }}${{ inputs.build_profile == 'debug' && '-debug' || '' }}-
+            target/debug/build/
+            !target/debug/build/legion-*/**
+            target/release/build/
+            !target/release/build/legion-*/**
+          key: cargo-e2e-${{ runner.os }}-${{ env.E2E_PROFILE }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-e2e-${{ runner.os }}-${{ env.E2E_PROFILE }}-
+      - name: Use parallel release code generation on pull requests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash scripts/ci-pr-profile.sh
       - name: Build legion (release)
         if: inputs.build_profile != 'debug'
         run: cargo build --release --locked -p legion-cli
