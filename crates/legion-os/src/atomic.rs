@@ -126,7 +126,24 @@ impl WriteOptions {
 /// left untouched.
 pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8], options: WriteOptions) -> Result<()> {
     let mut cursor = io::Cursor::new(bytes);
-    write_atomic_from_reader_prepared(path, &mut cursor, options, |_| Ok(()))?;
+    write_atomic_from_reader(path, &mut cursor, options)?;
+    Ok(())
+}
+
+/// Persist private sync state with a write-through rename on Windows. Ordinary writes,
+/// including regenerable caches, retain their existing rename and retry behavior.
+pub fn write_sync_state(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
+    #[cfg(windows)]
+    let commit = platform::replace_write_through;
+    #[cfg(not(windows))]
+    let commit = replace_file_impl;
+    write_atomic_from_reader_prepared(
+        path,
+        &mut io::Cursor::new(bytes),
+        WriteOptions::with_mode(0o600),
+        |_| Ok(()),
+        commit,
+    )?;
     Ok(())
 }
 
@@ -146,7 +163,7 @@ where
     F: FnOnce(&Path) -> Result<()>,
 {
     let mut cursor = io::Cursor::new(bytes);
-    write_atomic_from_reader_prepared(path, &mut cursor, options, prepare)?;
+    write_atomic_from_reader_prepared(path, &mut cursor, options, prepare, replace_file_impl)?;
     Ok(())
 }
 
@@ -159,7 +176,7 @@ pub fn write_atomic_from_reader<R: Read>(
     reader: &mut R,
     options: WriteOptions,
 ) -> Result<u64> {
-    write_atomic_from_reader_prepared(path, reader, options, |_| Ok(()))
+    write_atomic_from_reader_prepared(path, reader, options, |_| Ok(()), replace_file_impl)
 }
 
 fn write_atomic_from_reader_prepared<R: Read, F>(
@@ -167,6 +184,7 @@ fn write_atomic_from_reader_prepared<R: Read, F>(
     reader: &mut R,
     options: WriteOptions,
     prepare: F,
+    commit: fn(&Path, &Path) -> Result<()>,
 ) -> Result<u64>
 where
     F: FnOnce(&Path) -> Result<()>,
@@ -208,7 +226,7 @@ where
     if options.no_replace {
         commit_exclusive(&mut guard, target)?;
     } else {
-        replace_file(&guard.path, target)?;
+        commit(&guard.path, target)?;
         guard.disarm();
     }
     if !options.no_sync {
@@ -569,8 +587,12 @@ pub async fn replace_file_async(from: impl AsRef<Path>, to: impl AsRef<Path>) ->
 pub fn rename_no_replace_or_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let from = from.as_ref();
     let to = to.as_ref();
+    #[cfg(windows)]
+    let rename = platform::rename_exclusive_write_through;
+    #[cfg(not(windows))]
+    let rename = rename_exclusive_impl;
     commit_exclusive_with_ops(
-        || rename_exclusive_impl(from, to),
+        || rename(from, to),
         || fs::hard_link(from, to),
         || {
             let _ = fs::remove_file(from);
@@ -1079,11 +1101,15 @@ fn sync_parent_dir(_parent: &Path) {}
 #[allow(dead_code)]
 pub(crate) fn is_retryable_windows_replace_error(err: &io::Error) -> bool {
     // Win32 codes: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32),
-    // ERROR_LOCK_VIOLATION (33), ERROR_BUSY (170), ERROR_DELETE_PENDING (303).
-    matches!(
-        err.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ResourceBusy
-    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 170 | 303))
+    // ERROR_LOCK_VIOLATION (33), ERROR_BUSY (170).
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 170))
+}
+
+fn retryable_sync_rename(err: &io::Error) -> bool {
+    is_retryable_windows_replace_error(err)
+        || err.kind() == io::ErrorKind::ResourceBusy
+        || err.raw_os_error() == Some(303) // ERROR_DELETE_PENDING
 }
 
 /// Return `true` when `err` from `ReplaceFileW` is safe to retry in place without hiding a
@@ -1099,7 +1125,7 @@ pub(crate) fn is_retryable_windows_replace_with_backup_error(err: &io::Error) ->
     if matches!(err.raw_os_error(), Some(1176 | 1177)) {
         return false;
     }
-    is_retryable_windows_replace_error(err) || err.raw_os_error() == Some(1175)
+    retryable_sync_rename(err) || err.raw_os_error() == Some(1175)
 }
 
 /// Retry `op` on retryable errors with capped exponential backoff until `timeout` elapses.
@@ -1223,6 +1249,20 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_write_keeps_an_open_reader_on_the_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings");
+        fs::write(&path, b"before").unwrap();
+        let mut reader = File::open(&path).unwrap();
+        write_atomic(&path, b"after", WriteOptions::default()).unwrap();
+        let mut previous = Vec::new();
+        reader.read_to_end(&mut previous).unwrap();
+        assert_eq!(previous, b"before");
+        assert_eq!(fs::read(&path).unwrap(), b"after");
     }
 
     #[test]

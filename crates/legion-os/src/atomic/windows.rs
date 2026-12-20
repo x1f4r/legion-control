@@ -5,7 +5,7 @@
 //! or a concurrent reader holds the destination open. Retrying the rename preserves atomicity
 //! without ever deleting the destination first.
 
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
 
@@ -32,7 +32,7 @@ pub(super) fn apply_final_permissions(
 
 pub(super) fn replace_file(from: &Path, to: &Path) -> Result<()> {
     retry_sync_with_backoff(
-        || win_proc::move_file_replace_write_through(from, to),
+        || fs::rename(from, to),
         is_retryable_windows_replace_error,
         WINDOWS_REPLACE_TIMEOUT,
         WINDOWS_INITIAL_BACKOFF,
@@ -48,7 +48,7 @@ pub(super) fn replace_file(from: &Path, to: &Path) -> Result<()> {
 
 pub(super) async fn replace_file_async(from: &Path, to: &Path) -> Result<()> {
     retry_async_with_backoff(
-        || win_proc::move_file_replace_write_through(from, to),
+        || fs::rename(from, to),
         is_retryable_windows_replace_error,
         WINDOWS_REPLACE_TIMEOUT,
         WINDOWS_INITIAL_BACKOFF,
@@ -101,6 +101,31 @@ pub(super) async fn rename_exclusive_async(
         WINDOWS_MAX_BACKOFF,
     )
     .await
+    .map_err(classify_windows_exclusive_error)
+}
+
+pub(super) fn replace_write_through(from: &Path, to: &Path) -> Result<()> {
+    retry_sync_with_backoff(
+        || win_proc::move_file_replace_write_through(from, to),
+        super::retryable_sync_rename,
+        WINDOWS_REPLACE_TIMEOUT,
+        WINDOWS_INITIAL_BACKOFF,
+        WINDOWS_MAX_BACKOFF,
+    )
+    .map_err(|err| OsError::from_io(format!("cannot commit sync state at {}", to.display()), err))
+}
+
+pub(super) fn rename_exclusive_write_through(
+    from: &Path,
+    to: &Path,
+) -> std::result::Result<(), ExclusiveRenameError> {
+    retry_sync_with_backoff(
+        || win_proc::move_file_no_replace_write_through(from, to),
+        super::retryable_sync_rename,
+        WINDOWS_REPLACE_TIMEOUT,
+        WINDOWS_INITIAL_BACKOFF,
+        WINDOWS_MAX_BACKOFF,
+    )
     .map_err(classify_windows_exclusive_error)
 }
 

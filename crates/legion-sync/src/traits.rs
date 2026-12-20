@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use legion_os::atomic::{WriteOptions, write_atomic};
+use legion_os::atomic::write_sync_state;
 use legion_xfer::{EntryKind, Hash, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -212,12 +212,8 @@ impl InstanceTokenStore for FileInstanceTokenStore {
         let path = self.token_path(folder_id)?;
         std::fs::create_dir_all(&self.state_dir)
             .map_err(|err| SyncError::from_io(Some(self.state_dir.display().to_string()), err))?;
-        write_atomic(
-            &path,
-            format!("{token}\n").as_bytes(),
-            WriteOptions::with_mode(0o600),
-        )
-        .map_err(|err| SyncError::from_os(Some(path.display().to_string()), err))?;
+        write_sync_state(&path, format!("{token}\n").as_bytes())
+            .map_err(|err| SyncError::from_os(Some(path.display().to_string()), err))?;
         Ok(())
     }
 
