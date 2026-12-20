@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use legion_os::atomic::{
-    WriteOptions, available_space, exchange_files, file_change_id,
-    rename_no_replace_or_link as rename_no_replace, replace_with_backup, same_device, write_atomic,
+    available_space, exchange_files, file_change_id,
+    rename_no_replace_or_link as rename_no_replace, replace_with_backup, same_device,
+    write_sync_state,
 };
 use legion_xfer::hash::hash_reader;
 use legion_xfer::{EntryKind, Hash, Timestamp};
@@ -575,7 +576,7 @@ impl SyncFs for RealFs {
             detail: err.to_string(),
         })?;
         let marker_path = self.marker_path();
-        write_atomic(&marker_path, &bytes, WriteOptions::with_mode(0o600))
+        write_sync_state(&marker_path, &bytes)
             .map_err(|err| SyncError::from_os(Some(SYNC_MARKER_FILE.to_string()), err))?;
         self.record_trace(RealFsDurabilityEvent::WriteFileSync {
             parent: self.meta_dir(),
@@ -1170,7 +1171,7 @@ impl SyncFs for RealFs {
 
     fn write_bin_meta(&self, meta_name: &str, bytes: &[u8]) -> Result<()> {
         let dst = self.resolve_bin(meta_name)?;
-        write_atomic(&dst, bytes, WriteOptions::with_mode(0o600))
+        write_sync_state(&dst, bytes)
             .map_err(|err| SyncError::from_os(Some(format!("{SYNC_BIN_DIR}/{meta_name}")), err))?;
         self.record_trace(RealFsDurabilityEvent::WriteFileSync {
             parent: self.bin_dir(),
