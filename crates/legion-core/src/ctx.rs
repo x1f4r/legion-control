@@ -184,6 +184,13 @@ impl Ctx {
         self.node.specs()
     }
 
+    /// The sorted names of tools allowed by this call's grant, including reloadable extensions.
+    pub fn allowed_tool_names(&self) -> Vec<String> {
+        self.node
+            .registry()
+            .allowed_names(self.paths(), self.grant())
+    }
+
     /// Whether `name` is registered as a built-in tool on this node.
     pub fn has_builtin(&self, name: &str) -> bool {
         self.node.registry().get(name).is_some()

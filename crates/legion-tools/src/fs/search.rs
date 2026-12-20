@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -369,6 +369,119 @@ fn name_matches_words(name: &str, lower_words: &[String], all_words_ascii: bool)
         .all(|word| lowered.contains(word.as_str()))
 }
 
+/// A scan can visit many names without finding a candidate. Yield control between
+/// batches as well as candidates so progress, cancellation and deadlines stay live.
+struct FindStep {
+    visited: u64,
+    candidate: Option<(PathBuf, EntryKind)>,
+}
+
+/// On unrestricted Linux walks, reject nonmatching leaves before allocating a path
+/// or consulting ignore files. Always check directories, including nonmatching ones.
+/// The incremental matcher comes from the same builder as the general walk and
+/// applies hidden, parent, nested ignore, whitelist and depth rules.
+#[cfg(target_os = "linux")]
+fn name_walk<'a>(
+    builder: &'a WalkBuilder,
+    root: &'a Path,
+    root_device: Option<platform::DeviceId>,
+    words: &'a [String],
+    ascii: bool,
+    stop: impl Fn() -> bool + 'a,
+) -> Option<impl Iterator<Item = FindStep> + 'a> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    struct Directory {
+        path: PathBuf,
+        file: Option<fs::File>,
+        pending: VecDeque<(PathBuf, EntryKind)>,
+    }
+    impl Directory {
+        fn open(path: &Path, device: &Option<platform::DeviceId>) -> Option<Self> {
+            let file = fs::File::options()
+                .read(true)
+                .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+                .open(path)
+                .ok()?;
+            if device.is_some() && !platform::same_device(device, path, &file.metadata().ok()?) {
+                return None;
+            }
+            Some(Self {
+                path: path.to_owned(),
+                file: Some(file),
+                pending: VecDeque::new(),
+            })
+        }
+    }
+
+    let mut stack = vec![Directory::open(root, &root_device)?];
+    let mut matcher = builder.build_matchers().pop()?;
+    let mut buffer = Vec::with_capacity(64 * 1024);
+    let mut directories = 0usize;
+    Some(std::iter::from_fn(move || {
+        let mut step = FindStep {
+            visited: 0,
+            candidate: None,
+        };
+        // Like walkdir, bound open descriptors on deep trees by buffering remaining
+        // candidates from one directory before opening another.
+        let oldest = stack
+            .len()
+            .checked_sub(10)
+            .filter(|&i| stack[i].file.is_some());
+        let index = oldest.unwrap_or(stack.len().checked_sub(1)?);
+        let dir = &mut stack[index];
+        if let Some(fd) = &dir.file
+            && (oldest.is_some() || dir.pending.is_empty())
+        {
+            let more = super::read::read_name_batch(fd, &mut buffer, |name, kind| {
+                step.visited += 1;
+                if step.visited.is_multiple_of(32) && stop() {
+                    return false;
+                }
+                let Some(kind) = kind else { return true };
+                if kind == EntryKind::Dir
+                    || name_matches_words(&name.to_string_lossy(), words, ascii)
+                {
+                    dir.pending.push_back((dir.path.join(name), kind));
+                }
+                true
+            });
+            match more {
+                Ok(true) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                _ => dir.file = None,
+            }
+            return Some(step);
+        }
+        let Some((path, kind)) = dir.pending.pop_front() else {
+            stack.pop();
+            return Some(step);
+        };
+        let Ok(relative) = path.strip_prefix(root) else {
+            return Some(step);
+        };
+        let matched = matcher.matched(relative, kind == EntryKind::Dir);
+        if matched.is_ignore() {
+            return Some(step);
+        }
+        if matched.should_descend()
+            && let Some(child) = Directory::open(&path, &root_device)
+        {
+            stack.push(child);
+            directories += 1;
+            // Keep the incremental matcher's directory cache bounded on very wide trees.
+            if directories.is_multiple_of(1024)
+                && let Some(fresh) = builder.build_matchers().pop()
+            {
+                matcher = fresh;
+            }
+        }
+        step.candidate = Some((path, kind));
+        Some(step)
+    }))
+}
+
 async fn find(ctx: &Ctx, args: FindArgs) -> Result<FindResult, ToolError> {
     if !(1..=MAX_FIND_LIMIT).contains(&args.limit) {
         return Err(ErrorBody::new(
@@ -491,7 +604,9 @@ async fn find(ctx: &Ctx, args: FindArgs) -> Result<FindResult, ToolError> {
         // Unsorted walks deliberately stream entries lazily without `sort_by_file_name`, because
         // buffering and sorting a 200,000-entry directory before yielding entry #1 would blow past
         // short `budget_ms` limits. Pass `sort` for deterministic ordering.
-        let walker = build_walker(
+        #[cfg(target_os = "linux")]
+        let fast_names = own_dirs.is_empty() && !name_words.is_empty();
+        let builder = build_walker(
             &root,
             respect_ignore,
             include_hidden,
@@ -500,13 +615,51 @@ async fn find(ctx: &Ctx, args: FindArgs) -> Result<FindResult, ToolError> {
             cross_filesystems,
             own_dirs,
             Arc::clone(&skipped_buf),
-        )
-        .build();
+        );
+        let standard_walk = || {
+            builder.build().map(|item| {
+                let candidate = item.ok().and_then(|entry| {
+                    if entry.depth() == 0 {
+                        return None;
+                    }
+                    let kind = EntryKind::from_file_type(entry.file_type()?);
+                    Some((entry.into_path(), kind))
+                });
+                FindStep {
+                    visited: u64::from(candidate.is_some()),
+                    candidate,
+                }
+            })
+        };
+        #[cfg(target_os = "linux")]
+        let walker = if fast_names {
+            let device = if cross_filesystems {
+                None
+            } else {
+                platform::device_id(&root, &meta)
+            };
+            name_walk(
+                &builder,
+                &root,
+                device,
+                &name_words,
+                all_words_ascii,
+                || cancel.is_cancelled() || Instant::now() >= deadline,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let walker = None::<std::iter::Empty<FindStep>>;
+        let batched = walker.is_some();
+        let walker: Box<dyn Iterator<Item = FindStep> + '_> = match walker {
+            Some(walk) => Box::new(walk),
+            None => Box::new(standard_walk()),
+        };
 
         for item in walker {
-            // Check cancellation and the time budget on EVERY iteration — including entries that
-            // return I/O errors — so a tree full of unreadable directories cannot escape the budget.
-            if iterations.is_multiple_of(32) {
+            // Check every batch or every 32 individual entries, including I/O errors.
+            if batched || iterations.is_multiple_of(32) {
                 if cancel.is_cancelled() {
                     return Err(cancelled_error("fs.find"));
                 }
@@ -516,13 +669,7 @@ async fn find(ctx: &Ctx, args: FindArgs) -> Result<FindResult, ToolError> {
                 }
             }
             iterations = iterations.saturating_add(1);
-            let Ok(entry) = item else {
-                continue;
-            };
-            if entry.depth() == 0 {
-                continue;
-            }
-            visited += 1;
+            visited += item.visited;
             let matched_count = if sort_spec.is_some() {
                 top_heap.len()
             } else {
@@ -530,10 +677,9 @@ async fn find(ctx: &Ctx, args: FindArgs) -> Result<FindResult, ToolError> {
             };
             progress.maybe_emit(|| json!({"visited": visited, "matches": matched_count}));
 
-            let Some(file_type) = entry.file_type() else {
+            let Some((path, kind)) = item.candidate else {
                 continue;
             };
-            let kind = EntryKind::from_file_type(file_type);
             if kind_filter.is_some_and(|want| kind != want) {
                 continue;
             }
@@ -543,8 +689,8 @@ async fn find(ctx: &Ctx, args: FindArgs) -> Result<FindResult, ToolError> {
             {
                 continue;
             }
-            let entry_path = entry.path();
-            let file_name = entry.file_name().to_string_lossy();
+            let entry_path = path.as_path();
+            let file_name = entry_path.file_name().unwrap_or_default().to_string_lossy();
             if !name_words.is_empty()
                 && !name_matches_words(&file_name, &name_words, all_words_ascii)
             {
@@ -1104,6 +1250,75 @@ fn truncate_line(line: &str, max_chars: usize, already_cut: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn name_walk_matches_filtered_walk_including_order_and_raw_names() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tree");
+        let nested = root.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(tmp.path().join(".gitignore"), "parent-hit\n").unwrap();
+        fs::write(root.join(".ignore"), "hit-ignored/\n!.hit-allowed\n").unwrap();
+        fs::write(nested.join(".gitignore"), "*.skip\n").unwrap();
+        for name in [".hit-allowed", ".hit-hidden", "parent-hit", "HIT", "Hit-Ü"] {
+            fs::write(root.join(name), "").unwrap();
+        }
+        fs::write(nested.join("hit.skip"), "").unwrap();
+        fs::write(nested.join(std::ffi::OsStr::from_bytes(b"hit-\xff")), "").unwrap();
+        for name in ["hit-ignored", ".hidden", "hit-dir", "a/b/c/d/e/f/g/h/i/j/k"] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("hit"), "").unwrap();
+        }
+        symlink(&nested, root.join("hit-link")).unwrap();
+        let words = ["hit".to_owned()];
+        for (ignore, hidden, depth) in [
+            (true, false, None),
+            (true, true, Some(1)),
+            (true, true, Some(2)),
+            (false, true, None),
+            (false, false, None),
+        ] {
+            let builder = build_walker(
+                &root,
+                ignore,
+                hidden,
+                false,
+                depth,
+                false,
+                OwnDirFilter::allow_all_for_test(),
+                Arc::default(),
+            );
+            let expected: Vec<_> = builder
+                .build()
+                .flatten()
+                .filter(|entry| {
+                    name_matches_words(&entry.file_name().to_string_lossy(), &words, true)
+                })
+                .map(|entry| {
+                    (
+                        entry.path().to_owned(),
+                        EntryKind::from_file_type(entry.file_type().unwrap()),
+                    )
+                })
+                .collect();
+            let device = platform::device_id(&root, &fs::metadata(&root).unwrap());
+            let actual: Vec<_> = name_walk(&builder, &root, device, &words, true, || false)
+                .unwrap()
+                .filter_map(|step| step.candidate)
+                .filter(|(path, _)| {
+                    name_matches_words(&path.file_name().unwrap().to_string_lossy(), &words, true)
+                })
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "ignore={ignore} hidden={hidden} depth={depth:?}"
+            );
+        }
+    }
 
     #[test]
     fn glob_filter_matches_filenames_and_relative_paths() {

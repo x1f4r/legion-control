@@ -136,12 +136,7 @@ async fn whoami(ctx: &Ctx, _args: NoArgs) -> Result<WhoAmI, ToolError> {
         node: ctx.node_name().to_owned(),
         delegate: grant.delegates(),
         paths: grant.roots(),
-        tools: ctx
-            .tools()
-            .into_iter()
-            .filter(|spec| grant.allows(spec))
-            .map(|spec| spec.name)
-            .collect(),
+        tools: ctx.allowed_tool_names(),
     })
 }
 

@@ -100,12 +100,21 @@ fn runtime_for(command: &Command) -> tokio::runtime::Builder {
         return tokio::runtime::Builder::new_current_thread();
     }
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    // A single local call needs workers for cancellation and background I/O, but
-    // starting one per CPU can cost more than the call. Keep server and fan-out defaults.
-    if matches!(command, Command::Call(CallCommand { on: None, .. }))
-        && std::env::var_os("TOKIO_WORKER_THREADS").is_none()
-    {
-        builder.worker_threads(2);
+    // Each pipe or forced command serves a single session. Leave room for concurrent
+    // calls and cancellation without starting one worker per CPU for every connection.
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        match command {
+            Command::Call(CallCommand { on: None, .. }) => {
+                builder.worker_threads(2);
+            }
+            Command::Stream { .. }
+            | Command::Rpc { .. }
+            | Command::Gate(GateCommand::As { .. }) => {
+                let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+                builder.worker_threads(cpus.min(4));
+            }
+            _ => {}
+        }
     }
     builder
 }
