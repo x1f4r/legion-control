@@ -1274,20 +1274,22 @@ fn blocked_conflict_inspection_cleans_download_in_both_directions() {
         pi.scan(ts(30)).unwrap();
         let peer = EnginePeer::new(&tower, "pi");
         pi.fs().clear();
-        pi.fs().log.borrow_mut().clear();
         pi.fs_mut().capabilities_override = Some(FsCapabilities::unix());
-        pi.fs().add("stat_live", When::Before, 4, || {
-            Act::Err(FsErrorKind::PermissionDenied)
-        });
-        let result = pi.pull_from_peer(&peer, ts(40));
-        let log = pi.fs().log.borrow();
-        assert!(
-            log.iter().any(|entry| entry.starts_with("stat_live(")
-                && entry.contains("changed on")
-                && entry.ends_with(" #4")),
-            "{log:?}"
+        // Prior files can require extra stat calls on Windows. Fail only the
+        // inspection of the losing member's conflict copy, after the download.
+        let loser = if local_wins { "tower" } else { "pi" };
+        pi.fs().add_matching(
+            "stat_live",
+            When::Before,
+            move |path, _| {
+                legion_sync::parse_conflict_copy_path(path)
+                    .is_some_and(|copy| copy.original_path == "doc.txt" && copy.member == loser)
+            },
+            || Act::Err(FsErrorKind::PermissionDenied),
         );
-        drop(log);
+        pi.fs().add("remove_tmp", When::After, 1, || Act::Continue);
+        let result = pi.pull_from_peer(&peer, ts(40));
+        assert!(pi.fs().all_fired(), "{:?}", pi.fs().log);
         let report = result.unwrap();
         assert!(report.held_back + report.deferred > 0, "{report:?}");
         assert_eq!(fs::read(t.join("pi/ok")).unwrap(), b"ok");
