@@ -375,11 +375,6 @@ impl TicketTable {
         self.sweep_holders_at(TicketNow::now(), keep).len()
     }
 
-    /// Like [`Self::retain_holders`] at an explicit `now` timestamp (for tests).
-    pub fn retain_holders_at(&self, now: TicketNow, keep: impl FnMut(&str) -> bool) -> usize {
-        self.sweep_holders_at(now, keep).len()
-    }
-
     /// Sweeps expired tickets and any ticket whose holder fails `keep`, returning the key hashes
     /// of removed tickets so callers can flush per-ticket state (such as coalesced audit entries).
     pub fn sweep_holders(&self, keep: impl FnMut(&str) -> bool) -> Vec<[u8; 32]> {

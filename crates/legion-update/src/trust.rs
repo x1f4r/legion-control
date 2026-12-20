@@ -128,14 +128,6 @@ impl TrustAnchors {
         self.preview.as_ref()
     }
 
-    /// Returns the public key bytes for `kind`, if compiled in.
-    pub const fn key_for(&self, kind: SignerKind) -> Option<&[u8; 32]> {
-        match kind {
-            SignerKind::Release => Some(&self.release),
-            SignerKind::Preview => self.preview.as_ref(),
-        }
-    }
-
     /// Returns the `SHA256:<base64>` fingerprint of the release key.
     pub fn release_fingerprint(&self) -> String {
         key_fingerprint(&self.release)

@@ -5,41 +5,68 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { extractThumbMap } from '../files.js';
+import { createMusicController } from '../music-controller.js';
 import { canBrowserImmersive, createBrowserImmersive } from '../immersive-browser.js';
 import { createAppLink, detectAppImmersiveCapability } from '../../link/app.js';
 import {
+  applyPinchResistance,
   buildMediaQueue,
+  buildShuffledOrder,
   clampVolume,
   classifyPlayerKey,
+  computeRenderedVideoRect,
   computeResumePosition,
+  computeVideoZoomMetrics,
   createFullscreenController,
+  createPausedDismissTimer,
+  createPictureGestureRecognizer,
   createResumeStore,
+  createSpaceHoldController,
   createTurnWatcher,
   createVideoController,
+  cycleRepeatMode,
+  detectVideoPipSupport,
   DOUBLE_TAP_WINDOW_MS,
   extractTagsMap,
+  formatMiniPlayerDisplay,
   formatMusicDisplay,
   formatPlayerTime,
   formatPositionValueText,
   formatRemainingTime,
+  formatScrubDelta,
   formatSpeed,
+  GESTURE_EDGE_MARGIN_PX,
+  GESTURE_HOLD_DELAY_MS,
+  GESTURE_MOVE_SLOP_PX,
   isNearEnd,
   isResumeEligible,
+  MUSIC_MODES_STORAGE_KEY,
+  MUSIC_PAUSED_DISMISS_MS,
+  normalizeRepeatMode,
   OVERLAY_HIDE_DELAY_MS,
   PLAYBACK_SPEEDS,
   preferredVideoOrientation,
   queueNeighbors,
+  readMusicModePreferences,
+  readZoomPreference,
+  resolveMusicEndedAction,
+  resolveMusicPrevAction,
+  resolveMusicQueueState,
+  resolvePinchZoomTarget,
   RESUME_CHIP_DURATION_MS,
   RESUME_MAX_ENTRIES,
   RESUME_MIN_DURATION_S,
   RESUME_SAVE_INTERVAL_MS,
   RESUME_STORAGE_KEY,
+  scrubRateForOffset,
   shouldMusicPrevRestart,
   STALL_SPINNER_DELAY_MS,
   stripFileExtension,
   tapZoneForPosition,
   TURN_LEAVE_GUARD_MS,
   TURN_SETTLE_MS,
+  writeMusicModePreferences,
+  writeZoomPreference,
 } from '../player.js';
 
 function createFakeClock(startMs = 1_000_000) {
@@ -883,7 +910,7 @@ test('detectAppImmersiveCapability and createAppLink report true only when a wor
     };
     Object.defineProperty(globalThis, 'navigator', {
       configurable: true,
-      value: { userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36' },
+      value: { userAgent: 'Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36' },
     });
     const link = createAppLink();
     assert.equal(link.canImmersive(), false);
@@ -1096,6 +1123,8 @@ test('iOS/iPadOS bridge attaches at WKWebView creation, fixes requestGeometryUpd
   assert.match(swiftSrc, /legion_ios_attach_webview/);
   assert.match(swiftSrc, /legion_ios_reset_player_state/);
   assert.match(swiftSrc, /injectionTime:\s*\.atDocumentStart/);
+  assert.match(swiftSrc, /case "haptic":/);
+  assert.match(swiftSrc, /UIImpactFeedbackGenerator/);
   assert.match(mainMmSrc, /initWithFrame:configuration:/);
   assert.match(mainMmSrc, /webViewWebContentProcessDidTerminate:/);
 
@@ -1129,6 +1158,7 @@ test('iOS/iPadOS bridge attaches at WKWebView creation, fixes requestGeometryUpd
     };
     const linkNoHandler = createAppLink();
     assert.equal(linkNoHandler.canImmersive(), false);
+    assert.equal(linkNoHandler.haptic, undefined);
     assert.deepEqual(await linkNoHandler.immersive(true, { orientation: 'landscape' }), {
       active: false,
       mode: 'none',
@@ -1149,14 +1179,17 @@ test('iOS/iPadOS bridge attaches at WKWebView creation, fixes requestGeometryUpd
     };
     const linkWithHandler = createAppLink();
     assert.equal(linkWithHandler.canImmersive(), true);
+    assert.equal(typeof linkWithHandler.haptic, 'function');
     assert.deepEqual(await linkWithHandler.immersive(true, { orientation: 'landscape' }), {
       active: true,
       mode: 'ios',
     });
     assert.equal(await linkWithHandler.keepScreenOn(true), true);
+    linkWithHandler.haptic('tick');
     assert.deepEqual(posted, [
       { type: 'immersive', on: true, orientation: 'landscape' },
       { type: 'keep_screen_on', on: true },
+      { type: 'haptic', kind: 'tick' },
     ]);
     assert.deepEqual(invoked, []);
   } finally {
@@ -1165,4 +1198,743 @@ test('iOS/iPadOS bridge attaches at WKWebView creation, fixes requestGeometryUpd
     if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
     else delete globalThis.navigator;
   }
+});
+
+test('picture gesture recogniser covers every table row, 1 px / 1 ms thresholds, edges, and second-finger preemption', () => {
+  const clock = createFakeClock();
+  let layerVisible = true;
+  let playing = true;
+  let speed = 1;
+  let fullscreen = true;
+  let zoomMode = 'fit';
+  let fillScale = 1.25;
+  let currentTime = 100;
+  const duration = 600;
+  const barWidth = 600;
+  const bounds = { left: 0, top: 0, width: 400, height: 800, bottomMarginPx: 24 };
+
+  const events = [];
+  const rec = createPictureGestureRecognizer({
+    clock,
+    edgeMarginPx: GESTURE_EDGE_MARGIN_PX,
+    getBounds: () => bounds,
+    isLayerVisible: () => layerVisible,
+    canHold: () => playing && speed < 2,
+    canScrub: () => duration > 0,
+    canPinch: () => fullscreen && fillScale > 1.03,
+    getZoomFillScale: () => fillScale,
+    getZoomMode: () => zoomMode,
+    getScrubBarWidth: () => barWidth,
+    getCurrentTime: () => currentTime,
+    getDuration: () => duration,
+    onTap: (zone) => events.push({ type: 'tap', zone }),
+    onHoldStart: () => events.push({ type: 'hold_start' }),
+    onHoldEnd: () => events.push({ type: 'hold_end' }),
+    onScrubStart: (p) => events.push({ type: 'scrub_start', ...p }),
+    onScrubMove: (p) => events.push({ type: 'scrub_move', ...p }),
+    onScrubEnd: (p) => events.push({ type: 'scrub_end', ...p }),
+    onScrubCancel: () => events.push({ type: 'scrub_cancel' }),
+    onPinchStart: (p) => events.push({ type: 'pinch_start', ...p }),
+    onPinchMove: (p) => events.push({ type: 'pinch_move', ...p }),
+    onPinchEnd: (p) => events.push({ type: 'pinch_end', ...p }),
+    onPinchCancel: () => events.push({ type: 'pinch_cancel' }),
+  });
+
+  // 1. Edge exclusion: 24 px from left, right, or bottom starts nothing; 25 px starts normally.
+  for (const [x, y] of [
+    [24, 400],
+    [376, 400],
+    [200, 776],
+  ]) {
+    assert.equal(rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: x, clientY: y }), false);
+    rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: x, clientY: y });
+  }
+  assert.deepEqual(events, []);
+
+  for (const [x, y, expectedZone] of [
+    [25, 400, 'left'],
+    [375, 400, 'right'],
+    [200, 775, 'center'],
+  ]) {
+    assert.equal(rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: x, clientY: y }), true);
+    clock.advance(50);
+    rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: x, clientY: y });
+    assert.deepEqual(events.pop(), { type: 'tap', zone: expectedZone });
+  }
+
+  // 2. Time threshold: 349 ms within 12 px is a tap; 350 ms within 12 px is a hold, release is NOT a tap.
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 212, clientY: 300 });
+  clock.advance(GESTURE_HOLD_DELAY_MS - 1);
+  assert.equal(rec.getState().state, 'pending');
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 212, clientY: 300 });
+  assert.deepEqual(events, [{ type: 'tap', zone: 'center' }]);
+  events.length = 0;
+
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 212, clientY: 300 });
+  clock.advance(GESTURE_HOLD_DELAY_MS);
+  assert.equal(rec.getState().state, 'hold');
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 212, clientY: 300 });
+  assert.deepEqual(events, [{ type: 'hold_start' }, { type: 'hold_end' }]);
+  events.length = 0;
+
+  // Staying still >= 350 ms while paused or at 2x neither starts hold nor fires tap on release.
+  playing = false;
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  clock.advance(350);
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  assert.deepEqual(events, []);
+  playing = true;
+  speed = 2;
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  clock.advance(350);
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  assert.deepEqual(events, []);
+  speed = 1;
+
+  // 3. Distance threshold (12 vs 13 px) and angle threshold (29° vs 31°).
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 213, clientY: 300 });
+  assert.equal(rec.getState().state, 'scrub');
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 213, clientY: 300 });
+  assert.equal(events.filter((e) => e.type === 'tap').length, 0);
+  assert.equal(events.at(-1).type, 'scrub_end');
+  assert.equal(events.at(-1).committed, true);
+  assert.equal(events.at(-1).time, 113);
+  events.length = 0;
+
+  const rad29 = (29 * Math.PI) / 180;
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 200 + 20 * Math.cos(rad29), clientY: 300 + 20 * Math.sin(rad29) });
+  assert.equal(rec.getState().state, 'scrub');
+  rec.onPointerCancel({ pointerId: 1 });
+  events.length = 0;
+
+  const rad31 = (31 * Math.PI) / 180;
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 200 + 20 * Math.cos(rad31), clientY: 300 + 20 * Math.sin(rad31) });
+  assert.equal(rec.getState().state, 'ignored');
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 200 + 20 * Math.cos(rad31), clientY: 300 + 20 * Math.sin(rad31) });
+  assert.deepEqual(events, []);
+
+  // 4. Vertical drag and sideways drag with layer hidden -> nothing, never turns into a tap.
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 340 });
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 340 });
+  assert.deepEqual(events, []);
+
+  layerVisible = false;
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 300 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 260, clientY: 300 });
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 260, clientY: 300 });
+  assert.deepEqual(events, []);
+  layerVisible = true;
+
+  // 5. Second finger during scrub turns it into pinch, cancels scrub without seeking, and release is not a tap.
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 150, clientY: 300 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 210, clientY: 300 });
+  assert.equal(rec.getState().state, 'scrub');
+  rec.onPointerDown({ pointerId: 2, pointerType: 'touch', clientX: 300, clientY: 300 });
+  assert.equal(rec.getState().state, 'pinch');
+  assert.ok(events.some((e) => e.type === 'scrub_cancel'));
+  assert.equal(events.some((e) => e.type === 'scrub_end'), false);
+  clock.advance(40);
+  rec.onPointerMove({ pointerId: 2, pointerType: 'touch', clientX: 340, clientY: 300 });
+  rec.onPointerUp({ pointerId: 2, pointerType: 'touch', clientX: 340, clientY: 300 });
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 210, clientY: 300 });
+  assert.equal(events.filter((e) => e.type === 'tap').length, 0);
+  assert.equal(events.filter((e) => e.type === 'scrub_end').length, 0);
+  const pinchEnd = events.find((e) => e.type === 'pinch_end');
+  assert.equal(pinchEnd?.targetMode, 'fill');
+  assert.equal(pinchEnd?.changed, true);
+  events.length = 0;
+
+  // 6. Second finger during hold ends hold and switches to pinch.
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 150, clientY: 300 });
+  clock.advance(350);
+  assert.equal(rec.getState().state, 'hold');
+  rec.onPointerDown({ pointerId: 2, pointerType: 'touch', clientX: 250, clientY: 300 });
+  assert.equal(rec.getState().state, 'pinch');
+  assert.deepEqual(events.slice(0, 3).map((e) => e.type), ['hold_start', 'hold_end', 'pinch_start']);
+  rec.onPointerUp({ pointerId: 2, pointerType: 'touch', clientX: 250, clientY: 300 });
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 150, clientY: 300 });
+  assert.equal(events.filter((e) => e.type === 'tap').length, 0);
+  events.length = 0;
+
+  // 7. Mouse participates in press-and-hold and sideways drag scrub (ignores right click and edge margins).
+  assert.equal(rec.onPointerDown({ pointerId: 9, pointerType: 'mouse', button: 2, clientX: 200, clientY: 300 }), false);
+  assert.equal(rec.onPointerDown({ pointerId: 9, pointerType: 'mouse', button: 0, clientX: 10, clientY: 300 }), true);
+  clock.advance(350);
+  assert.equal(rec.getState().state, 'hold');
+  rec.onPointerUp({ pointerId: 9, pointerType: 'mouse', button: 0, clientX: 10, clientY: 300 });
+  assert.deepEqual(events, [{ type: 'hold_start' }, { type: 'hold_end' }]);
+  events.length = 0;
+
+  rec.onPointerDown({ pointerId: 9, pointerType: 'mouse', button: 0, clientX: 100, clientY: 300 });
+  rec.onPointerMove({ pointerId: 9, pointerType: 'mouse', clientX: 160, clientY: 300 });
+  rec.onPointerUp({ pointerId: 9, pointerType: 'mouse', clientX: 160, clientY: 300 });
+  assert.equal(events.at(-1).type, 'scrub_end');
+  assert.equal(events.at(-1).committed, true);
+  assert.equal(events.at(-1).time, 160);
+
+  rec.dispose();
+});
+
+test('scrub anywhere maps bar travel, applies three slower vertical rates and back, and cancels within 12 px', () => {
+  const clock = createFakeClock();
+  const moves = [];
+  const ends = [];
+  const rec = createPictureGestureRecognizer({
+    clock,
+    isLayerVisible: () => true,
+    canScrub: () => true,
+    getScrubBarWidth: () => 600,
+    getCurrentTime: () => 120,
+    getDuration: () => 600,
+    onScrubMove: (p) => moves.push(p),
+    onScrubEnd: (p) => ends.push(p),
+  });
+
+  // Rate boundaries: 80 vs 81, 160 vs 161, 240 vs 241.
+  assert.deepEqual(scrubRateForOffset(80), { rate: 1, label: null });
+  assert.deepEqual(scrubRateForOffset(81), { rate: 0.5, label: 'Half speed' });
+  assert.deepEqual(scrubRateForOffset(160), { rate: 0.5, label: 'Half speed' });
+  assert.deepEqual(scrubRateForOffset(161), { rate: 0.25, label: 'Quarter speed' });
+  assert.deepEqual(scrubRateForOffset(240), { rate: 0.25, label: 'Quarter speed' });
+  assert.deepEqual(scrubRateForOffset(241), { rate: 0.1, label: 'Fine' });
+  assert.equal(formatScrubDelta(35), '+0:35');
+  assert.equal(formatScrubDelta(-12), '−0:12');
+
+  rec.onPointerDown({ pointerId: 1, pointerType: 'touch', clientX: 100, clientY: 100 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 160, clientY: 100 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 160, clientY: 181 });
+  assert.equal(moves.at(-1).rateLabel, 'Half speed');
+  assert.equal(moves.at(-1).rateChanged, true);
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 181 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 200, clientY: 261 });
+  assert.equal(moves.at(-1).rateLabel, 'Quarter speed');
+  assert.equal(moves.at(-1).rateChanged, true);
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 240, clientY: 261 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 240, clientY: 341 });
+  assert.equal(moves.at(-1).rateLabel, 'Fine');
+  assert.equal(moves.at(-1).rateChanged, true);
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 290, clientY: 341 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 290, clientY: 260 });
+  assert.equal(moves.at(-1).rateLabel, 'Half speed');
+  assert.equal(moves.at(-1).rateChanged, true);
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 310, clientY: 260 });
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 310, clientY: 180 });
+  assert.equal(moves.at(-1).rateLabel, null);
+  assert.equal(moves.at(-1).rateChanged, true);
+  rec.onPointerMove({ pointerId: 1, pointerType: 'touch', clientX: 320, clientY: 180 });
+  rec.onPointerUp({ pointerId: 1, pointerType: 'touch', clientX: 320, clientY: 180 });
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].committed, true);
+  assert.ok(Math.abs(ends[0].time - 235) < 0.001);
+  assert.ok(Math.abs(ends[0].delta - 115) < 0.001);
+
+  // Returning to within 12 px of origin cancels without seeking; 13 px commits.
+  ends.length = 0;
+  rec.onPointerDown({ pointerId: 2, pointerType: 'touch', clientX: 100, clientY: 100 });
+  rec.onPointerMove({ pointerId: 2, pointerType: 'touch', clientX: 180, clientY: 100 });
+  rec.onPointerMove({ pointerId: 2, pointerType: 'touch', clientX: 112, clientY: 100 });
+  rec.onPointerUp({ pointerId: 2, pointerType: 'touch', clientX: 112, clientY: 100 });
+  assert.equal(ends[0].committed, false);
+  assert.equal(ends[0].time, 120);
+
+  ends.length = 0;
+  rec.onPointerDown({ pointerId: 3, pointerType: 'touch', clientX: 100, clientY: 100 });
+  rec.onPointerMove({ pointerId: 3, pointerType: 'touch', clientX: 180, clientY: 100 });
+  rec.onPointerMove({ pointerId: 3, pointerType: 'touch', clientX: 113, clientY: 100 });
+  rec.onPointerUp({ pointerId: 3, pointerType: 'touch', clientX: 113, clientY: 100 });
+  assert.equal(ends[0].committed, true);
+  assert.ok(Math.abs(ends[0].time - 133) < 0.001);
+  rec.dispose();
+});
+
+test('zoom to fill enforces 3% availability, 15% auto-apply rule, resistance, nearer vs velocity settle, storage, and Z key', () => {
+  const exact3 = computeVideoZoomMetrics(1030, 1000, 1000, 1000);
+  assert.equal(exact3.available, false);
+  assert.equal(exact3.fillScale, 1);
+
+  const over3 = computeVideoZoomMetrics(1035, 1000, 1000, 1000);
+  assert.equal(over3.available, true);
+  assert.ok(Math.abs(over3.fillScale - 1.035) < 0.0001);
+  assert.equal(over3.canAutoApplyFill, true);
+
+  // 16:9 on 18.5:9 screen (~13.5% crop <= 15% -> auto-applies remembered fill).
+  const moderateWide = computeVideoZoomMetrics(1920, 1080, 2220, 1080);
+  assert.equal(moderateWide.available, true);
+  assert.ok(moderateWide.hiddenFraction < 0.15);
+  assert.equal(moderateWide.canAutoApplyFill, true);
+
+  // 4:3 film on a tall phone in landscape (~38% crop > 15% -> available to pinch, but starts whole).
+  const fourByThreeOnTallPhone = computeVideoZoomMetrics(1440, 1080, 2340, 1080);
+  assert.equal(fourByThreeOnTallPhone.available, true);
+  assert.ok(fourByThreeOnTallPhone.hiddenFraction > 0.15);
+  assert.equal(fourByThreeOnTallPhone.canAutoApplyFill, false);
+
+  // Pinch resistance stays 1:1 in range and resists gently beyond either end.
+  assert.equal(applyPinchResistance(1.12, 1.25), 1.12);
+  assert.ok(applyPinchResistance(0.6, 1.25) < 1 && applyPinchResistance(0.6, 1.25) > 0.9);
+  assert.ok(applyPinchResistance(1.8, 1.25) > 1.25 && applyPinchResistance(1.8, 1.25) < 1.4);
+
+  // Nearer state decides when velocity is low; fast velocity decides even before midpoint.
+  assert.equal(resolvePinchZoomTarget({ scale: 1.1, fillScale: 1.25, velocity: 0 }), 'fit');
+  assert.equal(resolvePinchZoomTarget({ scale: 1.15, fillScale: 1.25, velocity: 0 }), 'fill');
+  assert.equal(resolvePinchZoomTarget({ scale: 1.05, fillScale: 1.25, velocity: 0.8 }), 'fill');
+  assert.equal(resolvePinchZoomTarget({ scale: 1.22, fillScale: 1.25, velocity: -0.8 }), 'fit');
+
+  const store = createMemoryStorage();
+  assert.equal(readZoomPreference(store), 'fit');
+  writeZoomPreference(store, 'fill');
+  assert.equal(readZoomPreference(store), 'fill');
+  writeZoomPreference(store, 'fit');
+  assert.equal(readZoomPreference(store), 'fit');
+
+  // Z key toggles zoom ONLY in video full screen.
+  assert.equal(classifyPlayerKey({ key: 'z' }, { mode: 'video', isFullscreen: true }), 'toggle_zoom');
+  assert.equal(classifyPlayerKey({ key: 'Z' }, { mode: 'video', isFullscreen: true }), 'toggle_zoom');
+  assert.equal(classifyPlayerKey({ key: 'z' }, { mode: 'video', isFullscreen: false }), null);
+  assert.equal(classifyPlayerKey({ key: 'z' }, { mode: 'audio', isFullscreen: true }), null);
+});
+
+test('desktop Space hold engages 2x at 350 ms without toggling play/pause and short press < 350 ms toggles normally', () => {
+  const clock = createFakeClock();
+  let playing = true;
+  let speed = 1.5;
+  const log = [];
+  const space = createSpaceHoldController({
+    clock,
+    canHold: () => playing && speed < 2,
+    onTogglePlay: () => {
+      playing = !playing;
+      log.push({ type: 'toggle', playing });
+    },
+    onHoldStart: () => log.push({ type: 'hold_start', restoreTo: speed }),
+    onHoldEnd: () => log.push({ type: 'hold_end', restored: speed }),
+  });
+
+  // Short press (349 ms) toggles play/pause on release.
+  space.onKeyDown({ repeat: false });
+  clock.advance(349);
+  assert.equal(space.isHolding(), false);
+  space.onKeyUp();
+  assert.deepEqual(log, [{ type: 'toggle', playing: false }]);
+  log.length = 0;
+
+  // Pressing Space while paused toggles immediately and holding does NOT engage 2x.
+  space.onKeyDown({ repeat: false });
+  clock.advance(400);
+  space.onKeyDown({ repeat: true });
+  assert.equal(space.isHolding(), false);
+  space.onKeyUp();
+  assert.deepEqual(log, [{ type: 'toggle', playing: true }]);
+  log.length = 0;
+
+  // Holding Space >= 350 ms while playing at 1.5x engages 2x; key repeats are ignored; release restores 1.5x without pausing.
+  space.onKeyDown({ repeat: false });
+  clock.advance(350);
+  assert.equal(space.isHolding(), true);
+  space.onKeyDown({ repeat: true });
+  space.onKeyUp();
+  assert.equal(space.isHolding(), false);
+  assert.equal(playing, true);
+  assert.deepEqual(log, [
+    { type: 'hold_start', restoreTo: 1.5 },
+    { type: 'hold_end', restored: 1.5 },
+  ]);
+  log.length = 0;
+
+  // Absent when chosen speed is already 2x (toggles immediately, never holds).
+  speed = 2;
+  space.onKeyDown({ repeat: false });
+  clock.advance(400);
+  assert.equal(space.isHolding(), false);
+  space.onKeyUp();
+  assert.deepEqual(log, [{ type: 'toggle', playing: false }]);
+  space.dispose();
+});
+
+test('formatMiniPlayerDisplay shows title over artist and never invents Unknown artist', () => {
+  assert.deepEqual(
+    formatMiniPlayerDisplay({ title: 'Nocturne', artist: 'Clara', album: 'Evening' }, '01-nocturne.flac'),
+    { title: 'Nocturne', artist: 'Clara' },
+  );
+  assert.deepEqual(
+    formatMiniPlayerDisplay({ album: 'Evening Only' }, '02-untitled.mp3'),
+    { title: '02-untitled', artist: '' },
+  );
+  assert.deepEqual(formatMiniPlayerDisplay(null, 'track.opus'), { title: 'track', artist: '' });
+});
+
+test('shuffle and repeat mode preferences cycle cleanly and persist across restarts', () => {
+  assert.equal(cycleRepeatMode('off'), 'folder');
+  assert.equal(cycleRepeatMode('folder'), 'one');
+  assert.equal(cycleRepeatMode('one'), 'off');
+  assert.equal(normalizeRepeatMode('bogus'), 'off');
+
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+
+  assert.deepEqual(readMusicModePreferences(storage), { shuffle: false, repeat: 'off' });
+  writeMusicModePreferences(storage, { shuffle: true, repeat: 'folder' });
+  assert.deepEqual(readMusicModePreferences(storage), { shuffle: true, repeat: 'folder' });
+  assert.ok(store.has(MUSIC_MODES_STORAGE_KEY));
+
+  writeMusicModePreferences(storage, { shuffle: false, repeat: 'one' });
+  assert.deepEqual(readMusicModePreferences(storage), { shuffle: false, repeat: 'one' });
+});
+
+test('shuffle keeps current song first, preserves order while on, and Prev/Next follow shuffled order', () => {
+  const songs = [
+    { path: '/music/1.mp3', name: '1.mp3', kind: 'file' },
+    { path: '/music/2.mp3', name: '2.mp3', kind: 'file' },
+    { path: '/music/3.mp3', name: '3.mp3', kind: 'file' },
+    { path: '/music/4.mp3', name: '4.mp3', kind: 'file' },
+  ];
+
+  // Deterministic RNG picks index 0 on every Fisher-Yates swap -> rotates rest predictably.
+  const fixedRng = () => 0;
+  const order = buildShuffledOrder(songs, '/music/2.mp3', fixedRng);
+  assert.equal(order[0].path, '/music/2.mp3');
+  assert.deepEqual(
+    order.map((s) => s.path),
+    ['/music/2.mp3', '/music/3.mp3', '/music/4.mp3', '/music/1.mp3'],
+  );
+
+  // Starting shuffle on track 2 keeps it at index 0 and persists shuffledPaths.
+  const first = resolveMusicQueueState(songs, '/music/2.mp3', {
+    shuffle: true,
+    shuffledPaths: null,
+    repeat: 'off',
+    rng: fixedRng,
+  });
+  assert.equal(first.index, 0);
+  assert.equal(first.prev, null);
+  assert.equal(first.next?.path, '/music/3.mp3');
+  assert.deepEqual(first.shuffledPaths, ['/music/2.mp3', '/music/3.mp3', '/music/4.mp3', '/music/1.mp3']);
+
+  // Advancing to track 3 preserves the SAME shuffled order; Prev goes back to track 2, Next goes to track 4.
+  const second = resolveMusicQueueState(songs, '/music/3.mp3', {
+    shuffle: true,
+    shuffledPaths: first.shuffledPaths,
+    repeat: 'off',
+    rng: () => 0.99,
+  });
+  assert.equal(second.index, 1);
+  assert.equal(second.prev?.path, '/music/2.mp3');
+  assert.equal(second.next?.path, '/music/4.mp3');
+  assert.deepEqual(second.shuffledPaths, first.shuffledPaths);
+
+  // Turning shuffle off restores folder order around the currently playing track.
+  const unshuffled = resolveMusicQueueState(songs, '/music/3.mp3', {
+    shuffle: false,
+    shuffledPaths: first.shuffledPaths,
+    repeat: 'off',
+  });
+  assert.equal(unshuffled.index, 2);
+  assert.equal(unshuffled.prev?.path, '/music/2.mp3');
+  assert.equal(unshuffled.next?.path, '/music/4.mp3');
+  assert.equal(unshuffled.shuffledPaths, null);
+});
+
+test('repeat-folder wraps Next/Prev and track end; repeat-one repeats current song on end', () => {
+  const songs = [
+    { path: '/music/a.mp3', name: 'a.mp3', kind: 'file' },
+    { path: '/music/b.mp3', name: 'b.mp3', kind: 'file' },
+    { path: '/music/c.mp3', name: 'c.mp3', kind: 'file' },
+  ];
+
+  // Repeat off at end: no next, stops on end.
+  const endOff = resolveMusicQueueState(songs, '/music/c.mp3', { repeat: 'off' });
+  assert.equal(endOff.next, null);
+  assert.deepEqual(resolveMusicEndedAction(endOff, 'off'), { action: 'stop', entry: null });
+
+  // Repeat folder at end: wraps to first song on next and on track end.
+  const endFolder = resolveMusicQueueState(songs, '/music/c.mp3', { repeat: 'folder' });
+  assert.equal(endFolder.next?.path, '/music/a.mp3');
+  assert.deepEqual(resolveMusicEndedAction(endFolder, 'folder'), {
+    action: 'advance',
+    entry: songs[0],
+  });
+
+  // Repeat folder at start: Prev wraps to last song (when <= 3s in), restarts when > 3s in.
+  const startFolder = resolveMusicQueueState(songs, '/music/a.mp3', { repeat: 'folder' });
+  assert.equal(startFolder.prev?.path, '/music/c.mp3');
+  assert.deepEqual(resolveMusicPrevAction(startFolder, 1.0), { action: 'previous', entry: songs[2] });
+  assert.deepEqual(resolveMusicPrevAction(startFolder, 5.0), { action: 'restart', entry: null });
+
+  // Repeat one: natural end repeats the same song; explicit Next still steps when another exists.
+  const midOne = resolveMusicQueueState(songs, '/music/b.mp3', { repeat: 'one' });
+  assert.equal(midOne.next?.path, '/music/c.mp3');
+  assert.deepEqual(resolveMusicEndedAction(midOne, 'one'), { action: 'repeat_current', entry: null });
+
+  // Single-song folder: Next is absent, repeat-folder and repeat-one both repeat the sole song on end.
+  const solo = [songs[0]];
+  const soloFolder = resolveMusicQueueState(solo, '/music/a.mp3', { repeat: 'folder' });
+  assert.equal(soloFolder.next, null);
+  assert.equal(soloFolder.prev, null);
+  assert.deepEqual(resolveMusicEndedAction(soloFolder, 'folder'), { action: 'repeat_current', entry: null });
+  assert.deepEqual(resolveMusicEndedAction(soloFolder, 'off'), { action: 'stop', entry: null });
+});
+
+test('createPausedDismissTimer dismisses after 10 continuous paused minutes and cancels on resume', () => {
+  const clock = createFakeClock();
+  let dismissed = 0;
+  const timer = createPausedDismissTimer({
+    clock,
+    onDismiss: () => {
+      dismissed += 1;
+    },
+  });
+
+  assert.equal(MUSIC_PAUSED_DISMISS_MS, 600_000);
+
+  // Loaded & playing: no dismissal timer.
+  timer.sync({ loaded: true, playing: true });
+  assert.equal(timer.isPending(), false);
+  clock.advance(MUSIC_PAUSED_DISMISS_MS * 2);
+  assert.equal(dismissed, 0);
+
+  // Paused for 9m59s, then resumed -> timer cancels, never dismisses.
+  timer.sync({ loaded: true, playing: false });
+  assert.equal(timer.isPending(), true);
+  clock.advance(MUSIC_PAUSED_DISMISS_MS - 1000);
+  assert.equal(dismissed, 0);
+  timer.sync({ loaded: true, playing: true });
+  assert.equal(timer.isPending(), false);
+  clock.advance(5000);
+  assert.equal(dismissed, 0);
+
+  // Paused again for full 10 minutes -> dismisses exactly once at 600,000 ms.
+  timer.sync({ loaded: true, playing: false });
+  clock.advance(MUSIC_PAUSED_DISMISS_MS - 1);
+  assert.equal(dismissed, 0);
+  clock.advance(1);
+  assert.equal(dismissed, 1);
+  assert.equal(timer.isPending(), false);
+
+  timer.dispose();
+});
+
+test('iOS/iPadOS background audio declares UIBackgroundModes audio, links AVFoundation/MediaPlayer, and scopes AudioBridge to tauri://localhost', () => {
+  const appleDir = fileURLToPath(new URL('../../../legion-app/src-tauri/gen/apple/', import.meta.url));
+  const plist = fs.readFileSync(`${appleDir}legion-app_iOS/Info.plist`, 'utf8');
+  const projectYml = fs.readFileSync(`${appleDir}project.yml`, 'utf8');
+  const pbxproj = fs.readFileSync(`${appleDir}legion-app.xcodeproj/project.pbxproj`, 'utf8');
+  const mainMm = fs.readFileSync(`${appleDir}Sources/legion-app/main.mm`, 'utf8');
+  const audioSwift = fs.readFileSync(`${appleDir}Sources/legion-app/AudioBridge.swift`, 'utf8');
+
+  assert.match(plist, /<key>UIBackgroundModes<\/key>[\s\S]*?<string>audio<\/string>/);
+  assert.match(projectYml, /UIBackgroundModes:[\s\S]*?-\s+audio/);
+  assert.match(projectYml, /AVFoundation\.framework/);
+  assert.match(projectYml, /MediaPlayer\.framework/);
+
+  assert.match(pbxproj, /AudioBridge\.swift in Sources/);
+  assert.match(pbxproj, /AVFoundation\.framework in Frameworks/);
+  assert.match(pbxproj, /MediaPlayer\.framework in Frameworks/);
+
+  assert.match(mainMm, /legion_install_ios_audio_bridge\(\)/);
+  assert.match(mainMm, /legion_ios_audio_attach_webview/);
+  assert.match(mainMm, /legion_ios_audio_reset\(\)/);
+  assert.match(mainMm, /allowsInlineMediaPlayback\s*=\s*YES/);
+  assert.match(mainMm, /allowsPictureInPictureMediaPlayback\s*=\s*YES/);
+
+  assert.match(audioSwift, /AVAudioSession\.sharedInstance\(\)/);
+  assert.match(audioSwift, /\.setCategory\(\.playback/);
+  assert.match(audioSwift, /MPNowPlayingInfoCenter\.default\(\)/);
+  assert.match(audioSwift, /MPRemoteCommandCenter\.shared\(\)/);
+  assert.match(audioSwift, /interruptionNotification/);
+  assert.match(audioSwift, /routeChangeNotification/);
+  assert.match(audioSwift, /oldDeviceUnavailable/);
+  assert.match(audioSwift, /securityOrigin\.protocol == "tauri"/);
+  assert.match(audioSwift, /securityOrigin\.host == "localhost"/);
+});
+
+test('createMusicController preserves started playback when loadedmetadata fires late, and respects explicit pause while loading', async () => {
+  const clock = createFakeClock();
+  const storage = createMemoryStorage();
+  const link = {
+    kind: 'http',
+    async contentUrl({ path: p }) {
+      return { url: `http://127.0.0.1/media?p=${encodeURIComponent(p)}` };
+    },
+    revokeContentUrl() {},
+    call: async () => ({ results: [] }),
+  };
+
+  function makeFakeAudio() {
+    let srcAttr = null;
+    const el = {
+      paused: true,
+      ended: false,
+      readyState: 0,
+      duration: 180,
+      currentTime: 0,
+      playbackRate: 1,
+      volume: 1,
+      muted: false,
+      buffered: { length: 0 },
+      playCalls: 0,
+      pauseCalls: 0,
+      getAttribute(name) {
+        return name === 'src' ? srcAttr : null;
+      },
+      hasAttribute(name) {
+        return name === 'src' && srcAttr !== null;
+      },
+      setAttribute(name, val) {
+        if (name === 'src') srcAttr = String(val);
+      },
+      removeAttribute(name) {
+        if (name === 'src') srcAttr = null;
+      },
+      load() {},
+      play() {
+        this.playCalls += 1;
+        this.paused = false;
+        return Promise.resolve();
+      },
+      pause() {
+        this.pauseCalls += 1;
+        this.paused = true;
+      },
+    };
+    return el;
+  }
+
+  const ctrl = createMusicController({
+    link,
+    storage,
+    clock,
+  });
+  const audio = makeFakeAudio();
+  ctrl.bindAudioElement(audio);
+
+  // 1. Open track (no queued intent: autoPlayTarget is null). Playback starts directly on audio
+  //    before a late loadedmetadata event arrives -> must NOT pause it, and state.playing stays true.
+  ctrl.openTrack({
+    machine: 'tower',
+    path: '/home/me/Music/track1.flac',
+    entry: { name: 'track1.flac', path: '/home/me/Music/track1.flac', kind: 'file' },
+    caps: { known: true, hasContentUrl: true },
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.ok(audio.getAttribute('src'));
+
+  await audio.play();
+  ctrl.audioHandlers.onPlay({ currentTarget: audio });
+  ctrl.audioHandlers.onLoadedMetadata({ currentTarget: audio });
+  assert.equal(audio.paused, false, 'late loadedmetadata must not pause already-started playback');
+  assert.equal(ctrl.getState().playing, true);
+
+  // 2. Switch to next track while playing -> carry-over play intent is true -> user explicitly
+  //    toggles pause while loading -> autoPlayTarget becomes { play: false } -> loadedmetadata pauses.
+  ctrl.openTrack({
+    machine: 'tower',
+    path: '/home/me/Music/track2.flac',
+    entry: { name: 'track2.flac', path: '/home/me/Music/track2.flac', kind: 'file' },
+    caps: { known: true, hasContentUrl: true },
+  });
+  // Before URL finishes minting / readyState >= 1, toggle pause explicitly.
+  audio.readyState = 0;
+  ctrl.togglePlay();
+  assert.equal(ctrl.getState().playing, false);
+  await Promise.resolve();
+  await Promise.resolve();
+  // Even if audio were unpaused, explicit pause intent (false) pauses on loadedmetadata.
+  audio.paused = false;
+  ctrl.audioHandlers.onLoadedMetadata({ currentTarget: audio });
+  assert.equal(audio.paused, true, 'explicit pause while loading must pause on loadedmetadata');
+  assert.equal(ctrl.getState().playing, false);
+
+  ctrl.dispose();
+});
+
+test('detectVideoPipSupport distinguishes Android native, Web PiP, WebKit PiP, and unsupported environments', () => {
+  const webVideo = { disablePictureInPicture: false, requestPictureInPicture: () => Promise.resolve() };
+  const webkitVideo = {
+    webkitSupportsPresentationMode: (m) => m === 'picture-in-picture',
+    webkitSetPresentationMode: () => {},
+  };
+
+  // Android native PiP takes precedence when nativePip is attached.
+  assert.equal(
+    detectVideoPipSupport({ link: { nativePip: { hasPip: () => true } }, video: webVideo, doc: { pictureInPictureEnabled: true } }),
+    'android',
+  );
+  assert.equal(
+    detectVideoPipSupport({ link: { nativePip: { hasPip: () => false } }, video: webVideo, doc: { pictureInPictureEnabled: true } }),
+    null,
+  );
+  // Android Tauri app without nativePip bridge must never fall back to Web PiP.
+  assert.equal(
+    detectVideoPipSupport({ link: { kind: 'app' }, video: webVideo, doc: { pictureInPictureEnabled: true }, isAndroid: true }),
+    null,
+  );
+
+  // Desktop & Browser Web PiP.
+  assert.equal(
+    detectVideoPipSupport({ link: { kind: 'http' }, video: webVideo, doc: { pictureInPictureEnabled: true }, isAndroid: false }),
+    'web',
+  );
+  assert.equal(
+    detectVideoPipSupport({ link: { kind: 'http' }, video: webVideo, doc: { pictureInPictureEnabled: false }, isAndroid: false }),
+    null,
+  );
+  assert.equal(
+    detectVideoPipSupport({
+      link: { kind: 'http' },
+      video: { ...webVideo, disablePictureInPicture: true },
+      doc: { pictureInPictureEnabled: true },
+      isAndroid: false,
+    }),
+    null,
+  );
+
+  // iOS / Safari WebKit presentation mode.
+  assert.equal(
+    detectVideoPipSupport({ link: { kind: 'app' }, video: webkitVideo, doc: { pictureInPictureEnabled: false }, isAndroid: false }),
+    'webkit',
+  );
+  assert.equal(
+    detectVideoPipSupport({
+      link: { kind: 'app' },
+      video: { ...webkitVideo, webkitSupportsPresentationMode: () => false },
+      doc: { pictureInPictureEnabled: false },
+      isAndroid: false,
+    }),
+    null,
+  );
+});
+
+test('computeRenderedVideoRect accounts for object-fit contain letterboxing and pillarboxing', () => {
+  // 16:9 video in portrait 400x800 box -> letterboxed vertically (400x225 centered at top=287.5).
+  const letterbox = computeRenderedVideoRect({ left: 0, top: 0, width: 400, height: 800 }, 1920, 1080);
+  assert.equal(letterbox.left, 0);
+  assert.equal(letterbox.width, 400);
+  assert.ok(Math.abs(letterbox.height - 225) < 0.01);
+  assert.ok(Math.abs(letterbox.top - 287.5) < 0.01);
+
+  // 9:16 portrait video in 800x400 landscape box -> pillarboxed horizontally (225x400 centered at left=287.5).
+  const pillarbox = computeRenderedVideoRect({ left: 10, top: 20, width: 800, height: 400 }, 1080, 1920);
+  assert.equal(pillarbox.top, 20);
+  assert.equal(pillarbox.height, 400);
+  assert.ok(Math.abs(pillarbox.width - 225) < 0.01);
+  assert.ok(Math.abs(pillarbox.left - 297.5) < 0.01);
+
+  // Missing dimensions fall back to the box rect; empty boxes return null.
+  assert.deepEqual(computeRenderedVideoRect({ left: 5, top: 6, width: 300, height: 200 }, 0, 0), {
+    left: 5,
+    top: 6,
+    width: 300,
+    height: 200,
+  });
+  assert.equal(computeRenderedVideoRect({ left: 0, top: 0, width: 0, height: 200 }, 1920, 1080), null);
 });

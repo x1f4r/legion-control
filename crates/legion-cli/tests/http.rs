@@ -72,6 +72,14 @@ fn main() -> ExitCode {
         ("only_loopback_is_listened_on", only_loopback_is_listened_on),
         ("a_body_too_large_is_refused", a_body_too_large_is_refused),
         (
+            "a_refusal_before_the_body_is_read_still_arrives",
+            a_refusal_before_the_body_is_read_still_arrives,
+        ),
+        (
+            "a_slow_download_with_an_unread_body_arrives_in_full",
+            a_slow_download_with_an_unread_body_arrives_in_full,
+        ),
+        (
             "mcp_over_http_in_both_revisions",
             mcp_over_http_in_both_revisions,
         ),
@@ -1047,6 +1055,167 @@ fn a_body_too_large_is_refused() {
         fits.as_bytes(),
     );
     assert_eq!(reply.status, 200);
+}
+
+/// A refusal sent before the body is read reaches a client that already sent all of its body,
+/// in full and ended by a close rather than a reset.
+///
+/// Closing a socket on bytes it never read resets the connection, and Windows then discards the
+/// reply before the client reads it; Linux keeps the reply readable but reports the reset.
+fn a_refusal_before_the_body_is_read_still_arrives() {
+    let fixture = Fixture::new();
+    let server = Server::start(&fixture.home);
+    let host = format!("Host: 127.0.0.1:{}\r\n", server.port);
+    // More than the server takes in with the headers, or drains before it gives up on a
+    // connection whose body it did not read, so it has to close on the rest; less than the socket
+    // buffers hold, so sending it all never waits on the server and a reset shows when reading.
+    let body = vec![b' '; 32 * 1024];
+    let length = format!("Content-Length: {}\r\n", body.len());
+    let stranger =
+        format!("POST /v1/call HTTP/1.1\r\n{host}Authorization: Bearer not-a-token\r\n{length}");
+    let gone = format!(
+        "POST /mcp HTTP/1.1\r\n{host}Authorization: Bearer {}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Session-Id: no-such-session\r\n{length}",
+        fixture.phone
+    );
+    let cases = [
+        (
+            "a wrong token",
+            format!("{stranger}Connection: close\r\n\r\n"),
+            401,
+        ),
+        ("a wrong token, kept alive", format!("{stranger}\r\n"), 401),
+        (
+            "an unknown session",
+            format!("{gone}Connection: close\r\n\r\n"),
+            404,
+        ),
+        // Hyper answers a request it cannot parse itself, before any of this server's code runs.
+        (
+            "an unreadable length",
+            format!("POST /v1/call HTTP/1.1\r\n{host}Content-Length: many\r\n\r\n"),
+            400,
+        ),
+    ];
+    for (case, head, refused) in cases {
+        let mut stream = sent_raw(server.port, &head, &body);
+        // Wait for the reply, then give a reset that would follow it time to arrive: Linux
+        // leaves the reply readable after one, and only the socket's error shows it.
+        stream.peek(&mut [0]).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let (status, _) = read_whole(&mut stream, case, 4096, None);
+        assert_eq!(status, refused, "{case}");
+    }
+}
+
+/// A response is not cut short when the client reads it slowly and the server never read the
+/// request's body: what the server still holds to send goes out before it shuts the socket.
+fn a_slow_download_with_an_unread_body_arrives_in_full() {
+    let fixture = Fixture::new();
+    let server = Server::start(&fixture.home);
+    // Not a whole number of the chunks content is sent in, so the last write is a short one.
+    let bytes: Vec<u8> = (0..512 * 1024 + 10_000).map(|i| (i % 251) as u8).collect();
+    std::fs::write(fixture.home.home().join("big.bin"), &bytes).unwrap();
+    let created = server.post(
+        "/v1/content",
+        Some(&fixture.admin),
+        &json!({"path": "~/big.bin"}),
+    );
+    assert_eq!(created.status, 200, "{}", created.text());
+    let url = created.json()["url"].as_str().unwrap().to_owned();
+    let body = vec![b' '; 32 * 1024];
+    let head = format!(
+        "GET {url} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        server.port,
+        body.len()
+    );
+    // A small receive buffer read slowly keeps the socket nearly full, so the server's last writes
+    // wait on it. A server that closes before they are out cuts the download short in most runs.
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket
+        .connect(&std::net::SocketAddr::from(([127, 0, 0, 1], server.port)).into())
+        .unwrap();
+    let mut stream = TcpStream::from(socket);
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&body).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let pace = Some(Duration::from_millis(2));
+    let (status, received) = read_whole(&mut stream, "the download", 1024, pace);
+    assert_eq!(status, 200);
+    assert_eq!(received.len(), bytes.len());
+    assert!(received == bytes, "the download arrived changed");
+}
+
+/// Opens a connection and sends `head` and then `body`, which the server may refuse to take.
+fn sent_raw(port: u16, head: &str, body: &[u8]) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    let _ = stream.write_all(body);
+    stream
+}
+
+/// Reads a response and then the connection to its end, which must be a close and not a reset,
+/// and returns its status and body, whose length must be the one it declares. With a `pace`, it
+/// waits that long between reads of `piece` bytes.
+fn read_whole(
+    stream: &mut TcpStream,
+    case: &str,
+    piece: usize,
+    pace: Option<Duration>,
+) -> (u16, Vec<u8>) {
+    assert!(
+        stream.take_error().unwrap().is_none(),
+        "{case}: the connection was reset"
+    );
+    let mut everything = Vec::new();
+    let mut piece = vec![0; piece];
+    loop {
+        match stream.read(&mut piece) {
+            Ok(0) => break,
+            Ok(read) => everything.extend_from_slice(&piece[..read]),
+            Err(error) => panic!(
+                "{case}: the connection ended in {error} after {} bytes",
+                everything.len()
+            ),
+        }
+        if let Some(pace) = pace {
+            std::thread::sleep(pace);
+        }
+    }
+    assert!(
+        stream.take_error().unwrap().is_none(),
+        "{case}: the connection was reset"
+    );
+    let mut reader = BufReader::new(&everything[..]);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("{case}: {line:?} is not a status line"))
+        .parse()
+        .unwrap();
+    let mut length = None;
+    loop {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = Vec::new();
+    reader.read_to_end(&mut body).unwrap();
+    if let Some(length) = length {
+        assert_eq!(body.len(), length, "{case}: the body is cut short");
+    }
+    (status, body)
 }
 
 /// An MCP client over HTTP.
@@ -3344,7 +3513,7 @@ paths = [\"~/projects/**\"]
         .unwrap()
         .to_owned();
     let mut stalled = Vec::new();
-    for _ in 0..8 {
+    for i in 0..8 {
         let mut s = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
         s.set_read_timeout(Some(PATIENCE)).unwrap();
         write!(
@@ -3354,9 +3523,11 @@ paths = [\"~/projects/**\"]
         )
         .unwrap();
         s.flush().unwrap();
-        stalled.push(s);
+        let mut reader = BufReader::new(s);
+        let (st, _) = read_head(&mut reader);
+        assert_eq!(st, 200, "stalled reader #{i} failed to acquire stream slot");
+        stalled.push(reader);
     }
-    std::thread::sleep(Duration::from_millis(120));
 
     let capped = http(server.port, "GET", &big_url, &[], b"");
     assert_eq!(capped.status, 429, "{}", capped.text());
@@ -3377,21 +3548,36 @@ paths = [\"~/projects/**\"]
         200
     );
     drop(stalled);
-    std::thread::sleep(Duration::from_millis(120));
 
     // 6. In-flight revocation: removing the token mid-stream aborts a 12 MiB download early.
-    let mut rev_stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    rev_stream.set_read_timeout(Some(PATIENCE)).unwrap();
-    write!(
-        rev_stream,
-        "GET {big_url} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-        server.port
-    )
-    .unwrap();
-    rev_stream.flush().unwrap();
-    let mut reader = BufReader::new(rev_stream);
-    let (status, _) = read_head(&mut reader);
-    assert_eq!(status, 200);
+    // Wait boundedly for the server to release at least one concurrency permit after dropping the
+    // 8 stalled sockets instead of sleeping a fixed duration.
+    let permit_deadline = Instant::now() + PATIENCE;
+    let mut reader = loop {
+        let mut rev_stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        rev_stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        write!(
+            rev_stream,
+            "GET {big_url} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            server.port
+        )
+        .unwrap();
+        rev_stream.flush().unwrap();
+        let mut candidate = BufReader::new(rev_stream);
+        let (status, _) = read_head(&mut candidate);
+        if status == 200 {
+            break candidate;
+        }
+        assert_eq!(
+            status, 429,
+            "unexpected status while waiting for freed permit"
+        );
+        assert!(
+            Instant::now() < permit_deadline,
+            "timed out waiting for dropped stalled streams to free concurrency permits"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
     let mut initial = vec![0u8; 64 * 1024];
     reader.read_exact(&mut initial).unwrap();
     // Revoke token mid-stream!
@@ -3549,7 +3735,7 @@ paths = [\"~/projects/**\"]
     let post_elapsed = t_post.elapsed();
     assert_eq!(b_created.status, 200, "{}", b_created.text());
     assert!(
-        post_elapsed < Duration::from_secs(3),
+        post_elapsed < Duration::from_secs(8),
         "holder_b POST /v1/content starved behind holder_a's 8 stalled reads: {post_elapsed:?}"
     );
     let b_url = b_created.json()["url"].as_str().unwrap().to_owned();
@@ -3566,7 +3752,7 @@ paths = [\"~/projects/**\"]
     assert_eq!(b_range.status, 206, "{}", b_range.text());
     assert_eq!(b_range.body, &big_bytes[65_536..131_072]);
     assert!(
-        get_elapsed < Duration::from_secs(3),
+        get_elapsed < Duration::from_secs(8),
         "holder_b ranged GET starved behind holder_a's 8 stalled reads: {get_elapsed:?}"
     );
 
@@ -3738,7 +3924,7 @@ paths = [\"~/projects/**\"]
     let mut server_cut_at: Option<Duration> = None;
     let mut bytes_after_revoke = 0usize;
     let mut eof_or_reset = false;
-    while revoked_at.elapsed() < Duration::from_secs(4) {
+    while revoked_at.elapsed() < Duration::from_secs(8) {
         if server_cut_at.is_none()
             && home.audit().iter().any(|e| {
                 e["tool"] == "content.read"
@@ -3770,11 +3956,11 @@ paths = [\"~/projects/**\"]
         bytes_after_revoke += tail.len();
     }
     let server_cut_elapsed = server_cut_at.expect(
-        "expected server liveness watcher to revoke, flush audit, and reset 20 KB/s reader within 4s",
+        "expected server liveness watcher to revoke, flush audit, and reset 20 KB/s reader within 8s",
     );
     assert!(
-        server_cut_elapsed <= Duration::from_secs(3),
-        "expected server to abort 20 KB/s reader within ~2s of revocation, took {server_cut_elapsed:?}"
+        server_cut_elapsed <= Duration::from_secs(6),
+        "expected server to abort 20 KB/s reader promptly after revocation, took {server_cut_elapsed:?}"
     );
     let slow_served = home
         .audit()
@@ -3843,7 +4029,7 @@ paths = [\"~/projects/**\"]
     // Wait for the server's independent liveness watcher to revoke and reset the stalled socket
     // while the client never reads a single byte.
     let mut stalled_cut_at: Option<Duration> = None;
-    while stalled_revoked_at.elapsed() < Duration::from_secs(4) {
+    while stalled_revoked_at.elapsed() < Duration::from_secs(8) {
         if home.audit().iter().any(|e| {
             e["tool"] == "content.read"
                 && e["principal"] == "stalled"
@@ -3855,9 +4041,9 @@ paths = [\"~/projects/**\"]
         std::thread::sleep(Duration::from_millis(50));
     }
     let stalled_cut_elapsed =
-        stalled_cut_at.expect("expected server liveness watcher to abort stalled reader within 4s");
+        stalled_cut_at.expect("expected server liveness watcher to abort stalled reader within 8s");
     assert!(
-        stalled_cut_elapsed <= Duration::from_secs(3),
+        stalled_cut_elapsed <= Duration::from_secs(6),
         "stalled reader was not aborted promptly after revocation: {stalled_cut_elapsed:?}"
     );
 

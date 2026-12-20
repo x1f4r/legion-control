@@ -221,7 +221,7 @@ and Android, which is the way onto an iPhone or iPad without an Apple developer 
 | System | Node | App |
 | --- | --- | --- |
 | Debian 12 and 13, Ubuntu 22.04, 24.04 and 26.04 | `.deb` for amd64 and arm64 around the static binary, with a systemd user unit for `legion serve` | `.deb` and AppImage |
-| Arch | `PKGBUILD` (from source, and a `-bin` variant from a release) with the same unit | `PKGBUILD` |
+| Arch | `PKGBUILD` (from source, and a `-bin` variant from a release) with the same unit | `PKGBUILD` and AppImage |
 | macOS | `install/legion.sh` | `.dmg` |
 | Windows | `install/legion.ps1` | installer `.exe` |
 | Android | none: a controller | `.apk`, arm64 |
@@ -240,7 +240,7 @@ in-place replacement and point at `apt` or `pacman` instead.
 - The Android app is built as a universal debug APK, installed and launched in a KVM emulator in CI
   until the interface reports ready (capturing dark and light screenshots); the full end-to-end
   pairing and SSH test (`apps/legion-app/e2e-android.sh`) runs against a real node and loopback
-  `sshd` locally (and can move into CI once `legion pair` merges to `main`).
+  `sshd` locally.
 - The iOS app is built for the simulator, installed and launched on a current iPhone and iPad
   simulator in CI until the interface reports ready (verifying iCloud backup exclusion on the app
   data directory and capturing dark and light screenshots on both), alongside an unsigned device

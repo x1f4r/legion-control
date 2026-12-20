@@ -452,3 +452,36 @@ fn fan_out_gives_each_machine_ok_or_error() {
         }}),
     );
 }
+
+/// A local tag says which part of this process made an error. It never reaches the wire and is
+/// never read from it, so a peer cannot make an error look like one this process made.
+#[test]
+fn a_local_tag_never_crosses_the_wire() {
+    let tagged = ErrorBody::new(ErrorCode::Unsupported, "Kept a request back.")
+        .with_machine("pi")
+        .with_details(json!({"reason": "seal_required"}))
+        .with_local_tag("relay_gate");
+    assert_eq!(tagged.local_tag(), Some("relay_gate"));
+
+    let written = serde_json::to_value(&tagged).unwrap();
+    assert_eq!(
+        written,
+        json!({
+            "code": "unsupported",
+            "message": "Kept a request back.",
+            "machine": "pi",
+            "details": {"reason": "seal_required"}
+        })
+    );
+
+    let read: ErrorBody = serde_json::from_value(json!({
+        "code": "unsupported",
+        "message": "Kept a request back.",
+        "machine": "pi",
+        "details": {"reason": "seal_required"},
+        "local_tag": "relay_gate"
+    }))
+    .unwrap();
+    assert_eq!(read.local_tag(), None);
+    assert_ne!(read, tagged);
+}

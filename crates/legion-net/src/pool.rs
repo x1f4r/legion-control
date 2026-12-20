@@ -48,11 +48,11 @@ const IDLE_CONTENT_REAP_INTERVAL: Duration = Duration::from_secs(10);
 /// Maximum time a content read waits for a pipe from the per-target pool before returning `503`.
 const CONTENT_PIPE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Initial bounded window requested on a remote content read for fast time to first byte.
+/// Initial bounded window requested on an unbounded remote content read for fast time to first byte.
 const INITIAL_REMOTE_CONTENT_WINDOW: u64 = 256 * 1024;
 
 /// Maximum bounded window requested per remote content read before returning the pipe to the pool.
-const MAX_REMOTE_CONTENT_WINDOW: u64 = 1024 * 1024;
+const MAX_REMOTE_CONTENT_WINDOW: u64 = 4 * 1024 * 1024;
 
 /// Tuning options for [`Fleet`], primarily for tests that shorten idle TTLs or acquire timeouts.
 #[derive(Clone, Copy, Debug)]
@@ -87,9 +87,15 @@ const SINGLE_SYSTEM_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shorter per-system connect timeout when probing a multi-system machine.
 const MULTI_SYSTEM_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Brief head start given to the last-responding system of a multi-system machine before probing
-/// its sibling systems in parallel, avoiding redundant SSH spawns in the common case.
-const REMEMBERED_SYSTEM_HEAD_START: Duration = Duration::from_millis(250);
+/// Head start given to the last-responding system of a multi-system machine before probing its
+/// sibling systems in parallel.
+///
+/// 1.5 s covers healthy connection handshakes (SSH + remote `legion rpc` startup + `hello` over
+/// Tailscale/WAN, Windows OpenSSH, or busy hosts) so reconnections do not spawn redundant probes
+/// against offline siblings, while still leaving 2.5 s of [`MULTI_SYSTEM_TIMEOUT`] for sibling
+/// fallback when a remembered system silently blackholes. Fast failures on the remembered system
+/// fall through immediately without waiting out the head start.
+const REMEMBERED_SYSTEM_HEAD_START: Duration = Duration::from_millis(1500);
 
 /// Reported on a machine entry when the peer answered under a different node name than its fleet
 /// name.
@@ -273,6 +279,15 @@ impl Drop for WaiterGuard {
 }
 
 impl ContentPipePool {
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .waiters_by_holder
+            .values()
+            .sum()
+    }
     fn new(capacity: usize, max_idle: usize, idle_ttl: Duration) -> Self {
         Self {
             capacity: capacity.max(1),
@@ -1316,7 +1331,7 @@ impl Fleet {
                         .record_node(machine, reported_from_hello(&hello));
                     return ping_ok(machine, hello, live.session.info().system.clone(), started);
                 }
-                Err(CallError::Remote(err)) => {
+                Err(CallError::Remote(err) | CallError::Refused(err)) => {
                     return ping_failed(machine, ensure_machine(err, machine));
                 }
                 Err(CallError::NotWritten(_) | CallError::LostInFlight(_)) => {
@@ -1506,7 +1521,9 @@ impl Fleet {
                         .map_err(|err| ensure_machine(err, machine))?;
                     fresh.session.info().hello.clone()
                 }
-                Err(CallError::Remote(err)) => return Err(ensure_machine(err, machine)),
+                Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                    return Err(ensure_machine(err, machine));
+                }
             }
         } else {
             live.session.info().hello.clone()
@@ -1690,14 +1707,16 @@ impl Fleet {
                         self.invalidate_if_same(&slot, &fresh.session);
                         Err(err.with_machine(machine))
                     }
-                    Err(CallError::Remote(err)) => Err(err.with_machine(machine)),
+                    Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                        Err(err.with_machine(machine))
+                    }
                 }
             }
             Err(CallError::LostInFlight(err)) => {
                 self.invalidate_if_same(&slot, &live.session);
                 Err(err.with_machine(machine))
             }
-            Err(CallError::Remote(err)) => Err(err.with_machine(machine)),
+            Err(CallError::Remote(err) | CallError::Refused(err)) => Err(err.with_machine(machine)),
         }
     }
 
@@ -1754,7 +1773,9 @@ impl Fleet {
                         self.invalidate_if_same(&slot, &live.session);
                         return Err(label_error(err));
                     }
-                    Err(CallError::Remote(err)) => return Err(label_error(err)),
+                    Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                        return Err(label_error(err));
+                    }
                 };
                 self.inner
                     .state
@@ -1772,7 +1793,12 @@ impl Fleet {
                 };
                 let probe_val = match live
                     .session
-                    .call(probe_params.clone(), cancel.clone(), EventSink::discard())
+                    .call(
+                        probe_params.clone(),
+                        cancel.clone(),
+                        EventSink::discard(),
+                        None,
+                    )
                     .await
                 {
                     Ok(val) => val,
@@ -1784,7 +1810,7 @@ impl Fleet {
                             .map_err(&label_error)?;
                         match live
                             .session
-                            .call(probe_params, cancel.clone(), EventSink::discard())
+                            .call(probe_params, cancel.clone(), EventSink::discard(), None)
                             .await
                         {
                             Ok(val) => val,
@@ -1792,14 +1818,18 @@ impl Fleet {
                                 self.invalidate_if_same(&slot, &live.session);
                                 return Err(label_error(err));
                             }
-                            Err(CallError::Remote(err)) => return Err(label_error(err)),
+                            Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                                return Err(label_error(err));
+                            }
                         }
                     }
                     Err(CallError::LostInFlight(err)) => {
                         self.invalidate_if_same(&slot, &live.session);
                         return Err(label_error(err));
                     }
-                    Err(CallError::Remote(err)) => return Err(label_error(err)),
+                    Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                        return Err(label_error(err));
+                    }
                 };
                 if let Some(reported) = probe_val.get("node").and_then(Value::as_str) {
                     let explicit = probe_val.get("node_explicit").and_then(Value::as_bool);
@@ -1824,7 +1854,7 @@ impl Fleet {
 
         let (used_live, value) = match live
             .session
-            .call(params.clone(), cancel.clone(), events.clone())
+            .call(params.clone(), cancel.clone(), events.clone(), None)
             .await
         {
             Ok(value) => (live, value),
@@ -1835,20 +1865,22 @@ impl Fleet {
                     .get_or_open(direct_machine, direct_entry, None, cancel.clone())
                     .await
                     .map_err(&label_error)?;
-                match fresh.session.call(params, cancel, events).await {
+                match fresh.session.call(params, cancel, events, None).await {
                     Ok(value) => (fresh, value),
                     Err(CallError::LostInFlight(err) | CallError::NotWritten(err)) => {
                         self.invalidate_if_same(&slot, &fresh.session);
                         return Err(label_error(err));
                     }
-                    Err(CallError::Remote(err)) => return Err(label_error(err)),
+                    Err(CallError::Remote(err) | CallError::Refused(err)) => {
+                        return Err(label_error(err));
+                    }
                 }
             }
             Err(CallError::LostInFlight(err)) => {
                 self.invalidate_if_same(&slot, &live.session);
                 return Err(label_error(err));
             }
-            Err(CallError::Remote(err)) => return Err(label_error(err)),
+            Err(CallError::Remote(err) | CallError::Refused(err)) => return Err(label_error(err)),
         };
 
         self.validate_forwarded_answer(target_machine, relayed, &used_live, &tool, &value)?;
@@ -1992,23 +2024,13 @@ impl Fleet {
         timeout_override: Option<Duration>,
         cancel: CancellationToken,
     ) -> Result<(Session, ResolvedSystem, Option<RemoteOs>), ErrorBody> {
-        let ordered = self.order_systems(machine, systems);
-        if ordered.len() == 1
-            && let Some(sys) = ordered.into_iter().next()
+        if systems.len() == 1
+            && let Some(sys) = systems.first().cloned()
         {
             let timeout = timeout_override.unwrap_or(SINGLE_SYSTEM_TIMEOUT);
             return match self.open_one_system(machine, &sys, timeout, cancel).await {
                 Ok((session, worked_os)) => {
-                    let hello = &session.info().hello;
-                    self.inner
-                        .state
-                        .record_node(machine, reported_from_hello(hello));
-                    if sys.explicit {
-                        self.inner.state.record_system(machine, &sys.name);
-                    }
-                    if let Some(os) = worked_os {
-                        self.inner.state.record_os(machine, &sys.name, os);
-                    }
+                    self.record_connection_state(machine, &session, &sys, worked_os);
                     Ok((session, sys, worked_os))
                 }
                 Err(OpenError::Unsupported(err))
@@ -2020,10 +2042,10 @@ impl Fleet {
         }
 
         // Probe a multi-system machine concurrently so an offline or secondary dual-boot target
-        // does not pay one timeout per configured system. When a system answered previously, give
-        // it a brief head start so healthy reconnections never spawn redundant sibling probes.
-        let has_remembered = self.inner.state.last_system(machine).is_some();
-        let ordered = self.order_systems(machine, systems);
+        // does not pay one timeout per configured system. When a configured system answered
+        // previously, give it a head start long enough for a healthy handshake so reconnections
+        // never spawn redundant sibling probes, while falling through immediately on fast failure.
+        let (ordered, has_remembered) = self.order_systems(machine, systems);
         let per_system_timeout = match timeout_override {
             Some(total) => total.min(MULTI_SYSTEM_TIMEOUT),
             None => MULTI_SYSTEM_TIMEOUT,
@@ -2046,22 +2068,13 @@ impl Fleet {
                 (index, preferred, res)
             });
 
-            let head_start = REMEMBERED_SYSTEM_HEAD_START.min(per_system_timeout / 4);
+            let head_start = REMEMBERED_SYSTEM_HEAD_START.min(per_system_timeout / 2);
             if let Ok(Some(joined)) = tokio::time::timeout(head_start, set.join_next()).await
                 && let Ok((idx, sys, res)) = joined
             {
                 match res {
                     Ok((session, worked_os)) => {
-                        let hello = &session.info().hello;
-                        self.inner
-                            .state
-                            .record_node(machine, reported_from_hello(hello));
-                        if sys.explicit {
-                            self.inner.state.record_system(machine, &sys.name);
-                        }
-                        if let Some(os) = worked_os {
-                            self.inner.state.record_os(machine, &sys.name, os);
-                        }
+                        self.record_connection_state(machine, &session, &sys, worked_os);
                         return Ok((session, sys, worked_os));
                     }
                     Err(OpenError::Unsupported(err)) | Err(OpenError::Cancelled(err)) => {
@@ -2096,16 +2109,7 @@ impl Fleet {
             match res {
                 Ok((session, worked_os)) => {
                     probe_cancel.cancel();
-                    let hello = &session.info().hello;
-                    self.inner
-                        .state
-                        .record_node(machine, reported_from_hello(hello));
-                    if sys.explicit {
-                        self.inner.state.record_system(machine, &sys.name);
-                    }
-                    if let Some(os) = worked_os {
-                        self.inner.state.record_os(machine, &sys.name, os);
-                    }
+                    self.record_connection_state(machine, &session, &sys, worked_os);
                     drain_probe_tasks(set);
                     return Ok((session, sys, worked_os));
                 }
@@ -2253,20 +2257,41 @@ impl Fleet {
         }
     }
 
-    fn order_systems(&self, machine: &str, systems: &[ResolvedSystem]) -> Vec<ResolvedSystem> {
+    fn record_connection_state(
+        &self,
+        machine: &str,
+        session: &Session,
+        sys: &ResolvedSystem,
+        worked_os: Option<RemoteOs>,
+    ) {
+        let hello = &session.info().hello;
+        self.inner.state.record_connection(
+            machine,
+            reported_from_hello(hello),
+            sys.explicit.then_some(sys.name.as_str()),
+            worked_os.map(|os| (sys.name.as_str(), os)),
+        );
+    }
+
+    fn order_systems(
+        &self,
+        machine: &str,
+        systems: &[ResolvedSystem],
+    ) -> (Vec<ResolvedSystem>, bool) {
         let Some(last) = self.inner.state.last_system(machine) else {
-            return systems.to_vec();
+            return (systems.to_vec(), false);
+        };
+        let Some(preferred) = systems.iter().find(|s| s.name == last) else {
+            return (systems.to_vec(), false);
         };
         let mut ordered = Vec::with_capacity(systems.len());
-        if let Some(preferred) = systems.iter().find(|s| s.name == last) {
-            ordered.push(preferred.clone());
-        }
+        ordered.push(preferred.clone());
         for sys in systems {
             if sys.name != last {
                 ordered.push(sys.clone());
             }
         }
-        ordered
+        (ordered, true)
     }
 
     fn slot(&self, machine: &str) -> Arc<MachineSlot> {
@@ -2766,7 +2791,7 @@ const REMOTE_MAX_REPLY_LINE: usize = 1024 * 1024;
 const REMOTE_MAX_DONE_LINE: usize = 256;
 const REMOTE_MAX_NOISE_LINES: usize = 64;
 const REMOTE_MAX_NOISE_BYTES: usize = 64 * 1024;
-const REMOTE_STREAM_BUF: usize = 64 * 1024;
+const REMOTE_STREAM_BUF: usize = 256 * 1024;
 
 struct ActiveRemotePipe {
     stdin: tokio::process::ChildStdin,
@@ -3135,7 +3160,7 @@ impl Fleet {
 
         let holder = req.holder.as_deref().unwrap_or(&req.principal);
         let first_window_len = req.length.map_or(INITIAL_REMOTE_CONTENT_WINDOW, |n| {
-            n.min(INITIAL_REMOTE_CONTENT_WINDOW)
+            n.min(MAX_REMOTE_CONTENT_WINDOW)
         });
         let opened = self
             .open_remote_window(
@@ -3222,7 +3247,9 @@ impl Fleet {
             principal: req.principal.clone(),
             path: req.path.clone(),
             next_offset: ready.offset.saturating_add(ready.length),
-            next_window_bytes: (INITIAL_REMOTE_CONTENT_WINDOW * 2).min(MAX_REMOTE_CONTENT_WINDOW),
+            next_window_bytes: first_window_len
+                .saturating_mul(2)
+                .min(MAX_REMOTE_CONTENT_WINDOW),
             expected_size: ready.size,
             expected_mtime: mtime,
             expected_file_id: ready.file_id,
@@ -4273,7 +4300,7 @@ mod tests {
         assert!(live.reachable, "{live:?}");
         assert_eq!(live.system.as_deref(), Some("windows"));
         assert!(
-            live_elapsed < Duration::from_secs(2),
+            live_elapsed < Duration::from_secs(3),
             "second system waited on first system: {live_elapsed:?}"
         );
 
@@ -4284,7 +4311,7 @@ mod tests {
                 &store,
                 "tower",
                 "dead",
-                Duration::from_millis(900),
+                Duration::from_millis(1500),
                 CancellationToken::new(),
             )
             .await;
@@ -4296,11 +4323,205 @@ mod tests {
             "combined error should mention both systems: {msg}"
         );
         assert!(
-            dead_elapsed < Duration::from_millis(2400),
+            dead_elapsed < Duration::from_millis(3200),
             "dead dual-boot systems were probed serially: {dead_elapsed:?}"
         );
 
         fleet.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remembered_system_head_start_avoids_sibling_retry_and_handles_fast_fail_blackhole_and_stale_cache()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+        std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
+
+        let make_reply_script = |system: &str, os: &str, delay_secs: Option<&str>| {
+            let reply = serde_json::to_string(&Response::ok(
+                Some(Id::Number(1)),
+                serde_json::to_value(HelloResult {
+                    node: "dual".to_owned(),
+                    node_explicit: Some(true),
+                    node_id: None,
+                    version: "0.1.0".to_owned(),
+                    build: None,
+                    protocol: PROTOCOL,
+                    os: os.to_owned(),
+                    arch: "x86_64".to_owned(),
+                    systems: Vec::new(),
+                    system: Some(system.to_owned()),
+                    boot_id: None,
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+            let sleep_part = delay_secs
+                .map(|d| format!("sleep {d}; "))
+                .unwrap_or_default();
+            format!(
+                "read -r _line; {sleep_part}printf '%s\\n' '{}'; exec cat >/dev/null",
+                reply.replace('\'', "'\\''")
+            )
+        };
+        let write_dual_fleet = |linux_script: &str, windows_script: &str| {
+            let fleet_toml = format!(
+                "[machines.dual]\n\
+                 [[machines.dual.systems]]\n\
+                 name = \"linux\"\n\
+                 command = [\"/bin/sh\", \"-c\", {}]\n\
+                 [[machines.dual.systems]]\n\
+                 name = \"windows\"\n\
+                 command = [\"/bin/sh\", \"-c\", {}]\n",
+                serde_json::to_string(linux_script).unwrap(),
+                serde_json::to_string(windows_script).unwrap(),
+            );
+            std::fs::write(paths.config_file("fleet.toml"), fleet_toml).unwrap();
+        };
+
+        let store = ConfigStore::new(paths.config_dir());
+        let linux_log = paths.state_dir().join("linux-attempts.log");
+        let linux_fail = format!(
+            "printf 'attempt\\n' >> '{}'; exit 1",
+            linux_log.to_string_lossy().replace('\'', "'\\''")
+        );
+        let windows_slow = make_reply_script("windows", "windows", Some("0.4"));
+        write_dual_fleet(&linux_fail, &windows_slow);
+
+        // 1. First probe discovers "windows" and persists it; a fresh Fleet then reconnects while
+        //    "windows" takes 400 ms to answer hello and must not spawn "linux" a second time.
+        let fleet1 = Fleet::new(&paths);
+        let ping1 = fleet1
+            .ping(
+                &store,
+                "tower",
+                "dual",
+                Duration::from_secs(4),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(ping1.reachable, "{ping1:?}");
+        assert_eq!(ping1.system.as_deref(), Some("windows"));
+        fleet1.close().await;
+        assert_eq!(
+            std::fs::read_to_string(&linux_log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+
+        let fleet2 = Fleet::new(&paths);
+        let ping2 = fleet2
+            .ping(
+                &store,
+                "tower",
+                "dual",
+                Duration::from_secs(4),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(ping2.reachable, "{ping2:?}");
+        assert_eq!(ping2.system.as_deref(), Some("windows"));
+        fleet2.close().await;
+        assert_eq!(
+            std::fs::read_to_string(&linux_log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1,
+            "sibling system was retried while remembered system answered within head start"
+        );
+
+        // 2. When the remembered system fails fast, fallback probes the sibling immediately without
+        //    waiting out the head start, and updates the remembered winner.
+        let linux_fast = make_reply_script("linux", "linux", None);
+        write_dual_fleet(&linux_fast, "exit 1");
+        let fleet3 = Fleet::new(&paths);
+        let t_fast_fail = Instant::now();
+        let ping3 = fleet3
+            .ping(
+                &store,
+                "tower",
+                "dual",
+                Duration::from_secs(4),
+                CancellationToken::new(),
+            )
+            .await;
+        let fast_fail_elapsed = t_fast_fail.elapsed();
+        assert!(ping3.reachable, "{ping3:?}");
+        assert_eq!(ping3.system.as_deref(), Some("linux"));
+        assert!(
+            fast_fail_elapsed < Duration::from_millis(1200),
+            "fast failure on remembered system waited for head start: {fast_fail_elapsed:?}"
+        );
+        fleet3.close().await;
+        assert_eq!(
+            StateStore::new(paths.state_dir())
+                .last_system("dual")
+                .as_deref(),
+            Some("linux")
+        );
+
+        // 3. When the remembered system silently blackholes, fallback still starts after the head
+        //    start and succeeds within one timeout, updating the remembered winner.
+        let windows_fast = make_reply_script("windows", "windows", None);
+        write_dual_fleet("exec sleep 30", &windows_fast);
+        let fleet4 = Fleet::new(&paths);
+        let t_blackhole = Instant::now();
+        let ping4 = fleet4
+            .ping(
+                &store,
+                "tower",
+                "dual",
+                Duration::from_secs(4),
+                CancellationToken::new(),
+            )
+            .await;
+        let blackhole_elapsed = t_blackhole.elapsed();
+        assert!(ping4.reachable, "{ping4:?}");
+        assert_eq!(ping4.system.as_deref(), Some("windows"));
+        assert!(
+            blackhole_elapsed >= Duration::from_millis(1300),
+            "blackholed remembered system did not receive full head start: {blackhole_elapsed:?}"
+        );
+        fleet4.close().await;
+        assert_eq!(
+            StateStore::new(paths.state_dir())
+                .last_system("dual")
+                .as_deref(),
+            Some("windows")
+        );
+
+        // 4. A stale cached system name that no longer exists in fleet.toml must not grant a bogus
+        //    head start to the first configured system.
+        std::fs::write(
+            paths.state_dir().join("fleet-cache.json"),
+            r#"{"last_system":{"dual":"removed"}}"#,
+        )
+        .unwrap();
+        let fleet5 = Fleet::new(&paths);
+        let t_stale = Instant::now();
+        let ping5 = fleet5
+            .ping(
+                &store,
+                "tower",
+                "dual",
+                Duration::from_secs(4),
+                CancellationToken::new(),
+            )
+            .await;
+        let stale_elapsed = t_stale.elapsed();
+        assert!(ping5.reachable, "{ping5:?}");
+        assert_eq!(ping5.system.as_deref(), Some("windows"));
+        assert!(
+            stale_elapsed < Duration::from_millis(1200),
+            "stale cached system name delayed parallel fallback: {stale_elapsed:?}"
+        );
+        fleet5.close().await;
     }
 
     #[tokio::test]
@@ -4819,17 +5040,24 @@ printf 'closed\n' > "{exited}"
         let cancel_b = cancel.clone();
         let b_task = tokio::spawn(async move {
             pool_b
-                .acquire("holder-b", "pi", Duration::from_secs(2), &cancel_b)
+                .acquire("holder-b", "pi", Duration::from_secs(5), &cancel_b)
                 .await
         });
         let pool_a = Arc::clone(&pool);
         let cancel_a = cancel.clone();
         let a_extra = tokio::spawn(async move {
             pool_a
-                .acquire("holder-a", "pi", Duration::from_millis(200), &cancel_a)
+                .acquire("holder-a", "pi", Duration::from_millis(400), &cancel_a)
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while pool.waiter_count() < 2 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for holder-b and holder-a extra waiters to register"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         drop(a4);
 
         let b_permit = b_task.await.unwrap().expect("holder B must win freed slot");
@@ -4918,6 +5146,167 @@ printf 'closed\n' > "{exited}"
             pipe.close(Duration::from_millis(50)).await;
         }
         drop(content_permits);
+        fleet.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_content_window_honors_bounded_range_in_one_frame_and_ramps_unbounded_reads() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(&home);
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
+
+        let log_file = dir.path().join("frames.log");
+        let max_win = MAX_REMOTE_CONTENT_WINDOW;
+        let init_win = INITIAL_REMOTE_CONTENT_WINDOW;
+        let over_max_len = max_win + 1024 * 1024;
+        let file_size = usize::try_from(over_max_len + 1024 * 1024).unwrap();
+        // Fake `legion stream` script that logs each requested `(offset, length)` and returns
+        // zero-filled bytes of the requested size.
+        let script = dir.path().join("window-logger.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" != "stream" ]; then
+  exit 1
+fi
+printf '{{"protocol":1}}\n'
+size={file_size}
+while IFS= read -r req; do
+  off=$(printf '%s' "$req" | sed -n 's/.*"offset":\([0-9]*\).*/\1/p')
+  [ -z "$off" ] && off=0
+  req_len=$(printf '%s' "$req" | sed -n 's/.*"length":\([0-9]*\).*/\1/p')
+  avail=$((size - off))
+  [ "$avail" -lt 0 ] && avail=0
+  if [ -z "$req_len" ] || [ "$req_len" -gt "$avail" ]; then
+    out_len=$avail
+  else
+    out_len=$req_len
+  fi
+  printf '%s %s\n' "$off" "$out_len" >> "{log_path}"
+  printf '{{"size":%s,"offset":%s,"length":%s,"mtime":{{"secs":1700000000,"nanos":0}},"keep_open":true}}\n' "$size" "$off" "$out_len"
+  head -c "$out_len" /dev/zero
+  printf '{{"done":true}}\n'
+done
+"#,
+                log_path = log_file.display()
+            ),
+        )
+        .unwrap();
+        let fleet_toml = format!(
+            "[machines.far]\ncommand = [\"/bin/sh\", {}, \"rpc\"]\n",
+            serde_json::to_string(&script.to_string_lossy().into_owned()).unwrap(),
+        );
+        std::fs::write(paths.config_file("fleet.toml"), fleet_toml).unwrap();
+
+        let node = Node::new(paths.clone(), legion_tools::registry());
+        let fleet = Fleet::new(&paths);
+
+        let read_frames = |path: &std::path::Path| -> Vec<(u64, u64)> {
+            std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| {
+                    let mut it = l.split_whitespace();
+                    (
+                        it.next().unwrap().parse().unwrap(),
+                        it.next().unwrap().parse().unwrap(),
+                    )
+                })
+                .collect()
+        };
+
+        // 1. Bounded 1 MiB range (<= MAX_REMOTE_CONTENT_WINDOW) must issue exactly ONE frame.
+        let mut opened = fleet
+            .open_content(
+                &node,
+                ContentRequest {
+                    machine: Some("far".to_owned()),
+                    path: "/video.mp4".to_owned(),
+                    offset: 131_072,
+                    length: Some(1024 * 1024),
+                    principal: "owner".to_owned(),
+                    holder: None,
+                    door: Door::Http,
+                    audit: false,
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        opened.reader.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf.len(), 1024 * 1024);
+        assert_eq!(read_frames(&log_file), vec![(131_072, 1024 * 1024)]);
+
+        // 2. Bounded range exceeding MAX_REMOTE_CONTENT_WINDOW splits into MAX_REMOTE_CONTENT_WINDOW + remainder.
+        std::fs::write(&log_file, "").unwrap();
+        let mut opened = fleet
+            .open_content(
+                &node,
+                ContentRequest {
+                    machine: Some("far".to_owned()),
+                    path: "/video.mp4".to_owned(),
+                    offset: 0,
+                    length: Some(over_max_len),
+                    principal: "owner".to_owned(),
+                    holder: None,
+                    door: Door::Http,
+                    audit: false,
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await
+            .unwrap();
+        buf.clear();
+        opened.reader.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf.len(), usize::try_from(over_max_len).unwrap());
+        assert_eq!(
+            read_frames(&log_file),
+            vec![(0, max_win), (max_win, over_max_len - max_win)]
+        );
+
+        // 3. Unbounded full read starts at INITIAL_REMOTE_CONTENT_WINDOW for TTFB, then doubles up
+        //    to MAX_REMOTE_CONTENT_WINDOW.
+        std::fs::write(&log_file, "").unwrap();
+        let mut opened = fleet
+            .open_content(
+                &node,
+                ContentRequest {
+                    machine: Some("far".to_owned()),
+                    path: "/video.mp4".to_owned(),
+                    offset: 0,
+                    length: None,
+                    principal: "owner".to_owned(),
+                    holder: None,
+                    door: Door::Http,
+                    audit: false,
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await
+            .unwrap();
+        buf.clear();
+        opened.reader.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf.len(), file_size);
+        let mut expected_unbounded = Vec::new();
+        let mut off = 0u64;
+        let mut win = init_win;
+        let total = file_size as u64;
+        while off < total {
+            let take = (total - off).min(win);
+            expected_unbounded.push((off, take));
+            off += take;
+            win = win.saturating_mul(2).min(max_win);
+        }
+        assert_eq!(read_frames(&log_file), expected_unbounded);
+
         fleet.close().await;
     }
 }

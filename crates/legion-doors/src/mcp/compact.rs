@@ -141,11 +141,10 @@ pub(crate) fn parse<A: serde::de::DeserializeOwned>(
     tool: &str,
     args: JsonObject,
 ) -> Result<A, ErrorBody> {
-    legion_core::parse_args(tool, Value::Object(args)).map_err(|error| ErrorBody {
-        hint: Some(format!(
+    legion_core::parse_args(tool, Value::Object(args)).map_err(|error| {
+        error.with_hint(format!(
             "tools/list shows the arguments {tool} takes in its input schema."
-        )),
-        ..error
+        ))
     })
 }
 

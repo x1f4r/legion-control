@@ -277,9 +277,13 @@ export async function refreshFleetProgressive({
     if (m && m.name && !isLocalConnectionName(m.name)) map.set(m.name, { ...m });
   }
 
-  let localIsDesktop = Boolean(isLocalComputer || isLocalConnectionName(localNode));
+  // Only the caller's flag says the selected connection is this computer: a machine stored under
+  // the name `local` is another machine and keeps that name.
+  let localIsDesktop = Boolean(isLocalComputer);
   let localPending = Boolean(
-    nodeNamePending || isLocalConnectionName(localNode) || isPendingLocalName(localNode),
+    nodeNamePending ||
+      (localIsDesktop && isLocalConnectionName(localNode)) ||
+      isPendingLocalName(localNode),
   );
   let here = localPending ? PENDING_LOCAL_MACHINE_NAME : localNode;
   let activeCachedAt = cachedAt;

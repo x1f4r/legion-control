@@ -80,6 +80,23 @@ test('the scripts and Rust legs run across Linux, macOS and Windows, and UI brow
   assert.match(ui, /node --test apps\/ui\/test\/browser\.test\.mjs/);
 });
 
+test('the sealed-session interop test runs on Linux against a pinned pre-sealed legion, never skipped', () => {
+  const rust = job('rust');
+  const build = /- name: Build a pre-sealed legion for the interop tests\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
+  assert.match(build, /if: runner\.os == 'Linux'/);
+  // Main has sealed sessions itself, so the older peer must be a fixed commit from before them.
+  assert.match(build, /INTEROP_BASE: [0-9a-f]{40}\n/);
+  assert.match(build, /git fetch --no-tags --depth=1 origin "\$INTEROP_BASE"/);
+  assert.doesNotMatch(build, /origin main/);
+  assert.match(build, /git archive FETCH_HEAD/);
+  assert.match(build, /-p legion-cli --bin legion --locked/);
+  assert.match(build, /--target-dir "\$PWD\/target\/main-base"/);
+  const link = /- name: Check legion-link with all features\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
+  assert.match(link, /LEGION_MAIN_BIN="\$PWD\/target\/main-base\/debug\/legion"/);
+  assert.match(link, /LEGION_REQUIRE_REAL_BINARY=1 cargo test -p legion-link --all-features --locked/);
+  assert.ok(rust.indexOf('Build a pre-sealed legion for the interop tests') < rust.indexOf('Check legion-link with all features'));
+});
+
 test('only private-data reads a repository secret in checks.yml', () => {
   // The release keys never reach CI; the one secret the workflow reads is the private terms list,
   // and only the job that looks for them.
@@ -143,6 +160,37 @@ test('legion-app.yml covers every platform with timeouts, credential-free checko
   // artifact uploads must reference exact paths from build outputs rather than installer globs.
   assert.match(appJobs.get('android').join('\n'), /rm -rf src-tauri\/gen\/android\/app\/build\/outputs\/apk/);
   assert.match(appJobs.get('linux-desktop').join('\n'), /rm -rf src-tauri\/target\/release\/bundle/);
+  assert.match(
+    appJobs.get('linux-desktop').join('\n'),
+    /scripts\/build-linux-app-bundles\.sh/,
+    'legion-app.yml:linux-desktop must build Linux bundles against the ubuntu:22.04 glibc baseline',
+  );
+  assert.match(
+    appJobs.get('linux-desktop').join('\n'),
+    /rustup target add x86_64-unknown-linux-musl/,
+    'legion-app.yml:linux-desktop must install the x86_64-unknown-linux-musl target for static Linux preview node builds',
+  );
+  assert.match(
+    appJobs.get('linux-desktop').join('\n'),
+    /\bmusl-tools\b/,
+    'legion-app.yml:linux-desktop must install musl-tools for static Linux preview node builds',
+  );
+  assert.match(
+    appJobs.get('linux-desktop').join('\n'),
+    /scripts\/legion-app-distro-test\.sh/,
+    'legion-app.yml:linux-desktop must install-verify the built .deb and AppImage across Debian and Ubuntu containers',
+  );
+  const previewScript = read('scripts/build-desktop-preview.mjs');
+  assert.match(
+    previewScript,
+    /build-linux-app-bundles\.sh[\s\S]*--preview-key/,
+    'scripts/build-desktop-preview.mjs must route Linux desktop app preview builds through scripts/build-linux-app-bundles.sh',
+  );
+  assert.match(
+    previewScript,
+    /x86_64-unknown-linux-musl/,
+    'scripts/build-desktop-preview.mjs must build the static x86_64-unknown-linux-musl Linux node binary',
+  );
   assert.match(appJobs.get('ios').join('\n'), /rm -rf src-tauri\/gen\/apple\/build/);
   assert.match(appJobs.get('macos-desktop').join('\n'), /rm -rf src-tauri\/target\/release\/bundle/);
   assert.match(
@@ -352,4 +400,76 @@ test('legion-app.yml preview desktop builds are workflow_dispatch-only, use vars
       `legion-app.yml:${jobId} ordinary build must never receive preview key variables`,
     );
   }
+});
+
+test('dependency audit runs cargo-audit, cargo-deny, and npm audit, and every allow-listed advisory gives a reason', () => {
+  const audit = job('audit');
+  assert.match(audit, /cargo audit --deny warnings --file Cargo\.lock/);
+  assert.match(audit, /cargo audit --deny warnings --file apps\/legion-app\/src-tauri\/Cargo\.lock/);
+  assert.match(audit, /cargo deny check/);
+  assert.match(audit, /cargo deny --manifest-path apps\/legion-app\/src-tauri\/Cargo\.toml check/);
+  assert.match(audit, /npm --prefix apps\/ui\/test audit --audit-level=low/);
+
+  const reasonedIds = new Set();
+  for (const file of ['deny.toml', 'apps/legion-app/src-tauri/deny.toml']) {
+    const text = read(file);
+    const advisories = /\[advisories\]([\s\S]*?)(?:\n\[|$)/.exec(text)?.[1] ?? '';
+    const ignoreBlock = /ignore\s*=\s*\[([\s\S]*?)\]/.exec(advisories)?.[1] ?? '';
+    for (const rawLine of ignoreBlock.split('\n')) {
+      const line = rawLine.replace(/#.*$/, '').trim();
+      if (!line) continue;
+      const match = /^\{\s*id\s*=\s*"(RUSTSEC-\d{4}-\d{4})"\s*,\s*reason\s*=\s*"([^"]+)"\s*\},?$/.exec(line);
+      assert.ok(match, `${file}: allow-listed advisory must specify an explicit non-empty reason: ${line}`);
+      assert.ok(match[2].trim().length >= 12, `${file}: reason for ${match[1]} is too terse`);
+      reasonedIds.add(match[1]);
+    }
+  }
+
+  const auditToml = read('.cargo/audit.toml');
+  for (const match of auditToml.matchAll(/"(RUSTSEC-\d{4}-\d{4})"/g)) {
+    assert.ok(
+      reasonedIds.has(match[1]),
+      `.cargo/audit.toml ignores ${match[1]} without a matching reasoned entry in deny.toml`,
+    );
+  }
+});
+
+test('legion-app.yml:android restores and saves slim Gradle wrapper/dependency caches and retries transient Gradle fetch errors', () => {
+  const appWorkflow = read('.github/workflows/legion-app.yml');
+  const androidBody = jobs(appWorkflow).get('android').join('\n');
+
+  // Must not rely on setup-java's exact-key-only `cache: gradle` (which misses on any gradle
+  // file edit, archives all of ~/.gradle/caches while the daemon runs, and loses caches on emulator flakes).
+  assert.doesNotMatch(androidBody, /^\s+cache:\s*gradle\b/m);
+
+  // Restores both wrapper and dependency caches with prefix restore-keys.
+  assert.match(androidBody, /uses: actions\/cache\/restore@[0-9a-f]{40} # v\d+\.\d+\.\d+/);
+  assert.match(androidBody, /key: legion-app-gradle-wrapper-v1-\$\{\{ runner\.os \}\}-/);
+  assert.match(androidBody, /restore-keys: legion-app-gradle-wrapper-v1-\$\{\{ runner\.os \}\}-/);
+  assert.match(androidBody, /~\/\.gradle\/wrapper\/dists/);
+  assert.match(androidBody, /key: legion-app-gradle-deps-v1-\$\{\{ runner\.os \}\}-/);
+  assert.match(androidBody, /restore-keys: legion-app-gradle-deps-v1-\$\{\{ runner\.os \}\}-/);
+  assert.match(androidBody, /~\/\.gradle\/caches\/modules-2\/files-2\.1/);
+
+  // Stops the Gradle daemon and saves both caches before booting the emulator.
+  const stopIdx = androidBody.indexOf('./gradlew --stop');
+  const saveIdx = androidBody.indexOf('uses: actions/cache/save@');
+  const emuIdx = androidBody.indexOf('reactivecircus/android-emulator-runner@');
+  assert.ok(stopIdx !== -1, 'android job must stop the Gradle daemon before caching');
+  assert.ok(saveIdx > stopIdx, 'android job must save Gradle caches after stopping the daemon');
+  assert.ok(emuIdx > saveIdx, 'android job must save Gradle caches before booting the emulator');
+  assert.match(
+    androidBody,
+    /steps\.android-kotlin-tests\.outcome == 'success' && steps\.gradle-deps-cache\.outputs\.cache-hit != 'true'/,
+    'dependency cache save must wait for Gradle steps to succeed so partial downloads never poison the primary key',
+  );
+
+  // Both Gradle-invoking steps go through scripts/retry-gradle.sh, and the workflow watches it.
+  assert.match(
+    androidBody,
+    /retry-gradle\.sh[\s\S]*--log "\$RUNNER_TEMP\/android-build\.log"[\s\S]*cargo tauri android build/,
+  );
+  assert.match(androidBody, /retry-gradle\.sh"? -- \.\/gradlew :app:testUniversalDebugUnitTest/);
+  const triggerMatches = appWorkflow.match(/'scripts\/retry-gradle\.sh'/g) ?? [];
+  assert.equal(triggerMatches.length, 2, 'legion-app.yml push and pull_request paths must both watch scripts/retry-gradle.sh');
 });

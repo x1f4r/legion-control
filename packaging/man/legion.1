@@ -26,7 +26,9 @@ legion \- remote control node and CLI for managing machines
 .br
 .B legion
 .B pair
-\fB\-\-as\fR \fIprincipal\fR [\fB\-\-valid\fR \fI15m\fR] [\fB\-\-host\fR \fIhost\fR]... [\fB\-\-json\fR]
+[\fB\-\-name\fR \fIname\fR \fB\-\-role\fR \fIrole\fR | \fB\-\-as\fR \fIprincipal\fR]
+[\fB\-\-valid\fR \fI15m\fR] [\fB\-\-host\fR \fIhost\fR]... [\fB\-\-port\fR \fIport\fR]
+[\fB\-\-user\fR \fIuser\fR] [\fB\-\-allow\-owner\fR] [\fB\-\-json\fR]
 .br
 .B legion
 .B serve
@@ -60,9 +62,10 @@ Run a tool locally, or on another machine named in \fIfleet.toml\fR with
 .B legion cp \fIfrom to\fR
 Copy a file or directory tree between machines with resume and sync support.
 .TP
-.B legion pair \fB\-\-as\fR \fIprincipal\fR
+.B legion pair \fR[\fB\-\-name\fR \fIname\fR \fB\-\-role\fR \fIrole\fR | \fB\-\-as\fR \fIprincipal\fR]
 Create a time-limited pairing invite for a mobile or remote client and display
-it as a QR code and text token.
+it as a QR code and text token. Without flags on a terminal, prompts for a
+device name and policy role.
 .TP
 .B legion serve
 Serve the built-in web interface and the node's tools over HTTP on loopback
@@ -82,12 +85,12 @@ Print the installed version and build revision.
 .TP
 .I ~/.config/legion/
 Configuration directory (or \fI$XDG_CONFIG_HOME/legion\fR): \fInode.toml\fR,
-\fIfleet.toml\fR, \fIpolicy.toml\fR, \fIprojects.toml\fR, \fItokens.toml\fR,
-and \fItools.d/*.toml\fR.
+\fIfleet.toml\fR, \fIpolicy.toml\fR, \fIdevices.toml\fR, \fIfavorites.toml\fR,
+\fIprojects.toml\fR, \fItokens.toml\fR, and \fItools.d/*.toml\fR.
 .TP
 .I ~/.local/state/legion/
 State directory (or \fI$XDG_STATE_HOME/legion\fR): \fIaudit.jsonl\fR,
-\fIdevices.json\fR, \fIjobs/\fR, and \fIsync/\fR.
+\fIdevices.json\fR, \fIjobs/\fR, \fIsync/\fR, \fIdist/\fR, and \fIupdates/\fR.
 .TP
 .I /usr/lib/systemd/user/legion\-serve.service
 Optional systemd user unit for \fBlegion serve\fR (not enabled by default).

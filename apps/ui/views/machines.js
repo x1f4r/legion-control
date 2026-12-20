@@ -138,6 +138,7 @@ export function MachinesView({
   capsStore = null,
   folderChanges = null,
   onObserveTransferJobs = null,
+  transferStartSeq = 0,
   onRegisterRefresh = null,
   nodeInfo,
   tools,
@@ -422,6 +423,7 @@ export function MachinesView({
                 capsStore=${capsStore}
                 folderChanges=${folderChanges}
                 onObserveTransferJobs=${onObserveTransferJobs}
+                transferStartSeq=${transferStartSeq}
                 onRegisterRefresh=${null}
                 nodeInfo=${nodeInfo}
                 tools=${tools}
@@ -457,6 +459,7 @@ export function MachinesView({
         capsStore=${capsStore}
         folderChanges=${folderChanges}
         onObserveTransferJobs=${onObserveTransferJobs}
+        transferStartSeq=${transferStartSeq}
         onRegisterRefresh=${onRegisterRefresh}
         nodeInfo=${nodeInfo}
         tools=${tools}

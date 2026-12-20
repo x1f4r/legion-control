@@ -219,7 +219,7 @@ background refreshes:
 
 - **Blocks updates (work a person started or state-mutating work):**
   - Any tool call outside the passive refresh list (`exec.run`, `sys.kill`, `power.sleep`,
-    `power.reboot`, `power.shutdown`, `power.wake`, `power.boot`, `service.*`, `project.*`,
+    `power.restart`, `power.shutdown`, `power.wake`, `power.switch`, `svc.*`, `proj.*`,
     `job.start`, `job.cancel`, filesystem writes/deletes/moves/copies, device/config/update
     mutations, and any unrecognized tool), plus **any** streaming call (`on_event`).
   - Native state mutations (`pair`, `unpair`, `learn`, `repair_store`, and identity-change
@@ -305,9 +305,10 @@ alongside the normal release-keyed CI bundles:
   `legion-macos-aarch64` (macOS arm64 node binary), and `PREVIEW-INFO.txt`.
 - `legion-windows-preview`: `Legion_<ver>+seq<seq>_x64-setup.exe` (per-user NSIS installer),
   `legion-windows-x86_64.exe` (Windows x64 node binary), and `PREVIEW-INFO.txt`.
-- `legion-linux-preview`: `legion-app_<ver>+<seq>_amd64.AppImage`,
-  `legion-app_<ver>+<seq>_amd64.deb`, `legion-linux-x86_64` (Linux x64 node binary), and
-  `PREVIEW-INFO.txt`.
+- `legion-linux-preview`: `legion-app_<ver>+<seq>_amd64.AppImage` and
+  `legion-app_<ver>+<seq>_amd64.deb` (built inside `ubuntu:22.04` via
+  `scripts/build-linux-app-bundles.sh` for the glibc 2.35 baseline), `legion-linux-x86_64`
+  (static `x86_64-unknown-linux-musl` node binary), and `PREVIEW-INFO.txt`.
 
 Every `PREVIEW-INFO.txt` records the commit SHA, 12-digit sequence, compiled preview key fingerprint
 (`SHA256:...`), file SHA-256 digests, and (for macOS) verified `arm64` architecture status.
@@ -372,5 +373,5 @@ node accept and serve preview sets:
   (`chmod +x`). For a Debian/Ubuntu package install instead, run
   `sudo apt-get install ./legion-app_<ver>+<seq>_amd64.deb` (later updates download and verify the
   new `.deb` and show the install command). Install the node binary with
-  `install -m 755 legion-linux-x86_64 /home/me/.local/bin/legion` and restart the `legion` user
-  service if running.
+  `install -m 755 legion-linux-x86_64 /home/me/.local/bin/legion` and restart `legion serve` (for
+  example `systemctl --user restart legion-serve.service`) if it is running.

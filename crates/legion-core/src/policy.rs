@@ -38,6 +38,7 @@ use legion_os::file_id::PathIdentity;
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use serde::Deserialize;
 use serde_json::json;
+use unicode_normalization::UnicodeNormalization as _;
 
 use crate::config::Document;
 use crate::glob;
@@ -109,6 +110,10 @@ pub const NOBODY: &str = "nobody";
 /// | `AppData/Roaming/Microsoft/Credentials` | Windows Credential Manager roaming store |
 /// | `AppData/Roaming/Microsoft/Protect` | Windows DPAPI master keys |
 /// | `AppData/Local/Microsoft/Credentials` | Windows Credential Manager local store |
+/// | `.local/share/com.x1f4r.legion` | Legion app's device key, pairings and pinned host keys (Linux) |
+/// | `Library/Application Support/com.x1f4r.legion` | Legion app's device key, pairings and pinned host keys (macOS) |
+/// | `AppData/Roaming/com.x1f4r.legion` | Legion app's device key, pairings and pinned host keys (Windows) |
+/// | `AppData/Local/com.x1f4r.legion` | Legion app's update floor and staged updates (Windows) |
 pub const SECRET_LOCATIONS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -156,6 +161,10 @@ pub const SECRET_LOCATIONS: &[&str] = &[
     "AppData/Roaming/Microsoft/Credentials",
     "AppData/Roaming/Microsoft/Protect",
     "AppData/Local/Microsoft/Credentials",
+    ".local/share/com.x1f4r.legion",
+    "Library/Application Support/com.x1f4r.legion",
+    "AppData/Roaming/com.x1f4r.legion",
+    "AppData/Local/com.x1f4r.legion",
 ];
 
 /// `policy.toml`.
@@ -857,19 +866,17 @@ impl Grant {
         };
         let resolved = resolve_keeping_last(&expanded).map_err(|error| match error {
             Unresolved::Invalid(error) => error,
-            Unresolved::Unclear(_, reason) => denied(&reason).with_hint(
-                "A confined role may only use a path that resolves, link by link, to a place under its roots.",
-            ),
+            Unresolved::Unclear(_, _) => {
+                denied("it cannot be resolved cleanly under the role's roots").with_hint(
+                    "A confined role may only use a path that resolves, link by link, to a place under its roots.",
+                )
+            }
         })?;
         let mut resolved_roots = Vec::with_capacity(roots.len());
         for root in roots {
             let expanded = expand_tilde(Path::new(root.as_str()), self.paths.home())?;
-            let resolved_root = resolve(&expanded).map_err(|error| {
-                let reason = match error {
-                    Unresolved::Invalid(error) => error.message,
-                    Unresolved::Unclear(_, reason) => reason,
-                };
-                denied(&format!("its role's root {} cannot be resolved ({reason})", root.as_str()))
+            let resolved_root = resolve(&expanded).map_err(|_| {
+                denied(&format!("its role's root {} cannot be resolved", root.as_str()))
                     .with_hint("Ask the owner of this machine to fix the role's paths in policy.toml, or the directory they name.")
             })?;
             resolved_roots.push(resolved_root);
@@ -887,8 +894,8 @@ impl Grant {
             ))
             .with_hint("Use a path under one of those directories, or ask the owner to add the directory to the role's paths in policy.toml.")
             .with_details(json!({
-                "path": resolved.path(),
-                "roots": resolved_roots.iter().map(Resolved::path).collect::<Vec<_>>(),
+                "path": given,
+                "roots": roots.iter().map(PathRoot::as_str).collect::<Vec<_>>(),
             }))
         };
         if !inside(&resolved) {
@@ -1036,12 +1043,17 @@ impl Grant {
         if self.allows_effect(Effect::Admin) {
             return Ok(());
         }
+        let confined = self.rules.paths.is_some();
         let unclear = |error: Unresolved| match error {
             Unresolved::Invalid(error) => error,
-            Unresolved::Unclear(code, reason) => ErrorBody::new(
-                code,
-                format!("{} cannot be checked: {reason}.", path.display()),
-            ),
+            Unresolved::Unclear(code, reason) => {
+                let message = if confined {
+                    format!("{} cannot be checked.", path.display())
+                } else {
+                    format!("{} cannot be checked: {reason}.", path.display())
+                };
+                ErrorBody::new(code, message)
+            }
         };
         let resolved = resolve_keeping_last(path).map_err(unclear)?;
         let cache = self.protected_cache();
@@ -1049,18 +1061,14 @@ impl Grant {
             .own_dirs
             .iter()
             .map(|entry| {
-                entry.as_ref().map_err(|(_, dir, error)| {
-                    let reason = match error {
-                        Unresolved::Invalid(error) => error.message.clone(),
-                        Unresolved::Unclear(_, reason) => reason.clone(),
-                    };
+                entry.as_ref().map_err(|(place, _, _)| {
                     ErrorBody::new(
                         ErrorCode::Denied,
                         format!(
-                            "{} may not create or replace {}: Legion's own directory {} cannot be resolved ({reason}).",
+                            "{} may not create or replace {}: {} cannot be resolved.",
                             self.principal,
                             path.display(),
-                            dir.display()
+                            place.describe()
                         ),
                     )
                     .with_hint("Run meta.doctor as the owner to see what is wrong with it.")
@@ -1104,8 +1112,7 @@ impl Grant {
                 if touches && !exempt_existing_home_dir {
                     let what = if is_parent {
                         format!(
-                            "creating missing parent {} would create an ancestor of {}",
-                            candidate.path().display(),
+                            "creating its missing parents would create an ancestor of {}",
                             dir.place.describe()
                         )
                     } else {
@@ -1138,8 +1145,7 @@ impl Grant {
                         )
                     } else if is_parent {
                         format!(
-                            "creating missing parent {} would create an ancestor of secret location {}",
-                            candidate.path().display(),
+                            "creating its missing parents would create an ancestor of secret location {}",
                             secret.label
                         )
                     } else {
@@ -1281,7 +1287,10 @@ impl Grant {
             }
         }
         for secret in &cache.secrets {
-            if secret_explicitly_opted_in_whole(secret, &cache.resolved_roots) {
+            // Walks read: what they lead a tool to change is checked by path, and a tree as a
+            // whole by `protected`, so a place kept only from changes stays out of the filter.
+            if secret.writes_only || secret_explicitly_opted_in_whole(secret, &cache.resolved_roots)
+            {
                 continue;
             }
             let reason = format!(
@@ -1395,6 +1404,19 @@ impl Grant {
                 );
             }
         }
+        // The Legion app's data where the environment moves application data from the defaults
+        // the built-in locations name.
+        for dir in self.paths.app_data_dirs() {
+            let full = dir.join("com.x1f4r.legion");
+            let resolved = resolve(&full)
+                .or_else(|_| resolve_keeping_last(&full))
+                .unwrap_or_else(|_| raw_fallback_resolved(&full));
+            places.push(build_secret_place(
+                full.display().to_string(),
+                full,
+                resolved,
+            ));
+        }
         for extra in self.extra_secrets.iter() {
             let full = expand_tilde(Path::new(extra.as_str()), self.paths.home())
                 .unwrap_or_else(|_| PathBuf::from(extra.as_str()));
@@ -1406,6 +1428,19 @@ impl Grant {
                 full,
                 resolved,
             ));
+        }
+        // Every forced `legion gate` command and every node-to-node session runs this program, so
+        // a role that could replace it, or put another program beside it on the PATH, would run
+        // code as the account at the next session. (Path guards apply to file tools, not to roles
+        // that allow `exec`.)
+        if let Some(program) = self.paths.program() {
+            push_program_secrets(
+                &mut places,
+                &program,
+                self.paths.home(),
+                home_resolved.as_ref(),
+                |link| std::fs::read_link(link),
+            );
         }
         // Protect Windows OpenSSH's administrator authorized_keys and host keys under
         // `%ProgramData%\ssh` alongside `~/.ssh` from non-admin file tools. (Path guards apply to
@@ -1486,6 +1521,9 @@ impl Grant {
                 .filter_map(PathIdentity::from_path)
                 .collect();
             for secret in secrets {
+                if secret.writes_only && access == Access::Read {
+                    continue;
+                }
                 let inside_secret = within_protected(place, &secret.resolved, Platform::HOST)
                     || secret
                         .identity
@@ -1512,7 +1550,7 @@ impl Grant {
                     secret.label
                 ))
                 .with_details(json!({
-                    "path": resolved.path(),
+                    "path": given,
                     "secret": secret.label,
                 })));
             }
@@ -1535,7 +1573,7 @@ impl Grant {
                     prefix.label
                 ))
                 .with_details(json!({
-                    "path": resolved.path(),
+                    "path": given,
                     "secret": prefix.label,
                 })));
             }
@@ -1606,14 +1644,10 @@ impl Grant {
             .own_dirs
             .iter()
             .map(|entry| {
-                entry.as_ref().map_err(|(_, dir, error)| {
-                    let reason = match error {
-                        Unresolved::Invalid(error) => error.message.clone(),
-                        Unresolved::Unclear(_, reason) => reason.clone(),
-                    };
+                entry.as_ref().map_err(|(place, _, _)| {
                     refuse(format!(
-                        "Legion's own directory {} cannot be resolved ({reason}), so no path can be told apart from it",
-                        dir.display()
+                        "{} cannot be resolved, so no path can be told apart from it",
+                        place.describe()
                     ))
                     .with_hint("Run meta.doctor as the owner to see what is wrong with it.")
                 })
@@ -1640,12 +1674,14 @@ impl Grant {
                         .is_some_and(|identity| ancestors.contains(identity));
                 if inside {
                     return Err(refuse(format!(
-                        "it is in {}, {}, which only a role that allows effect:admin may read or change",
-                        dir.dir.display(),
+                        "it is in {}, which only a role that allows effect:admin may read or change",
                         dir.place.describe()
                     ))
                     .with_hint("Legion's own files are read through its tools, such as audit.tail and meta.whoami; ask the owner of this machine for more.")
-                    .with_details(json!({"path": resolved.path(), "directory": dir.dir})));
+                    .with_details(json!({
+                        "path": given,
+                        "place": format!("{:?}", dir.place).to_lowercase(),
+                    })));
                 }
             }
         }
@@ -1675,6 +1711,9 @@ struct SecretPlace {
     identity: Option<Arc<PathIdentity>>,
     #[cfg(unix)]
     dev_ino: Option<(u64, u64)>,
+    /// Kept only from being changed, as Legion's own program is: reading and listing it is not
+    /// refused. Every write is still checked by path, and whole-tree changes by [`Grant::protected`].
+    writes_only: bool,
 }
 
 /// Protected sibling filename prefix inside one directory (used for atomic-write staging files
@@ -1815,6 +1854,141 @@ fn push_auth_keys_secret(
     });
 }
 
+/// How many symbolic links on the way to Legion's program are followed: about as many as the system
+/// follows before it gives up.
+const PROGRAM_LINK_HOPS: usize = 16;
+
+/// Keeps Legion's own program from being changed by roles without `effect:admin`, following it link
+/// by link as the system does when `authorized_keys` runs it. The directory of each path that
+/// reaches it is kept (`~/.local/bin`, and `~/opt/legion` that `~/.local/bin/legion` leads to), and
+/// so is each link on the way ([`is_link`]) that stands for a directory (`~/tools/bin ->
+/// ~/dotfiles/bin`, a version manager's `current -> 1.2.3`, a junction on Windows), so none can be
+/// moved aside, replaced or planted beside.
+/// A link that leads nowhere for a moment, as while an update replaces the program, still names the
+/// directory it leads to. `read_link` reads where a link leads.
+fn push_program_secrets(
+    places: &mut Vec<SecretPlace>,
+    program: &Path,
+    home: Option<&Path>,
+    home_resolved: Option<&Resolved>,
+    read_link: impl Fn(&Path) -> io::Result<PathBuf>,
+) {
+    let resolve_any =
+        |path: &Path| resolve_keeping_last(path).unwrap_or_else(|_| raw_fallback_resolved(path));
+    // Without `\\?\`, as other paths are spelt, so its places read from `~` (see `where_link_leads`).
+    let mut spelt = dunce::simplified(program).to_path_buf();
+    for _ in 0..PROGRAM_LINK_HOPS {
+        // Walked part by part up to the first link, `walked` holds no link, so `..` is its parent.
+        let mut walked = PathBuf::new();
+        let mut parts = spelt.components();
+        // The parts after the first link, once one is found.
+        let mut after_link = None;
+        while let Some(part) = parts.next() {
+            match part {
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    walked.pop();
+                    continue;
+                }
+                part => walked.push(part),
+            }
+            if matches!(part, Component::Normal(_))
+                && std::fs::symlink_metadata(&walked).is_ok_and(|meta| is_link(&walked, &meta))
+            {
+                after_link = Some(parts.as_path());
+                break;
+            }
+        }
+        let Some(rest) = after_link else {
+            // No link on the way: this is the program itself.
+            places.push(program_secret_place(
+                resolve_any(&walked),
+                home,
+                home_resolved,
+            ));
+            return;
+        };
+        if rest.as_os_str().is_empty() {
+            places.push(program_secret_place(
+                resolve_any(&walked),
+                home,
+                home_resolved,
+            ));
+        } else {
+            let label = spelt_from_home(&walked, home, home_resolved);
+            places.push(SecretPlace {
+                writes_only: true,
+                ..build_secret_place(label, walked.clone(), resolve_any(&walked))
+            });
+        }
+        // A link that cannot be read is kept as it is, and the walk ends there.
+        let Ok(target) = read_link(&walked) else {
+            return;
+        };
+        spelt = where_link_leads(&walked, &target, rest);
+    }
+}
+
+/// Where the link at `link`, which reads `target`, leads, with `rest` (the parts of the path after
+/// the link) after it. A relative target is read from the link's directory. Both are taken without
+/// Windows' `\\?\` prefix where they can be: after it `/` is part of a name, not a separator, so a
+/// relative hop such as `../current/legion.exe` joined to such a path would lead nowhere.
+fn where_link_leads(link: &Path, target: &Path, rest: &Path) -> PathBuf {
+    let target = dunce::simplified(target);
+    let mut leads_to = match link.parent() {
+        Some(dir) => dunce::simplified(dir).join(target),
+        None => target.to_path_buf(),
+    };
+    if !rest.as_os_str().is_empty() {
+        leads_to.push(rest);
+    }
+    leads_to
+}
+
+/// A path as a secret location's label shows it: from `~` when it lies there, as the built-in
+/// secret locations are.
+fn spelt_from_home(shown: &Path, home: Option<&Path>, home_resolved: Option<&Resolved>) -> String {
+    home_resolved
+        .map(Resolved::path)
+        .or_else(|| home.map(Path::to_path_buf))
+        .and_then(|home| shown.strip_prefix(home).ok().map(Path::to_path_buf))
+        .map_or_else(
+            || shown.display().to_string(),
+            |rel| format!("~/{}", rel.to_string_lossy().replace('\\', "/")),
+        )
+}
+
+/// The secret place that keeps Legion's own program, or a symbolic link it is run through, from
+/// being changed by roles without `effect:admin`: the directory it is in, or the program alone when
+/// that directory is the root of a file system, the home directory, or a directory holding the
+/// home directory.
+fn program_secret_place(
+    program_resolved: Resolved,
+    home: Option<&Path>,
+    home_resolved: Option<&Resolved>,
+) -> SecretPlace {
+    let program_path = program_resolved.path();
+    let dir = program_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| {
+            let resolved = resolve(dir)
+                .or_else(|_| resolve_keeping_last(dir))
+                .unwrap_or_else(|_| raw_fallback_resolved(dir));
+            (dir.to_path_buf(), resolved)
+        })
+        .filter(|(_, dir)| {
+            !names_of(dir, Platform::HOST).1.is_empty()
+                && !home_resolved.is_some_and(|home| within(home, dir, Platform::HOST))
+        });
+    let (full, resolved) = dir.unwrap_or((program_path, program_resolved));
+    let label = spelt_from_home(&resolved.path(), home, home_resolved);
+    SecretPlace {
+        writes_only: true,
+        ..build_secret_place(label, full, resolved)
+    }
+}
+
 fn build_secret_place(label: String, raw_path: PathBuf, resolved: Resolved) -> SecretPlace {
     let identity = if resolved.missing.is_empty() && resolved.link.is_none() {
         PathIdentity::from_path(&resolved.existing).map(Arc::new)
@@ -1836,6 +2010,7 @@ fn build_secret_place(label: String, raw_path: PathBuf, resolved: Resolved) -> S
         identity,
         #[cfg(unix)]
         dev_ino,
+        writes_only: false,
     }
 }
 
@@ -2365,7 +2540,28 @@ fn resolve(path: &Path) -> Result<Resolved, Unresolved> {
     }
 }
 
-/// [`resolve`] for every part but the last, which is resolved too unless it is a symbolic link.
+/// Whether `path`, looked at without following it (`meta`), leads somewhere else: a symbolic link,
+/// or on Windows any reparse point whose target can be read, such as the directory junctions Scoop,
+/// nvm-windows, Volta and fnm make for `current`. Rust reports junctions as symbolic links, but
+/// this does not rest on that.
+fn is_link(path: &Path, meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && std::fs::read_link(path).is_ok()
+        {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    meta.file_type().is_symlink()
+}
+
+/// [`resolve`] for every part but the last, which is resolved too unless it is a link
+/// ([`is_link`]).
 fn resolve_keeping_last(path: &Path) -> Result<Resolved, Unresolved> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return resolve(path);
@@ -2377,7 +2573,7 @@ fn resolve_keeping_last(path: &Path) -> Result<Resolved, Unresolved> {
     }
     let last = resolved.existing.join(name);
     match std::fs::symlink_metadata(&last) {
-        Ok(meta) if meta.file_type().is_symlink() => resolved.link = Some(name.to_owned()),
+        Ok(meta) if is_link(&last, &meta) => resolved.link = Some(name.to_owned()),
         // Resolved like the rest, so it is spelt as it is on disk.
         Ok(_) => resolved = resolve(&last)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -2497,11 +2693,56 @@ fn names_a_stream(path: &[u8], platform: Platform) -> bool {
     platform == Platform::Windows && volume(path, platform).1.contains(&b':')
 }
 
+/// Whether `path` uses the Windows Win32 device namespace (`\\.\...`) or an extended-length
+/// verbatim prefix (`\\?\...`) that is neither a standard drive (`\\?\C:\...`) nor a standard
+/// UNC share (`\\?\UNC\server\share\...`). Such paths bypass drive/share matching (for example
+/// `\\?\Volume{<guid>}\Users\me\.ssh` or `\\?\GLOBALROOT\...`) or open raw devices/pipes
+/// (`\\.\PhysicalDrive0`, `\\.\pipe\...`).
+fn is_disallowed_windows_device_namespace(path: &[u8]) -> bool {
+    let sep = |b: Option<&u8>| b.is_some_and(|byte| Platform::Windows.separates(*byte));
+    if !sep(path.first()) || !sep(path.get(1)) {
+        return false;
+    }
+    match path.get(2) {
+        Some(b'.') if path.get(3).is_none() || sep(path.get(3)) => true,
+        Some(b'?') if path.get(3).is_none() || sep(path.get(3)) => {
+            let Some(rest) = path.get(4..) else {
+                return true;
+            };
+            let is_drive = rest.first().is_some_and(u8::is_ascii_alphabetic)
+                && rest.get(1) == Some(&b':')
+                && rest
+                    .get(2)
+                    .is_none_or(|byte| Platform::Windows.separates(*byte));
+            if is_drive {
+                return false;
+            }
+            if rest
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC"))
+                && sep(rest.get(3))
+            {
+                let after_unc = &rest[4..];
+                let mut parts = after_unc.split(|byte| Platform::Windows.separates(*byte));
+                let server = parts.next().unwrap_or_default();
+                let share = parts.next().unwrap_or_default();
+                let valid_segment = |seg: &[u8]| !seg.is_empty() && seg != b"." && seg != b"..";
+                if valid_segment(server) && valid_segment(share) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Pure platform-specific path component check run by [`Grant::check_path`].
 ///
 /// On Windows, Win32 silently strips trailing dots and spaces from path components (so `.kube.`
 /// opens `.kube` and `.ssh ` opens `.ssh`), treats a colon after the drive/share prefix as an NTFS
-/// alternate data stream, and redirects reserved DOS device names (`CON`, `NUL`, `COM1`..`COM9`,
+/// alternate data stream, opens raw devices/pipes or alternate volume spellings under `\\.\` and
+/// non-drive `\\?\`, and redirects reserved DOS device names (`CON`, `NUL`, `COM1`..`COM9`,
 /// `LPT1`..`LPT9`, etc.) regardless of extension. Parameterised by [`Platform`] so every rule is
 /// tested on every host OS.
 fn validate_platform_path(
@@ -2511,6 +2752,18 @@ fn validate_platform_path(
 ) -> Result<(), ErrorBody> {
     if platform != Platform::Windows {
         return Ok(());
+    }
+    if is_disallowed_windows_device_namespace(path) {
+        return Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            format!(
+                "{} uses a Windows device namespace or non-drive verbatim path, which Legion does not open.",
+                display.display()
+            ),
+        )
+        .with_hint(
+            "Use a normal Windows drive path (C:\\...) or UNC share path (\\\\server\\share\\...).",
+        ));
     }
     if names_a_stream(path, platform) {
         return Err(ErrorBody::new(
@@ -2688,6 +2941,23 @@ fn raw_path_within_raw(path: &Path, root: &Path, platform: Platform) -> bool {
             .all(|(r, p)| same_name_ignoring_existence(r, p, platform))
 }
 
+fn same_folded_utf8(a: &[u8], b: &[u8], platform: Platform) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    // A name that is not Unicode is compared exactly: refusing a match is the safe mistake.
+    match (std::str::from_utf8(a), std::str::from_utf8(b)) {
+        // APFS and HFS+ treat canonically equivalent NFC and NFD names (such as `caf\u{00e9}`
+        // and `cafe\u{0301}`) as the same directory entry, so macOS comparisons normalize before
+        // comparing.
+        (Ok(a), Ok(b)) if platform == Platform::Mac => {
+            a.to_lowercase().nfd().eq(b.to_lowercase().nfd())
+        }
+        (Ok(a), Ok(b)) => a.to_lowercase() == b.to_lowercase(),
+        _ => false,
+    }
+}
+
 fn same_name_ignoring_existence(a: &[u8], b: &[u8], platform: Platform) -> bool {
     if a == b {
         return true;
@@ -2695,10 +2965,7 @@ fn same_name_ignoring_existence(a: &[u8], b: &[u8], platform: Platform) -> bool 
     if !platform.ignores_case() {
         return false;
     }
-    match (std::str::from_utf8(a), std::str::from_utf8(b)) {
-        (Ok(a), Ok(b)) => a.to_lowercase() == b.to_lowercase(),
-        _ => false,
-    }
+    same_folded_utf8(a, b, platform)
 }
 
 fn same_name(a: Name<'_>, b: Name<'_>, platform: Platform) -> bool {
@@ -2708,11 +2975,7 @@ fn same_name(a: Name<'_>, b: Name<'_>, platform: Platform) -> bool {
     if a.exists || b.exists || !platform.ignores_case() {
         return false;
     }
-    // A name that is not Unicode is compared exactly: refusing a match is the safe mistake.
-    match (std::str::from_utf8(a.bytes), std::str::from_utf8(b.bytes)) {
-        (Ok(a), Ok(b)) => a.to_lowercase() == b.to_lowercase(),
-        _ => false,
-    }
+    same_folded_utf8(a.bytes, b.bytes, platform)
 }
 
 #[cfg(test)]
@@ -3298,6 +3561,95 @@ paths = ["~/**"]
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn denied_errors_never_leak_resolved_paths_outside_grants() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home-real-user-name");
+        let projects = home.join("projects");
+        let outside = dir.path().join("private-vault-outside-grant");
+        let legion_dir = dir.path().join("hidden-legion-home");
+        let ssh_dir = home.join(".ssh");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+        std::fs::write(ssh_dir.join("id_ed25519"), "key").unwrap();
+
+        let paths = Paths::under(&legion_dir).with_home(&home);
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::create_dir_all(paths.state_dir()).unwrap();
+        std::fs::write(paths.config_file("tokens.toml"), "").unwrap();
+
+        symlink(&outside, projects.join("escape_dir")).unwrap();
+        symlink(outside.join("secret.txt"), projects.join("escape_file")).unwrap();
+        symlink(paths.config_dir(), projects.join("legion_link")).unwrap();
+        symlink(&ssh_dir, projects.join("ssh_link")).unwrap();
+
+        let pol = policy(
+            r#"
+[principals.confined]
+role = "confined"
+[principals.wide]
+role = "wide"
+[roles.confined]
+allow = ["effect:read", "effect:write"]
+paths = ["~/projects"]
+[roles.wide]
+allow = ["effect:read", "effect:write"]
+"#,
+        );
+
+        let confined = pol.grant("confined", &paths);
+        for probe in [
+            "~/projects/escape_dir/secret.txt",
+            "~/projects/escape_file",
+            "~/projects/legion_link/tokens.toml",
+            "~/projects/ssh_link/id_ed25519",
+        ] {
+            let err = confined.check_path(probe, Access::Read).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Denied, "{probe}");
+            let serialized = serde_json::to_string(&err).unwrap();
+            assert!(
+                !serialized.contains("private-vault-outside-grant"),
+                "{probe} leaked outside target: {serialized}"
+            );
+            assert!(
+                !serialized.contains("hidden-legion-home"),
+                "{probe} leaked legion dir: {serialized}"
+            );
+            assert!(
+                !serialized.contains("home-real-user-name"),
+                "{probe} leaked expanded home path: {serialized}"
+            );
+        }
+
+        // Unconfined non-admin accessing Legion's config or ~/.ssh via symlink must not leak the
+        // resolved directory path in message or details.
+        let wide = pol.grant("wide", &paths);
+        let own_err = wide
+            .check_path("~/projects/legion_link/tokens.toml", Access::Read)
+            .unwrap_err();
+        assert_eq!(own_err.code, ErrorCode::Denied);
+        let own_json = serde_json::to_string(&own_err).unwrap();
+        assert!(
+            !own_json.contains("hidden-legion-home"),
+            "own-dir refusal leaked legion dir: {own_json}"
+        );
+
+        let ssh_err = wide
+            .check_path("~/projects/ssh_link/id_ed25519", Access::Read)
+            .unwrap_err();
+        assert_eq!(ssh_err.code, ErrorCode::Denied);
+        let ssh_json = serde_json::to_string(&ssh_err).unwrap();
+        assert!(
+            !ssh_json.contains("home-real-user-name"),
+            "secret refusal leaked expanded home path: {ssh_json}"
+        );
+    }
+
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn another_spelling_does_not_lead_a_role_into_legion_s_own_files() {
@@ -3549,6 +3901,34 @@ deny = ["effect:admin"]
     }
 
     #[test]
+    fn macos_comparisons_normalize_unicode_nfc_and_nfd_equivalents() {
+        // `Privé` in NFC (`\u{00e9}`) vs NFD (`e\u{0301}`), including mixed case.
+        let secret_nfc = resolved("/Users/me", &["Priv\u{00e9}"]);
+        let probe_nfd = resolved("/Users/me", &["Prive\u{0301}", "keys.txt"]);
+        let probe_upper_nfd = resolved("/Users/me", &["PRIVE\u{0301}", "keys.txt"]);
+        assert!(within_protected(&probe_nfd, &secret_nfc, Platform::Mac));
+        assert!(within_protected(
+            &probe_upper_nfd,
+            &secret_nfc,
+            Platform::Mac
+        ));
+        assert!(within(&probe_nfd, &secret_nfc, Platform::Mac));
+
+        // Even when the configured secret already exists as NFC and the probe uses NFD,
+        // `within_protected` must still match on macOS.
+        let existing_nfc = resolved("/Users/me/Priv\u{00e9}", &[]);
+        assert!(within_protected(&probe_nfd, &existing_nfc, Platform::Mac));
+
+        // Linux (ext4/btrfs) and Windows (NTFS) treat NFC and NFD as distinct names.
+        assert!(!within_protected(&probe_nfd, &secret_nfc, Platform::Unix));
+        assert!(!within_protected(
+            &resolved(r"C:\Users\me", &["Prive\u{0301}", "keys.txt"]),
+            &resolved(r"C:\Users\me", &["Priv\u{00e9}"]),
+            Platform::Windows
+        ));
+    }
+
+    #[test]
     fn an_unconfined_grant_still_resolves_and_refuses_relative_paths() {
         let dir = tempfile::tempdir().unwrap();
         let grant = Grant::owner(&Paths::under(dir.path().join("legion")).with_home(dir.path()));
@@ -3753,6 +4133,638 @@ role = "partial_optin"
     }
 
     #[test]
+    fn the_legion_app_s_data_directories_are_secret_locations() {
+        // The desktop app keeps this device's private SSH key, its pairings and the host keys it
+        // pins in `legion-app.json` under its data directory, and its update floor and staged
+        // updates beside it. A role that may read the key can log in as the device wherever it is
+        // paired, and one that may write there can swap the pinned host keys or the update floor.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = under(dir.path());
+        let home = paths.home().unwrap().to_path_buf();
+        let stores = [
+            ".local/share/com.x1f4r.legion",
+            "Library/Application Support/com.x1f4r.legion",
+            "AppData/Roaming/com.x1f4r.legion",
+            "AppData/Local/com.x1f4r.legion",
+        ];
+        for store in stores {
+            let full = store
+                .split('/')
+                .fold(home.clone(), |acc, part| acc.join(part));
+            std::fs::create_dir_all(full.join("updates")).unwrap();
+            std::fs::write(full.join("legion-app.json"), "{\"device_key\":\"x\"}").unwrap();
+            std::fs::write(full.join("updates").join("floor.json"), "{}").unwrap();
+        }
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write"]
+
+[roles.home]
+allow = ["effect:read", "effect:write"]
+paths = ["~/**"]
+
+[principals.wide]
+role = "wide"
+
+[principals.homey]
+role = "home"
+"#,
+        );
+        let owner = policy.grant("owner", &paths);
+        for who in ["wide", "homey"] {
+            let grant = policy.grant(who, &paths);
+            assert!(grant.check_path("~/projects", Access::Read).is_ok());
+            for store in stores {
+                for file in ["legion-app.json", "updates/floor.json"] {
+                    let path = format!("~/{store}/{file}");
+                    for access in [Access::Read, Access::Write] {
+                        let error = grant.check_path(&path, access).unwrap_err();
+                        assert_eq!(error.code, ErrorCode::Denied, "{who} {access:?} {path}");
+                        assert!(error.message.contains("secret locations"), "{error:?}");
+                    }
+                    assert!(owner.check_path(&path, Access::Read).is_ok(), "{path}");
+                }
+                let full = store
+                    .split('/')
+                    .fold(home.clone(), |acc, part| acc.join(part));
+                assert_eq!(grant.protected(&full).unwrap(), Some(Place::Secret));
+                assert!(
+                    grant
+                        .protected_filter()
+                        .blocked(&full.join("legion-app.json"))
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_program_legion_runs_and_its_directory_are_kept_from_roles_without_admin() {
+        // Every forced `legion gate` command runs this program, so a role that may replace it, or
+        // put another program beside it on the PATH, runs code as the account at the next session.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("legion"), "program").unwrap();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+
+[roles.home]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+paths = ["~/**"]
+
+[roles.bin]
+allow = ["effect:read", "effect:write"]
+paths = ["~/.local/bin/**"]
+
+[principals.wide]
+role = "wide"
+
+[principals.homey]
+role = "home"
+
+[principals.binny]
+role = "bin"
+"#,
+        );
+        let paths = under(dir.path()).with_program(bin.join("legion"));
+        for who in ["wide", "homey"] {
+            let grant = policy.grant(who, &paths);
+            assert!(grant.check_path("~/projects/a.txt", Access::Write).is_ok());
+            for path in ["~/.local/bin/legion", "~/.local/bin/git"] {
+                let error = grant.check_path(path, Access::Write).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied, "{who} {path}");
+                assert!(error.message.contains("secret locations"), "{error:?}");
+            }
+            assert!(
+                grant
+                    .check_create(&bin.join("ssh"), CreateKind::File, false)
+                    .is_err()
+            );
+            assert_eq!(grant.protected(&bin).unwrap(), Some(Place::Secret));
+            assert!(grant.check_tree(&bin).is_err());
+        }
+        // Naming the directory explicitly opts in, as it does for every secret location.
+        let binny = policy.grant("binny", &paths);
+        assert!(
+            binny
+                .check_path("~/.local/bin/legion", Access::Write)
+                .is_ok()
+        );
+        let owner = policy.grant("owner", &paths);
+        assert!(
+            owner
+                .check_path("~/.local/bin/legion", Access::Write)
+                .is_ok()
+        );
+
+        // A program in the home directory, or in a directory holding it, is kept by itself.
+        std::fs::write(home.join("legion"), "program").unwrap();
+        // (`legion` beside `home` is the node's own directory in these tests.)
+        std::fs::write(dir.path().join("legion-cli"), "program").unwrap();
+        for program in [home.join("legion"), dir.path().join("legion-cli")] {
+            let paths = under(dir.path()).with_program(&program);
+            let wide = policy.grant("wide", &paths);
+            assert!(wide.check_path("~/projects/a.txt", Access::Write).is_ok());
+            assert!(wide.check_path("~/notes.txt", Access::Write).is_ok());
+            assert_eq!(
+                wide.check_path(&program, Access::Write).unwrap_err().code,
+                ErrorCode::Denied,
+                "{}",
+                program.display()
+            );
+        }
+    }
+
+    #[test]
+    fn the_legion_app_s_data_is_kept_where_the_environment_moves_it() {
+        // `$XDG_DATA_HOME` outside `~/.local/share`, or application data redirected off the
+        // profile on Windows: the app keeps its key there instead.
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let store = data.join("com.x1f4r.legion");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(data.join("other")).unwrap();
+        std::fs::write(store.join("legion-app.json"), "{\"device_key\":\"x\"}").unwrap();
+        std::fs::write(data.join("other").join("notes.txt"), "notes").unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write"]
+
+[principals.wide]
+role = "wide"
+"#,
+        );
+        let paths = under(dir.path()).with_app_data_dir(&data);
+        let wide = policy.grant("wide", &paths);
+        for access in [Access::Read, Access::Write] {
+            let error = wide
+                .check_path(store.join("legion-app.json"), access)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied, "{access:?}");
+        }
+        assert!(
+            wide.check_path(data.join("other").join("notes.txt"), Access::Write)
+                .is_ok()
+        );
+        assert_eq!(wide.protected(&store).unwrap(), Some(Place::Secret));
+        let owner = policy.grant("owner", &paths);
+        assert!(
+            owner
+                .check_path(store.join("legion-app.json"), Access::Read)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_program_s_directory_may_be_read_but_not_changed() {
+        // Replacing the program is what is kept from roles; reading it, or the programs beside it
+        // in a shared directory such as `/usr/bin` or `~/Downloads`, is not.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let downloads = home.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("legion"), "program").unwrap();
+        std::fs::write(downloads.join("report.pdf"), "pdf").unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+
+[principals.wide]
+role = "wide"
+"#,
+        );
+        let paths = under(dir.path()).with_program(downloads.join("legion"));
+        let wide = policy.grant("wide", &paths);
+        for path in [
+            "~/Downloads",
+            "~/Downloads/legion",
+            "~/Downloads/report.pdf",
+        ] {
+            assert!(wide.check_path(path, Access::Read).is_ok(), "{path}");
+            assert!(wide.check_path(path, Access::Write).is_err(), "{path}");
+        }
+        let filter = wide.protected_filter();
+        assert!(filter.blocked(&downloads.join("report.pdf")).is_none());
+        assert!(filter.blocked(&downloads).is_none());
+        assert!(wide.check_tree(&downloads).is_err());
+        assert!(
+            wide.check_create(&downloads.join("git"), CreateKind::File, false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_program_s_directory_stays_kept_while_the_program_is_away() {
+        // Mid-upgrade the program may be missing for a moment, and on Linux the running one is
+        // named `legion (deleted)` once a new binary is renamed over it. Its directory is easiest
+        // to plant in just then.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+
+[principals.wide]
+role = "wide"
+"#,
+        );
+        let recorded = [
+            Some(bin.join("legion")),
+            // Only Linux names a running program that was replaced `legion (deleted)`.
+            cfg!(unix).then(|| bin.join("legion (deleted)")),
+        ];
+        for recorded in recorded.into_iter().flatten() {
+            let paths = under(dir.path()).with_program(&recorded);
+            assert_eq!(paths.program(), Some(bin.join("legion")));
+            let wide = policy.grant("wide", &paths);
+            assert!(wide.check_path("~/projects/a.txt", Access::Write).is_ok());
+            for path in ["~/.local/bin/legion", "~/.local/bin/git"] {
+                let error = wide.check_path(path, Access::Write).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied, "{path}");
+            }
+            assert!(wide.check_tree(&bin).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_run_through_a_symbolic_link_keeps_the_link_s_directory_too() {
+        // `~/.local/bin/legion -> ~/opt/legion/legion`, as Homebrew and hand installs lay it out:
+        // the link's path is what `authorized_keys` runs and its directory is the one on the
+        // PATH, so both directories are kept.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(".local").join("bin");
+        let opt = home.join("opt").join("legion");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&opt).unwrap();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        std::fs::write(opt.join("legion"), "program").unwrap();
+        std::os::unix::fs::symlink(opt.join("legion"), bin.join("legion")).unwrap();
+        let policy = policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+
+[roles.home]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+paths = ["~/**"]
+
+[principals.wide]
+role = "wide"
+
+[principals.homey]
+role = "home"
+"#,
+        );
+        let paths = under(dir.path()).with_program(bin.join("legion"));
+        for who in ["wide", "homey"] {
+            let grant = policy.grant(who, &paths);
+            assert!(grant.check_path("~/projects/a.txt", Access::Write).is_ok());
+            for path in [
+                "~/.local/bin/legion",
+                "~/.local/bin/git",
+                "~/opt/legion/legion",
+                "~/opt/legion/helper",
+            ] {
+                let error = grant.check_path(path, Access::Write).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied, "{who} {path}");
+            }
+            assert!(
+                grant
+                    .check_create(&bin.join("ssh"), CreateKind::File, false)
+                    .is_err()
+            );
+            for kept in [&bin, &opt] {
+                assert_eq!(grant.protected(kept).unwrap(), Some(Place::Secret));
+                assert!(grant.check_tree(kept).is_err(), "{}", kept.display());
+            }
+        }
+
+        // A link in the home directory is kept by itself, beside the directory it leads to.
+        std::os::unix::fs::symlink(opt.join("legion"), home.join("legion")).unwrap();
+        let paths = under(dir.path()).with_program(home.join("legion"));
+        let wide = policy.grant("wide", &paths);
+        assert!(wide.check_path("~/notes.txt", Access::Write).is_ok());
+        assert!(
+            wide.check_create(&home.join("legion"), CreateKind::File, false)
+                .is_err()
+        );
+        assert!(
+            wide.check_path("~/opt/legion/helper", Access::Write)
+                .is_err()
+        );
+    }
+
+    /// A policy with one role that may write anywhere, `wide`.
+    fn wide_policy() -> Policy {
+        policy(
+            r#"
+[roles.wide]
+allow = ["effect:read", "effect:write", "effect:destroy"]
+
+[principals.wide]
+role = "wide"
+"#,
+        )
+    }
+
+    #[cfg(unix)]
+    fn link(target: &Path, at: &Path) {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    /// Makes a directory junction at `at` to `target`, as `mklink /J` does.
+    #[cfg(windows)]
+    fn junction(target: &Path, at: &Path) {
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(at)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    fn refused_write(grant: &Grant, path: &str) {
+        let error = grant.check_path(path, Access::Write).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied, "{path}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_directory_a_link_leads_to_is_kept_while_its_program_is_away() {
+        // Mid-upgrade `~/.local/bin/legion -> ~/opt/legion/legion` briefly leads nowhere.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(".local").join("bin");
+        let opt = home.join("opt").join("legion");
+        std::fs::create_dir_all(&opt).unwrap();
+        link(&opt.join("legion"), &bin.join("legion"));
+        let paths = under(dir.path()).with_program(bin.join("legion"));
+        let wide = wide_policy().grant("wide", &paths);
+        for path in [
+            "~/opt/legion/legion",
+            "~/opt/legion/helper",
+            "~/.local/bin/git",
+        ] {
+            refused_write(&wide, path);
+        }
+        assert!(wide.check_tree(&opt).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_directory_on_the_way_to_the_program_is_kept() {
+        // `~/tools/bin -> ~/dotfiles/bin`, or a version manager's `current -> 1.2.3`: the link
+        // can be neither moved nor replaced, nor can the directory holding it, while what is
+        // beside it stays open.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let real = home.join("dotfiles").join("bin");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("legion"), "program").unwrap();
+        let tools = home.join("tools");
+        link(&real, &tools.join("bin"));
+        let paths = under(dir.path()).with_program(tools.join("bin").join("legion"));
+        let wide = wide_policy().grant("wide", &paths);
+        for path in ["~/tools/bin", "~/tools/bin/git", "~/dotfiles/bin/git"] {
+            refused_write(&wide, path);
+        }
+        assert!(wide.check_tree(&tools).is_err());
+        for kind in [CreateKind::Dir, CreateKind::Symlink, CreateKind::File] {
+            assert!(
+                wide.check_create(&tools.join("bin"), kind, false).is_err(),
+                "{kind:?}"
+            );
+        }
+        assert!(wide.check_path("~/tools/notes.txt", Access::Write).is_ok());
+        assert!(wide.check_path("~/tools/bin/legion", Access::Read).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_hop_of_a_chain_of_links_to_the_program_is_kept() {
+        // `~/.local/bin/lgn -> ~/opt/links/legion -> ../current/legion`, with
+        // `~/opt/current -> ~/releases/v1`.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(".local").join("bin");
+        let opt = home.join("opt");
+        let releases = home.join("releases").join("v1");
+        std::fs::create_dir_all(&releases).unwrap();
+        std::fs::write(releases.join("legion"), "program").unwrap();
+        link(
+            Path::new("../current/legion"),
+            &opt.join("links").join("legion"),
+        );
+        link(&releases, &opt.join("current"));
+        link(&opt.join("links").join("legion"), &bin.join("lgn"));
+        let paths = under(dir.path()).with_program(bin.join("lgn"));
+        let wide = wide_policy().grant("wide", &paths);
+        for path in [
+            "~/.local/bin/git",
+            "~/opt/links/git",
+            "~/opt/current",
+            "~/releases/v1/git",
+        ] {
+            refused_write(&wide, path);
+        }
+        for held in [opt.clone(), opt.join("links")] {
+            assert!(wide.check_tree(&held).is_err(), "{}", held.display());
+        }
+        assert!(
+            wide.check_create(&opt.join("current"), CreateKind::Symlink, false)
+                .is_err()
+        );
+        assert!(wide.check_path("~/opt/notes.txt", Access::Write).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_on_the_way_to_the_program_is_kept_as_a_link() {
+        // Scoop, nvm-windows, Volta and fnm make `current` a directory junction to the version in
+        // use, which needs no right to make symbolic links.
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir
+            .path()
+            .join("home")
+            .join("scoop")
+            .join("apps")
+            .join("legion");
+        let version = app.join("1.2.3");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join("legion.exe"), "program").unwrap();
+        let current = app.join("current");
+        junction(&version, &current);
+        let meta = std::fs::symlink_metadata(&current).unwrap();
+        assert!(is_link(&current, &meta));
+        assert_eq!(
+            resolve_keeping_last(&current).unwrap().link,
+            Some(OsString::from("current"))
+        );
+        let paths = under(dir.path()).with_program(current.join("legion.exe"));
+        let wide = wide_policy().grant("wide", &paths);
+        for path in [
+            "~/scoop/apps/legion/current",
+            "~/scoop/apps/legion/current/git.exe",
+            "~/scoop/apps/legion/1.2.3/git.exe",
+        ] {
+            refused_write(&wide, path);
+        }
+        assert!(wide.check_tree(&app).is_err());
+        assert!(
+            wide.check_path("~/scoop/apps/legion/notes.txt", Access::Write)
+                .is_ok()
+        );
+        assert!(
+            wide.check_path("~/scoop/apps/legion/current/legion.exe", Access::Read)
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cannot_be_read_is_kept_alone() {
+        // The walk stops at a link it cannot read, without taking the directory holding the link
+        // (here all of `~/tools`) in its stead.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(dir.path()).unwrap().join("home");
+        let real = home.join("dotfiles").join("bin");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("legion"), "program").unwrap();
+        let tools = home.join("tools");
+        link(&real, &tools.join("bin"));
+        link(
+            &real.join("legion"),
+            &home.join(".local").join("bin").join("legion"),
+        );
+        let unreadable = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        for (program, kept) in [
+            (tools.join("bin").join("legion"), tools.join("bin")),
+            (
+                home.join(".local").join("bin").join("legion"),
+                home.join(".local").join("bin"),
+            ),
+        ] {
+            let mut places = Vec::new();
+            push_program_secrets(&mut places, &program, Some(&home), None, unreadable);
+            let raw: Vec<_> = places.iter().map(|place| place.raw_path.clone()).collect();
+            assert_eq!(raw, [kept], "{}", program.display());
+        }
+    }
+
+    #[test]
+    fn a_link_leads_on_from_its_own_directory() {
+        // A relative target is read from the link's directory, leaving `..` for the walk; an
+        // absolute one stands alone; the parts after a linked directory follow its target.
+        let cases = [
+            (
+                "/home/me/.local/bin/legion",
+                "../../opt/legion/legion",
+                "",
+                "/home/me/.local/bin/../../opt/legion/legion",
+            ),
+            (
+                "/home/me/.local/bin/legion",
+                "/home/me/opt/legion/legion",
+                "",
+                "/home/me/opt/legion/legion",
+            ),
+            (
+                "/home/me/tools/bin",
+                "../dotfiles/bin",
+                "legion",
+                "/home/me/tools/../dotfiles/bin/legion",
+            ),
+            (
+                "/home/me/opt/current",
+                "/home/me/releases/v1",
+                "bin/legion",
+                "/home/me/releases/v1/bin/legion",
+            ),
+        ];
+        for (link, target, rest, leads_to) in cases {
+            assert_eq!(
+                where_link_leads(Path::new(link), Path::new(target), Path::new(rest)),
+                Path::new(leads_to),
+                "{link} -> {target}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_leads_on_from_a_verbatim_path_as_from_any_other() {
+        // After `\\?\`, `/` is part of a name, so a hop written with `/` would lead nowhere.
+        let cases = [
+            (
+                r"\\?\C:\Users\me\bin\legion.exe",
+                "../scoop/apps/legion/current/legion.exe",
+                "",
+                r"C:\Users\me\bin\..\scoop\apps\legion\current\legion.exe",
+            ),
+            (
+                r"C:\Users\me\scoop\apps\legion\current",
+                r"\\?\C:\Users\me\scoop\apps\legion\1.2.3",
+                "legion.exe",
+                r"C:\Users\me\scoop\apps\legion\1.2.3\legion.exe",
+            ),
+        ];
+        for (link, target, rest, leads_to) in cases {
+            assert_eq!(
+                where_link_leads(Path::new(link), Path::new(target), Path::new(rest)),
+                Path::new(leads_to),
+                "{link} -> {target}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_program_path_is_kept_as_it_is_spelt_elsewhere() {
+        // A program started through a canonical path records it with `\\?\`; the places it keeps
+        // are still spelt, and labelled from `~`, as every other path is.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(dir.path()).unwrap().join("home");
+        let app = home.join("scoop").join("apps").join("legion");
+        std::fs::create_dir_all(app.join("1.2.3")).unwrap();
+        std::fs::write(app.join("1.2.3").join("legion.exe"), "program").unwrap();
+        junction(&app.join("1.2.3"), &app.join("current"));
+        let program = std::fs::canonicalize(&app)
+            .unwrap()
+            .join("current")
+            .join("legion.exe");
+        assert!(
+            program.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            program.display()
+        );
+        let mut places = Vec::new();
+        push_program_secrets(&mut places, &program, Some(&home), None, |link| {
+            std::fs::read_link(link)
+        });
+        assert_eq!(places[0].raw_path, app.join("current"));
+        assert_eq!(places[0].label, "~/scoop/apps/legion/current");
+    }
+
+    #[test]
     fn check_create_refuses_symlinks_entries_and_missing_parents_of_secret_locations() {
         let dir = tempfile::tempdir().unwrap();
         let paths = under(dir.path());
@@ -3869,11 +4881,32 @@ role = "wide"
             r"C:\Users\me\projects\console.txt",
             r"C:\Users\me\projects\COM0",
             r"\\?\C:\Users\me\projects\readme.md",
+            r"\\?\UNC\tower\share\projects\readme.md",
         ] {
             assert!(
                 check(good_windows, Platform::Windows).is_ok(),
                 "{good_windows}"
             );
+        }
+
+        // Win32 device namespace (`\\.\...`) and non-drive/non-UNC verbatim prefixes
+        // (`\\?\Volume{...}`, `\\?\GLOBALROOT\...`, `\\?\Pipe\...`) are always refused.
+        for device_ns in [
+            r"\\.\PhysicalDrive0",
+            r"\\.\pipe\docker_engine",
+            r"\\.\C:\Users\me\.ssh\id_ed25519",
+            "//./NUL",
+            r"\\.\COM1",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Users\me\.ssh\authorized_keys",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\Users\me\.ssh\id_ed25519",
+            r"\\?\Pipe\mypipe",
+            r"\\?\C:relative",
+            r"\\?\UNC\tower",
+            r"\\?\UNC\.\share\file",
+            r"\\?\",
+        ] {
+            let err = check(device_ns, Platform::Windows).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgs, "{device_ns}");
         }
 
         // Unix and macOS do not strip trailing dots/spaces or reserve DOS device names.
@@ -4430,7 +5463,7 @@ role = "home_writer"
 [roles.observer]
 allow = ["effect:read"]
 
-[principals."device:pixel"]
+[principals."device:phone"]
 role = "observer"
 device = "0123456789abcdef0123456789abcdef"
 
@@ -4439,7 +5472,7 @@ role = "observer"
 "#,
         );
         assert_eq!(
-            valid.device_owner("device:pixel"),
+            valid.device_owner("device:phone"),
             Some("0123456789abcdef0123456789abcdef")
         );
         assert_eq!(valid.device_owner("device:legacy"), None);
@@ -4470,7 +5503,7 @@ device = "0123456789abcdef0123456789abcdef"
 [roles.observer]
 allow = ["effect:read"]
 
-[principals."device:pixel"]
+[principals."device:phone"]
 role = "observer"
 device = "not-a-hex-id"
 "#,

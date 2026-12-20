@@ -12,6 +12,7 @@ use legion_core::config::NodeFile;
 use legion_core::policy::{OWNER, Policy, Role};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_os::run::{RunOptions, run};
+use legion_os::sandbox::{SandboxReport, dev_unsandboxed_override_active};
 use legion_os::shell::CommandSpec;
 use serde::Deserialize;
 use serde_json::json;
@@ -22,7 +23,7 @@ use crate::package::{PackageManager, detect_package_manager};
 use super::Check;
 
 /// Timeout for probing the user's login shell `PATH` or `loginctl`.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Per-machine timeout when `meta.doctor` checks fleet reachability.
 const FLEET_PING_TIMEOUT_S: f64 = 5.0;
@@ -72,10 +73,12 @@ pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec
         .as_deref()
         .and_then(|path| path.parent().map(Path::to_path_buf));
     let login_path = query_login_shell_path(ctx).await;
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
     checks.push(check_executable_on_path(
         exe_dir.as_deref(),
         login_path.as_deref(),
         cfg!(windows),
+        shell.as_deref(),
     ));
 
     #[cfg(target_os = "linux")]
@@ -86,6 +89,18 @@ pub(super) async fn append_extra_checks(ctx: &Ctx, quick: bool, checks: &mut Vec
 
     let ssh_path = find_program_on_env_path("ssh");
     checks.push(check_ssh_on_path(ssh_path.as_deref()));
+
+    let mut decoding_available = true;
+    if crate::fs::worker_enabled() {
+        let sandbox_report = crate::fs::probe_worker_sandbox(ctx.cancel_token().clone()).await;
+        let dev_override = dev_unsandboxed_override_active();
+        decoding_available = sandbox_report.available || dev_override;
+        checks.push(check_worker_sandbox(&sandbox_report, dev_override));
+    }
+    checks.push(check_picture_previews(
+        decoding_available,
+        crate::fs::resolve_ffmpeg_path().as_deref(),
+    ));
 
     if let Some(pending) = crate::power::pending::pending(ctx.paths(), ctx.boot_id().as_deref()) {
         checks.push(check_pending_power(&pending));
@@ -193,6 +208,100 @@ pub struct FleetDeviceSyncEntry {
 #[derive(Deserialize)]
 struct FleetDevicesSyncResponse {
     results: BTreeMap<String, BTreeMap<String, FleetDeviceSyncEntry>>,
+}
+
+/// Summarizes the OS decode worker sandbox health in one actionable sentence for `meta.doctor`.
+pub fn check_worker_sandbox(report: &SandboxReport, dev_override: bool) -> Check {
+    const NAME: &str = "decode worker sandbox";
+    if dev_override {
+        return Check {
+            name: NAME.to_owned(),
+            ok: true,
+            warning: true,
+            detail: "Decode worker OS sandbox is bypassed by LEGION_ALLOW_UNSANDBOXED_DECODE=1 in this debug build (ignored in release builds).".to_owned(),
+            hint: Some(
+                "Unset LEGION_ALLOW_UNSANDBOXED_DECODE to re-enable OS-sandboxed media decoding."
+                    .to_owned(),
+            ),
+        };
+    }
+    if report.available && report.complete {
+        return Check {
+            name: NAME.to_owned(),
+            ok: true,
+            warning: false,
+            detail: report.detail.clone(),
+            hint: None,
+        };
+    }
+    if report.available {
+        return Check {
+            name: NAME.to_owned(),
+            ok: true,
+            warning: true,
+            detail: report.detail.clone(),
+            hint: Some(
+                "Enable Windows AppContainer profiles for this account so the decode worker also blocks user file reads and network access."
+                    .to_owned(),
+            ),
+        };
+    }
+    let missing = report.missing.as_deref().unwrap_or("OS sandbox");
+    Check {
+        name: NAME.to_owned(),
+        ok: false,
+        warning: false,
+        detail: format!(
+            "Decode worker OS sandbox is unavailable ({missing}): {}; fs.thumb and fs.tags refuse untrusted media until fixed.",
+            report.detail
+        ),
+        hint: Some(
+            "Run Legion on a kernel/OS that permits unprivileged sandboxing (Linux seccomp-BPF, macOS Seatbelt, or Windows AppContainer/Job Objects)."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Says which files `fs.thumb` can preview on this machine and which stay a generic icon, and
+/// why. Every picture decoder is built in and runs in the sandboxed decode worker, so only that
+/// sandbox and `ffmpeg` change the answer from one machine to the next. Video posters never go
+/// through the decode worker: `ffmpeg` runs as its own process under its own sandbox, so the
+/// check says so rather than implying the worker's heap cap covers videos.
+pub fn check_picture_previews(decoding_available: bool, ffmpeg: Option<&Path>) -> Check {
+    const NAME: &str = "picture previews";
+    const BUILT_IN: &str = "JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF, SRW and other TIFF-based raws) through the JPEG preview the camera embeds";
+    const ICON_ONLY: &str = "AVIF, JPEG XL, PSD and the less common image types, MRW and X3F raws, and raws without an embedded preview show an icon";
+    let (video, hint) = match ffmpeg {
+        Some(path) => (
+            format!(
+                "video posters use ffmpeg at {}, which runs outside the decode worker in its own sandbox",
+                path.display()
+            ),
+            None,
+        ),
+        None => (
+            "videos show an icon because ffmpeg is not on PATH".to_owned(),
+            Some("Install ffmpeg and put it on PATH to show video posters.".to_owned()),
+        ),
+    };
+    if !decoding_available {
+        return Check {
+            name: NAME.to_owned(),
+            ok: true,
+            warning: true,
+            detail: format!(
+                "Pictures and audio covers show generic icons: fs.thumb decodes none while the decode worker sandbox is unavailable; {video}."
+            ),
+            hint: Some("Fix the decode worker sandbox check above to turn previews on.".to_owned()),
+        };
+    }
+    Check {
+        name: NAME.to_owned(),
+        ok: true,
+        warning: false,
+        detail: format!("Previews {BUILT_IN}, with built-in decoders; {video}. {ICON_ONLY}."),
+        hint,
+    }
 }
 
 /// Builds `meta.doctor` warnings when two live devices in `devices.toml` share a public key or
@@ -669,6 +778,7 @@ pub fn check_executable_on_path(
     exe_dir: Option<&Path>,
     login_path: Option<&str>,
     windows: bool,
+    shell: Option<&str>,
 ) -> Check {
     let Some(exe_dir) = exe_dir else {
         return Check {
@@ -692,7 +802,7 @@ pub fn check_executable_on_path(
                 "Could not read login shell PATH to verify whether {} is listed.",
                 exe_dir.display()
             ),
-            hint: Some(path_hint(exe_dir, windows)),
+            hint: Some(path_hint(exe_dir, windows, shell)),
         };
     };
 
@@ -729,7 +839,7 @@ pub fn check_executable_on_path(
             ok: true,
             warning: true,
             detail: format!("{} is not on PATH for login shells.", exe_dir.display()),
-            hint: Some(path_hint(exe_dir, windows)),
+            hint: Some(path_hint(exe_dir, windows, shell)),
         }
     }
 }
@@ -756,18 +866,24 @@ fn normalize_dir_str(raw: &str, windows: bool) -> String {
     }
 }
 
-fn path_hint(exe_dir: &Path, windows: bool) -> String {
+fn path_hint(exe_dir: &Path, windows: bool, shell: Option<&str>) -> String {
+    let dir = exe_dir.display();
     if windows {
-        format!(
-            "Add {} to your User or System PATH environment variable so shells and ssh sessions find `legion`.",
-            exe_dir.display()
-        )
-    } else {
-        format!(
-            "Add `export PATH=\"{}:$PATH\"` to your login shell profile (or install legion in a directory already on PATH such as ~/.local/bin).",
-            exe_dir.display()
-        )
+        return format!(
+            "Add {dir} to your User or System PATH environment variable so shells and ssh sessions find `legion`."
+        );
     }
+    let shell_name = shell
+        .map(Path::new)
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .unwrap_or("sh");
+    let line = match shell_name {
+        "fish" => format!("Run `fish_add_path {dir}` once"),
+        "csh" | "tcsh" => format!("Add `setenv PATH \"{dir}:$PATH\"` to ~/.cshrc"),
+        _ => format!("Add `export PATH=\"{dir}:$PATH\"` to your login shell profile"),
+    };
+    format!("{line} (or install legion in a directory already on PATH such as ~/.local/bin).")
 }
 
 /// Extracts the `$PATH` payload between [`PATH_MARKER`] sentinels from a login-shell probe.
@@ -786,50 +902,52 @@ async fn query_login_shell_path(ctx: &Ctx) -> Option<String> {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/bin/sh".to_owned());
-    let shell_name = Path::new(&shell)
+    query_login_shell_path_with_shell(ctx.cancel_token().child_token(), &shell)
+        .await
+        .or_else(|| std::env::var("PATH").ok())
+}
+
+/// The program and arguments that print `$PATH` the way the user's shell sets it up.
+///
+/// csh and tcsh take `-l` only as their sole flag, so they run with `-c` alone: that still reads
+/// `~/.cshrc` (or `~/.tcshrc`), where csh users set `PATH`, and it is how sshd runs a command.
+fn login_path_probe(shell: &str) -> (&str, Vec<String>) {
+    let shell_name = Path::new(shell)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("sh");
-
-    let (program, args): (&str, Vec<String>) = match shell_name {
+    let posix_print = format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\"");
+    match shell_name {
         "fish" => (
-            &shell,
+            shell,
             vec![
                 "-l".to_owned(),
                 "-c".to_owned(),
                 format!("printf '{PATH_MARKER}%s{PATH_MARKER}' (string join : $PATH)"),
             ],
         ),
-        "csh" | "tcsh" => (
-            "/bin/sh",
-            vec![
-                "-l".to_owned(),
-                "-c".to_owned(),
-                format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\""),
-            ],
-        ),
-        _ => (
-            &shell,
-            vec![
-                "-l".to_owned(),
-                "-c".to_owned(),
-                format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\""),
-            ],
-        ),
-    };
+        "csh" | "tcsh" => (shell, vec!["-c".to_owned(), posix_print]),
+        _ => (shell, vec!["-l".to_owned(), "-c".to_owned(), posix_print]),
+    }
+}
 
+async fn query_login_shell_path_with_shell(
+    cancel: legion_core::CancellationToken,
+    shell: &str,
+) -> Option<String> {
+    let (program, args) = login_path_probe(shell);
     let spec = CommandSpec::argv(program, args);
     let options = RunOptions::new(spec)
         .c_locale()
         .timeout(PROBE_TIMEOUT)
-        .cancel(ctx.cancel_token().child_token());
+        .cancel(cancel);
     if let Ok(output) = run(options).await
         && output.success()
         && let Some(extracted) = extract_login_path(&output.stdout.text)
     {
         return Some(extracted.to_owned());
     }
-    std::env::var("PATH").ok()
+    None
 }
 
 /// Parses `loginctl show-user --property=Linger` output (`Linger=yes`, `Linger=no`, `yes`, `no`).
@@ -1227,6 +1345,7 @@ mod tests {
             Some(Path::new("/home/me/.local/share/legion")),
             Some("/usr/bin:/home/me/.local/share/legion/:/bin"),
             false,
+            None,
         );
         assert!(on_unix.ok && !on_unix.warning && on_unix.hint.is_none());
 
@@ -1234,6 +1353,7 @@ mod tests {
             Some(Path::new("/home/me/.local/share/legion")),
             Some("/usr/bin:/bin"),
             false,
+            None,
         );
         assert!(missing_unix.ok && missing_unix.warning);
         assert!(
@@ -1247,6 +1367,7 @@ mod tests {
             Some(Path::new(r"C:\Users\me\AppData\Local\legion")),
             Some(r"C:\Windows\System32;c:\users\me\appdata\local\legion\"),
             true,
+            None,
         );
         assert!(on_windows.ok && !on_windows.warning);
 
@@ -1254,6 +1375,7 @@ mod tests {
             Some(Path::new(r"C:\Users\me\legion")),
             Some(r"C:\Windows\System32"),
             true,
+            None,
         );
         assert!(missing_windows.ok && missing_windows.warning && missing_windows.hint.is_some());
 
@@ -1264,6 +1386,20 @@ mod tests {
             Some("/usr/bin:/bin")
         );
         assert_eq!(extract_login_path("no markers here"), None);
+
+        let hint_for = |shell| {
+            check_executable_on_path(
+                Some(Path::new("/opt/legion")),
+                Some("/usr/bin"),
+                false,
+                Some(shell),
+            )
+            .hint
+            .unwrap()
+        };
+        assert!(hint_for("/bin/tcsh").contains("setenv PATH \"/opt/legion:$PATH\"` to ~/.cshrc"));
+        assert!(hint_for("/usr/bin/fish").contains("fish_add_path /opt/legion"));
+        assert!(hint_for("/bin/zsh").contains("export PATH=\"/opt/legion:$PATH\""));
     }
 
     #[test]
@@ -1302,6 +1438,44 @@ mod tests {
 
         let missing = check_ssh_on_path(None);
         assert!(missing.ok && missing.warning && missing.hint.is_some());
+    }
+
+    #[test]
+    fn picture_previews_check_names_formats_ffmpeg_and_the_sandbox() {
+        let full = check_picture_previews(true, Some(Path::new("/usr/bin/ffmpeg")));
+        assert!(full.ok && !full.warning && full.hint.is_none());
+        for format in [
+            "HEIC/HEIF",
+            "TIFF",
+            "DNG",
+            "CR3",
+            "RAF",
+            "/usr/bin/ffmpeg",
+            "AVIF",
+        ] {
+            assert!(full.detail.contains(format), "{format}: {}", full.detail);
+        }
+
+        let no_ffmpeg = check_picture_previews(true, None);
+        assert!(no_ffmpeg.ok && !no_ffmpeg.warning);
+        assert!(no_ffmpeg.detail.contains("ffmpeg is not on PATH"));
+        assert!(no_ffmpeg.hint.is_some_and(|h| h.contains("ffmpeg")));
+
+        assert!(
+            full.detail
+                .contains("ffmpeg at /usr/bin/ffmpeg, which runs outside the decode worker"),
+            "{}",
+            full.detail
+        );
+
+        let no_sandbox = check_picture_previews(false, Some(Path::new("/usr/bin/ffmpeg")));
+        assert!(no_sandbox.ok && no_sandbox.warning);
+        assert!(no_sandbox.detail.contains("generic icons"));
+        assert!(
+            no_sandbox.detail.contains("outside the decode worker"),
+            "videos do not depend on the decode worker: {}",
+            no_sandbox.detail
+        );
     }
 
     #[test]
@@ -1662,6 +1836,111 @@ deny = [\"effect:power\", \"effect:admin\"]
                 .hint
                 .as_deref()
                 .is_some_and(|h| h.contains("fleet.sync"))
+        );
+    }
+
+    #[test]
+    fn worker_sandbox_check_reports_complete_partial_unavailable_and_dev_override() {
+        let complete = SandboxReport {
+            available: true,
+            complete: true,
+            platform: "linux".to_owned(),
+            mechanism: "seccomp-bpf+landlock".to_owned(),
+            detail: "Linux decode worker sandbox active (seccomp-BPF + Landlock).".to_owned(),
+            missing: None,
+        };
+        let ok_check = check_worker_sandbox(&complete, false);
+        assert_eq!(ok_check.name, "decode worker sandbox");
+        assert!(ok_check.ok && !ok_check.warning);
+        assert!(ok_check.hint.is_none());
+
+        let override_check = check_worker_sandbox(&complete, true);
+        assert!(override_check.ok && override_check.warning);
+        assert!(
+            override_check
+                .detail
+                .contains("LEGION_ALLOW_UNSANDBOXED_DECODE")
+        );
+
+        let partial = SandboxReport {
+            available: true,
+            complete: false,
+            platform: "windows".to_owned(),
+            mechanism: "restricted-token+job".to_owned(),
+            detail: "Windows Low-IL restricted token fallback active.".to_owned(),
+            missing: Some("AppContainer".to_owned()),
+        };
+        let warn_check = check_worker_sandbox(&partial, false);
+        assert!(warn_check.ok && warn_check.warning);
+        assert!(
+            warn_check
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("AppContainer"))
+        );
+
+        let unavailable = SandboxReport {
+            available: false,
+            complete: false,
+            platform: "linux".to_owned(),
+            mechanism: "none".to_owned(),
+            detail: "prctl(PR_SET_SECCOMP) failed: ENOSYS".to_owned(),
+            missing: Some("seccomp-bpf".to_owned()),
+        };
+        let fail_check = check_worker_sandbox(&unavailable, false);
+        assert!(!fail_check.ok && !fail_check.warning);
+        assert!(fail_check.detail.contains("seccomp-bpf"));
+        assert!(fail_check.hint.is_some());
+    }
+
+    #[test]
+    fn login_path_probe_runs_the_users_shell_with_flags_it_accepts() {
+        let (program, args) = login_path_probe("/usr/bin/tcsh");
+        assert_eq!(
+            program, "/usr/bin/tcsh",
+            "csh users set PATH in ~/.cshrc, which /bin/sh never reads"
+        );
+        assert_eq!(
+            args[0], "-c",
+            "csh and tcsh reject -l unless it is their only flag"
+        );
+        assert_eq!(args.len(), 2);
+        assert_eq!(login_path_probe("/bin/csh").1.len(), 2);
+
+        let (program, args) = login_path_probe("/bin/zsh");
+        assert_eq!(
+            (program, args[0].as_str(), args[1].as_str()),
+            ("/bin/zsh", "-l", "-c")
+        );
+        let (_, args) = login_path_probe("/usr/bin/fish");
+        assert!(args[2].contains("string join"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn query_login_shell_path_waits_for_slow_login_shell_past_two_seconds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_shell = dir.path().join("slow-sh");
+        std::fs::write(
+            &fake_shell,
+            format!(
+                "#!/bin/sh\nsleep 2.3\nprintf '{PATH_MARKER}/fake/slow-login/bin{PATH_MARKER}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let got = query_login_shell_path_with_shell(
+            legion_core::CancellationToken::new(),
+            &fake_shell.to_string_lossy(),
+        )
+        .await;
+        assert_eq!(
+            got.as_deref(),
+            Some("/fake/slow-login/bin"),
+            "login shell taking >2s (e.g. profile init) must not time out and fall back"
         );
     }
 }

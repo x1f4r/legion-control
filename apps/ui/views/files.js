@@ -2,12 +2,22 @@
 // thumbnails, 5 000-entry paging, swipe actions, long-press selection), Search, Favourites, Recent,
 // and Kept-in-sync folder detail.
 
-import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import {
+  html,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import {
   baseFileName,
   changedPresetCutoff,
+  computeVirtualGridWindow,
   createThumbQueue,
+  createVirtualListLayout,
   detectFileCapabilities,
   entryCategory,
   entryIconName,
@@ -19,14 +29,12 @@ import {
   isThumbEligible,
   parentFilePath,
   plainCategoryLabel,
-  selectAllEntries,
   selectionSummary,
   shouldDefaultToGrid,
   sizePresetBounds,
   sortDescription,
   sortEntries,
   splitFileCrumbs,
-  toggleSelection,
 } from '../lib/files.js';
 import {
   readFolderViewMode,
@@ -44,10 +52,12 @@ import {
   PENDING_LOCAL_MACHINE_NAME,
 } from '../lib/local-machine.js';
 import { routeHref } from '../lib/route.js';
+import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { thumbCacheKey } from '../lib/thumb-cache.js';
 import { Notice, OlderMachineNote, ProgressBar, SwipeRow } from './common.js';
 import {
   FolderMoreSheet,
+  ItemSheet,
   NewFolderSheet,
   RenameSheet,
   SearchFiltersSheet,
@@ -57,12 +67,1023 @@ import {
   SyncBinSheet,
   SyncConflictsSheet,
 } from './files-sheets.js';
+import { FileName, FileNameList, FileNameSingle } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
 import { SplitView } from './split-view.js';
 
 const PAGE_SIZE = 200;
+const NEXT_PAGE_SIZE = 500;
 const RENDER_STEP = 120;
 const LONG_PRESS_MS = 450;
+const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
+const VIRTUAL_MIN_ITEMS = 60;
+const VIRTUAL_GRID_MIN_ITEMS = 60;
+const INITIAL_ROW_HEIGHT_FALLBACK_PX = 56;
+
+function findScrollParent(el) {
+  let node = el?.parentElement || null;
+  while (node && node !== document.body && node !== document.documentElement) {
+    const oy = window.getComputedStyle ? window.getComputedStyle(node).overflowY : '';
+    if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return node;
+    node = node.parentElement;
+  }
+  return document.scrollingElement || document.documentElement;
+}
+
+function readViewportMetrics(containerEl) {
+  const scroller = findScrollParent(containerEl);
+  const isDoc =
+    !scroller || scroller === document.documentElement || scroller === document.body;
+  const listRect = containerEl.getBoundingClientRect();
+  const listStyle = window.getComputedStyle ? window.getComputedStyle(containerEl) : null;
+  const listBorderTop = listStyle ? parseFloat(listStyle.borderTopWidth) || 0 : 0;
+  let scrollerTop = 0;
+  let scrollTop = 0;
+  let viewportHeight = typeof window !== 'undefined' ? window.innerHeight || 720 : 720;
+  let padTop = 0;
+  let padBottom = 0;
+
+  if (isDoc) {
+    scrollTop = window.scrollY || scroller?.scrollTop || 0;
+    viewportHeight = window.innerHeight || 720;
+  } else {
+    const sr = scroller.getBoundingClientRect();
+    scrollerTop = sr.top;
+    scrollTop = scroller.scrollTop;
+    viewportHeight = scroller.clientHeight || sr.height || window.innerHeight || 720;
+    const cs = window.getComputedStyle ? window.getComputedStyle(scroller) : null;
+    if (cs) {
+      padTop = parseFloat(cs.paddingTop) || 0;
+      padBottom =
+        (parseFloat(cs.paddingBottom) || 0) + (parseFloat(cs.scrollPaddingBottom) || 0);
+    }
+  }
+
+  const listTop = listRect.top - scrollerTop + scrollTop + listBorderTop;
+  const scrollOffset = scrollTop - listTop;
+
+  let stickyTop = 0;
+  const whereEl = !isDoc
+    ? scroller.querySelector('.where')
+    : document.querySelector('.where');
+  if (whereEl) {
+    const wr = whereEl.getBoundingClientRect();
+    if (wr.height > 0 && wr.top <= scrollerTop + padTop + 8) {
+      stickyTop = wr.height;
+    }
+  }
+
+  return {
+    scroller,
+    isDoc,
+    scrollTop,
+    scrollerTop,
+    listTop,
+    scrollOffset,
+    viewportHeight,
+    padTop,
+    padBottom,
+    stickyTop,
+    listWidth: containerEl.clientWidth || listRect.width || 0,
+  };
+}
+
+/**
+ * Measures the live one-line row height from mounted `.vlist-item` rows (never a hardcoded
+ * constant). Prefers a measured single-line fitted row, then a pending one-line row, and finally
+ * derives the exact single-line height from a multi-line row using live thumb/body/padding/border
+ * geometry so folders where every name wraps still estimate unmeasured rows with live metrics.
+ */
+function measureLiveOneLineHeight(listEl) {
+  if (!listEl) return null;
+  let readyZeroIdxHeight = null;
+  let pendingHeight = null;
+  let borderWidthSample = null;
+  let multiLineSample = null;
+
+  for (const child of listEl.children) {
+    if (!child.classList?.contains('vlist-item')) continue;
+    const rectH = child.getBoundingClientRect().height;
+    if (!(rectH > 1)) continue;
+    const idxAttr = child.dataset?.vlistIndex;
+    const isFirst = idxAttr === '0';
+    if (!isFirst && borderWidthSample === null) {
+      const bw = window.getComputedStyle ? parseFloat(window.getComputedStyle(child).borderTopWidth) : 0;
+      if (Number.isFinite(bw)) borderWidthSample = bw;
+    }
+
+    const slot = child.querySelector('.fn-slot');
+    if (slot) {
+      const ready = slot.getAttribute('data-fn-ready') === '1';
+      if (ready) {
+        const lines = slot.querySelectorAll('.fn-line');
+        if (lines.length === 1) {
+          if (!isFirst) return rectH;
+          if (readyZeroIdxHeight === null) readyZeroIdxHeight = rectH;
+        } else if (lines.length > 1 && !multiLineSample) {
+          multiLineSample = { child, lines, isFirst };
+        }
+      } else if (!isFirst && pendingHeight === null) {
+        pendingHeight = rectH;
+      }
+    } else if (!isFirst && pendingHeight === null) {
+      pendingHeight = rectH;
+    }
+  }
+
+  const divider = borderWidthSample ?? 1;
+  if (readyZeroIdxHeight !== null) return readyZeroIdxHeight + divider;
+  if (pendingHeight !== null) return pendingHeight;
+
+  if (multiLineSample) {
+    const { child, lines, isFirst } = multiLineSample;
+    const rowEl = child.querySelector('.row');
+    const bodyEl = rowEl?.querySelector('.body');
+    const thumbEl = rowEl?.querySelector('.thumb');
+    const lineH = lines[0]?.getBoundingClientRect().height || 0;
+    if (rowEl && bodyEl && lineH > 0) {
+      const cs = window.getComputedStyle(rowEl);
+      const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+      const minH = parseFloat(cs.minHeight) || 0;
+      const thumbH = thumbEl ? thumbEl.getBoundingClientRect().height : 0;
+      const bodyH = bodyEl.getBoundingClientRect().height;
+      const oneLineBodyH = Math.max(0, bodyH - Math.max(0, lines.length - 1) * lineH);
+      const itemBorder = isFirst
+        ? divider
+        : parseFloat(window.getComputedStyle(child).borderTopWidth) || 0;
+      const derived = Math.max(minH, Math.max(thumbH, oneLineBodyH) + padY) + itemBorder;
+      if (derived > 1) return derived;
+    }
+  }
+
+  return null;
+}
+
+function setSpacerHeight(el, heightPx) {
+  if (!el) return;
+  const h = Math.max(0, Math.round(heightPx));
+  el.style.height = `${h}px`;
+  el.dataset.empty = h === 0 ? 'true' : 'false';
+}
+
+function VirtualFileList({
+  items,
+  renderRow,
+  resetKey,
+  onNearEnd = null,
+  returnTarget = null,
+  onReturnHandled = null,
+  lines = 2,
+  link = null,
+  refreshSeq = 0,
+}) {
+  const listRef = useRef(null);
+  const topSpacerRef = useRef(null);
+  const bottomSpacerRef = useRef(null);
+  const layoutRef = useRef(null);
+  if (!layoutRef.current) {
+    layoutRef.current = createVirtualListLayout({
+      estimatedHeight: INITIAL_ROW_HEIGHT_FALLBACK_PX,
+    });
+  }
+  const layout = layoutRef.current;
+
+  const prevResetKeyRef = useRef(resetKey);
+  const lastListWidthRef = useRef(0);
+  const lastScrollerBoxRef = useRef({ w: 0, h: 0, clientH: 0, padBottom: 0 });
+  const observedRowsRef = useRef(new Set());
+  const rowRoRef = useRef(null);
+  const nearEndForCountRef = useRef(-1);
+  const handledReturnTokenRef = useRef(0);
+  const onNearEndRef = useRef(onNearEnd);
+  onNearEndRef.current = onNearEnd;
+  const linkRef = useRef(link);
+  linkRef.current = link;
+
+  const total = items.length;
+  const totalRef = useRef(total);
+  totalRef.current = total;
+  const virtualized = total > VIRTUAL_MIN_ITEMS;
+
+  // Keep the layout index synchronized with `items` during render so offsets and window bounds are
+  // always valid before paint.
+  const resetChanged = prevResetKeyRef.current !== resetKey;
+  if (resetChanged) {
+    prevResetKeyRef.current = resetKey;
+    layout.resetMeasurements();
+    lastListWidthRef.current = 0;
+    nearEndForCountRef.current = -1;
+  }
+
+  const itemKeys = useMemo(() => items.map((e, i) => e?.path || String(i)), [items]);
+  layout.syncItems(itemKeys);
+
+  const [win, setWin] = useState(() =>
+    layout.computeWindow({
+      scrollOffset: 0,
+      viewportHeight: typeof window !== 'undefined' ? window.innerHeight || 720 : 720,
+      overscanPx: 640,
+    }),
+  );
+
+  // Clamp/recompute synchronously if `resetKey` changed or `total` changed before effects run.
+  const effectiveWin = useMemo(() => {
+    if (!virtualized) {
+      return { start: 0, end: total, topPad: 0, bottomPad: 0, totalHeight: 0 };
+    }
+    if (resetChanged || (win.end === 0 && total > 0)) {
+      const vp = typeof window !== 'undefined' ? window.innerHeight || 720 : 720;
+      return layout.computeWindow({
+        scrollOffset: 0,
+        viewportHeight: vp,
+        overscanPx: Math.max(600, Math.round(vp * 0.85)),
+      });
+    }
+    const start = Math.max(0, Math.min(total, win.start));
+    const end = Math.max(start, Math.min(total, win.end));
+    const totalHeight = layout.getTotalHeight();
+    return {
+      start,
+      end,
+      topPad: Math.round(layout.getOffset(start)),
+      bottomPad: Math.round(Math.max(0, totalHeight - layout.getOffset(end))),
+      totalHeight: Math.round(totalHeight),
+    };
+  }, [virtualized, total, resetChanged, win.start, win.end, itemKeys]);
+
+  const winRef = useRef(effectiveWin);
+  winRef.current = effectiveWin;
+
+  const syncWindowFromDom = useCallback(
+    ({ forceImmediate = false } = {}) => {
+      const listEl = listRef.current;
+      const count = totalRef.current;
+      if (!listEl || count <= VIRTUAL_MIN_ITEMS) return;
+      const m = readViewportMetrics(listEl);
+      const overscanPx = Math.max(600, Math.round(m.viewportHeight * 0.85));
+      const minBufferPx = forceImmediate ? 0 : Math.max(280, Math.round(overscanPx * 0.45));
+
+      const next = layout.computeWindow({
+        scrollOffset: m.scrollOffset,
+        viewportHeight: m.viewportHeight,
+        overscanPx,
+        minBufferPx,
+        prevWindow: forceImmediate ? null : winRef.current,
+      });
+
+      if (typeof onNearEndRef.current === 'function' && count > 0 && isForegroundVisible(linkRef.current)) {
+        const preloadMargin = Math.max(400, Math.round(m.viewportHeight * 0.75));
+        const nearBottom =
+          m.scrollOffset + m.viewportHeight + preloadMargin >= layout.getTotalHeight();
+        if (nearBottom && nearEndForCountRef.current !== count) {
+          const triggered = onNearEndRef.current();
+          if (triggered !== false) {
+            nearEndForCountRef.current = count;
+          }
+        }
+      }
+
+      const cur = winRef.current;
+      if (next.start !== cur.start || next.end !== cur.end) {
+        winRef.current = next;
+        setWin(next);
+      } else if (next.topPad !== cur.topPad || next.bottomPad !== cur.bottomPad) {
+        winRef.current = next;
+        setSpacerHeight(topSpacerRef.current, next.topPad);
+        setSpacerHeight(bottomSpacerRef.current, next.bottomPad);
+      }
+    },
+    [layout],
+  );
+
+  const measureMountedAndStabilize = useCallback(
+    (targetElements = null) => {
+      const listEl = listRef.current;
+      if (!listEl || totalRef.current <= VIRTUAL_MIN_ITEMS) return;
+      const m = readViewportMetrics(listEl);
+      const unobstructedTop = m.scrollerTop + m.padTop + m.stickyTop;
+
+      // If list width changed (window resize, orientation change, split-pane resize), previously
+      // measured heights for wrapped names may no longer match. Keep the visible anchor pinned.
+      if (
+        m.listWidth > 1 &&
+        lastListWidthRef.current > 1 &&
+        Math.abs(m.listWidth - lastListWidthRef.current) > 1
+      ) {
+        let anchorKey = null;
+        let anchorVisualTop = 0;
+        for (const child of listEl.children) {
+          if (!child.classList?.contains('vlist-item')) continue;
+          const r = child.getBoundingClientRect();
+          if (r.height > 0 && r.top >= unobstructedTop - 0.5) {
+            anchorKey = child.dataset?.vlistKey || null;
+            anchorVisualTop = r.top - m.scrollerTop;
+            break;
+          }
+        }
+        lastListWidthRef.current = m.listWidth;
+        const liveOneLine = measureLiveOneLineHeight(listEl);
+        layout.resetMeasurements({ estimatedHeight: liveOneLine });
+
+        const allUpdates = [];
+        for (const child of listEl.children) {
+          if (!child.classList?.contains('vlist-item')) continue;
+          const idx = Number(child.dataset?.vlistIndex);
+          const key = child.dataset?.vlistKey;
+          const h = child.getBoundingClientRect().height;
+          if (Number.isInteger(idx) && key !== undefined && h > 1) {
+            allUpdates.push({ index: idx, key, height: h });
+          }
+        }
+        layout.applyMeasurements({
+          updates: allUpdates,
+          estimatedHeight: liveOneLine,
+          scrollOffset: 0,
+        });
+
+        const cur = winRef.current;
+        const totalH = layout.getTotalHeight();
+        setSpacerHeight(topSpacerRef.current, layout.getOffset(cur.start));
+        setSpacerHeight(bottomSpacerRef.current, totalH - layout.getOffset(cur.end));
+
+        if (anchorKey !== null && m.scrollTop > 1) {
+          const anchorIdx = layout.indexOfKey(anchorKey);
+          if (anchorIdx >= 0) {
+            const nextTop = Math.max(0, m.listTop + layout.getOffset(anchorIdx) - anchorVisualTop);
+            if (Math.abs(nextTop - m.scrollTop) >= 0.5) {
+              if (m.isDoc) window.scrollTo(0, nextTop);
+              else m.scroller.scrollTop = nextTop;
+            }
+          }
+        }
+        syncWindowFromDom({ forceImmediate: true });
+        return;
+      }
+
+      if (lastListWidthRef.current === 0 && m.listWidth > 1) {
+        lastListWidthRef.current = m.listWidth;
+      }
+
+      const liveOneLine = measureLiveOneLineHeight(listEl);
+      const updates = [];
+      const source = targetElements || listEl.children;
+      for (const child of source) {
+        if (!child || !child.isConnected || !child.classList?.contains('vlist-item')) continue;
+        const idx = Number(child.dataset?.vlistIndex);
+        const key = child.dataset?.vlistKey;
+        const h = child.getBoundingClientRect().height;
+        if (Number.isInteger(idx) && key !== undefined && h > 1) {
+          updates.push({ index: idx, key, height: h });
+        }
+      }
+
+      // Anchor on the first row visible below any sticky header / top padding when scrolled away
+      // from the top so rows off-screen OR covered by the sticky breadcrumb bar absorb wrap deltas
+      // into scrollTop without shifting visible rows below them.
+      const anchorScrollOffset =
+        m.scrollTop > 1 ? Math.max(0, m.scrollOffset + m.padTop + m.stickyTop) : 0;
+
+      const cur = winRef.current;
+      const res = layout.applyMeasurements({
+        updates,
+        estimatedHeight: liveOneLine,
+        scrollOffset: anchorScrollOffset,
+      });
+      if (!res.changed) return;
+
+      const nextTopPad = Math.round(layout.getOffset(cur.start));
+      const nextBottomPad = Math.round(Math.max(0, res.totalHeight - layout.getOffset(cur.end)));
+      setSpacerHeight(topSpacerRef.current, nextTopPad);
+      setSpacerHeight(bottomSpacerRef.current, nextBottomPad);
+      winRef.current = {
+        ...cur,
+        topPad: nextTopPad,
+        bottomPad: nextBottomPad,
+        totalHeight: Math.round(res.totalHeight),
+      };
+
+      // Only shift scrollTop when the anchor row is mounted in the current window so DOM row
+      // height deltas plus spacer deltas match `res.scrollDelta` identically.
+      const anchorMounted = res.anchorIndex >= cur.start && res.anchorIndex < cur.end;
+      if (anchorMounted && Math.abs(res.scrollDelta) >= 0.5) {
+        if (m.isDoc) {
+          window.scrollBy(0, res.scrollDelta);
+        } else {
+          m.scroller.scrollTop = Math.max(0, m.scroller.scrollTop + res.scrollDelta);
+        }
+      }
+
+      // If rows shrank or total height shifted enough to thin our overscan buffer, extend window
+      // immediately so no blank gap can ever appear.
+      syncWindowFromDom({ forceImmediate: false });
+    },
+    [layout, syncWindowFromDom],
+  );
+
+  // Sync spacers, ResizeObserver row subscriptions, and initial row measurements before paint.
+  useLayoutEffect(() => {
+    const listEl = listRef.current;
+    if (!virtualized || !listEl) return;
+
+    setSpacerHeight(topSpacerRef.current, effectiveWin.topPad);
+    setSpacerHeight(bottomSpacerRef.current, effectiveWin.bottomPad);
+
+    const rowRo = rowRoRef.current;
+    if (rowRo) {
+      const nextObserved = new Set();
+      for (const child of listEl.children) {
+        if (!child.classList?.contains('vlist-item')) continue;
+        nextObserved.add(child);
+        if (!observedRowsRef.current.has(child)) {
+          rowRo.observe(child);
+        }
+      }
+      for (const prev of observedRowsRef.current) {
+        if (!nextObserved.has(prev)) {
+          rowRo.unobserve(prev);
+        }
+      }
+      observedRowsRef.current = nextObserved;
+    }
+
+    measureMountedAndStabilize();
+  }, [virtualized, effectiveWin.start, effectiveWin.end, effectiveWin.topPad, effectiveWin.bottomPad, itemKeys, resetKey, measureMountedAndStabilize]);
+
+  // Attach scroll listener, scroller ResizeObserver (tracks dynamic viewport height AND bottom
+  // padding/inset changes), and ONE shared ResizeObserver for mounted `.vlist-item` rows.
+  useEffect(() => {
+    const listEl = listRef.current;
+    if (!virtualized || !listEl) return undefined;
+
+    const scroller = findScrollParent(listEl);
+    const isDoc =
+      !scroller || scroller === document.documentElement || scroller === document.body;
+    const scrollTarget = isDoc ? window : scroller;
+
+    const onScroll = () => {
+      syncWindowFromDom({ forceImmediate: false });
+    };
+
+    let rowRo = null;
+    if (typeof ResizeObserver === 'function') {
+      rowRo = new ResizeObserver((entries) => {
+        const changedEls = [];
+        for (const entry of entries) {
+          if (entry.target && entry.target.isConnected) {
+            changedEls.push(entry.target);
+          }
+        }
+        if (changedEls.length > 0) {
+          measureMountedAndStabilize(changedEls);
+        }
+      });
+      rowRoRef.current = rowRo;
+      observedRowsRef.current.clear();
+      for (const child of listEl.children) {
+        if (child.classList?.contains('vlist-item')) {
+          rowRo.observe(child);
+          observedRowsRef.current.add(child);
+        }
+      }
+    }
+
+    let scrollerRo = null;
+    if (typeof ResizeObserver === 'function' && scroller) {
+      scrollerRo = new ResizeObserver((entries) => {
+        const m = readViewportMetrics(listEl);
+        const prev = lastScrollerBoxRef.current;
+        let scrollerContentH = prev.h;
+        let scrollerContentW = prev.w;
+        for (const entry of entries) {
+          if (entry.target === scroller && entry.contentRect) {
+            scrollerContentW = entry.contentRect.width;
+            scrollerContentH = entry.contentRect.height;
+          }
+        }
+        const widthChanged =
+          m.listWidth > 1 &&
+          lastListWidthRef.current > 1 &&
+          Math.abs(m.listWidth - lastListWidthRef.current) > 1;
+        if (
+          !widthChanged &&
+          Math.abs(scrollerContentW - prev.w) <= 0.5 &&
+          Math.abs(scrollerContentH - prev.h) <= 0.5 &&
+          Math.abs(m.viewportHeight - prev.clientH) <= 0.5 &&
+          Math.abs(m.padBottom - prev.padBottom) <= 0.5
+        ) {
+          return;
+        }
+        lastScrollerBoxRef.current = {
+          w: scrollerContentW,
+          h: scrollerContentH,
+          clientH: m.viewportHeight,
+          padBottom: m.padBottom,
+        };
+        if (widthChanged) {
+          measureMountedAndStabilize();
+        } else {
+          syncWindowFromDom({ forceImmediate: true });
+        }
+      });
+      scrollerRo.observe(scroller);
+      if (scroller !== listEl) {
+        scrollerRo.observe(listEl);
+      }
+    }
+
+    const onViewportResize = () => {
+      syncWindowFromDom({ forceImmediate: true });
+    };
+
+    scrollTarget.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onViewportResize, { passive: true });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', onViewportResize, { passive: true });
+    }
+
+    const unsubVis = subscribeForegroundVisibility(link, ({ visible }) => {
+      if (visible) {
+        nearEndForCountRef.current = -1;
+        syncWindowFromDom({ forceImmediate: false });
+      }
+    });
+
+    syncWindowFromDom({ forceImmediate: false });
+
+    return () => {
+      unsubVis();
+      scrollTarget.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onViewportResize);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener('resize', onViewportResize);
+      }
+      if (scrollerRo) scrollerRo.disconnect();
+      if (rowRo) {
+        rowRo.disconnect();
+        rowRoRef.current = null;
+        observedRowsRef.current.clear();
+      }
+    };
+  }, [virtualized, resetKey, link, syncWindowFromDom, measureMountedAndStabilize]);
+
+  // Re-sync window whenever new pages append to `items` or a quiet refresh completes.
+  useEffect(() => {
+    if (!virtualized) return;
+    nearEndForCountRef.current = -1;
+    syncWindowFromDom({ forceImmediate: false });
+  }, [virtualized, total, refreshSeq, syncWindowFromDom]);
+
+  // "Scroll to the item I came back from" (viewer sibling swipe close or Back from subfolder).
+  useEffect(() => {
+    if (!returnTarget || !returnTarget.path || returnTarget.token <= handledReturnTokenRef.current) {
+      return undefined;
+    }
+    const listEl = listRef.current;
+    if (!listEl) return undefined;
+    const targetIdx = layout.indexOfKey(returnTarget.path);
+    if (targetIdx < 0) return undefined;
+
+    handledReturnTokenRef.current = returnTarget.token;
+    if (typeof onReturnHandled === 'function') {
+      onReturnHandled(returnTarget.token);
+    }
+
+    if (!virtualized) {
+      const child = listEl.children[targetIdx];
+      const anchor = child?.querySelector?.('a.row') || child;
+      if (anchor && typeof anchor.scrollIntoView === 'function') {
+        const m = readViewportMetrics(listEl);
+        const r = anchor.getBoundingClientRect();
+        const topEdge = m.scrollerTop + m.padTop + m.stickyTop;
+        const bottomEdge = m.scrollerTop + m.viewportHeight - m.padBottom;
+        if (!returnTarget.onlyIfOffscreen || r.top < topEdge - 1 || r.bottom > bottomEdge + 1) {
+          anchor.scrollIntoView({ block: 'center', behavior: 'auto' });
+        }
+        if (
+          !document.querySelector('.viewer, .scrim') &&
+          typeof anchor.focus === 'function' &&
+          (!document.activeElement || document.activeElement === document.body)
+        ) {
+          try {
+            anchor.focus({ preventScroll: true });
+          } catch {
+            // Ignore focus failures.
+          }
+        }
+      }
+      return undefined;
+    }
+
+    const m = readViewportMetrics(listEl);
+    const targetScrollTop = layout.computeScrollTargetForIndex(targetIdx, {
+      listTop: m.listTop,
+      viewportHeight: m.viewportHeight,
+      topInset: m.padTop + m.stickyTop,
+      bottomInset: m.padBottom,
+      currentScrollTop: m.scrollTop,
+      onlyIfOffscreen: Boolean(returnTarget.onlyIfOffscreen),
+      align: 'center',
+    });
+
+    if (targetScrollTop !== null) {
+      const cur = winRef.current;
+      setSpacerHeight(topSpacerRef.current, layout.getOffset(cur.start));
+      setSpacerHeight(bottomSpacerRef.current, layout.getTotalHeight() - layout.getOffset(cur.end));
+      if (m.isDoc) window.scrollTo(0, targetScrollTop);
+      else m.scroller.scrollTop = targetScrollTop;
+      syncWindowFromDom({ forceImmediate: true });
+    }
+
+    // Refine scroll once the target row has mounted and its name has laid out, and restore focus.
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        const el = listRef.current;
+        if (!el) return;
+        const rowWrap = el.querySelector(`.vlist-item[data-vlist-index="${targetIdx}"]`);
+        if (!rowWrap) return;
+        const m2 = readViewportMetrics(el);
+        const r = rowWrap.getBoundingClientRect();
+        const topEdge = m2.scrollerTop + m2.padTop + m2.stickyTop;
+        const bottomEdge = m2.scrollerTop + m2.viewportHeight - m2.padBottom;
+        if (r.top < topEdge - 1 || r.bottom > bottomEdge + 1) {
+          const usable = Math.max(1, bottomEdge - topEdge);
+          const desiredTop = topEdge + Math.max(0, (usable - r.height) / 2);
+          const adjust = r.top - desiredTop;
+          if (Math.abs(adjust) >= 1) {
+            if (m2.isDoc) window.scrollBy(0, adjust);
+            else m2.scroller.scrollTop = Math.max(0, m2.scroller.scrollTop + adjust);
+            syncWindowFromDom({ forceImmediate: true });
+          }
+        }
+        const focusEl = rowWrap.querySelector('a.row');
+        if (
+          focusEl &&
+          !document.querySelector('.viewer, .scrim') &&
+          (!document.activeElement ||
+            document.activeElement === document.body ||
+            el.contains(document.activeElement))
+        ) {
+          try {
+            focusEl.focus({ preventScroll: true });
+          } catch {
+            // Ignore focus failures.
+          }
+        }
+      });
+    });
+
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [returnTarget, virtualized, layout, syncWindowFromDom, total]);
+
+  if (!virtualized) {
+    return html`
+      <${FileNameList} className="list" lines=${lines} containerRef=${listRef}>
+        ${items.map((entry, idx) => renderRow(entry, idx, items))}
+      <//>
+    `;
+  }
+
+  const mounted = [];
+  for (let i = effectiveWin.start; i < effectiveWin.end; i += 1) {
+    const entry = items[i];
+    const key = itemKeys[i];
+    mounted.push(html`
+      <div key=${key} class="vlist-item" data-vlist-index=${i} data-vlist-key=${key}>
+        ${renderRow(entry, i, items)}
+      </div>
+    `);
+  }
+
+  return html`
+    <${FileNameList} className="list vlist" lines=${lines} containerRef=${listRef}>
+      <div
+        key="__vlist_top"
+        ref=${topSpacerRef}
+        class="vlist-spacer"
+        data-empty=${effectiveWin.topPad === 0 ? 'true' : 'false'}
+        aria-hidden="true"
+      />
+      ${mounted}
+      <div
+        key="__vlist_bottom"
+        ref=${bottomSpacerRef}
+        class="vlist-spacer"
+        data-empty=${effectiveWin.bottomPad === 0 ? 'true' : 'false'}
+        aria-hidden="true"
+      />
+    <//>
+  `;
+}
+
+function measureGridGeometry(gridEl) {
+  if (!gridEl || !window.getComputedStyle) return null;
+  const cs = window.getComputedStyle(gridEl);
+  const tracks = (cs.gridTemplateColumns || '').trim().split(/\s+/).filter(Boolean);
+  const columns = Math.max(1, tracks.length || 3);
+  const rowGap = parseFloat(cs.rowGap) || 0;
+  const colGap = parseFloat(cs.columnGap) || rowGap;
+  const firstCell = gridEl.querySelector('.cell');
+  let rowHeight = firstCell ? firstCell.getBoundingClientRect().height : 0;
+  if (!(rowHeight > 1)) {
+    const gridW = gridEl.clientWidth || gridEl.getBoundingClientRect().width || 0;
+    if (gridW > 1) {
+      rowHeight = Math.max(24, (gridW - Math.max(0, columns - 1) * colGap) / columns);
+    }
+  }
+  return rowHeight > 1 ? { columns, rowHeight, rowGap } : null;
+}
+
+function VirtualFileGrid({
+  items,
+  renderCell,
+  resetKey,
+  onNearEnd = null,
+  returnTarget = null,
+  onReturnHandled = null,
+  lines = 3,
+  link = null,
+  refreshSeq = 0,
+}) {
+  const gridRef = useRef(null);
+  const topSpacerRef = useRef(null);
+  const bottomSpacerRef = useRef(null);
+  const geomRef = useRef({ columns: 3, rowHeight: 124, rowGap: 3 });
+  const nearEndForCountRef = useRef(-1);
+  const handledReturnTokenRef = useRef(0);
+  const onNearEndRef = useRef(onNearEnd);
+  onNearEndRef.current = onNearEnd;
+  const linkRef = useRef(link);
+  linkRef.current = link;
+
+  const total = items.length;
+  const totalRef = useRef(total);
+  totalRef.current = total;
+  const lastGridWidthRef = useRef(0);
+  const virtualized = total > VIRTUAL_GRID_MIN_ITEMS;
+
+  const [win, setWin] = useState(() =>
+    computeVirtualGridWindow({
+      total,
+      columns: 3,
+      rowHeight: 124,
+      rowGap: 3,
+      scrollOffset: 0,
+      viewportHeight: typeof window !== 'undefined' ? window.innerHeight || 720 : 720,
+      overscanRows: 4,
+    }),
+  );
+
+  const winRef = useRef(win);
+  winRef.current = win;
+
+  const computeFromDom = useCallback(() => {
+    const gridEl = gridRef.current;
+    const count = totalRef.current;
+    if (!gridEl || count <= VIRTUAL_GRID_MIN_ITEMS) return;
+    const geom = measureGridGeometry(gridEl) || geomRef.current;
+    geomRef.current = geom;
+    const m = readViewportMetrics(gridEl);
+    const next = computeVirtualGridWindow({
+      total: count,
+      columns: geom.columns,
+      rowHeight: geom.rowHeight,
+      rowGap: geom.rowGap,
+      scrollOffset: m.scrollOffset,
+      viewportHeight: m.viewportHeight,
+      overscanRows: 4,
+    });
+
+    if (typeof onNearEndRef.current === 'function' && count > 0 && isForegroundVisible(linkRef.current)) {
+      const preloadMargin = Math.max(400, Math.round(m.viewportHeight * 0.75));
+      if (m.scrollOffset + m.viewportHeight + preloadMargin >= next.totalHeight) {
+        if (nearEndForCountRef.current !== count) {
+          const triggered = onNearEndRef.current();
+          if (triggered !== false) {
+            nearEndForCountRef.current = count;
+          }
+        }
+      }
+    }
+
+    const cur = winRef.current;
+    if (
+      next.startIndex !== cur.startIndex ||
+      next.endIndex !== cur.endIndex ||
+      next.topPad !== cur.topPad ||
+      next.bottomPad !== cur.bottomPad
+    ) {
+      winRef.current = next;
+      setWin(next);
+    }
+  }, []);
+
+  useEffect(() => {
+    nearEndForCountRef.current = -1;
+  }, [resetKey]);
+
+  const startIndex = virtualized ? Math.min(win.startIndex, total) : 0;
+  const endIndex = virtualized ? Math.max(startIndex, Math.min(win.endIndex, total)) : total;
+
+  useLayoutEffect(() => {
+    if (!virtualized) return;
+    setSpacerHeight(topSpacerRef.current, win.topPad);
+    setSpacerHeight(bottomSpacerRef.current, win.bottomPad);
+  }, [virtualized, win.topPad, win.bottomPad, startIndex, endIndex]);
+
+  useEffect(() => {
+    const gridEl = gridRef.current;
+    if (!virtualized || !gridEl) return undefined;
+    const scroller = findScrollParent(gridEl);
+    const isDoc =
+      !scroller || scroller === document.documentElement || scroller === document.body;
+    const scrollTarget = isDoc ? window : scroller;
+
+    const onUpdate = () => computeFromDom();
+    scrollTarget.addEventListener('scroll', onUpdate, { passive: true });
+    window.addEventListener('resize', onUpdate, { passive: true });
+    let ro = null;
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver((entries) => {
+        let relevant = false;
+        for (const entry of entries) {
+          if (entry.target === scroller) {
+            relevant = true;
+          } else if (entry.target === gridEl) {
+            const w = entry.contentRect?.width ?? gridEl.clientWidth;
+            if (Math.abs(w - lastGridWidthRef.current) > 0.5) {
+              lastGridWidthRef.current = w;
+              relevant = true;
+            }
+          }
+        }
+        if (relevant) onUpdate();
+      });
+      if (scroller) ro.observe(scroller);
+      if (scroller !== gridEl) ro.observe(gridEl);
+    }
+    const unsubVis = subscribeForegroundVisibility(link, ({ visible }) => {
+      if (visible) {
+        nearEndForCountRef.current = -1;
+        computeFromDom();
+      }
+    });
+    computeFromDom();
+    return () => {
+      unsubVis();
+      scrollTarget.removeEventListener('scroll', onUpdate);
+      window.removeEventListener('resize', onUpdate);
+      if (ro) ro.disconnect();
+    };
+  }, [virtualized, resetKey, link, computeFromDom]);
+
+  useEffect(() => {
+    if (!virtualized) return;
+    nearEndForCountRef.current = -1;
+    computeFromDom();
+  }, [virtualized, total, refreshSeq, computeFromDom]);
+
+  useEffect(() => {
+    if (!returnTarget || !returnTarget.path || returnTarget.token <= handledReturnTokenRef.current) {
+      return;
+    }
+    const gridEl = gridRef.current;
+    if (!gridEl) return;
+    const idx = items.findIndex((e) => e?.path === returnTarget.path);
+    if (idx < 0) return;
+    handledReturnTokenRef.current = returnTarget.token;
+    if (typeof onReturnHandled === 'function') {
+      onReturnHandled(returnTarget.token);
+    }
+    if (!virtualized) {
+      const cell = gridEl.children[idx];
+      if (cell && typeof cell.scrollIntoView === 'function' && !returnTarget.onlyIfOffscreen) {
+        cell.scrollIntoView({ block: 'center', behavior: 'auto' });
+      }
+      return;
+    }
+    const geom = measureGridGeometry(gridEl) || geomRef.current;
+    const m = readViewportMetrics(gridEl);
+    const row = Math.floor(idx / geom.columns);
+    const pitch = geom.rowHeight + geom.rowGap;
+    const itemTop = m.listTop + row * pitch;
+    const itemBottom = itemTop + geom.rowHeight;
+    const topEdge = m.scrollTop + m.padTop + m.stickyTop;
+    const bottomEdge = m.scrollTop + Math.max(1, m.viewportHeight - m.padBottom);
+    if (returnTarget.onlyIfOffscreen && itemTop >= topEdge - 1 && itemBottom <= bottomEdge + 1) {
+      return;
+    }
+    const usable = Math.max(1, m.viewportHeight - m.padTop - m.stickyTop - m.padBottom);
+    const targetTop = Math.max(0, Math.round(itemTop - m.padTop - m.stickyTop - Math.max(0, (usable - geom.rowHeight) / 2)));
+    if (m.isDoc) window.scrollTo(0, targetTop);
+    else m.scroller.scrollTop = targetTop;
+    computeFromDom();
+  }, [returnTarget, items, virtualized, computeFromDom]);
+
+  if (!virtualized) {
+    return html`
+      <${FileNameList} className="grid" lines=${lines} containerRef=${gridRef}>
+        ${items.map((entry, idx) => renderCell(entry, idx, items))}
+      <//>
+    `;
+  }
+
+  const cells = [];
+  for (let i = startIndex; i < endIndex; i += 1) {
+    cells.push(renderCell(items[i], i, items));
+  }
+
+  return html`
+    <${FileNameList} className="grid vgrid" lines=${lines} containerRef=${gridRef}>
+      <div
+        key="__vgrid_top"
+        ref=${topSpacerRef}
+        class="vgrid-spacer"
+        data-empty=${win.topPad === 0 ? 'true' : 'false'}
+        aria-hidden="true"
+      />
+      ${cells}
+      <div
+        key="__vgrid_bottom"
+        ref=${bottomSpacerRef}
+        class="vgrid-spacer"
+        data-empty=${win.bottomPad === 0 ? 'true' : 'false'}
+        aria-hidden="true"
+      />
+    <//>
+  `;
+}
+
+function useItemLongPress(onTrigger, { disabled = false } = {}) {
+  const timerRef = useRef(null);
+  const firedRef = useRef(false);
+  const originRef = useRef(null);
+
+  const cancel = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    originRef.current = null;
+  }, []);
+
+  useEffect(() => cancel, [cancel]);
+
+  const start = useCallback(
+    (e, payload) => {
+      if (disabled || typeof onTrigger !== 'function') return;
+      if (e && typeof e.button === 'number' && e.button !== 0) return;
+      firedRef.current = false;
+      originRef.current = e ? { x: e.clientX, y: e.clientY } : null;
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        firedRef.current = true;
+        timerRef.current = null;
+        originRef.current = null;
+        onTrigger(payload);
+      }, LONG_PRESS_MS);
+    },
+    [disabled, onTrigger],
+  );
+
+  const move = useCallback(
+    (e) => {
+      if (!timerRef.current || !originRef.current || !e) return;
+      const dx = e.clientX - originRef.current.x;
+      const dy = e.clientY - originRef.current.y;
+      if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_TOLERANCE_PX) {
+        cancel();
+      }
+    },
+    [cancel],
+  );
+
+  const consumeFired = useCallback(() => {
+    if (firedRef.current) {
+      firedRef.current = false;
+      return true;
+    }
+    return false;
+  }, []);
+
+  const contextMenu = useCallback(
+    (e, payload) => {
+      if (disabled || typeof onTrigger !== 'function') return;
+      e.preventDefault();
+      cancel();
+      if (firedRef.current) {
+        return;
+      }
+      onTrigger(payload);
+    },
+    [disabled, onTrigger, cancel],
+  );
+
+  return { start, move, cancel, consumeFired, contextMenu };
+}
 
 const KIND_FILTER_LABELS = {
   image: 'Pictures',
@@ -206,6 +1227,23 @@ function joinMemberNames(members) {
 
 // ── Batched lazy thumbnail loader hooks ──────────────────────────────────────────────────────
 
+function isElementNearViewport(el, marginPx = 200) {
+  if (!el || !el.isConnected) return false;
+  const rect = el.getBoundingClientRect();
+  if (!(rect.width > 0 || rect.height > 0)) return false;
+  const scroller = findScrollParent(el);
+  const isDoc =
+    !scroller || scroller === document.documentElement || scroller === document.body;
+  let top = 0;
+  let bottom = typeof window !== 'undefined' ? window.innerHeight || 720 : 720;
+  if (!isDoc) {
+    const sr = scroller.getBoundingClientRect();
+    top = Math.max(top, sr.top);
+    bottom = Math.min(bottom, sr.bottom);
+  }
+  return rect.bottom >= top - marginPx && rect.top <= bottom + marginPx;
+}
+
 function useBatchedThumbs({
   machine,
   entries,
@@ -214,43 +1252,34 @@ function useBatchedThumbs({
   enabled,
   allowAudio = false,
   thumbCache,
+  containerRef = null,
+  scrollKey = null,
 }) {
   const [, setTick] = useState(0);
   const queueRef = useRef(null);
   const observerRef = useRef(null);
-  const observedElsRef = useRef(new Set());
-  const entryMapRef = useRef(new Map());
+  const mountedElsRef = useRef(new Map()); // Element -> path
+  const mountedPathCountsRef = useRef(new Map()); // path -> mounted element count
+  const intersectingElsRef = useRef(new Set());
+  const allowAudioRef = useRef(allowAudio);
+  allowAudioRef.current = allowAudio;
 
-  useEffect(() => {
+  const entryMap = useMemo(() => {
     const map = new Map();
     for (const e of entries || []) {
-      if (e?.path) map.set(e.path, e);
+      if (e?.path && isThumbEligible(e, { allowAudio: true })) map.set(e.path, e);
     }
-    entryMapRef.current = map;
+    return map;
   }, [entries]);
+  const entryMapRef = useRef(entryMap);
+  entryMapRef.current = entryMap;
 
-  useEffect(() => () => {
-    observedElsRef.current.clear();
-  }, []);
-
-  useEffect(() => {
-    if (!enabled || !machine) {
-      queueRef.current = null;
-      return undefined;
+  const hasIntersectingPath = useCallback((filePath) => {
+    for (const el of intersectingElsRef.current) {
+      if (el.isConnected && mountedElsRef.current.get(el) === filePath) return true;
     }
-    const q = createThumbQueue({
-      machine,
-      link,
-      capsStore,
-      thumbCache,
-      onUpdate: () => setTick((n) => n + 1),
-    });
-    queueRef.current = q;
-    return () => {
-      q.dispose();
-      if (queueRef.current === q) queueRef.current = null;
-    };
-  }, [enabled, machine, link, capsStore, thumbCache]);
+    return false;
+  }, []);
 
   const requestPath = useCallback(
     (entry) => {
@@ -263,58 +1292,187 @@ function useBatchedThumbs({
     },
     [enabled, machine, allowAudio],
   );
+  const requestPathRef = useRef(requestPath);
+  requestPathRef.current = requestPath;
 
-  // Immediately enqueue the first visible batch so initial paint fills thumbnails promptly.
+  useEffect(() => () => {
+    mountedElsRef.current.clear();
+    mountedPathCountsRef.current.clear();
+    intersectingElsRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    if (!enabled || !machine) {
+      queueRef.current = null;
+      return undefined;
+    }
+    const q = createThumbQueue({
+      machine,
+      link,
+      capsStore,
+      thumbCache,
+      isVisible: () => isForegroundVisible(link),
+      shouldKeep: (p) => mountedPathCountsRef.current.has(p),
+      onUpdate: () => setTick((n) => n + 1),
+    });
+    queueRef.current = q;
+    const unsubVis = subscribeForegroundVisibility(link, ({ visible }) => {
+      if (!visible) {
+        q.onVisibilityChange();
+        return;
+      }
+      // On foreground return, keep only thumbnails for mounted rows currently in view (dropping
+      // anything that scrolled out while hidden) and enqueue mounted in-view rows whose
+      // IntersectionObserver delivery was deferred while hidden.
+      const inViewPaths = new Set();
+      const staleEls = [];
+      for (const [el, p] of mountedElsRef.current.entries()) {
+        if (!el.isConnected) {
+          staleEls.push([el, p]);
+          continue;
+        }
+        if (isElementNearViewport(el, 200)) {
+          inViewPaths.add(p);
+          intersectingElsRef.current.add(el);
+          const entry = entryMapRef.current.get(p);
+          if (entry && isThumbEligible(entry, { allowAudio: allowAudioRef.current })) {
+            requestPathRef.current(entry);
+          }
+        } else {
+          intersectingElsRef.current.delete(el);
+        }
+      }
+      for (const [el, p] of staleEls) {
+        observerRef.current?.unobserve(el);
+        intersectingElsRef.current.delete(el);
+        mountedElsRef.current.delete(el);
+        const nextCount = (mountedPathCountsRef.current.get(p) || 1) - 1;
+        if (nextCount <= 0) mountedPathCountsRef.current.delete(p);
+        else mountedPathCountsRef.current.set(p, nextCount);
+      }
+      if (typeof IntersectionObserver !== 'undefined') {
+        q.prune(inViewPaths);
+      }
+      q.onVisibilityChange();
+    });
+    return () => {
+      unsubVis();
+      q.dispose();
+      if (queueRef.current === q) queueRef.current = null;
+    };
+  }, [enabled, machine, link, capsStore, thumbCache]);
+
+  // Re-evaluate currently intersecting rows when `entries` or `allowAudio` changes (e.g. a quiet
+  // refresh updated mtime or audio-thumb capabilities arrived). Never eagerly enqueue off-screen
+  // rows at the top of a scrolled virtual list.
   useEffect(() => {
     if (!enabled || !machine || !Array.isArray(entries)) return;
-    let count = 0;
-    for (const e of entries) {
-      if (count >= 24) break;
-      if (isThumbEligible(e, { allowAudio })) {
-        requestPath(e);
-        count += 1;
+    if (typeof IntersectionObserver === 'undefined') {
+      let count = 0;
+      const scanLimit = Math.min(entries.length, 60);
+      for (let i = 0; i < scanLimit; i += 1) {
+        const e = entries[i];
+        if (count >= 24) break;
+        if (isThumbEligible(e, { allowAudio })) {
+          requestPath(e);
+          count += 1;
+        }
+      }
+      return;
+    }
+    for (const el of intersectingElsRef.current) {
+      if (!el.isConnected) continue;
+      const p = mountedElsRef.current.get(el);
+      const entry = p ? entryMapRef.current.get(p) : null;
+      if (entry && isThumbEligible(entry, { allowAudio })) {
+        requestPath(entry);
       }
     }
   }, [enabled, machine, entries, allowAudio, link, capsStore, thumbCache, requestPath]);
 
   useEffect(() => {
     if (!enabled || typeof IntersectionObserver === 'undefined') return undefined;
+    const anchorEl =
+      containerRef?.current || mountedElsRef.current.keys().next().value || null;
+    const scroller = anchorEl ? findScrollParent(anchorEl) : null;
+    const root =
+      scroller && scroller !== document.documentElement && scroller !== document.body
+        ? scroller
+        : null;
     const obs = new IntersectionObserver(
       (items) => {
         for (const item of items) {
-          if (!item.isIntersecting) continue;
-          const p = item.target?.dataset?.thumbPath;
-          if (!p) continue;
-          const entry = entryMapRef.current.get(p);
-          if (entry && isThumbEligible(entry, { allowAudio })) {
-            requestPath(entry);
-            obs.unobserve(item.target);
-            observedElsRef.current.delete(item.target);
-          } else if (!entry || entryCategory(entry) !== 'audio') {
-            obs.unobserve(item.target);
-            observedElsRef.current.delete(item.target);
+          const el = item.target;
+          const p = mountedElsRef.current.get(el);
+          if (!p || !el.isConnected) {
+            obs.unobserve(el);
+            intersectingElsRef.current.delete(el);
+            continue;
+          }
+          if (item.isIntersecting) {
+            intersectingElsRef.current.add(el);
+            const entry = entryMapRef.current.get(p);
+            if (entry && isThumbEligible(entry, { allowAudio })) {
+              requestPath(entry);
+            }
+          } else {
+            intersectingElsRef.current.delete(el);
+            if (!hasIntersectingPath(p)) {
+              queueRef.current?.dequeue(p);
+            }
           }
         }
       },
-      { rootMargin: '200px 0px' },
+      { root, rootMargin: '200px 0px' },
     );
     observerRef.current = obs;
-    for (const el of observedElsRef.current) {
-      if (el.isConnected) obs.observe(el);
-      else observedElsRef.current.delete(el);
+    for (const [el, p] of Array.from(mountedElsRef.current.entries())) {
+      if (el.isConnected) {
+        obs.observe(el);
+      } else {
+        intersectingElsRef.current.delete(el);
+        mountedElsRef.current.delete(el);
+        const nextCount = (mountedPathCountsRef.current.get(p) || 1) - 1;
+        if (nextCount <= 0) {
+          mountedPathCountsRef.current.delete(p);
+          queueRef.current?.dequeue(p);
+        } else {
+          mountedPathCountsRef.current.set(p, nextCount);
+        }
+      }
     }
     return () => {
       obs.disconnect();
       observerRef.current = null;
+      intersectingElsRef.current.clear();
     };
-  }, [enabled, requestPath]);
+  }, [enabled, allowAudio, requestPath, hasIntersectingPath, containerRef, scrollKey]);
 
-  const observeEl = useCallback((el) => {
-    if (!el) return;
-    observedElsRef.current.add(el);
+  const registerThumb = useCallback((el, filePath) => {
+    if (!el || !filePath) return undefined;
+    mountedElsRef.current.set(el, filePath);
+    mountedPathCountsRef.current.set(filePath, (mountedPathCountsRef.current.get(filePath) || 0) + 1);
     if (observerRef.current) {
       observerRef.current.observe(el);
+    } else if (typeof IntersectionObserver === 'undefined') {
+      const entry = entryMapRef.current.get(filePath);
+      if (entry) requestPathRef.current(entry);
     }
+    return () => {
+      observerRef.current?.unobserve(el);
+      intersectingElsRef.current.delete(el);
+      const prevPath = mountedElsRef.current.get(el);
+      mountedElsRef.current.delete(el);
+      if (prevPath) {
+        const nextCount = (mountedPathCountsRef.current.get(prevPath) || 1) - 1;
+        if (nextCount <= 0) {
+          mountedPathCountsRef.current.delete(prevPath);
+          queueRef.current?.dequeue(prevPath);
+        } else {
+          mountedPathCountsRef.current.set(prevPath, nextCount);
+        }
+      }
+    };
   }, []);
 
   const getUrl = useCallback(
@@ -326,7 +1484,7 @@ function useBatchedThumbs({
     [enabled, machine, thumbCache],
   );
 
-  return { getUrl, observeEl };
+  return { getUrl, registerThumb };
 }
 
 function useMultiMachineThumbs({ itemsByMachine, enabled, link, capsStore = null, thumbCache }) {
@@ -341,7 +1499,11 @@ function useMultiMachineThumbs({ itemsByMachine, enabled, link, capsStore = null
 
   useEffect(() => {
     const queues = queuesRef.current;
+    const unsubVis = subscribeForegroundVisibility(link, () => {
+      for (const q of queues.values()) q.onVisibilityChange();
+    });
     return () => {
+      unsubVis();
       for (const q of queues.values()) q.dispose();
       queues.clear();
     };
@@ -370,6 +1532,7 @@ function useMultiMachineThumbs({ itemsByMachine, enabled, link, capsStore = null
           link,
           capsStore,
           thumbCache,
+          isVisible: () => isForegroundVisible(link),
           onUpdate: () => setTick((n) => n + 1),
         });
         queues.set(mName, q);
@@ -392,7 +1555,15 @@ function useMultiMachineThumbs({ itemsByMachine, enabled, link, capsStore = null
 
 // ── Thumbnail box (fixed size, zero layout shift) ────────────────────────────────────────────
 
-function EntryThumb({ entry, thumbUrl, observeEl }) {
+function EntryThumb({ entry, thumbUrl, registerThumb = null }) {
+  const thumbRef = useRef(null);
+  const canThumb = entry.kind !== 'dir' && isThumbEligible(entry, { allowAudio: true });
+
+  useLayoutEffect(() => {
+    if (!canThumb || !thumbRef.current || typeof registerThumb !== 'function') return undefined;
+    return registerThumb(thumbRef.current, entry.path);
+  }, [canThumb, entry.path, registerThumb]);
+
   if (entry.kind === 'dir') {
     return html`
       <span class="thumb folder" aria-hidden="true">
@@ -401,11 +1572,93 @@ function EntryThumb({ entry, thumbUrl, observeEl }) {
     `;
   }
   return html`
-    <span class="thumb" ref=${observeEl} data-thumb-path=${entry.path} aria-hidden="true">
+    <span
+      class="thumb"
+      ref=${canThumb ? thumbRef : null}
+      data-thumb-path=${canThumb ? entry.path : undefined}
+      aria-hidden="true"
+    >
       ${thumbUrl
         ? html`<img src=${thumbUrl} alt="" loading="lazy" decoding="async" />`
         : html`<${Icon} name=${entryIconName(entry)} />`}
     </span>
+  `;
+}
+
+function FolderGridCell({
+  entry,
+  beforeName,
+  afterName,
+  href,
+  cls,
+  thumbUrl,
+  selecting,
+  starred,
+  registerThumb = null,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+  onPointerCancel,
+  onContextMenu,
+  onClick,
+}) {
+  const cellRef = useRef(null);
+  const isDir = entry.kind === 'dir';
+  const canThumb = !isDir && isThumbEligible(entry, { allowAudio: true });
+
+  useLayoutEffect(() => {
+    if (!canThumb || !cellRef.current || typeof registerThumb !== 'function') return undefined;
+    return registerThumb(cellRef.current, entry.path);
+  }, [canThumb, entry.path, registerThumb]);
+
+  return html`
+    <a
+      ref=${canThumb ? cellRef : null}
+      class=${cls}
+      href=${href}
+      aria-label=${entry.name}
+      title=${entry.name}
+      data-thumb-path=${canThumb ? entry.path : undefined}
+      onPointerDown=${onPointerDown}
+      onPointerMove=${onPointerMove}
+      onPointerUp=${onPointerUp}
+      onPointerCancel=${onPointerCancel}
+      onContextMenu=${onContextMenu}
+      onClick=${onClick}
+    >
+      ${isDir
+        ? html`
+            <${Icon} name="files" />
+            <${FileName}
+              className="cell-name"
+              name=${entry.name}
+              before=${beforeName}
+              after=${afterName}
+              lines=${3}
+              titleOnHover=${false}
+            />
+          `
+        : thumbUrl
+          ? html`<img src=${thumbUrl} alt=${entry.name} loading="lazy" decoding="async" />`
+          : html`
+              <span class="cell-icon">
+                <${Icon} name=${entryIconName(entry)} />
+                <${FileName}
+                  className="cell-name"
+                  name=${entry.name}
+                  before=${beforeName}
+                  after=${afterName}
+                  lines=${3}
+                  titleOnHover=${false}
+                />
+              </span>
+            `}
+      ${entry.duration_s != null
+        ? html`<span class="len">${formatElapsed(entry.duration_s)}</span>`
+        : null}
+      ${starred && !selecting ? html`<span class="cell-star" aria-label="Favourite">★</span>` : null}
+      ${selecting ? html`<span class="cell-check" aria-hidden="true"></span>` : null}
+    </a>
   `;
 }
 
@@ -429,9 +1682,24 @@ export function FilesHome({
   activeSyncId,
   onNavigate,
   onOpenFile,
+  onOpenItemSheet = null,
   onStartSearch,
 }) {
   const pinned = useMemo(() => (favourites || []).filter((f) => f.pinned), [favourites]);
+  const pinnedLongPress = useItemLongPress(
+    useCallback(
+      (item) => {
+        if (!onOpenItemSheet || !item) return;
+        onOpenItemSheet(item.machine, {
+          name: item.label || baseFileName(item.path),
+          path: item.path,
+          kind: item.kind || 'file',
+          category: item.category,
+        });
+      },
+      [onOpenItemSheet],
+    ),
+  );
   const hasPinned = Boolean(caps?.hasFav && pinned.length > 0);
   const hasSync = Boolean(caps?.hasSync && syncFolders.length > 0);
   const firstSection = hasPinned ? 'pinned' : hasSync ? 'sync' : 'machines';
@@ -486,8 +1754,12 @@ export function FilesHome({
       ${hasPinned
         ? html`
             ${!(hideFirstLabel && firstSection === 'pinned') ? html`<p class="label">Pinned</p>` : null}
-            <div class="tiles">
-              ${pinned.map((item) => {
+            <${FileNameList} className="tiles" lines=${2}>
+              ${pinned.map((item, idx) => {
+                const label = item.label || baseFileName(item.path);
+                const prevLabel = idx > 0 ? pinned[idx - 1].label || baseFileName(pinned[idx - 1].path) : null;
+                const nextLabel =
+                  idx + 1 < pinned.length ? pinned[idx + 1].label || baseFileName(pinned[idx + 1].path) : null;
                 const href =
                   item.kind === 'dir'
                     ? routeHref({ section: 'files', view: 'folder', machine: item.machine, path: item.path })
@@ -500,13 +1772,21 @@ export function FilesHome({
                     key=${item.id}
                     class="tile"
                     href=${href}
+                    aria-label=${label}
+                    title=${label}
+                    onPointerDown=${(e) => pinnedLongPress.start(e, item)}
+                    onPointerMove=${pinnedLongPress.move}
+                    onPointerUp=${pinnedLongPress.cancel}
+                    onPointerCancel=${pinnedLongPress.cancel}
+                    onContextMenu=${(e) => pinnedLongPress.contextMenu(e, item)}
                     onClick=${(e) => {
                       e.preventDefault();
+                      if (pinnedLongPress.consumeFired()) return;
                       if (item.kind === 'dir') {
                         onNavigate(href);
                       } else {
                         onOpenFile(item.machine, {
-                          name: item.label || baseFileName(item.path),
+                          name: label,
                           path: item.path,
                           kind: 'file',
                           category: item.category,
@@ -519,27 +1799,38 @@ export function FilesHome({
                         ? html`<img src=${thumbUrl} alt="" />`
                         : html`<${Icon} name=${item.kind === 'dir' ? 'files' : entryIconName(item)} />`}
                     </span>
-                    <strong>${item.label || baseFileName(item.path)}</strong>
+                    <${FileName}
+                      as="strong"
+                      name=${label}
+                      before=${prevLabel}
+                      after=${nextLabel}
+                      lines=${2}
+                      titleOnHover=${false}
+                    />
                     <span>${item.machine}</span>
                   </a>
                 `;
               })}
-            </div>
+            <//>
           `
         : null}
 
       ${hasSync
         ? html`
             ${!(hideFirstLabel && firstSection === 'sync') ? html`<p class="label">Kept in sync</p>` : null}
-            <div class="list">
-              ${syncFolders.map((sf) => {
+            <${FileNameList} className="list" lines=${2}>
+              ${syncFolders.map((sf, idx) => {
                 const href = routeHref({ section: 'files', view: 'sync', syncId: sf.id });
                 const selected = wide && activeSyncId === sf.id;
+                const prevName = idx > 0 ? syncFolders[idx - 1].name : null;
+                const nextName = idx + 1 < syncFolders.length ? syncFolders[idx + 1].name : null;
                 return html`
                   <a
                     key=${sf.id}
                     class=${selected ? 'row selected' : 'row'}
                     href=${href}
+                    aria-label=${sf.name}
+                    title=${sf.name}
                     onClick=${(e) => {
                       e.preventDefault();
                       onNavigate(href);
@@ -547,14 +1838,21 @@ export function FilesHome({
                   >
                     <span class="thumb folder" aria-hidden="true"><${Icon} name="sync" /></span>
                     <span class="body">
-                      <span class="title">${sf.name}</span>
+                      <${FileName}
+                        className="title fn-title"
+                        name=${sf.name}
+                        before=${prevName}
+                        after=${nextName}
+                        lines=${2}
+                        titleOnHover=${false}
+                      />
                       <span class="sub">${sf.summary || `${joinMemberNames(sf.members)} · Up to date`}</span>
                     </span>
                     <span class="chev" aria-hidden="true">›</span>
                   </a>
                 `;
               })}
-            </div>
+            <//>
           `
         : null}
 
@@ -691,6 +1989,7 @@ export function FolderBrowser({
   onTotalChange = null,
   onNavigateFolder,
   onOpenFile,
+  onOpenItemSheet = null,
   onToggleSelect,
   onStartSelectWith,
   onToggleStar,
@@ -709,6 +2008,8 @@ export function FolderBrowser({
   wide = false,
   hideWideChrome = false,
   reloadToken = 0,
+  returnTarget = null,
+  onReturnHandled = null,
 }) {
   const [resolvedPath, setResolvedPath] = useState(path || '~');
   const [rawEntries, setRawEntries] = useState([]);
@@ -721,13 +2022,26 @@ export function FolderBrowser({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [renderLimit, setRenderLimit] = useState(RENDER_STEP);
+  const [quietRefreshSeq, setQuietRefreshSeq] = useState(0);
   const [error, setError] = useState(null);
   const [justAddedPaths, setJustAddedPaths] = useState(() => new Set());
 
+  const browserRootRef = useRef(null);
   const pagerRef = useRef(null);
   const crumbsRef = useRef(null);
-  const longPressTimerRef = useRef(null);
-  const longPressFiredRef = useRef(false);
+  const loadingMoreRef = useRef(false);
+  const quietFetchCountRef = useRef(0);
+  const entryLongPress = useItemLongPress(
+    useCallback(
+      (entry) => {
+        if (!entry) return;
+        if (onOpenItemSheet) onOpenItemSheet(machine, entry, { canSelect: Boolean(onStartSelectWith) });
+        else if (onStartSelectWith) onStartSelectWith(entry.path);
+      },
+      [machine, onOpenItemSheet, onStartSelectWith],
+    ),
+    { disabled: selecting },
+  );
   const justAddedTimerRef = useRef(null);
   const abortRef = useRef(null);
   const offsetRef = useRef(0);
@@ -781,11 +2095,38 @@ export function FolderBrowser({
     if ((reachable && error?.code !== 'unreachable') || !isWaking || typeof onRefreshFleet !== 'function') {
       return undefined;
     }
-    const timer = window.setInterval(() => {
-      onRefreshFleet({ background: true, forceOffline: true });
-    }, 600);
-    return () => window.clearInterval(timer);
-  }, [reachable, error?.code, isWaking, onRefreshFleet]);
+    let timer = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (timer === null && isForegroundVisible(link)) {
+        timer = window.setInterval(() => {
+          if (!isForegroundVisible(link)) {
+            stopTimer();
+            return;
+          }
+          onRefreshFleet({ background: true, forceOffline: true });
+        }, 600);
+      }
+    };
+    startTimer();
+    const unsubVis = subscribeForegroundVisibility(link, ({ visible }) => {
+      if (!visible) {
+        stopTimer();
+      } else {
+        startTimer();
+        onRefreshFleet({ background: true, forceOffline: true });
+      }
+    });
+    return () => {
+      unsubVis();
+      stopTimer();
+    };
+  }, [reachable, error?.code, isWaking, onRefreshFleet, link]);
 
   const runDirectoryFetch = useCallback(async ({ quiet = false, highlightNew = false, signal = null } = {}) => {
     const p = propsRef.current;
@@ -807,13 +2148,25 @@ export function FolderBrowser({
       activeSignal = ctrl.signal;
     }
 
-    if (!quiet) {
+    if (quiet) {
+      quietFetchCountRef.current += 1;
+    } else {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
       setLoading(true);
       setError(null);
       setRenderLimit(RENDER_STEP);
       setOldTruncated(false);
       offsetRef.current = 0;
     }
+
+    let releasedQuietCount = false;
+    const releaseQuietCount = () => {
+      if (quiet && !releasedQuietCount) {
+        releasedQuietCount = true;
+        quietFetchCountRef.current = Math.max(0, quietFetchCountRef.current - 1);
+      }
+    };
 
     try {
       if (p.capsStore && !p.capsStore.isKnown(p.machine)) {
@@ -825,11 +2178,18 @@ export function FolderBrowser({
         ? p.capsStore.fileCapabilities(p.machine, { fallbackAllowedSet: p.allowedSet })
         : p.caps;
 
+      const quietRefreshTarget =
+        quiet && liveCaps?.hasListOffset && rawEntriesRef.current.length > PAGE_SIZE
+          ? rawEntriesRef.current.length
+          : 0;
+
       const reqArgs = {
         path: reqPath,
         depth: 1,
         hidden: p.showHidden,
-        limit: liveCaps?.hasListOffset ? PAGE_SIZE : 500,
+        limit: liveCaps?.hasListOffset
+          ? Math.min(5000, Math.max(PAGE_SIZE, quietRefreshTarget))
+          : 500,
       };
       if (liveCaps?.hasListSort) {
         reqArgs.sort = p.sortPref.sort;
@@ -842,24 +2202,27 @@ export function FolderBrowser({
         reqArgs.offset = 0;
       }
 
-      let res;
-      let dropped = [];
-      if (p.capsStore) {
-        const outcome = await p.capsStore.call('fs.list', reqArgs, {
-          on: p.machine,
-          optional: ['sort', 'order', 'categories', 'offset'],
-          signal: activeSignal,
-          onDrop(sentArgs, droppedList) {
-            if (droppedList.includes('offset')) {
-              sentArgs.limit = 500;
-            }
-          },
-        });
-        res = outcome.value;
-        dropped = outcome.dropped;
-      } else {
-        res = await p.link.call('fs.list', reqArgs, { on: p.machine, signal: activeSignal });
-      }
+      const fetchPage = async (args) => {
+        if (p.capsStore) {
+          const outcome = await p.capsStore.call('fs.list', args, {
+            on: p.machine,
+            optional: ['sort', 'order', 'categories', 'offset'],
+            signal: activeSignal,
+            onDrop(sentArgs, droppedList) {
+              if (droppedList.includes('offset')) {
+                sentArgs.limit = 500;
+              }
+            },
+          });
+          return outcome;
+        }
+        const value = await p.link.call('fs.list', args, { on: p.machine, signal: activeSignal });
+        return { value, dropped: [] };
+      };
+
+      const firstOutcome = await fetchPage(reqArgs);
+      let res = firstOutcome.value;
+      const dropped = firstOutcome.dropped;
       if (activeSignal.aborted) return;
 
       const usedServerSort = Boolean(
@@ -871,7 +2234,42 @@ export function FolderBrowser({
       const usedServerOffset = Boolean(liveCaps?.hasListOffset && !dropped.includes('offset'));
 
       const actualPath = res?.path || reqPath;
-      const list = Array.isArray(res?.entries) ? res.entries : [];
+      const firstList = Array.isArray(res?.entries) ? res.entries : [];
+      let list = firstList;
+      let lastRes = res;
+
+      // If a quiet refresh of a scrolled-down folder hit the server's 1 MiB single-reply cap
+      // before covering the already-loaded window, pull the remaining slice so rows and scroll
+      // position stay intact.
+      if (
+        quietRefreshTarget > 0 &&
+        usedServerOffset &&
+        lastRes?.truncated &&
+        list.length > 0 &&
+        list.length < quietRefreshTarget
+      ) {
+        const seen = new Set(list.map((e) => e.path));
+        list = [...list];
+        while (lastRes?.truncated && list.length < quietRefreshTarget) {
+          const nextArgs = {
+            ...reqArgs,
+            offset: list.length,
+            limit: Math.min(5000, quietRefreshTarget - list.length),
+          };
+          const nextOutcome = await fetchPage(nextArgs);
+          if (activeSignal.aborted) return;
+          lastRes = nextOutcome.value;
+          const more = Array.isArray(lastRes?.entries) ? lastRes.entries : [];
+          if (more.length === 0) break;
+          for (const e of more) {
+            if (!seen.has(e.path)) {
+              seen.add(e.path);
+              list.push(e);
+            }
+          }
+        }
+      }
+
       const nowMs = Date.now();
 
       if (p.folderChanges) {
@@ -908,10 +2306,10 @@ export function FolderBrowser({
         setError(null);
       }
 
-      const nextTotalCount = typeof res?.total === 'number' ? res.total : list.length;
-      const nextTotalExact = res?.total_exact !== false;
-      const nextHasMorePages = Boolean(res?.truncated && usedServerOffset);
-      const nextOldTruncated = Boolean(res?.truncated && !usedServerOffset);
+      const nextTotalCount = typeof lastRes?.total === 'number' ? lastRes.total : list.length;
+      const nextTotalExact = lastRes?.total_exact !== false;
+      const nextHasMorePages = Boolean(lastRes?.truncated && usedServerOffset);
+      const nextOldTruncated = Boolean(lastRes?.truncated && !usedServerOffset);
 
       lastLoadRef.current = {
         machine: p.machine,
@@ -926,6 +2324,7 @@ export function FolderBrowser({
       };
       loadedAtRef.current = nowMs;
 
+      releaseQuietCount();
       setResolvedPath(actualPath);
       setRawEntries(list);
       setTotalCount(nextTotalCount);
@@ -936,6 +2335,9 @@ export function FolderBrowser({
       setOldTruncated(nextOldTruncated);
       offsetRef.current = list.length;
       setLoading(false);
+      if (quiet) {
+        setQuietRefreshSeq((n) => n + 1);
+      }
 
       if (p.folderChanges) {
         const cacheSnap = {
@@ -964,6 +2366,8 @@ export function FolderBrowser({
       } else {
         setError(err);
       }
+    } finally {
+      releaseQuietCount();
     }
   }, []);
 
@@ -979,6 +2383,8 @@ export function FolderBrowser({
     if (!machine || !reachable) {
       lastLoadRef.current = null;
       loadedAtRef.current = null;
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
       setLoading(false);
       setRawEntries([]);
       setOldTruncated(false);
@@ -1031,7 +2437,8 @@ export function FolderBrowser({
         setServerFilteredKind(cached.serverFilteredKind);
         setHasMorePages(cached.hasMorePages);
         setOldTruncated(cached.oldTruncated);
-        setRenderLimit(RENDER_STEP);
+        const cachedCount = (cached.rawEntries || []).length;
+        setRenderLimit(cachedCount > PAGE_SIZE ? cachedCount : RENDER_STEP);
         setError(null);
         setLoading(false);
         offsetRef.current = (cached.rawEntries || []).length;
@@ -1078,6 +2485,7 @@ export function FolderBrowser({
     if (!folderChanges || !machine || !reachable) return undefined;
     const reqPath = path || '~';
     const onChanged = () => {
+      if (!isForegroundVisible(link)) return;
       coalescedRef.current?.trigger({ highlightNew: true });
     };
     const unsubs = [folderChanges.subscribe(machine, reqPath, onChanged)];
@@ -1087,30 +2495,37 @@ export function FolderBrowser({
     return () => {
       for (const u of unsubs) u();
     };
-  }, [folderChanges, machine, path, resolvedPath, reachable]);
+  }, [folderChanges, machine, path, resolvedPath, reachable, link]);
 
   // Refetch quietly for external changes when returning to foreground/focus if older than 10s.
   useEffect(() => {
     if (!machine || !reachable) return undefined;
+    let lastCheckedAt = -Infinity;
     const checkStaleOnVisible = () => {
-      if (document.visibilityState !== 'visible') return;
+      if (!isForegroundVisible(link)) return;
+      const now = Date.now();
+      if (now - lastCheckedAt < 1500) return;
       const loadedAt = loadedAtRef.current;
       if (typeof loadedAt !== 'number') return;
       const targetPath = resolvedPathRef.current || path || '~';
       const stale = folderChanges
         ? folderChanges.isStale(machine, targetPath, { loadedAt, maxAgeMs: STALE_AFTER_MS })
-        : Date.now() - loadedAt > STALE_AFTER_MS;
+        : now - loadedAt > STALE_AFTER_MS;
       if (stale) {
+        lastCheckedAt = now;
         coalescedRef.current?.trigger({ highlightNew: false });
       }
     };
+    const unsubResume =
+      typeof link?.onAppResume === 'function' ? link.onAppResume(checkStaleOnVisible) : () => {};
     document.addEventListener('visibilitychange', checkStaleOnVisible);
     window.addEventListener('focus', checkStaleOnVisible);
     return () => {
+      unsubResume();
       document.removeEventListener('visibilitychange', checkStaleOnVisible);
       window.removeEventListener('focus', checkStaleOnVisible);
     };
-  }, [folderChanges, machine, path, reachable]);
+  }, [folderChanges, machine, path, reachable, link]);
 
   // Register this folder's quiet refetch with the shell's pull-to-refresh container.
   useEffect(() => {
@@ -1128,52 +2543,90 @@ export function FolderBrowser({
     });
   }, [onRegisterRefresh, runDirectoryFetch, machine, path, reachable]);
 
-  const loadNextPage = useCallback(() => {
-    if (loadingMore || !hasMorePages || !caps?.hasListOffset) return;
-    setLoadingMore(true);
-    const reqArgs = {
-      path: resolvedPath,
-      depth: 1,
-      hidden: showHidden,
-      limit: PAGE_SIZE,
-      offset: offsetRef.current,
-    };
-    if (caps?.hasListSort) {
-      reqArgs.sort = sortPref.sort;
-      reqArgs.order = sortPref.order;
-    }
-    if (caps?.hasListCategories && kindFilter) {
-      reqArgs.categories = [kindFilter];
-    }
-    const nextPromise = capsStore
-      ? capsStore
-          .call('fs.list', reqArgs, {
-            on: machine,
-            optional: ['sort', 'order', 'categories'],
-            signal: abortRef.current?.signal,
-          })
-          .then((r) => r.value)
-      : link.call('fs.list', reqArgs, { on: machine, signal: abortRef.current?.signal });
-    nextPromise
-      .then((res) => {
-        const more = Array.isArray(res?.entries) ? res.entries : [];
-        setRawEntries((prev) => {
-          const seen = new Set(prev.map((e) => e.path));
-          const merged = [...prev];
-          for (const e of more) {
-            if (!seen.has(e.path)) merged.push(e);
+  const loadNextPage = useCallback(
+    ({ manual = false } = {}) => {
+      if (
+        loadingMoreRef.current ||
+        loadingMore ||
+        quietFetchCountRef.current > 0 ||
+        !hasMorePages ||
+        !caps?.hasListOffset
+      ) {
+        return false;
+      }
+      if (!manual && !isForegroundVisible(link)) return false;
+      loadingMoreRef.current = true;
+      setLoadingMore(true);
+      const reqArgs = {
+        path: resolvedPath,
+        depth: 1,
+        hidden: showHidden,
+        limit: NEXT_PAGE_SIZE,
+        offset: offsetRef.current,
+      };
+      if (caps?.hasListSort) {
+        reqArgs.sort = sortPref.sort;
+        reqArgs.order = sortPref.order;
+      }
+      if (caps?.hasListCategories && kindFilter) {
+        reqArgs.categories = [kindFilter];
+      }
+      const nextPromise = capsStore
+        ? capsStore
+            .call('fs.list', reqArgs, {
+              on: machine,
+              optional: ['sort', 'order', 'categories'],
+              signal: abortRef.current?.signal,
+            })
+            .then((r) => r.value)
+        : link.call('fs.list', reqArgs, { on: machine, signal: abortRef.current?.signal });
+      nextPromise
+        .then((res) => {
+          const more = Array.isArray(res?.entries) ? res.entries : [];
+          let mergedList = null;
+          setRawEntries((prev) => {
+            const seen = new Set(prev.map((e) => e.path));
+            const merged = [...prev];
+            for (const e of more) {
+              if (!seen.has(e.path)) merged.push(e);
+            }
+            mergedList = merged;
+            return merged;
+          });
+          offsetRef.current += more.length;
+          const nextHasMore = Boolean(res?.truncated && more.length > 0);
+          setHasMorePages(nextHasMore);
+          setRenderLimit((n) =>
+            Math.max(n + RENDER_STEP, mergedList ? mergedList.length : 0, offsetRef.current),
+          );
+          loadingMoreRef.current = false;
+          setLoadingMore(false);
+          if (folderChanges && mergedList) {
+            const prevSnap =
+              folderChanges.getCached(machine, resolvedPath) ||
+              folderChanges.getCached(machine, path || '~');
+            if (prevSnap) {
+              const updatedSnap = {
+                ...prevSnap,
+                rawEntries: mergedList,
+                hasMorePages: nextHasMore,
+              };
+              folderChanges.setCached(machine, resolvedPath, updatedSnap);
+              const reqPath = path || '~';
+              if (resolvedPath !== reqPath) {
+                folderChanges.setCached(machine, reqPath, updatedSnap);
+              }
+            }
           }
-          return merged;
+        })
+        .catch(() => {
+          loadingMoreRef.current = false;
+          setLoadingMore(false);
         });
-        offsetRef.current += more.length;
-        setHasMorePages(Boolean(res?.truncated && more.length > 0));
-        setRenderLimit((n) => n + RENDER_STEP);
-        setLoadingMore(false);
-      })
-      .catch(() => {
-        setLoadingMore(false);
-      });
-  }, [loadingMore, hasMorePages, caps?.hasListOffset, caps?.hasListSort, caps?.hasListCategories, resolvedPath, showHidden, sortPref.sort, sortPref.order, kindFilter, capsStore, link, machine]);
+      return true;
+    },
+    [loadingMore, hasMorePages, caps?.hasListOffset, caps?.hasListSort, caps?.hasListCategories, resolvedPath, path, showHidden, sortPref.sort, sortPref.order, kindFilter, capsStore, folderChanges, link, machine],
+  );
 
   // Client-side filter & sort guarantees consistent behavior on older nodes too.
   const entries = useMemo(() => {
@@ -1210,24 +2663,63 @@ export function FolderBrowser({
   const visibleEntries = useMemo(() => entries.slice(0, renderLimit), [entries, renderLimit]);
   const hasMoreToRender = visibleEntries.length < entries.length;
 
+  const activeReturnTarget = useMemo(() => {
+    if (!returnTarget || !returnTarget.path) return null;
+    if (returnTarget.machine && returnTarget.machine !== machine) return null;
+    return returnTarget;
+  }, [returnTarget, machine]);
+
+  // If returning to an entry that is already loaded in `entries` beyond `renderLimit`, reveal it
+  // immediately so the virtual list can scroll straight to it.
+  useEffect(() => {
+    if (!activeReturnTarget?.path || entries.length === 0) return;
+    const idx = entries.findIndex((e) => e?.path === activeReturnTarget.path);
+    if (idx >= renderLimit) {
+      setRenderLimit((n) => Math.max(n, idx + 1));
+    }
+  }, [activeReturnTarget, entries, renderLimit]);
+
+  const handleNearEnd = useCallback(() => {
+    if (!isForegroundVisible(link)) return false;
+    if (hasMoreToRender) {
+      setRenderLimit((n) => Math.max(n + RENDER_STEP, entries.length));
+      return true;
+    }
+    if (hasMorePages) {
+      return loadNextPage();
+    }
+    return false;
+  }, [link, hasMoreToRender, hasMorePages, entries.length, loadNextPage]);
+
   // Auto-advance incremental slice or fetch next offset page when sentinel scrolls into view.
   useEffect(() => {
     const el = pagerRef.current;
     if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+    const scroller = findScrollParent(el);
+    const root =
+      scroller && scroller !== document.documentElement && scroller !== document.body
+        ? scroller
+        : null;
+    let isIntersecting = false;
     const obs = new IntersectionObserver(
       (hits) => {
-        if (!hits.some((h) => h.isIntersecting)) return;
-        if (hasMoreToRender) {
-          setRenderLimit((n) => n + RENDER_STEP);
-        } else if (hasMorePages) {
-          loadNextPage();
-        }
+        isIntersecting = hits.some((h) => h.isIntersecting);
+        if (!isIntersecting) return;
+        handleNearEnd();
       },
-      { rootMargin: '300px 0px' },
+      { root, rootMargin: '360px 0px' },
     );
     obs.observe(el);
-    return () => obs.disconnect();
-  }, [hasMoreToRender, hasMorePages, loadNextPage]);
+    const unsubVis = subscribeForegroundVisibility(link, ({ visible }) => {
+      if (visible && isIntersecting) {
+        handleNearEnd();
+      }
+    });
+    return () => {
+      unsubVis();
+      obs.disconnect();
+    };
+  }, [link, handleNearEnd, quietRefreshSeq]);
 
   useEffect(() => {
     if (crumbsRef.current) {
@@ -1235,7 +2727,7 @@ export function FolderBrowser({
     }
   }, [resolvedPath]);
 
-  const { getUrl: getThumbUrl, observeEl: observeThumb } = useBatchedThumbs({
+  const { getUrl: getThumbUrl, registerThumb } = useBatchedThumbs({
     machine,
     entries: visibleEntries,
     link,
@@ -1243,6 +2735,8 @@ export function FolderBrowser({
     enabled: Boolean(caps?.known && caps?.hasThumb && reachable),
     allowAudio: Boolean(caps?.hasAudioThumb),
     thumbCache,
+    containerRef: browserRootRef,
+    scrollKey: `${wide ? 'w' : 'n'}:${embedded ? 'e' : 'f'}`,
   });
 
   if (!reachable || error?.code === 'unreachable') {
@@ -1278,30 +2772,12 @@ export function FolderBrowser({
     `;
   }
 
-  const crumbs = splitFileCrumbs(machine, resolvedPath, { technical });
-
-  function startLongPress(entry) {
-    if (selecting) return;
-    longPressFiredRef.current = false;
-    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
-    longPressTimerRef.current = window.setTimeout(() => {
-      longPressFiredRef.current = true;
-      longPressTimerRef.current = null;
-      if (onStartSelectWith) onStartSelectWith(entry.path);
-    }, LONG_PRESS_MS);
-  }
-
-  function cancelLongPress() {
-    if (longPressTimerRef.current) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-  }
+  const homePath = folderChanges?.getHome?.(machine) || null;
+  const crumbs = splitFileCrumbs(machine, resolvedPath, { technical, homePath });
 
   function handleEntryTap(e, entry) {
     e.preventDefault();
-    if (longPressFiredRef.current) {
-      longPressFiredRef.current = false;
+    if (entryLongPress.consumeFired()) {
       return;
     }
     if (selecting) {
@@ -1315,10 +2791,12 @@ export function FolderBrowser({
     }
   }
 
-  function renderListRow(entry) {
+  function renderListRow(entry, idx, list) {
     const picked = selecting && selectedPaths.has(entry.path);
     const starred = caps?.hasFav && favPathSet.has(entry.path);
     const thumbUrl = getThumbUrl(entry);
+    const beforeName = idx > 0 ? list[idx - 1].name : null;
+    const afterName = idx + 1 < list.length ? list[idx + 1].name : null;
     const href =
       entry.kind === 'dir'
         ? routeHref({ section: 'files', view: 'folder', machine, path: entry.path })
@@ -1337,22 +2815,26 @@ export function FolderBrowser({
       <a
         class=${rowCls}
         href=${href}
+        aria-label=${entry.name}
+        title=${entry.name}
         aria-selected=${selecting ? (picked ? 'true' : 'false') : undefined}
-        onPointerDown=${() => startLongPress(entry)}
-        onPointerMove=${cancelLongPress}
-        onPointerUp=${cancelLongPress}
-        onPointerCancel=${cancelLongPress}
-        onContextMenu=${(e) => {
-          if (!selecting && onStartSelectWith) {
-            e.preventDefault();
-            onStartSelectWith(entry.path);
-          }
-        }}
+        onPointerDown=${(e) => entryLongPress.start(e, entry)}
+        onPointerMove=${entryLongPress.move}
+        onPointerUp=${entryLongPress.cancel}
+        onPointerCancel=${entryLongPress.cancel}
+        onContextMenu=${(e) => entryLongPress.contextMenu(e, entry)}
         onClick=${(e) => handleEntryTap(e, entry)}
       >
-        <${EntryThumb} entry=${entry} thumbUrl=${thumbUrl} observeEl=${observeThumb} />
+        <${EntryThumb} entry=${entry} thumbUrl=${thumbUrl} registerThumb=${registerThumb} />
         <span class="body">
-          <span class=${technical ? 'title mono' : 'title'}>${entry.name}</span>
+          <${FileName}
+            className=${technical ? 'title mono fn-title' : 'title fn-title'}
+            name=${entry.name}
+            before=${beforeName}
+            after=${afterName}
+            lines=${2}
+            titleOnHover=${false}
+          />
           <span class="sub">${entrySubtitle(entry, technical)}</span>
         </span>
         ${selecting
@@ -1395,6 +2877,54 @@ export function FolderBrowser({
     `;
   }
 
+  const listResetKey = `${machine}\0${resolvedPath}\0${sortPref.sort}\0${sortPref.order}\0${kindFilter || ''}\0${showHidden ? '1' : '0'}`;
+
+  function renderGridCell(entry, idx, list) {
+    const picked = selecting && selectedPaths.has(entry.path);
+    const starred = caps?.hasFav && favPathSet.has(entry.path);
+    const thumbUrl = getThumbUrl(entry);
+    const isDir = entry.kind === 'dir';
+    const beforeName = idx > 0 ? list[idx - 1].name : null;
+    const afterName = idx + 1 < list.length ? list[idx + 1].name : null;
+    const href = isDir
+      ? routeHref({ section: 'files', view: 'folder', machine, path: entry.path })
+      : routeHref({
+          section: 'files',
+          view: 'folder',
+          machine,
+          path: resolvedPath,
+          viewer: { machine, path: entry.path },
+        });
+    const cls = [
+      'cell',
+      isDir ? 'folder' : '',
+      picked ? 'picked' : '',
+      justAddedPaths.has(entry.path) ? 'just-added' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return html`
+      <${FolderGridCell}
+        key=${entry.path}
+        entry=${entry}
+        beforeName=${beforeName}
+        afterName=${afterName}
+        href=${href}
+        cls=${cls}
+        thumbUrl=${thumbUrl}
+        selecting=${selecting}
+        starred=${starred}
+        registerThumb=${registerThumb}
+        onPointerDown=${(e) => entryLongPress.start(e, entry)}
+        onPointerMove=${entryLongPress.move}
+        onPointerUp=${entryLongPress.cancel}
+        onPointerCancel=${entryLongPress.cancel}
+        onContextMenu=${(e) => entryLongPress.contextMenu(e, entry)}
+        onClick=${(e) => handleEntryTap(e, entry)}
+      />
+    `;
+  }
+
   function renderGrid() {
     const gridItems = [];
     const otherItems = [];
@@ -1411,72 +2941,34 @@ export function FolderBrowser({
       <div>
         ${gridItems.length > 0
           ? html`
-              <div class="grid">
-                ${gridItems.map((entry) => {
-                  const picked = selecting && selectedPaths.has(entry.path);
-                  const starred = caps?.hasFav && favPathSet.has(entry.path);
-                  const thumbUrl = getThumbUrl(entry);
-                  const isDir = entry.kind === 'dir';
-                  const href = isDir
-                    ? routeHref({ section: 'files', view: 'folder', machine, path: entry.path })
-                    : routeHref({
-                        section: 'files',
-                        view: 'folder',
-                        machine,
-                        path: resolvedPath,
-                        viewer: { machine, path: entry.path },
-                      });
-                  const cls = [
-                    'cell',
-                    isDir ? 'folder' : '',
-                    picked ? 'picked' : '',
-                    justAddedPaths.has(entry.path) ? 'just-added' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ');
-                  return html`
-                    <a
-                      key=${entry.path}
-                      class=${cls}
-                      href=${href}
-                      aria-label=${entry.name}
-                      ref=${!isDir ? observeThumb : null}
-                      data-thumb-path=${!isDir ? entry.path : undefined}
-                      onPointerDown=${() => startLongPress(entry)}
-                      onPointerMove=${cancelLongPress}
-                      onPointerUp=${cancelLongPress}
-                      onPointerCancel=${cancelLongPress}
-                      onClick=${(e) => handleEntryTap(e, entry)}
-                    >
-                      ${isDir
-                        ? html`
-                            <${Icon} name="files" />
-                            <span class="cell-name">${entry.name}</span>
-                          `
-                        : thumbUrl
-                          ? html`<img src=${thumbUrl} alt=${entry.name} loading="lazy" decoding="async" />`
-                          : html`
-                              <span class="cell-icon">
-                                <${Icon} name=${entryIconName(entry)} />
-                                <span class="cell-name">${entry.name}</span>
-                              </span>
-                            `}
-                      ${entry.duration_s != null
-                        ? html`<span class="len">${formatElapsed(entry.duration_s)}</span>`
-                        : null}
-                      ${starred && !selecting ? html`<span class="cell-star" aria-label="Favourite">★</span>` : null}
-                      ${selecting ? html`<span class="cell-check" aria-hidden="true"></span>` : null}
-                    </a>
-                  `;
-                })}
-              </div>
+              <${VirtualFileGrid}
+                items=${gridItems}
+                renderCell=${renderGridCell}
+                resetKey=${listResetKey}
+                onNearEnd=${otherItems.length === 0 ? handleNearEnd : null}
+                returnTarget=${activeReturnTarget}
+                onReturnHandled=${onReturnHandled}
+                lines=${3}
+                link=${link}
+                refreshSeq=${quietRefreshSeq}
+              />
             `
           : null}
 
         ${otherItems.length > 0
           ? html`
               <p class="label">Other files</p>
-              <div class="list">${otherItems.map(renderListRow)}</div>
+              <${VirtualFileList}
+                items=${otherItems}
+                renderRow=${renderListRow}
+                resetKey=${`${listResetKey}\0other`}
+                onNearEnd=${handleNearEnd}
+                returnTarget=${activeReturnTarget}
+                onReturnHandled=${onReturnHandled}
+                lines=${2}
+                link=${link}
+                refreshSeq=${quietRefreshSeq}
+              />
             `
           : null}
       </div>
@@ -1484,14 +2976,18 @@ export function FolderBrowser({
   }
 
   const inlineTools = wide && !selecting && !hideWideChrome;
-  const atMachineFilesRoot = !path || path === '~' || isMachineFilesRoot(resolvedPath);
+  const atMachineFilesRoot =
+    !path || path === '~' || (homePath && resolvedPath === homePath) || isMachineFilesRoot(resolvedPath);
+  const wideFolderHeading = folderDisplayName(resolvedPath, { technical, homePath });
 
   return html`
-    <div data-no-swipe="true">
+    <div ref=${browserRootRef} data-no-swipe="true">
       ${wide && !embedded && !hideWideChrome
         ? html`
             <div class="files-wide-head">
-              <h2>${folderDisplayName(resolvedPath, { technical })}</h2>
+              <h2 aria-label=${wideFolderHeading} title=${wideFolderHeading}>
+                <${FileNameSingle} name=${wideFolderHeading} lines=${1} titleOnHover=${false} />
+              </h2>
               ${totalCount != null && totalCount > 0
                 ? html`<span class="dim">${formatFolderTotal(totalCount, totalExact)}</span>`
                 : null}
@@ -1505,8 +3001,8 @@ export function FolderBrowser({
               <input
                 class="input plain"
                 type="search"
-                placeholder=${`Search in ${folderDisplayName(resolvedPath, { technical })}`}
-                aria-label=${`Search in ${folderDisplayName(resolvedPath, { technical })}`}
+                placeholder=${`Search in ${folderDisplayName(resolvedPath, { technical, homePath })}`}
+                aria-label=${`Search in ${folderDisplayName(resolvedPath, { technical, homePath })}`}
                 onKeyDown=${(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
@@ -1667,7 +3163,19 @@ export function FolderBrowser({
               `
             : effectiveMode === 'grid'
               ? renderGrid()
-              : html`<div class="list">${visibleEntries.map(renderListRow)}</div>`}
+              : html`
+                  <${VirtualFileList}
+                    items=${visibleEntries}
+                    renderRow=${renderListRow}
+                    resetKey=${listResetKey}
+                    onNearEnd=${handleNearEnd}
+                    returnTarget=${activeReturnTarget}
+                    onReturnHandled=${onReturnHandled}
+                    lines=${2}
+                    link=${link}
+                    refreshSeq=${quietRefreshSeq}
+                  />
+                `}
 
       ${oldTruncated
         ? html`
@@ -1687,7 +3195,7 @@ export function FolderBrowser({
                 disabled=${loadingMore}
                 onClick=${() => {
                   if (hasMoreToRender) setRenderLimit((n) => n + RENDER_STEP);
-                  else loadNextPage();
+                  else loadNextPage({ manual: true });
                 }}
               >
                 ${loadingMore ? 'Loading more…' : 'Show more'}
@@ -1714,6 +3222,7 @@ export function FilesSearchView({
   onRegisterRefresh = null,
   onNavigateFolder,
   onOpenFile,
+  onOpenItemSheet = null,
   onResultCountChange,
   onClearFilters,
   onUpdateQuery = null,
@@ -1726,6 +3235,15 @@ export function FilesSearchView({
   const size = route.query?.size || '';
   const changed = route.query?.changed || '';
   const kindsKey = kinds.join(',');
+  const searchLongPress = useItemLongPress(
+    useCallback(
+      (hit) => {
+        if (!onOpenItemSheet || !hit) return;
+        onOpenItemSheet(hit.machine, hit.entry);
+      },
+      [onOpenItemSheet],
+    ),
+  );
 
   const [resultsByMachine, setResultsByMachine] = useState({});
   const [truncatedByMachine, setTruncatedByMachine] = useState({});
@@ -2098,8 +3616,8 @@ export function FilesSearchView({
               return html`
                 <div key=${mName}>
                   <p class="label">${mName}</p>
-                  <div class="list">
-                    ${items.map((entry) => {
+                  <${FileNameList} className="list" lines=${2} dim=${false}>
+                    ${items.map((entry, idx) => {
                       const parent = parentFilePath(entry.path) || '~';
                       const sub = [
                         formatPathForDisplay(parent, { technical }),
@@ -2111,29 +3629,49 @@ export function FilesSearchView({
                       const starred = machineHasFav && favKeySet.has(`${mName}\0${entry.path}`);
                       const thumbHit = thumbCache.get(thumbCacheKey(mName, entry.path, entry.mtime || '', 128));
                       const thumbUrl = thumbHit && !thumbHit.failed ? thumbHit.url : null;
+                      const prevName = idx > 0 ? items[idx - 1].name : null;
+                      const nextName = idx + 1 < items.length ? items[idx + 1].name : null;
+                      const hitPayload = { machine: mName, entry };
                       return html`
                         <a
                           key=${entry.path}
                           class="row"
+                          aria-label=${entry.name}
+                          title=${entry.name}
                           href=${entry.kind === 'dir'
                             ? routeHref({ section: 'files', view: 'folder', machine: mName, path: entry.path })
                             : routeHref({ ...route, viewer: { machine: mName, path: entry.path } })}
+                          onPointerDown=${(e) => searchLongPress.start(e, hitPayload)}
+                          onPointerMove=${searchLongPress.move}
+                          onPointerUp=${searchLongPress.cancel}
+                          onPointerCancel=${searchLongPress.cancel}
+                          onContextMenu=${(e) => searchLongPress.contextMenu(e, hitPayload)}
                           onClick=${(e) => {
                             e.preventDefault();
+                            if (searchLongPress.consumeFired()) return;
                             if (entry.kind === 'dir') onNavigateFolder(mName, entry.path);
                             else onOpenFile(mName, entry, items);
                           }}
                         >
                           <${EntryThumb} entry=${entry} thumbUrl=${thumbUrl} />
                           <span class="body">
-                            <span class=${technical ? 'title mono' : 'title'}>${entry.name}</span>
+                            <${FileName}
+                              className=${technical ? 'title mono fn-title' : 'title fn-title'}
+                              name=${entry.name}
+                              before=${prevName}
+                              after=${nextName}
+                              lines=${2}
+                              dim=${false}
+                              highlight=${q}
+                              titleOnHover=${false}
+                            />
                             <span class="sub">${sub}</span>
                           </span>
                           ${starred ? html`<span class="star" aria-label="Favourite">★</span>` : null}
                         </a>
                       `;
                     })}
-                  </div>
+                  <//>
                   ${truncatedByMachine[mName]
                     ? html`<p class="search-note">Showing the first ${items.length} matches on ${mName}. Narrow your search to see more.</p>`
                     : null}
@@ -2156,13 +3694,40 @@ export function FilesSearchView({
 
 // ── Favourites & Recent Views ────────────────────────────────────────────────────────────────
 
-function FavouritesView({ favourites, technical, onNavigateFolder, onOpenFile, onTogglePin, onRemoveFav, caps }) {
+function FavouritesView({
+  favourites,
+  technical,
+  onNavigateFolder,
+  onOpenFile,
+  onOpenItemSheet = null,
+  onTogglePin,
+  onRemoveFav,
+  caps,
+}) {
+  const favLongPress = useItemLongPress(
+    useCallback(
+      (item) => {
+        if (!onOpenItemSheet || !item) return;
+        onOpenItemSheet(item.machine, {
+          name: item.label || baseFileName(item.path),
+          path: item.path,
+          kind: item.kind || 'file',
+          category: item.category,
+        });
+      },
+      [onOpenItemSheet],
+    ),
+  );
   if (!favourites || favourites.length === 0) {
     return html`<div class="empty">Star files or folders to find them quickly from any device.</div>`;
   }
   return html`
-    <div class="list">
-      ${favourites.map((item) => {
+    <${FileNameList} className="list" lines=${2}>
+      ${favourites.map((item, idx) => {
+        const label = item.label || baseFileName(item.path);
+        const prevLabel = idx > 0 ? favourites[idx - 1].label || baseFileName(favourites[idx - 1].path) : null;
+        const nextLabel =
+          idx + 1 < favourites.length ? favourites[idx + 1].label || baseFileName(favourites[idx + 1].path) : null;
         const sub = [item.machine, formatPathForDisplay(item.path, { technical }), item.pinned ? 'Pinned' : null]
           .filter(Boolean)
           .join(' · ');
@@ -2174,12 +3739,20 @@ function FavouritesView({ favourites, technical, onNavigateFolder, onOpenFile, o
           <a
             class="row"
             href=${href}
+            aria-label=${label}
+            title=${label}
+            onPointerDown=${(e) => favLongPress.start(e, item)}
+            onPointerMove=${favLongPress.move}
+            onPointerUp=${favLongPress.cancel}
+            onPointerCancel=${favLongPress.cancel}
+            onContextMenu=${(e) => favLongPress.contextMenu(e, item)}
             onClick=${(e) => {
               e.preventDefault();
+              if (favLongPress.consumeFired()) return;
               if (item.kind === 'dir') onNavigateFolder(item.machine, item.path);
               else
                 onOpenFile(item.machine, {
-                  name: item.label || baseFileName(item.path),
+                  name: label,
                   path: item.path,
                   kind: 'file',
                   category: item.category,
@@ -2190,7 +3763,14 @@ function FavouritesView({ favourites, technical, onNavigateFolder, onOpenFile, o
               <${Icon} name=${item.kind === 'dir' ? 'files' : entryIconName(item)} />
             </span>
             <span class="body">
-              <span class="title">${item.label || baseFileName(item.path)}</span>
+              <${FileName}
+                className="title fn-title"
+                name=${label}
+                before=${prevLabel}
+                after=${nextLabel}
+                lines=${2}
+                titleOnHover=${false}
+              />
               <span class="sub">${sub}</span>
             </span>
             <span class="star" aria-label="Favourite">★</span>
@@ -2217,17 +3797,37 @@ function FavouritesView({ favourites, technical, onNavigateFolder, onOpenFile, o
           <//>
         `;
       })}
-    </div>
+    <//>
   `;
 }
 
-function RecentView({ recentFiles, deviceNoun, technical, onOpenFile }) {
+function RecentView({ recentFiles, deviceNoun, technical, onOpenFile, onOpenItemSheet = null }) {
+  const recentLongPress = useItemLongPress(
+    useCallback(
+      (item) => {
+        if (!onOpenItemSheet || !item) return;
+        onOpenItemSheet(item.machine, {
+          name: item.name || baseFileName(item.path),
+          path: item.path,
+          kind: item.kind || 'file',
+          category: item.category,
+          size: item.size,
+          mtime: item.mtime,
+        });
+      },
+      [onOpenItemSheet],
+    ),
+  );
   if (!recentFiles || recentFiles.length === 0) {
     return html`<div class="empty">Files you open on this ${deviceNoun} appear here.</div>`;
   }
   return html`
-    <div class="list">
-      ${recentFiles.map((item) => {
+    <${FileNameList} className="list" lines=${2}>
+      ${recentFiles.map((item, idx) => {
+        const label = item.name || baseFileName(item.path);
+        const prevLabel = idx > 0 ? recentFiles[idx - 1].name || baseFileName(recentFiles[idx - 1].path) : null;
+        const nextLabel =
+          idx + 1 < recentFiles.length ? recentFiles[idx + 1].name || baseFileName(recentFiles[idx + 1].path) : null;
         const sub = [
           item.machine,
           item.size != null ? formatBytes(item.size) : null,
@@ -2240,8 +3840,16 @@ function RecentView({ recentFiles, deviceNoun, technical, onOpenFile }) {
             key=${`${item.machine}:${item.path}`}
             class="row"
             href=${routeHref({ section: 'files', view: 'recent', viewer: { machine: item.machine, path: item.path } })}
+            aria-label=${label}
+            title=${label}
+            onPointerDown=${(e) => recentLongPress.start(e, item)}
+            onPointerMove=${recentLongPress.move}
+            onPointerUp=${recentLongPress.cancel}
+            onPointerCancel=${recentLongPress.cancel}
+            onContextMenu=${(e) => recentLongPress.contextMenu(e, item)}
             onClick=${(e) => {
               e.preventDefault();
+              if (recentLongPress.consumeFired()) return;
               onOpenFile(item.machine, item);
             }}
           >
@@ -2249,13 +3857,20 @@ function RecentView({ recentFiles, deviceNoun, technical, onOpenFile }) {
               <${Icon} name=${entryIconName(item)} />
             </span>
             <span class="body">
-              <span class=${technical ? 'title mono' : 'title'}>${item.name || baseFileName(item.path)}</span>
+              <${FileName}
+                className=${technical ? 'title mono fn-title' : 'title fn-title'}
+                name=${label}
+                before=${prevLabel}
+                after=${nextLabel}
+                lines=${2}
+                titleOnHover=${false}
+              />
               <span class="sub">${sub}</span>
             </span>
           </a>
         `;
       })}
-    </div>
+    <//>
   `;
 }
 
@@ -2517,6 +4132,8 @@ export function FilesView({
   settings,
   deviceNoun,
   thumbCache,
+  musicController = null,
+  musicState = null,
   filesState,
   filesActions,
   wakePendingSet = null,
@@ -2608,6 +4225,74 @@ export function FilesView({
   const [reloadToken, setReloadToken] = useState(0);
   const [viewerEntryCache, setViewerEntryCache] = useState(null);
   const migratedFavNodeRef = useRef(null);
+  const [returnTarget, setReturnTarget] = useState(null);
+  const returnTokenRef = useRef(0);
+  const viewerTrackRef = useRef({ machine: null, openedPath: null, currentPath: null });
+  const prevFolderRef = useRef({ machine: null, path: null });
+
+  // Track viewer open/sibling-swipe/close so closing the viewer scrolls back to the file we ended
+  // on (even when swiping far down a virtualized folder list).
+  useEffect(() => {
+    const prev = viewerTrackRef.current;
+    if (route.viewer) {
+      if (!prev.currentPath || prev.machine !== route.viewer.machine) {
+        viewerTrackRef.current = {
+          machine: route.viewer.machine,
+          openedPath: route.viewer.path,
+          currentPath: route.viewer.path,
+        };
+      } else {
+        viewerTrackRef.current = {
+          ...prev,
+          currentPath: route.viewer.path,
+        };
+      }
+      return;
+    }
+    if (prev.currentPath) {
+      const closed = prev;
+      viewerTrackRef.current = { machine: null, openedPath: null, currentPath: null };
+      if (closed.machine && closed.machine === activeFolderMachine) {
+        const swipedToOther = closed.currentPath !== closed.openedPath;
+        returnTokenRef.current += 1;
+        setReturnTarget({
+          machine: closed.machine,
+          path: closed.currentPath,
+          onlyIfOffscreen: !swipedToOther,
+          token: returnTokenRef.current,
+        });
+      }
+    }
+  }, [route.viewer?.machine, route.viewer?.path, activeFolderMachine]);
+
+  // Returning from a subfolder (`dir/Sub` -> `dir`) scrolls `dir/Sub` into view if off-screen.
+  useEffect(() => {
+    const prev = prevFolderRef.current;
+    const curMachine = activeFolderMachine || null;
+    const curPath = activeFolderPath || null;
+    prevFolderRef.current = { machine: curMachine, path: curPath };
+    if (
+      prev.machine &&
+      curMachine === prev.machine &&
+      prev.path &&
+      curPath &&
+      prev.path !== curPath
+    ) {
+      const parentOfPrev = parentFilePath(prev.path);
+      if (
+        parentOfPrev &&
+        (parentOfPrev === curPath || (curPath === '~' && parentOfPrev === resolvedFolderPath))
+      ) {
+        returnTokenRef.current += 1;
+        setReturnTarget({
+          machine: curMachine,
+          path: prev.path,
+          onlyIfOffscreen: true,
+          token: returnTokenRef.current,
+        });
+      }
+    }
+  }, [activeFolderMachine, activeFolderPath, resolvedFolderPath]);
 
   useEffect(() => {
     setResolvedFolderPath(activeFolderPath || '~');
@@ -2899,6 +4584,20 @@ export function FilesView({
     [machineCapsFor, link],
   );
 
+  // Shows a file or folder on this computer in the file manager (desktop app only).
+  const revealLocalEntry = useCallback(
+    (machine, entry) => {
+      if (typeof link?.revealLocalFile !== 'function') return;
+      link.revealLocalFile({ machine, path: entry.path }).catch((err) => {
+        onToast(
+          plainErrorMessage(err, "Couldn't show this in its folder.", { technical, deviceNoun }),
+          { tone: 'error' },
+        );
+      });
+    },
+    [link, onToast, technical, deviceNoun],
+  );
+
   const requestDelete = useCallback(
     (machine, items) => {
       const targetCaps = machineCapsFor(machine);
@@ -2948,6 +4647,14 @@ export function FilesView({
             }
           }
           filesActions.endSelect();
+          if (
+            musicController &&
+            musicState?.loaded &&
+            musicState.machine === machine &&
+            items.some((i) => i.path === musicState.path)
+          ) {
+            musicController.dismiss();
+          }
           if (route.viewer && items.some((i) => i.path === route.viewer.path)) {
             filesActions.closeViewer();
           }
@@ -2963,7 +4670,7 @@ export function FilesView({
         },
       });
     },
-    [machineCapsFor, onRequestConfirm, capsStore, folderChanges, link, filesActions, route.viewer, loadFavourites, onToast],
+    [machineCapsFor, onRequestConfirm, capsStore, folderChanges, link, filesActions, route.viewer, loadFavourites, onToast, musicController, musicState],
   );
 
   // Wire bulk selection actions triggered from the shell dock.
@@ -2987,6 +4694,24 @@ export function FilesView({
       },
     });
   }, [filesActions, startDownload, toggleStar, requestDelete]);
+
+  const openItemSheet = useCallback(
+    (machine, entry, { canSelect = false } = {}) => {
+      if (!machine || !entry) return;
+      filesActions.openSheet({ kind: 'item', machine, entry, canSelect });
+    },
+    [filesActions],
+  );
+
+  const handleReturnHandled = useCallback((token) => {
+    setReturnTarget((cur) => (cur && cur.token === token ? null : cur));
+  }, []);
+
+  // Clear any stale return target when toggling view mode, sort, or filter so switching views
+  // never unexpectedly re-scrolls to a previously viewed file.
+  useEffect(() => {
+    setReturnTarget(null);
+  }, [filesState.viewModeOverride, filesState.sortPref.sort, filesState.sortPref.order, filesState.kindFilter]);
 
   const folderViewEl = activeFolderMachine
     ? html`
@@ -3029,6 +4754,7 @@ export function FilesView({
           }}
           onNavigateFolder=${navigateFolder}
           onOpenFile=${openFile}
+          onOpenItemSheet=${openItemSheet}
           onToggleSelect=${filesActions.toggleSelect}
           onStartSelectWith=${filesActions.startSelect}
           onToggleStar=${toggleStar}
@@ -3059,6 +4785,8 @@ export function FilesView({
           wide=${wide}
           hideWideChrome=${wide}
           reloadToken=${reloadToken}
+          returnTarget=${returnTarget}
+          onReturnHandled=${handleReturnHandled}
         />
       `
     : null;
@@ -3095,6 +4823,7 @@ export function FilesView({
           onRegisterRefresh=${wide ? null : onRegisterRefresh}
           onNavigateFolder=${navigateFolder}
           onOpenFile=${openFile}
+          onOpenItemSheet=${openItemSheet}
           onResultCountChange=${(summary) => {
             setWideSearchSummary(summary);
             filesActions.setSearchSummary(summary);
@@ -3115,6 +4844,7 @@ export function FilesView({
           caps=${localCaps}
           onNavigateFolder=${navigateFolder}
           onOpenFile=${openFile}
+          onOpenItemSheet=${openItemSheet}
           onTogglePin=${(item) => togglePin(item.machine, { path: item.path, name: item.label })}
           onRemoveFav=${(item) => toggleStar(item.machine, { path: item.path, name: item.label })}
         />
@@ -3127,6 +4857,7 @@ export function FilesView({
           deviceNoun=${deviceNoun}
           technical=${technical}
           onOpenFile=${openFile}
+          onOpenItemSheet=${openItemSheet}
         />
       `;
     }
@@ -3163,6 +4894,7 @@ export function FilesView({
         wide=${false}
         onNavigate=${navigateHref}
         onOpenFile=${openFile}
+        onOpenItemSheet=${openItemSheet}
         onStartSearch=${(q) =>
           navigateHref(routeHref({ section: 'files', view: 'search', query: { q: q || '', kinds: [], size: '', changed: '' } }))}
       />
@@ -3247,6 +4979,7 @@ export function FilesView({
         activeSyncId=${route.view === 'sync' ? route.syncId : null}
         onNavigate=${navigateHref}
         onOpenFile=${openFile}
+        onOpenItemSheet=${openItemSheet}
         onStartSearch=${(q) =>
           navigateHref(
             routeHref({ section: 'files', view: 'search', query: { q: q || '', kinds: [], size: '', changed: '' } }),
@@ -3265,9 +4998,13 @@ export function FilesView({
     if (route.view === 'home' && !activeFolderMachine) {
       rightEmpty = 'Choose a place on the left.';
     } else if (showingFolder) {
-      const folderName = folderDisplayName(resolvedFolderPath, { technical });
+      const activeHomePath = folderChanges?.getHome?.(activeFolderMachine) || null;
+      const folderName = folderDisplayName(resolvedFolderPath, { technical, homePath: activeHomePath });
       const isReachable = activeMachineObj ? activeMachineObj.reachable : true;
-      const crumbs = splitFileCrumbs(activeFolderMachine, resolvedFolderPath, { technical });
+      const crumbs = splitFileCrumbs(activeFolderMachine, resolvedFolderPath, {
+        technical,
+        homePath: activeHomePath,
+      });
       rightTitle = folderName;
       rightFact =
         isReachable && folderSummary.totalCount != null && folderSummary.totalCount > 0
@@ -3465,6 +5202,8 @@ export function FilesView({
               caps=${viewerCaps}
               capsStore=${capsStore}
               thumbCache=${thumbCache}
+              musicController=${musicController}
+              musicState=${musicState}
               onRegisterPopState=${onRegisterPopState}
               deviceNoun=${deviceNoun}
               technical=${technical}
@@ -3543,6 +5282,38 @@ export function FilesView({
           `
         : null}
 
+      ${sheet?.kind === 'item'
+        ? (() => {
+            const itemFav = favourites.find(
+              (f) => f.machine === sheet.machine && f.path === sheet.entry?.path,
+            );
+            return html`
+              <${ItemSheet}
+                machine=${sheet.machine}
+                entry=${sheet.entry}
+                caps=${machineCapsFor(sheet.machine)}
+                deviceNoun=${deviceNoun}
+                technical=${technical}
+                isStarred=${Boolean(itemFav)}
+                isPinned=${Boolean(itemFav?.pinned)}
+                onStartSelect=${sheet.canSelect ? (p) => filesActions.startSelect(p) : null}
+                onSendTo=${(items) =>
+                  filesActions.openSheet({ kind: 'send', sourceMachine: sheet.machine, items })}
+                onDownload=${(item) => startDownload(sheet.machine, [item])}
+                onReveal=${machineCapsFor(sheet.machine).hasReveal && link?.isLocalMachine?.(sheet.machine) === true
+                  ? (item) => revealLocalEntry(sheet.machine, item)
+                  : null}
+                onToggleStar=${(item) => toggleStar(sheet.machine, item)}
+                onTogglePin=${(item) => togglePin(sheet.machine, item)}
+                onRename=${(item) =>
+                  filesActions.openSheet({ kind: 'rename', machine: sheet.machine, entry: item })}
+                onDelete=${(items) => requestDelete(sheet.machine, items)}
+                onClose=${filesActions.closeSheet}
+              />
+            `;
+          })()
+        : null}
+
       ${sheet?.kind === 'more'
         ? html`
             <${FolderMoreSheet}
@@ -3607,6 +5378,14 @@ export function FilesView({
               onRenamed=${(nextPath) => {
                 if (!folderChanges) setReloadToken((n) => n + 1);
                 loadFavourites();
+                if (
+                  musicController &&
+                  musicState?.loaded &&
+                  musicState.machine === sheet.machine &&
+                  musicState.path === sheet.entry.path
+                ) {
+                  musicController.dismiss();
+                }
                 if (route.viewer && route.viewer.path === sheet.entry.path) {
                   const href = routeHref({ ...route, viewer: { machine: sheet.machine, path: nextPath } });
                   window.history.replaceState(window.history.state, '', href);
@@ -3784,6 +5563,7 @@ export function MachineFilesBrowser({
             viewer: { machine: m, path: entry.path },
           });
         }}
+        onOpenItemSheet=${(m, entry) => openSheet({ kind: 'item', machine: m, entry })}
         onEnsureAwake=${onEnsureAwake}
         onOpenSearch=${(q, m, p) => {
           window.location.hash = routeHref({
@@ -3812,6 +5592,18 @@ export function MachineFilesBrowser({
               kindFilter=${kindFilter}
               onChange=${setSortPref}
               onChangeKind=${setKindFilter}
+              onClose=${closeSheet}
+            />
+          `
+        : null}
+      ${activeSheet?.kind === 'item'
+        ? html`
+            <${ItemSheet}
+              machine=${activeSheet.machine || machine.name}
+              entry=${activeSheet.entry}
+              caps=${caps}
+              deviceNoun=${deviceNoun}
+              technical=${technical}
               onClose=${closeSheet}
             />
           `
@@ -4110,5 +5902,3 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
 
   return null;
 }
-
-export { selectAllEntries, selectionSummary, toggleSelection };

@@ -592,10 +592,9 @@ async fn act(
                     name,
                 )
                 .await;
-                return Err(ErrorBody {
-                    message: format!("{} {after}", error.message),
-                    ..error
-                });
+                let mut error = error;
+                error.message = format!("{} {after}", error.message);
+                return Err(error);
             }
         },
     };
@@ -1182,7 +1181,7 @@ async fn ask(
         Answer::Unknown(why) => {
             let hint = match check {
                 Check::Logind(_) => {
-                    "legion asks logind before scheduling, because the scheduled command cannot report a refusal back. Set sudo = true under [power] in node.toml to have sudo asked instead."
+                    "legion asks logind before scheduling, also with sudo = true, because the scheduled command cannot report a refusal back. Run the command in details.asked as this account to see why it fails; logind answers \"Access denied\" when polkit is not installed."
                 }
                 Check::Sudo(_) => {
                     "Make sure sudo is installed and works without a password for the command in details.argv, or set sudo = false under [power] in node.toml."

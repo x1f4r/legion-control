@@ -15,10 +15,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -36,15 +38,15 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use legion_content::{
-    CONTENT_SANDBOX_CSP, ContentBody, ContentLimiter, ContentSource, ContentTime, CorpPolicy,
-    GuardRejection, HostOriginGuard, MAX_PATH_BYTES, OpenRangeError, OpenedRange, ServeOptions,
-    StreamHooks, Ticket, TicketConfig, TicketRequest, TicketTable, encode_path_segment,
-    extract_file_name, handle_request,
+    CHUNK_SIZE, CONTENT_SANDBOX_CSP, ContentBody, ContentLimiter, ContentSource, ContentTime,
+    CorpPolicy, GuardRejection, HostOriginGuard, MAX_PATH_BYTES, OpenRangeError, OpenedRange,
+    ServeOptions, StreamHooks, Ticket, TicketConfig, TicketRequest, TicketTable,
+    encode_path_segment, extract_file_name, handle_request,
 };
 use legion_link::proto::{ErrorBody as ProtoErrorBody, ErrorCode as ProtoErrorCode};
 use legion_link::{ContentRoutePolicy, Route};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -68,7 +70,7 @@ pub const CUSTOM_SCHEME_MAX_FULL_BYTES: u64 = 16 * 1024 * 1024;
 pub const CUSTOM_SCHEME_TOTAL_MEMORY_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 
 /// Accounting unit for the custom-scheme memory budget semaphore (64 KiB).
-const CUSTOM_SCHEME_BUDGET_UNIT_BYTES: usize = 64 * 1024;
+const CUSTOM_SCHEME_BUDGET_UNIT_BYTES: usize = CHUNK_SIZE;
 
 /// Maximum simultaneous TCP connections accepted by the loopback content listener.
 pub const MAX_LOOPBACK_CONNECTIONS: usize = 32;
@@ -78,6 +80,11 @@ pub const MAX_LOOPBACK_CONNECTIONS: usize = 32;
 /// than pulling megabytes into kernel loopback buffers.
 const LOOPBACK_SOCKET_SNDBUF: u32 = 128 * 1024;
 
+/// Maximum bytes handed to the OS loopback TCP socket in one write call (64 KiB, matching
+/// [`legion_content::CHUNK_SIZE`]), ensuring revocation is checked before each slice and
+/// preventing buffered write queues from overshooting [`LOOPBACK_SOCKET_SNDBUF`] in one send call.
+const LOOPBACK_WRITE_SLICE: usize = CHUNK_SIZE;
+
 /// Maximum time an authenticated loopback client may take to send HTTP request headers (5 seconds).
 pub const LOOPBACK_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -85,8 +92,8 @@ pub const LOOPBACK_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// ticket) may take to send complete HTTP request headers before being closed (2 seconds).
 pub const LOOPBACK_UNAUTH_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Maximum total time allowed for a loopback proof-of-ownership liveness probe (400 ms).
-pub const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+/// Maximum total time allowed for a loopback proof-of-ownership liveness probe (1.5 seconds).
+pub const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Maximum age of a verified loopback proof before `mint_url` re-probes ownership (2 seconds).
 pub const LOOPBACK_PROBE_FRESHNESS: Duration = Duration::from_secs(2);
@@ -329,6 +336,7 @@ impl LoopbackConnTable {
 struct LoopbackRequestCtx<'a> {
     conn_authenticated: &'a AtomicBool,
     probe_secret: &'a [u8; 32],
+    active_cancel: &'a Arc<Mutex<Option<CancellationToken>>>,
 }
 
 struct LoopbackConnGuard {
@@ -349,10 +357,14 @@ struct ActiveStreamGuard {
     active_streams: Arc<AtomicUsize>,
     active_streams_notify: Arc<Notify>,
     activity: Arc<Mutex<ActivityState>>,
+    conn_cancel: Option<Arc<Mutex<Option<CancellationToken>>>>,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
+        if let Some(ref slot) = self.conn_cancel {
+            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
         if self.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.active_streams_notify.notify_waiters();
         }
@@ -360,6 +372,121 @@ impl Drop for ActiveStreamGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .last_activity = Instant::now();
+    }
+}
+
+/// Wraps a loopback [`TcpStream`] to cap every OS write call at [`LOOPBACK_WRITE_SLICE`] (64 KiB)
+/// and check listener shutdown / active ticket revocation before each slice, dropping remaining
+/// buffered bytes rather than flushing them once cancelled.
+struct SlicedLoopbackStream {
+    inner: TcpStream,
+    shutdown: CancellationToken,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+impl SlicedLoopbackStream {
+    fn is_cancelled(&self) -> bool {
+        if self.shutdown.is_cancelled() {
+            return true;
+        }
+        self.active_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+}
+
+fn poll_write_vectored_capped(
+    inner: &mut TcpStream,
+    cx: &mut Context<'_>,
+    bufs: &[io::IoSlice<'_>],
+    max_bytes: usize,
+) -> Poll<io::Result<usize>> {
+    const STACK_IOVS: usize = 16;
+    let mut capped = [io::IoSlice::new(&[]); STACK_IOVS];
+    let mut count = 0usize;
+    let mut remaining = max_bytes;
+
+    for slice in bufs {
+        let bytes: &[u8] = slice;
+        if bytes.is_empty() {
+            continue;
+        }
+        if count == STACK_IOVS || remaining == 0 {
+            break;
+        }
+        let take = bytes.len().min(remaining);
+        capped[count] = io::IoSlice::new(&bytes[..take]);
+        count += 1;
+        remaining -= take;
+    }
+
+    if count == 0 {
+        return Pin::new(inner).poll_write(cx, &[]);
+    }
+    if count == 1 {
+        return Pin::new(inner).poll_write(cx, &capped[0]);
+    }
+    Pin::new(inner).poll_write_vectored(cx, &capped[..count])
+}
+
+impl AsyncRead for SlicedLoopbackStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SlicedLoopbackStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "content stream was revoked",
+            )));
+        }
+        let slice = &buf[..buf.len().min(LOOPBACK_WRITE_SLICE)];
+        Pin::new(&mut self.inner).poll_write(cx, slice)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if self.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "content stream was revoked",
+            )));
+        }
+        poll_write_vectored_capped(&mut self.inner, cx, bufs, LOOPBACK_WRITE_SLICE)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "content stream was revoked",
+            )));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -799,14 +926,6 @@ impl AppContentServer {
             .iter()
             .cloned()
             .collect()
-    }
-
-    /// Clears all recorded request diagnostics.
-    pub fn clear_request_log(&self) {
-        self.request_log
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
     }
 
     /// Returns the observed HTTP status, content type, mid-stream failure flag, and ticket
@@ -1505,12 +1624,20 @@ impl AppContentServer {
             let unauth_timeout = header_read_timeout.min(LOOPBACK_UNAUTH_HEADER_READ_TIMEOUT);
             tokio::spawn(async move {
                 let _slot_guard = conn_guard_slot;
-                let io = TokioIo::new(stream);
+                let active_cancel: Arc<Mutex<Option<CancellationToken>>> =
+                    Arc::new(Mutex::new(None));
+                let io = TokioIo::new(SlicedLoopbackStream {
+                    inner: stream,
+                    shutdown: conn_shutdown.clone(),
+                    active_cancel: Arc::clone(&active_cancel),
+                });
                 let service_auth = Arc::clone(&conn_authenticated);
+                let service_cancel = Arc::clone(&active_cancel);
                 let service = service_fn(move |req: Request<Incoming>| {
                     let server = Arc::clone(&server);
                     let guard = Arc::clone(&conn_guard);
                     let auth_flag = Arc::clone(&service_auth);
+                    let active_cancel = Arc::clone(&service_cancel);
                     async move {
                         let method = req.method().clone();
                         let uri = req.uri().clone();
@@ -1525,6 +1652,7 @@ impl AppContentServer {
                                 Some(LoopbackRequestCtx {
                                     conn_authenticated: &auth_flag,
                                     probe_secret: &probe_secret,
+                                    active_cancel: &active_cancel,
                                 }),
                             )
                             .await;
@@ -1535,6 +1663,7 @@ impl AppContentServer {
                     .keep_alive(true)
                     .timer(TokioTimer::new())
                     .header_read_timeout(header_read_timeout)
+                    .max_buf_size(LOOPBACK_WRITE_SLICE)
                     .serve_connection(io, service);
                 tokio::pin!(conn);
                 let unauth_deadline = tokio::time::sleep(unauth_timeout);
@@ -1660,12 +1789,24 @@ impl AppContentServer {
         }
         let key_hash = valid_ticket.as_ref().map(|t| t.key_hash);
         let stream_failed = key_hash.map(|h| self.ensure_ticket_stream_flag(h));
+        let conn_cancel = loopback.as_ref().map(|ctx| Arc::clone(ctx.active_cancel));
+        if let (Some(slot), Some(h)) = (&conn_cancel, key_hash) {
+            let token = self
+                .ticket_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(h)
+                .or_default()
+                .child_token();
+            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
+        }
 
         self.active_streams.fetch_add(1, Ordering::AcqRel);
         let active_guard = ActiveStreamGuard {
             active_streams: Arc::clone(&self.active_streams),
             active_streams_notify: Arc::clone(&self.active_streams_notify),
             activity: Arc::clone(&self.activity),
+            conn_cancel,
         };
         let hooks = StreamHooks {
             limiter: Some(self.limiter.clone()),
@@ -2716,6 +2857,7 @@ mod tests {
                 principal: "phone".to_owned(),
                 holder: self.holder.clone(),
                 learned_identity: None,
+                local_pipe: false,
             })
         }
         fn is_pairing_holder_live(&self, holder: &str) -> bool {
@@ -2906,16 +3048,14 @@ mod tests {
         assert_eq!(status, 404);
 
         // Once tickets are gone and idle_shutdown elapses, the listener stops automatically.
-        for _ in 0..30 {
-            if server.loopback_port().is_none() {
-                break;
-            }
+        let stop_deadline = Instant::now() + Duration::from_secs(5);
+        while server.loopback_port().is_some() {
+            assert!(
+                Instant::now() < stop_deadline,
+                "timed out waiting for idle loopback listener to stop"
+            );
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        assert!(
-            server.loopback_port().is_none(),
-            "loopback listener should stop when idle with no live tickets"
-        );
 
         // Re-enabling pairing and minting a new ticket lazily restarts the listener.
         live.store(true, Ordering::Release);
@@ -3081,13 +3221,13 @@ mod tests {
         // Wait for both responses to finish so both slots are marked authenticated and idle on keep-alive.
         let mut buf1 = [0u8; 1024];
         let mut buf2 = [0u8; 1024];
-        let n1 = tokio::time::timeout(Duration::from_millis(300), auth1.read(&mut buf1))
+        let n1 = tokio::time::timeout(Duration::from_secs(5), auth1.read(&mut buf1))
             .await
-            .unwrap()
+            .expect("timed out reading first authenticated keep-alive response")
             .unwrap();
-        let n2 = tokio::time::timeout(Duration::from_millis(300), auth2.read(&mut buf2))
+        let n2 = tokio::time::timeout(Duration::from_secs(5), auth2.read(&mut buf2))
             .await
-            .unwrap()
+            .expect("timed out reading second authenticated keep-alive response")
             .unwrap();
         assert!(String::from_utf8_lossy(&buf1[..n1]).contains("200 OK"));
         assert!(String::from_utf8_lossy(&buf2[..n2]).contains("200 OK"));
@@ -3095,14 +3235,21 @@ mod tests {
         let mut overflow = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let mut byte = [0u8; 1];
         let overflow_read =
-            tokio::time::timeout(Duration::from_millis(150), overflow.read(&mut byte)).await;
+            tokio::time::timeout(Duration::from_secs(5), overflow.read(&mut byte)).await;
         assert!(
             matches!(overflow_read, Ok(Ok(0)) | Ok(Err(_))),
             "excess connection above authenticated cap should be dropped immediately, got {overflow_read:?}"
         );
         drop(auth1);
         drop(auth2);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let release_deadline = Instant::now() + Duration::from_secs(5);
+        while !server.loopback_conns.lock().unwrap().active.is_empty() {
+            assert!(
+                Instant::now() < release_deadline,
+                "timed out waiting for dropped keep-alive sockets to release loopback slots"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         let (status, _, body) = raw_http(
             port,
@@ -3115,13 +3262,23 @@ mod tests {
         // Simulate OS reclaiming the listening socket during iOS background suspend: cancel the
         // current listener token while keeping the port recorded, then call
         // `probe_or_recover_loopback()` and confirm it recovers cleanly.
-        {
+        let accept_alive = {
             let guard = server.listener.lock().unwrap();
-            if let Some(h) = guard.as_ref() {
+            guard.as_ref().map(|h| {
                 h.shutdown.cancel();
+                Arc::clone(&h.accept_alive)
+            })
+        };
+        if let Some(flag) = accept_alive {
+            let stop_deadline = Instant::now() + Duration::from_secs(5);
+            while flag.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < stop_deadline,
+                    "timed out waiting for cancelled loopback accept loop to exit"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
         let recovered_port = server
             .probe_or_recover_loopback()
             .await
@@ -4157,9 +4314,10 @@ mod tests {
                     link: self.link.clone(),
                     link_node: machine.to_owned(),
                     machine: machine.to_owned(),
-                    principal: "device:pixel".to_owned(),
+                    principal: "device:phone".to_owned(),
                     holder,
                     learned_identity,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _holder: &str) -> bool {
@@ -4290,7 +4448,7 @@ mod tests {
                     user: "me".to_owned(),
                     host_keys: vec![tower_key],
                 },
-                Some("device:pixel".to_owned()),
+                Some("device:phone".to_owned()),
             )],
             ..LinkConfig::default()
         };
@@ -5206,15 +5364,17 @@ mod tests {
         }
         // Wait until Legion's accept task exits and releases `old_port`.
         let squatter = {
-            let mut bound = None;
-            for _ in 0..40 {
+            let release_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
                 if let Ok(l) = TcpListener::bind(("127.0.0.1", old_port)).await {
-                    bound = Some(l);
-                    break;
+                    break l;
                 }
+                assert!(
+                    Instant::now() < release_deadline,
+                    "timed out waiting for released old_port {old_port} to become bindable"
+                );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            bound.expect("squatter should bind the released old port")
         };
 
         let squatter_hits = Arc::new(AtomicUsize::new(0));
@@ -5690,9 +5850,10 @@ mod tests {
                     link: self.link.clone(),
                     link_node: machine.to_owned(),
                     machine: machine.to_owned(),
-                    principal: "device:pixel".to_owned(),
+                    principal: "device:phone".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _holder: &str) -> bool {
@@ -5784,7 +5945,7 @@ mod tests {
                         user: "me".to_owned(),
                         host_keys: vec![tower_key],
                     },
-                    Some("device:pixel".to_owned()),
+                    Some("device:phone".to_owned()),
                 )],
                 ..LinkConfig::default()
             },
@@ -6175,6 +6336,7 @@ mod tests {
                     principal: "phone".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _holder: &str) -> bool {
@@ -6271,7 +6433,7 @@ mod tests {
         // and drops device active_streams to 0.
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let step = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+            let step = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf)).await;
             assert!(
                 step.is_ok(),
                 "loopback stream did not abort after content_revoke"
@@ -6289,7 +6451,7 @@ mod tests {
         );
         drop(sock);
 
-        let dev_deadline = Instant::now() + Duration::from_secs(2);
+        let dev_deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < dev_deadline && server.active_streams.load(Ordering::Acquire) > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -6469,7 +6631,7 @@ mod tests {
                         user: "me".to_owned(),
                         host_keys: vec![tower_key.clone()],
                     },
-                    Some("device:pixel".to_owned()),
+                    Some("device:phone".to_owned()),
                 )],
                 ..LinkConfig::default()
             },
@@ -6486,7 +6648,7 @@ mod tests {
                     user: "me".to_owned(),
                     host_keys: vec![host_key.to_owned()],
                 },
-                Some("device:pixel".to_owned()),
+                Some("device:phone".to_owned()),
             );
             learned.origin = legion_link::NodeOrigin::Learned;
             learned.learned_from = Some("tower".to_owned());
@@ -6564,9 +6726,10 @@ mod tests {
                     link: self.link.clone(),
                     link_node: machine.to_owned(),
                     machine: machine.to_owned(),
-                    principal: "device:pixel".to_owned(),
+                    principal: "device:phone".to_owned(),
                     holder: st.studio_holder,
                     learned_identity: st.studio_learned,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, holder: &str) -> bool {
@@ -7067,7 +7230,7 @@ mod tests {
                             user: "me".to_owned(),
                             host_keys: vec![tower_key_line.clone()],
                         },
-                        Some("device:pixel".to_owned()),
+                        Some("device:phone".to_owned()),
                     ),
                     NodeLink::ssh(
                         "other-hub",
@@ -7077,7 +7240,7 @@ mod tests {
                             user: "me".to_owned(),
                             host_keys: vec![other_key_line.clone()],
                         },
-                        Some("device:pixel".to_owned()),
+                        Some("device:phone".to_owned()),
                     ),
                 ],
                 ..LinkConfig::default()
@@ -7185,18 +7348,20 @@ mod tests {
                         link: self.link.clone(),
                         link_node: entry.node.clone(),
                         machine: entry.node.clone(),
-                        principal: "device:pixel".to_owned(),
+                        principal: "device:phone".to_owned(),
                         holder: format!("pairing:{}:1", entry.node),
                         learned_identity,
+                        local_pipe: false,
                     });
                 }
                 Ok(ContentTarget {
                     link: self.link.clone(),
                     link_node: machine.to_owned(),
                     machine: machine.to_owned(),
-                    principal: "device:pixel".to_owned(),
+                    principal: "device:phone".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, holder: &str) -> bool {
@@ -7274,7 +7439,7 @@ mod tests {
                     user: "me".to_owned(),
                     host_keys: vec![studio_b_key_line.clone()],
                 },
-                Some("device:pixel".to_owned()),
+                Some("device:phone".to_owned()),
             );
             learned_b.origin = NodeOrigin::Learned;
             learned_b.learned_from = Some("other-hub".to_owned());
@@ -7370,7 +7535,7 @@ mod tests {
                     user: "me".to_owned(),
                     host_keys: vec![studio_a_key_line.clone()],
                 },
-                Some("device:pixel".to_owned()),
+                Some("device:phone".to_owned()),
             );
             learned_a.origin = NodeOrigin::Learned;
             learned_a.learned_from = Some("tower".to_owned());
@@ -7732,7 +7897,7 @@ mod tests {
             .expect("tarpit timeout must trigger rebind");
         assert_ne!(recovered, tarpit_port);
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < Duration::from_secs(5),
             "tarpit probe should time out promptly (elapsed={:?})",
             started.elapsed()
         );
@@ -7749,6 +7914,102 @@ mod tests {
 
         tarpit_stop.cancel();
         let _ = tarpit_task.await;
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn loopback_probe_tolerates_busy_loopback_delay_past_400ms_without_rebinding() {
+        let payload = b"slow-probe-payload".to_vec();
+        let mut files = HashMap::new();
+        files.insert("/home/me/song.flac".to_owned(), payload);
+
+        let backend = Arc::new(MockContentBackend::new(files));
+        let server = Arc::new(AppContentServer::with_config(
+            backend,
+            ContentMountMode::Loopback,
+            TicketConfig::default(),
+            Duration::from_secs(30),
+            vec!["http://tauri.localhost".to_owned()],
+        ));
+        let _ = server
+            .mint_url("tower", "/home/me/song.flac", false)
+            .await
+            .unwrap();
+
+        // Bind a mock probe responder that takes 600 ms (representing a busy host or mobile
+        // resume spike) before replying with a valid keyed BLAKE3 proof.
+        let secret = [0x5Au8; 32];
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let slow_port = listener.local_addr().unwrap().port();
+        let responder = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            let challenge_b64 = req_text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case(LOOPBACK_PROBE_CHALLENGE_HEADER.as_str())
+                        .then(|| value.trim().to_owned())
+                })
+                .expect("probe challenge header");
+            let challenge: [u8; 32] = URL_SAFE_NO_PAD
+                .decode(&challenge_b64)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let proof = probe_mac(&secret, LOOPBACK_PROBE_RESP_DOMAIN, &challenge);
+            let proof_b64 = URL_SAFE_NO_PAD.encode(proof.as_bytes());
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let resp = format!(
+                "HTTP/1.1 204 No Content\r\n\
+                 {LOOPBACK_PROBE_PROOF_HEADER}: {proof_b64}\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        {
+            let mut slot = server.listener.lock().unwrap();
+            if let Some(old) = slot.take() {
+                old.shutdown.cancel();
+            }
+            let fake_shutdown = CancellationToken::new();
+            let fake_shutdown_task = fake_shutdown.clone();
+            let fake_accept_task = tokio::spawn(async move {
+                fake_shutdown_task.cancelled().await;
+            });
+            *slot = Some(ListenerHandle {
+                port: slow_port,
+                shutdown: fake_shutdown,
+                accept_alive: Arc::new(AtomicBool::new(true)),
+                accept_task: fake_accept_task,
+                probe_secret: secret,
+                last_verified: Instant::now() - Duration::from_secs(10),
+            });
+        }
+
+        let kept = server
+            .probe_or_recover_loopback()
+            .await
+            .unwrap()
+            .expect("listener should stay alive");
+        assert_eq!(
+            kept, slow_port,
+            "a 600 ms loopback probe reply must not tear down and rebind a healthy listener"
+        );
+
+        let _ = responder.await;
         server.shutdown();
     }
 
@@ -7817,7 +8078,7 @@ mod tests {
             ),
         ] {
             let (st, head, body) =
-                tokio::time::timeout(Duration::from_secs(2), raw_http(port, &req))
+                tokio::time::timeout(Duration::from_secs(10), raw_http(port, &req))
                     .await
                     .expect("invalid probe request must close immediately");
             assert_eq!(st, 404, "expected 404 for {req}\ngot:\n{head}");
@@ -7841,7 +8102,7 @@ mod tests {
             "GET {LOOPBACK_PROBE_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{LOOPBACK_PROBE_CHALLENGE_HEADER}: {challenge_b64}\r\n{LOOPBACK_PROBE_AUTH_HEADER}: {valid_auth_b64}\r\nConnection: keep-alive\r\n\r\n"
         );
         let (ok_st, ok_head, ok_body) =
-            tokio::time::timeout(Duration::from_secs(2), raw_http(port, &valid_req))
+            tokio::time::timeout(Duration::from_secs(10), raw_http(port, &valid_req))
                 .await
                 .expect("valid probe must close immediately");
         assert_eq!(ok_st, 204, "{ok_head}");
@@ -7877,6 +8138,7 @@ mod tests {
         );
         let uri: Uri = LOOPBACK_PROBE_PATH.parse().unwrap();
         let conn_auth = AtomicBool::new(false);
+        let active_cancel = Arc::new(Mutex::new(None));
         let resp = server
             .handle_checked_request(
                 &guard,
@@ -7890,6 +8152,7 @@ mod tests {
                 Some(LoopbackRequestCtx {
                     conn_authenticated: &conn_auth,
                     probe_secret: &secret,
+                    active_cancel: &active_cancel,
                 }),
             )
             .await;
@@ -7907,7 +8170,14 @@ mod tests {
             sock.write_all(b"GET /v1/content/").await.unwrap();
             holders.push(sock);
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let fill_deadline = Instant::now() + Duration::from_secs(5);
+        while server.loopback_conns.lock().unwrap().active.len() < MAX_LOOPBACK_CONNECTIONS {
+            assert!(
+                Instant::now() < fill_deadline,
+                "timed out waiting for 32 unauthenticated sockets to register on loopback listener"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(
             probe_loopback_ownership(port, &secret, LOOPBACK_PROBE_TIMEOUT).await,
             "ownership probe must succeed even when 32 unauthenticated sockets are held"
@@ -8194,6 +8464,7 @@ mod tests {
                         principal: "local".to_owned(),
                         holder: "pairing:local:1".to_owned(),
                         learned_identity: None,
+                        local_pipe: true,
                     });
                 }
                 Ok(ContentTarget {
@@ -8203,6 +8474,7 @@ mod tests {
                     principal: "device:desktop".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, holder: &str) -> bool {

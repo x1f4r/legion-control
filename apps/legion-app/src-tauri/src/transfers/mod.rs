@@ -17,6 +17,7 @@ pub mod desktop;
 pub mod file_policy;
 #[cfg(target_os = "ios")]
 pub mod ios;
+mod local;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -175,6 +176,13 @@ pub struct TransferError {
     /// Optional structured sub-reason (for example `"no_handler"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The error's structured details, as [`AppError`] carries them, so the interface can tell a
+    /// sealed-session refusal or a relay's failure from this device having no app for a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    /// [`AppError::local`]: this device's own router wrote the error.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local: bool,
 }
 
 impl From<&AppError> for TransferError {
@@ -194,6 +202,8 @@ impl From<&AppError> for TransferError {
             message: err.message.clone(),
             hint: err.hint.clone(),
             reason,
+            details: err.details.clone(),
+            local: err.local,
         }
     }
 }
@@ -305,14 +315,27 @@ pub struct TransferIdResult {
 /// Result returned immediately by `transfer_open_externally`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenExternallyResult {
-    /// Identifier of the queued or reused transfer.
+    /// Identifier of the queued or reused transfer. Empty, and left out of the reply, when a file
+    /// on this computer was opened in place: there is no transfer to name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     /// Always true when queued or opened cleanly.
     pub ok: bool,
-    /// True when an unchanged cached copy was already on this device and opened immediately
-    /// without downloading again.
+    /// True when the file opened at once: an unchanged cached copy already on this device, or a
+    /// file on this computer opened in place.
     #[serde(rename = "openedImmediately", default)]
     pub opened_immediately: bool,
+    /// True when a file on this computer was opened where it is, with no copy, no transfer and no
+    /// Activity row.
+    #[serde(rename = "inPlace", default)]
+    pub in_place: bool,
+}
+
+/// Result returned by `reveal_local_file`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevealResult {
+    /// True once the file manager was asked to show the item.
+    pub ok: bool,
 }
 
 /// Pre-selected upload file accepted ONLY in debug builds compiled with the `test-upload-paths`
@@ -601,7 +624,22 @@ pub trait TransferPlatform: Send + Sync + 'static {
         mime: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), AppError>>;
 
-    /// Reveals a finished download in its folder (never executes the file).
+    /// Opens the real file at `path` on this device in its default app, without copying it, and
+    /// reports what the operating system answered (`no_handler`, `not_found`, `denied`, or
+    /// `failed` with the technical reason in `details`). `path` is always one this computer's own
+    /// node returned after checking it, never a string from the page. The default refuses, so
+    /// platforms without a local node (Android, iOS) need nothing.
+    fn open_in_place<'a>(&'a self, _path: &'a Path) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                ErrorCode::Unsupported,
+                "Opening files where they are is not supported on this platform.",
+            ))
+        })
+    }
+
+    /// Reveals a finished download, or a file or folder on this computer, in its folder with the
+    /// item selected (never executes the file).
     fn show_in_folder<'a>(&'a self, _local_path: &'a str) -> BoxFuture<'a, Result<(), AppError>> {
         Box::pin(async {
             Err(AppError::new(
@@ -770,7 +808,6 @@ pub struct TransferManager {
     cleanup_notify: Notify,
     scheduler_started: AtomicBool,
     shutdown_token: CancellationToken,
-    #[allow(dead_code)]
     id_salt: AtomicU64,
     #[cfg(test)]
     download_pause_once: Mutex<Option<Arc<DownloadPauseGate>>>,
@@ -1521,12 +1558,13 @@ impl TransferManager {
             .map(sanitize_file_name)
             .unwrap_or_else(|| sanitize_file_name(&inferred_name));
         if !can_open_file_name(&display_name) {
-            return Err(
-                AppError::new(ErrorCode::Denied, REFUSED_OPEN_MESSAGE).with_hint(REFUSED_OPEN_HINT)
-            );
+            return Err(self.refused_open_error(&machine_trimmed));
         }
 
         let target = self.backend.content_target(&machine_trimmed)?;
+        if target.is_local_pipe() {
+            return self.open_local_in_place(&target, &path).await;
+        }
 
         // 1) Deduplicate against an already-active external-open download for the exact same file.
         // 2) Otherwise look for the newest completed cache copy we can reuse if unchanged.
@@ -1546,6 +1584,7 @@ impl TransferManager {
                     id: active.transfer.id.clone(),
                     ok: true,
                     opened_immediately: false,
+                    in_place: false,
                 });
             }
             guard
@@ -1630,6 +1669,7 @@ impl TransferManager {
                     id: cached_id,
                     ok: true,
                     opened_immediately: true,
+                    in_place: false,
                 });
             }
         }
@@ -1648,6 +1688,7 @@ impl TransferManager {
             id,
             ok: true,
             opened_immediately: false,
+            in_place: false,
         })
     }
 
@@ -3669,6 +3710,9 @@ impl TransferManager {
         let mut highest_ack_offset: u64 = 0;
         let mut consecutive_cancelled_no_progress: u32 = 0;
         let mut sent_any_bytes = initial.upload_started;
+        // An upload through an unsealed relay stops taking bytes once the machine's ratchet
+        // engages; it is opened again once, over the machine's own route.
+        let mut reopened_after_ratchet = false;
 
         loop {
             if cancel.is_cancelled() {
@@ -3903,6 +3947,7 @@ impl TransferManager {
             };
 
             if let Some(err) = write_err {
+                let refused_by_gate = put.refused_by_gate();
                 let peer_err = put.read_error_after_write_failure().await;
                 if self
                     .verify_uploaded_destination(
@@ -3922,6 +3967,12 @@ impl TransferManager {
                         local_path: None,
                         finalized_in_cache: false,
                     });
+                }
+                if refused_by_gate && !reopened_after_ratchet {
+                    // Nothing more went through the relay; the machine kept what it took, so
+                    // the reopened upload resumes from there over its own route.
+                    reopened_after_ratchet = true;
+                    continue;
                 }
                 let effective_err = peer_err.map(AppError::from).unwrap_or(err);
                 if use_if_exists_fail
@@ -5208,6 +5259,8 @@ mod tests {
 
     struct MockBackend {
         link: Link,
+        /// The one machine transfers may target.
+        machine: &'static str,
     }
 
     impl MockBackend {
@@ -5351,6 +5404,7 @@ mod tests {
             };
             Self {
                 link: Link::with_opener(cfg, link_options, opener),
+                machine: "tower",
             }
         }
     }
@@ -5408,16 +5462,17 @@ mod tests {
             Box::pin(async { Err(AppError::not_paired()) })
         }
         fn content_target(&self, machine: &str) -> Result<ContentTarget, AppError> {
-            if machine != "tower" {
+            if machine != self.machine {
                 return Err(AppError::new(ErrorCode::NotFound, "unknown machine"));
             }
             Ok(ContentTarget {
                 link: self.link.clone(),
-                link_node: "tower".to_owned(),
-                machine: "tower".to_owned(),
+                link_node: self.machine.to_owned(),
+                machine: self.machine.to_owned(),
                 principal: "phone".to_owned(),
                 holder: "pairing:tower:1".to_owned(),
                 learned_identity: None,
+                local_pipe: false,
             })
         }
         fn is_pairing_holder_live(&self, holder: &str) -> bool {
@@ -5683,23 +5738,69 @@ mod tests {
         }
     }
 
+    async fn wait_for_entry(
+        mgr: &TransferManager,
+        id: &str,
+        step: &str,
+        predicate: impl Fn(&DeviceTransfer) -> bool,
+    ) -> DeviceTransfer {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(t) = mgr.list().into_iter().find(|t| t.id == id)
+                && predicate(&t)
+            {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "timed out waiting for transfer {id} ({step}); current: {:?}",
+            mgr.list()
+        );
+    }
+
+    async fn wait_for_finalized_path(
+        mgr: &TransferManager,
+        id: &str,
+        step: &str,
+    ) -> DeviceTransfer {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let recorded = {
+                let guard = mgr
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                !guard.running.contains_key(id)
+                    && guard
+                        .items
+                        .iter()
+                        .find(|r| r.transfer.id == id)
+                        .is_some_and(|r| r.finalized_local_path.is_some())
+            };
+            let persisted = recorded
+                && fs::read_to_string(mgr.queue_file_path())
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<PersistedQueue>(&raw).ok())
+                    .and_then(|q| q.items.into_iter().find(|r| r.transfer.id == id))
+                    .is_some_and(|r| r.finalized_local_path.is_some());
+            if persisted && let Some(t) = mgr.list().into_iter().find(|t| t.id == id) {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "timed out waiting for transfer {id} ({step}); current: {:?}",
+            mgr.list()
+        );
+    }
+
     async fn wait_for_state(
         mgr: &TransferManager,
         id: &str,
         predicate: impl Fn(TransferState) -> bool,
     ) -> DeviceTransfer {
-        for _ in 0..200 {
-            if let Some(t) = mgr.list().into_iter().find(|t| t.id == id)
-                && predicate(t.state)
-            {
-                return t;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!(
-            "timed out waiting for transfer {id}; current: {:?}",
-            mgr.list()
-        );
+        wait_for_entry(mgr, id, "target state", |t| predicate(t.state)).await
     }
 
     #[tokio::test]
@@ -5859,14 +5960,16 @@ mod tests {
             .await
             .unwrap();
         // Wait until some bytes have landed in `.part`, then simulate process termination.
-        for _ in 0..100 {
-            if fs::metadata(mgr2.part_path(&rid))
-                .map(|m| m.len())
-                .unwrap_or(0)
-                >= 16 * 1024
-            {
-                break;
-            }
+        let part_deadline = Instant::now() + Duration::from_secs(10);
+        while fs::metadata(mgr2.part_path(&rid))
+            .map(|m| m.len())
+            .unwrap_or(0)
+            < 16 * 1024
+        {
+            assert!(
+                Instant::now() < part_deadline,
+                "timed out waiting for .part file to accumulate 16 KiB before simulated restart"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         mgr2.shutdown();
@@ -6295,8 +6398,12 @@ mod tests {
             .await
             .unwrap();
         platform.finalize_release.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let still_paused = mgr.list().into_iter().find(|t| t.id == id2).unwrap();
+        let still_paused = wait_for_finalized_path(
+            &mgr,
+            &id2,
+            "paused finalize_download recording finalized_local_path",
+        )
+        .await;
         assert_eq!(still_paused.state, TransferState::Paused);
         assert!(
             !platform
@@ -7050,7 +7157,12 @@ mod tests {
             .unwrap();
         assert_eq!(paused.state, TransferState::Paused);
         platform.finalize_release.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = wait_for_finalized_path(
+            &mgr,
+            &id,
+            "paused finalize_download finishing before Cancel",
+        )
+        .await;
 
         let saved_path = platform.downloads_dir.join("paused-cancel.jpg");
         assert!(
@@ -7166,7 +7278,12 @@ mod tests {
             .await
             .unwrap();
         platform.finalize_release.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = wait_for_finalized_path(
+            &mgr,
+            &id2,
+            "paused Android finalize_download recording content URI",
+        )
+        .await;
         assert_eq!(platform.live_content_uris.lock().unwrap().len(), 1);
 
         let c2 = mgr
@@ -7227,7 +7344,12 @@ mod tests {
                 .await
                 .unwrap();
             platform.finalize_release.notify_waiters();
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = wait_for_finalized_path(
+                &mgr,
+                &id,
+                "paused cache finalize_download recording finalized_local_path",
+            )
+            .await;
             assert_eq!(fs::read_dir(&platform.cache_dir).unwrap().count(), 1);
             assert_eq!(fs::read_dir(&platform.downloads_dir).unwrap().count(), 0);
 
@@ -7302,7 +7424,12 @@ mod tests {
                 .await
                 .unwrap();
             platform.finalize_release.notify_waiters();
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = wait_for_finalized_path(
+                &mgr,
+                &id,
+                "paused Android cache finalize_download recording FileProvider URI",
+            )
+            .await;
             assert!(
                 platform
                     .live_content_uris
@@ -7605,10 +7732,12 @@ mod tests {
             )
             .await
             .unwrap();
-        for _ in 0..100 {
-            if mgr.part_path(&id_brief).exists() {
-                break;
-            }
+        let brief_deadline = Instant::now() + Duration::from_secs(10);
+        while !mgr.part_path(&id_brief).exists() {
+            assert!(
+                Instant::now() < brief_deadline,
+                "timed out waiting for brief-lock .part file to appear"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         platform.fail_delete_part.store(2, Ordering::SeqCst);
@@ -7633,10 +7762,12 @@ mod tests {
             )
             .await
             .unwrap();
-        for _ in 0..100 {
-            if mgr.part_path(&id_part).exists() {
-                break;
-            }
+        let part_deadline = Instant::now() + Duration::from_secs(10);
+        while !mgr.part_path(&id_part).exists() {
+            assert!(
+                Instant::now() < part_deadline,
+                "timed out waiting for locked-part .part file to appear"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         platform.fail_delete_part.store(100, Ordering::SeqCst);
@@ -7681,12 +7812,12 @@ mod tests {
             .unwrap();
         platform.finalize_release.notify_waiters();
         let saved_path = platform.downloads_dir.join("locked-saved.pdf");
-        for _ in 0..100 {
-            if saved_path.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let _ = wait_for_finalized_path(
+            &mgr,
+            &id_saved,
+            "paused finalize_download finishing before Cancel with locked saved file",
+        )
+        .await;
         assert!(saved_path.exists());
 
         platform.fail_delete_saved.store(100, Ordering::SeqCst);
@@ -7752,12 +7883,15 @@ mod tests {
             .unwrap();
         platform.finalize_release.notify_waiters();
         let saved_path = platform.downloads_dir.join("restart-cancel.pdf");
-        for _ in 0..100 {
-            if saved_path.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Wait for the worker to finish post-finalize `.part` cleanup and clear its slot before
+        // recreating the stray `.part` file, so the worker cannot race and delete our test file.
+        let _ = wait_for_finalized_path(
+            &mgr1,
+            &id,
+            "paused finalize_download finishing before recreating stray .part",
+        )
+        .await;
+        assert!(saved_path.exists());
         // Recreate a stray `.part` alongside the saved file and lock both so cancel persists as
         // `Cancelling` across app exit.
         fs::write(mgr1.part_path(&id), b"partial").unwrap();
@@ -8250,7 +8384,7 @@ mod tests {
                             user: "me".to_owned(),
                             host_keys: vec![tower_key.to_owned()],
                         },
-                        Some("device:pixel".to_owned()),
+                        Some("device:phone".to_owned()),
                     )],
                     ..LinkConfig::default()
                 },
@@ -8329,9 +8463,10 @@ mod tests {
                         link: self.link.clone(),
                         link_node: machine.to_owned(),
                         machine: machine.to_owned(),
-                        principal: "device:pixel".to_owned(),
+                        principal: "device:phone".to_owned(),
                         holder: "fleet:1".to_owned(),
                         learned_identity: None,
+                        local_pipe: false,
                     })
                 }
                 fn is_pairing_holder_live(&self, _: &str) -> bool {
@@ -8593,9 +8728,10 @@ mod tests {
                     link: self.link.clone(),
                     link_node: machine.to_owned(),
                     machine: machine.to_owned(),
-                    principal: "device:pixel".to_owned(),
+                    principal: "device:phone".to_owned(),
                     holder,
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _: &str) -> bool {
@@ -8760,7 +8896,7 @@ mod tests {
                         user: "me".to_owned(),
                         host_keys: vec![tower_key],
                     },
-                    Some("device:pixel".to_owned()),
+                    Some("device:phone".to_owned()),
                 )],
                 ..LinkConfig::default()
             },
@@ -8957,6 +9093,34 @@ mod tests {
         assert_eq!(platform.opened.lock().unwrap().len(), 3);
 
         mgr.shutdown();
+    }
+
+    /// A failed transfer or external open keeps the error's details, so the interface can show a
+    /// sealed-session refusal as one instead of saying no app can open the file.
+    #[test]
+    fn a_transfer_error_keeps_the_details_of_a_seal_refusal() {
+        let refusal = AppError::from(legion_link::testing::local_seal_refusal("studio", "tower"));
+        let err = TransferError::from(&refusal);
+        assert_eq!(err.code, "unsupported");
+        assert_eq!(err.reason.as_deref(), Some("seal_required"));
+        let details = err.details.as_ref().expect("details are kept");
+        assert_eq!(details["reason"], json!("seal_required"));
+        assert_eq!(details["target"], json!("studio"));
+        assert_eq!(details["relay"], json!("tower"));
+        let shown = serde_json::to_value(&err).unwrap();
+        assert_eq!(shown["details"]["reason"], json!("seal_required"));
+        assert_eq!(
+            shown["local"],
+            json!(true),
+            "the interface believes only its own refusal"
+        );
+        let peer = AppError::new(ErrorCode::Unsupported, "A peer's error.");
+        assert!(
+            serde_json::to_value(TransferError::from(&peer))
+                .unwrap()
+                .get("local")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -9343,9 +9507,10 @@ mod tests {
                     link: self.link.clone(),
                     link_node: machine.to_owned(),
                     machine: machine.to_owned(),
-                    principal: "device:pixel".to_owned(),
+                    principal: "device:phone".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _: &str) -> bool {
@@ -9485,7 +9650,7 @@ mod tests {
                         user: "me".to_owned(),
                         host_keys: vec![tower_key.to_owned()],
                     },
-                    Some("device:pixel".to_owned()),
+                    Some("device:phone".to_owned()),
                 )],
                 ..LinkConfig::default()
             },
@@ -9924,6 +10089,7 @@ mod tests {
                     principal: "owner".to_owned(),
                     holder: "local:test".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _: &str) -> bool {
@@ -10571,9 +10737,10 @@ mod tests {
                     link: self.link.clone(),
                     link_node: machine.to_owned(),
                     machine: machine.to_owned(),
-                    principal: "device:pixel".to_owned(),
+                    principal: "device:phone".to_owned(),
                     holder: "fleet:1".to_owned(),
                     learned_identity: None,
+                    local_pipe: false,
                 })
             }
             fn is_pairing_holder_live(&self, _holder: &str) -> bool {
@@ -10775,7 +10942,7 @@ mod tests {
                 user: "me".to_owned(),
                 host_keys: vec![tower_key.to_owned()],
             },
-            Some("device:pixel".to_owned()),
+            Some("device:phone".to_owned()),
         ));
         let link = Link::with_opener(cfg, LinkOptions::default(), opener);
         let backend: Arc<dyn Backend> = Arc::new(UpdaterCloseRelayBackend {
@@ -11012,5 +11179,299 @@ mod tests {
 
         mgr_c.shutdown();
         link.close().await;
+    }
+
+    /// `pi`'s file system, reached through the unsealed relay `tower` until `pi`'s ratchet engages
+    /// and over `pi`'s own route after. `tower` engages the ratchet as it takes the first relayed
+    /// upload bytes, as a sealed session another call completed would.
+    #[derive(Default)]
+    struct RelayedPi {
+        link: std::sync::OnceLock<Link>,
+        partial: Mutex<HashMap<String, Vec<u8>>>,
+        uploaded: Mutex<HashMap<String, Vec<u8>>>,
+        /// Every upload opened, with the node that took it and the offset it resumed from.
+        opened: Mutex<Vec<(&'static str, usize)>>,
+        ratcheted: AtomicBool,
+    }
+
+    impl RelayedPi {
+        fn ratchet(&self) {
+            if self.ratcheted.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let link = self.link.get().unwrap();
+            let mut pi = link.config().node("pi").unwrap().clone();
+            pi.sealed = true;
+            link.upsert_node(pi);
+        }
+    }
+
+    /// One `legion stream` channel taking an upload for `pi`, relayed by `tower` or on `pi`.
+    async fn serve_relayed_pi_put(
+        fleet: Arc<RelayedPi>,
+        node: &'static str,
+        reader: tokio::io::DuplexStream,
+        mut writer: tokio::io::DuplexStream,
+        cancel: CancellationToken,
+    ) {
+        let greeting = b"{\"protocol\":1,\"capabilities\":[\"stream.relay\"]}\n";
+        if writer.write_all(greeting).await.is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let header: Value = serde_json::from_str(&line).unwrap();
+        let request = header.get("request").cloned().unwrap_or(header);
+        let path = request["path"].as_str().unwrap().to_owned();
+        let size = usize::try_from(request["size"].as_u64().unwrap()).unwrap();
+        let hash = request["hash"].as_str().unwrap().to_owned();
+        let mut got = fleet
+            .partial
+            .lock()
+            .unwrap()
+            .remove(&path)
+            .unwrap_or_default();
+        fleet.opened.lock().unwrap().push((node, got.len()));
+        let ready = json!({ "offset": got.len() });
+        if writer
+            .write_all(format!("{ready}\n").as_bytes())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut buf = vec![0u8; 16 * 1024];
+        while got.len() < size {
+            let read = tokio::select! {
+                () = cancel.cancelled() => 0,
+                res = reader.read(&mut buf) => res.unwrap_or(0),
+            };
+            if read == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..read]);
+            if node == "tower" {
+                fleet.ratchet();
+            }
+        }
+        if got.len() < size {
+            fleet.partial.lock().unwrap().insert(path, got);
+            return;
+        }
+        let actual = format!("blake3:{}", blake3::hash(&got).to_hex());
+        assert_eq!(actual, hash);
+        fleet.uploaded.lock().unwrap().insert(path, got);
+        let done = json!({ "ok": true, "size": size, "hash": actual });
+        let _ = writer.write_all(format!("{done}\n").as_bytes()).await;
+    }
+
+    struct RelayedPiChannels {
+        fleet: Arc<RelayedPi>,
+        node: &'static str,
+    }
+
+    impl StreamOpener for RelayedPiChannels {
+        fn open_stream(
+            &self,
+            _cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<RawStream, StreamOpenError>> + Send + '_>> {
+            let fleet = Arc::clone(&self.fleet);
+            let node = self.node;
+            Box::pin(async move {
+                let (client_in, server_out) = tokio::io::duplex(16 * 1024);
+                let (server_in, client_out) = tokio::io::duplex(16 * 1024);
+                let cancel = CancellationToken::new();
+                tokio::spawn(serve_relayed_pi_put(
+                    fleet,
+                    node,
+                    server_in,
+                    server_out,
+                    cancel.clone(),
+                ));
+                Ok(RawStream {
+                    reader: Box::new(client_in),
+                    writer: Box::new(client_out),
+                    stderr: None,
+                    cancel,
+                    park: None,
+                    guard: None,
+                })
+            })
+        }
+    }
+
+    /// `tower`'s and `pi`'s JSON-RPC sessions: `fs.stat` and `fs.hash` answer from `pi`'s
+    /// uploads, whichever node is asked.
+    fn serve_relayed_pi_rpc(
+        fleet: Arc<RelayedPi>,
+        node: &'static str,
+    ) -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+        let (client_in, mut server_out) = tokio::io::duplex(16 * 1024);
+        let (server_in, client_out) = tokio::io::duplex(16 * 1024);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(server_in).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: legion_link::proto::Request = serde_json::from_str(&line).unwrap();
+                let tool = req.params.get("tool").and_then(Value::as_str).unwrap_or("");
+                let path = req
+                    .params
+                    .pointer("/args/path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let stored = fleet.uploaded.lock().unwrap().get(path).cloned();
+                let reply = match (req.method.as_str(), tool, stored) {
+                    ("hello", _, _) => ProtoResp::ok(
+                        req.id,
+                        serde_json::to_value(HelloResult {
+                            node: node.to_owned(),
+                            node_explicit: None,
+                            node_id: None,
+                            version: VERSION.to_owned(),
+                            build: None,
+                            protocol: PROTOCOL,
+                            os: "linux".to_owned(),
+                            arch: "x86_64".to_owned(),
+                            systems: vec![],
+                            system: None,
+                            boot_id: None,
+                        })
+                        .unwrap(),
+                    ),
+                    ("call", "fs.stat", Some(data)) => {
+                        ProtoResp::ok(req.id, json!({ "kind": "file", "size": data.len() }))
+                    }
+                    ("call", "fs.hash", Some(data)) => ProtoResp::ok(
+                        req.id,
+                        json!({
+                            "path": path,
+                            "size": data.len(),
+                            "hash": format!("blake3:{}", blake3::hash(&data).to_hex()),
+                        }),
+                    ),
+                    ("call", "fs.stat" | "fs.hash", None) => ProtoResp::error(
+                        req.id,
+                        legion_link::proto::RpcError::new(
+                            -32000,
+                            ErrorBody::new(ProtoCode::NotFound, "not found").with_machine("pi"),
+                        ),
+                    ),
+                    _ => ProtoResp::ok(req.id, json!({})),
+                };
+                let line = format!("{}\n", serde_json::to_string(&reply).unwrap());
+                if server_out.write_all(line.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (client_in, client_out)
+    }
+
+    fn relayed_pi_backend(fleet: &Arc<RelayedPi>) -> MockBackend {
+        let opener_fleet = Arc::clone(fleet);
+        let opener: SessionOpener = Arc::new(move |entry, _, cancel| {
+            let fleet = Arc::clone(&opener_fleet);
+            Box::pin(async move {
+                let node: &'static str = match entry.node.as_str() {
+                    "tower" => "tower",
+                    "pi" if fleet.ratcheted.load(Ordering::SeqCst) => "pi",
+                    _ => {
+                        return Err(ErrorBody::new(
+                            ProtoCode::Unreachable,
+                            "Not reachable directly.",
+                        )
+                        .with_machine(&entry.node)
+                        .with_details(json!({ "sent": false })));
+                    }
+                };
+                let (reader, writer) = serve_relayed_pi_rpc(Arc::clone(&fleet), node);
+                Session::open_transport(
+                    reader,
+                    writer,
+                    Box::new(FakeTransport {
+                        opener: Arc::new(RelayedPiChannels { fleet, node }),
+                    }),
+                    node,
+                    None,
+                    Duration::from_secs(5),
+                    cancel,
+                )
+                .await
+                .map_err(|err| err.into_error())
+            })
+        });
+        let target = |last: u8| SshTarget {
+            hosts: vec![format!("192.0.2.{last}")],
+            port: 22,
+            user: "me".to_owned(),
+            host_keys: vec!["ssh-ed25519 AAAA".to_owned()],
+        };
+        let mut cfg = LinkConfig::default();
+        cfg.upsert_node(NodeLink::ssh("tower", target(1), Some("phone".to_owned())));
+        cfg.upsert_node(NodeLink::learned("pi", target(2), None, "tower"));
+        let link = Link::with_opener(cfg, LinkOptions::default(), opener);
+        let _ = fleet.link.set(link.clone());
+        MockBackend {
+            link,
+            machine: "pi",
+        }
+    }
+
+    /// The machine's ratchet engages while an upload goes through an unsealed relay: the relay
+    /// takes no byte after that, and the upload is opened once more, over the machine's own route,
+    /// resuming from what the machine kept.
+    #[tokio::test]
+    async fn an_upload_moves_to_the_machines_own_route_when_its_ratchet_engages_mid_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let upload_bytes: Vec<u8> = (0..400_000usize).map(|i| (i * 7 % 251) as u8).collect();
+        let local_src = dir.path().join("photo.jpg");
+        fs::write(&local_src, &upload_bytes).unwrap();
+
+        let fleet = Arc::new(RelayedPi::default());
+        let backend: Arc<dyn Backend> = Arc::new(relayed_pi_backend(&fleet));
+        let platform = Arc::new(MockPlatform::new(dir.path()));
+        platform
+            .picked_files
+            .lock()
+            .unwrap()
+            .push(PickedUploadFile {
+                local_path: local_src.to_string_lossy().into_owned(),
+                name: "photo.jpg".into(),
+                size: upload_bytes.len() as u64,
+                mime: Some("image/jpeg".into()),
+            });
+        let mgr =
+            TransferManager::with_options(dir.path(), backend, platform, 2, Duration::from_secs(2));
+        let picked = mgr.pick_uploads().await.unwrap();
+        let up = mgr
+            .enqueue_upload(
+                "pi".into(),
+                "/home/me/uploads".into(),
+                Some(vec![picked[0].handle.clone()]),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let done = wait_for_state(&mgr, &up.id, |s| {
+            matches!(s, TransferState::Done | TransferState::Failed)
+        })
+        .await;
+        assert_eq!(done.state, TransferState::Done, "{done:?}");
+        assert_eq!(
+            fleet
+                .uploaded
+                .lock()
+                .unwrap()
+                .get("/home/me/uploads/photo.jpg"),
+            Some(&upload_bytes)
+        );
+        let opened = fleet.opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 2, "{opened:?}");
+        assert_eq!(opened[0], ("tower", 0));
+        assert_eq!(opened[1].0, "pi");
+        assert!(opened[1].1 > 0, "{opened:?}");
+        mgr.shutdown();
     }
 }

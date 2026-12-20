@@ -6,6 +6,12 @@
 #
 #   systemctl --user enable --now legion-serve.service
 #
+# Without systemd user lingering, a user unit only runs while you have an active
+# login session (and starts again after a reboot once you log in). To start it at
+# boot before any login on a headless machine, also enable lingering:
+#
+#   sudo loginctl enable-linger "$USER"
+#
 # Legion runs user commands, touches the home directory, and invokes helpers
 # such as ssh and sudo on purpose, so this unit intentionally avoids mount or
 # privilege sandboxing that would break those tools.

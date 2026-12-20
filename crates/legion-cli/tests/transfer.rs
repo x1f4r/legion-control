@@ -2093,12 +2093,12 @@ fn extra_entries_go_only_once_everything_new_has_arrived() {
 
 fn names_that_differ_only_in_case_are_held_back_where_they_would_collide() {
     let laptop = node("laptop");
-    let mac = node("mac");
+    let studio = node("studio");
     let pi = node("pi");
     fleet(
         &laptop,
         &[
-            ("mac", &mac, "evil", vec!["caseless".to_owned()]),
+            ("studio", &studio, "evil", vec!["caseless".to_owned()]),
             ("pi", &pi, "node", vec![]),
         ],
     );
@@ -2118,7 +2118,7 @@ fn names_that_differ_only_in_case_are_held_back_where_they_would_collide() {
 
     let first = ok(&transfer(
         &laptop,
-        json!({"from": "~/docs", "to": "mac:~/docs"}),
+        json!({"from": "~/docs", "to": "studio:~/docs"}),
         &[],
     ));
     assert_eq!(first["files_sent"], 1, "{first}");
@@ -2137,7 +2137,7 @@ fn names_that_differ_only_in_case_are_held_back_where_they_would_collide() {
             .contains("cannot hold both"),
         "{first}"
     );
-    let dst = mac.home().join("docs");
+    let dst = studio.home().join("docs");
     assert!(dst.join("plain.txt").exists());
     for name in ["Readme.md", "readme.md", "Notes", "notes"] {
         assert!(!dst.join(name).exists(), "{name} was sent");
@@ -2145,7 +2145,7 @@ fn names_that_differ_only_in_case_are_held_back_where_they_would_collide() {
     // A second run sends nothing and says the same.
     let second = ok(&transfer(
         &laptop,
-        json!({"from": "~/docs", "to": "mac:~/docs"}),
+        json!({"from": "~/docs", "to": "studio:~/docs"}),
         &[],
     ));
     assert_eq!(second["files_sent"], 0, "{second}");

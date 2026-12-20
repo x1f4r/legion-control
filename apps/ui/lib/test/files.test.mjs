@@ -6,7 +6,10 @@ import {
   canOpenExternally,
   categoryFromName,
   changedPresetCutoff,
+  computeVirtualGridWindow,
+  computeVirtualWindow,
   createThumbQueue,
+  createVirtualListLayout,
   detectFileCapabilities,
   entryCategory,
   entryIconName,
@@ -25,6 +28,7 @@ import {
   mimeFromName,
   parentFilePath,
   plainCategoryLabel,
+  revealLabel,
   selectAllEntries,
   selectionSummary,
   shouldDefaultToGrid,
@@ -36,6 +40,8 @@ import {
   THUMB_MAX_RETRIES,
   THUMB_RETRY_BASE_MS,
   toggleSelection,
+  viewerElsewhereSentence,
+  viewerFailedOpenSentence,
   viewerModeFromName,
 } from '../files.js';
 import { createThumbCache, thumbCacheKey } from '../thumb-cache.js';
@@ -906,4 +912,511 @@ test('createThumbQueue batches at most 32 paths and retries busy errors with exp
     'data:image/jpeg;base64,UEhPVE8=',
   );
   qOldAudio.dispose();
+});
+
+test('createThumbQueue pauses queued flushes and retry backoff while hidden and resumes once visible', async () => {
+  const timers = new Map();
+  let nextTimerId = 1;
+  const schedule = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const cancel = (id) => {
+    timers.delete(id);
+  };
+  const runAllTimers = async () => {
+    while (timers.size > 0) {
+      const [id, item] = timers.entries().next().value;
+      timers.delete(id);
+      await item.fn();
+    }
+  };
+
+  let visible = false;
+  let calls = 0;
+  let failBusy = true;
+  const link = {
+    async call(tool, args) {
+      assert.equal(tool, 'fs.thumb');
+      calls += 1;
+      if (failBusy) {
+        return { results: args.paths.map((p) => ({ path: p, error: { code: 'busy', message: 'busy' } })) };
+      }
+      return {
+        results: args.paths.map((p) => ({
+          path: p,
+          ok: { mime: 'image/jpeg', content: 'UEhPVE8=', width: 128, height: 128 },
+        })),
+      };
+    },
+  };
+
+  const cache = createThumbCache();
+  const q = createThumbQueue({
+    machine: 'nas',
+    link,
+    thumbCache: cache,
+    isVisible: () => visible,
+    schedule,
+    cancel,
+  });
+
+  // Enqueueing while hidden schedules no timer and makes zero calls.
+  q.enqueue({ path: '/home/me/Photos/a.jpg', mtime: '1' });
+  assert.equal(timers.size, 0);
+  await runAllTimers();
+  assert.equal(calls, 0);
+
+  // Becoming visible flushes once; busy error schedules a retry timer.
+  visible = true;
+  q.onVisibilityChange();
+  assert.equal(timers.size, 1);
+  // Run only the flush timer so retry timer is pending.
+  const [firstId, firstTimer] = timers.entries().next().value;
+  timers.delete(firstId);
+  await firstTimer.fn();
+  assert.equal(calls, 1);
+  assert.equal(timers.size, 1, 'busy item should schedule backoff retry while visible');
+
+  // Hiding cancels the pending retry timer immediately and re-queues the item without firing.
+  visible = false;
+  q.onVisibilityChange();
+  assert.equal(timers.size, 0, 'hidden queue must cancel pending backoff retry timers');
+  await runAllTimers();
+  assert.equal(calls, 1);
+
+  // Returning to visible flushes the deferred retry item once and populates cache.
+  failBusy = false;
+  visible = true;
+  q.onVisibilityChange();
+  await runAllTimers();
+  assert.equal(calls, 2);
+  assert.equal(cache.get(thumbCacheKey('nas', '/home/me/Photos/a.jpg', '1', 128))?.url, 'data:image/jpeg;base64,UEhPVE8=');
+  q.dispose();
+});
+
+test('createThumbQueue dequeue, prune, and shouldKeep drop unmounted rows without leaking entries or timers', async () => {
+  const timers = new Map();
+  let nextTimerId = 1;
+  const schedule = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const cancel = (id) => {
+    timers.delete(id);
+  };
+  const runAllTimers = async () => {
+    while (timers.size > 0) {
+      const [id, item] = timers.entries().next().value;
+      timers.delete(id);
+      await item.fn();
+    }
+  };
+
+  let visible = true;
+  const requestedBatches = [];
+  const mounted = new Set([
+    '/home/me/Photos/a.jpg',
+    '/home/me/Photos/b.jpg',
+    '/home/me/Photos/c.jpg',
+    '/home/me/Photos/d.jpg',
+  ]);
+  let busyPaths = new Set();
+  const link = {
+    async call(tool, args) {
+      assert.equal(tool, 'fs.thumb');
+      requestedBatches.push([...args.paths]);
+      return {
+        results: args.paths.map((p) =>
+          busyPaths.has(p)
+            ? { path: p, error: { code: 'busy', message: 'busy' } }
+            : { path: p, ok: { mime: 'image/jpeg', content: 'UEhPVE8=', width: 128, height: 128 } },
+        ),
+      };
+    },
+  };
+
+  const cache = createThumbCache();
+  const q = createThumbQueue({
+    machine: 'nas',
+    link,
+    thumbCache: cache,
+    isVisible: () => visible,
+    shouldKeep: (p) => mounted.has(p),
+    schedule,
+    cancel,
+  });
+
+  // 1. Dequeueing while queued & debounced cancels the flush timer and leaves 0 pending entries.
+  q.enqueue({ path: '/home/me/Photos/a.jpg', mtime: '1' });
+  assert.equal(q.pendingCount(), 1);
+  assert.equal(timers.size, 1);
+  q.dequeue('/home/me/Photos/a.jpg');
+  assert.equal(q.pendingCount(), 0);
+  assert.equal(timers.size, 0);
+
+  // 2. Enqueueing while hidden then dequeueing an unmounted row drops it before return; the
+  //    still-mounted row fetches on return.
+  visible = false;
+  q.enqueue({ path: '/home/me/Photos/a.jpg', mtime: '1' });
+  q.enqueue({ path: '/home/me/Photos/b.jpg', mtime: '1' });
+  assert.equal(q.pendingCount(), 2);
+  assert.equal(timers.size, 0);
+  mounted.delete('/home/me/Photos/a.jpg');
+  q.dequeue('/home/me/Photos/a.jpg');
+  assert.equal(q.pendingCount(), 1);
+  visible = true;
+  q.onVisibilityChange();
+  await runAllTimers();
+  assert.deepEqual(requestedBatches, [['/home/me/Photos/b.jpg']]);
+  assert.equal(q.pendingCount(), 0);
+
+  // 3. Dequeueing one busy-retrying path cancels its retry timer while keeping its sibling's timer.
+  busyPaths = new Set(['/home/me/Photos/c.jpg', '/home/me/Photos/d.jpg']);
+  q.enqueue({ path: '/home/me/Photos/c.jpg', mtime: '1' });
+  q.enqueue({ path: '/home/me/Photos/d.jpg', mtime: '1' });
+  // Run only the flush timer so both c.jpg and d.jpg enter retry backoff.
+  const [flushId, flushItem] = timers.entries().next().value;
+  timers.delete(flushId);
+  await flushItem.fn();
+  assert.equal(q.pendingCount(), 2);
+  assert.equal(timers.size, 2);
+  mounted.delete('/home/me/Photos/c.jpg');
+  q.dequeue('/home/me/Photos/c.jpg');
+  assert.equal(q.pendingCount(), 1);
+  assert.equal(timers.size, 1, 'cancelling c.jpg must clear its retry timer without cancelling d.jpg');
+  busyPaths = new Set();
+  await runAllTimers();
+  assert.deepEqual(requestedBatches.at(-1), ['/home/me/Photos/d.jpg']);
+  assert.equal(q.pendingCount(), 0);
+
+  // 4. prune() drops out-of-view paths while hidden without touching in-view ones.
+  visible = false;
+  mounted.add('/home/me/Photos/e.jpg');
+  mounted.add('/home/me/Photos/f.jpg');
+  q.enqueue({ path: '/home/me/Photos/e.jpg', mtime: '1' });
+  q.enqueue({ path: '/home/me/Photos/f.jpg', mtime: '1' });
+  q.prune(new Set(['/home/me/Photos/f.jpg']));
+  assert.equal(q.pendingCount(), 1);
+  visible = true;
+  q.onVisibilityChange();
+  await runAllTimers();
+  assert.deepEqual(requestedBatches.at(-1), ['/home/me/Photos/f.jpg']);
+  assert.equal(q.pendingCount(), 0);
+
+  // 5. shouldKeep returning false prevents an in-flight busy error from re-queueing an unmounted row.
+  mounted.add('/home/me/Photos/g.jpg');
+  let resolveInFlight = null;
+  const qInFlight = createThumbQueue({
+    machine: 'nas',
+    link: {
+      call() {
+        return new Promise((resolve) => {
+          resolveInFlight = resolve;
+        });
+      },
+    },
+    thumbCache: createThumbCache(),
+    isVisible: () => true,
+    shouldKeep: (p) => mounted.has(p),
+    schedule,
+    cancel,
+  });
+  qInFlight.enqueue({ path: '/home/me/Photos/g.jpg', mtime: '1' });
+  const [gFlushId, gFlushItem] = timers.entries().next().value;
+  timers.delete(gFlushId);
+  const flushPromise = gFlushItem.fn();
+  // Row unmounts while fs.thumb is in flight.
+  mounted.delete('/home/me/Photos/g.jpg');
+  qInFlight.dequeue('/home/me/Photos/g.jpg');
+  resolveInFlight({
+    results: [{ path: '/home/me/Photos/g.jpg', error: { code: 'busy', message: 'busy' } }],
+  });
+  await flushPromise;
+  assert.equal(qInFlight.pendingCount(), 0);
+  assert.equal(timers.size, 0, 'unmounted in-flight busy row must not schedule retry timer');
+
+  qInFlight.dispose();
+  q.dispose();
+});
+
+test('createVirtualListLayout handles mixed variable heights, estimate corrections without jump, and scroll-to-index', () => {
+  const layout = createVirtualListLayout({ estimatedHeight: 60 });
+  const keys = Array.from({ length: 5000 }, (_, i) => `/dir/item_${String(i).padStart(4, '0')}.txt`);
+  layout.syncItems(keys);
+
+  assert.equal(layout.getCount(), 5000);
+  assert.equal(layout.getTotalHeight(), 5000 * 60);
+  assert.equal(layout.getOffset(0), 0);
+  assert.equal(layout.getOffset(100), 6000);
+  assert.equal(layout.findIndexAtOffset(0), 0);
+  assert.equal(layout.findIndexAtOffset(6000), 100);
+  assert.equal(layout.findIndexAtOffset(6059), 100);
+  assert.equal(layout.findIndexAtOffset(6060), 101);
+
+  // Top window covers viewport + overscan and preserves exact total height.
+  const topWin = layout.computeWindow({ scrollOffset: 0, viewportHeight: 720, overscanPx: 600 });
+  assert.equal(topWin.start, 0);
+  assert.equal(topWin.topPad, 0);
+  assert.equal(topWin.end, Math.ceil((720 + 600) / 60));
+  assert.equal(
+    topWin.topPad + (layout.getOffset(topWin.end) - layout.getOffset(topWin.start)) + topWin.bottomPad,
+    layout.getTotalHeight(),
+  );
+
+  // Hysteresis keeps the mounted window unchanged while the viewport still has >= minBufferPx
+  // of mounted rows above and below, preventing redundant re-renders on small scroll steps.
+  const smallStep = layout.computeWindow({
+    scrollOffset: 120,
+    viewportHeight: 720,
+    overscanPx: 600,
+    minBufferPx: 280,
+    prevWindow: topWin,
+  });
+  assert.equal(smallStep.start, topWin.start);
+  assert.equal(smallStep.end, topWin.end);
+
+  // Scrolling past the hysteresis buffer shifts the window cleanly.
+  const scrolledWin = layout.computeWindow({
+    scrollOffset: 12_000, // row 200
+    viewportHeight: 720,
+    overscanPx: 600,
+    minBufferPx: 280,
+    prevWindow: topWin,
+  });
+  assert.equal(scrolledWin.start, 190);
+  assert.equal(scrolledWin.end, 222);
+
+  // Estimate correction ABOVE the viewport anchor returns exact positive scrollDelta so visible
+  // content does not jump when 1-line estimates wrap to 2-line rows.
+  const scrollOff = 12_000; // anchor is row 200 (offset 12,000)
+  const aboveUpdates = [
+    { index: 195, key: keys[195], height: 82 }, // +22
+    { index: 199, key: keys[199], height: 80 }, // +20 (partially/strictly above anchor 200)
+    { index: 205, key: keys[205], height: 84 }, // +24 (below anchor: must NOT shift scrollTop)
+  ];
+  const anchorBefore = layout.getOffset(200);
+  const resAbove = layout.applyMeasurements({
+    updates: aboveUpdates,
+    scrollOffset: scrollOff,
+  });
+  assert.equal(resAbove.changed, true);
+  assert.equal(resAbove.anchorIndex, 200);
+  assert.equal(resAbove.scrollDelta, 42);
+  assert.equal(layout.getOffset(200) - (scrollOff + resAbove.scrollDelta), anchorBefore - scrollOff);
+  assert.equal(layout.getTotalHeight(), 5000 * 60 + 22 + 20 + 24);
+
+  // Corrections strictly AT or BELOW the anchor produce zero scrollDelta.
+  const resBelow = layout.applyMeasurements({
+    updates: [
+      { index: 200, key: keys[200], height: 86 },
+      { index: 201, key: keys[201], height: 86 },
+    ],
+    scrollOffset: scrollOff + resAbove.scrollDelta,
+  });
+  assert.equal(resBelow.changed, true);
+  assert.equal(resBelow.scrollDelta, 0);
+
+  // At scrollOffset = 0, corrections never push scrollTop away from the top of the list.
+  const resAtTop = layout.applyMeasurements({
+    updates: [{ index: 0, key: keys[0], height: 84 }],
+    scrollOffset: 0,
+  });
+  assert.equal(resAtTop.scrollDelta, 0);
+
+  // Updating the live one-line estimatedHeight shifts unmeasured rows above the anchor and
+  // reports the exact combined scrollDelta to keep the anchor row pinned.
+  const midOff = layout.getOffset(200) + 10; // anchor becomes row 201
+  const old201 = layout.getOffset(201);
+  const resEst = layout.applyMeasurements({
+    estimatedHeight: 64, // +4 on all unmeasured rows
+    scrollOffset: midOff,
+  });
+  assert.equal(resEst.anchorIndex, 201);
+  // Rows 0..200 have 4 measured rows (0, 195, 199, 200), so 197 unmeasured rows grew by +4 = +788.
+  assert.equal(resEst.scrollDelta, 197 * 4);
+  assert.equal(layout.getOffset(201) - old201, 197 * 4);
+
+  // Append-only paging preserves measured heights and extends offsets incrementally.
+  const extendedKeys = [
+    ...keys,
+    ...Array.from({ length: 500 }, (_, i) => `/dir/item_${String(5000 + i).padStart(4, '0')}.txt`),
+  ];
+  const prevTotal = layout.getTotalHeight();
+  layout.syncItems(extendedKeys);
+  assert.equal(layout.getCount(), 5500);
+  assert.equal(layout.getHeight(195), 82);
+  assert.equal(layout.getTotalHeight(), prevTotal + 500 * 64);
+
+  // Dynamic viewport height + bottom inset (e.g. mini player bar appearing): window covers full
+  // viewport and computeScrollTargetForIndex keeps the target above the bottom inset.
+  const targetIdx = 4999;
+  const targetTop = layout.computeScrollTargetForIndex(targetIdx, {
+    listTop: 40,
+    viewportHeight: 844,
+    topInset: 44,
+    bottomInset: 96,
+    align: 'end',
+  });
+  const itemBottom = 40 + layout.getOffset(targetIdx) + layout.getHeight(targetIdx);
+  assert.equal(itemBottom - targetTop, 844 - 96);
+
+  // `onlyIfOffscreen` returns null when the item is already comfortably inside the unobstructed
+  // viewport, and returns a scroll target if hidden behind the bottom inset.
+  const idx300 = 300;
+  const top300 = 40 + layout.getOffset(idx300);
+  assert.equal(
+    layout.computeScrollTargetForIndex(idx300, {
+      listTop: 40,
+      viewportHeight: 844,
+      topInset: 44,
+      bottomInset: 96,
+      currentScrollTop: top300 - 200,
+      onlyIfOffscreen: true,
+    }),
+    null,
+  );
+  assert.notEqual(
+    layout.computeScrollTargetForIndex(idx300, {
+      listTop: 40,
+      viewportHeight: 844,
+      topInset: 44,
+      bottomInset: 96,
+      currentScrollTop: top300 - 760, // sits under the 96px bottom inset
+      onlyIfOffscreen: true,
+    }),
+    null,
+  );
+
+  // Resetting measurements (e.g. after width change) clears cached heights and adopts live estimate.
+  layout.resetMeasurements({ estimatedHeight: 58 });
+  assert.equal(layout.isMeasured(195), false);
+  assert.equal(layout.getEstimatedHeight(), 58);
+  assert.equal(layout.getTotalHeight(), 5500 * 58);
+});
+
+test('computeVirtualWindow and computeVirtualGridWindow bound rendered slices and preserve geometry', () => {
+  assert.deepEqual(
+    computeVirtualWindow({ total: 0, rowHeight: 56, scrollOffset: 0, viewportHeight: 720 }),
+    { start: 0, end: 0, topPad: 0, bottomPad: 0 },
+  );
+
+  const mid = computeVirtualWindow({
+    total: 5000,
+    rowHeight: 56,
+    scrollOffset: 140_000,
+    viewportHeight: 720,
+    overscan: 20,
+  });
+  assert.equal(mid.start, 2480);
+  assert.equal(mid.topPad + (mid.end - mid.start) * 56 + mid.bottomPad, 5000 * 56);
+
+  // Grid: 5,000 square cells in 4 columns, 124px cells + 3px gap.
+  const gridTop = computeVirtualGridWindow({
+    total: 5000,
+    columns: 4,
+    rowHeight: 124,
+    rowGap: 3,
+    scrollOffset: 0,
+    viewportHeight: 720,
+    overscanRows: 4,
+  });
+  assert.equal(gridTop.startIndex, 0);
+  assert.equal(gridTop.topPad, 0);
+  assert.equal(gridTop.endIndex % 4, 0);
+  assert.ok(gridTop.endIndex > 20 && gridTop.endIndex < 80);
+
+  const gridMid = computeVirtualGridWindow({
+    total: 5000,
+    columns: 4,
+    rowHeight: 124,
+    rowGap: 3,
+    scrollOffset: 50_000,
+    viewportHeight: 720,
+    overscanRows: 4,
+  });
+  assert.equal(gridMid.startIndex % 4, 0);
+  assert.equal(gridMid.endIndex % 4, 0);
+  assert.ok(gridMid.topPad > 0 && gridMid.bottomPad > 0);
+  // Top spacer + rowGap + mounted rows + rowGap + bottom spacer === totalHeight.
+  const mountedRows = gridMid.endRow - gridMid.startRow;
+  const mountedH = mountedRows * 124 + Math.max(0, mountedRows - 1) * 3;
+  assert.equal(gridMid.topPad + 3 + mountedH + 3 + gridMid.bottomPad, gridMid.totalHeight);
+
+  const gridEnd = computeVirtualGridWindow({
+    total: 5000,
+    columns: 4,
+    rowHeight: 124,
+    rowGap: 3,
+    scrollOffset: gridMid.totalHeight,
+    viewportHeight: 720,
+    overscanRows: 4,
+  });
+  assert.equal(gridEnd.endIndex, 5000);
+  assert.equal(gridEnd.bottomPad, 0);
+});
+
+test('A file on this computer offers Show in folder and never Download', () => {
+  const tools = [
+    { name: 'fs.list', effect: 'read', input_schema: { properties: { path: {}, offset: {} } } },
+    { name: 'fs.read', effect: 'read', input_schema: { properties: { path: {} } } },
+  ];
+  const allowedSet = new Set(tools.map((t) => t.name));
+  const desktopLink = {
+    kind: 'app',
+    supportsContentFor: () => true,
+    contentUrl: async () => ({ url: '' }),
+    download: async () => ({ id: '1' }),
+    openExternally: async () => ({ ok: true }),
+    revealLocalFile: async () => ({ ok: true }),
+    isLocalMachine: (name) => name === 'studio',
+  };
+
+  const local = detectFileCapabilities({ tools, allowedSet, link: desktopLink, machine: 'studio' });
+  assert.equal(local.hasDownload, false, 'a file already here has nothing to download');
+  assert.equal(local.hasReveal, true);
+  assert.equal(local.hasOpenExternally, true);
+
+  const remote = detectFileCapabilities({ tools, allowedSet, link: desktopLink, machine: 'tower' });
+  assert.equal(remote.hasDownload, true, 'files on other machines download as before');
+  assert.equal(remote.hasOpenExternally, true);
+
+  // Phones and the browser have no revealLocalFile and no local machine.
+  const { revealLocalFile: _reveal, isLocalMachine: _local, ...phoneLink } = desktopLink;
+  const phone = detectFileCapabilities({ tools, allowedSet, link: phoneLink, machine: 'studio' });
+  assert.equal(phone.hasReveal, false);
+  assert.equal(phone.hasDownload, true);
+});
+
+test('viewer cards point a file on this computer to its folder, never to a download', () => {
+  const local = { hasDownload: false, canReveal: true, deviceNoun: 'computer', machine: 'studio', reveal: 'Show in Finder' };
+  assert.equal(viewerElsewhereSentence(local), 'Show in Finder to open it yourself.');
+  assert.equal(viewerFailedOpenSentence(local), 'Try again, or open it from its folder.');
+  for (const sentence of [viewerElsewhereSentence(local), viewerFailedOpenSentence(local)]) {
+    assert.doesNotMatch(sentence, /download/i);
+  }
+  const remote = { hasDownload: true, canReveal: false, deviceNoun: 'phone', machine: 'tower' };
+  assert.equal(viewerElsewhereSentence(remote), 'Download it to this phone to open it.');
+  assert.equal(viewerElsewhereSentence({ ...remote, verb: 'play' }), 'Download it to this phone to play it.');
+  assert.equal(viewerFailedOpenSentence(remote), 'Try again, or download the file instead.');
+  // Neither a download nor a folder: no sentence names a button the card does not show.
+  const neither = { hasDownload: false, canReveal: false, deviceNoun: 'phone', machine: 'tower' };
+  assert.equal(viewerElsewhereSentence(neither), 'Open it on tower instead.');
+  assert.equal(viewerFailedOpenSentence(neither), 'Try again.');
+});
+
+test('revealLabel uses the platform file manager name', () => {
+  assert.equal(revealLabel({ platform: 'MacIntel' }), 'Show in Finder');
+  assert.equal(revealLabel({ userAgentData: { platform: 'macOS' }, platform: '' }), 'Show in Finder');
+  assert.equal(revealLabel({ platform: 'Win32' }), 'Show in Explorer');
+  assert.equal(revealLabel({ userAgentData: { platform: 'Windows' } }), 'Show in Explorer');
+  assert.equal(revealLabel({ platform: 'Linux x86_64' }), 'Show in folder');
+  assert.equal(
+    revealLabel({ platform: '', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }),
+    'Show in Explorer',
+  );
+  assert.equal(revealLabel({ platform: '', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5)' }), 'Show in Finder');
+  assert.equal(revealLabel(null), 'Show in folder');
 });

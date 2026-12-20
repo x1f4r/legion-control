@@ -44,6 +44,30 @@ pub fn current_exe() -> Result<PathBuf, ErrorBody> {
     validate_recorded_exe(&path)
 }
 
+/// The executable path recorded at startup (recording it now if [`record_current_exe`] has not
+/// run), whether or not a file is still there. For what guards that path, not for running it: use
+/// [`current_exe`] for that.
+pub fn recorded_exe() -> Option<PathBuf> {
+    record_current_exe();
+    RECORDED_EXE.get().cloned()
+}
+
+/// `path` without the `" (deleted)"` Linux puts after the name of a running executable once it is
+/// unlinked or replaced, so it names where the program is installed.
+pub fn without_deleted_suffix(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(name) = path.file_name()
+            && let Some(installed) = name.as_bytes().strip_suffix(b" (deleted)")
+            && !installed.is_empty()
+        {
+            return path.with_file_name(std::ffi::OsStr::from_bytes(installed));
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Validates that a recorded executable path does not carry Linux's `" (deleted)"` suffix and
 /// currently names an existing regular file on disk.
 pub fn validate_recorded_exe(path: &Path) -> Result<PathBuf, ErrorBody> {
@@ -91,6 +115,26 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn the_recorded_path_is_kept_without_linux_s_deleted_suffix() {
+        let bin = Path::new("/home/me/.local/bin");
+        #[cfg(unix)]
+        assert_eq!(
+            without_deleted_suffix(&bin.join("legion (deleted)")),
+            bin.join("legion")
+        );
+        assert_eq!(
+            without_deleted_suffix(&bin.join("legion")),
+            bin.join("legion")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            without_deleted_suffix(&bin.join(" (deleted)")),
+            bin.join(" (deleted)")
+        );
+        assert!(recorded_exe().is_some());
+    }
 
     #[test]
     fn validate_recorded_exe_requires_existing_regular_file_and_rejects_deleted_suffix() {

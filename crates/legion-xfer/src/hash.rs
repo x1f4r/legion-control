@@ -145,20 +145,11 @@ pub fn hash_bytes(bytes: &[u8]) -> Hash {
     Hash(blake3::hash(bytes))
 }
 
-/// Streams `reader` to EOF in fixed chunks, returning the digest and total byte count.
-pub fn hash_reader<R: Read>(reader: &mut R) -> Result<(Hash, u64)> {
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
-    let mut total = 0u64;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    Ok((Hash(hasher.finalize()), total))
+/// Hashes an already open stream for the sync engine, counting only bytes actually read.
+pub fn hash_reader(reader: &mut impl Read) -> Result<(Hash, u64)> {
+    let mut reader = HashingReader::new(reader);
+    io::copy(&mut reader, &mut io::sink())?;
+    Ok((reader.hash(), reader.bytes_read()))
 }
 
 /// Computes the BLAKE3 digest of a regular file on disk using constant memory without blocking on

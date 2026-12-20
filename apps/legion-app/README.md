@@ -24,7 +24,10 @@ an internal `Backend` trait.
   native `WindowEvent::Resumed` (`tauri://resumed`, plus `tauri://suspended` -> `tauri://focus` on
   iOS inactive returns) triggers loopback listener probing in Rust and session invalidation +
   refresh in the interface even when the web view never saw `visibilityState === 'hidden'`, with
-  DOM `visibilitychange` kept as a second trigger.
+  DOM `visibilitychange` kept as a second trigger. Rust also sets every pooled session aside at
+  that moment, before the interface can ask for anything, so no request after a resume rides a
+  connection opened before the suspend. The interface's invalidation that follows closes only the
+  sessions nothing is using; reads already running finish on theirs, which are closed once idle.
 - **State safety, revocation, and unpairing:** If `legion-app.json` is damaged or written by a
   newer schema version, the app enters repair mode, refuses writes, and offers an explicit repair
   action that moves the file aside to `legion-app.json.damaged-<timestamp>` without deleting it. If
@@ -203,15 +206,31 @@ cargo clippy --manifest-path apps/legion-app/src-tauri/Cargo.toml --all-targets 
 cargo test --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
 ```
 
-### Linux desktop (`.deb` and `.AppImage`)
+### Linux desktop (`.deb`, `.AppImage`, and Arch `PKGBUILD`)
+
+To build portable `.deb` and `.AppImage` bundles linked against Ubuntu 22.04's glibc 2.35 baseline
+(matching CI so they run on Debian 12/13, Ubuntu 22.04/24.04/26.04, and Arch):
+
+```sh
+bash scripts/build-linux-app-bundles.sh
+```
+
+To build directly against the host libraries instead:
 
 ```sh
 cd apps/legion-app
 cargo tauri build --bundles deb,appimage
 ```
 
-Bundles land in `apps/legion-app/src-tauri/target/release/bundle/`. On systems without FUSE (such
-as CI runners), set `APPIMAGE_EXTRACT_AND_RUN=1`.
+Bundles land in `apps/legion-app/src-tauri/target/release/bundle/`. The AppImage's static runtime
+mounts it with the `fusermount3` program from the `fuse3` package (an older `fusermount` also
+works), not with `libfuse2`; on systems without one (such as CI runners or server images), set
+`APPIMAGE_EXTRACT_AND_RUN=1` or pass `--appimage-extract-and-run`. It does not bundle the graphics
+and font libraries (Mesa's EGL, GL and GBM, libdrm, X11 and xcb, Wayland, fontconfig, FreeType,
+HarfBuzz, FriBidi, Expat), so a server image needs those installed before it starts. Verify a built `.deb` and `.AppImage` across clean
+containers with `bash scripts/legion-app-distro-test.sh debian:12 <deb> <AppImage>`. On Arch Linux,
+build a native `pacman` package with `packaging/arch/legion-app/PKGBUILD` (or
+`bash packaging/arch/build-local.sh app target/packages`).
 
 ### macOS desktop (`.app` and `.dmg`)
 

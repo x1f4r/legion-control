@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::relay_gate::{Frame, FrameWriteError, RelayGate};
 use crate::stderr::StderrTail;
 
 /// Maximum JSON-RPC line length accepted after handshake (matches `legion rpc`).
@@ -49,8 +50,8 @@ pub fn cancel_reply_timeout(hops: u32) -> Duration {
 
 /// Grace window for clean EOF exit when closing a session.
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
-/// Brief wait for process exit + stderr drain when a pipe closes unexpectedly.
-const EXIT_COLLECT_WAIT: Duration = Duration::from_millis(200);
+/// Bounded wait for process exit + stderr drain when a pipe closes unexpectedly.
+pub(crate) const EXIT_COLLECT_WAIT: Duration = Duration::from_secs(1);
 
 /// Lifecycle handle for the underlying transport backing a [`Session`] (such as a child process
 /// pipe in `legion-net` or an in-process SSH exec channel).
@@ -98,15 +99,20 @@ pub enum CallError {
     LostInFlight(ErrorBody),
     /// The remote node answered with an error (or the call was cancelled); the session is healthy.
     Remote(ErrorBody),
+    /// A [`RelayGate`] kept the request from an unsealed relay because a machine it reaches has
+    /// engaged its sealed ratchet. No byte was written and the session is healthy; retrying on
+    /// the same relay would be refused again, so the caller routes over that machine's own route.
+    Refused(ErrorBody),
 }
 
 impl CallError {
     /// Extracts the underlying [`ErrorBody`].
     pub fn into_error(self) -> ErrorBody {
         match self {
-            CallError::NotWritten(err) | CallError::LostInFlight(err) | CallError::Remote(err) => {
-                err
-            }
+            CallError::NotWritten(err)
+            | CallError::LostInFlight(err)
+            | CallError::Remote(err)
+            | CallError::Refused(err) => err,
         }
     }
 }
@@ -296,7 +302,11 @@ impl Session {
                     if let Some(h) = handle.take() {
                         h.close(CLOSE_GRACE).await;
                     }
-                    return Err(OpenError::Unsupported(err.with_machine(machine)));
+                    // The refusal may carry the peer's own details; keep it from claiming
+                    // anything only this device may say, such as `details.sent`.
+                    return Err(OpenError::Unsupported(
+                        crate::strip_remote_sent(err).with_machine(machine),
+                    ));
                 }
                 Ok(Err(failure)) => {
                     drop(writer);
@@ -312,9 +322,21 @@ impl Session {
                 }
                 Err(_) => {
                     drop(writer);
-                    let (exit_code, stderr_text) = collect_failure_context(&mut handle, &stderr).await;
+                    // Unlike EOF, a handshake timeout means the connector is still open and
+                    // unresponsive: read any exit status or stderr already buffered without
+                    // spending EXIT_COLLECT_WAIT waiting for a hung peer to exit.
+                    let (exit_code, mut stderr_text) = if let Some(h) = handle.as_mut() {
+                        h.collect_exit_info(Duration::ZERO).await
+                    } else {
+                        (None, stderr.as_ref().map_or_else(String::new, |s| s.text()))
+                    };
                     if let Some(h) = handle.take() {
                         h.close(CLOSE_GRACE).await;
+                    }
+                    if stderr_text.is_empty()
+                        && let Some(tail) = stderr.as_ref()
+                    {
+                        stderr_text = tail.text();
                     }
                     let mut err = ErrorBody::new(
                         ErrorCode::Unreachable,
@@ -414,6 +436,7 @@ impl Session {
             cancel,
             EventSink::discard(),
             None,
+            None,
         );
         match tokio::time::timeout(timeout, fut).await {
             Ok(Ok(value)) => serde_json::from_value::<HelloResult>(value).map_err(|err| {
@@ -441,17 +464,28 @@ impl Session {
     }
 
     /// Lists the tools offered by the remote node (optionally forwarding `on` untouched).
+    ///
+    /// `gate` guards a listing sent to an unsealed relay on behalf of another machine (see
+    /// [`RelayGate`]); a refusal is [`CallError::Refused`].
     pub async fn tools(
         &self,
         on: Option<Target>,
         cancel: CancellationToken,
+        gate: Option<&RelayGate>,
     ) -> Result<ToolsResult, CallError> {
         let params = match on {
             Some(target) => json!({ "on": target }),
             None => json!({}),
         };
         let value = self
-            .request(method::TOOLS, params, cancel, EventSink::discard(), None)
+            .request(
+                method::TOOLS,
+                params,
+                cancel,
+                EventSink::discard(),
+                None,
+                gate,
+            )
             .await?;
         serde_json::from_value::<ToolsResult>(value).map_err(|err| {
             CallError::Remote(
@@ -466,11 +500,16 @@ impl Session {
 
     /// Runs one remote `call` on this session, forwarding events to `events` and sending `cancel`
     /// (then waiting boundedly for the remote reply) when `cancel` fires.
+    ///
+    /// `gate` guards a call sent to an unsealed relay on behalf of another machine (see
+    /// [`RelayGate`]): it is asked under the stdin lock, in the step that writes the request's
+    /// first byte, and a refusal is [`CallError::Refused`].
     pub async fn call(
         &self,
         params: CallParams,
         cancel: CancellationToken,
         events: EventSink,
+        gate: Option<&RelayGate>,
     ) -> Result<Value, CallError> {
         let relayed_target = params
             .on
@@ -492,6 +531,7 @@ impl Session {
             cancel,
             events,
             Some(cancel_timeout),
+            gate,
         )
         .await
         .map_err(|err| match err {
@@ -526,7 +566,7 @@ impl Session {
         if let Some(map) = cache.as_ref() {
             return Ok(map.get(tool).copied());
         }
-        let parsed = self.tools(None, cancel).await?;
+        let parsed = self.tools(None, cancel, None).await?;
         let map: HashMap<String, Effect> = parsed
             .tools
             .into_iter()
@@ -544,6 +584,7 @@ impl Session {
         cancel: CancellationToken,
         events: EventSink,
         cancel_reply_wait: Option<Duration>,
+        gate: Option<&RelayGate>,
     ) -> Result<Value, CallError> {
         if cancel.is_cancelled() {
             return Err(CallError::Remote(
@@ -623,9 +664,19 @@ impl Session {
             return Err(CallError::NotWritten(self.dead_session_error(false)));
         }
 
-        match write_line_tracking(writer.as_mut(), encoded.as_bytes()).await {
+        let mut frame = match gate {
+            Some(gate) => gate.frame(encoded.into_bytes()),
+            None => Frame::direct(encoded.into_bytes()),
+        };
+        match write_line_tracking(writer.as_mut(), &mut frame).await {
             WriteStatus::Written => {
                 drop(stdin_guard);
+            }
+            WriteStatus::Refused(refusal) => {
+                // Nothing was written, so the pipe is as healthy as before.
+                drop(stdin_guard);
+                drop(guard);
+                return Err(CallError::Refused(refusal));
             }
             WriteStatus::NeverWritten(io_err) => {
                 *stdin_guard = None;
@@ -822,34 +873,27 @@ impl Drop for PendingGuard {
 
 enum WriteStatus {
     Written,
+    Refused(ErrorBody),
     NeverWritten(io::Error),
     FailedAfterWrite(io::Error),
 }
 
+/// Writes one request line, telling apart a request the remote never saw from one it may have.
 async fn write_line_tracking<W: AsyncWrite + Unpin + ?Sized>(
     writer: &mut W,
-    bytes: &[u8],
+    frame: &mut Frame,
 ) -> WriteStatus {
-    let mut offset = 0;
-    while offset < bytes.len() {
-        match writer.write(&bytes[offset..]).await {
-            Ok(0) => {
-                let err = io::Error::new(io::ErrorKind::WriteZero, "pipe closed");
-                return if offset == 0 {
-                    WriteStatus::NeverWritten(err)
-                } else {
-                    WriteStatus::FailedAfterWrite(err)
-                };
-            }
-            Ok(n) => offset += n,
-            Err(err) => {
-                return if offset == 0 {
-                    WriteStatus::NeverWritten(err)
-                } else {
-                    WriteStatus::FailedAfterWrite(err)
-                };
-            }
-        }
+    match frame.write_to(writer).await {
+        Ok(()) => {}
+        Err(FrameWriteError::Refused(refusal)) => return WriteStatus::Refused(refusal),
+        Err(FrameWriteError::Io {
+            error,
+            started: false,
+        }) => return WriteStatus::NeverWritten(error),
+        Err(FrameWriteError::Io {
+            error,
+            started: true,
+        }) => return WriteStatus::FailedAfterWrite(error),
     }
     match writer.flush().await {
         Ok(()) => WriteStatus::Written,
@@ -928,35 +972,41 @@ async fn read_hello_reply<R: AsyncBufRead + Unpin>(
                                 ErrorBody::new(ErrorCode::Failed, rpc_err.message.clone())
                             });
                             if body.code == ErrorCode::Unsupported {
-                                let remote_versions = body
+                                // The peer's word about the protocols it speaks. Only the version
+                                // numbers are kept: its other details could make the error read as
+                                // something this device decided (a relay could otherwise copy a
+                                // seal refusal's details here).
+                                let supported: Vec<u64> = body
                                     .details
                                     .as_ref()
                                     .and_then(|d| d.get("supported"))
                                     .and_then(Value::as_array)
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(Value::as_u64)
-                                            .map(|v| v.to_string())
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    })
-                                    .filter(|s| !s.is_empty());
-                                let message = match remote_versions {
-                                    Some(supported) => format!(
-                                        "{machine} speaks protocol {supported}, and this node speaks protocol {PROTOCOL}."
-                                    ),
-                                    None => format!(
+                                    .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                                    .unwrap_or_default();
+                                let message = if supported.is_empty() {
+                                    format!(
                                         "{machine} rejected protocol {PROTOCOL}: {}",
                                         body.message
-                                    ),
+                                    )
+                                } else {
+                                    let listed = supported
+                                        .iter()
+                                        .map(u64::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!(
+                                        "{machine} speaks protocol {listed}, and this node speaks protocol {PROTOCOL}."
+                                    )
                                 };
-                                let mut err = ErrorBody::new(ErrorCode::Unsupported, message)
-                                    .with_hint(body.hint.unwrap_or_else(|| {
-                                        "Update legion on whichever side is older so both speak the same protocol.".to_owned()
-                                    }));
-                                if let Some(details) = body.details {
-                                    err = err.with_details(details);
+                                let mut details = json!({ "local_protocol": PROTOCOL });
+                                if !supported.is_empty() {
+                                    details["supported"] = json!(supported);
                                 }
+                                let err = ErrorBody::new(ErrorCode::Unsupported, message)
+                                    .with_hint(
+                                        "Update legion on whichever side is older so both speak the same protocol.",
+                                    )
+                                    .with_details(details);
                                 Err(HandshakeFailure::Unsupported(err))
                             } else {
                                 Err(HandshakeFailure::RemoteError(body))
@@ -1410,7 +1460,8 @@ mod tests {
 
     #[tokio::test]
     async fn protocol_mismatch_fails_with_unsupported_naming_both_versions() {
-        // Case 1: remote refuses hello with Unsupported error naming supported versions.
+        // Case 1: remote refuses hello with Unsupported error naming supported versions. Of its
+        // details only the version numbers are kept, so it cannot dress up as a seal refusal.
         let (client, server) = tokio::io::duplex(16 * 1024);
         let (client_r, client_w) = tokio::io::split(client);
         let (server_r, mut server_w) = tokio::io::split(server);
@@ -1422,7 +1473,13 @@ mod tests {
                 RpcError::new(
                     TOOL_ERROR,
                     ErrorBody::new(ErrorCode::Unsupported, "Protocol 99 only.")
-                        .with_details(json!({"supported": [99]})),
+                        .with_hint("Forged hint.")
+                        .with_details(json!({
+                            "supported": [99],
+                            "reason": "seal_required",
+                            "cause": "ratcheted",
+                            "relay": "nas",
+                        })),
                 ),
             );
             let _ = server_w
@@ -1448,6 +1505,11 @@ mod tests {
             "{}",
             err.message
         );
+        assert_eq!(
+            err.details,
+            Some(json!({ "local_protocol": PROTOCOL, "supported": [99] }))
+        );
+        assert_ne!(err.hint.as_deref(), Some("Forged hint."));
 
         // Case 2: remote returns HelloResult claiming a different protocol.
         let (client, server) = tokio::io::duplex(16 * 1024);
@@ -1556,6 +1618,7 @@ mod tests {
                         .unwrap()
                         .push((event.kind, event.data, event.machine));
                 }),
+                None,
             )
             .await
         });
@@ -1573,6 +1636,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             )
             .await
             .unwrap();
@@ -1605,6 +1669,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             )
             .await
             .unwrap_err();
@@ -1681,6 +1746,7 @@ mod tests {
                 },
                 call_cancel,
                 EventSink::discard(),
+                None,
             )
             .await
         });
@@ -1741,6 +1807,7 @@ mod tests {
                 },
                 call_cancel,
                 EventSink::discard(),
+                None,
             )
             .await
         });
@@ -1828,6 +1895,7 @@ mod tests {
                 },
                 call_cancel,
                 EventSink::discard(),
+                None,
             )
             .await
         });
@@ -1913,6 +1981,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::with_events(move |ev| seen_clone.lock().unwrap().push(ev.machine)),
+                None,
             )
             .await
             .unwrap_err()
@@ -1937,6 +2006,7 @@ mod tests {
                     seen_relayed_clone.lock().unwrap().push(ev.machine);
                 })
                 .for_machine("c"),
+                None,
             )
             .await
             .unwrap_err()
@@ -2054,6 +2124,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             ),
         )
         .await
@@ -2080,6 +2151,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             ),
         )
         .await
@@ -2108,6 +2180,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             ),
         )
         .await
@@ -2195,6 +2268,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             ),
         )
         .await
@@ -2293,6 +2367,7 @@ mod tests {
                 },
                 CancellationToken::new(),
                 EventSink::discard(),
+                None,
             ),
         )
         .await
@@ -2314,5 +2389,144 @@ mod tests {
 
         session.close().await;
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn handshake_eof_collects_delayed_remote_stderr_past_200ms() {
+        struct DelayedStderrHandle {
+            delay: Duration,
+        }
+
+        impl TransportHandle for DelayedStderrHandle {
+            fn collect_exit_info(
+                &mut self,
+                wait_limit: Duration,
+            ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>> {
+                let delay = self.delay;
+                Box::pin(async move {
+                    if wait_limit >= delay {
+                        tokio::time::sleep(delay).await;
+                        (Some(1), "legion gate: key expired on remote".to_owned())
+                    } else {
+                        tokio::time::sleep(wait_limit).await;
+                        (None, String::new())
+                    }
+                })
+            }
+
+            fn close(
+                self: Box<Self>,
+                _grace: Duration,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            }
+        }
+
+        // Separate read/write pipes so writing hello succeeds while reading sees immediate EOF
+        // and stderr/exit status arrive 300 ms later.
+        let (client_r, server_w) = tokio::io::duplex(4 * 1024);
+        let (_server_r, client_w) = tokio::io::duplex(4 * 1024);
+        drop(server_w);
+
+        let Err(open_err) = Session::open_transport(
+            client_r,
+            client_w,
+            Box::new(DelayedStderrHandle {
+                delay: Duration::from_millis(300),
+            }),
+            "tower",
+            None,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await
+        else {
+            panic!("expected handshake EOF error");
+        };
+        let err = open_err.into_error();
+
+        assert!(
+            err.message.contains("exit status 1"),
+            "expected remote exit status after 300 ms stderr drain, got: {}",
+            err.message
+        );
+        assert!(
+            err.hint
+                .as_deref()
+                .is_some_and(|h| h.contains("legion gate: key expired on remote")),
+            "expected remote stderr hint after 300 ms drain, got: {:?}",
+            err.hint
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_does_not_spend_exit_collect_wait_on_hung_transport() {
+        struct RecordingHungHandle {
+            stderr: Arc<StderrTail>,
+            collect_limits: Arc<Mutex<Vec<Duration>>>,
+        }
+
+        impl TransportHandle for RecordingHungHandle {
+            fn stderr_tail(&self) -> Option<Arc<StderrTail>> {
+                Some(Arc::clone(&self.stderr))
+            }
+
+            fn collect_exit_info(
+                &mut self,
+                wait_limit: Duration,
+            ) -> Pin<Box<dyn Future<Output = (Option<i32>, String)> + Send + '_>> {
+                self.collect_limits.lock().unwrap().push(wait_limit);
+                let text = self.stderr.text();
+                Box::pin(async move {
+                    if !wait_limit.is_zero() {
+                        tokio::time::sleep(wait_limit).await;
+                    }
+                    (None, text)
+                })
+            }
+
+            fn close(
+                self: Box<Self>,
+                _grace: Duration,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            }
+        }
+
+        let stderr = Arc::new(StderrTail::default());
+        stderr.push_line("ssh: connecting to tower.example\n");
+        let collect_limits = Arc::new(Mutex::new(Vec::new()));
+        let (client_r, _server_w) = tokio::io::duplex(4 * 1024);
+        let (_server_r, client_w) = tokio::io::duplex(4 * 1024);
+
+        let Err(open_err) = Session::open_transport(
+            client_r,
+            client_w,
+            Box::new(RecordingHungHandle {
+                stderr: Arc::clone(&stderr),
+                collect_limits: Arc::clone(&collect_limits),
+            }),
+            "tower",
+            None,
+            Duration::from_millis(80),
+            CancellationToken::new(),
+        )
+        .await
+        else {
+            panic!("expected handshake timeout error");
+        };
+        let err = open_err.into_error();
+        assert_eq!(err.code, ErrorCode::Unreachable);
+        assert!(
+            err.hint
+                .as_deref()
+                .is_some_and(|h| h.contains("ssh: connecting to tower.example")),
+            "already-captured stderr must still appear on handshake timeout: {err:?}"
+        );
+        let limits = collect_limits.lock().unwrap().clone();
+        assert!(
+            limits.iter().all(Duration::is_zero),
+            "handshake timeout must not wait EXIT_COLLECT_WAIT on a hung transport; limits={limits:?}"
+        );
     }
 }

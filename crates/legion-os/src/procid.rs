@@ -539,13 +539,8 @@ fn read_boot_id_impl() -> Result<String> {
 /// Once the root process has exited and no `marker` is available, returns `Ok(false)` rather than
 /// trusting unverified session, process-group, or `parent_pid` matches across PID reuse. Runs all
 /// OS queries off the async executor via `spawn_blocking` and performs no writes or signaling.
-#[allow(dead_code)]
-pub(crate) async fn tree_is_active(identity: &ProcessId) -> Result<bool> {
-    tree_is_active_with_marker(identity, None).await
-}
-
-/// Internal variant of [`tree_is_active`] that proves surviving orphans after root exit via an
-/// optional [`crate::detach::DETACH_MARKER_ENV`] value.
+/// The marker is the [`crate::detach::DETACH_MARKER_ENV`] value that proves surviving orphans
+/// after the root has exited.
 pub(crate) async fn tree_is_active_with_marker(
     identity: &ProcessId,
     marker: Option<&str>,

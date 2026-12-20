@@ -53,7 +53,7 @@ test('createAppLink uses origin-scoped Android bridge for deviceModel and local 
   let invokedDeviceName = 0;
   globalThis.window = {
     __LEGION_ANDROID__: {
-      deviceModel: () => 'Pixel 10',
+      deviceModel: () => 'My phone',
       hasLocalNetwork: () => false,
       requestLocalNetwork: () => {
         requested += 1;
@@ -72,10 +72,10 @@ test('createAppLink uses origin-scoped Android bridge for deviceModel and local 
 
   try {
     const link = createAppLink();
-    assert.equal(await link.deviceName(), 'Pixel 10');
+    assert.equal(await link.deviceName(), 'My phone');
     assert.equal(invokedDeviceName, 0);
 
-    await assert.rejects(() => link.pair('legion-invite-1:abc', 'Pixel 10'), {
+    await assert.rejects(() => link.pair('legion-invite-1:abc', 'My phone'), {
       code: 'denied',
     });
     assert.equal(requested, 1);
@@ -93,7 +93,7 @@ test('createAppLink exposes learn, acceptIdentityChange, and preserves last_pair
   const prevWindow = globalThis.window;
   const lastPaired = {
     node: 'tower',
-    device: 'Pixel 10',
+    device: 'My phone',
     role: 'operator',
     synced: ['pi'],
     not_synced: [],
@@ -106,19 +106,19 @@ test('createAppLink exposes learn, acceptIdentityChange, and preserves last_pair
           if (command === 'pair') {
             return Promise.resolve({
               ready: true,
-              nodes: [{ node: 'tower', principal: 'device:pixel', role: 'operator', via: 'ssh' }],
+              nodes: [{ node: 'tower', principal: 'device:my-phone', role: 'operator', via: 'ssh' }],
               last_paired: lastPaired,
             });
           }
           if (command === 'state') {
             return Promise.resolve({
               ready: true,
-              nodes: [{ node: 'tower', principal: 'device:pixel', role: 'operator', via: 'ssh' }],
+              nodes: [{ node: 'tower', principal: 'device:my-phone', role: 'operator', via: 'ssh' }],
               routes: { tower: { kind: 'direct' } },
             });
           }
           if (command === 'call' && payload.tool === 'meta.whoami') {
-            return Promise.resolve({ node: 'tower', principal: 'device:pixel', role: 'operator', tools: [] });
+            return Promise.resolve({ node: 'tower', principal: 'device:my-phone', role: 'operator', tools: [] });
           }
           if (command === 'call' && payload.tool === 'meta.version') {
             return Promise.resolve({ version: '0.1.0', protocol: 1 });
@@ -148,7 +148,7 @@ test('createAppLink exposes learn, acceptIdentityChange, and preserves last_pair
 
   try {
     const link = createAppLink();
-    const pairedState = await link.pair('legion-invite-1:abc', 'Pixel 10');
+    const pairedState = await link.pair('legion-invite-1:abc', 'My phone');
     assert.deepEqual(pairedState.last_paired, lastPaired);
 
     const learned = await link.learn();
@@ -197,14 +197,14 @@ test('createAppLink state() keeps selected node unreachable with last known role
               nodes: [
                 {
                   node: 'tower',
-                  principal: 'device:pixel',
+                  principal: 'device:my-phone',
                   role: 'operator',
                   role_checked_at: checkedAt,
                   via: 'ssh',
                 },
                 {
                   node: 'pi',
-                  principal: 'device:pixel',
+                  principal: 'device:my-phone',
                   role: 'observer',
                   via: 'ssh',
                 },
@@ -739,6 +739,7 @@ test('createAppLink routes immersive and keepScreenOn across Android, iOS, and d
     // 1. Android bridge
     const androidImmersive = [];
     const androidKeep = [];
+    const androidHaptics = [];
     globalThis.window = {
       __LEGION_ANDROID__: {
         setImmersive: (on, orientation) => {
@@ -749,20 +750,28 @@ test('createAppLink routes immersive and keepScreenOn across Android, iOS, and d
           androidKeep.push(on);
           return Promise.resolve(Boolean(on));
         },
+        haptic: (kind) => {
+          androidHaptics.push(kind);
+        },
       },
       __TAURI__: { core: { invoke: () => Promise.resolve({}) } },
     };
     const androidLink = createAppLink();
     assert.equal(androidLink.canImmersive(), true);
+    assert.equal(typeof androidLink.haptic, 'function');
     assert.deepEqual(await androidLink.immersive(true, { orientation: 'landscape' }), { active: true, mode: 'android' });
     assert.deepEqual(await androidLink.immersive(false), { active: false, mode: 'android' });
     assert.equal(await androidLink.keepScreenOn(true), true);
     assert.equal(await androidLink.keepScreenOn(false), false);
+    androidLink.haptic('tick');
+    androidLink.haptic('tap');
+    androidLink.haptic('unknown');
     assert.deepEqual(androidImmersive, [
       { on: true, orientation: 'landscape' },
       { on: false, orientation: 'none' },
     ]);
     assert.deepEqual(androidKeep, [true, false]);
+    assert.deepEqual(androidHaptics, ['tick', 'tap']);
 
     // 2. iOS bridge
     const iosMessages = [];
@@ -782,16 +791,22 @@ test('createAppLink routes immersive and keepScreenOn across Android, iOS, and d
     };
     const iosLink = createAppLink();
     assert.equal(iosLink.canImmersive(), true);
+    assert.equal(typeof iosLink.haptic, 'function');
     await iosLink.immersive(true, { orientation: 'portrait' });
     await iosLink.keepScreenOn(true);
+    iosLink.haptic('tick');
+    iosLink.haptic('tap');
+    iosLink.haptic('invalid');
     await iosLink.immersive(false);
     assert.deepEqual(iosMessages, [
       { type: 'immersive', on: true, orientation: 'portrait' },
       { type: 'keep_screen_on', on: true },
+      { type: 'haptic', kind: 'tick' },
+      { type: 'haptic', kind: 'tap' },
       { type: 'immersive', on: false, orientation: 'none' },
     ]);
 
-    // 3. Desktop Tauri commands
+    // 3. Desktop Tauri commands (haptic is absent on desktop)
     Object.defineProperty(globalThis, 'navigator', {
       configurable: true,
       value: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15' },
@@ -815,6 +830,7 @@ test('createAppLink routes immersive and keepScreenOn across Android, iOS, and d
     };
     const desktopLink = createAppLink();
     assert.equal(desktopLink.canImmersive(), true);
+    assert.equal(desktopLink.haptic, undefined);
     assert.deepEqual(await desktopLink.immersive(true, { orientation: 'landscape' }), {
       active: true,
       fullscreen: true,
@@ -935,13 +951,19 @@ test('createAppLink onAppResume listens to native tauri://resumed and deduplicat
   try {
     const link = createAppLink();
     const events = [];
+    const suspends = [];
     const unsub = link.onAppResume((ev) => events.push(ev.source));
+    const unsubSuspend = link.onAppSuspend((ev) => suspends.push(ev.source));
     // Allow async listen() promises to settle.
     await new Promise((r) => setTimeout(r, 0));
 
     assert.ok(handlers.has('tauri://resumed'));
     assert.ok(handlers.has('tauri://suspended'));
     assert.ok(handlers.has('tauri://focus'));
+    assert.ok(handlers.has('legion://window-hidden'));
+    assert.ok(handlers.has('legion://window-shown'));
+    assert.ok(handlers.has('legion://window-visibility'));
+    assert.equal(link.isAppSuspended(), false);
 
     // Focus alone without prior suspend (e.g. startup or desktop focus) never triggers resume.
     handlers.get('tauri://focus')({});
@@ -953,17 +975,45 @@ test('createAppLink onAppResume listens to native tauri://resumed and deduplicat
 
     // Standard iOS/Android sequence: suspended -> resumed -> focus fires once only.
     handlers.get('tauri://suspended')({});
+    assert.equal(link.isAppSuspended(), true);
+    assert.deepEqual(suspends, ['tauri://suspended']);
     handlers.get('tauri://resumed')({});
+    assert.equal(link.isAppSuspended(), false);
     handlers.get('tauri://focus')({});
     assert.deepEqual(events, ['tauri://resumed', 'tauri://resumed']);
 
     // Short iOS inactive -> active without sceneDidEnterBackground: suspended -> focus fires once.
     handlers.get('tauri://suspended')({});
+    assert.equal(link.isAppSuspended(), true);
     handlers.get('tauri://focus')({});
+    assert.equal(link.isAppSuspended(), false);
     assert.deepEqual(events, ['tauri://resumed', 'tauri://resumed', 'tauri://focus']);
+    assert.deepEqual(suspends, ['tauri://suspended', 'tauri://suspended']);
+
+    // Desktop hidden/minimized -> shown/visible pauses and resumes cleanly without duplicate fires.
+    handlers.get('legion://window-hidden')({});
+    assert.equal(link.isAppSuspended(), true);
+    handlers.get('legion://window-visibility')({ payload: false });
+    assert.equal(link.isAppSuspended(), true);
+    handlers.get('legion://window-shown')({});
+    assert.equal(link.isAppSuspended(), false);
+    handlers.get('legion://window-visibility')({ payload: true });
+    assert.equal(link.isAppSuspended(), false);
+    assert.deepEqual(suspends, ['tauri://suspended', 'tauri://suspended', 'legion://window-hidden']);
+    assert.deepEqual(events, ['tauri://resumed', 'tauri://resumed', 'tauri://focus', 'legion://window-shown']);
+
+    // Minimized -> unminimized via legion://window-visibility toggles suspended state cleanly.
+    handlers.get('legion://window-visibility')({ payload: false });
+    assert.equal(link.isAppSuspended(), true);
+    handlers.get('legion://window-visibility')({ payload: true });
+    assert.equal(link.isAppSuspended(), false);
+    assert.equal(suspends.at(-1), 'legion://window-visibility');
+    assert.equal(events.at(-1), 'legion://window-visibility');
 
     unsub();
-    assert.equal(unlistenCount, 3);
+    assert.equal(unlistenCount, 0);
+    unsubSuspend();
+    assert.equal(unlistenCount, 6);
     assert.equal(handlers.size, 0);
   } finally {
     if (prevWindow === undefined) {
@@ -1376,6 +1426,32 @@ test('createForegroundResumeController runs session invalidation on native resum
   await resumePromise;
   assert.equal(slowCtrl.isResuming(), false);
   assert.deepEqual(resumingStates, [true, false]);
+
+  // 5) Browser path (invalidateSessions: null): visibilitychange -> visible followed immediately
+  // by window focus produces exactly ONE refresh, never a burst.
+  let browserVis = 'hidden';
+  let browserClock = 50_000;
+  let browserRefreshes = 0;
+  const browserCtrl = createForegroundResumeController({
+    getVisibilityState: () => browserVis,
+    invalidateSessions: null,
+    onRefresh: () => {
+      browserRefreshes += 1;
+    },
+    dedupeMs: 1500,
+    now: () => browserClock,
+  });
+  await browserCtrl.handleVisibilityChange();
+  assert.equal(browserRefreshes, 0);
+  browserVis = 'visible';
+  assert.equal(await browserCtrl.handleVisibilityChange(), true);
+  assert.equal(browserRefreshes, 1);
+  browserClock += 20;
+  assert.equal(browserCtrl.handleFocus(), false, 'focus right after visibility return must not duplicate refresh');
+  assert.equal(browserRefreshes, 1);
+  browserClock += 2000;
+  assert.equal(browserCtrl.handleFocus(), true, 'focus after dedupe window refreshes once');
+  assert.equal(browserRefreshes, 2);
 });
 
 test('createAppLink onImmersiveChange and debug verifyDesktopImmersive cover both WM full-screen sequences', async () => {
@@ -1785,6 +1861,90 @@ test('createAppLink resolves local pipe to the node name, routes calls through l
   }
 });
 
+test('createAppLink keeps a machine stored as local remote and listed, whatever its answers name', async () => {
+  // Review repro (round 2): a paired ssh machine stored under `local` was taken for this computer
+  // by its name, which hid Forget connection and let its whoami answer name this computer.
+  const prevWindow = globalThis.window;
+  const calls = [];
+  const storedLocal = {
+    node: 'local',
+    principal: 'device:desktop',
+    role: 'owner',
+    via: 'ssh',
+    reserved_name: true,
+  };
+  const tower = { node: 'tower', principal: 'device:desktop', role: 'owner', via: 'ssh' };
+  let nodes = [storedLocal, tower];
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke(command, payload) {
+          calls.push({ command, payload });
+          if (command === 'state') {
+            return Promise.resolve({ ready: true, nodes, routes: { tower: { kind: 'direct' } } });
+          }
+          if (command === 'call' && (payload.tool === 'meta.whoami' || payload.tool === 'sys.info')) {
+            const node = payload.on === 'local' ? 'victim-relay' : payload.on;
+            return Promise.resolve({ node, principal: 'device:desktop', role: 'owner', tools: [] });
+          }
+          if (command === 'call' && payload.tool === 'meta.version') {
+            return Promise.resolve({ version: '0.2.0', protocol: 1 });
+          }
+          if (command === 'transfer_open_externally') return Promise.resolve({ id: 'tr-1' });
+          return Promise.resolve({});
+        },
+        Channel: class FakeChannel {
+          constructor() {
+            this.onmessage = null;
+          }
+        },
+      },
+    },
+  };
+
+  try {
+    const link = createAppLink();
+
+    // As the selected connection: probed under its own name, never as this computer.
+    let st = await link.state();
+    const first = st.nodes.find((n) => n.node === 'local');
+    assert.ok(first, 'the stored machine stays listed under its own name');
+    assert.equal(first.via, 'ssh');
+    assert.equal(Boolean(first.isLocalComputer), false);
+    assert.equal(first.reserved_name, true);
+    assert.equal(calls.find((c) => c.payload?.tool === 'meta.whoami')?.payload?.on, 'local');
+
+    await link.call('sys.info', {}, { on: 'local' });
+    for (const name of ['local', 'victim-relay']) {
+      assert.equal(link.isLocalMachine(name), false, `${name} is not this computer`);
+    }
+    await link.call('fs.list', { path: '~' }, { on: 'victim-relay' });
+    assert.equal(calls.filter((c) => c.payload?.tool === 'fs.list').at(-1)?.payload?.on, 'victim-relay');
+    await link.openExternally({ machine: 'victim-relay', path: '/home/me/a.pdf' });
+    assert.equal(
+      calls.find((c) => c.command === 'transfer_open_externally')?.payload?.machine,
+      'victim-relay',
+    );
+
+    // Behind another selected machine: still listed, so it can be forgotten.
+    nodes = [tower, storedLocal];
+    st = await link.state();
+    assert.deepEqual(
+      st.nodes.map((n) => [n.node, n.via, Boolean(n.isLocalComputer)]),
+      [
+        ['tower', 'ssh', false],
+        ['local', 'ssh', false],
+      ],
+    );
+  } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+  }
+});
+
 test('createAppLink exposes This computer while local node name cannot be read yet and routes through local pipe', async () => {
   const prevWindow = globalThis.window;
   let whoamiReady = false;
@@ -2002,5 +2162,520 @@ test('createAppLink keeps local desktop machine direct, rewrites local relay hop
     } else {
       globalThis.window = prevWindow;
     }
+  }
+});
+
+test('createAppLink pair() forwards AbortSignal to cancel_pair and rejects when already aborted', async () => {
+  const prevWindow = globalThis.window;
+  const commands = [];
+  let rejectPair;
+
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke(command) {
+          commands.push(command);
+          if (command === 'pair') {
+            return new Promise((_resolve, reject) => {
+              rejectPair = reject;
+            });
+          }
+          if (command === 'cancel_pair') {
+            rejectPair?.({ code: 'cancelled', message: 'Pairing with tower was cancelled.' });
+            return Promise.resolve({});
+          }
+          return Promise.resolve({});
+        },
+      },
+    },
+  };
+
+  try {
+    const link = createAppLink();
+
+    // Already-aborted signal rejects before invoking `pair`.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      () => link.pair('legion-invite-1.abc', 'phone', { signal: preAborted.signal }),
+      { code: 'cancelled' },
+    );
+    assert.deepEqual(commands, []);
+
+    // Aborting mid-flight invokes `cancel_pair` and surfaces `cancelled`.
+    const controller = new AbortController();
+    const pending = link.pair('legion-invite-1.abc', 'phone', { signal: controller.signal });
+    await Promise.resolve();
+    controller.abort();
+    await assert.rejects(() => pending, { code: 'cancelled' });
+    assert.deepEqual(commands, ['pair', 'cancel_pair']);
+  } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+  }
+});
+
+test('debug media check reports separate pairing and media stages and tags pairing failures cleanly', async () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevImage = globalThis.Image;
+
+  const reports = [];
+  let pairDoneResolve;
+  const pairDone = new Promise((r) => {
+    pairDoneResolve = r;
+  });
+  let finalResolve;
+  const finalSeen = new Promise((r) => {
+    finalResolve = r;
+  });
+  let paired = false;
+
+  globalThis.Image = class FakeImage {
+    constructor() {
+      this.naturalWidth = 16;
+      this.naturalHeight = 16;
+      this.onload = null;
+    }
+    set src(_v) {
+      queueMicrotask(() => this.onload?.());
+    }
+    decode() {
+      return Promise.resolve();
+    }
+  };
+
+  globalThis.document = {
+    visibilityState: 'visible',
+    body: { appendChild() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    createElement() {
+      const vListeners = new Map();
+      return {
+        style: {},
+        videoWidth: 64,
+        videoHeight: 64,
+        duration: 3,
+        currentTime: 0,
+        setAttribute() {},
+        removeAttribute() {},
+        pause() {},
+        load() {},
+        remove() {},
+        addEventListener(name, fn) {
+          if (!vListeners.has(name)) vListeners.set(name, new Set());
+          vListeners.get(name).add(fn);
+        },
+        removeEventListener(name, fn) {
+          vListeners.get(name)?.delete(fn);
+        },
+        set src(_v) {
+          queueMicrotask(() => {
+            for (const fn of [...(vListeners.get('loadeddata') || [])]) fn();
+          });
+        },
+      };
+    },
+  };
+
+  globalThis.window = {
+    location: { origin: 'tauri://localhost' },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    addEventListener() {},
+    removeEventListener() {},
+    __TAURI__: {
+      core: {
+        invoke(command, payload) {
+          if (command === 'state') {
+            return Promise.resolve(
+              paired
+                ? { ready: true, nodes: [{ node: 'tower' }] }
+                : { ready: false, nodes: [], needs: 'pairing' },
+            );
+          }
+          if (command === 'ready') return Promise.resolve();
+          if (command === 'media_check_spec') {
+            return Promise.resolve({
+              machine: 'tower',
+              invite: 'legion-invite-1.fake',
+              image_path: '/home/me/a.png',
+              video_path: '/home/me/b.mp4',
+              verify_resume: false,
+            });
+          }
+          if (command === 'pair') {
+            paired = true;
+            return Promise.resolve({ ready: true, nodes: [{ node: 'tower' }] });
+          }
+          if (command === 'call' && payload.tool === 'meta.whoami') {
+            return Promise.resolve({ node: 'tower', principal: 'device:ci-media', role: 'operator', tools: [] });
+          }
+          if (command === 'call' && payload.tool === 'meta.version') {
+            return Promise.resolve({ version: '0.1.0', protocol: 1 });
+          }
+          if (command === 'content_url') {
+            return Promise.resolve({
+              url: `http://127.0.0.1:49999/v1/content/tok/${payload.path.split('/').pop()}`,
+              expires_in: 900,
+            });
+          }
+          if (command === 'media_check_report') {
+            reports.push(payload.report);
+            if (payload.report.stage === 'media' && payload.report.pair_ok === true) {
+              pairDoneResolve(payload.report);
+            }
+            if (payload.report.stage === 'done' || payload.report.error) {
+              finalResolve(payload.report);
+            }
+            return Promise.resolve();
+          }
+          return Promise.resolve({});
+        },
+      },
+    },
+  };
+
+  try {
+    const link = createAppLink();
+    await link.state();
+    await pairDone;
+    const finalReport = await finalSeen;
+
+    assert.equal(reports.length, 3);
+    assert.equal(reports[0].stage, 'pairing');
+    assert.equal(reports[0].pair_ok, false);
+    assert.equal(reports[0].error, null);
+    assert.equal(reports[1].stage, 'media');
+    assert.equal(reports[1].pair_ok, true);
+    assert.equal(reports[1].ok, false);
+    assert.equal(finalReport.stage, 'done');
+    assert.equal(finalReport.pair_ok, true);
+    assert.equal(finalReport.ok, true);
+
+    // Pairing failure must report stage='pairing' and pair_ok=false.
+    const failReports = [];
+    let failResolve;
+    const failSeen = new Promise((r) => {
+      failResolve = r;
+    });
+    paired = false;
+    globalThis.window.__TAURI__.core.invoke = (command, payload) => {
+      if (command === 'state') return Promise.resolve({ ready: false, nodes: [], needs: 'pairing' });
+      if (command === 'ready') return Promise.resolve();
+      if (command === 'media_check_spec') {
+        return Promise.resolve({
+          machine: 'tower',
+          invite: 'legion-invite-1.fake',
+          image_path: '/home/me/a.png',
+          video_path: '/home/me/b.mp4',
+          verify_resume: false,
+        });
+      }
+      if (command === 'pair') {
+        return Promise.reject({
+          code: 'timeout',
+          message: 'Timed out waiting for tower to confirm enrolment after 45s.',
+        });
+      }
+      if (command === 'media_check_report') {
+        failReports.push(payload.report);
+        if (payload.report.error) failResolve(payload.report);
+        return Promise.resolve();
+      }
+      return Promise.resolve({});
+    };
+    const failLink = createAppLink();
+    await failLink.state();
+    const failReport = await failSeen;
+    assert.equal(failReport.stage, 'pairing');
+    assert.equal(failReport.pair_ok, false);
+    assert.equal(failReport.ok, false);
+    assert.match(failReport.error, /45s/);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevImage === undefined) delete globalThis.Image;
+    else globalThis.Image = prevImage;
+  }
+});
+
+test('createAppLink restorePairing() invokes restore_pairing with existingPrincipal and refreshes state', async () => {
+  const prevWindow = globalThis.window;
+  const calls = [];
+  globalThis.window = {
+    location: { origin: 'tauri://localhost' },
+    __TAURI__: {
+      core: {
+        invoke(command, payload) {
+          calls.push({ command, payload });
+          if (command === 'restore_pairing') {
+            return Promise.resolve({
+              ready: true,
+              nodes: [{ node: 'tower' }],
+              last_paired: { node: 'tower', device: 'phone', role: 'operator', synced: [], not_synced: [] },
+            });
+          }
+          if (command === 'state') {
+            return Promise.resolve({ ready: true, nodes: [{ node: 'tower', via: 'ssh' }] });
+          }
+          if (command === 'call' && payload?.tool === 'meta.whoami') {
+            return Promise.resolve({ node: 'tower', principal: 'device:phone', role: 'operator', tools: [] });
+          }
+          if (command === 'call' && payload?.tool === 'meta.version') {
+            return Promise.resolve({ version: '0.1.0', protocol: 1 });
+          }
+          return Promise.resolve({});
+        },
+      },
+    },
+  };
+
+  try {
+    const link = createAppLink();
+    const res = await link.restorePairing('legion-invite-1.fake', 'device:phone', 'phone');
+    assert.equal(res.ready, true);
+    assert.equal(res.last_paired?.node, 'tower');
+    assert.deepEqual(calls[0], {
+      command: 'restore_pairing',
+      payload: {
+        invite: 'legion-invite-1.fake',
+        existingPrincipal: 'device:phone',
+        name: 'phone',
+      },
+    });
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test('createAppLink exposes nativeAudio only on Android, asks notification permission once on first play, and forwards state events', async () => {
+  const prevWindow = globalThis.window;
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const calls = [];
+  const listeners = new Map();
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { userAgent: 'Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36' },
+  });
+  globalThis.window = {
+    location: { origin: 'http://tauri.localhost' },
+    __TAURI__: {
+      core: {
+        invoke(command, payload) {
+          calls.push({ command, payload });
+          if (command === 'audio_request_notification_permission') {
+            return Promise.resolve(false);
+          }
+          if (command === 'audio_state') {
+            return Promise.resolve({ loaded: true, playing: true, path: '/music/01.mp3' });
+          }
+          return Promise.resolve({ ok: true });
+        },
+      },
+      event: {
+        listen(name, handler) {
+          listeners.set(name, handler);
+          return Promise.resolve(() => listeners.delete(name));
+        },
+      },
+    },
+  };
+
+  try {
+    const link = createAppLink();
+    assert.ok(link.nativeAudio, 'Android app link must expose nativeAudio');
+
+    const seen = [];
+    const unsub = link.nativeAudio.onState((st) => seen.push(st));
+    await Promise.resolve();
+    listeners.get('legion://audio-state')?.({ payload: { loaded: true, playing: false, path: '/music/01.mp3' } });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].path, '/music/01.mp3');
+
+    // Loading paused does not ask notification permission yet.
+    await link.nativeAudio.loadQueue({ machine: 'tower', tracks: [{ path: '/music/01.mp3', name: '01.mp3' }], startIndex: 0, autoPlay: false });
+    assert.equal(calls.filter((c) => c.command === 'audio_request_notification_permission').length, 0);
+
+    // First play asks notification permission once and still sends play even if refused.
+    await link.nativeAudio.command('play');
+    await link.nativeAudio.command('play');
+    assert.equal(calls.filter((c) => c.command === 'audio_request_notification_permission').length, 1);
+    assert.equal(calls.filter((c) => c.command === 'audio_command' && c.payload?.action === 'play').length, 2);
+
+    const st = await link.nativeAudio.getState();
+    assert.equal(st.playing, true);
+    await link.nativeAudio.setModes({ shuffle: true, repeat: 'folder', order: ['/music/01.mp3'] });
+    await link.nativeAudio.dismiss();
+    unsub();
+
+    // Desktop app link omits nativeAudio.
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36' },
+    });
+    const desktopLink = createAppLink();
+    assert.equal(desktopLink.nativeAudio, undefined);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator);
+    else delete globalThis.navigator;
+  }
+});
+
+test('createAppLink exposes iosAudio when iOS legionAudio handler exists and routes Now Playing & remote commands', () => {
+  const prevWindow = globalThis.window;
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const posted = [];
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15' },
+  });
+  globalThis.window = {
+    location: { origin: 'tauri://localhost' },
+    webkit: {
+      messageHandlers: {
+        legionAudio: {
+          postMessage(msg) {
+            posted.push(msg);
+          },
+        },
+      },
+    },
+    __TAURI__: { core: { invoke: () => Promise.resolve({}) } },
+  };
+
+  try {
+    const link = createAppLink();
+    assert.ok(link.iosAudio, 'iOS app link must expose iosAudio when handler is attached');
+    assert.equal(link.nativeAudio, undefined);
+
+    const received = [];
+    const unsub = link.iosAudio.onRemoteCommand((cmd) => received.push(cmd));
+    link.iosAudio.activateSession();
+    link.iosAudio.updateNowPlaying({ title: 'Track 1', artist: 'Clara', playing: true, canNext: true });
+    link.iosAudio.updatePlaybackState({ elapsed: 12, duration: 60, playing: true, rate: 1, canNext: true });
+    globalThis.window.__LEGION_IOS_AUDIO_DISPATCH__?.({ action: 'next' });
+    globalThis.window.__LEGION_IOS_AUDIO_DISPATCH__?.({ action: 'route_unavailable' });
+    link.iosAudio.clearNowPlaying();
+    unsub();
+
+    assert.deepEqual(
+      posted.map((m) => m.type),
+      ['activate', 'now_playing', 'playback_state', 'clear'],
+    );
+    assert.deepEqual(received, [{ action: 'next' }, { action: 'route_unavailable' }]);
+    assert.equal(globalThis.window.__LEGION_IOS_AUDIO_DISPATCH__, undefined);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator);
+    else delete globalThis.navigator;
+  }
+});
+
+test('createAppLink exposes nativePip only on Android bridge and routes config, enter, ackDismiss, and events', async () => {
+  const prevWindow = globalThis.window;
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const listeners = new Map();
+  const configs = [];
+  let acked = 0;
+  let enterCount = 0;
+  let supported = true;
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { userAgent: 'Mozilla/5.0 (Linux; Android 15; Phone) AppleWebKit/537.36' },
+  });
+  globalThis.window = {
+    addEventListener(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(fn);
+    },
+    removeEventListener(name, fn) {
+      listeners.get(name)?.delete(fn);
+    },
+    __LEGION_ANDROID__: {
+      setImmersive: () => Promise.resolve(true),
+      hasPip: () => supported,
+      setPipConfig: (cfg) => configs.push(cfg),
+      enterPip: () => {
+        enterCount += 1;
+        return Promise.resolve(true);
+      },
+      ackPipDismiss: () => {
+        acked += 1;
+      },
+    },
+    __TAURI__: { core: { invoke: () => Promise.resolve({}) } },
+  };
+
+  const dispatch = (name, detail) => {
+    for (const fn of listeners.get(name) || []) {
+      fn({ detail });
+    }
+  };
+
+  try {
+    const link = createAppLink();
+    assert.ok(link.nativePip, 'Android app link must expose nativePip');
+    assert.equal(link.nativePip.hasPip(), true);
+
+    const supportEvents = [];
+    const changeEvents = [];
+    const actionEvents = [];
+    const u1 = link.nativePip.onSupportChange((v) => supportEvents.push(v));
+    const u2 = link.nativePip.onChange((ev) => changeEvents.push(ev));
+    const u3 = link.nativePip.onAction((ev) => actionEvents.push(ev));
+
+    link.nativePip.sync({ active: true, playing: true, width: 1280, height: 720, rect: { left: 0, top: 10, width: 400, height: 225 } });
+    assert.equal(await link.nativePip.enter(), true);
+    link.nativePip.ackDismiss();
+
+    dispatch('legion:pip-support', { supported: false });
+    dispatch('legion:pip-change', { active: true, dismissed: false });
+    dispatch('legion:pip-action', { action: 'seek_fwd_10' });
+    dispatch('legion:pip-change', { active: false, dismissed: true });
+
+    u1();
+    u2();
+    u3();
+
+    assert.equal(configs.length, 1);
+    assert.equal(configs[0].playing, true);
+    assert.equal(enterCount, 1);
+    assert.equal(acked, 1);
+    assert.deepEqual(supportEvents, [false]);
+    assert.deepEqual(changeEvents, [
+      { active: true, dismissed: false },
+      { active: false, dismissed: true },
+    ]);
+    assert.deepEqual(actionEvents, [{ action: 'seek_fwd_10' }]);
+
+    // Desktop link must not expose nativePip.
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36' },
+    });
+    globalThis.window = { __TAURI__: { core: { invoke: () => Promise.resolve({}) } } };
+    const desktopLink = createAppLink();
+    assert.equal(desktopLink.nativePip, undefined);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator);
+    else delete globalThis.navigator;
   }
 });

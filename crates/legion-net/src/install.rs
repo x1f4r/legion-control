@@ -521,7 +521,10 @@ impl InstallBackend for SystemInstallBackend {
                 on: None,
                 hops: 1,
             };
-            match session.call(params, cancel, EventSink::discard()).await {
+            match session
+                .call(params, cancel, EventSink::discard(), None)
+                .await
+            {
                 Ok(value) => {
                     let hello = &session.info().hello;
                     self.fleet.record_reported_node(
@@ -602,7 +605,8 @@ impl InstallBackend for SystemInstallBackend {
                 }
                 Err(CallError::Remote(err))
                 | Err(CallError::NotWritten(err))
-                | Err(CallError::LostInFlight(err)) => Some(err.with_machine(machine)),
+                | Err(CallError::LostInFlight(err))
+                | Err(CallError::Refused(err)) => Some(err.with_machine(machine)),
             }
         })
     }

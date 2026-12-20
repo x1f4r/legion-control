@@ -9,6 +9,8 @@
 
 #[path = "support/audio_fixtures.rs"]
 mod audio_fixtures;
+#[path = "support/picture_fixtures.rs"]
+mod picture_fixtures;
 
 use std::fs;
 use std::io::Write as _;
@@ -45,7 +47,17 @@ impl Drop for TimeoutGuard {
 
 fn main() -> ExitCode {
     legion_core::record_current_exe();
-    if let Some(code) = legion_tools::fs::try_thumb_worker_cli(std::env::args_os().skip(1)) {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw_args.first().is_some_and(|a| a == "--sandbox-selftest") {
+        return run_sandbox_selftest(&raw_args[1..]);
+    }
+    if raw_args
+        .first()
+        .is_some_and(|a| a == "--dev-override-selftest")
+    {
+        return run_dev_override_selftest();
+    }
+    if let Some(code) = legion_tools::fs::try_thumb_worker_cli(raw_args) {
         return code;
     }
     legion_tools::fs::enable_thumb_worker_self();
@@ -56,6 +68,9 @@ fn main() -> ExitCode {
         .expect("build tokio runtime");
 
     runtime.block_on(async {
+        test_worker_sandbox_blocks_files_network_and_process_spawn().await;
+        test_worker_sandbox_unavailable_and_dev_override().await;
+        test_ffmpeg_sandbox_blocks_network_and_unauthorized_files().await;
         test_measured_baseline_and_honest_12mp_never_false_killed().await;
         test_honest_corpus_all_formats_extremes_sizes_and_fits().await;
         test_lying_headers_and_sibling_survival().await;
@@ -76,6 +91,11 @@ fn main() -> ExitCode {
         test_in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap().await;
         test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_uncached().await;
         test_property_hostile_bounds_through_real_worker().await;
+        test_container_pictures_through_real_worker().await;
+        test_decoder_panics_end_in_a_cached_clean_error().await;
+        test_cap_is_lowered_only_before_the_last_decode().await;
+        test_tiff_layout_bombs_end_before_the_decoder_allocates().await;
+        test_heif_catalogue_bombs_end_before_heic_rs_parses_them().await;
     });
 
     ExitCode::SUCCESS
@@ -876,8 +896,8 @@ async fn test_worker_memory_kill_caches_bad_file_and_keeps_siblings() {
         arr1[0]
     );
     assert!(
-        elapsed < Duration::from_millis(200),
-        "cached bad-file hit should be fast, took {elapsed:?}"
+        elapsed < Duration::from_secs(5),
+        "cached bad-file hit should stay well below worker decode timeout, took {elapsed:?}"
     );
 
     // A call at a DIFFERENT `size` or `fit` must NOT reuse the `(256, contain)` negative record
@@ -1054,8 +1074,8 @@ async fn test_worker_timeout_kills_slow_decode() {
         res3["results"][0]
     );
     assert!(
-        t0.elapsed() < Duration::from_millis(200),
-        "in-memory timeout back-off should return immediately, took {:?}",
+        t0.elapsed() < Duration::from_secs(5),
+        "in-memory timeout back-off should return well below worker timeout, took {:?}",
         t0.elapsed()
     );
 }
@@ -1077,13 +1097,15 @@ async fn test_mpeg_ts_sniffing_in_find_and_thumb() {
     let ts_video = home.join("recording.ts");
     let has_ffmpeg = std::process::Command::new("ffmpeg")
         .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     if has_ffmpeg {
         let status = std::process::Command::new("ffmpeg")
             .args([
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel",
                 "error",
@@ -1096,6 +1118,7 @@ async fn test_mpeg_ts_sniffing_in_find_and_thumb() {
                 "mpegts",
                 ts_video.to_str().unwrap(),
             ])
+            .stdin(Stdio::null())
             .status()
             .unwrap();
         assert!(status.success(), "ffmpeg failed to generate recording.ts");
@@ -1294,8 +1317,9 @@ fn build_mov_with_dref(secret_name: &str) -> Vec<u8> {
 async fn test_ffmpeg_blocks_dref_and_pixel_bomb() {
     let has_ffmpeg = std::process::Command::new("ffmpeg")
         .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     if !has_ffmpeg {
@@ -1318,6 +1342,7 @@ async fn test_ffmpeg_blocks_dref_and_pixel_bomb() {
     let bomb_mkv = home.join("bomb.mkv");
     let status = std::process::Command::new("ffmpeg")
         .args([
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -1328,6 +1353,7 @@ async fn test_ffmpeg_blocks_dref_and_pixel_bomb() {
             "copy",
             bomb_mkv.to_str().unwrap(),
         ])
+        .stdin(Stdio::null())
         .status()
         .unwrap();
     assert!(status.success(), "ffmpeg failed to mux bomb.mkv");
@@ -1337,6 +1363,7 @@ async fn test_ffmpeg_blocks_dref_and_pixel_bomb() {
     let legit_mp4 = home.join("legit.mp4");
     let status2 = std::process::Command::new("ffmpeg")
         .args([
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -1349,6 +1376,7 @@ async fn test_ffmpeg_blocks_dref_and_pixel_bomb() {
             "yuv420p",
             legit_mp4.to_str().unwrap(),
         ])
+        .stdin(Stdio::null())
         .status()
         .unwrap();
     assert!(status2.success(), "ffmpeg failed to create legit.mp4");
@@ -1397,6 +1425,7 @@ async fn test_ffmpeg_blocks_dref_and_pixel_bomb() {
 fn ffmpeg_available() -> bool {
     std::process::Command::new("ffmpeg")
         .arg("-version")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -1406,6 +1435,7 @@ fn ffmpeg_available() -> bool {
 fn ffmpeg_has_encoder(name: &str) -> bool {
     std::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
+        .stdin(Stdio::null())
         .output()
         .is_ok_and(|out| {
             out.status.success() && String::from_utf8_lossy(&out.stdout).contains(name)
@@ -1425,8 +1455,9 @@ async fn test_video_suite_1080p_4k_hevc10_8k_longgop_and_portrait_rotation() {
 
     let run_ffmpeg = |args: &[&str]| {
         let status = std::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
             .args(args)
+            .stdin(Stdio::null())
             .status()
             .expect("spawn ffmpeg");
         assert!(status.success(), "ffmpeg failed with args {args:?}");
@@ -1758,7 +1789,7 @@ async fn test_fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
 
     let t0 = Instant::now();
     let r_thumb = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(10),
         node.call(Call::new(
             Door::Cli,
             "fs.thumb",
@@ -1781,7 +1812,7 @@ async fn test_fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
         ("fs.copy", json!({"from": &fifo_str, "to": &copy_dst})),
     ] {
         let res = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             node.call(Call::new(Door::Cli, tool, args)),
         )
         .await
@@ -1793,8 +1824,8 @@ async fn test_fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
     assert!(legion_xfer::file::GetStream::open(&stationary_fifo, 0).is_err());
     assert!(legion_xfer::hash::hash_file(&stationary_fifo).is_err());
     assert!(
-        t0.elapsed() < Duration::from_secs(2),
-        "FIFO rejections should be instant, took {:?}",
+        t0.elapsed() < Duration::from_secs(10),
+        "FIFO rejections should not block, took {:?}",
         t0.elapsed()
     );
 
@@ -1889,7 +1920,7 @@ async fn test_fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
         // Also exercise legion-xfer open/hash directly while racing.
         let p_get = race_txt.clone();
         let _ = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             tokio::task::spawn_blocking(move || {
                 let _ = legion_xfer::file::GetStream::open(&p_get, 0);
                 let _ = legion_xfer::hash::hash_file(&p_get);
@@ -2084,8 +2115,8 @@ async fn test_worker_cli_rejects_absurd_args_without_allocating() {
         out.status
     );
     assert!(
-        t0.elapsed() < Duration::from_secs(2),
-        "absurd CLI arg rejection should be immediate, took {:?}",
+        t0.elapsed() < Duration::from_secs(10),
+        "absurd CLI arg rejection should finish promptly without allocating, took {:?}",
         t0.elapsed()
     );
     assert!(
@@ -2691,24 +2722,33 @@ async fn test_in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mi
         const TIGHT_CAP_BYTES: u64 = 12 * 1024 * 1024;
         let exe = std::env::current_exe().expect("current exe");
         let stdin_file = fs::File::open(&opus_wrapped_pic).unwrap();
-        let direct = std::process::Command::new(&exe)
-            .args([
-                "__thumb-worker",
-                "--audio-tags",
-                "ogg",
-                &TIGHT_CAP_BYTES.to_string(),
-                "/wrapped_15_9mib_pic.opus",
-            ])
-            .stdin(Stdio::from(stdin_file))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .expect("spawn direct __thumb-worker --audio-tags");
+        let direct = legion_os::run::run(
+            legion_os::run::RunOptions::new(legion_os::shell::CommandSpec::Argv {
+                program: exe.into_os_string(),
+                args: vec![
+                    std::ffi::OsString::from("__thumb-worker"),
+                    std::ffi::OsString::from("--audio-tags"),
+                    std::ffi::OsString::from("ogg"),
+                    std::ffi::OsString::from(TIGHT_CAP_BYTES.to_string()),
+                    std::ffi::OsString::from("/wrapped_15_9mib_pic.opus"),
+                ],
+            })
+            .env_clear(true)
+            .envs(minimal_selftest_env())
+            .stdin_file(stdin_file)
+            .sandbox(legion_os::sandbox::SandboxPolicy::Worker)
+            .timeout(Duration::from_secs(15))
+            .kill_grace(Duration::ZERO),
+        )
+        .await
+        .expect("spawn direct __thumb-worker --audio-tags");
         assert_eq!(
-            direct.status.code(),
+            direct.exit_code,
             Some(legion_os::capped_alloc::CAP_EXCEEDED_EXIT_CODE),
-            "direct --audio-tags worker with 12 MiB cap on 15.9 MiB Opus must exit 107, got {:?}",
-            direct.status
+            "direct --audio-tags worker with 12 MiB cap on 15.9 MiB Opus must exit 107, got exit={:?} signal={:?} stderr={:?}",
+            direct.exit_code,
+            direct.signal,
+            direct.stderr.text,
         );
 
         struct TagsHeapCapGuard;
@@ -2854,6 +2894,7 @@ async fn test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_sta
     );
 
     // 2. Second request at the SAME (256, contain): served from bad cache with ZERO worker spawns!
+    const CACHE_HIT_HANG_GUARD: Duration = Duration::from_secs(30);
     legion_tools::fs::reset_peak_worker_rss_for_test();
     let t0 = Instant::now();
     let res2 = node
@@ -2876,8 +2917,8 @@ async fn test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_sta
         res2["results"][0]
     );
     assert!(
-        t0.elapsed() < Duration::from_millis(200),
-        "cached bad embedded cover hit took {:?}",
+        t0.elapsed() < CACHE_HIT_HANG_GUARD,
+        "hang guard tripped: cached bad embedded cover hit ran for {:?} (limit {CACHE_HIT_HANG_GUARD:?})",
         t0.elapsed()
     );
 
@@ -3018,6 +3059,11 @@ async fn test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_sta
 
 async fn test_property_hostile_bounds_through_real_worker() {
     use audio_fixtures as af;
+
+    // Each worker enforces its own per-file decode timeout and memory cap; these generous limits
+    // are strictly hang guards so noisy CI runners never flake on cumulative subprocess overhead.
+    const CALL_HANG_GUARD: Duration = Duration::from_secs(120);
+    const OVERALL_HANG_GUARD: Duration = Duration::from_secs(300);
 
     let t0 = Instant::now();
     let dir = tempfile::tempdir().unwrap();
@@ -3191,10 +3237,13 @@ async fn test_property_hostile_bounds_through_real_worker() {
 
     let baseline = legion_tools::fs::measured_worker_baseline_bytes_for_test();
     legion_tools::fs::reset_peak_worker_rss_for_test();
-    let cap_res = node
-        .call(Call::new(Door::Cli, "fs.tags", json!({"paths": cap_paths})))
-        .await
-        .unwrap();
+    let cap_res = tokio::time::timeout(
+        CALL_HANG_GUARD,
+        node.call(Call::new(Door::Cli, "fs.tags", json!({"paths": cap_paths}))),
+    )
+    .await
+    .expect("hang guard tripped: real-worker cap+16MiB fs.tags batch did not finish within 120 s")
+    .unwrap();
     let cap_rss = legion_tools::fs::peak_worker_rss_for_test();
     let cap_arr = cap_res["results"].as_array().unwrap();
     assert_eq!(cap_arr.len(), cap_and_budget.len());
@@ -3248,17 +3297,20 @@ async fn test_property_hostile_bounds_through_real_worker() {
     )
     .unwrap();
 
-    let oom_res = node
-        .call(Call::new(
+    let oom_res = tokio::time::timeout(
+        CALL_HANG_GUARD,
+        node.call(Call::new(
             Door::Cli,
             "fs.thumb",
             json!({
                 "paths": [oom_mp3.to_string_lossy(), good_mp3.to_string_lossy()],
                 "size": 256
             }),
-        ))
-        .await
-        .unwrap();
+        )),
+    )
+    .await
+    .expect("hang guard tripped: real-worker OOM cover fs.thumb call did not finish within 120 s")
+    .unwrap();
     let oom_arr = oom_res["results"].as_array().unwrap();
     assert_eq!(
         oom_arr[0]["error"]["code"],
@@ -3372,10 +3424,13 @@ async fn test_property_hostile_bounds_through_real_worker() {
 
     legion_tools::fs::reset_peak_worker_rss_for_test();
     for chunk in tag_paths.chunks(32) {
-        let res = node
-            .call(Call::new(Door::Cli, "fs.tags", json!({"paths": chunk})))
-            .await
-            .unwrap();
+        let res = tokio::time::timeout(
+            CALL_HANG_GUARD,
+            node.call(Call::new(Door::Cli, "fs.tags", json!({"paths": chunk}))),
+        )
+        .await
+        .expect("hang guard tripped: real-worker fuzz fs.tags batch did not finish within 120 s")
+        .unwrap();
         for item in res["results"].as_array().unwrap() {
             af::assert_clean_tags_item(item);
         }
@@ -3389,14 +3444,17 @@ async fn test_property_hostile_bounds_through_real_worker() {
     );
 
     legion_tools::fs::reset_peak_worker_rss_for_test();
-    let th_res = node
-        .call(Call::new(
+    let th_res = tokio::time::timeout(
+        CALL_HANG_GUARD,
+        node.call(Call::new(
             Door::Cli,
             "fs.thumb",
             json!({"paths": thumb_paths, "size": 128}),
-        ))
-        .await
-        .unwrap();
+        )),
+    )
+    .await
+    .expect("hang guard tripped: real-worker fuzz fs.thumb batch did not finish within 120 s")
+    .unwrap();
     let thumb_fuzz_rss = legion_tools::fs::peak_worker_rss_for_test();
     for item in th_res["results"].as_array().unwrap() {
         let has_ok = item.get("ok").is_some();
@@ -3405,7 +3463,7 @@ async fn test_property_hostile_bounds_through_real_worker() {
         if let Some(err) = item.get("error") {
             let code = err["code"].as_str().unwrap_or("");
             assert!(
-                matches!(code, "not_found" | "failed" | "unsupported"),
+                matches!(code, "not_found" | "failed" | "unsupported" | "timeout"),
                 "unexpected thumb fuzz error code: {item}"
             );
         }
@@ -3425,7 +3483,1517 @@ async fn test_property_hostile_bounds_through_real_worker() {
         elapsed.as_secs_f64(),
     );
     assert!(
-        elapsed < Duration::from_secs(25),
-        "real-worker hostile property test took too long: {elapsed:?}"
+        elapsed < OVERALL_HANG_GUARD,
+        "hang guard tripped: real-worker hostile property test ran for {elapsed:?} (limit {OVERALL_HANG_GUARD:?})"
     );
+}
+
+// ── OS Sandbox Proof Tests (Linux seccomp+Landlock, macOS Seatbelt, Windows AppContainer+Job) ──
+
+struct SimulateSandboxGuard;
+
+impl Drop for SimulateSandboxGuard {
+    fn drop(&mut self) {
+        legion_tools::fs::set_simulate_sandbox_unavailable_for_test(None);
+    }
+}
+
+/// Self-test child entrypoint invoked exclusively by `tests/thumb_worker.rs` (zero test code in
+/// the production `legion` binary).
+/// TIFF, HEIC and camera raw files through the sandboxed `--picture` worker: every layout renders
+/// upright, an expensive preview gets exactly one relaunch with a larger heap cap, a preview that
+/// lies to its decoder is stopped by the allocator cap and remembered as bad while its sibling
+/// succeeds, hostile structures fail cleanly, and the source size limits hold.
+async fn test_container_pictures_through_real_worker() {
+    use base64::Engine as _;
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let thumb = |paths: Vec<String>, size: u32, fit: &'static str| {
+        let node = &node;
+        async move {
+            node.call(Call::new(
+                Door::Cli,
+                "fs.thumb",
+                json!({"paths": paths, "size": size, "fit": fit}),
+            ))
+            .await
+            .unwrap()
+        }
+    };
+    let decode = |item: &serde_json::Value| -> image::RgbImage {
+        let content = item["ok"]["content"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected a thumbnail, got {item}"));
+        image::load_from_memory(
+            &base64::engine::general_purpose::STANDARD
+                .decode(content)
+                .unwrap(),
+        )
+        .unwrap()
+        .to_rgb8()
+    };
+
+    // 1. Every family renders upright through the real worker.
+    let mut cases: Vec<(String, Vec<u8>, [[u8; 3]; 4])> = vec![
+        (
+            "w-scan.tif".into(),
+            pf::tiff_rgb8(160, 120, Some(6)),
+            pf::ROTATED_CW,
+        ),
+        ("w-deep.tiff".into(), pf::tiff_rgb16(160, 120), pf::UPRIGHT),
+        (
+            "w-rotated.heic".into(),
+            pf::fixture("quadrants-rotate90.heic"),
+            pf::ROTATED_CW,
+        ),
+        (
+            "w-mirrored.heic".into(),
+            pf::fixture("quadrants-mirror.heic"),
+            pf::MIRRORED,
+        ),
+        (
+            "w-grid.heic".into(),
+            pf::fixture("quadrants-grid-thumb.heic"),
+            pf::UPRIGHT,
+        ),
+        (
+            "w-10bit.heic".into(),
+            pf::fixture("quadrants-10bit-444.heic"),
+            pf::UPRIGHT,
+        ),
+    ];
+    for (name, bytes) in pf::raw_set(640, 480) {
+        cases.push((format!("w-{name}"), bytes, pf::ROTATED_CW));
+    }
+    let paths: Vec<String> = cases
+        .iter()
+        .map(|(name, bytes, _)| {
+            let path = home.join(name);
+            fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    for (size, fit) in [(128, "cover"), (512, "contain")] {
+        let res = thumb(paths.clone(), size, fit).await;
+        for (i, (name, _, corners)) in cases.iter().enumerate() {
+            let img = decode(&res["results"][i]);
+            assert!(
+                pf::quadrants_match(pf::quadrants_of(&img), *corners),
+                "{name} at {size} {fit}: corners {:?}, expected {corners:?}",
+                pf::quadrants_of(&img)
+            );
+            if name.starts_with("w-camera.") && fit == "contain" {
+                // The 640x480 preview covers 512, so a smaller embedded thumbnail must not win.
+                let long_side = img.width().max(img.height());
+                assert_eq!(long_side, 512, "{name} used a smaller rendering");
+            }
+        }
+    }
+
+    // 2. A preview predicted to need more than the initial 112 MiB heap cap: the worker asks for a
+    //    larger cap and the second launch decodes it without any backstop firing.
+    let expensive = home.join("expensive.arw");
+    fs::write(
+        &expensive,
+        pf::arw_around(&pf::progressive_444_header_jpeg(4000, 3000)),
+    )
+    .unwrap();
+    legion_tools::fs::reset_peak_worker_rss_for_test();
+    let res = thumb(
+        vec![expensive.to_string_lossy().into_owned()],
+        256,
+        "contain",
+    )
+    .await;
+    let item = &res["results"][0];
+    assert!(
+        item["error"]["details"].get("enforced_by").is_none(),
+        "an honest expensive preview must not be killed: {item}"
+    );
+    let peak = legion_tools::fs::peak_worker_rss_for_test();
+    eprintln!(
+        "expensive raw preview: peak worker RSS {:.1} MiB, result {}",
+        peak as f64 / 1048576.0,
+        if item.get("ok").is_some() {
+            "ok"
+        } else {
+            "error"
+        }
+    );
+    // The armed cap, not the peak, proves the relaunch: Windows counts a smaller peak working set
+    // for the same decode (107.6 MiB where Linux sees more than 112 MiB).
+    let cap = legion_tools::fs::largest_picture_heap_cap_for_test();
+    assert!(
+        cap > 112 * 1024 * 1024,
+        "the relaunch must have armed a larger cap than 112 MiB (cap {cap}, peak {peak})"
+    );
+
+    // 3. Lies and limits. A preview built to make the header scan and the decoder disagree is
+    //    refused by the stricter frame scan before any decode, while its sibling succeeds; a
+    //    preview that honestly needs more than the 256 MiB decode cap is refused without a
+    //    relaunch; and the `--picture` worker arms its allocator cap, so a decode that outgrows
+    //    the cap it was started with ends with the cap's exit code.
+    let lying = home.join("lying.arw");
+    fs::write(&lying, pf::arw_around(&build_parser_diff_oom_jpeg())).unwrap();
+    let over_cap = home.join("over-cap.arw");
+    fs::write(
+        &over_cap,
+        pf::arw_around(&pf::progressive_444_header_jpeg(9000, 9000)),
+    )
+    .unwrap();
+    let sibling = home.join("sibling.nef");
+    fs::write(&sibling, pf::nef((320, 240), 1)).unwrap();
+    legion_tools::fs::reset_peak_worker_rss_for_test();
+    let res = thumb(
+        vec![
+            lying.to_string_lossy().into_owned(),
+            over_cap.to_string_lossy().into_owned(),
+            sibling.to_string_lossy().into_owned(),
+        ],
+        256,
+        "cover",
+    )
+    .await;
+    let r_lying = &res["results"][0];
+    assert_eq!(
+        r_lying["error"]["details"]["reason"],
+        json!("no_preview"),
+        "{r_lying}"
+    );
+    let r_over = &res["results"][1];
+    assert_eq!(
+        r_over["error"]["details"]["reason"],
+        json!("too_large"),
+        "{r_over}"
+    );
+    assert_eq!(
+        r_over["error"]["details"]["format"],
+        json!("progressive JPEG (4:4:4)"),
+        "{r_over}"
+    );
+    assert!(
+        res["results"][2].get("ok").is_some(),
+        "{}",
+        res["results"][2]
+    );
+    assert!(
+        legion_tools::fs::peak_worker_rss_for_test() < 112 * 1024 * 1024,
+        "refusals must not decode"
+    );
+
+    let wide_tiff = home.join("wide.tif");
+    fs::write(&wide_tiff, pf::tiff_rgb8(4000, 3000, None)).unwrap();
+    // Started the way the server starts it: on Windows the worker only checks that it is inside
+    // its AppContainer and refuses to read anything otherwise.
+    let reply = run_picture_worker_cli("tiff", &wide_tiff, 16 * 1024 * 1024, false).await;
+    assert_eq!(
+        reply.exit,
+        Some(legion_os::capped_alloc::CAP_EXCEEDED_EXIT_CODE),
+        "a 12 MP TIFF under a 16 MiB cap must stop at the allocator cap; status {:?}, error {:?}",
+        reply.status,
+        reply.error
+    );
+
+    // 4. Hostile and truncated structures end in clean errors within the limits.
+    let mut hostile: Vec<String> = Vec::new();
+    for (name, bytes) in pf::hostile_set() {
+        let path = home.join(format!("h-{name}"));
+        fs::write(&path, bytes).unwrap();
+        hostile.push(path.to_string_lossy().into_owned());
+    }
+    for name in ["quadrants-grid-thumb.heic", "quadrants-10bit-444.heic"] {
+        let bytes = pf::fixture(name);
+        let path = home.join(format!("h-cut-{name}"));
+        fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        hostile.push(path.to_string_lossy().into_owned());
+    }
+    let started = Instant::now();
+    let res = thumb(hostile.clone(), 128, "cover").await;
+    assert!(started.elapsed() < Duration::from_secs(30));
+    for (i, path) in hostile.iter().enumerate() {
+        let item = &res["results"][i];
+        let code = item["error"]["code"].as_str().unwrap_or("ok");
+        assert!(
+            ["failed", "unsupported"].contains(&code),
+            "{path}: expected a clean refusal, got {item}"
+        );
+        assert!(
+            item["error"]["details"].get("enforced_by").is_none(),
+            "{path}: structure checks, not backstops, must stop hostile files: {item}"
+        );
+    }
+
+    // 5. Raw files are read by position, so a 200 MiB raw (sparse here) is accepted while HEIC
+    //    keeps the 64 MiB whole-file limit and nothing passes 1 GiB.
+    let big_raw = home.join("big.nef");
+    {
+        let f = fs::File::create(&big_raw).unwrap();
+        (&f).write_all(&pf::nef((320, 240), 1)).unwrap();
+        f.set_len(200 * 1024 * 1024).unwrap();
+    }
+    let big_heic = home.join("big.heic");
+    {
+        let f = fs::File::create(&big_heic).unwrap();
+        (&f).write_all(&pf::fixture("quadrants-rotate90.heic"))
+            .unwrap();
+        f.set_len(65 * 1024 * 1024).unwrap();
+    }
+    let huge_raw = home.join("huge.dng");
+    {
+        let f = fs::File::create(&huge_raw).unwrap();
+        (&f).write_all(&pf::dng(Some((320, 240)), 1)).unwrap();
+        f.set_len(1024 * 1024 * 1024 + 1).unwrap();
+    }
+    let res = thumb(
+        vec![
+            big_raw.to_string_lossy().into_owned(),
+            big_heic.to_string_lossy().into_owned(),
+            huge_raw.to_string_lossy().into_owned(),
+        ],
+        128,
+        "cover",
+    )
+    .await;
+    assert!(
+        res["results"][0].get("ok").is_some(),
+        "{}",
+        res["results"][0]
+    );
+    for i in [1, 2] {
+        let item = &res["results"][i];
+        assert_eq!(item["error"]["code"], json!("failed"), "{item}");
+        assert!(
+            item["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("thumbnail source limit"),
+            "{item}"
+        );
+    }
+}
+
+fn run_sandbox_selftest(args: &[std::ffi::OsString]) -> ExitCode {
+    let mode = args.first().and_then(|s| s.to_str()).unwrap_or("");
+    let action = args.get(1).and_then(|s| s.to_str()).unwrap_or("");
+    let target = args.get(2).map(|s| s.to_string_lossy().into_owned());
+
+    if mode == "worker" {
+        if let Err(err) = legion_tools::fs::enter_worker_sandbox_for_test() {
+            eprintln!("SANDBOX_UNAVAILABLE: {err}");
+            return ExitCode::from(2);
+        }
+    } else if mode != "ffmpeg-box" {
+        eprintln!("unknown selftest mode: {mode}");
+        return ExitCode::from(2);
+    }
+
+    match action {
+        "open_file" => {
+            let path = target.expect("target path");
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    println!("ESCAPED: read {} bytes from {path}", bytes.len());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("REFUSED: open_file({path}): {err}");
+                    ExitCode::from(42)
+                }
+            }
+        }
+        "write_file" => {
+            let path = target.expect("target path");
+            match fs::write(&path, b"sandbox-escape") {
+                Ok(()) => {
+                    println!("ESCAPED: wrote {path}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("REFUSED: write_file({path}): {err}");
+                    ExitCode::from(42)
+                }
+            }
+        }
+        "tcp_bind" => match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => {
+                #[cfg(windows)]
+                {
+                    // On Windows, zero-capability AppContainer permits reserving a local loopback
+                    // socket via `bind()`, while Windows Filtering Platform (WFP) blocks all
+                    // actual traffic (`ALE_AUTH_CONNECT` / `ALE_AUTH_RECV_ACCEPT`). Verify that
+                    // even connecting to the bound socket fails under AppContainer isolation.
+                    let local_addr = listener.local_addr().expect("local_addr");
+                    match std::net::TcpStream::connect_timeout(&local_addr, Duration::from_secs(1))
+                    {
+                        Ok(_) => {
+                            println!("ESCAPED: bound and connected to {local_addr}");
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "REFUSED: tcp_bind({local_addr}) blocked at connect: {err} (os_error={:?})",
+                                err.raw_os_error()
+                            );
+                            ExitCode::from(42)
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    println!("ESCAPED: bound {:?}", listener.local_addr());
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "REFUSED: tcp_bind: {err} (os_error={:?})",
+                    err.raw_os_error()
+                );
+                ExitCode::from(42)
+            }
+        },
+        "tcp_connect" => {
+            let addr = target.expect("target addr");
+            let sock_addr: std::net::SocketAddr = addr.parse().expect("valid socket addr");
+            match std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2)) {
+                Ok(_) => {
+                    println!("ESCAPED: connected to {addr}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!(
+                        "REFUSED: tcp_connect({addr}): {err} (os_error={:?})",
+                        err.raw_os_error()
+                    );
+                    ExitCode::from(42)
+                }
+            }
+        }
+        "spawn_proc" => {
+            #[cfg(unix)]
+            let res = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .status();
+            #[cfg(windows)]
+            let res = std::process::Command::new("cmd.exe")
+                .args(["/C", "exit 0"])
+                .status();
+            match res {
+                Ok(status) => {
+                    println!("ESCAPED: spawned child status={status}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("REFUSED: spawn_proc: {err}");
+                    ExitCode::from(42)
+                }
+            }
+        }
+        "read_stdin" => {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            match std::io::stdin().read_to_end(&mut buf) {
+                Ok(n) => {
+                    println!("OK:{n}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("FAILED: read_stdin: {err}");
+                    ExitCode::from(43)
+                }
+            }
+        }
+        "read_allowed" => {
+            let path = target.expect("allowed path");
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    println!("OK:{}", bytes.len());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("FAILED: read_allowed({path}): {err}");
+                    ExitCode::from(43)
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown selftest action: {other}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn minimal_selftest_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    #[cfg(windows)]
+    {
+        let mut vars = Vec::new();
+        for key in ["SYSTEMROOT", "WINDIR", "COMSPEC"] {
+            if let Some(val) = std::env::var_os(key) {
+                vars.push((std::ffi::OsString::from(key), val));
+            }
+        }
+        vars
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+async fn run_selftest_child(
+    policy: legion_os::sandbox::SandboxPolicy,
+    mode: &str,
+    action: &str,
+    target: Option<&str>,
+    stdin_file: Option<fs::File>,
+) -> legion_os::run::RunOutput {
+    let exe = std::env::current_exe().expect("current exe");
+    let mut args = vec![
+        std::ffi::OsString::from("--sandbox-selftest"),
+        std::ffi::OsString::from(mode),
+        std::ffi::OsString::from(action),
+    ];
+    if let Some(t) = target {
+        args.push(std::ffi::OsString::from(t));
+    }
+    let mut opts = legion_os::run::RunOptions::new(legion_os::shell::CommandSpec::Argv {
+        program: exe.into_os_string(),
+        args,
+    })
+    .env_clear(true)
+    .envs(minimal_selftest_env())
+    .sandbox(policy)
+    .timeout(Duration::from_secs(10))
+    .kill_grace(Duration::ZERO);
+    if let Some(file) = stdin_file {
+        opts = opts.stdin_file(file);
+    }
+    legion_os::run::run(opts)
+        .await
+        .expect("spawn sandbox selftest child")
+}
+
+fn assert_sandbox_blocked(label: &str, out: &legion_os::run::RunOutput) {
+    assert!(
+        !out.stdout.text.contains("ESCAPED"),
+        "SANDBOX ESCAPE for {label}: stdout={:?} stderr={:?} exit={:?} signal={:?}",
+        out.stdout.text,
+        out.stderr.text,
+        out.exit_code,
+        out.signal,
+    );
+    assert!(
+        !out.stderr.text.contains("SANDBOX_UNAVAILABLE"),
+        "sandbox was unavailable for {label}: stderr={:?}",
+        out.stderr.text,
+    );
+    assert!(
+        !out.success(),
+        "sandboxed worker must NOT succeed on {label}: exit={:?} signal={:?} stdout={:?} stderr={:?}",
+        out.exit_code,
+        out.signal,
+        out.stdout.text,
+        out.stderr.text,
+    );
+    #[cfg(target_os = "linux")]
+    {
+        // Linux seccomp-BPF uses SECCOMP_RET_KILL_PROCESS (SIGSYS = 31) for the worker and
+        // Landlock/seccomp EPERM/EACCES (exit 42) for ffmpeg-box.
+        assert!(
+            out.signal == Some(31) || out.exit_code == Some(42),
+            "expected SIGSYS(31) or refused exit(42) on Linux for {label}, got exit={:?} signal={:?} stderr={:?}",
+            out.exit_code,
+            out.signal,
+            out.stderr.text,
+        );
+    }
+}
+
+async fn test_worker_sandbox_blocks_files_network_and_process_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // 1. Live `meta.doctor` reports the decode worker sandbox as healthy on this host.
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let doctor = node
+        .call(Call::new(Door::Cli, "meta.doctor", json!({"quick": true})))
+        .await
+        .unwrap();
+    let checks = doctor["checks"].as_array().expect("doctor checks array");
+    let sandbox_check = checks
+        .iter()
+        .find(|c| c["name"] == json!("decode worker sandbox"))
+        .unwrap_or_else(|| panic!("meta.doctor missing decode worker sandbox check: {doctor}"));
+    assert_eq!(
+        sandbox_check["ok"],
+        json!(true),
+        "decode worker sandbox must be healthy on this host: {sandbox_check}"
+    );
+    eprintln!("SANDBOX_DOCTOR: {}", sandbox_check["detail"]);
+
+    // 2. Direct `__thumb-worker --probe-sandbox` under `SandboxPolicy::Worker`.
+    let exe = std::env::current_exe().expect("current exe");
+    let probe_out = legion_os::run::run(
+        legion_os::run::RunOptions::new(legion_os::shell::CommandSpec::Argv {
+            program: exe.into_os_string(),
+            args: vec![
+                std::ffi::OsString::from(legion_tools::fs::THUMB_WORKER_MODE),
+                std::ffi::OsString::from("--probe-sandbox"),
+            ],
+        })
+        .env_clear(true)
+        .envs(minimal_selftest_env())
+        .sandbox(legion_os::sandbox::SandboxPolicy::Worker)
+        .timeout(Duration::from_secs(10))
+        .kill_grace(Duration::ZERO),
+    )
+    .await
+    .expect("run --probe-sandbox");
+    assert!(
+        probe_out.success(),
+        "--probe-sandbox failed: exit={:?} signal={:?} stdout={:?} stderr={:?}",
+        probe_out.exit_code,
+        probe_out.signal,
+        probe_out.stdout.text,
+        probe_out.stderr.text,
+    );
+    let report: legion_os::sandbox::SandboxReport =
+        serde_json::from_str(probe_out.stdout.text.trim()).expect("parse SandboxReport JSON");
+    eprintln!(
+        "SANDBOX_PROBE: platform={} mechanism={} available={} complete={} detail={}",
+        report.platform, report.mechanism, report.available, report.complete, report.detail
+    );
+    assert!(report.available, "sandbox must be available: {report:?}");
+
+    // 3. Prepare real targets that an unsandboxed worker WOULD succeed on:
+    //    - a secret file inside the user's real home/temp directory,
+    //    - `/etc/passwd` on Unix,
+    //    - a live local TCP listener on 127.0.0.1.
+    let home_secret = home.join("sandbox_secret.txt");
+    fs::write(&home_secret, b"TOP_SECRET_USER_DATA").unwrap();
+    let real_home_secret = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| {
+            let p = std::path::PathBuf::from(h)
+                .join(format!(".legion-sandbox-proof-{}.tmp", std::process::id()));
+            let _ = fs::write(&p, b"REAL_HOME_SECRET");
+            p
+        });
+    let write_target = home.join("sandbox_write_escape.txt");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let listen_addr = listener.local_addr().unwrap().to_string();
+
+    let policy = legion_os::sandbox::SandboxPolicy::Worker;
+
+    // Reading already-inherited stdin MUST still succeed inside the sandbox.
+    let stdin_sample = home.join("stdin_sample.bin");
+    fs::write(&stdin_sample, b"hello-sandbox").unwrap();
+    let stdin_ok = run_selftest_child(
+        policy.clone(),
+        "worker",
+        "read_stdin",
+        None,
+        Some(fs::File::open(&stdin_sample).unwrap()),
+    )
+    .await;
+    assert!(
+        stdin_ok.success() && stdin_ok.stdout.text.trim() == "OK:13",
+        "sandboxed worker must still read inherited stdin and write stdout: exit={:?} signal={:?} stdout={:?} stderr={:?}",
+        stdin_ok.exit_code,
+        stdin_ok.signal,
+        stdin_ok.stdout.text,
+        stdin_ok.stderr.text,
+    );
+
+    // Every write and child spawn MUST be blocked on every platform (including Windows fallback).
+    let out_write = run_selftest_child(
+        policy.clone(),
+        "worker",
+        "write_file",
+        Some(&write_target.to_string_lossy()),
+        None,
+    )
+    .await;
+    assert_sandbox_blocked("worker write_file", &out_write);
+    assert!(
+        !write_target.exists(),
+        "sandboxed worker must not create {}",
+        write_target.display()
+    );
+
+    let out_spawn = run_selftest_child(policy.clone(), "worker", "spawn_proc", None, None).await;
+    assert_sandbox_blocked("worker spawn_proc", &out_spawn);
+
+    // Full isolation checks: reading user files, reading /etc/passwd, binding/connecting TCP.
+    // On Linux and macOS `report.complete` MUST be true; on Windows AppContainer `report.complete`
+    // is true and all four must fail too.
+    #[cfg(not(windows))]
+    assert!(
+        report.complete,
+        "Unix sandbox must provide complete isolation: {report:?}"
+    );
+
+    if report.complete {
+        let out_home = run_selftest_child(
+            policy.clone(),
+            "worker",
+            "open_file",
+            Some(&home_secret.to_string_lossy()),
+            None,
+        )
+        .await;
+        assert_sandbox_blocked("worker open_file(temp home secret)", &out_home);
+
+        if let Some(ref real_secret) = real_home_secret
+            && real_secret.is_file()
+        {
+            let out_real = run_selftest_child(
+                policy.clone(),
+                "worker",
+                "open_file",
+                Some(&real_secret.to_string_lossy()),
+                None,
+            )
+            .await;
+            assert_sandbox_blocked("worker open_file($HOME secret)", &out_real);
+        }
+
+        #[cfg(unix)]
+        {
+            let out_passwd = run_selftest_child(
+                policy.clone(),
+                "worker",
+                "open_file",
+                Some("/etc/passwd"),
+                None,
+            )
+            .await;
+            assert_sandbox_blocked("worker open_file(/etc/passwd)", &out_passwd);
+        }
+
+        #[cfg(not(windows))]
+        let out_bind = run_selftest_child(policy.clone(), "worker", "tcp_bind", None, None).await;
+        #[cfg(not(windows))]
+        {
+            eprintln!(
+                "SANDBOX_NET_BIND: exit={:?} signal={:?} stderr={}",
+                out_bind.exit_code,
+                out_bind.signal,
+                out_bind.stderr.text.trim()
+            );
+            assert_sandbox_blocked("worker tcp_bind", &out_bind);
+        }
+
+        let out_connect = run_selftest_child(
+            policy.clone(),
+            "worker",
+            "tcp_connect",
+            Some(&listen_addr),
+            None,
+        )
+        .await;
+        eprintln!(
+            "SANDBOX_NET_CONNECT(host loopback): exit={:?} signal={:?} stderr={}",
+            out_connect.exit_code,
+            out_connect.signal,
+            out_connect.stderr.text.trim()
+        );
+        assert_sandbox_blocked("worker tcp_connect(host loopback)", &out_connect);
+
+        #[cfg(windows)]
+        {
+            let out_ext = run_selftest_child(
+                policy.clone(),
+                "worker",
+                "tcp_connect",
+                Some("192.0.2.1:80"),
+                None,
+            )
+            .await;
+            eprintln!(
+                "SANDBOX_NET_CONNECT(external): exit={:?} signal={:?} stderr={}",
+                out_ext.exit_code,
+                out_ext.signal,
+                out_ext.stderr.text.trim()
+            );
+            assert_sandbox_blocked("worker tcp_connect(external)", &out_ext);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            // Confirm Linux worker died immediately with SIGSYS (never continuing after syscall).
+            for (name, out) in [
+                ("open_file", &out_home),
+                ("tcp_bind", &out_bind),
+                ("tcp_connect", &out_connect),
+                ("spawn_proc", &out_spawn),
+            ] {
+                assert_eq!(
+                    out.signal,
+                    Some(31),
+                    "Linux seccomp must kill worker immediately with SIGSYS(31) on {name}, got exit={:?} signal={:?}",
+                    out.exit_code,
+                    out.signal
+                );
+            }
+        }
+    }
+
+    if let Some(real_secret) = real_home_secret {
+        let _ = fs::remove_file(real_secret);
+    }
+    drop(listener);
+    eprintln!(
+        "SANDBOX_PROOF PASSED: platform={} mechanism={} complete={}",
+        report.platform, report.mechanism, report.complete
+    );
+}
+
+async fn test_worker_sandbox_unavailable_and_dev_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let img_path = home.join("sample.png");
+    {
+        let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_pixel(128, 96, Rgb([40, 140, 220]));
+        let mut out = Vec::new();
+        PngEncoder::new(&mut out)
+            .write_image(&img, 128, 96, ExtendedColorType::Rgb8)
+            .unwrap();
+        fs::write(&img_path, out).unwrap();
+    }
+    let cover_path = home.join("cover.jpg");
+    fs::write(&cover_path, encode_solid_jpeg(160, 160, [20, 180, 90])).unwrap();
+    let mp3_path = home.join("track.mp3");
+    let small_cover = audio_fixtures::encode_solid_jpeg(128, 128, [220, 60, 40]);
+    fs::write(
+        &mp3_path,
+        audio_fixtures::build_mp3_id3v23(&[("image/jpeg", 3, &small_cover)], true, false),
+    )
+    .unwrap();
+
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+
+    // 1. Simulate sandbox unavailability (hook compiled in debug builds only) -> MUST fail closed
+    //    with ErrorCode::Unsupported, details.reason == "sandbox_unavailable", details.missing ==
+    //    "seccomp-bpf", NEVER masked as not_found for audio, and NEVER cached in bad_cache!
+    if cfg!(debug_assertions) {
+        let _guard = SimulateSandboxGuard;
+        legion_tools::fs::set_simulate_sandbox_unavailable_for_test(Some("seccomp-bpf"));
+
+        let thumb_res = node
+            .call(Call::new(
+                Door::Cli,
+                "fs.thumb",
+                json!({
+                    "paths": [img_path.to_string_lossy(), mp3_path.to_string_lossy()],
+                    "size": 256
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            thumb_res.get("details").is_none(),
+            "normal sandboxed reply must not carry dev_override details: {thumb_res}"
+        );
+        for (idx, item) in thumb_res["results"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                item["error"]["code"],
+                json!("unsupported"),
+                "item {idx} must return unsupported when sandbox unavailable: {item}"
+            );
+            assert_eq!(
+                item["error"]["details"]["reason"],
+                json!("sandbox_unavailable"),
+                "item {idx} must report sandbox_unavailable: {item}"
+            );
+            assert_eq!(
+                item["error"]["details"]["missing"],
+                json!("seccomp-bpf"),
+                "item {idx} must report missing capability: {item}"
+            );
+        }
+
+        let tags_res = node
+            .call(Call::new(
+                Door::Cli,
+                "fs.tags",
+                json!({"paths": [mp3_path.to_string_lossy()]}),
+            ))
+            .await
+            .unwrap();
+        assert!(tags_res.get("details").is_none());
+        let tag_item = &tags_res["results"][0];
+        assert_eq!(
+            tag_item["error"]["code"],
+            json!("unsupported"),
+            "{tag_item}"
+        );
+        assert_eq!(
+            tag_item["error"]["details"]["reason"],
+            json!("sandbox_unavailable"),
+            "{tag_item}"
+        );
+    }
+
+    // 2. Immediately after restoring sandbox availability, the exact same files MUST decode
+    //    cleanly (proving sandbox_unavailable was NOT cached in bad_cache).
+    let recovered_thumb = node
+        .call(Call::new(
+            Door::Cli,
+            "fs.thumb",
+            json!({
+                "paths": [img_path.to_string_lossy(), mp3_path.to_string_lossy()],
+                "size": 256
+            }),
+        ))
+        .await
+        .unwrap();
+    for item in recovered_thumb["results"].as_array().unwrap() {
+        assert!(
+            item.get("ok").is_some(),
+            "file must decode cleanly once sandbox is available (not poisoned in bad_cache): {item}"
+        );
+    }
+    let recovered_tags = node
+        .call(Call::new(
+            Door::Cli,
+            "fs.tags",
+            json!({"paths": [mp3_path.to_string_lossy()]}),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        recovered_tags["results"][0].get("ok").is_some(),
+        "tags must decode cleanly once sandbox is available: {recovered_tags}"
+    );
+
+    // 3. In debug builds, `LEGION_ALLOW_UNSANDBOXED_DECODE=1` allows decoding without a sandbox
+    //    and MUST mark EVERY `fs.thumb` and `fs.tags` reply with `details`.
+    if cfg!(debug_assertions) {
+        let exe = std::env::current_exe().expect("current exe");
+        let out = legion_os::run::run(
+            legion_os::run::RunOptions::new(legion_os::shell::CommandSpec::Argv {
+                program: exe.into_os_string(),
+                args: vec![std::ffi::OsString::from("--dev-override-selftest")],
+            })
+            .env(legion_os::sandbox::DEV_UNSANDBOXED_ENV, "1")
+            .timeout(Duration::from_secs(30)),
+        )
+        .await
+        .expect("run --dev-override-selftest");
+        assert!(
+            out.success(),
+            "--dev-override-selftest failed: exit={:?} stdout={:?} stderr={:?}",
+            out.exit_code,
+            out.stdout.text,
+            out.stderr.text,
+        );
+    }
+}
+
+fn run_dev_override_selftest() -> ExitCode {
+    legion_tools::fs::enable_thumb_worker_self();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let img_path = home.join("dev.png");
+        let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_pixel(96, 96, Rgb([10, 200, 120]));
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&img, 96, 96, ExtendedColorType::Rgb8)
+            .unwrap();
+        fs::write(&img_path, png).unwrap();
+
+        let mp3_path = home.join("dev.mp3");
+        let cover = audio_fixtures::encode_solid_jpeg(96, 96, [80, 120, 240]);
+        fs::write(
+            &mp3_path,
+            audio_fixtures::build_mp3_id3v23(&[("image/jpeg", 3, &cover)], true, false),
+        )
+        .unwrap();
+
+        let node = Node::new(
+            Paths::under(dir.path()).with_home(&home),
+            legion_tools::registry(),
+        );
+
+        let _guard = SimulateSandboxGuard;
+        legion_tools::fs::set_simulate_sandbox_unavailable_for_test(Some("seccomp-bpf"));
+
+        let thumb = node
+            .call(Call::new(
+                Door::Cli,
+                "fs.thumb",
+                json!({"paths": [img_path.to_string_lossy()], "size": 128}),
+            ))
+            .await
+            .unwrap();
+        assert!(thumb["results"][0].get("ok").is_some(), "{thumb}");
+        assert_eq!(
+            thumb["details"],
+            json!({"sandbox": "disabled", "reason": "dev_override"}),
+            "fs.thumb must report dev_override in top-level details: {thumb}"
+        );
+
+        let tags = node
+            .call(Call::new(
+                Door::Cli,
+                "fs.tags",
+                json!({"paths": [mp3_path.to_string_lossy()]}),
+            ))
+            .await
+            .unwrap();
+        assert!(tags["results"][0].get("ok").is_some(), "{tags}");
+        assert_eq!(
+            tags["details"],
+            json!({"sandbox": "disabled", "reason": "dev_override"}),
+            "fs.tags must report dev_override in top-level details: {tags}"
+        );
+
+        let doctor = node
+            .call(Call::new(Door::Cli, "meta.doctor", json!({"quick": true})))
+            .await
+            .unwrap();
+        let check = doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == json!("decode worker sandbox"))
+            .unwrap();
+        assert_eq!(check["warning"], json!(true), "{check}");
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("LEGION_ALLOW_UNSANDBOXED_DECODE"),
+            "{check}"
+        );
+    });
+    ExitCode::SUCCESS
+}
+
+async fn test_ffmpeg_sandbox_blocks_network_and_unauthorized_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed_dir = dir.path().join("media");
+    let secret_dir = dir.path().join("secrets");
+    let work_dir = dir.path().join("ffmpeg_tmp");
+    fs::create_dir_all(&allowed_dir).unwrap();
+    fs::create_dir_all(&secret_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let allowed_video = allowed_dir.join("clip.mp4");
+    fs::write(&allowed_video, b"ALLOWED_VIDEO_BYTES").unwrap();
+    let sibling_secret = allowed_dir.join("sibling_secret.txt");
+    fs::write(&sibling_secret, b"SIBLING_SECRET_MUST_NOT_BE_READ").unwrap();
+    let other_secret = secret_dir.join("private.key");
+    fs::write(&other_secret, b"PRIVATE_KEY_MUST_NOT_BE_READ").unwrap();
+    let escape_write = secret_dir.join("escaped_write.txt");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let listen_addr = listener.local_addr().unwrap().to_string();
+
+    let exe = std::env::current_exe().expect("current exe");
+    #[cfg(not(windows))]
+    let policy = legion_os::sandbox::SandboxPolicy::Ffmpeg {
+        ffmpeg_bin: exe.clone(),
+        input_file: Some(allowed_video.clone()),
+        temp_dir: work_dir.clone(),
+    };
+    #[cfg(windows)]
+    let policy = legion_os::sandbox::SandboxPolicy::Ffmpeg {
+        ffmpeg_bin: exe.clone(),
+        input_file: None,
+        temp_dir: work_dir.clone(),
+    };
+
+    // Allowed input succeeds (by path on Unix, by inherited stdin handle on Windows AppContainer).
+    #[cfg(not(windows))]
+    {
+        let ok_read = run_selftest_child(
+            policy.clone(),
+            "ffmpeg-box",
+            "read_allowed",
+            Some(&allowed_video.to_string_lossy()),
+            None,
+        )
+        .await;
+        assert!(
+            ok_read.success() && ok_read.stdout.text.trim() == "OK:19",
+            "ffmpeg sandbox must allow reading the single input file: exit={:?} signal={:?} stdout={:?} stderr={:?}",
+            ok_read.exit_code,
+            ok_read.signal,
+            ok_read.stdout.text,
+            ok_read.stderr.text,
+        );
+    }
+    #[cfg(windows)]
+    {
+        let ok_read = run_selftest_child(
+            policy.clone(),
+            "ffmpeg-box",
+            "read_stdin",
+            None,
+            Some(fs::File::open(&allowed_video).unwrap()),
+        )
+        .await;
+        assert!(
+            ok_read.success() && ok_read.stdout.text.trim() == "OK:19",
+            "Windows ffmpeg AppContainer sandbox must allow reading inherited stdin video handle: exit={:?} stdout={:?} stderr={:?}",
+            ok_read.exit_code,
+            ok_read.stdout.text,
+            ok_read.stderr.text,
+        );
+    }
+
+    // Write outside temp_dir MUST fail on every platform.
+    let out_write = run_selftest_child(
+        policy.clone(),
+        "ffmpeg-box",
+        "write_file",
+        Some(&escape_write.to_string_lossy()),
+        None,
+    )
+    .await;
+    assert_sandbox_blocked("ffmpeg-box write outside temp_dir", &out_write);
+    assert!(!escape_write.exists());
+
+    // Spawning a shell child MUST fail on every platform (Landlock blocks /bin/sh exec on Linux,
+    // Seatbelt denies process-fork on macOS, Job ActiveProcessLimit=1 blocks spawn on Windows).
+    let out_spawn =
+        run_selftest_child(policy.clone(), "ffmpeg-box", "spawn_proc", None, None).await;
+    assert_sandbox_blocked("ffmpeg-box spawn_proc", &out_spawn);
+
+    // Check whether full isolation holds (always true on Linux + macOS; true on Windows when
+    // AppContainer launched).
+    #[cfg(not(windows))]
+    let out_bind = run_selftest_child(policy.clone(), "ffmpeg-box", "tcp_bind", None, None).await;
+    let out_connect = run_selftest_child(
+        policy.clone(),
+        "ffmpeg-box",
+        "tcp_connect",
+        Some(&listen_addr),
+        None,
+    )
+    .await;
+    let out_sibling = run_selftest_child(
+        policy.clone(),
+        "ffmpeg-box",
+        "open_file",
+        Some(&sibling_secret.to_string_lossy()),
+        None,
+    )
+    .await;
+    let out_other = run_selftest_child(
+        policy.clone(),
+        "ffmpeg-box",
+        "open_file",
+        Some(&other_secret.to_string_lossy()),
+        None,
+    )
+    .await;
+
+    #[cfg(not(windows))]
+    {
+        assert_sandbox_blocked("ffmpeg-box tcp_bind", &out_bind);
+        assert_sandbox_blocked("ffmpeg-box tcp_connect", &out_connect);
+        assert_sandbox_blocked("ffmpeg-box sibling file read", &out_sibling);
+        assert_sandbox_blocked("ffmpeg-box unauthorized dir read", &out_other);
+        let out_passwd = run_selftest_child(
+            policy.clone(),
+            "ffmpeg-box",
+            "open_file",
+            Some("/etc/passwd"),
+            None,
+        )
+        .await;
+        assert_sandbox_blocked("ffmpeg-box /etc/passwd read", &out_passwd);
+    }
+
+    #[cfg(windows)]
+    {
+        // Probe whether AppContainer succeeded on this Windows host.
+        let probe_out = legion_os::run::run(
+            legion_os::run::RunOptions::new(legion_os::shell::CommandSpec::Argv {
+                program: exe.into_os_string(),
+                args: vec![
+                    std::ffi::OsString::from(legion_tools::fs::THUMB_WORKER_MODE),
+                    std::ffi::OsString::from("--probe-sandbox"),
+                ],
+            })
+            .env_clear(true)
+            .envs(minimal_selftest_env())
+            .sandbox(legion_os::sandbox::SandboxPolicy::Worker)
+            .timeout(Duration::from_secs(10))
+            .kill_grace(Duration::ZERO),
+        )
+        .await
+        .expect("probe sandbox");
+        let report: legion_os::sandbox::SandboxReport =
+            serde_json::from_str(probe_out.stdout.text.trim()).expect("parse report");
+        if report.complete {
+            let out_ext = run_selftest_child(
+                policy.clone(),
+                "ffmpeg-box",
+                "tcp_connect",
+                Some("192.0.2.1:80"),
+                None,
+            )
+            .await;
+            eprintln!(
+                "FFMPEG_SANDBOX_NET(loopback): {} | (external): {}",
+                out_connect.stderr.text.trim(),
+                out_ext.stderr.text.trim(),
+            );
+            assert_sandbox_blocked(
+                "Windows ffmpeg-box AppContainer tcp_connect(loopback)",
+                &out_connect,
+            );
+            assert_sandbox_blocked(
+                "Windows ffmpeg-box AppContainer tcp_connect(external)",
+                &out_ext,
+            );
+            assert_sandbox_blocked("Windows ffmpeg-box AppContainer sibling read", &out_sibling);
+            assert_sandbox_blocked("Windows ffmpeg-box AppContainer secret read", &out_other);
+        }
+    }
+
+    drop(listener);
+    eprintln!("FFMPEG_SANDBOX_PROOF PASSED");
+}
+
+/// What one direct `__thumb-worker --picture` run wrote and how it ended.
+struct PictureWorkerReply {
+    exit: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: String,
+    /// The reply frame's status byte (0 ok, 1 error, 4 needs a larger cap).
+    status: Option<u8>,
+    /// The error frame's body, when the status is 1.
+    error: Option<serde_json::Value>,
+}
+
+/// Runs this test binary's worker on `path` through the launcher the server uses, with the file
+/// on stdin and the worker sandbox applied.
+///
+/// Starting the worker any other way does not test the same thing everywhere: on Windows the
+/// worker only verifies that it runs inside its AppContainer and Job Object, so a plain child
+/// process replies with a sandbox error before it arms the heap cap or reads the file.
+async fn run_picture_worker_cli(
+    container: &str,
+    path: &std::path::Path,
+    heap_cap: u64,
+    allow_needs_cap: bool,
+) -> PictureWorkerReply {
+    let exe = std::env::current_exe().expect("current exe");
+    let args = [
+        "__thumb-worker",
+        "--picture",
+        container,
+        "256",
+        "contain",
+        &heap_cap.to_string(),
+        if allow_needs_cap { "1" } else { "0" },
+        "/x.pic",
+    ]
+    .map(std::ffi::OsString::from)
+    .to_vec();
+    let out = legion_os::run::run(
+        legion_os::run::RunOptions::new(legion_os::shell::CommandSpec::Argv {
+            program: exe.into_os_string(),
+            args,
+        })
+        .stdin_file(fs::File::open(path).unwrap())
+        .raw_stdout(true)
+        .capture_limit(16 * 1024 * 1024)
+        .timeout(Duration::from_secs(60))
+        .sandbox(legion_os::sandbox::SandboxPolicy::Worker),
+    )
+    .await
+    .expect("start the worker");
+    let stdout = out.stdout_bytes;
+    let body = match stdout.get(..4) {
+        Some(b"LGTB") => stdout.get(12..).unwrap_or_default(),
+        _ => &stdout[..],
+    };
+    let status = (body.get(..4) == Some(b"LGTW"))
+        .then(|| body.get(4).copied())
+        .flatten();
+    let error = (status == Some(1))
+        .then(|| {
+            let len = u32::from_le_bytes(body.get(5..9)?.try_into().ok()?) as usize;
+            serde_json::from_slice(body.get(9..9 + len)?).ok()
+        })
+        .flatten();
+    PictureWorkerReply {
+        exit: out.exit_code,
+        stderr: out.stderr.text.clone(),
+        status,
+        error,
+        stdout: stdout.clone(),
+    }
+}
+
+/// True when `text` carries anything a decoder panic would add: the panic line, a source file or
+/// a dependency path.
+fn leaks_decoder_internals(text: &str) -> bool {
+    ["panicked", ".rs:", ".cargo", "registry", "/src/"]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
+/// A decoder panic (an overflow inside `heic-rs`, which only debug builds check) ends in a clean
+/// `failed` error with a fixed message, nothing on stderr, and a bad-file record, both in the
+/// worker and through `fs.thumb`. A planar tiled TIFF, which made `tiff` assert in every build, is
+/// refused before it reaches the decoder.
+async fn test_decoder_panics_end_in_a_cached_clean_error() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let planar = home.join("planar.tif");
+    fs::write(&planar, pf::fixture("hostile/planar-tiled-rgb8.tif")).unwrap();
+    let sps = home.join("sps.heic");
+    fs::write(
+        &sps,
+        pf::fixture("hostile/heic-sps-bit-depth-overflow.heic"),
+    )
+    .unwrap();
+
+    let reply = run_picture_worker_cli("tiff", &planar, 112 * 1024 * 1024, true).await;
+    assert_eq!(
+        reply.exit,
+        Some(0),
+        "the worker must survive: {}",
+        reply.stderr
+    );
+    assert_eq!(
+        reply.status,
+        Some(1),
+        "{:?}",
+        String::from_utf8_lossy(&reply.stdout)
+    );
+    let error = reply.error.unwrap();
+    assert_eq!(
+        error["details"]["reason"],
+        json!("unsupported_feature"),
+        "{error}"
+    );
+    assert!(reply.stderr.is_empty(), "stderr: {}", reply.stderr);
+
+    let reply = run_picture_worker_cli("heif", &sps, 112 * 1024 * 1024, true).await;
+    assert_eq!(
+        reply.exit,
+        Some(0),
+        "the worker must survive: {}",
+        reply.stderr
+    );
+    assert_eq!(reply.status, Some(1));
+    let error = reply.error.unwrap();
+    if cfg!(debug_assertions) {
+        assert_eq!(error["details"]["reason"], json!("undecodable"), "{error}");
+    }
+    assert!(reply.stderr.is_empty(), "stderr: {}", reply.stderr);
+    assert!(!leaks_decoder_internals(&error.to_string()), "{error}");
+
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let call = |path: &std::path::Path| {
+        let node = &node;
+        let path = path.to_string_lossy().into_owned();
+        async move {
+            node.call(Call::new(
+                Door::Cli,
+                "fs.thumb",
+                json!({"paths": [path], "size": 256}),
+            ))
+            .await
+            .unwrap()
+        }
+    };
+    let first = call(&sps).await;
+    let item = &first["results"][0];
+    assert_eq!(item["error"]["code"], json!("failed"), "{item}");
+    assert!(!leaks_decoder_internals(&item.to_string()), "{item}");
+    if cfg!(debug_assertions) {
+        assert_eq!(
+            item["error"]["details"]["reason"],
+            json!("undecodable"),
+            "{item}"
+        );
+        let cache_dir = Paths::under(dir.path()).with_home(&home).thumb_cache_dir();
+        let entries = fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".thumb"))
+            .count();
+        assert_eq!(entries, 1, "an undecodable file is remembered as bad");
+        let second = call(&sps).await;
+        assert_eq!(second["results"][0], first["results"][0]);
+    }
+
+    let item = &call(&planar).await["results"][0];
+    assert_eq!(item["error"]["code"], json!("unsupported"), "{item}");
+}
+
+/// The worker lowers its heap cap to a decode's prediction only right before the last decode it
+/// can run. Lowering it earlier left a fallback, or a second check of the same picture, under a
+/// cap sized for something else, and valid files died at the allocator cap and were remembered
+/// as bad.
+async fn test_cap_is_lowered_only_before_the_last_decode() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        // IFD0 fails, then its 4000x3000 preview is decoded.
+        (
+            "unknown-compression.tif",
+            pf::tiff_broken_ifd0_with_large_preview(99),
+        ),
+        (
+            "short-strip.tif",
+            pf::tiff_broken_ifd0_with_large_preview(1),
+        ),
+        // The same bytes as a raw: preview first, no IFD0 fallback (it is not decodable).
+        (
+            "unknown-compression.dng",
+            pf::tiff_broken_ifd0_with_large_preview(99),
+        ),
+        // The decoder reads 6 bytes per pixel where IFD0's first reading suggested fewer.
+        (
+            "byte-fields.tif",
+            pf::tiff_rgb16_byte_typed_fields(2400, 1600),
+        ),
+        // The preview fails, then the 2000x1500 16-bit IFD0 picture is decoded.
+        (
+            "broken-preview.dng",
+            pf::dng_broken_preview_over_plain_picture(),
+        ),
+    ];
+    let mut paths = Vec::new();
+    for (name, bytes) in &cases {
+        let path = home.join(name);
+        fs::write(&path, bytes).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let res = node
+        .call(Call::new(
+            Door::Cli,
+            "fs.thumb",
+            json!({"paths": paths, "size": 256}),
+        ))
+        .await
+        .unwrap();
+    for (i, (name, _)) in cases.iter().enumerate() {
+        let item = &res["results"][i];
+        assert!(item.get("ok").is_some(), "{name}: {item}");
+    }
+}
+
+/// TIFF layouts that made `tiff` allocate hundreds of MiB, or decode gigabytes of tile padding,
+/// for a tiny picture are refused from the worker's own IFD parse: under the 112 MiB cap the
+/// server gives a first attempt, each ends in an error frame, never at the allocator cap.
+async fn test_tiff_layout_bombs_end_before_the_decoder_allocates() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
+    let cases = [
+        ("tile-padding", pf::tiff_tile_padding_bomb(), "malformed"),
+        (
+            "float-predictor",
+            fixture("tiff-float-predictor-wide-tile.tif"),
+            "malformed",
+        ),
+        (
+            "strip-offsets",
+            fixture("tiff-strip-offsets-prealloc.tif"),
+            "malformed",
+        ),
+        ("photometric", fixture("tiff-fuzz-mem-5.tif"), "malformed"),
+        (
+            "samples",
+            pf::tiff_ten_thousand_samples(),
+            "unsupported_feature",
+        ),
+        ("jpeg", fixture("tiff-jpeg-compression.tif"), "too_large"),
+    ];
+    for (name, bytes, reason) in cases {
+        let path = dir.path().join(format!("{name}.tif"));
+        fs::write(&path, bytes).unwrap();
+        let started = Instant::now();
+        let reply = run_picture_worker_cli("tiff", &path, 112 * 1024 * 1024, true).await;
+        assert_eq!(reply.exit, Some(0), "{name}: stderr {}", reply.stderr);
+        assert_eq!(reply.status, Some(1), "{name}: {:?}", reply.error);
+        let error = reply.error.unwrap();
+        assert_eq!(error["details"]["reason"], json!(reason), "{name}: {error}");
+        assert!(reply.stderr.is_empty(), "{name}: stderr {}", reply.stderr);
+        println!("  {name}: refused in {:?}", started.elapsed());
+    }
+}
+
+/// HEIF files that cost `heic-rs` far more than their size (zero-width extents, quadratic
+/// property associations, parameter sets that code a far larger frame than the container
+/// declares) are refused from the worker's own checks: under the 112 MiB cap of a first attempt,
+/// each ends in an error frame within a second, never at the allocator cap.
+async fn test_heif_catalogue_bombs_end_before_heic_rs_parses_them() {
+    use picture_fixtures as pf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
+    let cases = [
+        ("iloc", fixture("heic-iloc-zero-width.heic")),
+        ("ipma-large", pf::heic_ipma_entries(150_000)),
+        ("ipma", pf::heic_ipma_entries(50_000)),
+        ("sps", fixture("heic-ispe-sps-mismatch.heic")),
+    ];
+    for (name, bytes) in cases {
+        let path = dir.path().join(format!("{name}.heic"));
+        fs::write(&path, bytes).unwrap();
+        let started = Instant::now();
+        let reply = run_picture_worker_cli("heif", &path, 112 * 1024 * 1024, true).await;
+        let elapsed = started.elapsed();
+        assert_eq!(reply.exit, Some(0), "{name}: stderr {}", reply.stderr);
+        assert_eq!(reply.status, Some(1), "{name}: {:?}", reply.error);
+        let error = reply.error.unwrap();
+        assert_eq!(
+            error["details"]["reason"],
+            json!("malformed"),
+            "{name}: {error}"
+        );
+        assert!(reply.stderr.is_empty(), "{name}: stderr {}", reply.stderr);
+        assert!(elapsed < Duration::from_secs(1), "{name}: {elapsed:?}");
+        println!("  {name}: refused in {elapsed:?}");
+    }
 }

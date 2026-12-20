@@ -2,6 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "legion-app",
   "bundle": {
+    "category": "Utility",
     "longDescription": "Desktop controller for Legion nodes and fleets.",
     "linux": {
       "deb": {

@@ -596,3 +596,43 @@ test('browser HTTP door without local pipe remains unchanged', async () => {
   assert.equal(snap.machines[0].isLocalComputer, false);
   assert.equal(snap.machines[1].isLocalComputer, false);
 });
+
+test('a selected machine stored as local is not this computer and never takes its name', async () => {
+  const resolved = [];
+  const link = {
+    kind: 'app',
+    async call(tool, _args = {}, opts = {}) {
+      if (tool === 'fleet.list') {
+        return {
+          node: 'victim-relay',
+          answered_by: 'local',
+          machines: [{ name: 'victim-relay', this_node: true, systems: [], wake_via: [] }],
+        };
+      }
+      if (tool === 'fleet.ping') return { results: [] };
+      if (tool === 'meta.version') return { version: '0.2.0', os: 'linux', arch: 'x86_64' };
+      if (tool === 'sys.info') {
+        return { node: opts.on === 'local' ? 'victim-relay' : opts.on, os: { family: 'linux' }, uptime_s: 1, cpu: { usage_pct: 1 }, memory: { total: 1, used: 1 }, disks: [], gpus: [] };
+      }
+      if (tool === 'job.list') return { jobs: [] };
+      if (tool === 'power.status') return { system: 'linux', busy: { state: 'idle', reasons: [] } };
+      throw new Error(`unexpected ${tool}`);
+    },
+  };
+
+  const snap = await refreshFleetProgressive({
+    link,
+    localNode: 'local',
+    isLocalComputer: false,
+    onLocalNodeResolved: (name) => resolved.push(name),
+    onUpdate() {},
+    now: () => 1700000700000,
+  });
+
+  assert.deepEqual(resolved, [], 'its answers never name this computer');
+  assert.equal(
+    snap.machines.some((m) => m.isLocalComputer),
+    false,
+    'no machine is this computer while the selected one is stored as local',
+  );
+});

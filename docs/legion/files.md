@@ -118,7 +118,22 @@ node.
   receives the already-opened file handle on `stdin`, starts with a cleared minimal environment,
   validates its CLI arguments strictly before allocating, and opens nothing by path (JPEG, PNG, GIF
   first frame, WebP, BMP; EXIF orientation applied; target sizes above 512 add 8 MiB of output
-  buffer headroom to admission sizing). Audio files (including audio-only MP4) extract their
+  buffer headroom to admission sizing). TIFF, HEIC/HEIF and camera raw files are recognised by
+  their first bytes, not their name, and the same sandboxed worker walks their container: TIFF
+  decodes its first image (orientation tag applied); HEIC/HEIF decodes with the pure-Rust
+  `heic-rs` (grids, 8–16-bit, alpha; `irot`/`imir` applied and the EXIF orientation inside ignored),
+  using the file's thumbnail item when that already covers the requested size; camera raw files
+  (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2, PEF, SRW and other TIFF-based raws) show the smallest
+  embedded JPEG preview that covers the size, with the container's orientation, and never touch
+  sensor data. Raw files are read by position and may be up to 1 GiB; HEIC/HEIF and TIFF read
+  whole keep the 64 MiB limit. Before any decoder runs, the worker refuses layouts no real picture
+  needs: TIFF with a compression other than none, LZW, Deflate or PackBits, more than five samples
+  per pixel, tiles far larger than the picture or more strips or tiles than its size implies;
+  HEIC/HEIF whose item catalogue is over 256 KiB, lists more than 4096 items, locations, property
+  associations or references (or 16384 extents), or codes frames larger than the size it declares. The worker starts
+  with a 112 MiB heap cap and, when what it chose needs more, asks once for exactly that; the
+  relaunch runs on what is left of the same 10-second limit. `meta.doctor` lists what this machine
+  previews in `picture previews`, and says that video posters run `ffmpeg` outside the worker. Audio files (including audio-only MP4) extract their
   embedded cover (front cover preferred, else first valid picture; at most 16 MiB of tag data)
   inside the same worker and decode it through the exact same picture probe, tightened allocator
   cap and limits; when no embedded cover exists or the embedded cover fails to decode (recorded as
@@ -127,11 +142,22 @@ node.
   `cover`, `folder`, `front` or `album` (`jpg`, `jpeg`, `png` or `webp`, any case, allowed when
   `fs.read` of that file is), advancing to the next candidate when a candidate fails to decode, and
   returns per-path `not_found` only when none decodes.
-  Admission caps source image files at 64 MiB and
+  Admission caps source image files read whole at 64 MiB and
   estimated peak decode memory at 256 MiB per image (admitting 48–61 MP baseline JPEGs while
   capping heavier progressive/16-bit/interlaced encodings). Over-cap JPEGs fall back to a validated
   embedded MPF preview (preferred) or EXIF IFD1 thumbnail through the same limits with the main
   image's EXIF orientation, returning a per-path `too_large` error only when none is usable. Every
+  worker irreversibly enters (Linux `PR_SET_NO_NEW_PRIVS` + strict seccomp-BPF allowlist blocking
+  file opens, sockets, child spawns, and executable mappings, plus an empty Landlock ruleset where
+  the kernel supports it; macOS deny-default Seatbelt profile via `sandbox_init`) or runs inside
+  (Windows zero-capability AppContainer + single-process UI-restricted Job Object, with
+  Low-Integrity Restricted Token fallback only if AppContainer cannot launch) an OS sandbox before
+  reading byte 0 of untrusted input; if the sandbox cannot be enforced, the worker refuses to
+  decode and returns per-path `unsupported` (`details.reason = "sandbox_unavailable"`) without
+  poisoning the bad-file cache or masking audio errors as `not_found`, `meta.doctor` reports
+  sandbox health in `decode worker sandbox`, and debug builds only may bypass it with
+  `LEGION_ALLOW_UNSANDBOXED_DECODE=1` (ignored in release builds, reported in top-level reply
+  `details`). Every
   worker enforces an exact cross-OS live-heap cap via a capped global allocator (sized at
   `1.35x estimated_peak + 8 MiB`, floored at `16 MiB`, exiting immediately on overshoot; unlimited
   in the normal node at the cost of one relaxed atomic load) backed by a 10 ms RSS watchdog on
@@ -153,7 +179,13 @@ node.
   diagnostics). Timeouts are never remembered permanently as bad; repeated CPU-busy timeouts of the
   same file/size/fit trigger a short 5-minute in-memory back-off. Output is JPEG, or PNG when the
   source has transparency. Video posters (including sniffed MPEG-TS `.ts` recordings) run `ffmpeg`
-  by resolved absolute path with a cleared minimal environment and `MALLOC_ARENA_MAX=2` (capping
+  by resolved absolute path inside an OS sandbox (Linux Landlock granting read-only access solely
+  to the one input video file plus dynamic libraries and read-write access solely to the throwaway
+  temp directory, paired with a seccomp-BPF network-deny filter; macOS `/usr/bin/sandbox-exec`
+  deny-default profile blocking network and process forks; Windows zero-capability AppContainer +
+  single-process Job Object over inherited `stdin` `-fd 0 -i fd:` and stdout `pipe:1`, or
+  Low-Integrity Restricted Token + Job Object over `file,pipe` when `ffmpeg` predates `fd:`) with
+  a cleared minimal environment and `MALLOC_ARENA_MAX=2` (capping
   glibc arena reservations; `-threads 1` limits decoder, encoder, and filter threads rather than
   making `ffmpeg` strictly single-threaded), under the RSS watchdog as the deciding resident limit
   plus a +1 GiB virtual-address backstop (256 MiB resident cap for `<= 1080p` videos sharing the
@@ -303,6 +335,19 @@ reader. On SSH connections:
 - **Misbehaving-remote bounds**: active remote reads enforce a 30-second per-window progress
   timeout (armed only while waiting on a live channel, never while parked) and a cap of 32
   consecutive `{"busy": true}` lines.
+- **Suspend and resume**: a phone app is frozen in the background while the clock runs on, so a
+  `get` waiting for its reply at that moment finds its deadline long past when the app comes back,
+  possibly with the reply already in the socket. A deadline that fires 2 seconds or more after it
+  was due therefore grants the `get` another 2 seconds; if it still has no answer, the link sets
+  its sessions aside and asks once more, once, on a fresh connection, which is safe because a
+  `get` changes nothing. Only the device's own clock can start that retry, never anything in an
+  error a peer sent, and calls and uploads are never sent again. A deadline reached while the app
+  ran fails as before, without a retry; so does one that fires less than 2 seconds late, as after a
+  10 to 12 second freeze. A busy machine that stalls for 2 seconds or more can cost one grace and
+  one extra `get`. `Link::note_resumed`, which the app calls as it returns from the background,
+  sets pooled sessions aside without any I/O, including one still being opened at that moment, so
+  later requests open fresh connections; the old ones close once their running reads finish.
+  Nothing runs while the app is suspended.
 
 It follows the routing rules calls follow: it names its machine and never goes somewhere else.
 
@@ -458,6 +503,13 @@ The interface's content security policy grows by exactly what this needs: `img-s
   scoped solely to `cache/open-externally/`). Executables, installers, scripts, shortcuts, disk
   images and macro documents are never opened directly by Legion; finished rows offer "Show in
   folder" instead, and tapping their completion notification on Android opens Downloads.
+  A file on this computer (the desktop app's own machine) opens where it is instead: nothing is
+  copied, queued or added to Activity, so edits made in the other app land in the real file. The
+  file's own node checks the path first, links are followed, and the same type list applies to
+  the file the path really names, judged on its name exactly as it is on disk (a name with a `:`,
+  a control or direction character, or a trailing dot or space is not opened). When no app handles the type the viewer says so and offers
+  "Show in folder" (Finder, Explorer, or the file manager on Linux, with the file selected), and
+  such a file is never offered for download. Files on other machines open from a copy as above.
 - **Add from this device** (app): picks files exclusively via the native system file picker
   (`ACTION_OPEN_DOCUMENT` with persistable read URI grants released on completion/failure/cancel on
   Android; native file dialog on desktop) and issues session-only opaque upload handles so the web
@@ -514,8 +566,9 @@ nothing without a word, daily actions in reach of the thumb, plain words first, 
   is docked at the bottom.
 - **A folder**: a row per entry with a thumbnail or kind icon, name, and one line (kind, size,
   when). List or grid; the grid is for pictures and video. Sort, view and "more" sit in the dock,
-  not at the top. Swiping a row shows Star and Send to; a long press starts selecting, and the
-  dock becomes the action bar (Copy to, Move to, Download, Delete).
+  not at the top. Swiping a row shows Star and Send to; a long press opens the item's sheet (full
+  name, Copy name, Select, and item actions), and choosing Select turns the dock into the action
+  bar (Send to, Download, Star, Delete).
 - **Every step is history.** The address holds the machine and the path
   (`#/files/<machine>/<path>`), and going into a folder, opening a viewer and opening a sheet
   each push one entry. So the system's back gesture, the browser's back button and the header's
@@ -547,6 +600,49 @@ nothing without a word, daily actions in reach of the thumb, plain words first, 
   (size, changed) sit above the box. Results arrive machine by machine; a machine that is off is
   named as not searched.
 - **Thumbnails** are asked for in batches as rows come into view and kept in the device's cache.
+
+### Names
+
+Two different names in a listing never look the same.
+
+- **Wrapping and breaks.** List rows wrap up to two lines, grid cells up to three, and pinned
+  tiles up to two. Rows are only as tall as their name needs, so a one-line name keeps its usual
+  height. A run of digits joined by `.`, `:`, `-`, or `,` (such as a time `14.03.19`, a date
+  `2026-11-25`, a version `1.4.2`, or a number `1,024`) counts as one atomic word: it is never
+  broken across lines unless that single run alone is wider than a line. When a name needs another
+  line, breaks prefer better places before worse ones: the last space in the last 40% of the line;
+  if there is none there, the last `_` or `-` outside a digit run; then `.` outside a digit run;
+  then a letter-digit or lower-to-upper case change; and inside a word only when a single word or
+  digit run is wider than a line. Within the winning break tier in the last 40% of the line, the
+  shared-lead boundary is preferred when the rest fits on the remaining line so the second line
+  begins with a whole word, ideally the part that differs (for example, line 1 `Screen Recording
+  2026-11-25 at ` and line 2 `14.03.19.mov`). Grapheme clusters are never torn apart, so emoji,
+  combining marks, and right-to-left names stay intact.
+- **Ellipsis placement.** When a name still does not fit, it is shortened with an ellipsis and
+  never cut at the end. The ending always stays: the extension and the eight characters before it
+  (with names without an extension, dotfiles, and very long extensions handled cleanly). When a
+  name shares at least eight leading characters with a neighbour before or after it, the first six
+  characters of the longer shared stretch stay and the cut goes into that shared part; otherwise
+  the ellipsis goes in the middle of the stem. The ellipsis never lands inside a digit run unless
+  nothing outside that run can be cut. What is cut is what is redundant; what differs stays, so no
+  two different names collapse to the same visible text.
+- **Shared beginning steps back.** When a name shares at least ten leading characters with a
+  neighbour in the current sort and filter, that shared lead is drawn in the secondary text colour
+  and the rest in the primary colour, whether or not anything was cut. The colour boundary snaps
+  back to the last space, `_`, `-`, or `.` before the first difference that is not inside a digit
+  run; letter-digit and case changes remain line-break candidates, never emphasis boundaries, and
+  emphasis never changes inside a digit run. So `Screen Recording 2026-11-25 at ` steps back before
+  `14.03.19.mov`, `Quarterly_Architecture_Review_` steps back before `Q1_2026_Final_Approved.pdf`,
+  and `IMG_20261125_` steps back before `140311.jpg`. In search results, the match highlight is used
+  instead and nothing steps back.
+- **Full name one step away.** Hovering on desktop shows the full name. On a phone, the item's
+  sheet (opened with a long press or More) carries the full name at the top, wrapping as far as it
+  needs, with a **Copy name** button. The viewer's title follows the ellipsis rule on one line,
+  preserving the ending. Screen readers always receive the full name, never the shortened one.
+- **One place decides it.** Folder lists and grids, pinned tiles, favourites, recent, search hits,
+  both panes of split view, and the transfer list all share one pure layout function measured
+  against the row's real font. Widths are watched per list rather than per row, and only rows on
+  screen are measured so large folders scroll without a hitch.
 
 ## Keeping folders in sync
 

@@ -142,7 +142,7 @@ test('selectBusyPrograms filters by 5% whole CPU, 5% memory, or 256 MB GPU and c
   const sys = {
     cpu: { cores: 32 },
     memory: { total: 64e9 },
-    gpus: [{ name: 'RTX 5080', memory_total: 16e9 }],
+    gpus: [{ name: 'RTX 4070', memory_total: 16e9 }],
   };
   const rows = [
     { name: 'idle-daemon', user: 'me', count: 1, cpu_pct: 50, memory: 100e6, members: [] }, // 1.56% whole CPU -> excluded
@@ -195,14 +195,18 @@ test('overview poller never overlaps in-flight calls, pauses when hidden, and di
   await Promise.resolve();
   assert.equal(poller.getState().stale, false);
 
-  // Hide the screen: advancing 20 seconds makes zero calls.
+  // Hide the screen: clears both poll and stale timers and makes zero calls.
   visible = false;
+  poller.onVisibilityChange();
+  assert.equal(poller.getState().timersRunning, false, 'hidden screen must stop poll and stale timers');
   await clock.advance(20_000);
   assert.equal(calls, 1, 'hidden screen must ask nothing');
 
-  // Show again -> fetches immediately.
+  // Show again -> restarts timers and fetches immediately exactly once (no burst on duplicate events).
   visible = true;
   poller.onVisibilityChange();
+  poller.onVisibilityChange();
+  assert.equal(poller.getState().timersRunning, true);
   assert.equal(calls, 2);
 
   poller.stop();

@@ -9,8 +9,32 @@ on:
         description: Run only the Windows Rust job
         type: boolean
         default: false
+      macos_pipe_relay_only:
+        description: Run only the macOS pipe and stream_relay tests
+        type: boolean
+        default: false
+      macos_fleet_only:
+        description: Run only the macOS fleet tests
+        type: boolean
+        default: false
+      linux_worker_sandbox_only:
+        description: Run only the Linux decode worker and ffmpeg sandbox tests
+        type: boolean
+        default: false
+      macos_worker_sandbox_only:
+        description: Run only the macOS decode worker and ffmpeg sandbox tests
+        type: boolean
+        default: false
+      windows_worker_sandbox_only:
+        description: Run only the Windows decode worker and ffmpeg sandbox tests
+        type: boolean
+        default: false
+      bench_thumb:
+        description: Also benchmark fs.thumb BEFORE (origin/main) vs AFTER on targeted worker sandbox legs
+        type: boolean
+        default: false
       repeat_count:
-        description: Number of times to run the Windows process and job tests (1-15)
+        description: Number of times to run targeted tests (1-30)
         type: number
         default: 1
 permissions:
@@ -26,7 +50,7 @@ concurrency:
 jobs:
   scripts:
     name: Scripts and UI (${{ matrix.os }})
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows_rust_only }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,8 +66,366 @@ jobs:
           node-version: 24
       - run: bash scripts/check.sh scripts
 
+  macos-pipe-relay:
+    name: macOS pipe and stream_relay
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_pipe_relay_only }}
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Run macOS pipe and stream_relay tests
+        env:
+          REPEAT_COUNT: ${{ inputs.repeat_count }}
+        run: |
+          set -euo pipefail
+          case "$REPEAT_COUNT" in
+            ''|*[!0-9]*)
+              echo "repeat_count must be an integer between 1 and 15 (got '$REPEAT_COUNT')" >&2
+              exit 2
+              ;;
+          esac
+          if [ "$REPEAT_COUNT" -lt 1 ] || [ "$REPEAT_COUNT" -gt 15 ]; then
+            echo "repeat_count must be between 1 and 15 (got '$REPEAT_COUNT')" >&2
+            exit 2
+          fi
+          for i in $(seq 1 "$REPEAT_COUNT"); do
+            echo "=== macOS pipe and stream_relay run $i/$REPEAT_COUNT ==="
+            cargo test -p legion-os --lib pipe:: --locked
+            cargo test -p legion-cli --test stream_relay --locked
+          done
+
+  macos-fleet:
+    name: macOS fleet
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_fleet_only }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Run macOS fleet tests
+        env:
+          REPEAT_COUNT: ${{ inputs.repeat_count }}
+        run: |
+          set -euo pipefail
+          case "$REPEAT_COUNT" in
+            ''|*[!0-9]*)
+              echo "repeat_count must be an integer between 1 and 30 (got '$REPEAT_COUNT')" >&2
+              exit 2
+              ;;
+          esac
+          if [ "$REPEAT_COUNT" -lt 1 ] || [ "$REPEAT_COUNT" -gt 30 ]; then
+            echo "repeat_count must be between 1 and 30 (got '$REPEAT_COUNT')" >&2
+            exit 2
+          fi
+          for i in $(seq 1 "$REPEAT_COUNT"); do
+            echo "=== macOS fleet run $i/$REPEAT_COUNT ==="
+            cargo test -p legion-net --lib remembered_system_head_start --locked
+            cargo test -p legion-cli --test fleet --locked
+          done
+
+  linux-worker-sandbox:
+    name: Linux worker sandbox
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.linux_worker_sandbox_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ inputs.bench_thumb }}
+        with:
+          node-version: 24
+      - name: Install Rust
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Ensure ffmpeg for benchmark (Linux)
+        if: ${{ inputs.bench_thumb }}
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sh scripts/retry-fetch.sh -- sudo apt-get update -q
+            sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+      - name: Run Linux decode worker and ffmpeg sandbox tests
+        run: |
+          set -euo pipefail
+          command -v ffmpeg || true
+          cargo test -p legion-os --lib sandbox:: --locked -- --nocapture
+          cargo test -p legion-tools --lib meta::doctor::tests::worker_sandbox --locked -- --nocapture
+          cargo test -p legion-tools --test thumb_worker --locked -- --nocapture
+      - name: Benchmark fs.thumb BEFORE (origin/main) vs AFTER (Linux)
+        if: ${{ inputs.bench_thumb }}
+        run: |
+          set -euo pipefail
+          bench="$RUNNER_TEMP/thumb-bench"
+          mkdir -p "$bench"
+          cargo build --release --locked --bin legion
+          cp target/release/legion "$bench/legion-after"
+          git fetch --no-tags --depth=1 origin main
+          git worktree add --detach "$bench/main-wt" FETCH_HEAD
+          trap 'git worktree remove --force "$bench/main-wt" >/dev/null 2>&1 || true' EXIT
+          CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path "$bench/main-wt/Cargo.toml" --release --locked --bin legion
+          cp target/release/legion "$bench/legion-before"
+          "$bench/legion-before" --version
+          "$bench/legion-after" --version
+          LEGION_HOME="$bench/doctor-home" "$bench/legion-after" init --name bench --json >/dev/null
+          LEGION_HOME="$bench/doctor-home" "$bench/legion-after" meta.doctor quick=true --json | grep -E 'decode worker sandbox|sandbox active'
+          node scripts/bench/run.mjs \
+            --suite fs-tools \
+            --case fs-thumb-300-cold \
+            --runs 5 \
+            --bin "$bench/legion-after" \
+            --label sandbox \
+            --compare "$bench/legion-before" \
+            --compare-label main \
+            --scratch "$bench/work" \
+            --out "$bench/out"
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const row = r.suites[0].rows.find((x) => x.id === "fs-thumb-300-cold");
+            const b = row.baseline.wall_ms;
+            const c = row.candidate.wall_ms;
+            console.log(JSON.stringify({
+              machine: r.machine,
+              case: row.id,
+              before_total_ms: b,
+              after_total_ms: c,
+              before_ms_per_decode: b.median / 300,
+              after_ms_per_decode: c.median / 300,
+              delta_ms_per_decode: (c.median - b.median) / 300,
+              delta_pct: ((c.median - b.median) / b.median) * 100,
+            }, null, 2));
+          ' "$bench/out/results.json"
+
+  macos-worker-sandbox:
+    name: macOS worker sandbox
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_worker_sandbox_only }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ inputs.bench_thumb }}
+        with:
+          node-version: 24
+      - name: Install Rust
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Ensure ffmpeg for benchmark (macOS)
+        if: ${{ inputs.bench_thumb }}
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sh scripts/retry-fetch.sh --verify-cmd ffmpeg -- brew install --quiet ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+      - name: Run macOS decode worker and ffmpeg sandbox tests
+        run: |
+          set -euo pipefail
+          which ffmpeg || true
+          cargo test -p legion-os --lib sandbox:: --locked -- --nocapture
+          cargo test -p legion-tools --lib meta::doctor::tests::worker_sandbox --locked -- --nocapture
+          cargo test -p legion-tools --test thumb_worker --locked -- --nocapture
+      - name: Benchmark fs.thumb BEFORE (origin/main) vs AFTER (macOS)
+        if: ${{ inputs.bench_thumb }}
+        run: |
+          set -euo pipefail
+          bench="$RUNNER_TEMP/thumb-bench"
+          mkdir -p "$bench"
+          cargo build --release --locked --bin legion
+          cp target/release/legion "$bench/legion-after"
+          git fetch --no-tags --depth=1 origin main
+          git worktree add --detach "$bench/main-wt" FETCH_HEAD
+          trap 'git worktree remove --force "$bench/main-wt" >/dev/null 2>&1 || true' EXIT
+          CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path "$bench/main-wt/Cargo.toml" --release --locked --bin legion
+          cp target/release/legion "$bench/legion-before"
+          "$bench/legion-before" --version
+          "$bench/legion-after" --version
+          LEGION_HOME="$bench/doctor-home" "$bench/legion-after" init --name bench --json >/dev/null
+          LEGION_HOME="$bench/doctor-home" "$bench/legion-after" meta.doctor quick=true --json | grep -E 'decode worker sandbox|sandbox active'
+          node scripts/bench/run.mjs \
+            --suite fs-tools \
+            --case fs-thumb-300-cold \
+            --runs 5 \
+            --bin "$bench/legion-after" \
+            --label sandbox \
+            --compare "$bench/legion-before" \
+            --compare-label main \
+            --scratch "$bench/work" \
+            --out "$bench/out"
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const row = r.suites[0].rows.find((x) => x.id === "fs-thumb-300-cold");
+            const b = row.baseline.wall_ms;
+            const c = row.candidate.wall_ms;
+            console.log(JSON.stringify({
+              machine: r.machine,
+              case: row.id,
+              before_total_ms: b,
+              after_total_ms: c,
+              before_ms_per_decode: b.median / 300,
+              after_ms_per_decode: c.median / 300,
+              delta_ms_per_decode: (c.median - b.median) / 300,
+              delta_pct: ((c.median - b.median) / b.median) * 100,
+            }, null, 2));
+          ' "$bench/out/results.json"
+
+  windows-worker-sandbox:
+    name: Windows worker sandbox
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_worker_sandbox_only }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ inputs.bench_thumb }}
+        with:
+          node-version: 24
+      - name: Install Rust
+        shell: pwsh
+        run: ./scripts/retry-fetch.ps1 -- rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Ensure ffmpeg for benchmark (Windows)
+        if: ${{ inputs.bench_thumb }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            # Chocolatey has exited 0 after a 504 without installing anything, so the helper also
+            # checks that ffmpeg is on PATH afterwards.
+            ./scripts/retry-fetch.ps1 -VerifyCommand ffmpeg -- choco install ffmpeg --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          # Prefer the real ffmpeg.exe over Chocolatey's shim binary so single-process Job Object
+          # tests can execute ffmpeg directly without a shim spawning a child process.
+          $realFfmpeg = Get-ChildItem -Path 'C:\ProgramData\chocolatey\lib' -Recurse -Filter 'ffmpeg.exe' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notlike '*\chocolatey\bin\*' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if ($realFfmpeg) {
+            $realDir = Split-Path -Parent $realFfmpeg
+            Add-Content -Path $env:GITHUB_PATH -Value $realDir
+            $env:PATH = "$realDir;$env:PATH"
+          } elseif (Test-Path -LiteralPath 'C:\ProgramData\chocolatey\bin') {
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\ProgramData\chocolatey\bin'
+            $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
+          }
+          (Get-Command ffmpeg).Source
+          ffmpeg -version | Select-Object -First 1
+      - name: Run Windows decode worker and ffmpeg sandbox tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ffmpeg || true
+          cargo test -p legion-os --lib sandbox:: --locked -- --nocapture
+          cargo test -p legion-tools --lib meta::doctor::tests::worker_sandbox --locked -- --nocapture
+          cargo test -p legion-tools --test thumb_worker --locked -- --nocapture
+      - name: Benchmark fs.thumb BEFORE (origin/main) vs AFTER (Windows)
+        if: ${{ inputs.bench_thumb }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bench="$(cygpath -m "$RUNNER_TEMP")/thumb-bench"
+          target_dir="$(cygpath -m "$PWD/target")"
+          mkdir -p "$bench"
+          cargo build --release --locked --bin legion
+          cp target/release/legion.exe "$bench/legion-after.exe"
+          git fetch --no-tags --depth=1 origin main
+          git worktree add --detach "$bench/main-wt" FETCH_HEAD
+          trap 'git worktree remove --force "$bench/main-wt" >/dev/null 2>&1 || true' EXIT
+          CARGO_TARGET_DIR="$target_dir" cargo build --manifest-path "$bench/main-wt/Cargo.toml" --release --locked --bin legion
+          cp target/release/legion.exe "$bench/legion-before.exe"
+          "$bench/legion-before.exe" --version
+          "$bench/legion-after.exe" --version
+          LEGION_HOME="$bench/doctor-home" "$bench/legion-after.exe" init --name bench --json >/dev/null
+          LEGION_HOME="$bench/doctor-home" "$bench/legion-after.exe" meta.doctor quick=true --json | grep -E 'decode worker sandbox|sandbox active'
+          node scripts/bench/run.mjs \
+            --suite fs-tools \
+            --case fs-thumb-300-cold \
+            --runs 5 \
+            --bin "$bench/legion-after.exe" \
+            --label sandbox \
+            --compare "$bench/legion-before.exe" \
+            --compare-label main \
+            --scratch "$bench/work" \
+            --out "$bench/out"
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const row = r.suites[0].rows.find((x) => x.id === "fs-thumb-300-cold");
+            const b = row.baseline.wall_ms;
+            const c = row.candidate.wall_ms;
+            console.log(JSON.stringify({
+              machine: r.machine,
+              case: row.id,
+              before_total_ms: b,
+              after_total_ms: c,
+              before_ms_per_decode: b.median / 300,
+              after_ms_per_decode: c.median / 300,
+              delta_ms_per_decode: (c.median - b.median) / 300,
+              delta_pct: ((c.median - b.median) / b.median) * 100,
+            }, null, 2));
+          ' "$bench/out/results.json"
+
   rust:
     name: Rust (${{ matrix.os }})
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
     strategy:
       fail-fast: false
       matrix:
@@ -58,7 +440,8 @@ jobs:
       # action that would be one more thing to pin. rust-toolchain.toml names the release and its
       # components, so CI builds with the compiler a local checkout does.
       - name: Install Rust
-        run: rustup toolchain install
+        shell: bash
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
       # Downloaded crates and what was built from them, for the compiler and the lock file they
       # were built with. A newer key starts from the nearest older one, and the workspace's own
       # crates are rebuilt on every run anyway.
@@ -78,8 +461,8 @@ jobs:
           if [ ! -x /usr/sbin/sshd ] && ! command -v sshd >/dev/null 2>&1; then
             printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
             sudo chmod 755 /usr/sbin/policy-rc.d
-            sudo apt-get update -q
-            sudo apt-get install -y -q --no-install-recommends openssh-server
+            sh scripts/retry-fetch.sh -- sudo apt-get update -q
+            sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
             sudo rm -f /usr/sbin/policy-rc.d
           fi
       # Formatting, clippy with warnings as errors, and the tests, as scripts/check.sh runs them. The
@@ -128,15 +511,34 @@ jobs:
             crate="$(basename "$dir")"
             cargo test -p "$crate" --no-run --locked
           done
+      # The sealed-session interop test runs this build against a legion from before sealed
+      # sessions, as relay and as target, to prove an older peer never hangs either side. The
+      # base is pinned to the last main commit without sealed sessions: main itself has them now,
+      # so it no longer stands in for an older peer. Its build gets a target directory of its own
+      # under target/, so the cache keeps it between runs.
+      - name: Build a pre-sealed legion for the interop tests
+        if: runner.os == 'Linux'
+        env:
+          INTEROP_BASE: b0221979d9e1d34912feda1890501f44256f9f27
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$INTEROP_BASE"
+          main_src="$RUNNER_TEMP/legion-main"
+          rm -rf "$main_src"
+          mkdir -p "$main_src"
+          git archive FETCH_HEAD | tar -x -C "$main_src"
+          cargo build --manifest-path "$main_src/Cargo.toml" -p legion-cli --bin legion --locked \
+            --target-dir "$PWD/target/main-base"
       # Check legion-link with all features (including the in-process SSH and local desktop pipes)
-      # and verify the node binary does not pull russh in.
+      # and verify the node binary does not pull russh in. With LEGION_REQUIRE_REAL_BINARY set, a
+      # real-binary test that cannot find its binaries fails instead of skipping.
       - name: Check legion-link with all features
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           cargo clippy -p legion-link --all-targets --all-features --locked -- -D warnings
-          LEGION_BIN="$PWD/target/debug/legion" LEGION_REQUIRE_REAL_BINARY=1 \
-            cargo test -p legion-link --all-features --locked
+          LEGION_BIN="$PWD/target/debug/legion" LEGION_MAIN_BIN="$PWD/target/main-base/debug/legion" \
+            LEGION_REQUIRE_REAL_BINARY=1 cargo test -p legion-link --all-features --locked
           # Search the captured tree: with pipefail, `grep -q` leaving the pipe at its first
           # match can kill `cargo tree` and make the test read as "not found".
           CLI_TREE="$(cargo tree -p legion-cli --locked)"
@@ -155,7 +557,7 @@ jobs:
             exit 1
           fi
           toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          rustup target add aarch64-linux-android x86_64-linux-android
+          sh scripts/retry-fetch.sh -- rustup target add aarch64-linux-android x86_64-linux-android
           CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang" \
           AR_aarch64_linux_android="$toolchain/llvm-ar" \
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang" \
@@ -173,7 +575,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           IPHONEOS_DEPLOYMENT_TARGET=15.0 \
             cargo build --lib -p legion-link --features ssh --locked --target aarch64-apple-ios
           IPHONEOS_DEPLOYMENT_TARGET=15.0 \
@@ -214,7 +616,7 @@ jobs:
 
   private-data:
     name: Private data
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows_rust_only }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -233,7 +635,7 @@ jobs:
 
   shellcheck:
     name: ShellCheck
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows_rust_only }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -247,7 +649,7 @@ jobs:
 
   powershell:
     name: PSScriptAnalyzer
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows_rust_only }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -258,7 +660,7 @@ jobs:
       # arrive in a change of their own rather than fail an unrelated one.
       - name: Install PSScriptAnalyzer
         shell: pwsh
-        run: Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+        run: ./scripts/retry-fetch.ps1 -ScriptBlock { Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force -ErrorAction Stop }
       - shell: pwsh
         run: |
           Import-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0
@@ -266,7 +668,7 @@ jobs:
 
   ui-browser:
     name: UI browser
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows_rust_only }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -277,7 +679,7 @@ jobs:
         with:
           node-version: 24
       - name: Install Rust
-        run: rustup toolchain install
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -290,13 +692,13 @@ jobs:
       - name: Build release legion binary
         run: cargo build --release --locked --bin legion
       - name: Install browser test driver
-        run: npm --prefix apps/ui/test ci
+        run: sh scripts/retry-fetch.sh -- npm --prefix apps/ui/test ci
       - name: Run headless browser end-to-end test
         run: node --test apps/ui/test/browser.test.mjs
 
   rust-move-between-places:
     name: Rust move-between-places (ubuntu-latest)
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows_rust_only }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -304,7 +706,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        run: rustup toolchain install
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -319,3 +721,45 @@ jobs:
           set -euo pipefail
           cargo clippy -p legion-net -p legion-cli --all-targets --features move-between-places --locked -- -D warnings
           cargo test -p legion-net -p legion-cli --features move-between-places --locked
+
+  audit:
+    name: Dependency audit
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_rust_only && !inputs.macos_pipe_relay_only && !inputs.macos_fleet_only && !inputs.linux_worker_sandbox_only && !inputs.macos_worker_sandbox_only && !inputs.windows_worker_sandbox_only) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Install Rust
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-audit
+            ~/.cargo/bin/cargo-deny
+          key: audit-tools-${{ runner.os }}-audit-0.22.2-deny-0.20.2
+      - name: Install cargo-audit and cargo-deny
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.cargo/bin/cargo-audit" ]; then
+            sh scripts/retry-fetch.sh -- cargo install --locked cargo-audit --version 0.22.2
+          fi
+          if [ ! -x "$HOME/.cargo/bin/cargo-deny" ]; then
+            sh scripts/retry-fetch.sh -- cargo install --locked cargo-deny --version 0.20.2
+          fi
+      - name: Audit Rust dependencies (cargo-audit)
+        run: |
+          set -euo pipefail
+          cargo audit --deny warnings --file Cargo.lock
+          cargo audit --deny warnings --file apps/legion-app/src-tauri/Cargo.lock
+      - name: Check Rust advisories, licenses, bans, and sources (cargo-deny)
+        run: |
+          set -euo pipefail
+          cargo deny check
+          cargo deny --manifest-path apps/legion-app/src-tauri/Cargo.toml check
+      - name: Audit UI test dependencies (npm audit)
+        run: npm --prefix apps/ui/test audit --audit-level=low

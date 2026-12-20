@@ -33,7 +33,10 @@ use super::authkeys::{
 };
 use super::keys::{fingerprint_key_b64, validate_ed25519_public_key, validate_pairing_id};
 use super::sessions::{SessionTarget, validate_device_label};
-use super::store::{DevicesState, load_state, lock_auth_keys};
+use super::store::{
+    DeviceRecord, DevicesState, format_rfc3339, load_state, lock_auth_keys, parse_rfc3339,
+    save_state,
+};
 
 /// Current schema version of `devices.toml`.
 pub const DEVICES_VERSION: u32 = 1;
@@ -2746,19 +2749,27 @@ pub fn reconcile_devices_and_auth_keys_with_config_lock(
 
     let exe = legion_core::current_exe()?;
     let shell = ForcedCommandShell::host()?;
-    let report = edit_auth_keys_with_retry(&target, &write_path, |mut auth_keys| {
-        let report = reconcile_authorized_keys_in_memory(
-            &mut auth_keys,
-            &devices,
-            &live_policy,
-            paths,
-            &target,
-            caller_account.as_deref(),
-            &exe,
-            shell,
-        )?;
-        Ok((report.changed.then_some(auth_keys), report))
-    })?;
+    let (report, state_to_save) =
+        edit_auth_keys_with_retry(&target, &write_path, |mut auth_keys| {
+            let mut state = load_state(paths).unwrap_or_default();
+            let (repaired_auth, repaired_state) =
+                repair_unconfirmed_state_in_memory(&mut auth_keys, &mut state, &devices, paths);
+            let report = reconcile_authorized_keys_in_memory(
+                &mut auth_keys,
+                &devices,
+                &live_policy,
+                paths,
+                &target,
+                caller_account.as_deref(),
+                &exe,
+                shell,
+            )?;
+            let write_auth = (repaired_auth || report.changed).then_some(auth_keys);
+            Ok((write_auth, (report, repaired_state.then_some(state))))
+        })?;
+    if let Some(state) = state_to_save {
+        let _ = save_state(paths, &state);
+    }
 
     Ok(ReconcileOutcome {
         devices,
@@ -2767,6 +2778,322 @@ pub fn reconcile_devices_and_auth_keys_with_config_lock(
         removed_targets: report.removed_targets,
         warnings: report.warnings,
     })
+}
+
+/// Repairs incomplete enrolments left behind if the machine was killed mid-enrolment using one
+/// rule: **roll forward if step 2 committed, otherwise roll back.**
+///
+/// - **Roll forward** (`devices.devices.contains_key(&rec.pairing_id)`): `devices.toml` holds the
+///   new entry, so finish cleanup by removing `rec.invite_id` from `auth_keys` (for this Legion
+///   home) and `state.invites`, dropping any replaced leftover named by `rec.replaces_pairing_id`
+///   from `state.unconfirmed` and `state.devices`, clearing `rec.replaces_pairing_id`, and ensuring
+///   `state.devices` records the new device. Missing `authorized_keys` lines (and removal of the
+///   replaced key line) are handled by [`reconcile_authorized_keys_in_memory`] right alongside.
+/// - **Tombstoned** (`devices.removed.contains_key(&rec.pairing_id)`): the device was committed and
+///   later removed/replaced, so prune its `state.unconfirmed` and `state.devices` records and
+///   remove any leftover `rec.invite_id` without ever resurrecting the device.
+/// - **Roll back** (neither live nor tombstoned in `devices.toml`): step 2 never committed, so
+///   remove ONLY this new `state.unconfirmed` record (and any orphan `state.devices` entry bearing
+///   its pairing id) and touch nothing else — any earlier unconfirmed leftover remains unconfirmed
+///   and `rec.invite_id` remains usable until it expires.
+///
+/// Returns `(auth_keys_changed, state_changed)`.
+pub fn repair_unconfirmed_state_in_memory(
+    auth_keys: &mut AuthKeysFile,
+    state: &mut DevicesState,
+    devices: &DevicesFile,
+    paths: &Paths,
+) -> (bool, bool) {
+    if state.unconfirmed.is_empty() {
+        return (false, false);
+    }
+
+    let mut committed_invite_ids: HashSet<String> = HashSet::new();
+    let mut rolled_forward_replacements: Vec<String> = Vec::new();
+    let mut rollback_or_removed_pids: Vec<String> = Vec::new();
+    let mut devices_to_sync: Vec<(String, DeviceRecord)> = Vec::new();
+    let mut state_changed = false;
+
+    for (pid, rec) in &mut state.unconfirmed {
+        if devices.devices.contains_key(pid.as_str()) {
+            // Step 2 committed: roll forward.
+            committed_invite_ids.insert(rec.invite_id.clone());
+            if let Some(old_id) = rec.replaces_pairing_id.take() {
+                rolled_forward_replacements.push(old_id);
+                state_changed = true;
+            }
+            let existing_matches = state
+                .devices
+                .get(&rec.name)
+                .and_then(|d| d.pairing_id.as_deref())
+                == Some(pid.as_str());
+            if !existing_matches {
+                let added = parse_rfc3339(&rec.created)
+                    .and_then(|t| Timestamp::from_second(t.as_second()).ok())
+                    .map(format_rfc3339)
+                    .unwrap_or_else(|| rec.created.clone());
+                devices_to_sync.push((
+                    rec.name.clone(),
+                    DeviceRecord {
+                        name: rec.name.clone(),
+                        principal: rec.principal.clone(),
+                        added,
+                        fingerprint: rec.fingerprint.clone(),
+                        pairing_id: Some(pid.clone()),
+                    },
+                ));
+            }
+        } else {
+            if devices.removed.contains_key(pid.as_str()) {
+                // Committed earlier and later removed/replaced: also ensure its invite is gone.
+                committed_invite_ids.insert(rec.invite_id.clone());
+            }
+            // If neither live nor removed, step 2 never committed: roll back only this marker
+            // without touching its invite or any replaced leftover.
+            rollback_or_removed_pids.push(pid.clone());
+        }
+    }
+
+    let auth_changed = if committed_invite_ids.is_empty() {
+        false
+    } else {
+        auth_keys.retain(|line| match &line.kind {
+            LineKind::Invite { id, home, .. } => {
+                !(committed_invite_ids.contains(id) && line_matches_home(home.as_ref(), paths))
+            }
+            LineKind::Device { .. } | LineKind::Foreign => true,
+        })
+    };
+    for invite_id in &committed_invite_ids {
+        if state.invites.remove(invite_id).is_some() {
+            state_changed = true;
+        }
+    }
+
+    let drop_state_device_for_pid = |state: &mut DevicesState, pid: &str| -> bool {
+        let names: Vec<String> = state
+            .devices
+            .iter()
+            .filter(|(_, d)| d.pairing_id.as_deref() == Some(pid))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut removed_any = false;
+        for name in names {
+            if state.devices.remove(&name).is_some() {
+                removed_any = true;
+            }
+        }
+        removed_any
+    };
+
+    for old_id in rolled_forward_replacements {
+        if state.unconfirmed.remove(&old_id).is_some() {
+            state_changed = true;
+        }
+        if drop_state_device_for_pid(state, &old_id) {
+            state_changed = true;
+        }
+    }
+
+    for pid in rollback_or_removed_pids {
+        if state.unconfirmed.remove(&pid).is_some() {
+            state_changed = true;
+        }
+        if drop_state_device_for_pid(state, &pid) {
+            state_changed = true;
+        }
+    }
+
+    for (name, rec) in devices_to_sync {
+        state.devices.insert(name, rec);
+        state_changed = true;
+    }
+
+    (auth_changed, state_changed)
+}
+
+/// Repairs any incomplete enrolment left on disk by an earlier kill while the caller already holds
+/// both [`lock_config`] and [`lock_auth_keys`].
+///
+/// Fast no-op when `state.unconfirmed` is empty. Rolls forward any record committed to
+/// `devices.toml` (restoring its permanent key line, removing the replaced key line and leftover
+/// invite, and dropping the replaced unconfirmed record) and rolls back any record whose step 2
+/// never committed (removing only the new marker while keeping the invite and any earlier leftover
+/// untouched).
+pub(crate) fn repair_incomplete_enrolments_locked(
+    paths: &Paths,
+    target: &AuthKeysTarget,
+    write_path: &Path,
+    caller_account: Option<&str>,
+) -> Result<bool, ErrorBody> {
+    let initial_state = load_state(paths)?;
+    if initial_state.unconfirmed.is_empty() {
+        return Ok(false);
+    }
+    let devices = load_devices_raw(paths)?.unwrap_or_default();
+    let policy_path = paths.config_file(Policy::FILE);
+    let live_policy = match legion_core::config::read_regular_file(&policy_path)? {
+        Some(bytes) => parse::<Policy>(&policy_path, &bytes)?,
+        None => Policy::default(),
+    };
+    let (changed, state_to_save) =
+        edit_auth_keys_with_retry(target, write_path, |mut auth_keys| {
+            let mut state = load_state(paths)?;
+            let had_committed_pending_replacement = state.unconfirmed.iter().any(|(pid, rec)| {
+                devices.devices.contains_key(pid) && rec.replaces_pairing_id.is_some()
+            });
+            let (repaired_auth, repaired_state) =
+                repair_unconfirmed_state_in_memory(&mut auth_keys, &mut state, &devices, paths);
+            let missing_unconfirmed_line = state.unconfirmed.keys().any(|pid| {
+                devices.devices.contains_key(pid)
+                    && !auth_keys.lines.iter().any(|line| {
+                        matches!(
+                            &line.kind,
+                            LineKind::Device {
+                                pairing_id,
+                                home,
+                                account,
+                                ..
+                            } if pairing_id == pid
+                                && line_matches_home(home.as_ref(), paths)
+                                && line_matches_account(
+                                    account.as_deref(),
+                                    caller_account,
+                                    target.windows_admin_acl,
+                                    cfg!(windows),
+                                )
+                        )
+                    })
+            });
+            let reconciled_changed =
+                if repaired_auth || missing_unconfirmed_line || had_committed_pending_replacement {
+                    let exe = legion_core::current_exe()?;
+                    let shell = ForcedCommandShell::host()?;
+                    reconcile_authorized_keys_in_memory(
+                        &mut auth_keys,
+                        &devices,
+                        &live_policy,
+                        paths,
+                        target,
+                        caller_account,
+                        &exe,
+                        shell,
+                    )?
+                    .changed
+                } else {
+                    false
+                };
+            let auth_changed = repaired_auth || reconciled_changed;
+            Ok((
+                auth_changed.then_some(auth_keys),
+                (
+                    auth_changed || repaired_state,
+                    repaired_state.then_some(state),
+                ),
+            ))
+        })?;
+    if let Some(state) = state_to_save {
+        save_state(paths, &state)?;
+    }
+    Ok(changed)
+}
+
+/// Fast startup check that repairs any incomplete enrolment left on disk by an earlier kill
+/// (rolling forward committed entries whose invite/key line/replaced marker need cleanup, or
+/// rolling back uncommitted step-1 markers while leaving invites and earlier leftovers intact).
+///
+/// Takes no locks and touches no files in the common steady state when there are no incomplete
+/// enrolments to repair.
+pub fn repair_incomplete_enrolments_at_start(paths: &Paths, node_name: &str, node_file: &NodeFile) {
+    let Ok(state) = load_state(paths) else {
+        return;
+    };
+    if state.unconfirmed.is_empty() {
+        return;
+    }
+    let has_leftover_invite = state
+        .unconfirmed
+        .values()
+        .any(|rec| state.invites.contains_key(&rec.invite_id));
+    let has_pending_replacement = state
+        .unconfirmed
+        .values()
+        .any(|rec| rec.replaces_pairing_id.is_some());
+    let needs_repair = if has_leftover_invite || has_pending_replacement {
+        true
+    } else if let Ok(Some(devices)) = load_devices_raw(paths) {
+        let has_uncommitted_or_removed = state
+            .unconfirmed
+            .keys()
+            .any(|pid| !devices.devices.contains_key(pid));
+        if has_uncommitted_or_removed {
+            true
+        } else if let Ok(target) = resolve_target(paths, node_file)
+            && let Ok(write_path) = resolve_safe_write_path(&target, paths.home())
+            && let Ok(auth_keys) = read_auth_keys(&write_path)
+        {
+            let auth_pids: HashSet<&str> = auth_keys
+                .lines
+                .iter()
+                .filter_map(|line| match &line.kind {
+                    LineKind::Device {
+                        pairing_id, home, ..
+                    } if line_matches_home(home.as_ref(), paths) => Some(pairing_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let auth_inv_ids: HashSet<&str> = auth_keys
+                .lines
+                .iter()
+                .filter_map(|line| match &line.kind {
+                    LineKind::Invite { id, home, .. }
+                        if line_matches_home(home.as_ref(), paths) =>
+                    {
+                        Some(id.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            state.unconfirmed.values().any(|rec| {
+                auth_inv_ids.contains(rec.invite_id.as_str())
+                    || (devices.devices.contains_key(&rec.pairing_id)
+                        && !auth_pids.contains(rec.pairing_id.as_str()))
+            })
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+    if needs_repair {
+        let _ = reconcile_devices_and_auth_keys_blocking(paths, node_name, node_file, false);
+    }
+}
+
+/// Clears the local `unconfirmed` mark for `pairing_id` in `state/devices.json` once the device
+/// has authenticated and opened a real `legion gate` session with its permanent key on this
+/// machine.
+///
+/// Never modifies `devices.toml`.
+pub fn clear_device_unconfirmed_blocking(
+    paths: &Paths,
+    pairing_id: &str,
+) -> Result<bool, ErrorBody> {
+    let _cfg_guard = lock_config(paths)?;
+    let mut state = load_state(paths)?;
+    if state.unconfirmed.remove(pairing_id).is_some() {
+        save_state(paths, &state)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn note_gate_session_confirmed(paths: &Paths, pairing_id: &str) {
+    if let Ok(state) = load_state(paths)
+        && state.unconfirmed.contains_key(pairing_id)
+    {
+        let _ = clear_device_unconfirmed_blocking(paths, pairing_id);
+    }
 }
 
 /// Verifies a `legion gate --as <principal> --device <name> --pairing <id>` session against
@@ -3017,9 +3344,11 @@ pub fn verify_gate_device(
                 ),
             ));
         }
+        note_gate_session_confirmed(paths, pairing_id);
         return Ok(outcome.removed_targets);
     }
 
+    note_gate_session_confirmed(paths, pairing_id);
     Ok(Vec::new())
 }
 
@@ -3185,20 +3514,28 @@ fn save_and_reconcile_devices_locked(
 
     let exe = legion_core::current_exe().map_err(after_save)?;
     let shell = ForcedCommandShell::host().map_err(after_save)?;
-    let auth_report = edit_auth_keys_with_retry(&target, &write_path, |mut auth_keys| {
-        let report = reconcile_authorized_keys_in_memory(
-            &mut auth_keys,
-            &merged,
-            &reconciled_policy,
-            paths,
-            &target,
-            caller_account.as_deref(),
-            &exe,
-            shell,
-        )?;
-        Ok((report.changed.then_some(auth_keys), report))
-    })
-    .map_err(after_save)?;
+    let (auth_report, state_to_save) =
+        edit_auth_keys_with_retry(&target, &write_path, |mut auth_keys| {
+            let mut state = load_state(paths).unwrap_or_default();
+            let (repaired_auth, repaired_state) =
+                repair_unconfirmed_state_in_memory(&mut auth_keys, &mut state, &merged, paths);
+            let report = reconcile_authorized_keys_in_memory(
+                &mut auth_keys,
+                &merged,
+                &reconciled_policy,
+                paths,
+                &target,
+                caller_account.as_deref(),
+                &exe,
+                shell,
+            )?;
+            let write_auth = (repaired_auth || report.changed).then_some(auth_keys);
+            Ok((write_auth, (report, repaired_state.then_some(state))))
+        })
+        .map_err(after_save)?;
+    if let Some(state) = state_to_save {
+        let _ = save_state(paths, &state);
+    }
     warnings.extend(auth_report.warnings);
 
     let mut removed_set: BTreeSet<SessionTarget> =
@@ -3729,14 +4066,14 @@ mod tests {
 
     fn random_devices_file(rng: &mut Rng) -> DevicesFile {
         let ids: Vec<String> = (1_u8..=6).map(sample_id).collect();
-        let names = ["pixel", "ipad", "laptop", "phone", "watch"];
-        let principals = ["device:pixel", "device:ipad", "owner", "phone"];
+        let names = ["handset", "tablet", "laptop", "phone", "watch"];
+        let principals = ["device:handset", "device:tablet", "owner", "phone"];
         let roles: [Option<&str>; 4] = [Some("observer"), Some("editor"), Some("operator"), None];
-        let nodes = ["tower", "pi", "mac"];
+        let nodes = ["tower", "pi", "studio"];
         // Small timestamp pools so tie-breaks trigger frequently across all remaining fields.
         let paired_times = ["2026-11-24T09:00:00Z", "2026-11-24T09:30:00Z"];
         let times = ["2026-11-24T10:00:00Z", "2026-11-24T10:00:00.5Z"];
-        let creator_principals = ["owner", "device:pixel"];
+        let creator_principals = ["owner", "device:handset"];
         let confirmed_opts: [Option<&str>; 2] = [None, Some("owner")];
 
         let mut file = DevicesFile::default();
@@ -3853,7 +4190,7 @@ mod tests {
             principal: "device:alpha".to_owned(),
             role: Some("observer".to_owned()),
             paired_at: "2026-11-24T09:00:00Z".to_owned(),
-            paired_on: "mac".to_owned(),
+            paired_on: "studio".to_owned(),
             paired_by: Some(PairedBy {
                 principal: "owner".to_owned(),
                 device: None,
@@ -3919,7 +4256,7 @@ mod tests {
             principal: "device:alpha".to_owned(),
             fingerprint: Some("SHA256:alpha".to_owned()),
             paired_at: Some("2026-11-24T09:00:00Z".to_owned()),
-            paired_on: Some("mac".to_owned()),
+            paired_on: Some("studio".to_owned()),
             paired_by: Some(PairedBy {
                 principal: "owner".to_owned(),
                 device: None,
@@ -4032,7 +4369,7 @@ mod tests {
             id.clone(),
             sample_device(
                 1,
-                "pixel",
+                "handset",
                 Some("observer"),
                 "2026-11-24T10:00:00Z",
                 "tower",
@@ -4041,24 +4378,24 @@ mod tests {
         let mut b = DevicesFile::default();
         let mut b_dev = sample_device(
             1,
-            "pixel-renamed",
+            "handset-renamed",
             Some("editor"),
             "2026-11-24T11:00:00Z",
             "pi",
         );
-        b_dev.principal = "device:pixel".to_owned();
+        b_dev.principal = "device:handset".to_owned();
         b.devices.insert(id.clone(), b_dev);
 
         let merged = merge_devices(&a, &b);
         assert!(!merged.devices[&id].conflict);
-        assert_eq!(merged.devices[&id].name, "pixel-renamed");
+        assert_eq!(merged.devices[&id].name, "handset-renamed");
         assert_eq!(merged.devices[&id].role.as_deref(), Some("editor"));
 
         // Even an older tombstone beats a newer live edit.
         let mut c = DevicesFile::default();
         c.removed.insert(
             id.clone(),
-            sample_tombstone("pixel", "2026-11-24T10:05:00Z", "mac"),
+            sample_tombstone("handset", "2026-11-24T10:05:00Z", "studio"),
         );
         let merged_tomb = merge_devices(&b, &c);
         assert!(merged_tomb.devices.is_empty());
@@ -4078,9 +4415,9 @@ mod tests {
 version = 1
 
 [devices.{id}]
-name = \"pixel\"
+name = \"handset\"
 public_key = \"{key1}\"
-principal = \"device:pixel\"
+principal = \"device:handset\"
 role = \"observer\"
 paired_at = \"2026-11-24T09:00:00Z\"
 paired_on = \"tower\"
@@ -4112,7 +4449,7 @@ updated_on = \"pi\"
         // 2. Independent per-field stamps merge `name` and `role` separately.
         let mut side_a = legacy.clone();
         let da = side_a.devices.get_mut(&id).unwrap();
-        da.name = "pixel-renamed".to_owned();
+        da.name = "handset-renamed".to_owned();
         da.name_updated_at = "2026-11-24T12:00:00Z".to_owned();
         da.name_updated_on = "tower".to_owned();
         da.updated_at = "2026-11-24T12:00:00Z".to_owned();
@@ -4134,7 +4471,7 @@ updated_on = \"pi\"
         assert_eq!(ab, ba);
         let merged = &ab.devices[&id];
         assert!(!merged.conflict);
-        assert_eq!(merged.name, "pixel-renamed");
+        assert_eq!(merged.name, "handset-renamed");
         assert_eq!(merged.role.as_deref(), Some("observer"));
 
         // 3. Immutable-field mismatch on ANY of public_key, principal, paired_at, paired_on,
@@ -4205,7 +4542,7 @@ updated_on = \"pi\"
         std::fs::write(
             paths.config_file("policy.toml"),
             format!(
-                "default = \"owner\"\n\n[roles.observer]\nallow = [\"effect:read\"]\n\n[principals.\"device:pixel\"]\nrole = \"observer\"\ndevice = \"{id}\"\n"
+                "default = \"owner\"\n\n[roles.observer]\nallow = [\"effect:read\"]\n\n[principals.\"device:handset\"]\nrole = \"observer\"\ndevice = \"{id}\"\n"
             ),
         )
         .unwrap();
@@ -4227,7 +4564,7 @@ updated_on = \"pi\"
             &std::fs::read(paths.config_file("policy.toml")).unwrap(),
         )
         .unwrap();
-        assert_eq!(pol.role_of("device:pixel").0, NOBODY);
+        assert_eq!(pol.role_of("device:handset").0, NOBODY);
 
         let rec =
             reconcile_devices_and_auth_keys_blocking(&paths, "tower", &node_file, false).unwrap();
@@ -4245,15 +4582,15 @@ updated_on = \"pi\"
         );
         assert_eq!(
             inspect_immutable_conflict_devices(&paths),
-            vec![("pixel".to_owned(), id.clone())]
+            vec![("handset".to_owned(), id.clone())]
         );
         let gate_err = verify_gate_device(
             &paths,
             "tower",
             &node_file,
-            "pixel",
+            "handset",
             &id,
-            "device:pixel",
+            "device:handset",
             None,
         )
         .unwrap_err();
@@ -4267,13 +4604,13 @@ updated_on = \"pi\"
         let newer_ts = "2026-11-24T10:05:00Z";
 
         let mut side_a = DevicesFile::default();
-        let mut da = sample_device(8, "pixel", Some("admin"), ts, "tower");
+        let mut da = sample_device(8, "handset", Some("admin"), ts, "tower");
         da.confirmed_by = Some("owner".to_owned());
         da.confirmed_at = Some(ts.to_owned());
         side_a.devices.insert(id.clone(), da);
 
         let mut side_b = DevicesFile::default();
-        let mut db = sample_device(8, "pixel", Some("observer"), ts, "tower");
+        let mut db = sample_device(8, "handset", Some("observer"), ts, "tower");
         db.confirmed_by = Some("owner".to_owned());
         db.confirmed_at = Some(ts.to_owned());
         side_b.devices.insert(id.clone(), db);
@@ -4331,7 +4668,7 @@ updated_on = \"pi\"
         std::fs::write(
             paths.config_file("policy.toml"),
             format!(
-                "default = \"owner\"\n\n[roles.observer]\nallow = [\"effect:read\"]\n\n[roles.admin]\nallow = [\"*\"]\n\n[principals.\"device:pixel\"]\nrole = \"observer\"\ndevice = \"{id}\"\n"
+                "default = \"owner\"\n\n[roles.observer]\nallow = [\"effect:read\"]\n\n[roles.admin]\nallow = [\"*\"]\n\n[principals.\"device:handset\"]\nrole = \"observer\"\ndevice = \"{id}\"\n"
             ),
         )
         .unwrap();
@@ -4351,7 +4688,7 @@ updated_on = \"pi\"
         )
         .unwrap();
         assert_eq!(
-            pol.role_of("device:pixel").0,
+            pol.role_of("device:handset").0,
             NOBODY,
             "role-conflicted device must be restricted to nobody"
         );
@@ -4374,9 +4711,9 @@ updated_on = \"pi\"
             &paths,
             "tower",
             &node_file,
-            "pixel",
+            "handset",
             &id,
-            "device:pixel",
+            "device:handset",
             None,
         )
         .unwrap_err();
@@ -4412,19 +4749,20 @@ updated_on = \"pi\"
             id.clone(),
             sample_device(
                 1,
-                "pixel",
+                "handset",
                 Some("observer"),
                 "2026-11-24T10:00:00Z",
                 "tower",
             ),
         );
-        overlap
-            .removed
-            .insert(id, sample_tombstone("pixel", "2026-11-24T11:00:00Z", "pi"));
+        overlap.removed.insert(
+            id,
+            sample_tombstone("handset", "2026-11-24T11:00:00Z", "pi"),
+        );
         assert!(overlap.validate().is_err());
 
         let bad_key = format!(
-            "version = 1\n[devices.{}]\nname = \"pixel\"\npublic_key = \"restrict {}\"\nprincipal = \"device:pixel\"\npaired_at = \"2026-11-24T10:00:00Z\"\npaired_on = \"tower\"\nupdated_at = \"2026-11-24T10:00:00Z\"\nupdated_on = \"tower\"\n",
+            "version = 1\n[devices.{}]\nname = \"handset\"\npublic_key = \"restrict {}\"\nprincipal = \"device:handset\"\npaired_at = \"2026-11-24T10:00:00Z\"\npaired_on = \"tower\"\nupdated_at = \"2026-11-24T10:00:00Z\"\nupdated_on = \"tower\"\n",
             sample_id(2),
             sample_key(2)
         );
@@ -4436,7 +4774,7 @@ updated_on = \"pi\"
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path().join("legion"));
         std::fs::create_dir_all(paths.config_dir()).unwrap();
-        let pixel_id = sample_id(1);
+        let handset_id = sample_id(1);
         std::fs::write(
             paths.config_file("policy.toml"),
             format!(
@@ -4449,10 +4787,10 @@ allow = [\"effect:read\"]
 [roles.editor]
 allow = [\"effect:read\", \"effect:write\"]
 
-# Stale leftover owner entry owned by device:pixel's pairing id must be downgraded when syncing an observer device!
-[principals.\"device:pixel\"]
+# Stale leftover owner entry owned by device:handset's pairing id must be downgraded when syncing an observer device!
+[principals.\"device:handset\"]
 role = \"owner\"
-device = \"{pixel_id}\"
+device = \"{handset_id}\"
 
 # Custom non-device principal must never be touched by device reconciliation.
 [principals.phone]
@@ -4463,12 +4801,12 @@ role = \"editor\"
         .unwrap();
 
         let mut devices = DevicesFile::default();
-        // 1. device:pixel recorded as observer -> must downgrade stale owner to observer.
+        // 1. device:handset recorded as observer -> must downgrade stale owner to observer.
         devices.devices.insert(
             sample_id(1),
             sample_device(
                 1,
-                "pixel",
+                "handset",
                 Some("observer"),
                 "2026-11-24T10:00:00Z",
                 "tower",
@@ -4518,7 +4856,7 @@ role = \"editor\"
             &std::fs::read(paths.config_file("policy.toml")).unwrap(),
         )
         .unwrap();
-        assert_eq!(policy.role_of("device:pixel").0, "observer");
+        assert_eq!(policy.role_of("device:handset").0, "observer");
         assert_eq!(policy.role_of("device:missingrole").0, NOBODY);
         assert_eq!(policy.role_of("device:collide").0, NOBODY);
         assert_eq!(policy.role_of("phone").0, "editor");
@@ -4659,21 +4997,21 @@ role = "editor"
         for (label, incoming) in [
             ("live updated_at far future", {
                 let mut f = DevicesFile::default();
-                let mut d = sample_device(1, "pixel", Some("observer"), &far_future, "pi");
+                let mut d = sample_device(1, "handset", Some("observer"), &far_future, "pi");
                 d.paired_at = now.to_string();
                 f.devices.insert(sample_id(1), d);
                 f
             }),
             ("live updated_at Timestamp::MAX", {
                 let mut f = DevicesFile::default();
-                let mut d = sample_device(2, "pixel", Some("observer"), &max_time, "pi");
+                let mut d = sample_device(2, "handset", Some("observer"), &max_time, "pi");
                 d.paired_at = now.to_string();
                 f.devices.insert(sample_id(2), d);
                 f
             }),
             ("live paired_at far future", {
                 let mut f = DevicesFile::default();
-                let mut d = sample_device(3, "pixel", Some("observer"), &now.to_string(), "pi");
+                let mut d = sample_device(3, "handset", Some("observer"), &now.to_string(), "pi");
                 d.paired_at = far_future.clone();
                 f.devices.insert(sample_id(3), d);
                 f
@@ -4681,18 +5019,18 @@ role = "editor"
             ("tombstone removed_at far future", {
                 let mut f = DevicesFile::default();
                 f.removed
-                    .insert(sample_id(4), sample_tombstone("pixel", &far_future, "pi"));
+                    .insert(sample_id(4), sample_tombstone("handset", &far_future, "pi"));
                 f
             }),
             ("tombstone removed_at Timestamp::MAX", {
                 let mut f = DevicesFile::default();
                 f.removed
-                    .insert(sample_id(5), sample_tombstone("pixel", &max_time, "pi"));
+                    .insert(sample_id(5), sample_tombstone("handset", &max_time, "pi"));
                 f
             }),
             ("tombstone paired_at far future", {
                 let mut f = DevicesFile::default();
-                let mut t = sample_tombstone("pixel", &now.to_string(), "pi");
+                let mut t = sample_tombstone("handset", &now.to_string(), "pi");
                 t.paired_at = Some(far_future.clone());
                 f.removed.insert(sample_id(6), t);
                 f
@@ -4716,7 +5054,7 @@ role = "editor"
         // Timestamps within the 10-minute skew allowance are accepted.
         let within_skew = (now + SignedDuration::from_mins(5)).to_string();
         let mut ok_file = DevicesFile::default();
-        let mut d = sample_device(7, "pixel", Some("observer"), &within_skew, "pi");
+        let mut d = sample_device(7, "handset", Some("observer"), &within_skew, "pi");
         d.paired_at = within_skew.clone();
         ok_file.devices.insert(sample_id(7), d);
         validate_incoming_timestamps(&ok_file, now).unwrap();
@@ -4804,9 +5142,9 @@ role = \"observer\"
         let pinned_home = PinnedHome::from_paths(&paths);
         let stale_line = format_device_line(
             &exe,
-            "device:pixel",
+            "device:handset",
             &k1,
-            "pixel",
+            "handset",
             &id_x,
             &pinned_home,
             None,
@@ -4817,7 +5155,13 @@ role = \"observer\"
 
         // Registry says K2 for the exact same pairing id X, name, and principal.
         let mut devices = DevicesFile::default();
-        let mut dev = sample_device(10, "pixel", Some("observer"), "2026-11-24T10:00:00Z", "pi");
+        let mut dev = sample_device(
+            10,
+            "handset",
+            Some("observer"),
+            "2026-11-24T10:00:00Z",
+            "pi",
+        );
         dev.public_key = k2.clone();
         devices.devices.insert(id_x.clone(), dev);
         std::fs::write(paths.config_file("devices.toml"), devices.to_toml_string()).unwrap();
@@ -4828,9 +5172,9 @@ role = \"observer\"
             &paths,
             "tower",
             &node_file,
-            "pixel",
+            "handset",
             &id_x,
-            "device:pixel",
+            "device:handset",
             None,
         )
         .unwrap_err();
@@ -4848,9 +5192,9 @@ role = \"observer\"
             &paths,
             "tower",
             &node_file,
-            "pixel",
+            "handset",
             &id_x,
-            "device:pixel",
+            "device:handset",
             None,
         )
         .unwrap();

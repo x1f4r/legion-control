@@ -6,14 +6,24 @@ on:
       - 'apps/**'
       - 'crates/**'
       - '.github/workflows/legion-app.yml'
+      - 'scripts/build-desktop-preview.mjs'
+      - 'scripts/build-linux-app-bundles.sh'
+      - 'scripts/ios-sim-check.sh'
       - 'scripts/ios-sim-resume.sh'
+      - 'scripts/legion-app-distro-test.sh'
+      - 'scripts/retry-gradle.sh'
       - 'rust-toolchain.toml'
   pull_request:
     paths:
       - 'apps/**'
       - 'crates/**'
       - '.github/workflows/legion-app.yml'
+      - 'scripts/build-desktop-preview.mjs'
+      - 'scripts/build-linux-app-bundles.sh'
+      - 'scripts/ios-sim-check.sh'
       - 'scripts/ios-sim-resume.sh'
+      - 'scripts/legion-app-distro-test.sh'
+      - 'scripts/retry-gradle.sh'
       - 'rust-toolchain.toml'
   workflow_dispatch:
     inputs:
@@ -56,12 +66,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        run: rustup toolchain install
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
       - name: Install Linux WebKitGTK and GTK build dependencies
         run: |
           set -euo pipefail
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends \
+          sh scripts/retry-fetch.sh -- sudo apt-get update -q
+          sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
@@ -74,7 +84,7 @@ jobs:
             # Keep the system sshd service stopped; tests spawn throwaway loopback instances.
             printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
             sudo chmod 755 /usr/sbin/policy-rc.d
-            sudo apt-get install -y -q --no-install-recommends openssh-server
+            sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
             sudo rm -f /usr/sbin/policy-rc.d
           fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -115,12 +125,32 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
-          cache-dependency-path: |
-            apps/legion-app/src-tauri/gen/android/*.gradle*
-            apps/legion-app/src-tauri/gen/android/app/*.gradle*
-            apps/legion-app/src-tauri/gen/android/buildSrc/**/*.gradle*
-            apps/legion-app/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties
+      # Restore slim Gradle wrapper and dependency caches with prefix restore-keys instead of
+      # setup-java's exact-key-only full ~/.gradle/caches archive. Both are saved right after the
+      # Gradle steps (with the daemon stopped) so an emulator flake never discards them.
+      - id: gradle-wrapper-cache
+        name: Restore Gradle wrapper cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            !~/.gradle/wrapper/dists/**/*.lck
+            !~/.gradle/wrapper/dists/**/*.part
+          key: legion-app-gradle-wrapper-v1-${{ runner.os }}-${{ hashFiles('apps/legion-app/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: legion-app-gradle-wrapper-v1-${{ runner.os }}-
+      - id: gradle-deps-cache
+        name: Restore Gradle dependency cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/caches/jars-*
+            ~/.gradle/caches/*/generated-gradle-jars
+            !~/.gradle/caches/**/*.lock
+            !~/.gradle/caches/**/gc.properties
+          key: legion-app-gradle-deps-v1-${{ runner.os }}-${{ hashFiles('apps/legion-app/src-tauri/gen/android/build.gradle.kts', 'apps/legion-app/src-tauri/gen/android/settings.gradle', 'apps/legion-app/src-tauri/gen/android/app/build.gradle.kts', 'apps/legion-app/src-tauri/gen/android/buildSrc/build.gradle.kts', 'apps/legion-app/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: legion-app-gradle-deps-v1-${{ runner.os }}-
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: platform-tools
@@ -128,7 +158,7 @@ jobs:
         run: |
           set -euo pipefail
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager \
+          sh scripts/retry-fetch.sh -- sdkmanager \
             "platform-tools" \
             "platforms;android-37.0" \
             "build-tools;37.0.0" \
@@ -137,8 +167,8 @@ jobs:
           echo "NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
       - name: Install Rust and Android targets
         run: |
-          rustup toolchain install
-          rustup target add \
+          sh scripts/retry-fetch.sh -- rustup toolchain install
+          sh scripts/retry-fetch.sh -- rustup target add \
             aarch64-linux-android \
             x86_64-linux-android \
             armv7-linux-androideabi \
@@ -161,7 +191,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$(cargo tauri --version 2>/dev/null || true)" != "tauri-cli 2.12.6" ]; then
-            cargo install tauri-cli --version =2.12.6 --locked
+            sh scripts/retry-fetch.sh -- cargo install tauri-cli --version =2.12.6 --locked
           fi
       - id: build
         name: Build Android debug APK (arm64 + x86_64)
@@ -170,7 +200,9 @@ jobs:
           set -euo pipefail
           rm -rf src-tauri/gen/android/app/build/outputs/apk
           export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
-          cargo tauri android build --debug --apk --target aarch64 --target x86_64 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+          bash "$GITHUB_WORKSPACE/scripts/retry-gradle.sh" \
+            --log "$RUNNER_TEMP/android-build.log" \
+            -- cargo tauri android build --debug --apk --target aarch64 --target x86_64
           APK_REL="apps/legion-app/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk"
           test -f "../../$APK_REL"
           node ../../scripts/make-update-set.mjs check-artifact \
@@ -180,9 +212,57 @@ jobs:
             --forbid-preview-key \
             --build-log "$RUNNER_TEMP/android-build.log"
           echo "apk_path=$APK_REL" >> "$GITHUB_OUTPUT"
-      - name: Run Android Kotlin unit tests
+      - id: android-kotlin-tests
+        name: Run Android Kotlin unit tests
         working-directory: apps/legion-app/src-tauri/gen/android
-        run: ./gradlew :app:testUniversalDebugUnitTest
+        run: bash "$GITHUB_WORKSPACE/scripts/retry-gradle.sh" -- ./gradlew :app:testUniversalDebugUnitTest
+      - id: gradle-cache-prep
+        name: Stop Gradle daemon and prune lock files before caching
+        if: always()
+        working-directory: apps/legion-app/src-tauri/gen/android
+        run: |
+          set -euo pipefail
+          has_wrapper=false
+          if [ -d "$HOME/.gradle/wrapper/dists" ]; then
+            wrapper_ok="$(find "$HOME/.gradle/wrapper/dists" -name '*.ok' -print -quit 2>/dev/null || true)"
+            if [ -n "$wrapper_ok" ]; then
+              has_wrapper=true
+              ./gradlew --stop || true
+            fi
+          fi
+          if [ -d "$HOME/.gradle" ]; then
+            find "$HOME/.gradle" \( -name '*.lock' -o -name '*.lck' -o -name '*.part' -o -name 'gc.properties' \) -delete 2>/dev/null || true
+          fi
+          has_deps=false
+          if [ -d "$HOME/.gradle/caches/modules-2/files-2.1" ]; then
+            deps_any="$(find "$HOME/.gradle/caches/modules-2/files-2.1" -mindepth 1 -print -quit 2>/dev/null || true)"
+            if [ -n "$deps_any" ]; then
+              has_deps=true
+            fi
+          fi
+          echo "has_wrapper=$has_wrapper" >> "$GITHUB_OUTPUT"
+          echo "has_deps=$has_deps" >> "$GITHUB_OUTPUT"
+      - name: Save Gradle wrapper cache
+        if: always() && steps.gradle-wrapper-cache.outputs.cache-hit != 'true' && steps.gradle-cache-prep.outputs.has_wrapper == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            !~/.gradle/wrapper/dists/**/*.lck
+            !~/.gradle/wrapper/dists/**/*.part
+          key: ${{ steps.gradle-wrapper-cache.outputs.cache-primary-key }}
+      - name: Save Gradle dependency cache
+        if: always() && steps.android-kotlin-tests.outcome == 'success' && steps.gradle-deps-cache.outputs.cache-hit != 'true' && steps.gradle-cache-prep.outputs.has_deps == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/caches/jars-*
+            ~/.gradle/caches/*/generated-gradle-jars
+            !~/.gradle/caches/**/*.lock
+            !~/.gradle/caches/**/gc.properties
+          key: ${{ steps.gradle-deps-cache.outputs.cache-primary-key }}
       - name: Build local legion node binary for emulator content-media check
         run: |
           CARGO_TARGET_DIR="$RUNNER_TEMP/android-node-target" cargo build --locked --bin legion
@@ -296,11 +376,13 @@ jobs:
             --os linux \
             --sequence "$LEGION_PREVIEW_SEQUENCE"
       - name: Install Rust
-        run: rustup toolchain install
+        run: |
+          sh scripts/retry-fetch.sh -- rustup toolchain install
+          sh scripts/retry-fetch.sh -- rustup target add x86_64-unknown-linux-musl
       - name: Install Linux Tauri bundle and headless display dependencies
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends \
+          sh scripts/retry-fetch.sh -- sudo apt-get update -q
+          sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
@@ -311,13 +393,16 @@ jobs:
             file \
             curl \
             build-essential \
+            musl-tools \
             xvfb \
             dbus-x11 \
             gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cargo/bin/cargo-tauri
+          path: |
+            ~/.cargo/bin/cargo-tauri
+            ~/.cache/legion-app-u22/tauri-cli
           key: legion-app-tauri-cli-${{ runner.os }}-2.12.6-${{ hashFiles('rust-toolchain.toml') }}
           restore-keys: legion-app-tauri-cli-${{ runner.os }}-2.12.6-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -333,27 +418,31 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$(cargo tauri --version 2>/dev/null || true)" != "tauri-cli 2.12.6" ]; then
-            cargo install tauri-cli --version =2.12.6 --locked
+            sh scripts/retry-fetch.sh -- cargo install tauri-cli --version =2.12.6 --locked
           fi
       - id: build
-        name: Build deb and AppImage bundles
+        name: Build deb and AppImage bundles (ubuntu:22.04 glibc baseline)
         working-directory: apps/legion-app
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         # The cached target directory can hold bundles from an earlier run under another name.
+        # Building inside ubuntu:22.04 pins the glibc floor to 2.35 so the shipped .deb and
+        # AppImage run on Debian 12 and Ubuntu 22.04 as well as newer releases.
         run: |
           set -euo pipefail
           rm -rf src-tauri/target/release/bundle
           export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
-          BASE_VER="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' src-tauri/Cargo.toml)"
-          CFG="$(node ../../scripts/make-update-set.mjs tauri-config --os linux --version "$BASE_VER" --sequence "$LEGION_BUILD_SEQUENCE")"
-          cargo tauri build --bundles deb,appimage --config "$CFG" 2>&1 | tee "$RUNNER_TEMP/linux-build.log"
+          export LEGION_BUILD_REV="${{ github.sha }}"
+          bash ../../scripts/build-linux-app-bundles.sh \
+            --sequence "$LEGION_BUILD_SEQUENCE" \
+            --build-log "$RUNNER_TEMP/linux-build.log"
           mapfile -t DEBS < <(find src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' | sort)
           mapfile -t IMAGES < <(find src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' | sort)
           test "${#DEBS[@]}" -eq 1
           test "${#IMAGES[@]}" -eq 1
           DEB_FILE="${DEBS[0]}"
           IMG_FILE="${IMAGES[0]}"
+          node ../../scripts/check-binary-paths.mjs src-tauri/target/release/legion-app
           node ../../scripts/make-update-set.mjs check-artifact \
             --file src-tauri/target/release/legion-app \
             --kind binary \
@@ -374,6 +463,14 @@ jobs:
             --build-log "$RUNNER_TEMP/linux-build.log"
           echo "deb_path=apps/legion-app/${DEB_FILE#./}" >> "$GITHUB_OUTPUT"
           echo "appimage_path=apps/legion-app/${IMG_FILE#./}" >> "$GITHUB_OUTPUT"
+      - name: Verify deb and AppImage across Debian and Ubuntu containers
+        run: |
+          set -euo pipefail
+          DEB="${{ steps.build.outputs.deb_path }}"
+          IMG="${{ steps.build.outputs.appimage_path }}"
+          for distro in debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04; do
+            bash scripts/legion-app-distro-test.sh "$distro" "$DEB" "$IMG"
+          done
       - name: Verify deb package metadata does not collide with node package
         run: |
           set -euo pipefail
@@ -387,6 +484,7 @@ jobs:
           rm -rf "$UNPACKED"
           dpkg-deb -x "$DEB" "$UNPACKED"
           grep -qx 'Name=Legion' "$UNPACKED/usr/share/applications/legion-app.desktop"
+          grep -qx 'Categories=Utility;' "$UNPACKED/usr/share/applications/legion-app.desktop"
       - name: Launch Linux release and debug apps under Xvfb, verify ready marker and content media decoding
         run: |
           set -euo pipefail
@@ -409,6 +507,7 @@ jobs:
             --no-defaults \
             --forbid LEGION_APP_READY_FILE \
             --forbid LEGION_APP_MEDIA_CHECK_FILE \
+            --forbid LEGION_APP_OPEN_CHECK \
             --forbid LEGION_APP_TEST_QUIT_CONFIRM \
             --forbid LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS \
             --forbid LEGION_CONTENT_LOG \
@@ -500,6 +599,98 @@ jobs:
           APP_PID=""
           cat "$RUNNER_TEMP/legion-linux.log" || true
           [ "$FOUND" -eq 1 ] && [ "$MEDIA_OK" -eq 1 ]
+      - name: Open a file on this computer in place from the Linux debug app under Xvfb
+        run: |
+          set -euo pipefail
+          MEDIA_WORK="$RUNNER_TEMP/linux-media"
+          OPEN_WORK="$RUNNER_TEMP/linux-open"
+          rm -rf "$OPEN_WORK"
+          mkdir -p "$OPEN_WORK/fake" "$OPEN_WORK/files" "$OPEN_WORK/appdir/usr/bin" \
+            "$OPEN_WORK/appdir/usr/lib" "$OPEN_WORK/appdir/usr/share"
+          TARGET="$OPEN_WORK/files/Notes, draft 1.txt"
+          printf 'hello\n' > "$TARGET"
+          # The fake launcher records what it was asked to open and the environment it got, then
+          # exits with the code in exit-code. The fake xdg-mime knows the type but no app for it.
+          cat > "$OPEN_WORK/fake/xdg-open" <<EOF
+          #!/bin/sh
+          printf '%s\n' "\$@" > '$OPEN_WORK/argv'
+          env > '$OPEN_WORK/env'
+          exit "\$(cat '$OPEN_WORK/exit-code')"
+          EOF
+          cat > "$OPEN_WORK/fake/xdg-mime" <<'EOF'
+          #!/bin/sh
+          case "$1 $2" in
+            "query filetype") echo text/plain ;;
+            "query default") ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 755 "$OPEN_WORK/fake/xdg-open" "$OPEN_WORK/fake/xdg-mime"
+
+          APP_PID=""
+          stop_app() {
+            if [ -n "$APP_PID" ]; then
+              kill -TERM -- "-$APP_PID" 2>/dev/null || kill "$APP_PID" 2>/dev/null || true
+              sleep 1
+              kill -KILL -- "-$APP_PID" 2>/dev/null || kill -9 "$APP_PID" 2>/dev/null || true
+              wait "$APP_PID" 2>/dev/null || true
+              APP_PID=""
+            fi
+          }
+          trap stop_app EXIT
+          # Runs the debug app with the variables an AppImage sets, so the launcher's environment
+          # shows whether they leak.
+          run_open_check() {
+            rm -f "$OPEN_WORK/result.json" "$OPEN_WORK/argv" "$OPEN_WORK/env"
+            APPDIR="$OPEN_WORK/appdir" \
+            LD_LIBRARY_PATH="$OPEN_WORK/appdir/usr/lib" \
+            XDG_DATA_DIRS="$OPEN_WORK/appdir/usr/share:/usr/local/share:/usr/share" \
+            PATH="$OPEN_WORK/appdir/usr/bin:$OPEN_WORK/fake:$MEDIA_WORK/bin:$PATH" \
+            LEGION_HOME="$MEDIA_WORK/node" \
+            LEGION_APP_OPEN_CHECK="$TARGET" \
+            LEGION_APP_OPEN_CHECK_FILE="$OPEN_WORK/result.json" \
+            WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+            WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+            setsid dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
+              apps/legion-app/src-tauri/target/debug/legion-app \
+              >"$OPEN_WORK/app.log" 2>&1 &
+            APP_PID=$!
+            for i in $(seq 1 60); do
+              if [ -f "$OPEN_WORK/result.json" ]; then
+                echo "Open check finished after ${i}s"
+                break
+              fi
+              sleep 1
+            done
+            stop_app
+            cat "$OPEN_WORK/app.log" || true
+            cat "$OPEN_WORK/result.json"
+          }
+
+          # 1) The launcher succeeds: the file opens where it is, with no copy, and the launcher
+          # gets the original path and none of the AppImage variables.
+          echo 0 > "$OPEN_WORK/exit-code"
+          run_open_check
+          node -e '
+          const fs = require("node:fs");
+          const [work, target] = process.argv.slice(1);
+          const r = JSON.parse(fs.readFileSync(`${work}/result.json`, "utf8"));
+          if (!r.ok || r.result?.inPlace !== true || r.cacheFiles !== 0) throw new Error(`not opened in place: ${JSON.stringify(r)}`);
+          const argv = fs.readFileSync(`${work}/argv`, "utf8");
+          if (argv !== `${target}\n`) throw new Error(`launcher got ${JSON.stringify(argv)}`);
+          const env = fs.readFileSync(`${work}/env`, "utf8").split("\n");
+          const leaked = env.filter((line) => line.includes(`${work}/appdir`) || /^(APPDIR|APPIMAGE|LD_LIBRARY_PATH|LD_PRELOAD|LEGION_APP_OPEN_CHECK\w*)=/.test(line));
+          if (leaked.length) throw new Error(`launcher inherited ${JSON.stringify(leaked)}`);
+          ' "$OPEN_WORK" "$TARGET"
+
+          # 2) The launcher fails and no app handles the type: the error says so.
+          echo 4 > "$OPEN_WORK/exit-code"
+          run_open_check
+          node -e '
+          const fs = require("node:fs");
+          const r = JSON.parse(fs.readFileSync(`${process.argv[1]}/result.json`, "utf8"));
+          if (r.ok || r.error?.details?.reason !== "no_handler" || r.cacheFiles !== 0) throw new Error(`expected no_handler: ${JSON.stringify(r)}`);
+          ' "$OPEN_WORK"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: legion-linux-bundles
@@ -903,15 +1094,15 @@ jobs:
     name: iOS and iPadOS
     if: github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'ios'
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust and iOS targets
         run: |
-          rustup toolchain install
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          sh scripts/retry-fetch.sh -- rustup toolchain install
+          sh scripts/retry-fetch.sh -- rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-tauri
@@ -930,7 +1121,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$(cargo tauri --version 2>/dev/null || true)" != "tauri-cli 2.12.6" ]; then
-            cargo install tauri-cli --version =2.12.6 --locked
+            sh scripts/retry-fetch.sh -- cargo install tauri-cli --version =2.12.6 --locked
           fi
       - name: Build iOS debug simulator app
         working-directory: apps/legion-app
@@ -995,211 +1186,22 @@ jobs:
           echo "Selected iPhone: $IPHONE_NAME ($IPHONE_UDID)"
           echo "Selected iPad: $IPAD_NAME ($IPAD_UDID)"
 
-          # A simulator on a loaded runner can take well over half a minute to hand back a picture.
-          # Each attempt is bounded, and three failed attempts fail the job with a clear message.
-          shoot() {
-            local udid="$1" out="$2" attempt
-            for attempt in 1 2 3; do
-              if perl -e 'alarm 90; exec @ARGV' xcrun simctl io "$udid" screenshot "$out" && [ -s "$out" ]; then
-                return 0
-              fi
-              echo "screenshot attempt $attempt for $out did not finish in time; trying again" >&2
-              rm -f "$out"
-              sleep 5
-            done
-            echo "could not take $out after three attempts" >&2
-            return 1
-          }
-
-          run_simulator_once() {
-            local kind="$1"
-            local udid="$2"
-            local dev_name="$3"
-            local attempt="$4"
-
-            echo "=== Running on $kind ($dev_name / $udid) [attempt $attempt/2] ==="
-            xcrun simctl boot "$udid" || true
-            if ! perl -e 'alarm 480; exec @ARGV' xcrun simctl bootstatus "$udid" -b; then
-              echo "Simulator $kind ($udid) failed to boot on attempt $attempt" >&2
-              xcrun simctl shutdown "$udid" || true
-              return 2
-            fi
-            xcrun simctl install "$udid" "$SIM_APP" || return 1
-
-            local data_dir ready_file media_work media_spec media_out stdout_log stderr_log
-            data_dir="$(xcrun simctl get_app_container "$udid" com.x1f4r.legion data)" || return 1
-            mkdir -p "$data_dir/tmp" || return 1
-            ready_file="$data_dir/tmp/legion-ready.txt"
-            media_work="$RUNNER_TEMP/ios-media-${kind}"
-            media_spec="$data_dir/tmp/media-check.json"
-            media_out="$data_dir/tmp/media-result.json"
-            stdout_log="$RUNNER_TEMP/legion-${kind}-stdout.log"
-            stderr_log="$RUNNER_TEMP/legion-${kind}-stderr.log"
-            rm -rf "$media_work" "$ready_file" "$media_spec" "$media_out" "$stdout_log" "$stderr_log"
-
-            node scripts/ci-media-fixture.mjs ssh \
-              --work "$media_work" \
-              --legion "$LEGION_BIN" \
-              --host 127.0.0.1 \
-              --verify-resume \
-              --out "$media_out" >/dev/null || return 1
-            cp "$media_work/media-check.json" "$media_spec" || return 1
-
-            xcrun simctl ui "$udid" appearance dark || true
-            local launch_out app_pid
-            launch_out="$(SIMCTL_CHILD_LEGION_APP_READY_FILE="$ready_file" \
-              SIMCTL_CHILD_LEGION_APP_MEDIA_CHECK_FILE="$media_spec" \
-              SIMCTL_CHILD_LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS=1 \
-              xcrun simctl launch --stdout="$stdout_log" --stderr="$stderr_log" "$udid" com.x1f4r.legion)" || {
-              echo "Failed to launch Legion on $kind simulator (attempt $attempt)" >&2
-              if [ -f "$media_work/sshd.pid" ]; then kill "$(cat "$media_work/sshd.pid")" 2>/dev/null || true; fi
-              xcrun simctl shutdown "$udid" || true
-              return 2
-            }
-            echo "$launch_out"
-            app_pid="$(printf '%s\n' "$launch_out" | awk '{print $2}')"
-
-            local found=0
-            local media_ok=0
-            local media_failed=0
-            local resume_ok=0
-            local app_exited=0
-            for i in $(seq 1 90); do
-              if [ "$found" -eq 0 ]; then
-                if [ -f "$ready_file" ] && grep -q "legion-app: interface ready" "$ready_file"; then
-                  echo "$kind interface ready (file) after ${i}s: $(cat "$ready_file")"
-                  found=1
-                elif [ -f "$stdout_log" ] && grep -q "legion-app: interface ready" "$stdout_log"; then
-                  echo "$kind interface ready (stdout) after ${i}s"
-                  found=1
-                fi
-              fi
-              if [ "$media_ok" -eq 0 ] && [ -f "$media_out" ]; then
-                cat "$media_out"
-                if node -e 'const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.exit(r.ok && r.image_width > 0 && r.video_width > 0 && r.ipc_isolation_ok === true ? 0 : 1);' "$media_out"; then
-                  media_ok=1
-                else
-                  media_failed=1
-                  break
-                fi
-              fi
-              if [ "$found" -eq 1 ] && [ "$media_ok" -eq 1 ]; then
-                break
-              fi
-              if [ -n "$app_pid" ] && ! kill -0 "$app_pid" 2>/dev/null; then
-                echo "$kind app process $app_pid exited after ${i}s"
-                app_exited=1
-                break
-              fi
-              sleep 1
-            done
-
-            if [ "$found" -eq 1 ] && [ "$media_ok" -eq 1 ]; then
-              if bash scripts/ios-sim-resume.sh \
-                --kind "$kind" \
-                --udid "$udid" \
-                --media-out "$media_out" \
-                --app-pid "$app_pid" \
-                --cycles 3 \
-                --wait-secs 30 \
-                --frontmost-timeout 20; then
-                resume_ok=1
-              else
-                media_failed=1
-              fi
-            fi
-
-            if [ -f "$media_work/sshd.pid" ]; then
-              kill "$(cat "$media_work/sshd.pid")" 2>/dev/null || true
-            fi
-            echo "--- $kind stdout ---"
-            cat "$stdout_log" || true
-            echo "--- $kind stderr ---"
-            cat "$stderr_log" || true
-            if [ "$found" -ne 1 ] || [ "$media_ok" -ne 1 ] || [ "$resume_ok" -ne 1 ]; then
-              local missing_stage="unknown"
-              if [ "$app_exited" -eq 1 ]; then
-                missing_stage="app process exited before initial check completed"
-              elif [ "$found" -ne 1 ]; then
-                missing_stage="interface ready"
-              elif [ "$media_ok" -ne 1 ]; then
-                missing_stage="initial media check"
-              else
-                missing_stage="post-resume check"
-              fi
-              echo "Failed $kind at stage: $missing_stage (ready=$found, media_check=$media_ok, resume=$resume_ok)"
-              if [ -f "$media_out" ]; then
-                echo "--- $kind media-result.json ---"
-                cat "$media_out" || true
-              fi
-              cat "$media_work/sshd.log" || true
-              ls -la "$data_dir/Library/Application Support" || true
-              xcrun simctl io "$udid" screenshot "ci-shots/ios/${kind}-timeout.png" || true
-              echo "--- DiagnosticReports ---"
-              ls -lt "$HOME/Library/Logs/DiagnosticReports" 2>/dev/null | head -n 20 || true
-              local latest_crash
-              latest_crash="$(ls -t "$HOME/Library/Logs/DiagnosticReports"/Legion* 2>/dev/null | head -n 1 || true)"
-              if [ -n "$latest_crash" ]; then
-                echo "=== Crash report: $latest_crash ==="
-                head -n 160 "$latest_crash" || true
-              fi
-              echo "--- CoreSimulator logs ---"
-              xcrun simctl spawn "$udid" log show --last 3m --style compact --predicate 'eventMessage CONTAINS "Legion" OR eventMessage CONTAINS "com.x1f4r.legion"' | tail -n 100 || true
-              xcrun simctl terminate "$udid" com.x1f4r.legion || true
-              xcrun simctl shutdown "$udid" || true
-              if [ "$found" -eq 0 ] && [ "$media_failed" -eq 0 ]; then
-                return 2
-              fi
-              return 1
-            fi
-
-            # Confirm the app data directory is excluded from iCloud/iTunes backups.
-            local app_data_dir="$data_dir/Library/Application Support/com.x1f4r.legion"
-            test -d "$app_data_dir" || return 1
-            swift - "$app_data_dir" << 'SWIFT' || return 1
-          import Foundation
-          let path = CommandLine.arguments[1]
-          let url = URL(fileURLWithPath: path)
-          let values = try url.resourceValues(forKeys: [.isExcludedFromBackupKey])
-          guard values.isExcludedFromBackup == true else {
-              fputs("Expected isExcludedFromBackup == true for \(path), got \(String(describing: values.isExcludedFromBackup))\n", stderr)
-              exit(1)
-          }
-          print("Verified isExcludedFromBackup == true for \(path)")
-          SWIFT
-
-            sleep 2
-            shoot "$udid" "ci-shots/ios/${kind}-dark.png" || return 1
-
-            xcrun simctl ui "$udid" appearance light || true
-            sleep 2
-            shoot "$udid" "ci-shots/ios/${kind}-light.png" || return 1
-
-            xcrun simctl terminate "$udid" com.x1f4r.legion || true
-            xcrun simctl shutdown "$udid" || true
-            return 0
-          }
-
-          run_simulator() {
-            local kind="$1"
-            local udid="$2"
-            local dev_name="$3"
-            local rc=0
-            run_simulator_once "$kind" "$udid" "$dev_name" 1 || rc=$?
-            if [ "$rc" -eq 0 ]; then
-              return 0
-            fi
-            if [ "$rc" -eq 2 ]; then
-              echo "Retrying $kind simulator once after cold-boot/launch stall..." >&2
-              sleep 3
-              run_simulator_once "$kind" "$udid" "$dev_name" 2
-              return $?
-            fi
-            return "$rc"
-          }
-
-          run_simulator iphone "$IPHONE_UDID" "$IPHONE_NAME"
-          run_simulator ipad "$IPAD_UDID" "$IPAD_NAME"
+          bash scripts/ios-sim-check.sh \
+            --kind iphone \
+            --udid "$IPHONE_UDID" \
+            --dev-name "$IPHONE_NAME" \
+            --sim-app "$SIM_APP" \
+            --legion-bin "$LEGION_BIN" \
+            --runner-temp "$RUNNER_TEMP" \
+            --shots-dir ci-shots/ios
+          bash scripts/ios-sim-check.sh \
+            --kind ipad \
+            --udid "$IPAD_UDID" \
+            --dev-name "$IPAD_NAME" \
+            --sim-app "$SIM_APP" \
+            --legion-bin "$LEGION_BIN" \
+            --runner-temp "$RUNNER_TEMP" \
+            --shots-dir ci-shots/ios
           ls -lh ci-shots/ios/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1272,7 +1274,7 @@ jobs:
             --os macos \
             --sequence "$LEGION_PREVIEW_SEQUENCE"
       - name: Install Rust
-        run: rustup toolchain install
+        run: sh scripts/retry-fetch.sh -- rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-tauri
@@ -1291,7 +1293,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$(cargo tauri --version 2>/dev/null || true)" != "tauri-cli 2.12.6" ]; then
-            cargo install tauri-cli --version =2.12.6 --locked
+            sh scripts/retry-fetch.sh -- cargo install tauri-cli --version =2.12.6 --locked
           fi
       - name: Run unit tests on macOS (including Apple backup exclusion)
         run: cargo test --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
@@ -1348,6 +1350,7 @@ jobs:
             --no-defaults \
             --forbid LEGION_APP_READY_FILE \
             --forbid LEGION_APP_MEDIA_CHECK_FILE \
+            --forbid LEGION_APP_OPEN_CHECK \
             --forbid LEGION_APP_TEST_QUIT_CONFIRM \
             --forbid LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS \
             --forbid LEGION_CONTENT_LOG \
@@ -1796,7 +1799,8 @@ jobs:
             --sequence "$env:LEGION_PREVIEW_SEQUENCE"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install Rust
-        run: rustup toolchain install
+        shell: pwsh
+        run: ./scripts/retry-fetch.ps1 -- rustup toolchain install
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-tauri.exe
@@ -1817,7 +1821,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ver = (& cargo tauri --version 2>$null)
           if ($ver -ne 'tauri-cli 2.12.6') {
-            cargo install tauri-cli --version =2.12.6 --locked
+            ./scripts/retry-fetch.ps1 -- cargo install tauri-cli --version =2.12.6 --locked
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Run unit tests on Windows (including rollback file-lock protection)
@@ -1904,6 +1908,7 @@ jobs:
           node scripts/check-binary-paths.mjs $exe.FullName --no-defaults `
             --forbid LEGION_APP_READY_FILE `
             --forbid LEGION_APP_MEDIA_CHECK_FILE `
+            --forbid LEGION_APP_OPEN_CHECK `
             --forbid LEGION_APP_TEST_QUIT_CONFIRM `
             --forbid LEGION_APP_ALLOW_LOOPBACK_ENDPOINTS `
             --forbid LEGION_CONTENT_LOG `

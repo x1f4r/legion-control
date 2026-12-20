@@ -2,7 +2,9 @@
 // download/upload queue rows with progress, pause/resume/cancel, and tap-to-open finished downloads.
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { Icon } from '../icons.js';
 import { Notice, ProgressBar, SwipeRow } from './common.js';
+import { FileName, FileNameList } from './file-name.js';
 import { SplitView } from './split-view.js';
 import {
   formatActivityDuration,
@@ -19,11 +21,64 @@ import {
   transferProgressPct,
 } from '../lib/activity.js';
 import { callWithTimeout, DETAIL_TIMEOUT_MS } from '../lib/fleet.js';
+import { revealLabel } from '../lib/files.js';
 import { formatBytes } from '../lib/format.js';
+import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { routeHref } from '../lib/route.js';
 
 function targetFor(machineName, nodeName) {
   return machineName || nodeName || undefined;
+}
+
+/**
+ * Reloads a job list every second while it shows a running transfer, so progress and the final
+ * state stay current. Stops while the app is suspended (hidden or in the background) and loads
+ * once on resume. `key` restarts the timer when the list's scope changes.
+ */
+export function useLiveTransferPolling(jobs, link, reload, key = '') {
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
+  const hasRunningTransferJob = useMemo(
+    () => Boolean(jobs?.some((j) => j.kind === 'transfer' && (j.state === 'running' || j.state === 'starting'))),
+    [jobs],
+  );
+
+  useEffect(() => {
+    if (!hasRunningTransferJob) return undefined;
+    let timer = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (timer === null && !link.isAppSuspended?.()) {
+        timer = window.setInterval(() => {
+          if (link.isAppSuspended?.()) {
+            stopTimer();
+            return;
+          }
+          reloadRef.current();
+        }, 1000);
+      }
+    };
+    startTimer();
+    const unsubSuspend =
+      typeof link?.onAppSuspend === 'function' ? link.onAppSuspend(() => stopTimer()) : () => {};
+    const unsubResume =
+      typeof link?.onAppResume === 'function'
+        ? link.onAppResume(() => {
+            startTimer();
+            reloadRef.current();
+          })
+        : () => {};
+    return () => {
+      unsubSuspend();
+      unsubResume();
+      stopTimer();
+    };
+  }, [hasRunningTransferJob, key, link]);
 }
 
 export function ActivityDetail({
@@ -49,13 +104,35 @@ export function ActivityDetail({
   useEffect(() => {
     let alive = true;
     let timer = null;
+    let inFlight = false;
+    let keepPolling = true;
+    let isTransferJob = false;
+    let pausedWhileHidden = false;
     offsetRef.current = 0;
     setLogText('');
     setStatus(null);
     setError(null);
 
+    const canPollNow = () =>
+      isTransferJob ? !link?.isAppSuspended?.() : isForegroundVisible(link);
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+
     async function poll() {
-      if (!alive) return;
+      if (!alive || inFlight) return;
+      if (!canPollNow()) {
+        pausedWhileHidden = true;
+        clearTimer();
+        return;
+      }
+      inFlight = true;
+      pausedWhileHidden = false;
+      clearTimer();
       try {
         const [st, logs] = await Promise.all([
           link.call('job.status', { id: jobId }, { on }),
@@ -63,6 +140,7 @@ export function ActivityDetail({
         ]);
         if (!alive) return;
         setStatus(st);
+        isTransferJob = st?.kind === 'transfer';
         if (onObserveTransferJobs && st) {
           onObserveTransferJobs([{ ...st, machine: machineName }]);
         }
@@ -72,22 +150,41 @@ export function ActivityDetail({
         if (typeof logs?.next_offset === 'number') {
           offsetRef.current = logs.next_offset;
         }
-        if (st.state === 'starting' || st.state === 'running') {
-          timer = window.setTimeout(poll, 700);
+        keepPolling = st.state === 'starting' || st.state === 'running';
+        if (keepPolling) {
+          if (canPollNow()) {
+            timer = window.setTimeout(poll, 700);
+          } else {
+            pausedWhileHidden = true;
+          }
         }
       } catch (err) {
         if (alive) setError(err);
+      } finally {
+        inFlight = false;
       }
     }
+
+    const unsubVis = subscribeForegroundVisibility(link, () => {
+      if (!alive || !keepPolling) return;
+      if (!canPollNow()) {
+        pausedWhileHidden = true;
+        clearTimer();
+      } else if (pausedWhileHidden) {
+        pausedWhileHidden = false;
+        poll();
+      }
+    });
 
     pollRef.current = poll;
     poll();
     return () => {
       alive = false;
       pollRef.current = null;
-      if (timer) window.clearTimeout(timer);
+      unsubVis();
+      clearTimer();
     };
-  }, [machineName, jobId, onObserveTransferJobs]);
+  }, [machineName, jobId, link, on, onObserveTransferJobs]);
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
@@ -232,6 +329,8 @@ export function ActivityRow({
   includeMachine = true,
   technical = false,
   canCancel = false,
+  beforeTitle = null,
+  afterTitle = null,
   onStop,
 }) {
   const active = job.state === 'running' || job.state === 'starting';
@@ -253,9 +352,26 @@ export function ActivityRow({
   const rowCls = ['row', selected ? 'selected' : ''].filter(Boolean).join(' ');
 
   const rowEl = html`
-    <a class=${rowCls} href=${href} aria-current=${selected ? 'true' : undefined}>
+    <a
+      class=${rowCls}
+      href=${href}
+      aria-current=${selected ? 'true' : undefined}
+      aria-label=${isTransfer ? title : undefined}
+      title=${isTransfer ? title : undefined}
+    >
       <span class="body">
-        <span class=${technical ? 'title mono' : 'title'}>${title}</span>
+        ${isTransfer
+          ? html`
+              <${FileName}
+                className=${technical ? 'title mono fn-title' : 'title fn-title'}
+                name=${title}
+                before=${beforeTitle}
+                after=${afterTitle}
+                lines=${2}
+                titleOnHover=${false}
+              />
+            `
+          : html`<span class=${technical ? 'title mono' : 'title'}>${title}</span>`}
         ${subtitle || (active && pct != null)
           ? html`
               <span class=${wrapSub ? 'sub wrap' : 'sub'}>
@@ -279,11 +395,38 @@ export function ActivityRow({
   return rowEl;
 }
 
-export function DeviceTransferRow({
+export function DeviceTransferRow({ onShowInFolder = null, ...props }) {
+  const { transfer } = props;
+  const row = html`<${DeviceTransferRowContent} ...${props} />`;
+  // A finished download can be shown in its folder (desktop app): a button at the end of the
+  // row, with the same swipe the other rows use as a shortcut.
+  if (
+    transfer.state === 'done' &&
+    transfer.direction === 'download' &&
+    transfer.canShowInFolder &&
+    onShowInFolder
+  ) {
+    const label = revealLabel();
+    const reveal = () => onShowInFolder(transfer);
+    return html`
+      <${SwipeRow} actions=${[{ label, tone: 'neutral', onAction: reveal }]}>
+        ${row}
+        <button type="button" class="btn icon transfer-reveal" aria-label=${label} title=${label} onClick=${reveal}>
+          <${Icon} name="files" />
+        </button>
+      <//>
+    `;
+  }
+  return row;
+}
+
+function DeviceTransferRowContent({
   transfer,
   deviceNoun = 'phone',
   technical = false,
   canControl = false,
+  beforeTitle = null,
+  afterTitle = null,
   onControl,
   onOpen,
 }) {
@@ -299,9 +442,16 @@ export function DeviceTransferRow({
 
   if (isDone && transfer.canOpen && onOpen) {
     return html`
-      <button type="button" class="row" onClick=${() => onOpen(transfer)}>
+      <button type="button" class="row" aria-label=${title} title=${title} onClick=${() => onOpen(transfer)}>
         <span class="body">
-          <span class=${technical ? 'title mono' : 'title'}>${title}</span>
+          <${FileName}
+            className=${technical ? 'title mono fn-title' : 'title fn-title'}
+            name=${title}
+            before=${beforeTitle}
+            after=${afterTitle}
+            lines=${2}
+            titleOnHover=${false}
+          />
           <span class="sub">${sub}</span>
         </span>
         <span class=${`state ${stateInfo.cls}`}>${stateInfo.label}</span>
@@ -310,9 +460,16 @@ export function DeviceTransferRow({
   }
 
   return html`
-    <div class="row">
+    <div class="row" role="group" aria-label=${title} title=${title}>
       <div class="body">
-        <span class=${technical ? 'title mono' : 'title'}>${title}</span>
+        <${FileName}
+          className=${technical ? 'title mono fn-title' : 'title fn-title'}
+          name=${title}
+          before=${beforeTitle}
+          after=${afterTitle}
+          lines=${2}
+          titleOnHover=${false}
+        />
         <span class="sub wrap">
           ${sub}
           ${(isActive || isPaused) && pct != null ? html`<${ProgressBar} value=${pct} />` : null}
@@ -372,6 +529,7 @@ export function ActivityGroups({
   onStopJob,
   onControlTransfer,
   onOpenTransfer,
+  onShowTransferInFolder = null,
   emptyText = 'Nothing has run yet. Things you start here or on a machine appear in this list.',
 }) {
   const combined = useMemo(() => {
@@ -416,8 +574,18 @@ export function ActivityGroups({
         (group, idx) => html`
           <div key=${group.key}>
             ${!(hideFirstLabel && idx === 0) ? html`<p class="label">${group.label}</p>` : null}
-            <div class="list">
-              ${group.items.map((item) => {
+            <${FileNameList} className="list" lines=${2}>
+              ${group.items.map((item, itemIdx) => {
+                const titleFor = (entry) => {
+                  if (!entry) return null;
+                  if (entry._kind === 'transfer') return formatDeviceTransferTitle(entry._transfer, technical);
+                  if (entry.kind === 'transfer') {
+                    return technical ? entry.command || entry.name || entry.id : friendlyJobName(entry);
+                  }
+                  return null;
+                };
+                const prevTitle = itemIdx > 0 ? titleFor(group.items[itemIdx - 1]) : null;
+                const nextTitle = itemIdx + 1 < group.items.length ? titleFor(group.items[itemIdx + 1]) : null;
                 if (item._kind === 'transfer') {
                   return html`
                     <${DeviceTransferRow}
@@ -426,8 +594,11 @@ export function ActivityGroups({
                       deviceNoun=${deviceNoun}
                       technical=${technical}
                       canControl=${canControlTransfers}
+                      beforeTitle=${prevTitle}
+                      afterTitle=${nextTitle}
                       onControl=${onControlTransfer}
                       onOpen=${onOpenTransfer}
+                      onShowInFolder=${onShowTransferInFolder}
                     />
                   `;
                 }
@@ -441,11 +612,13 @@ export function ActivityGroups({
                     includeMachine=${includeMachine}
                     technical=${technical}
                     canCancel=${canCancel}
+                    beforeTitle=${prevTitle}
+                    afterTitle=${nextTitle}
                     onStop=${onStopJob}
                   />
                 `;
               })}
-            </div>
+            <//>
           </div>
         `,
       )}
@@ -464,8 +637,10 @@ export function ActivityView({
   deviceNoun = 'phone',
   deviceTransfers = [],
   onObserveTransferJobs = null,
+  transferStartSeq = 0,
   onRegisterRefresh = null,
   onOpenTransfer,
+  onShowTransferInFolder = null,
   onRefreshFleet,
 }) {
   const [jobsByMachine, setJobsByMachine] = useState(null);
@@ -535,6 +710,8 @@ export function ActivityView({
     setJobsByMachine((prev) => (prev === null ? {} : prev));
   }
 
+  // Load again when this interface starts a transfer: a job that registers after the last load
+  // would otherwise stay missing, because live polling only runs while a transfer is listed.
   useEffect(() => {
     load(targetNames);
     return () => {
@@ -543,7 +720,7 @@ export function ActivityView({
         abortRef.current = null;
       }
     };
-  }, [targetKey, localNode, route.jobId]);
+  }, [targetKey, localNode, route.jobId, transferStartSeq]);
 
   const jobs = useMemo(() => {
     if (jobsByMachine === null) return null;
@@ -555,18 +732,7 @@ export function ActivityView({
   }, [jobsByMachine]);
 
   // Poll live transfer jobs while visible so progress bars stay up to date.
-  const hasRunningTransferJob = useMemo(
-    () => Boolean(jobs?.some((j) => j.kind === 'transfer' && (j.state === 'running' || j.state === 'starting'))),
-    [jobs],
-  );
-
-  useEffect(() => {
-    if (!hasRunningTransferJob) return undefined;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') load(targetNames);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [hasRunningTransferJob, targetKey]);
+  useLiveTransferPolling(jobs, link, () => load(targetNames), targetKey);
 
   async function handleStopJob(job) {
     setError(null);
@@ -650,6 +816,7 @@ export function ActivityView({
         onStopJob=${handleStopJob}
         onControlTransfer=${handleControlTransfer}
         onOpenTransfer=${onOpenTransfer}
+        onShowTransferInFolder=${onShowTransferInFolder}
       />
     </section>
   `;

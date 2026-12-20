@@ -34,10 +34,11 @@ Showing and hiding:
 
 - While playing, the layer fades out 3 seconds after the last touch, key or pointer movement.
   On desktop the pointer hides with it.
-- It stays while paused, while loading, at the end, on an error, and while keyboard focus is
-  inside it.
+- It stays while paused, while loading, at the end, on an error, while scrubbing, and while
+  keyboard focus is inside it.
 - One tap anywhere on the picture toggles it, at once. A second tap within 300 ms on the left or
   right third seeks 10 seconds instead and puts the layer back as it was.
+- Pressing and holding for 2× leaves the layer's state alone: hidden stays hidden.
 - Hidden controls cannot be focused or pressed.
 
 The position bar: dragging shows the time under the finger and moves the picture only on
@@ -73,10 +74,65 @@ One operation, `immersive(on)`, that each platform implements. The viewer calls 
 
 Pictures use the same operation: a tap hides the viewer's bars, and with them the system's.
 
+### Touch
+
+One recogniser decides what a touch on the picture is, from the first pointer down on the picture
+(never on a control):
+
+| What happens | It is |
+| --- | --- |
+| a second pointer goes down | a pinch; anything else in progress is dropped |
+| the finger moves more than 12 px, mostly sideways (within 30 degrees of horizontal), and the layer is visible | a scrub |
+| the finger stays within 12 px for 350 ms, and the video is playing | a hold |
+| the finger lifts before 350 ms within 12 px | a tap (one tap toggles the layer; a second within 300 ms on the left or right third seeks 10 s) |
+| anything else (a vertical drag, a sideways drag with the layer hidden) | nothing, and it does not turn into a tap on release |
+
+Touches that begin within 24 px of the left or right edge, or in the system's bottom gesture area,
+belong to the system (back, home) and start nothing. The picture surface takes `touch-action: none`
+while the viewer is open so the page never zooms or scrolls under these gestures. Once a touch has
+become a pinch, scrub or hold, its release is never a tap. The mouse takes part where it makes
+sense: press and hold is the same hold; a sideways drag with the button down is the same scrub.
+
+**Zoom to fill.** Two states, nothing in between: *fit* (the whole picture) and *fill* (the
+picture covers the screen, cropped evenly on two sides). While pinching, the picture follows the
+fingers continuously between the two scales, with slight resistance beyond either end; on release
+it settles on the nearer one, or the one the fingers were moving toward if moving fast, in 180 ms.
+A chip at the top says "Zoomed to fill" or "Original" for 1.2 s. It exists only in full screen,
+and only when fill would differ from fit by more than 3 percent; otherwise the pinch does nothing
+and nothing is offered. In fill the picture runs under the display cutout while the controls keep
+their safe margins. The choice is remembered on the device and applied when a video enters full
+screen, but only if fill would hide at most 15 percent of the picture; a 4:3 film on a tall phone
+starts whole. Desktop and browser: `Z` toggles it in full screen, and More carries "Zoom to fill"
+or "Fit to screen" under the same conditions.
+
+**Hold for 2×.** While held, the video plays at 2×; on release it returns to the speed that was
+chosen before, not to 1×. A pill at the top centre shows "2×" with two small arrows for as long as
+it lasts and fades in 120 ms. The layer's state does not change: hidden stays hidden. Absent when
+paused or when the chosen speed is already 2×.
+
+**Scrub anywhere.** With the layer visible, a sideways drag on the picture takes hold of the
+position from where it is: the finger's travel moves the position by the same amount the bar would
+(the bar's full width is the whole duration), starting at the current position rather than jumping
+to the finger. While scrubbing, a large time is shown in the centre (such as "12:40") with the
+change under it (such as "+0:35"), the bar's thumb follows, the layer stays visible, and the
+centre transport buttons hide so the time is readable. As on the bar, the picture moves once, on
+release. Pulling the finger down or up from where the drag began slows the scrub to half beyond
+80 px ("Half speed"), a quarter beyond 160 px ("Quarter speed"), and a tenth beyond 240 px
+("Fine"); moving back toward the line restores it. A scrub that ends within 12 px of where it
+began changes nothing.
+
+**Touch answers.** One platform operation next to `immersive`: `haptic(kind)` with `tick` (a state
+changed: zoom settled, hold engaged, or a scrub rate changed) and `tap`. On Android it uses the
+view's own haptic feedback constants, which need no permission and respect the system setting; on
+iOS and iPadOS it uses the system's impact feedback. Everywhere else it is absent and callers do
+not care. The browser vibration API is not used.
+
 ### Keys (desktop and browser)
 
-Space or `K` play and pause; left and right 10 seconds; up and down volume; `M` mute; `F` full
-screen; `N` and `P` next and previous; `Esc` leaves full screen, then closes.
+Space or `K` play and pause (holding Space longer than 350 ms while playing plays at 2× until
+release without toggling play or pause); left and right 10 seconds; up and down volume; `M` mute;
+`F` full screen; `Z` toggles zoom to fill in full screen; `N` and `P` next and previous; `Esc`
+leaves full screen, then closes.
 
 ## Music
 
@@ -114,8 +170,11 @@ In the folder listing a song shows its cover where a picture shows its thumbnail
   `size` may now be up to 1024, for the player.
 - Read from: ID3v2 and ID3v1 (mp3, also inside wav and aiff), FLAC blocks, Vorbis comments in
   Ogg Vorbis and Opus (including `METADATA_BLOCK_PICTURE`), and MP4 items (m4a, m4b, mp4).
-- These files are untrusted input. Tags and the cover are read inside the same out-of-process
-  worker that decodes pictures, under the same memory cap and time limit, from the handle the
+- These files are untrusted input. Tags and the cover are read inside the same out-of-process,
+  OS-sandboxed worker that decodes pictures (entering Linux seccomp-BPF + Landlock, macOS Seatbelt,
+  or Windows AppContainer + Job Object before reading byte 0, and failing closed with `unsupported`
+  / `details.reason = "sandbox_unavailable"` if unavailable rather than masking as `not_found`),
+  under the same memory cap and time limit, from the handle the
   node already opened. At most 16 MiB of a file's tag data is read; a declared length is never
   believed beyond that; a cover is then decoded like any picture, with every limit a picture
   has. Text is trimmed, stripped of control characters and cut to 512 characters a field.
@@ -124,24 +183,151 @@ In the folder listing a song shows its cover where a picture shows its thumbnail
 - A machine that has neither tells the app so the usual way (per-machine capabilities); the app
   then shows the file name and the music tile, with no error.
 
-## After that: it keeps playing
+## Keeping the music playing
 
-Built once the above is in use, as its own piece of work:
+Music belongs to the app, not to the screen that opened it. There is one player across the whole
+app:
 
-- a small player bar above the tabs while browsing, so leaving the song's screen does not stop
-  the music;
-- on Android, playing on with the screen off or the app in the background, with the system's
-  media notification and lock-screen controls. The test that decides the mechanism: play a
-  folder of real songs, lock the screen, ten minutes later it is still playing and has moved to
-  the next track;
-- shuffle and repeat; picture-in-picture for video.
+- Leaving a song's screen keeps it playing. Opening another song stops the first and revokes its
+  stream before starting the new one. Starting a video pauses the music. Two songs never play at
+  once.
+- **The small player.** Whenever a song is loaded and the song's screen is not open, a 56 px bar
+  sits directly above the tab bar on a phone (or at the bottom of the main column on desktop): a
+  40 px square cover with 8 px corners (or the music tile), a single-line title over a single-line
+  artist (never "Unknown artist"), play or pause, next when another song follows, and a 2 px
+  position line along the top.
+- Tapping the bar returns to the song's screen, growing the cover from the bar in 220 ms (a clean
+  cut under reduced motion). Swiping the bar down dismisses it, stops playback and releases the
+  stream. Ten continuous minutes paused dismisses it the same way.
+- The bar is absent on the song's screen, in the video player, and over full-screen pictures.
+  Scrollable views add its height as bottom padding while it is shown so the last row, the
+  selection bar and the tab bar never sit under it.
+
+### Shuffle and repeat
+
+Two quiet toggles sit to the left and right of the transport on the song's screen, remembered on
+the device:
+
+- **Shuffle** shuffles the rest of the folder once, keeping the current song first, and holds that
+  order for Previous, Next and track end until turned off. Turning it off returns to the folder's
+  order around the current song.
+- **Repeat** cycles through off, repeat folder, and repeat one. Repeat folder wraps Previous, Next
+  and track end around the folder; repeat one replays the current song when it ends while explicit
+  Next still moves on if another song exists.
+
+### Android
+
+WebView halts background track advances when the screen turns off and does not register a reliable
+system `MediaSession` or media notification. On Android, Legion plays music in Media3 `ExoPlayer`
+inside a `mediaPlayback` `MediaSessionService`, keeping one shared state with the page:
+
+- **Fresh streams without the page awake.** The service talks to Rust over an owner-only (`0o600`,
+  256-bit token) Unix domain socket inside the app's private data directory. On every song start,
+  screen-off auto-advance, repeat, or lock-screen skip, Rust revokes the previous ticket, mints a
+  fresh short-lived loopback content URL, and reads `fs.tags` and `fs.thumb` so the lock screen
+  and notification stay current without waking the WebView.
+- **Lock screen and notification.** Shows cover, title, artist, play or pause, previous, next (only
+  when a next song exists), and a seekable position bar. Tapping the notification opens Legion on
+  the song's screen, even if the activity was swiped away from Recents while music kept playing.
+- **Notification permission.** Asked once, when music starts for the first time, with a single
+  sentence explaining why. Refusing still plays.
+- **Focus and headphones.** Unplugging headphones (`ACTION_AUDIO_BECOMING_NOISY`) pauses. Permanent
+  audio-focus loss pauses and stays paused; a transient duck lowers volume and restores it; a
+  transient loss such as a call pauses and resumes when the call ends if music was playing before.
+- **Wake locks.** Held only while music is actively playing (and briefly around the track-switch
+  ticket mint while advancing); released immediately on pause, stop, error, or dismiss.
+- **Revocation.** Legion does not poll the machine while music plays. When this device is revoked
+  on the machine, playback stops as soon as the node cuts an open stream or refuses the next song's
+  ticket, revoking the ticket, dropping the foreground service and wake locks, and showing a clear
+  sentence naming the machine rather than playing silence or looping. A song already fully buffered
+  on the phone may finish before playback stops at the next song.
+
+### iOS and iPadOS
+
+The same small player and single music state run on iOS and iPadOS. The app declares the `audio`
+background mode and attaches an origin-scoped (`tauri://localhost`, main frame only) Swift bridge
+that configures `AVAudioSession` with `.playback`, publishes title, artist, album, cover, duration
+and position to `MPNowPlayingInfoCenter`, wires `MPRemoteCommandCenter` (play, pause, toggle,
+previous, next when present, and scrubbing), pauses when headphones unplug
+(`.oldDeviceUnavailable`), and pauses and resumes across call interruptions.
+
+### Desktop and browser
+
+Desktop and browser share the same small player and single music state. `navigator.mediaSession`
+stays active while the small player is shown and clears when dismissed. Hiding or closing the
+desktop window (for example while transfers drain or for an update) pauses music in place so
+nothing keeps playing behind a hidden window.
+
+### Picture in picture
+
+A playing video stays visible in a small floating window when the person leaves without stopping
+it. Music never uses picture in picture.
+
+- **When it enters.** On Android, pressing Home or switching apps while a video is actively
+  playing enters picture in picture automatically; leaving while paused, loading, ended or on an
+  error does not. Everywhere the platform supports it, a picture-in-picture button sits in the
+  video player's top bar next to More. Where the platform cannot do picture in picture, the button
+  is absent (never disabled).
+- **Back inside the app** leaves full screen or closes the video as before; it never enters
+  picture in picture.
+- **Android.** `MainActivity` enables `supportsPictureInPicture`, sets the video's aspect ratio
+  clamped to Android's allowed range (`1/2.39` to `2.39/1`), supplies `sourceRectHint` from the
+  rendered video frame, enables automatic entry only while playing (`setAutoEnterEnabled` on
+  Android 12+, `onUserLeaveHint` fallback on older versions), and publishes three remote actions:
+  Back 10 seconds, Play or pause (updating its icon and label with playback state), and Forward
+  10 seconds. Inside the small window, the overlay, top bar and all other chrome hide so only the
+  picture fills the window on black. Expanding restores the player at the same position with its
+  overlay shown. Closing the small window pauses playback, releases the screen-on hold, and
+  revokes the content address so the node stream stops immediately.
+- **iPhone and iPad.** The app enables inline and picture-in-picture playback on `WKWebView`
+  (`allowsInlineMediaPlayback` and `allowsPictureInPictureMediaPlayback`), activates the
+  `.playback` audio session when video plays, and wires WebKit's `picture-in-picture` presentation
+  mode on `<video>` wherever the system allows it.
+- **Desktop and browser.** Uses the standard Picture-in-Picture API (`document.pictureInPictureEnabled`
+  and `requestPictureInPicture`), with the same top-bar button next to More (absent when
+  unsupported) and `navigator.mediaSession` actions wired while the video plays.
+- **Screen-on hold and stream lifetime.** Both follow the same rules as in full size: the screen
+  stays on only while actively playing, and the content address is revoked when playback ends or
+  when the small window is closed.
 
 ## Tests
 
 - Interface: the layer's timing with a clock under test control (hides after 3 s while playing;
-  stays while paused, loading, ended, on error, with focus inside); tap toggles; double tap
-  seeks and restores; one seek per drag; no disabled control anywhere; queue order follows the
-  folder's sort; song ends, next starts; resume and "Start over"; keys.
+  stays while paused, loading, ended, on error, while scrubbing, with focus inside); tap toggles;
+  double tap seeks and restores; one seek per drag; the touch recogniser (pinch, scrub, hold, tap,
+  edges, thresholds, second finger during scrub); zoom to fill (nearer state, velocity, 3 percent
+  and 15 percent rules, `Z` and More); hold for 2× (pointer and Space, restores chosen speed);
+  scrub anywhere (bar-matched travel, slower rates, 12 px cancel); 10-second seek icons centred at
+  device pixel ratios 1, 2 and 3; no disabled control anywhere; queue order follows the folder's
+  sort; song ends, next starts; resume and "Start over"; keys.
+- Picture in picture: on the Android emulator, starting a video and pressing Home enters the
+  pinned stack with the video's aspect ratio and only the picture visible; Back 10 s, Play/Pause
+  and Forward 10 s remote actions work; expanding returns to the player at the same position;
+  closing the small window pauses playback, stops the node stream and releases wake locks; pressing
+  Home while paused does not enter picture in picture. In the browser, the button is present only
+  when `document.pictureInPictureEnabled` is true, and entering and leaving preserve position and
+  play state.
+- Quiet when hidden or suspended: on the Android emulator with screen off and nothing playing for
+  five minutes, the node audit log records zero calls and waking triggers one refresh; in the
+  browser against `legion serve`, hiding the tab records zero calls (while an in-progress transfer
+  keeps reporting) and returning triggers one refresh.
+- Small player, single state, shuffle and repeat: leaving the song's screen keeps playing and shows
+  the 56 px bar directly above the tab bar on phones and at the bottom of the main column on
+  desktop with zero overlap against rows, the selection bar or tabs; absent on the song's screen,
+  video player and full-screen pictures; tapping returns to the song's screen; swiping down and ten
+  continuous paused minutes (under a controlled clock) dismiss and revoke the stream; opening a
+  second song revokes the first; starting a video pauses music; shuffle keeps the current song
+  first and preserves order until turned off; repeat cycles off, folder and one and persists across
+  reloads.
+- Android background playback: on the Android emulator, play a folder of six real one-minute tagged
+  songs with embedded covers, lock the screen (`KEYCODE_POWER`) and let it play for five full
+  minutes; verify the native 1-second position log has no gap larger than 2 seconds against wall
+  time, at least four songs play through in order, `MediaSession` metadata and the notification
+  match each song, zero non-stream calls reach the machine between songs, `cmd media_session
+  dispatch next` advances, zero wake locks are held while paused, revoking the device on the node
+  stops a long streaming song promptly and lets a short fully buffered song finish before stopping
+  at the next song (both with a clear sentence and zero wake locks), and focus/headphone events
+  pause and resume as specified.
 - `immersive`: on the Android emulator, screenshots prove the bars are gone and nothing of the
   app surrounds the video, in both orientations, by button and by turning, and that back and
   close restore them. Desktop: the window's state before and after. Browser tests: the viewer

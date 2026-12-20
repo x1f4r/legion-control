@@ -227,19 +227,9 @@ impl FileLock {
         Self::acquire_timeout(path, LockMode::Exclusive, timeout)
     }
 
-    /// Acquire a shared lock, blocking until it is available.
-    pub fn lock_shared(path: impl AsRef<Path>) -> Result<Self> {
-        Self::acquire(path, LockMode::Shared)
-    }
-
     /// Attempt to acquire a shared lock without blocking.
     pub fn try_lock_shared(path: impl AsRef<Path>) -> Result<Self> {
         Self::try_acquire(path, LockMode::Shared)
-    }
-
-    /// Acquire a shared lock, waiting at most `timeout`.
-    pub fn lock_shared_timeout(path: impl AsRef<Path>, timeout: Duration) -> Result<Self> {
-        Self::acquire_timeout(path, LockMode::Shared, timeout)
     }
 
     /// Path of the lock file held by this guard.

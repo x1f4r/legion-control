@@ -16,11 +16,14 @@ use tauri::Manager;
 use tauri::State;
 use tauri::ipc::Channel;
 
+use crate::audio::SharedAudio;
 use crate::backend::{
     AppError, AppState, Backend, CallId, CallRequest, CancelResult, ErrorCode, LearnResult,
     RepairResult, UnpairResult,
 };
 use crate::content::{ContentUrlResult, ContentUrlStatus, SharedContentServer};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::transfers::RevealResult;
 #[cfg(all(debug_assertions, feature = "test-upload-paths"))]
 use crate::transfers::UploadFileInput;
 use crate::transfers::{
@@ -44,6 +47,16 @@ pub const READY_FILE_ENV: &str = "LEGION_APP_READY_FILE";
 /// Compiled ONLY in debug builds so release binaries ship with zero test hooks.
 #[cfg(debug_assertions)]
 pub const MEDIA_CHECK_FILE_ENV: &str = "LEGION_APP_MEDIA_CHECK_FILE";
+
+/// Optional environment variable naming a file on this computer that the CI open-in-place check
+/// opens once the local node answers. Compiled ONLY in debug desktop builds.
+#[cfg(all(debug_assertions, not(any(target_os = "android", target_os = "ios"))))]
+pub const OPEN_CHECK_ENV: &str = "LEGION_APP_OPEN_CHECK";
+
+/// Optional environment variable naming the file the CI open-in-place check writes its JSON
+/// result to. Compiled ONLY in debug desktop builds.
+#[cfg(all(debug_assertions, not(any(target_os = "android", target_os = "ios"))))]
+pub const OPEN_CHECK_FILE_ENV: &str = "LEGION_APP_OPEN_CHECK_FILE";
 
 /// Log line emitted when the opt-in CI content-media smoke check decodes both image and video.
 #[cfg(debug_assertions)]
@@ -120,6 +133,14 @@ pub const EVENT_IMMERSIVE_CHANGED: &str = "legion://immersive-changed";
 /// background transfers drain) or closed, so active playback pauses where it is and leaves full
 /// screen.
 pub const EVENT_WINDOW_HIDDEN: &str = "legion://window-hidden";
+
+/// Native desktop event emitted to the web view when a previously hidden desktop window is shown
+/// again (for example via single-instance reopen or macOS dock click).
+pub const EVENT_WINDOW_SHOWN: &str = "legion://window-shown";
+
+/// Native desktop event carrying a boolean visibility flag (`true` = visible, `false` = minimized
+/// or withdrawn) so background polling stops when nobody is looking at the desktop window.
+pub const EVENT_WINDOW_VISIBILITY: &str = "legion://window-visibility";
 
 /// Tracks whether Legion entered desktop full screen so leaving only undoes what Legion did.
 ///
@@ -539,14 +560,50 @@ pub async fn pair(
     Ok(state)
 }
 
+/// Restores an existing pairing on the node named in `invite` by probing with this device's saved
+/// key against the invite's pinned host keys and verifying `existing_principal`.
+#[tauri::command]
+pub async fn restore_pairing(
+    backend: State<'_, SharedBackend>,
+    content: State<'_, SharedContentServer>,
+    invite: String,
+    existing_principal: String,
+    name: Option<String>,
+) -> Result<AppState, AppError> {
+    validate_invite_size(&invite)?;
+    validate_label_size("Principal", &existing_principal)?;
+    if let Some(raw_name) = &name {
+        validate_label_size("Device name", raw_name)?;
+    }
+    let resolved_name = name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_device_name);
+    validate_label_size("Device name", &resolved_name)?;
+    let state = backend
+        .0
+        .restore_pairing(invite, existing_principal, resolved_name)
+        .await?;
+    content.0.revoke_stale_pairings();
+    Ok(state)
+}
+
+/// Cancels an in-flight device pairing operation.
+#[tauri::command]
+pub async fn cancel_pair(backend: State<'_, SharedBackend>) -> Result<CancelResult, AppError> {
+    backend.0.cancel_pair().await
+}
+
 /// Removes a paired node from this device and revokes any content tickets issued under it.
 #[tauri::command]
 pub async fn unpair(
     backend: State<'_, SharedBackend>,
     content: State<'_, SharedContentServer>,
+    audio: State<'_, SharedAudio>,
     node: String,
 ) -> Result<UnpairResult, AppError> {
     validate_label_size("Node name", &node)?;
+    audio.0.on_machine_unpaired(&node).await;
     let result = backend.0.unpair(node).await?;
     content.0.revoke_stale_pairings();
     Ok(result)
@@ -568,14 +625,17 @@ pub async fn select_node(
 pub async fn repair_store(
     backend: State<'_, SharedBackend>,
     content: State<'_, SharedContentServer>,
+    audio: State<'_, SharedAudio>,
 ) -> Result<RepairResult, AppError> {
+    let _ = audio.0.dismiss().await;
     let result = backend.0.repair_store().await?;
     content.0.revoke_all();
     Ok(result)
 }
 
-/// Closes cached sessions on mobile platforms after resuming from background or sleep so the next
-/// refresh opens fresh sockets instead of stalling on half-open TCP connections, and probes the
+/// Sets cached sessions aside on mobile platforms after resuming from background or sleep so the
+/// next refresh opens fresh sockets instead of stalling on half-open TCP connections, closing the
+/// idle ones at once and the rest once the calls and reads they carry finish, and probes the
 /// loopback content listener in case the OS reclaimed it while backgrounded.
 #[tauri::command]
 pub async fn invalidate_sessions(
@@ -587,7 +647,7 @@ pub async fn invalidate_sessions(
     {
         let _resume_guard = updater.0.track_external_operation();
         content.0.on_app_resumed();
-        backend.0.invalidate_sessions().await
+        backend.0.retire_sessions().await
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -657,6 +717,69 @@ pub fn content_status(content: State<'_, SharedContentServer>, url: String) -> C
 #[tauri::command]
 pub fn content_revoke(content: State<'_, SharedContentServer>, url: String) -> bool {
     content.0.revoke_url(&url)
+}
+
+/// Loads a music folder queue into the native Android background playback service.
+#[tauri::command]
+pub async fn audio_load_queue(
+    audio: State<'_, SharedAudio>,
+    payload: Value,
+) -> Result<Value, AppError> {
+    audio.0.load_queue(payload).await
+}
+
+/// Sends a transport command (`play`, `pause`, `toggle`, `next`, `prev`, `seek`, `speed`) to the
+/// native Android background playback service.
+#[tauri::command]
+pub async fn audio_command(
+    audio: State<'_, SharedAudio>,
+    action: String,
+    payload: Option<Value>,
+) -> Result<Value, AppError> {
+    validate_label_size("Audio command", &action)?;
+    audio
+        .0
+        .command(
+            &action,
+            payload.unwrap_or_else(|| Value::Object(Map::new())),
+        )
+        .await
+}
+
+/// Updates shuffle/repeat modes and playback order in the native Android background service.
+#[tauri::command]
+pub async fn audio_set_modes(
+    audio: State<'_, SharedAudio>,
+    payload: Value,
+) -> Result<Value, AppError> {
+    audio.0.set_modes(payload).await
+}
+
+/// Dismisses the native Android background music player, releasing ExoPlayer and the media ticket.
+#[tauri::command]
+pub async fn audio_dismiss(audio: State<'_, SharedAudio>) -> Result<Value, AppError> {
+    audio.0.dismiss().await
+}
+
+/// Returns the latest native Android background playback state snapshot.
+#[tauri::command]
+pub fn audio_state(audio: State<'_, SharedAudio>) -> Value {
+    audio.0.state()
+}
+
+/// Requests Android 13+ notification permission once when music starts for the first time.
+#[tauri::command]
+pub async fn audio_request_notification_permission(
+    audio: State<'_, SharedAudio>,
+) -> Result<bool, AppError> {
+    Ok(audio.0.request_notification_permission().await)
+}
+
+/// Debug/test-only readout of the native Android music service's 1-second position and event log.
+#[cfg(debug_assertions)]
+#[tauri::command]
+pub async fn audio_debug_trace(audio: State<'_, SharedAudio>) -> Result<Value, AppError> {
+    audio.0.debug_trace().await
 }
 
 /// Enqueues a non-blocking download from `machine:path` into the device's Downloads folder.
@@ -731,8 +854,9 @@ pub async fn transfer_upload_test_files(
         .await
 }
 
-/// Opens `machine:path` in another app: opens an unchanged cached copy immediately when present,
-/// or enqueues a resumable cache download that launches the system chooser once verified.
+/// Opens `machine:path` in another app. A file on this computer opens where it is; a file on
+/// another machine opens from an unchanged cached copy immediately when present, or from a
+/// resumable cache download that launches the system chooser once verified.
 #[tauri::command]
 pub async fn transfer_open_externally(
     transfers: State<'_, SharedTransfers>,
@@ -787,6 +911,19 @@ pub async fn show_transfer_in_folder(
 ) -> Result<OpenTransferResult, AppError> {
     validate_label_size("Transfer id", &id)?;
     transfers.0.show_transfer_in_folder(&id).await
+}
+
+/// Shows a file or folder on this computer in the file manager with the item selected. Only the
+/// local machine qualifies; files on other machines have no folder here. Desktop only.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+pub async fn reveal_local_file(
+    transfers: State<'_, SharedTransfers>,
+    machine: String,
+    path: String,
+) -> Result<RevealResult, AppError> {
+    validate_label_size("Machine name", &machine)?;
+    transfers.0.reveal_local(machine, path).await
 }
 
 /// Subscribes `on_event` to throttled live snapshots of the transfer queue and returns the
@@ -908,6 +1045,12 @@ pub struct PublicMediaCheckSpec {
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MediaCheckReport {
+    /// Current lifecycle stage (`"pairing"`, `"media"`, `"resume"`, or `"done"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// True once pairing completed (or was not required); false while pairing is in progress or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_ok: Option<bool>,
     /// True when both the image and video decoded with non-zero dimensions.
     pub ok: bool,
     /// Decoded image natural width in pixels.
@@ -1034,13 +1177,22 @@ pub fn media_check_report(app: tauri::AppHandle, report: MediaCheckReport) -> Re
         let _ = std::io::stdout().flush();
         #[cfg(target_os = "android")]
         log::info!(target: "legion-app", "{line}");
-    } else {
-        let reason = report.error.as_deref().unwrap_or("unknown error");
-        let line = format!("{MEDIA_CHECK_FAILED_MARKER} ({summary}; error={reason})");
+    } else if let Some(reason) = report.error.as_deref() {
+        let stage = report.stage.as_deref().unwrap_or("unknown");
+        let line =
+            format!("{MEDIA_CHECK_FAILED_MARKER} (stage={stage}; {summary}; error={reason})");
         eprintln!("{line}");
         let _ = std::io::stderr().flush();
         #[cfg(target_os = "android")]
         log::error!(target: "legion-app", "{line}");
+    } else {
+        let stage = report.stage.as_deref().unwrap_or("progress");
+        let pair_ok = report.pair_ok.unwrap_or(false);
+        let line = format!("legion-app: media check progress (stage={stage}; pair_ok={pair_ok})");
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+        #[cfg(target_os = "android")]
+        log::info!(target: "legion-app", "{line}");
     }
 
     if let Some(out_file) = spec.out_file.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1061,15 +1213,109 @@ pub fn media_check_report(app: tauri::AppHandle, report: MediaCheckReport) -> Re
                 format!("Could not encode media check report: {err}"),
             )
         })?;
-        fs::write(out_path, format!("{encoded}\n")).map_err(|err| {
+        let tmp_name = format!(
+            ".{}.tmp-{}",
+            out_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("media-result.json"),
+            std::process::id()
+        );
+        let tmp_path = out_path.with_file_name(tmp_name);
+        fs::write(&tmp_path, format!("{encoded}\n")).map_err(|err| {
             AppError::new(
                 ErrorCode::Internal,
                 format!("Could not write media check report: {err}"),
             )
         })?;
+        #[cfg(windows)]
+        let _ = fs::remove_file(out_path);
+        fs::rename(&tmp_path, out_path).map_err(|err| {
+            let _ = fs::remove_file(&tmp_path);
+            AppError::new(
+                ErrorCode::Internal,
+                format!("Could not finalize media check report: {err}"),
+            )
+        })?;
     }
 
     Ok(())
+}
+
+/// Starts the opt-in CI open-in-place check when [`OPEN_CHECK_ENV`] and [`OPEN_CHECK_FILE_ENV`]
+/// are both set: once the local node answers, opens that path on this computer the way the viewer
+/// does and writes `{ ok, result | error, cacheFiles }` to the result file, where `cacheFiles`
+/// counts the files in the open-externally cache. Compiled ONLY in debug desktop builds.
+#[cfg(all(debug_assertions, not(any(target_os = "android", target_os = "ios"))))]
+pub fn start_open_check(
+    transfers: Arc<crate::transfers::TransferManager>,
+    cache_dir: std::path::PathBuf,
+) {
+    let read = |key: &str| std::env::var_os(key).filter(|value| !value.is_empty());
+    let (Some(path), Some(out)) = (read(OPEN_CHECK_ENV), read(OPEN_CHECK_FILE_ENV)) else {
+        return;
+    };
+    let path = path.to_string_lossy().into_owned();
+    let out = std::path::PathBuf::from(out);
+    tauri::async_runtime::spawn(async move {
+        let mut outcome = Err(AppError::new(
+            ErrorCode::Timeout,
+            "The local node never answered.",
+        ));
+        for _ in 0..60 {
+            outcome = transfers
+                .open_externally("local".to_owned(), path.clone(), None, None, None)
+                .await;
+            match &outcome {
+                Err(err)
+                    if matches!(
+                        err.code,
+                        ErrorCode::Unreachable | ErrorCode::Timeout | ErrorCode::Busy
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                _ => break,
+            }
+        }
+        let cache_files = count_files(&cache_dir);
+        let report = match &outcome {
+            Ok(result) => {
+                serde_json::json!({ "ok": true, "result": result, "cacheFiles": cache_files })
+            }
+            Err(error) => {
+                serde_json::json!({ "ok": false, "error": error, "cacheFiles": cache_files })
+            }
+        };
+        let tmp_path = out.with_extension("tmp");
+        let written =
+            fs::write(&tmp_path, format!("{report}\n")).and_then(|()| fs::rename(&tmp_path, &out));
+        println!(
+            "legion-app: open check {} ({report}){}",
+            if outcome.is_ok() { "ok" } else { "failed" },
+            written
+                .err()
+                .map(|err| format!("; could not write the result: {err}"))
+                .unwrap_or_default()
+        );
+        let _ = std::io::stdout().flush();
+    });
+}
+
+/// Counts the regular files under `dir`, following no links; a missing directory counts as empty.
+#[cfg(all(debug_assertions, not(any(target_os = "android", target_os = "ios"))))]
+fn count_files(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => count_files(&entry.path()),
+            Ok(kind) if kind.is_file() => 1,
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Signals that the web interface has mounted and painted its initial view.
@@ -1244,11 +1490,13 @@ pub async fn update_install(
     backend: State<'_, SharedBackend>,
     content: State<'_, SharedContentServer>,
     transfers: State<'_, SharedTransfers>,
+    audio: State<'_, SharedAudio>,
     updater: State<'_, SharedUpdater>,
     confirm_interrupt: Option<bool>,
 ) -> Result<UpdateState, AppError> {
     let confirmed = confirm_interrupt.unwrap_or(false);
-    let busy = has_active_native_work(backend.0.as_ref(), &transfers.0, &content.0, &updater.0);
+    let busy = has_active_native_work(backend.0.as_ref(), &transfers.0, &content.0, &updater.0)
+        || audio.0.is_playing();
 
     #[cfg(target_os = "android")]
     {
@@ -1346,19 +1594,21 @@ pub async fn update_maybe_auto_install(
     backend: State<'_, SharedBackend>,
     content: State<'_, SharedContentServer>,
     transfers: State<'_, SharedTransfers>,
+    audio: State<'_, SharedAudio>,
     updater: State<'_, SharedUpdater>,
     trigger: Option<String>,
 ) -> Result<UpdateState, AppError> {
     let trigger_kind = trigger.as_deref().unwrap_or("startup");
-    if !evaluate_and_quiesce_auto_install(
-        &updater.0,
-        backend.0.as_ref(),
-        &transfers.0,
-        &content.0,
-        trigger_kind,
-        crate::BACKGROUND_REFRESH_DRAIN_TIMEOUT,
-    )
-    .await
+    if audio.0.is_playing()
+        || !evaluate_and_quiesce_auto_install(
+            &updater.0,
+            backend.0.as_ref(),
+            &transfers.0,
+            &content.0,
+            trigger_kind,
+            crate::BACKGROUND_REFRESH_DRAIN_TIMEOUT,
+        )
+        .await
     {
         return Ok(updater.0.snapshot());
     }
