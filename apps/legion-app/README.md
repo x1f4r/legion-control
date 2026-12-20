@@ -93,8 +93,9 @@ fixed log line.
   (`barcode-scanner:allow-check-permissions`, `allow-request-permissions`, `allow-scan`,
   `allow-cancel`), so when `scan_invite` returns `mode: "use_plugin"`, the interface invokes
   `plugin:barcode-scanner|scan` directly.
-- **Desktop:** `scan_invite` is not registered; desktop users paste invite text or use the local
-  `legion rpc` pipe.
+- **Desktop:** `scan_invite` opens a native PNG or JPEG file picker and returns
+  `{ "mode": "scanned", "content": "<invite>" }`. Confirm the pairing target.
+  You can also paste an invite or use the local `legion rpc` pipe.
 
 ### Platform behaviour notes
 

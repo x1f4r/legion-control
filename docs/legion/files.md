@@ -203,6 +203,10 @@ node.
 
 ### Moving
 
+On the same machine, `fs.move` defaults to `overwrite: false`. If the filesystem supports neither
+exclusive rename nor hard links, a file move may return `unsupported` and leave the source intact.
+Copy elsewhere and verify the copy before deleting the source.
+
 Moving between places is not available yet because the source-removal locking model is being
 reworked around OS file-handle locks instead of path locks; calling `fs.transfer` with `move: true`
 is refused before copying anything, and the Files "Send to" sheet offers only Copy across machines.

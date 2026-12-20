@@ -84,7 +84,7 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
     let node_name = ctx.node_name().to_owned();
 
     let (result, favs_changed) = run_blocking(ctx, "fs.move", move |cancel, mut progress| {
-        let from_meta = move_path_with_hook(
+        let from_meta = move_path_with_rename(
             &from,
             &to,
             overwrite,
@@ -94,7 +94,7 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
             &own_dirs,
             &cancel,
             &mut progress,
-            || {},
+            || move_no_replace(&from, &to),
         )?;
         if from.as_os_str() == to.as_os_str() {
             return Ok((
@@ -161,10 +161,9 @@ async fn move_entry(ctx: &Ctx, args: MoveArgs) -> Result<MoveResult, ToolError> 
     Ok(result)
 }
 
-/// Moves `from` to `to` for `fs.move`. `before_rename` runs after the last look at `to` and
-/// before the rename, so a test can put something there at exactly that moment.
+/// Tests inject a racing writer or an unsupported filesystem at the exclusive rename step.
 #[allow(clippy::too_many_arguments)]
-fn move_path_with_hook(
+fn move_path_with_rename(
     from: &Path,
     to: &Path,
     overwrite: bool,
@@ -174,7 +173,7 @@ fn move_path_with_hook(
     own_dirs: &OwnDirFilter,
     cancel: &CancellationToken,
     progress: &mut Progress,
-    before_rename: impl FnOnce(),
+    exclusive_rename: impl FnOnce() -> Result<(), MoveNoReplaceError>,
 ) -> Result<Metadata, ToolError> {
     if cancel.is_cancelled() {
         return Err(cancelled_error("fs.move"));
@@ -235,8 +234,6 @@ fn move_path_with_hook(
         Err(error) => return Err(map_io_error("inspect", to, error)),
     }
 
-    before_rename();
-
     // Without `overwrite` the look above only gives a clear early answer. The rename itself must
     // refuse an entry that appears after it, so it never replaces.
     let rename_result = if overwrite {
@@ -263,7 +260,7 @@ fn move_path_with_hook(
             Err(other) => Err(other),
         }
     } else {
-        match move_no_replace(from, to) {
+        match exclusive_rename() {
             Ok(()) => Ok(()),
             Err(MoveNoReplaceError::AlreadyExists) => return Err(move_target_exists(to)),
             Err(MoveNoReplaceError::Changed) => {
@@ -1624,7 +1621,7 @@ mod tests {
         let from = dir.path().join("report.txt");
         let to = archive.join("report.txt");
         fs::write(&from, "mine").unwrap();
-        let err = move_path_with_hook(
+        let err = move_path_with_rename(
             &from,
             &to,
             false,
@@ -1634,7 +1631,10 @@ mod tests {
             &own_dirs,
             &cancel,
             &mut progress,
-            || fs::write(&to, "theirs").unwrap(),
+            || {
+                fs::write(&to, "theirs").unwrap();
+                move_no_replace(&from, &to)
+            },
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::Exists, "{err}");
@@ -1646,7 +1646,7 @@ mod tests {
         let folder_to = archive.join("Holiday");
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("beach.jpg"), "beach").unwrap();
-        let result = move_path_with_hook(
+        let result = move_path_with_rename(
             &folder,
             &folder_to,
             false,
@@ -1659,6 +1659,7 @@ mod tests {
             || {
                 fs::create_dir(&folder_to).unwrap();
                 fs::write(folder_to.join("theirs.txt"), "theirs").unwrap();
+                move_no_replace(&folder, &folder_to)
             },
         );
         let err = result.unwrap_err();
@@ -1675,7 +1676,7 @@ mod tests {
 
         // An empty folder made at the destination in that moment is not replaced either.
         let empty_to = archive.join("Empty");
-        let result = move_path_with_hook(
+        let result = move_path_with_rename(
             &folder,
             &empty_to,
             false,
@@ -1685,7 +1686,10 @@ mod tests {
             &own_dirs,
             &cancel,
             &mut progress,
-            || fs::create_dir(&empty_to).unwrap(),
+            || {
+                fs::create_dir(&empty_to).unwrap();
+                move_no_replace(&folder, &empty_to)
+            },
         );
         let err = result.unwrap_err();
         assert_eq!(err.code, ErrorCode::Exists, "{err}");
@@ -1695,9 +1699,9 @@ mod tests {
             "beach"
         );
 
-        // With the name still free when the rename happens, the move goes ahead.
+        // Without an exclusive rename or hard links, a plain rename could clobber a late writer.
         let free = archive.join("report-2.txt");
-        move_path_with_hook(
+        let err = move_path_with_rename(
             &from,
             &free,
             false,
@@ -1707,7 +1711,25 @@ mod tests {
             &own_dirs,
             &cancel,
             &mut progress,
-            || {},
+            || Err(MoveNoReplaceError::Unsupported),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unsupported);
+        assert_eq!(fs::read_to_string(&from).unwrap(), "mine");
+        assert!(!free.try_exists().unwrap());
+
+        // With the name still free when the rename happens, the move goes ahead.
+        move_path_with_rename(
+            &from,
+            &free,
+            false,
+            true,
+            "owner",
+            &grant,
+            &own_dirs,
+            &cancel,
+            &mut progress,
+            || move_no_replace(&from, &free),
         )
         .unwrap();
         assert!(fs::symlink_metadata(&from).is_err());
