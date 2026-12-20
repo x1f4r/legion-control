@@ -50,7 +50,11 @@ test('every action is pinned to the full commit of the release named beside it',
 test('every job has a time limit, and every checkout leaves no credentials behind', () => {
   assert.ok(all.size >= 6, [...all.keys()].join(', '));
   for (const [id, lines] of all) {
-    assert.ok(lines.some(line => /^ {4}timeout-minutes: \d+$/.test(line)), `${id} has no timeout-minutes`);
+    if (id === 'rust') {
+      assert.ok(lines.includes("    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 30 }}"), 'allow time for a cold Windows build and cache upload');
+    } else {
+      assert.ok(lines.some(line => /^ {4}timeout-minutes: \d+$/.test(line)), `${id} has no timeout-minutes`);
+    }
     lines.forEach((line, at) => {
       if (/uses: actions\/checkout@/.test(line)) assert.match(lines.slice(at + 1, at + 3).join('\n'), /persist-credentials: false/, `${id} keeps the checkout's token`);
     });
@@ -78,6 +82,14 @@ test('the scripts and Rust legs run across Linux, macOS and Windows, and UI brow
 
   const ui = job('ui-browser');
   assert.match(ui, /node --test apps\/ui\/test\/browser\.test\.mjs/);
+});
+
+test('sync throughput runs independently of native tests in the full release profile', () => {
+  const throughput = job('rust-throughput');
+  assert.match(throughput, /\["ubuntu-latest", "windows-latest"\]/);
+  assert.equal(throughput.match(/^    if: .+$/m)?.[0], job('rust').match(/^    if: .+$/m)?.[0]);
+  assert.match(throughput, /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk -- --ignored --nocapture/);
+  assert.doesNotMatch(throughput, /ci-pr-profile|CARGO_PROFILE_RELEASE/);
 });
 
 test('the sealed-session interop test runs on Linux against a pinned pre-sealed legion, never skipped', () => {
