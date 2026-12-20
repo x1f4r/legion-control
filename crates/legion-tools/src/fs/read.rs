@@ -1313,7 +1313,9 @@ mod tests {
         for n in 0..50 {
             fs::write(root.join(format!("file{:03}.jpg", (n * 17) % 50)), "").unwrap();
         }
-        #[cfg(unix)]
+        fs::write(root.join("f\u{fffd}"), b"valid replacement character").unwrap();
+        // APFS requires well-formed UTF-8. Exercise collisions with invalid bytes on Linux.
+        #[cfg(target_os = "linux")]
         for byte in [0xfe, 0xff] {
             use std::os::unix::ffi::OsStrExt;
             fs::write(
