@@ -8,6 +8,7 @@
 
 pub mod atomic;
 pub mod capped_alloc;
+pub mod clock;
 pub mod detach;
 pub mod display_awake;
 mod error;
@@ -16,6 +17,7 @@ pub mod fs_kind;
 pub mod hardware;
 pub mod lock;
 pub mod mem_limit;
+pub mod mounts;
 pub mod net_addr;
 pub mod open_regular;
 pub mod pipe;

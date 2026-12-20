@@ -344,8 +344,20 @@ impl RunOutput {
 ///
 /// If the requested executable does not exist, returns [`OsError::ProgramNotFound`] naming it.
 /// On timeout or cancellation, the entire process tree is stopped before returning.
+pub async fn run(options: RunOptions) -> Result<RunOutput> {
+    run_with_survivor(options).await.map(|(output, _)| output)
+}
+
+/// Like [`run`], and also returns the child wrapper when the process did not exit within
+/// `terminate_tree`'s post-kill wait (for example a child stuck in uninterruptible sleep `D` state)
+/// so callers holding a single-flight slot can keep it marked until the child actually exits.
 #[allow(unused_mut)]
-pub async fn run(mut options: RunOptions) -> Result<RunOutput> {
+pub(crate) async fn run_with_survivor(
+    mut options: RunOptions,
+) -> Result<(
+    RunOutput,
+    Option<Box<dyn process_wrap::tokio::ChildWrapper>>,
+)> {
     let started = Instant::now();
     let mut resolved = shell::resolve(&options.command)?;
 
@@ -371,25 +383,30 @@ pub async fn run(mut options: RunOptions) -> Result<RunOutput> {
     }
 
     if options.cancel.is_cancelled() {
-        return Ok(RunOutput {
-            exit_code: None,
-            signal: None,
-            stdout: CapturedOutput::default(),
-            stdout_bytes: Vec::new(),
-            stderr: CapturedOutput::default(),
-            timed_out: false,
-            cancelled: true,
-            killed_for_memory: false,
-            memory_watchdog_killed: false,
-            peak_rss_bytes: 0,
-            cpu_time: None,
-            duration: started.elapsed(),
-        });
+        return Ok((
+            RunOutput {
+                exit_code: None,
+                signal: None,
+                stdout: CapturedOutput::default(),
+                stdout_bytes: Vec::new(),
+                stderr: CapturedOutput::default(),
+                timed_out: false,
+                cancelled: true,
+                killed_for_memory: false,
+                memory_watchdog_killed: false,
+                peak_rss_bytes: 0,
+                cpu_time: None,
+                duration: started.elapsed(),
+            },
+            None,
+        ));
     }
 
     #[cfg(windows)]
     if let Some(policy) = options.sandbox.take() {
-        return platform::run_sandboxed(options, resolved, policy, started).await;
+        return platform::run_sandboxed(options, resolved, policy, started)
+            .await
+            .map(|output| (output, None));
     }
 
     let pre_spawn = prepare_sandbox(options.sandbox.as_ref(), &mut resolved)?;
@@ -548,25 +565,33 @@ pub async fn run(mut options: RunOptions) -> Result<RunOutput> {
         handle.abort();
     }
     tree_guard.disarm();
-    drop(child);
+    let surviving_child = if exit_status.is_none() {
+        Some(child)
+    } else {
+        drop(child);
+        None
+    };
 
     let (exit_code, signal) = exit_status.map_or((None, None), extract_status);
     let (stdout, stdout_bytes) = stdout_captured.unwrap_or_default();
     let (stderr, _) = stderr_captured.unwrap_or_default();
 
-    Ok(finalize_run_output(
-        exit_code,
-        signal,
-        stdout,
-        stdout_bytes,
-        stderr,
-        timed_out,
-        cancelled,
-        memory_watchdog_killed,
-        memory_limit,
-        peak_rss.load(Ordering::Relaxed),
-        cpu_time,
-        started.elapsed(),
+    Ok((
+        finalize_run_output(
+            exit_code,
+            signal,
+            stdout,
+            stdout_bytes,
+            stderr,
+            timed_out,
+            cancelled,
+            memory_watchdog_killed,
+            memory_limit,
+            peak_rss.load(Ordering::Relaxed),
+            cpu_time,
+            started.elapsed(),
+        ),
+        surviving_child,
     ))
 }
 
