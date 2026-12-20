@@ -2115,25 +2115,31 @@ mod tests {
         for i in 0..filler_count {
             std::fs::write(big.join(format!("filler-{i:05}.txt")), b"").unwrap();
         }
+        // Reserve the highest ID before seeding. The temporary root changes the hashes on
+        // every run, so a fixed number of later guesses may never outrank the first eight.
+        let mut stars: Vec<_> = (0..9).map(|i| big.join(format!("star-{i}.md"))).collect();
+        stars.sort_by_cached_key(|path| favorite_id("tower", &path.to_string_lossy()));
+        let late_path = stars.pop().unwrap();
+        let late_id = favorite_id("tower", &late_path.to_string_lossy());
         let mut ids = Vec::new();
-        for i in 0..8 {
-            let f = big.join(format!("star-{i}.md"));
-            std::fs::write(&f, b"x").unwrap();
-            if birth_time(&f).is_none() || !supports_stable_file_identity(&f) {
+        for f in &stars {
+            std::fs::write(f, b"x").unwrap();
+            if birth_time(f).is_none() || !supports_stable_file_identity(f) {
                 return;
             }
             ids.push(seed_favorite(
                 &paths,
                 "tower",
-                &f,
+                f,
                 FavoriteKind::File,
                 None,
                 false,
             ));
         }
+        assert!(ids.iter().all(|id| id < &late_id));
         refresh_blocking(&paths, "tower");
-        for i in 0..8 {
-            std::fs::remove_file(big.join(format!("star-{i}.md"))).unwrap();
+        for f in &stars {
+            std::fs::remove_file(f).unwrap();
         }
         let slow = RefreshBudget {
             max_entries_per_favorite: usize::MAX / 4,
@@ -2184,22 +2190,6 @@ mod tests {
         // Unmarked-first ordering (kills N1a-no-unmarked-first): a newly deleted star must be
         // processed in the very next tight pass ahead of the 8 already-marked stars even when its
         // id sorts last and `scan_cursor` is cleared.
-        let mut late_id = String::new();
-        let mut late_path = PathBuf::new();
-        let max_existing_id = ids.iter().max().cloned().unwrap_or_default();
-        for n in 0..128 {
-            let candidate = big.join(format!("zzz-late-star-{n}.md"));
-            let cand_id = favorite_id("tower", &candidate.to_string_lossy());
-            if cand_id > max_existing_id {
-                late_id = cand_id;
-                late_path = candidate;
-                break;
-            }
-        }
-        assert!(
-            !late_id.is_empty(),
-            "must find a favourite id greater than existing ids"
-        );
         std::fs::write(&late_path, b"late").unwrap();
         let seeded_late =
             seed_favorite(&paths, "tower", &late_path, FavoriteKind::File, None, false);
