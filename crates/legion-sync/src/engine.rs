@@ -2349,24 +2349,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                                 }
                                 anc_keys.push((anc.to_string(), k));
                             }
-                            let disk_absent = match self.fs.stat_live(&record.path) {
-                                Ok(None) => true,
-                                Ok(Some(_)) => false,
-                                // Only batch definitely absent paths. The ordinary placement
-                                // path can hold back a blocked item without stalling its peers.
-                                Err(
-                                    SyncError::Fs {
-                                        kind:
-                                            crate::error::FsErrorKind::Busy
-                                            | crate::error::FsErrorKind::PermissionDenied,
-                                        ..
-                                    }
-                                    | SyncError::InvalidPath { .. }
-                                    | SyncError::Conflict { .. },
-                                ) => false,
-                                Err(err) => return Err(err),
-                            };
-                            if local_absent && !anc_clash && disk_absent {
+                            if local_absent && !anc_clash && self.definitely_absent(&record.path)? {
                                 record.seq = remote.seq;
                                 batch_raw_by_seq.insert(remote.seq, remote.for_wire());
                                 seen_batch_paths.insert(record.path.clone());
@@ -2715,6 +2698,24 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         Ok(hs)
     }
 
+    // Fast paths need proof of absence. Leave inaccessible targets to normal per-record
+    // reconciliation so one blocked path cannot stop either rename detection or batching.
+    fn definitely_absent(&self, path: &str) -> Result<bool> {
+        match self.fs.stat_live(path) {
+            Ok(meta) => Ok(meta.is_none()),
+            Err(
+                SyncError::Fs {
+                    kind:
+                        crate::error::FsErrorKind::Busy | crate::error::FsErrorKind::PermissionDenied,
+                    ..
+                }
+                | SyncError::InvalidPath { .. }
+                | SyncError::Conflict { .. },
+            ) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Pairs delete + create records within one page that share an identical file hash already
     /// present on local disk so renames execute locally without transferring bytes.
     #[allow(clippy::type_complexity)]
@@ -2779,7 +2780,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 ..
             } = reconcile_record(&view, rec, peer_id, &meta, &caps, &self.ignore)
                 && view.get_record(&target.path).is_none_or(|r| r.deleted)
-                && self.fs.stat_live(&target.path)?.is_none()
+                && self.definitely_absent(&target.path)?
             {
                 let (del_idx, tombstone) = candidates.remove(0);
                 if paired_indices.contains_key(&del_idx) {

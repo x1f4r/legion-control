@@ -1661,3 +1661,24 @@ fn read_only_metadata_survives_staging_and_another_update() {
     assert_eq!(meta.mtime, later);
     assert_eq!(meta.mode, Some(0o444));
 }
+
+#[cfg(windows)]
+#[test]
+fn live_timestamp_update_preserves_windows_read_only_attribute() {
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = RealFs::open(tmp.path()).unwrap();
+    let path = tmp.path().join("file");
+    fs::write(&path, b"immutable bytes").unwrap();
+    let original = fs::metadata(&path).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).unwrap();
+    let time = Timestamp::new(1_795_608_000, 0);
+    let result = disk.set_live_metadata("file", time, None);
+    let after = fs::metadata(&path).unwrap();
+    fs::set_permissions(&path, original).unwrap();
+    result.unwrap();
+    assert!(after.permissions().readonly());
+    assert_eq!(disk.stat_live("file").unwrap().unwrap().mtime, time);
+    assert_eq!(fs::read(path).unwrap(), b"immutable bytes");
+}

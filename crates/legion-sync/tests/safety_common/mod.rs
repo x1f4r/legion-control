@@ -407,10 +407,14 @@ impl SyncFs for HookFs {
         self.inner.list_bin()
     }
     fn available_space_for(&self, rel_path: &str) -> legion_sync::Result<Option<u64>> {
-        self.inner.available_space_for(rel_path)
+        self.w("available_space_for", rel_path, |f| {
+            f.available_space_for(rel_path)
+        })
     }
     fn needs_local_staging(&self, rel_path: &str) -> legion_sync::Result<bool> {
-        self.inner.needs_local_staging(rel_path)
+        self.w("needs_local_staging", rel_path, |f| {
+            f.needs_local_staging(rel_path)
+        })
     }
     fn move_bin_to_live_no_replace(&self, b: &str, p: &str) -> legion_sync::Result<()> {
         self.w("move_bin_to_live_no_replace", p, |f| {

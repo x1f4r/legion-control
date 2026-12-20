@@ -227,7 +227,7 @@ fn check_free_space_for_file<F: SyncFs>(
     let Some(avail) = (match fs.available_space_for(path) {
         Ok(avail) => avail,
         Err(err) => {
-            if let Some(prob) = classify_local_placement_problem(fs, path, size, peer_id, &err) {
+            if let Some(prob) = classify_local_placement_problem(path, size, peer_id, &err) {
                 return Ok(Some(prob));
             }
             return Err(err);
@@ -250,8 +250,7 @@ fn check_free_space_for_file<F: SyncFs>(
     Ok(None)
 }
 
-fn classify_local_placement_problem<F: SyncFs>(
-    fs: &F,
+fn classify_local_placement_problem(
     path: &str,
     size: u64,
     peer_id: &str,
@@ -287,11 +286,22 @@ fn classify_local_placement_problem<F: SyncFs>(
             kind: FsErrorKind::PermissionDenied,
             detail,
             ..
-        } if !fs.capabilities().windows_naming => Some(SyncProblem {
+        } => Some(SyncProblem {
             path: path.to_string(),
             kind: ProblemKind::FilesystemError,
             peer: Some(peer_id.to_string()),
             sentence: format!("Permission denied placing '{path}': {detail}."),
+        }),
+        // A batch or free-space probe has no individual busy deferral path. Keep a
+        // retryable, visible record in that case, including on Windows.
+        SyncError::Fs {
+            kind: FsErrorKind::Busy,
+            ..
+        } => Some(SyncProblem {
+            path: path.to_string(),
+            kind: ProblemKind::FilesystemError,
+            peer: Some(peer_id.to_string()),
+            sentence: busy_defer_reason(path),
         }),
         SyncError::InvalidPath { reason, .. } => Some(SyncProblem {
             path: path.to_string(),
@@ -318,8 +328,11 @@ fn map_local_placement_result<F: SyncFs>(
 ) -> Result<ApplyOutcome> {
     match res {
         Ok(outcome) => Ok(outcome),
+        Err(err) if is_live_busy_error(fs, &err) => Ok(ApplyOutcome::Deferred {
+            reason: busy_defer_reason(path),
+        }),
         Err(err) => {
-            if let Some(prob) = classify_local_placement_problem(fs, path, size, peer_id, &err) {
+            if let Some(prob) = classify_local_placement_problem(path, size, peer_id, &err) {
                 Ok(ApplyOutcome::HoldBackLocal(prob))
             } else {
                 Err(err)
@@ -1359,36 +1372,35 @@ pub fn apply_decision<F: SyncFs, S: IndexStore>(
         } => {
             let existing = store.get_record(&record.path)?;
             if !record.deleted {
+                let blocked = |err| {
+                    map_local_placement_result(
+                        fs,
+                        &record.path,
+                        record.size,
+                        peer.member_id(),
+                        Err(err),
+                    )
+                };
                 match disk_matches_index(fs, &record.path, existing.as_ref()) {
                     Ok(true) => {}
                     Ok(false) => return handle_local_changed(fs, store, &record.path, now),
-                    Err(err) if is_live_busy_error(fs, &err) => {
-                        return Ok(ApplyOutcome::Deferred {
-                            reason: busy_defer_reason(&record.path),
-                        });
-                    }
-                    Err(err) => return Err(err),
+                    Err(err) => return blocked(err),
                 }
-            }
-            if update_disk_metadata && !record.deleted {
-                apply_live_metadata(fs, &record.path, record.mtime, record.mode)?;
-                let p = record.path.clone();
-                if fs.stat_live(&p)?.is_none() {
-                    return handle_local_changed(fs, store, &p, now);
+                if update_disk_metadata {
+                    apply_live_metadata(fs, &record.path, record.mtime, record.mode)?;
+                } else if let Some(ex) = existing {
+                    record.disk_mtime = record.disk_mtime.or(ex.disk_mtime);
+                    record.disk_change_id = record.disk_change_id.or(ex.disk_change_id);
                 }
-                record_disk_stat(fs, &p, &mut record)?;
-            } else if !record.deleted {
-                if let Some(ref ex) = existing {
-                    if record.disk_mtime.is_none() {
-                        record.disk_mtime = ex.disk_mtime;
+                if update_disk_metadata || record.disk_mtime.is_none() {
+                    match fs.stat_live(&record.path) {
+                        Ok(Some(stat)) => {
+                            record.disk_mtime = Some(stat.mtime);
+                            record.disk_change_id = stat.change_id;
+                        }
+                        Ok(None) => return handle_local_changed(fs, store, &record.path, now),
+                        Err(err) => return blocked(err),
                     }
-                    if record.disk_change_id.is_none() {
-                        record.disk_change_id = ex.disk_change_id;
-                    }
-                }
-                if record.disk_mtime.is_none() {
-                    let p = record.path.clone();
-                    record_disk_stat(fs, &p, &mut record)?;
                 }
             }
             let path = record.path.clone();
@@ -1408,7 +1420,12 @@ pub fn apply_decision<F: SyncFs, S: IndexStore>(
             meta.bump_version(&mut version);
             let seq = meta.next_seq();
             meta.record_change_mark(seq, now);
-            let stat = fs.stat_live(&path)?;
+            let stat = match fs.stat_live(&path) {
+                Ok(stat) => stat,
+                Err(err) => {
+                    return map_local_placement_result(fs, &path, 0, peer.member_id(), Err(err));
+                }
+            };
             let mtime = stat.as_ref().map_or(now, |m| m.mtime);
             let revived = IndexRecord {
                 path: path.clone(),
@@ -1505,37 +1522,34 @@ pub fn apply_local_rename<F: SyncFs, S: IndexStore>(
     let to_path = to_record.path.clone();
     let to_size = to_record.size;
 
-    match ensure_ancestors_are_dirs(fs, store, &to_path, now)? {
-        AncestorOutcome::Ready => {}
-        AncestorOutcome::ChangedRetry => return Ok(ApplyOutcome::LocalChangedRetry),
-        AncestorOutcome::Unstable => {
+    match ensure_ancestors_are_dirs(fs, store, &to_path, now) {
+        Ok(AncestorOutcome::Ready) => {}
+        Ok(AncestorOutcome::ChangedRetry) => return Ok(ApplyOutcome::LocalChangedRetry),
+        Ok(AncestorOutcome::Unstable) => {
             return Ok(ApplyOutcome::Deferred {
                 reason: format!("ancestor of '{to_path}' is currently being written"),
             });
         }
-        AncestorOutcome::Busy(reason) => return Ok(ApplyOutcome::Deferred { reason }),
+        Ok(AncestorOutcome::Busy(reason)) => return Ok(ApplyOutcome::Deferred { reason }),
+        Err(err) => {
+            return map_local_placement_result(fs, &to_path, to_size, peer_member, Err(err));
+        }
     }
 
     let existing_from = store.get_record(&from_path)?;
     match disk_matches_index(fs, &from_path, existing_from.as_ref()) {
         Ok(true) => {}
         Ok(false) => return handle_local_changed(fs, store, &from_path, now),
-        Err(err) if is_live_busy_error(fs, &err) => {
-            return Ok(ApplyOutcome::Deferred {
-                reason: busy_defer_reason(&from_path),
-            });
+        Err(err) => {
+            return map_local_placement_result(fs, &from_path, to_size, peer_member, Err(err));
         }
-        Err(err) => return Err(err),
     }
     match fs.stat_live(&to_path) {
         Ok(Some(_)) => return handle_local_changed(fs, store, &to_path, now),
         Ok(None) => {}
-        Err(err) if is_live_busy_error(fs, &err) => {
-            return Ok(ApplyOutcome::Deferred {
-                reason: busy_defer_reason(&to_path),
-            });
+        Err(err) => {
+            return map_local_placement_result(fs, &to_path, to_size, peer_member, Err(err));
         }
-        Err(err) => return Err(err),
     }
 
     let expected_from = snapshot_local(existing_from.as_ref());
@@ -1704,7 +1718,6 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                                 }
                                 Err(err) => {
                                     if let Some(prob) = classify_local_placement_problem(
-                                        fs,
                                         &path,
                                         target.size,
                                         peer.member_id(),
@@ -1722,7 +1735,6 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                             }
                             Err(err) => {
                                 if let Some(prob) = classify_local_placement_problem(
-                                    fs,
                                     &path,
                                     target.size,
                                     peer.member_id(),
@@ -1748,7 +1760,6 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                     Ok(_) => {}
                     Err(err) => {
                         if let Some(prob) = classify_local_placement_problem(
-                            fs,
                             &path,
                             target.size,
                             peer.member_id(),
@@ -1770,7 +1781,6 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                     }
                     Err(err) => {
                         if let Some(prob) = classify_local_placement_problem(
-                            fs,
                             &path,
                             target.size,
                             peer.member_id(),
@@ -1806,13 +1816,9 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
             let tmp_name = match alloc_tmp_name_for(fs, "fetch", &path) {
                 Ok(t) => t,
                 Err(err) => {
-                    if let Some(prob) = classify_local_placement_problem(
-                        fs,
-                        &path,
-                        target.size,
-                        peer.member_id(),
-                        &err,
-                    ) {
+                    if let Some(prob) =
+                        classify_local_placement_problem(&path, target.size, peer.member_id(), &err)
+                    {
                         out.held_back_local.push((remote_seq, path, prob));
                         continue;
                     }
@@ -1861,13 +1867,9 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                 }
                 Err(err) => {
                     let _ = fs.remove_tmp(&tmp_name);
-                    if let Some(prob) = classify_local_placement_problem(
-                        fs,
-                        &path,
-                        target.size,
-                        peer.member_id(),
-                        &err,
-                    ) {
+                    if let Some(prob) =
+                        classify_local_placement_problem(&path, target.size, peer.member_id(), &err)
+                    {
                         out.held_back_local.push((remote_seq, path, prob));
                         continue;
                     }
@@ -1956,7 +1958,7 @@ fn place_staged_chunk<F: SyncFs, S: IndexStore>(
             Err(err) => {
                 let _ = fs.remove_tmp(&tmp);
                 if let Some(prob) =
-                    classify_local_placement_problem(fs, &path, target.size, peer_id, &err)
+                    classify_local_placement_problem(&path, target.size, peer_id, &err)
                 {
                     out.held_back_local.push((remote_seq, path, prob));
                     continue;
@@ -1993,7 +1995,7 @@ fn place_staged_chunk<F: SyncFs, S: IndexStore>(
             Err(err) => {
                 let _ = fs.remove_tmp(&tmp);
                 if let Some(prob) =
-                    classify_local_placement_problem(fs, &path, target.size, peer_id, &err)
+                    classify_local_placement_problem(&path, target.size, peer_id, &err)
                 {
                     out.held_back_local.push((remote_seq, path, prob));
                     continue;
@@ -2044,7 +2046,7 @@ fn place_staged_chunk<F: SyncFs, S: IndexStore>(
             Err(err) => {
                 let _ = fs.remove_tmp(&tmp);
                 if let Some(prob) =
-                    classify_local_placement_problem(fs, &path, target.size, peer_id, &err)
+                    classify_local_placement_problem(&path, target.size, peer_id, &err)
                 {
                     out.held_back_local.push((remote_seq, path, prob));
                     continue;
@@ -2263,34 +2265,35 @@ fn apply_fetch<F: SyncFs, S: IndexStore>(
     } else {
         disk_matches_index(fs, &path, existing.as_ref())
     };
+    // Before writing intent, any blocked inspection must release our staged download.
+    let blocked = |store: &mut S, err: SyncError| {
+        if !err.is_crash() {
+            cleanup_staged_tmps(fs, store, &[staged_tmp.as_deref()])?;
+        }
+        map_local_placement_result(fs, &path, target.size, peer.member_id(), Err(err))
+    };
     match precheck_res {
         Ok(true) => {}
         Ok(false) => {
             cleanup_staged_tmps(fs, store, &[staged_tmp.as_deref()])?;
             return handle_local_changed(fs, store, &path, now);
         }
-        Err(err) if is_live_busy_error(fs, &err) => {
-            cleanup_staged_tmps(fs, store, &[staged_tmp.as_deref()])?;
-            return Ok(ApplyOutcome::Deferred {
-                reason: busy_defer_reason(&path),
-            });
-        }
-        Err(err) => {
-            if !err.is_crash() {
-                let _ = cleanup_staged_tmps(fs, store, &[staged_tmp.as_deref()]);
-            }
-            return map_local_placement_result(fs, &path, target.size, peer.member_id(), Err(err));
-        }
+        Err(err) => return blocked(store, err),
     }
 
     if let Some(ref loc) = existing
         && !loc.deleted
         && loc.kind == EntryKind::Dir
         && target.kind != EntryKind::Dir
-        && !fs.list_dir_live(&path)?.is_empty()
     {
-        cleanup_staged_tmps(fs, store, &[staged_tmp.as_deref()])?;
-        return Ok(ApplyOutcome::LocalChangedRetry);
+        match fs.list_dir_live(&path) {
+            Ok(children) if children.is_empty() => {}
+            Ok(_) => {
+                cleanup_staged_tmps(fs, store, &[staged_tmp.as_deref()])?;
+                return Ok(ApplyOutcome::LocalChangedRetry);
+            }
+            Err(err) => return blocked(store, err),
+        }
     }
 
     let expected_local = snapshot_local(existing.as_ref());
@@ -2299,7 +2302,10 @@ fn apply_fetch<F: SyncFs, S: IndexStore>(
         .as_ref()
         .is_some_and(|r| !r.deleted && r.kind == EntryKind::File)
     {
-        Some(alloc_tmp_name_for(fs, "claim", &path)?)
+        match alloc_tmp_name_for(fs, "claim", &path) {
+            Ok(name) => Some(name),
+            Err(err) => return blocked(store, err),
+        }
     } else {
         None
     };
@@ -2634,15 +2640,11 @@ fn apply_delete<F: SyncFs, S: IndexStore>(
     } else {
         disk_matches_index(fs, &path, existing.as_ref())
     };
+    let blocked = |err| map_local_placement_result(fs, &path, 0, peer_member, Err(err));
     match precheck_res {
         Ok(true) => {}
         Ok(false) => return handle_local_changed(fs, store, &path, now),
-        Err(err) if is_live_busy_error(fs, &err) => {
-            return Ok(ApplyOutcome::Deferred {
-                reason: busy_defer_reason(&path),
-            });
-        }
-        Err(err) => return map_local_placement_result(fs, &path, 0, peer_member, Err(err)),
+        Err(err) => return blocked(err),
     }
 
     // Item H: inspect directories before deleting!
@@ -2658,12 +2660,7 @@ fn apply_delete<F: SyncFs, S: IndexStore>(
             Err(err) if is_mid_apply_race_error(&err) => {
                 return handle_local_changed(fs, store, &path, now);
             }
-            Err(err) if is_live_busy_error(fs, &err) => {
-                return Ok(ApplyOutcome::Deferred {
-                    reason: busy_defer_reason(&path),
-                });
-            }
-            Err(err) => return Err(err),
+            Err(err) => return blocked(err),
         };
         if !children.is_empty() {
             let mut litter_files: Vec<(String, FsMeta)> = Vec::new();
@@ -2672,7 +2669,10 @@ fn apply_delete<F: SyncFs, S: IndexStore>(
 
             for name in children {
                 let child_rel = format!("{path}/{name}");
-                let child_meta = fs.stat_live(&child_rel)?;
+                let child_meta = match fs.stat_live(&child_rel) {
+                    Ok(meta) => meta,
+                    Err(err) => return blocked(err),
+                };
                 let is_dir = child_meta
                     .as_ref()
                     .is_some_and(|m| m.kind == EntryKind::Dir);
@@ -2692,7 +2692,11 @@ fn apply_delete<F: SyncFs, S: IndexStore>(
                 } else if ignore.is_custom_ignored(&child_rel, &name, is_dir)
                     || is_legion_inflight_name(&name)
                     || is_unsupported_symlink
-                    || (is_dir && dir_holds_only_local_non_synced_files(fs, &child_rel, ignore)?)
+                    || (is_dir
+                        && match dir_holds_only_local_non_synced_files(fs, &child_rel, ignore) {
+                            Ok(local_only) => local_only,
+                            Err(err) => return blocked(err),
+                        })
                 {
                     has_local_only = true;
                 } else {
@@ -2849,7 +2853,10 @@ fn apply_delete<F: SyncFs, S: IndexStore>(
         .as_ref()
         .is_some_and(|r| !r.deleted && r.kind == EntryKind::File)
     {
-        Some(alloc_tmp_name_for(fs, "delclaim", &path)?)
+        match alloc_tmp_name_for(fs, "delclaim", &path) {
+            Ok(name) => Some(name),
+            Err(err) => return blocked(err),
+        }
     } else {
         None
     };
@@ -3027,7 +3034,13 @@ fn apply_conflict_local_loses<F: SyncFs, S: IndexStore>(
             if !err.is_crash() {
                 let _ = cleanup_staged_tmps(fs, store, &[winner_tmp.as_deref()]);
             }
-            return Err(err);
+            return map_local_placement_result(
+                fs,
+                &orig_path,
+                winner_size,
+                peer.member_id(),
+                Err(err),
+            );
         }
     }
 
@@ -3534,7 +3547,13 @@ fn apply_conflict_remote_loses<F: SyncFs, S: IndexStore>(
             if !err.is_crash() {
                 let _ = cleanup_staged_tmps(fs, store, &[loser_tmp.as_deref()]);
             }
-            return Err(err);
+            return map_local_placement_result(
+                fs,
+                &orig_path,
+                loser_size,
+                peer.member_id(),
+                Err(err),
+            );
         }
     }
 
