@@ -906,8 +906,10 @@ mod tests {
         platform: Arc<SharePlatform>,
     }
 
-    fn generated_byte(i: u64) -> u8 {
-        (i.wrapping_mul(31) % 251) as u8
+    // The test stream repeats every 251 bytes. Start at the absolute offset so
+    // short reads, seeks and 64 KiB boundaries all preserve the same byte sequence.
+    fn generated_period(offset: u64) -> [u8; 251] {
+        std::array::from_fn(|i| (((offset + i as u64) * 31) % 251) as u8)
     }
 
     impl UploadByteSource for MemorySource {
@@ -941,8 +943,9 @@ mod tests {
                         buf[..n].copy_from_slice(&bytes[start..start + n]);
                     }
                     SourceSpec::Generated(_) => {
-                        for (k, slot) in buf[..n].iter_mut().enumerate() {
-                            *slot = generated_byte(self.pos + k as u64);
+                        let period = generated_period(self.pos);
+                        for chunk in buf[..n].chunks_mut(period.len()) {
+                            chunk.copy_from_slice(&period[..chunk.len()]);
                         }
                     }
                 }
@@ -1558,11 +1561,10 @@ mod tests {
             .remove("/home/me/Downloads/big.mov")
             .unwrap();
         assert_eq!(got.len() as u64, LEN);
-        assert!(
-            got.iter()
-                .enumerate()
-                .all(|(i, b)| *b == generated_byte(i as u64))
-        );
+        let expected = generated_period(0);
+        for chunk in got.chunks(expected.len()) {
+            assert_eq!(chunk, &expected[..chunk.len()]);
+        }
     }
 
     #[tokio::test]

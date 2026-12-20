@@ -1346,6 +1346,33 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.phase == 'bundle'
         with: *macos_desktop_deps
+      # The updater only builds release dependencies. For debug app tests
+      # and the media node, reuse the native job's dependencies read-only.
+      - &restore_native_debug
+        name: Restore native Rust dependencies
+        if: matrix.phase == 'bundle'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/build/
+            !target/debug/build/legion-*/**
+            target/aarch64-apple-ios*/debug/build/
+            !target/aarch64-apple-ios*/debug/build/legion-*/**
+          key: cargo-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - &seed_app_debug
+        name: Reuse native dependencies in the app target directory
+        if: matrix.phase == 'bundle'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest=apps/legion-app/src-tauri/target/debug
+          if [[ -d target/debug/build && ! -e "$dest/build" ]]; then
+            mkdir -p "$dest"
+            mv target/debug/build "$dest/build"
+          fi
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
@@ -1886,6 +1913,8 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.phase == 'bundle'
         with: *windows_desktop_deps
+      - *restore_native_debug
+      - *seed_app_debug
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
