@@ -528,6 +528,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_disk_and_quota_exhaustion_both_report_no_space() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+            assert_eq!(classify_io_error(&kind.into()), FsErrorKind::NoSpace);
+        }
+    }
+
+    #[test]
     fn windows_error_codes_classify_replacefilew_and_sharing_distinctly() {
         assert_eq!(
             classify_windows_error_code(1175),
