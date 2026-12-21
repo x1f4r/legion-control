@@ -6217,9 +6217,9 @@ a[data-entry-path] {
 }
 
 @media (hover: hover) {
-  .btn:not(:disabled, :active, .primary, .danger, [aria-pressed="true"]):hover,
+  .btn:not(:disabled, :active, .primary, .danger, .player-speed-btn, [aria-pressed="true"]):hover,
   .bar4 button:not(:disabled, :active):hover,
-  .grid .cell:not(.selected, :active):hover { background-color: var(--press-surface); }
+  .grid .cell:not(.selected, .picked, :active):hover { background-color: color-mix(in srgb, var(--press-surface) 60%, transparent); }
   .btn:is(.primary, .danger):not(:disabled, :active):hover { filter: brightness(1.09); }
   .nav a:not([aria-current]):hover,
   .nav .jump-trigger:hover,

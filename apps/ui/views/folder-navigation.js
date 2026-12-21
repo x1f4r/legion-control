@@ -82,7 +82,7 @@ export function useFolderNavigation({
     const target = pendingFocus.current || (!selecting && anchor.current);
     if (!selecting) anchor.current = null;
     pendingFocus.current = null;
-    if (target) focusEntry(target);
+    if (target) focusEntry(target, { restoring: true });
   }, [selecting]);
 
   // Loading the next page can insert new pictures above the focused "Other files" row.
@@ -94,10 +94,17 @@ export function useFolderNavigation({
     }
   }, [grid.length]);
 
-  function focusEntry(target) {
+  function focusEntry(target, { restoring = false } = {}) {
     const el = root.current?.querySelector(`a[data-entry-path="${CSS.escape(target)}"]`);
     if (el) {
       el.focus({ preventScroll: true });
+      // A click can land on a partially visible row. Keep it under the pointer
+      // when selection changes. Arrow keys still reveal the entire next row.
+      if (restoring) {
+        const pane = el.closest('.scroll-container')?.getBoundingClientRect();
+        const row = el.getBoundingClientRect();
+        if (pane && row.bottom > pane.top && row.top < pane.bottom) return;
+      }
       el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     } else {
       onReveal?.(target);

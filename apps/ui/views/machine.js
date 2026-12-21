@@ -854,9 +854,15 @@ function PowerTab({
 
   const pendingNotice = useRef(null);
   useEffect(() => {
-    if (result?.scheduled) pendingNotice.current?.focus({ preventScroll: true });
-    pendingNotice.current?.scrollIntoView({ block: 'start' });
-  }, [machine.name, status?.pending?.action]);
+    if (busy || !pendingNotice.current) return;
+    // The confirmation sheet returns focus to Restart as it closes. Reveal the
+    // pending action afterwards, keeping Cancel in reach on short screens.
+    const frame = requestAnimationFrame(() => {
+      if (result?.scheduled) pendingNotice.current?.focus({ preventScroll: true });
+      pendingNotice.current?.scrollIntoView({ block: 'start' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [machine.name, busy, result?.scheduled, status?.pending?.action]);
 
   async function load() {
     if (!machine.reachable) {
