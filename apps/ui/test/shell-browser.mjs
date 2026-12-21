@@ -41,6 +41,8 @@ browserTest('Shell: Jump to, keyboard and Back, filters and stable folder contro
       await page.evaluate(() => window.dispatchEvent(new HashChangeEvent('hashchange')));
       await waitForLayoutSettled(page);
       assert.ok(await field.isVisible(), 'A pending route notification must not dismiss Jump to');
+      await field.fill('tower reboot');
+      await page.getByRole('option', { name: /tower.*Power/i }).waitFor();
       await field.fill('tower files');
       assert.equal(await page.getByRole('option').count(), 1);
       await field.press('Enter');

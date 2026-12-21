@@ -2049,6 +2049,7 @@ export function FolderBrowser({
   showHidden,
   selecting,
   selectedPaths,
+  selectionAnchor,
   viewModeOverride,
   onViewModeResolved,
   onEntriesChange,
@@ -2748,7 +2749,8 @@ export function FolderBrowser({
       window.requestAnimationFrame(() => {
         const root = browserRootRef.current;
         if (!root || document.querySelector('.viewer, .scrim, dialog[open]')) return;
-        if (document.activeElement !== document.body && !root.contains(document.activeElement)) return;
+        // A keypress may have moved focus since the dialog closed or the layout switched.
+        if (document.activeElement !== document.body && (activeReturnTarget.restoreOnly || !root.contains(document.activeElement))) return;
         const target = activeReturnTarget.path;
         const row = root.querySelector(`a[data-entry-path="${CSS.escape(target)}"]`);
         if (row) row.focus({ preventScroll: true });
@@ -2821,7 +2823,7 @@ export function FolderBrowser({
   }, [link, handleNearEnd, quietRefreshSeq]);
 
   const selectEntry = useFolderNavigation({
-    root: browserRootRef, machine, path: resolvedPath, ordered, grid, selecting, selectedPaths,
+    root: browserRootRef, machine, path: resolvedPath, ordered, grid, selecting, selectedPaths, selectionAnchor,
     onSelect: reachable && !error && !loading ? onStartSelectWith : null,
     onToggle: onToggleSelect,
     onCancel: onEndSelect,
@@ -4409,9 +4411,14 @@ export function FilesView({
   // Keep the file path, not a row element that can disappear during a layout
   // switch. A dialog temporarily owns focus, including while its opener remounts.
   const focusedFile = useRef(null);
+  // The folder browser remounts at the split-view breakpoint. Keep both ends of a range.
+  const selectionAnchor = useRef(null);
+  const folderPane = useRef(null);
   useLayoutEffect(() => {
     focusedFile.current = null;
+    selectionAnchor.current = null;
     if (!activeFolderMachine) return;
+    if (folderPane.current) folderPane.current.scrollTop = 0;
     function rememberFocus(e) {
       if (!e.target.closest('[role="dialog"],dialog,.scrim')) focusedFile.current = e.target.dataset.entryPath;
     }
@@ -4422,7 +4429,7 @@ export function FilesView({
   useLayoutEffect(() => {
     const path = focusedFile.current;
     if (!dialogOpen && path && document.activeElement === document.body) {
-      setReturnTarget({ machine: activeFolderMachine, path, focus: true, token: ++returnTokenRef.current });
+      setReturnTarget({ machine: activeFolderMachine, path, focus: true, restoreOnly: true, token: ++returnTokenRef.current });
     }
   }, [wide, dialogOpen]);
 
@@ -5136,6 +5143,7 @@ export function FilesView({
           showHidden=${filesState.showHidden}
           selecting=${filesState.selecting}
           selectedPaths=${filesState.selectedPaths}
+          selectionAnchor=${selectionAnchor}
           viewModeOverride=${filesState.viewModeOverride}
           onViewModeResolved=${(m, rPath) => filesActions.setResolvedViewMode(m, rPath)}
           onEntriesChange=${(list, rPath) => {
@@ -5588,6 +5596,7 @@ export function FilesView({
         onLeftRefresh=${refreshFilesHome}
         rightTitle=${rightTitle}
         rightFact=${folderNote || rightFact}
+        rightBodyRef=${folderPane}
         rightTools=${rightTools}
         rightLabel=${rightLabel}
         rightEmpty=${rightEmpty}

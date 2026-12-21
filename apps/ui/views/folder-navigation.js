@@ -63,15 +63,16 @@ export function folderOrder(entries, mode) {
 }
 
 export function useFolderNavigation({
-  root, machine, path, ordered, grid, selecting, selectedPaths,
+  root, machine, path, ordered, grid, selecting, selectedPaths, selectionAnchor,
   onSelect, onToggle, onCancel, onReveal, onNavigate, onRename, onNewFolder, onGoTo, onDelete,
 }) {
-  const anchor = useRef(null);
+  const localAnchor = useRef(null);
+  const anchor = selectionAnchor || localAnchor;
   const pendingFocus = useRef(null);
   const typed = useRef({ prefix: '', time: 0 });
 
   useLayoutEffect(() => {
-    anchor.current = null;
+    if (!selecting) anchor.current = null;
     typed.current.prefix = '';
     pendingFocus.current = null;
   }, [machine, path]);

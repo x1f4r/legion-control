@@ -18,17 +18,19 @@ export function JumpButton({ onOpen, compact = false, disabled = false }) {
 
 function destinations({ deviceNoun, machines, tools, allowedSet, showOffline, technical }) {
   const places = [];
-  const add = (title, detail, icon, route) => places.push({ title, detail, icon, href: routeHref(route) });
+  const add = (title, detail, icon, route, aliases = '') =>
+    places.push({ title, detail, icon, href: routeHref(route), aliases });
   for (const [title, icon] of [['Machines', 'machines'], ['Files', 'files'], ['Activity', 'activity'],
     ['Actions', 'actions'], ['Settings', 'gear']]) {
-    add(title, 'Legion', icon, { section: title.toLowerCase() });
+    add(title, 'Legion', icon, { section: title.toLowerCase() }, title === 'Settings' ? 'technical details' : '');
   }
   for (const m of machines) {
     const checking = m.asking || m.status === 'asking';
     if (!showOffline && !m.reachable && !checking) continue;
     const state = m.reachable ? 'Machine' : checking ? 'Checking' : 'Offline';
     add(m.name, state, 'machines', { section: 'machines', machine: m.name });
-    if (m.reachable) add(m.name, 'Power', 'power', { section: 'machines', machine: m.name, tab: 'power' });
+    if (m.reachable) add(m.name, 'Power', 'power', { section: 'machines', machine: m.name, tab: 'power' },
+      'restart reboot sleep shut down shutdown');
     if (m.reachable) add(m.name, 'Files', 'files', { section: 'files', view: 'folder', machine: m.name });
   }
   add('Favourites', 'Files', 'star', { section: 'files', view: 'favourites' });
@@ -54,8 +56,8 @@ export function JumpDialog(props) {
   // Pin result order while open. A fleet refresh must not change what Enter opens.
   const [places] = useState(() => destinations(props));
   const terms = query.toLowerCase().trim().split(/\s+/);
-  const matches = places.filter(({ title, detail }) => {
-    const haystack = (title + ' ' + detail + (title === 'Settings' ? ' technical details' : '')).toLowerCase();
+  const matches = places.filter(({ title, detail, aliases }) => {
+    const haystack = [title, detail, aliases].join(' ').toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
 

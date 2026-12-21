@@ -2811,9 +2811,9 @@ button.row:active {
   top: 5px;
   padding: 1px 5px;
   border-radius: 5px;
-  background: rgb(0 0 0 / 0.55);
-  color: var(--accent);
-  font-size: 11px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 13px;
   line-height: 1.3;
 }
 
@@ -5905,6 +5905,25 @@ button.row:active {
   }
 }
 
+@media (max-height: 440px) and (orientation: landscape) {
+  .reader-viewer .viewer-top { padding-block: var(--safe-top) 0; }
+  .text-reader .viewer-text-bar { padding-block: 0; }
+  .reader-viewer .viewer-bar { padding-block: 0 var(--safe-bottom); }
+  .reader-viewer .bar4 button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding-block: 2px;
+  }
+  .reader-viewer .viewer-open-banner {
+    padding: 3px 8px;
+    margin: 0;
+    max-height: 24vh;
+    overflow: auto;
+  }
+}
+
 /* Only the trail scrolls sideways. Keep Up and Select in reach on a deep path. */
 .where.folder-path {
   overflow: visible;
@@ -5995,9 +6014,13 @@ a[data-entry-path] {
   -webkit-user-select: none;
 }
 
+/* Selection remounts swipe rows. Don't anchor a different file under the pointer. */
+.main:has(.folder-path),
+.split-right:has(.folder-path) > .split-body {
+  overflow-anchor: none;
+}
+
 @container shell (max-width: 819px) {
-  /* Selection remounts swipe rows. Browser anchoring on a sibling fights keyboard focus. */
-  .main:has(.folder-path) { overflow-anchor: none; }
   a[data-entry-path] {
     scroll-margin-top: 56px;
   }

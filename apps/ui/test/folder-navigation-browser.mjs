@@ -110,7 +110,32 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     await page.locator('header.top h1', { hasText: 'Documents' }).waitFor();
     await press('Escape');
     await focused('long-log.txt');
+
+    tracker.setStep('Reverse a selection across the split view breakpoint');
+    await page.waitForFunction(() => !history.state?.legionFilesSheet);
+    await press('Shift+ArrowUp');
+    await press('Shift+ArrowUp');
+    assert.equal(await picked(), 3);
+    await focused('Empty');
     await page.setViewportSize({ width: 1100, height: 720 });
+    await page.locator('.files-wide-tools.selection-tools').waitFor();
+    await focused('Empty');
+    await press('Shift+ArrowDown');
+    await press('Shift+ArrowDown');
+    assert.equal(await picked(), 1);
+    await press('Delete');
+    await sheet.getByText('Delete long-log.txt?').waitFor();
+
+    tracker.setStep('Selection keeps the same file under the pointer in a scrolled folder');
+    await page.goto(`${server.url}/?mock=large#/files/tower//home/me`);
+    const row = page.locator('a[data-entry-path][aria-label="Documents"]');
+    await row.waitFor();
+    await page.locator('.split-right .split-body').evaluate((el) => { el.scrollTop = 90; });
+    await waitForLayoutSettled(page);
+    const before = await row.boundingBox();
+    await row.click({ modifiers: ['Control'] });
+    await waitForLayoutSettled(page);
+    assert.equal((await row.boundingBox()).y, before.y);
 
     tracker.setStep('paging inserts new pictures above the focused row');
     await page.goto(`${server.url}/?mock=large#/files/tower//home/me/Archive5000`);
