@@ -852,6 +852,12 @@ function PowerTab({
   const [busy, setBusy] = useState(false);
   const on = targetFor(machine.name, nodeInfo?.node);
 
+  const pendingNotice = useRef(null);
+  useEffect(() => {
+    if (result?.scheduled) pendingNotice.current?.focus({ preventScroll: true });
+    pendingNotice.current?.scrollIntoView({ block: 'start' });
+  }, [machine.name, status?.pending?.action]);
+
   async function load() {
     if (!machine.reachable) {
       setStatus(null);
@@ -1020,7 +1026,7 @@ function PowerTab({
 
       ${status?.pending
         ? html`
-            <div class="notice">
+            <div class="notice" role="status" tabindex="-1" ref=${pendingNotice}>
               <strong>Pending ${status.pending.action} on ${machine.name}</strong>
               <span>Scheduled to run soon.</span>
               ${allowedSet?.has('power.cancel')
@@ -1096,8 +1102,7 @@ function PowerTab({
           ? html`<div class="empty">Loading power state…</div>`
           : null}
 
-      <p class="label">Power</p>
-      <div class="list power-actions">
+      <div class="list power-actions" aria-label="Power actions">
         ${actions.map((item) => {
           const allowed = allowedSet ? allowedSet.has(item.tool) : true;
           return html`

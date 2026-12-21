@@ -710,7 +710,7 @@ export function VideoPlayer({
     if (!el) return;
     el.inert = !ctrl.visible || pipActive || Boolean(panel);
     if (!panel && settingsTrigger.current) {
-      if (!el.inert && lastKeyNavRef.current) settingsTrigger.current.focus({ preventScroll: true });
+      if (!el.inert) settingsTrigger.current.focus({ preventScroll: true });
       settingsTrigger.current = null;
     }
     if ((!ctrl.visible || pipActive) && document.activeElement && el.contains(document.activeElement)) {

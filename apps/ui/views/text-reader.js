@@ -119,7 +119,10 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         setPages([page]);
       }
     } catch (err) {
-      if (!ctrl.signal.aborted) setError(plainErrorMessage(err, 'Could not load more text. Try again.'));
+      if (!ctrl.signal.aborted) {
+        setError(err?.code === 'not_found' ? 'This file is no longer available.'
+          : plainErrorMessage(err, 'Could not load more text. Try again.'));
+      }
     } finally {
       if (request.current === ctrl) {
         request.current = null;
@@ -293,7 +296,6 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
       }}>Wrap lines</button>
       ${start || hasMore ? html`<span class="reader-size-label" role="status">${seeking != null ? `Loading ${seeking}%…` : label}</span>` : null}
     </div>
-    ${error ? html`<div class="reader-error" role="alert">${error}</div>` : null}
     <div class="reader-scroll" ref=${scroller} tabindex="0" role="region" aria-label="File contents"
       onWheel=${(e) => { scrolling.current = e.deltaY > 0; }}
       onPointerDown=${(e) => { scrolling.current = e.pointerType === 'touch' || e.target === scroller.current; }}
@@ -310,5 +312,6 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         </button>
       </div>` : null}
     </div>
+    ${error ? html`<div class="reader-error" role="alert">${error}</div>` : null}
   `;
 }

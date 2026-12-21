@@ -1894,8 +1894,8 @@ button.row:active {
   background:
     linear-gradient(to right, var(--bg) 60%, transparent) left / 28px 100% local,
     linear-gradient(to left, var(--bg) 60%, transparent) right / 28px 100% local,
-    linear-gradient(to right, var(--line-strong), transparent) left / 12px 100%,
-    linear-gradient(to left, var(--line-strong), transparent) right / 12px 100%;
+    linear-gradient(to right, var(--line), transparent) left / 20px 100%,
+    linear-gradient(to left, var(--line), transparent) right / 20px 100%;
   background-repeat: no-repeat;
 }
 .tabs::-webkit-scrollbar { height: 3px; }
@@ -2786,6 +2786,14 @@ button.row:active {
 .grid .cell .cell-name .fn-dim {
   color: var(--dim);
   font-weight: 400;
+}
+
+.grid .cell .cell-name .fn-pending {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
 }
 
 .grid .cell .cell-name .fn-line {
@@ -4657,60 +4665,6 @@ button.row:active {
 
 
 
-.viewer-text-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 10px;
-  color: #aaa;
-  font-size: var(--text-sub);
-}
-
-.viewer-text-bar .btn {
-  color: var(--text);
-  border-color: var(--line-strong);
-}
-
-.viewer-text-bar .btn[aria-pressed="true"] {
-  border-color: var(--accent);
-  color: var(--accent-ink);
-  background: var(--accent);
-}
-
-.viewer-text {
-  margin: 0;
-  padding: 14px;
-  border-radius: var(--radius);
-  background: #141619;
-  color: #eceef0;
-  font: 13px/1.55 var(--mono);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  tab-size: 4;
-}
-
-.viewer-text.nowrap {
-  white-space: pre;
-  overflow-x: auto;
-  overflow-wrap: normal;
-}
-
-.viewer-text-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 12px;
-  color: #aaa;
-  font-size: var(--text-sub);
-}
-
-.viewer-text-foot .btn {
-  color: var(--text);
-  border-color: var(--line-strong);
-}
-
 .viewer-stage .said {
   max-width: min(320px, 100%);
   padding: 0 16px;
@@ -4725,6 +4679,10 @@ button.row:active {
   font-size: 17px;
   margin-bottom: 6px;
 }
+
+.reader-viewer .viewer-stage .said,
+.viewer-stage .said .notice,
+.viewer-stage .said .notice strong { color: var(--text); }
 
 .viewer-said-icon {
   width: 64px;
@@ -5232,7 +5190,6 @@ button.row:active {
   .swipe-action:active,
   .update-note-dismiss:active,
   .player-resume-btn:active,
-  .player-speed-menu button:active,
   .swatch:active {
     transform: none !important;
   }
@@ -5798,7 +5755,32 @@ button.row:active {
   background: var(--surface);
 }
 
+.viewer-text-bar .btn {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+
+.viewer-text-bar .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  background: var(--accent);
+}
+
+.text-reader .viewer-text.nowrap {
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.viewer-text-foot .btn {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+
 .text-reader .viewer-text-bar {
+  display: flex;
+  align-items: center;
+  font-size: var(--text-sub);
+  color: var(--dim);
   flex: none;
   flex-wrap: wrap;
   justify-content: flex-start;
@@ -5828,6 +5810,7 @@ button.row:active {
 }
 
 .text-reader input[type="range"] {
+  outline-offset: -3px;
   flex: 1;
   min-width: 50px;
   height: 44px;
@@ -5866,6 +5849,10 @@ button.row:active {
 }
 
 .text-reader .viewer-text {
+  margin: 0;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font: 16px/1.6 var(--mono);
   font-variant-ligatures: none;
   padding: clamp(14px, 3vw, 36px) var(--pad);
@@ -5883,6 +5870,8 @@ button.row:active {
 }
 
 .text-reader .viewer-text-foot {
+  display: flex;
+  align-items: center;
   position: sticky;
   left: 0;
   justify-content: center;
@@ -5891,6 +5880,8 @@ button.row:active {
 }
 
 .text-reader .reader-error {
+  max-height: 25%;
+  overflow: auto;
   color: var(--bad);
   font-size: var(--text-sub);
   padding: 6px var(--pad);
@@ -5969,20 +5960,29 @@ button.row:active {
   transform: rotate(180deg);
 }
 
+.folder-path .folder-select,
 .folder-path .range-hint {
-  font-size: var(--text-small);
+  flex: 0 0 5em;
+  text-align: center;
+}
+
+.folder-path .range-hint {
   color: var(--dim);
-  display: none;
+  visibility: hidden;
+  height: 0;
+  overflow: hidden;
 }
 
 @media (pointer: coarse) {
   .folder-path .range-hint {
+    visibility: visible;
     align-self: center;
     display: inline-flex;
     align-items: center;
     min-height: 40px;
   }
 
+  .range-hint small { white-space: normal; font-size: var(--text-small); line-height: 1.15; }
   .tabs button { height: 44px; border-radius: 22px; }
   .folder-path .folder-trail a {
     display: inline-flex;
@@ -6204,17 +6204,23 @@ a[data-entry-path] {
 }
 
 .selection-tools { min-height: var(--tap); }
-.selection-tools .btn:last-child { margin-left: auto; }
-.selection-tools .dim { font-size: var(--text-sub); }
+.selection-tools .btn:last-child { margin-left: auto; padding-inline: 6px; }
+.selection-tools .bar4 { grid-auto-columns: minmax(44px, auto); gap: 2px; flex: none; }
+.selection-tools .bar4 button { min-height: var(--tap); padding: 2px 6px; gap: 2px; }
+.selection-tools .bar4 button svg { width: 18px; height: 18px; }
 .folder-up:disabled { visibility: hidden; }
 @media (pointer: coarse) {
   .folder-up:disabled { display: none; }
 }
-@container shell (max-width: 1040px) {
-  .selection-tools .dim { display: none; }
+@container shell (min-width: 1100px) {
+  .selection-tools .bar4 button { display: flex; align-items: center; gap: 7px; padding-inline: 10px; font-size: var(--text-sub); }
 }
 
 @media (hover: hover) {
+  .btn:not(:disabled, :active, .primary, .danger, [aria-pressed="true"]):hover,
+  .bar4 button:not(:disabled, :active):hover,
+  .grid .cell:not(.selected, :active):hover { background-color: var(--press-surface); }
+  .btn:is(.primary, .danger):not(:disabled, :active):hover { filter: brightness(1.09); }
   .nav a:not([aria-current]):hover,
   .nav .jump-trigger:hover,
   .jump-place[aria-selected="false"]:hover,
@@ -6232,6 +6238,8 @@ a[data-entry-path] {
   outline-offset: -3px;
 }
 
+
+.settings-index .row .title { white-space: normal; }
 
 .settings-index svg,
 .action-library svg {

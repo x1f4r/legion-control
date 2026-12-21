@@ -39,7 +39,7 @@ export function FolderPath({ machine, path, crumbs, onNavigate, onSelect, select
         `)}
       </span>
       ${selecting
-        ? html`<span class="range-hint">Hold to select a range</span>`
+        ? html`<span class="range-hint"><small>Hold for range</small></span>`
         : onSelect && html`
             <button type="button" class="folder-select" onClick=${() => onSelect(null)}>
               Select
@@ -63,7 +63,7 @@ export function folderOrder(entries, mode) {
 }
 
 export function useFolderNavigation({
-  root, machine, path, ordered, grid, selecting, selectedPaths, selectionAnchor,
+  root, machine, path, ordered, grid, selecting, selectedPaths, selectionAnchor, focusedFile,
   onSelect, onToggle, onCancel, onReveal, onNavigate, onRename, onNewFolder, onGoTo, onDelete,
 }) {
   const localAnchor = useRef(null);
@@ -143,7 +143,10 @@ export function useFolderNavigation({
         return;
       }
       if (!inFolder && e.target !== document.body) return;
-      const index = inFolder ? ordered.findIndex((item) => item.path === focused.dataset.entryPath) : -1;
+      // While a virtual row remounts, extend a range from its path, not the top of the list.
+      const returning = !mod && key.startsWith('Arrow') ? focusedFile?.current : null;
+      const currentPath = inFolder ? focused.dataset.entryPath : returning;
+      const index = currentPath ? ordered.findIndex((item) => item.path === currentPath) : -1;
       const current = ordered[index];
       const parent = parentFilePath(path);
       if (mod && !e.altKey && key.toLowerCase() === 'a' && ordered.length) {

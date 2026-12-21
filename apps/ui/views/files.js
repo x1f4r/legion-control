@@ -2050,6 +2050,8 @@ export function FolderBrowser({
   selecting,
   selectedPaths,
   selectionAnchor,
+  folderPositions,
+  focusedFile,
   viewModeOverride,
   onViewModeResolved,
   onEntriesChange,
@@ -2731,6 +2733,39 @@ export function FolderBrowser({
   const visibleEntries = useMemo(() => ordered.slice(0, renderLimit), [ordered, renderLimit]);
   const hasMoreToRender = visibleEntries.length < entries.length;
 
+  // Back and Forward revisit a history entry. Jump and Go to folder start a new one,
+  // even when the path matches. Wait for the listing before restoring its own pane.
+  const visit = useRef(null);
+  useLayoutEffect(() => {
+    if (!folderPositions || !browserRootRef.current) return;
+    const pane = findScrollParent(browserRootRef.current);
+    const id = history.state?.legionFolder ?? performance.now();
+    if (!history.state?.legionFolder) {
+      try {
+        history.replaceState({ ...history.state, legionFolder: id }, '');
+      } catch {
+        // Embedded browsers can disable history updates.
+      }
+    }
+    visit.current = { pane, top: folderPositions.get(id) || 0 };
+    pane.scrollTop = 0;
+    const save = () => {
+      if (visit.current) return;
+      folderPositions.set(id, pane.scrollTop);
+      if (folderPositions.size > 100) folderPositions.delete(folderPositions.keys().next().value);
+    };
+    pane.addEventListener('scroll', save);
+    return () => pane.removeEventListener('scroll', save);
+  }, [folderPositions, machine, path, reachable]);
+
+  useLayoutEffect(() => {
+    const loaded = lastLoadRef.current;
+    if (!visit.current || loading || loaded?.machine !== machine || loaded.path !== path) return;
+    const { pane, top } = visit.current;
+    visit.current = null;
+    pane.scrollTop = top;
+  }, [machine, path, loading, entries]);
+
   const activeReturnTarget = useMemo(() => {
     if (!returnTarget || !returnTarget.path) return null;
     if (returnTarget.machine && returnTarget.machine !== machine) return null;
@@ -2824,6 +2859,7 @@ export function FolderBrowser({
 
   const selectEntry = useFolderNavigation({
     root: browserRootRef, machine, path: resolvedPath, ordered, grid, selecting, selectedPaths, selectionAnchor,
+    focusedFile,
     onSelect: reachable && !error && !loading ? onStartSelectWith : null,
     onToggle: onToggleSelect,
     onCancel: onEndSelect,
@@ -4413,12 +4449,10 @@ export function FilesView({
   const focusedFile = useRef(null);
   // The folder browser remounts at the split-view breakpoint. Keep both ends of a range.
   const selectionAnchor = useRef(null);
-  const folderPane = useRef(null);
   useLayoutEffect(() => {
     focusedFile.current = null;
     selectionAnchor.current = null;
     if (!activeFolderMachine) return;
-    if (folderPane.current) folderPane.current.scrollTop = 0;
     function rememberFocus(e) {
       if (!e.target.closest('[role="dialog"],dialog,.scrim')) focusedFile.current = e.target.dataset.entryPath;
     }
@@ -5095,10 +5129,15 @@ export function FilesView({
         filesActions.endSelect();
       },
       onBulkDelete(machine, items) {
-        requestDelete(machine, items);
+        const { ordered } = folderOrder(folderEntries, filesState.resolvedViewMode);
+        const selected = new Set(items.map(item => item.path));
+        const first = ordered.findIndex(item => selected.has(item.path));
+        const keep = item => !selected.has(item.path);
+        const next = ordered.find((item, index) => index > first && keep(item)) || ordered.findLast(keep);
+        requestDelete(machine, items, next?.path);
       },
     });
-  }, [filesActions, startDownload, toggleStar, requestDelete]);
+  }, [filesActions, startDownload, toggleStar, requestDelete, folderEntries, filesState.resolvedViewMode]);
 
   const openItemSheet = useCallback(
     (machine, entry, { canSelect = false } = {}) => {
@@ -5143,7 +5182,9 @@ export function FilesView({
           showHidden=${filesState.showHidden}
           selecting=${filesState.selecting}
           selectedPaths=${filesState.selectedPaths}
+          folderPositions=${filesActions.folderPositions}
           selectionAnchor=${selectionAnchor}
+          focusedFile=${focusedFile}
           viewModeOverride=${filesState.viewModeOverride}
           onViewModeResolved=${(m, rPath) => filesActions.setResolvedViewMode(m, rPath)}
           onEntriesChange=${(list, rPath) => {
@@ -5433,14 +5474,18 @@ export function FilesView({
           : null;
       if (filesState.selecting) {
         const sum = selectionSummary(folderEntries, filesState.selectedPaths);
+        rightFact = html`
+          <span class="split-fact" role="status">
+            ${sum.count} selected${sum.allSizesKnown ? ' · ' + formatBytes(sum.totalBytes) : ''}
+          </span>
+        `;
         const allPicked = folderEntries.length > 0 && sum.count === folderEntries.length;
         rightTools = html`
           <div class="files-wide-tools selection-tools">
             <button type="button" class="btn icon" aria-label="Stop selecting" onClick=${filesActions.endSelect}>
               <${Icon} name="close" />
             </button>
-            <strong role="status">${sum.count} selected</strong>
-            ${sum.allSizesKnown && html`<span class="dim">${formatBytes(sum.totalBytes)}</span>`}
+            <${SelectionActions} machine=${activeFolderMachine} caps=${folderCaps} sum=${sum} filesActions=${filesActions} />
             <button type="button" class="btn small quiet"
               onClick=${() => filesActions.toggleSelectAll(folderEntries)}>
               ${allPicked ? 'Deselect all' : 'Select all'}
@@ -5596,7 +5641,6 @@ export function FilesView({
         onLeftRefresh=${refreshFilesHome}
         rightTitle=${rightTitle}
         rightFact=${folderNote || rightFact}
-        rightBodyRef=${folderPane}
         rightTools=${rightTools}
         rightLabel=${rightLabel}
         rightEmpty=${rightEmpty}
@@ -6134,6 +6178,59 @@ const SEARCH_KIND_CHIPS = [
   { id: 'folder', label: 'Folders' },
 ];
 
+function SelectionActions({ machine, caps, sum, filesActions }) {
+  const disabled = sum.count === 0 || !machine;
+  return html`
+    <div class="bar4">
+      ${caps?.hasTransfer || caps?.hasDownload
+        ? html`
+            <button
+              type="button"
+              disabled=${disabled}
+              onClick=${() => filesActions.bulkSend(machine, sum.items)}
+            >
+              <${Icon} name="send" />Send to
+            </button>
+          `
+        : null}
+      ${caps?.hasDownload
+        ? html`
+            <button
+              type="button"
+              disabled=${disabled || sum.fileCount === 0}
+              onClick=${() => filesActions.bulkDownload(machine, sum.items)}
+            >
+              <${Icon} name="download" />Download
+            </button>
+          `
+        : null}
+      ${caps?.hasFavWrite
+        ? html`
+            <button
+              type="button"
+              disabled=${disabled}
+              onClick=${() => filesActions.bulkStar(machine, sum.items)}
+            >
+              <${Icon} name="star" />Star
+            </button>
+          `
+        : null}
+      ${caps?.hasRemove
+        ? html`
+            <button
+              type="button"
+              class="danger"
+              disabled=${disabled}
+              onClick=${() => filesActions.bulkDelete(machine, sum.items)}
+            >
+              <${Icon} name="bin" />Delete
+            </button>
+          `
+        : null}
+    </div>
+  `;
+}
+
 export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
   const { caps, selecting, selectedPaths, entries, resolvedPath, sortPref, kindFilter = '', resolvedViewMode } = filesState;
   const [searchInput, setSearchInput] = useState(route.query?.q || '');
@@ -6145,56 +6242,9 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
   if (selecting) {
     const sum = selectionSummary(entries, selectedPaths);
     const machine = route.machine || filesState.machine;
-    const disabled = sum.count === 0 || !machine;
     return html`
       <div class="dock">
-        <div class="bar4">
-          ${caps?.hasTransfer || caps?.hasDownload
-            ? html`
-                <button
-                  type="button"
-                  disabled=${disabled}
-                  onClick=${() => filesActions.bulkSend(machine, sum.items)}
-                >
-                  <${Icon} name="send" />Send to
-                </button>
-              `
-            : null}
-          ${caps?.hasDownload
-            ? html`
-                <button
-                  type="button"
-                  disabled=${disabled || sum.fileCount === 0}
-                  onClick=${() => filesActions.bulkDownload(machine, sum.items)}
-                >
-                  <${Icon} name="download" />Download
-                </button>
-              `
-            : null}
-          ${caps?.hasFavWrite
-            ? html`
-                <button
-                  type="button"
-                  disabled=${disabled}
-                  onClick=${() => filesActions.bulkStar(machine, sum.items)}
-                >
-                  <${Icon} name="star" />Star
-                </button>
-              `
-            : null}
-          ${caps?.hasRemove
-            ? html`
-                <button
-                  type="button"
-                  class="danger"
-                  disabled=${disabled}
-                  onClick=${() => filesActions.bulkDelete(machine, sum.items)}
-                >
-                  <${Icon} name="bin" />Delete
-                </button>
-              `
-            : null}
-        </div>
+        <${SelectionActions} machine=${machine} caps=${caps} sum=${sum} filesActions=${filesActions} />
       </div>
     `;
   }

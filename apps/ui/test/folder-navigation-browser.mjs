@@ -127,19 +127,27 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     await sheet.getByText('Delete long-log.txt?').waitFor();
 
     tracker.setStep('Selection keeps the same file under the pointer in a scrolled folder');
-    await page.goto(`${server.url}/?mock=large#/files/tower//home/me`);
-    const row = page.locator('a[data-entry-path][aria-label="Documents"]');
-    await row.waitFor();
-    await page.locator('.split-right .split-body').evaluate((el) => { el.scrollTop = 90; });
+    await page.goto(`${server.url}/?mock=large#/files/tower//home/me/Archive5000`);
+    await page.locator('.vlist-item').first().waitFor();
+    const pane = page.locator('.split-right .split-body');
+    await pane.evaluate(el => { el.scrollTop = 1500; });
     await waitForLayoutSettled(page);
+    const bottom = await pane.locator('a[data-entry-path]').evaluateAll(rows =>
+      rows.filter(row => row.getBoundingClientRect().bottom <= innerHeight).at(-1).ariaLabel);
+    const row = pane.locator(`a[data-entry-path][aria-label="${bottom}"]`);
     const before = await row.boundingBox();
     await row.click({ modifiers: ['Control'] });
     await waitForLayoutSettled(page);
     assert.equal((await row.boundingBox()).y, before.y);
+    await press('Escape');
+    await page.waitForFunction(() => !history.state?.legionFilesSelect);
+    await page.locator('.nav a[href="#/activity"]').click();
+    await page.locator('.split-right .split-body .vlist-item').first().waitFor({ state: 'detached' });
+    await page.goBack();
+    await page.waitForFunction(() => Math.abs(document.querySelector('.split-right .split-body')?.scrollTop - 1500) < 1);
 
     tracker.setStep('paging inserts new pictures above the focused row');
-    await page.goto(`${server.url}/?mock=large#/files/tower//home/me/Archive5000`);
-    await page.locator('.vlist-item').first().waitFor();
+    await pane.evaluate(el => { el.scrollTop = 0; });
     await page.getByRole('button', { name: 'Show as grid' }).click();
     await cells.first().focus();
     await press('End');

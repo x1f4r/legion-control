@@ -355,8 +355,6 @@ function App() {
   const popStateInterceptorRef = useRef(null);
   const swipeRef = useRef(null);
   const touchSwipeRef = useRef(null);
-  const scrollByFolderRef = useRef(new Map());
-  const pendingScrollRestoreKeyRef = useRef(null);
   const filesHistoryDepthRef = useRef(0);
   const viewerHistoryPushedRef = useRef(false);
   const pendingReplaceAfterPopRef = useRef(null);
@@ -879,33 +877,6 @@ function App() {
     }
   }, [wide, route.section, route.machine, route.tab, route.tool, route.action, route.jobId, route.page, route.sub]);
 
-  // Mark pending scroll restore only when navigating to a different Files folder (never on live refresh).
-  useEffect(() => {
-    if (route.section !== 'files' || route.view !== 'folder' || route.viewer) {
-      pendingScrollRestoreKeyRef.current = null;
-      return;
-    }
-    pendingScrollRestoreKeyRef.current = `${route.machine || ''}\0${route.path || '~'}`;
-  }, [route.section, route.view, route.machine, route.path, route.viewer]);
-
-  // Restore saved folder scroll position once when arriving at a Files folder (e.g. via Back).
-  useEffect(() => {
-    if (route.section !== 'files' || route.view !== 'folder' || route.viewer) return;
-    const key = `${route.machine || ''}\0${route.path || '~'}`;
-    if (pendingScrollRestoreKeyRef.current !== key) return;
-    const saved = scrollByFolderRef.current.get(key);
-    if (typeof saved === 'number' && saved > 0 && filesMeta.entries.length === 0) {
-      return;
-    }
-    pendingScrollRestoreKeyRef.current = null;
-    if (mainRef.current) {
-      const target = typeof saved === 'number' ? saved : 0;
-      window.requestAnimationFrame(() => {
-        if (mainRef.current) mainRef.current.scrollTop = target;
-      });
-    }
-  }, [route.section, route.view, route.machine, route.path, route.viewer, filesMeta.entries.length]);
-
   useEffect(() => {
     const el = shellRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
@@ -927,9 +898,6 @@ function App() {
       const prevRoute = routeRef.current;
       if (wakeControllerRef.current) {
         wakeControllerRef.current.leaveScreen();
-      }
-      if (prevRoute?.section === 'files' && prevRoute.view === 'folder' && !prevRoute.viewer && mainRef.current) {
-        scrollByFolderRef.current.set(`${prevRoute.machine || ''}\0${prevRoute.path || '~'}`, mainRef.current.scrollTop);
       }
       const next = parseRoute(window.location.hash);
       if (next.section !== 'files') {
@@ -2071,12 +2039,10 @@ function App() {
 
   const filesActions = useMemo(
     () => ({
+      folderPositions: new Map(),
       pushHref(href) {
         const pushDirect = (targetHref) => {
           const cur = routeRef.current;
-          if (cur?.section === 'files' && cur.view === 'folder' && !cur.viewer && mainRef.current) {
-            scrollByFolderRef.current.set(`${cur.machine || ''}\0${cur.path || '~'}`, mainRef.current.scrollTop);
-          }
           if (targetHref && targetHref !== window.location.hash) {
             const parsedTarget = parseRoute(targetHref);
             const sameUnderlyingRoute =
@@ -2369,7 +2335,7 @@ function App() {
       (route.section === 'actions' && Boolean(route.allTools)));
   const hasFilesDock =
     (route.section === 'files' &&
-      (filesSelecting || (!wide && (isFilesRoot || isFilesFolder || isFilesSearch)))) ||
+      !wide && (filesSelecting || isFilesRoot || isFilesFolder || isFilesSearch)) ||
     isPhoneMachineFiles;
   const hasDock = isActionsRoot || isPhoneCommand || hasFilesDock;
 
