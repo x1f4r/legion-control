@@ -3545,8 +3545,11 @@ try {
   if ($stillUp) {
     $oldAlive = Test-PidAlive $oldPid
     $dirProcs = @(Get-InstallDirProcesses $env:LEGION_INSTALL_DIR)
-    Complete-Deferral "install still in use after ${preWaitSecs}s (oldAlive=$oldAlive, dirProcs=$($dirProcs.Count))"
-    exit 0
+    # The last process may have exited during the final wait or scan.
+    if ($oldAlive -or $dirProcs.Count -gt 0) {
+      Complete-Deferral "install still in use after ${preWaitSecs}s (oldAlive=$oldAlive, dirProcs=$($dirProcs.Count))"
+      exit 0
+    }
   }
   Write-Log "old instance exited cleanly"
   Start-Sleep -Milliseconds 250
