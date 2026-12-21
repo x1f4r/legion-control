@@ -14,7 +14,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   const [size, setSize] = useState(settings.fontSize);
   const latestSize = useRef(size);
   latestSize.current = size;
-  const [wrap, setWrap] = useState(() => readTextWrapPreference(storage));
+  const [wrap, setWrap] = useState(() => readTextWrapPreference(storage, prose));
   const [pages, setPages] = useState([first]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -84,9 +84,13 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     setBusy(true);
     setError('');
     try {
-      const page = await readTextRange(
-        (at, length) => read(at, length, ctrl.signal), offset, limit, total, !after,
-      );
+      const readRange = (at, length) => read(at, length, ctrl.signal);
+      let page = await readTextRange(readRange, offset, limit, total, !after);
+      // A log can grow between reads. Follow its new end once, never chase a live writer.
+      if (target === 1 && page.end < page.size && !ctrl.signal.aborted) {
+        const tail = Math.max(0, page.size - TEXT_CHUNK_BYTES);
+        page = await readTextRange(readRange, tail, page.size, page.size, true);
+      }
       if (ctrl.signal.aborted) return;
       if (before && page.end !== start) throw new Error('The file changed. Close it and open it again.');
       const el = scroller.current;
@@ -101,7 +105,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         setPages(after ? [kept, page] : [page, kept]);
       } else {
         // Keep the byte selected when the request began, even if a log grew meanwhile.
-        pending.current = { target: target * total / page.size };
+        pending.current = { target: target === 1 ? 1 : target * total / page.size };
         setPages([page]);
       }
     } catch (err) {
@@ -115,7 +119,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     }
   }
 
-  function seek(value) {
+  function seek(value, refreshEnd = false) {
     restoring.current = null;
     scrolling.current = false;
     setDrag(null);
@@ -124,7 +128,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
       request.current = null;
       setBusy(false);
     }
-    if (value * total >= start && value * total <= end) {
+    if (!refreshEnd && value * total >= start && value * total <= end) {
       setSeeking(null);
       setError('');
       scrollToPosition(value);
@@ -160,7 +164,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     const rect = next?.range && el.contains(next.range.startContainer)
       ? next.range.getBoundingClientRect() : null;
     if (rect?.height > 0) {
-      el.scrollTop += rect.top - next.top;
+      el.scrollTop += rect.top - el.getBoundingClientRect().top - next.top;
       updatePosition();
     } else if (next?.anchor != null) {
       const kept = el.querySelector('[data-offset="' + next.anchor + '"]');
@@ -169,12 +173,32 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     } else {
       scrollToPosition(next?.target ?? position.current);
     }
+    // A percentage alone loses the visible line when a narrow screen rewraps a log.
+    // Sample after scrolling settles so caret hit-testing stays off the scroll path.
+    let width = el.clientWidth;
+    let line = visibleLine();
+    let timer;
+    function remember() {
+      if (el.clientWidth !== width) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => { line = visibleLine(); }, 80);
+    }
     const observer = new ResizeObserver(() => {
       scrolling.current = false;
-      scrollToPosition(position.current);
+      if (el.clientWidth !== width && line) {
+        el.scrollTop += line.range.getBoundingClientRect().top - el.getBoundingClientRect().top - line.top;
+        updatePosition();
+      } else scrollToPosition(position.current);
+      width = el.clientWidth;
+      line = visibleLine();
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    el.addEventListener('scroll', remember);
+    return () => {
+      clearTimeout(timer);
+      el.removeEventListener('scroll', remember);
+      observer.disconnect();
+    };
   }, [pages, size, wrap]);
 
   useLayoutEffect(() => {
@@ -182,7 +206,10 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || document.querySelector('.scrim')) return;
       if (e.target.closest?.('input, textarea, select, [contenteditable]')) return;
       const el = scroller.current;
-      if (e.key === 'Home' || e.key === 'End') seek(e.key === 'Home' ? 0 : 1);
+      if (e.key === 'Home') seek(0);
+      else if (e.key === 'End') {
+        if (!e.repeat) seek(1, true);
+      }
       else if (e.key === 'PageDown' || e.key === 'PageUp') {
         scrolling.current = true;
         el.scrollTop += (e.key === 'PageDown' ? 1 : -1) * Math.max(1, el.clientHeight - 2 * size);
@@ -198,8 +225,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
 
   // Hold a visible character still when the line breaks change. Fall back to the
   // current fraction on engines without either caret hit-testing API.
-  function rememberLine() {
-    scrolling.current = false;
+  function visibleLine() {
     const el = scroller.current;
     if (!el.scrollTop || el.scrollTop + el.clientHeight >= el.scrollHeight) return;
     const pre = el.querySelector('pre');
@@ -216,7 +242,12 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     range.setStart(node, offset);
     range.setEnd(node, offset + 1);
     const rect = range.getBoundingClientRect();
-    if (rect.height > 0) pending.current = { range, top: rect.top };
+    if (rect.height > 0) return { range, top: rect.top - el.getBoundingClientRect().top };
+  }
+
+  function rememberLine() {
+    scrolling.current = false;
+    pending.current = visibleLine();
   }
 
   function changeSize(next) {
@@ -249,7 +280,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         disabled=${size >= 28} onClick=${() => changeSize(size + 2)}>A+</button>
       <button type="button" class="btn small" aria-pressed=${String(wrap)} onClick=${() => {
         rememberLine();
-        writeTextWrapPreference(storage, !wrap);
+        writeTextWrapPreference(storage, !wrap, prose);
         setWrap(!wrap);
       }}>Wrap lines</button>
       ${start || hasMore ? html`<span class="reader-size-label" role="status">${seeking != null ? `Loading ${seeking}%…` : label}</span>` : null}

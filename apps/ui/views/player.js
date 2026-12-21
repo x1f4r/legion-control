@@ -2170,9 +2170,10 @@ export function VideoPlayer({
           />
           <div class="player-controls">
             <button type="button" class="player-times" onClick=${() => updatePrefs({ remaining: !prefs.remaining })}
+              aria-label=${prefs.remaining ? 'Show total duration' : 'Show time remaining'}
               title=${prefs.remaining ? 'Show total duration' : 'Show time remaining'}>
-              <span>${formatPlayerTime(displayTime)}</span>
-              <span>${prefs.remaining ? formatRemainingTime(displayTime, duration) : formatPlayerTime(duration)}</span>
+              <span data-width=${formatPlayerTime(duration)}>${formatPlayerTime(displayTime)}</span>
+              <span data-width=${formatRemainingTime(0, duration)}>${prefs.remaining ? formatRemainingTime(displayTime, duration) : formatPlayerTime(duration)}</span>
             </button>
             <div class="player-controls-group">
               ${queue.prev

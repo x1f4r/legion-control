@@ -608,8 +608,8 @@ nothing without a word, daily actions in reach of the thumb, plain words first, 
   an approximate position for up to 40 files on this device. It reads up to 128 KiB at a time
   and displays at most two chunks. Scrolling near the end loads more. Use Load more to retry or
   Load previous to go back beyond the displayed text. Folder refreshes keep the current page
-  in place. Each read picks up changes in log size. Once the reader reaches the end, reopen
-  the file to see new lines. A change to file size or modification time starts a new reading
+  in place. Press End again to read newly appended lines. Prose and logs remember
+  their wrapping preferences separately. A change to file size or modification time starts a new reading
   position on reopen. Reopen a truncated file to read it afresh.
 - **When media is interrupted or will not play**: on a media error (for example a ticket expiring
   during a pause or a door restart), the viewer silently requests one fresh content address for the

@@ -7,7 +7,7 @@ by measurement, not taste alone.
 ## Finding things
 
 Use **Jump to** in the sidebar, the magnifying glass on a phone’s main screens, or
-**Ctrl+K** (**Command+K** on Mac) outside a text field. Type a machine name and “files”
+**Ctrl+K** (**Command+K** on Mac) from a screen or its search field. Type a machine name and “files”
 to go directly to its home folder. Use the arrow keys to choose a result, Enter to open
 it, and Escape or Back to dismiss. Results come from the current fleet and action list.
 Opening an action takes you to its setup screen. It never runs the action.

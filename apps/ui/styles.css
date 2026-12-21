@@ -997,6 +997,8 @@ a.machine:active {
 }
 
 .machine header strong {
+  flex-shrink: 0;
+  max-width: 55%;
   font: 600 17px var(--mono);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1060,8 +1062,9 @@ a.machine:active {
 .machine.off .machine-link,
 .machine.asking .machine-link {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 4px 10px;
   min-width: 0;
   text-decoration: none;
   color: inherit;
@@ -1069,12 +1072,19 @@ a.machine:active {
 
 .machine.off strong,
 .machine.asking strong {
+  max-width: calc(100% - 22px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font: 500 17px var(--mono);
 }
 
 .machine.off .machine-link span:last-child,
 .machine.asking .machine-link span:last-child {
   margin-left: auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--dim);
   font-size: var(--text-sub);
   white-space: nowrap;
@@ -3367,14 +3377,26 @@ button.row:active {
   white-space: nowrap;
 }
 
+/* Size each clock to its longest value, including the remaining-time sign. */
+.player-controls .player-times span {
+  display: inline-grid;
+  justify-items: start;
+}
+.player-controls .player-times span::after {
+  content: attr(data-width);
+  visibility: hidden;
+  height: 0;
+  overflow: hidden;
+}
 .player-controls .player-times span + span {
+  order: 2;
   color: #ffffffbf;
   font-weight: 450;
 }
 
-.player-controls .player-times span + span::before {
+.player-controls .player-times::before {
   content: '/';
-  margin-right: 7px;
+  order: 1;
   opacity: .7;
 }
 
@@ -4946,7 +4968,7 @@ button.row:active {
   color: var(--dim);
 }
 
-/* Non-modal banner in its own row between header and main so it never covers list rows or bottom thumb controls. */
+/* Overlay notifications without reflowing the folder. */
 .toast-banner {
   /* Share the main track without sizing it. Docks and navigation remain reachable. */
   grid-area: main;
@@ -4969,6 +4991,20 @@ button.row:active {
   border-radius: var(--radius);
   background: var(--surface);
   color: var(--text);
+}
+
+/* Short file confirmations share title space instead of hiding a thumbnail. */
+.toast-banner.file-note {
+  grid-area: bar;
+  inset: auto max(10px, var(--safe-right)) auto auto;
+  top: calc(var(--safe-top) + 4px);
+  padding-block: 0;
+  max-height: none;
+  max-width: 55%;
+}
+.app.split-screen .toast-banner.file-note {
+  grid-area: main;
+  top: 4px;
 }
 
 .toast-banner.error {
@@ -5670,8 +5706,11 @@ button.row:active {
 }
 
 /* Document reader. Keep both axes in a single native scroller, clear of the viewer controls. */
-.reader-viewer {
-  background: #0d0e10;
+.viewer.reader-viewer {
+  --accent: inherit;
+  --press-surface: inherit;
+  color: var(--text);
+  background: var(--bg);
   padding-inline: var(--safe-left) var(--safe-right);
 }
 
@@ -5681,8 +5720,7 @@ button.row:active {
   align-items: stretch;
   justify-content: flex-start;
   touch-action: auto;
-  background: #15171a;
-  color-scheme: dark;
+  background: var(--surface);
 }
 
 .text-reader .viewer-text-bar {
@@ -5692,14 +5730,22 @@ button.row:active {
   gap: 0 4px;
   padding: 5px 10px 6px;
   margin: 0;
-  background: #0d0e10;
+  background: var(--bg);
   font-variant-numeric: tabular-nums;
 }
+
+.reader-viewer :is(.viewer-top, .viewer-bar) { background: var(--bg); }
+.reader-viewer :is(.viewer-top .btn, .viewer-bar .bar4 button, .viewer-text, .btn:not([aria-pressed="true"])) {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+.reader-viewer .viewer-top .name small { color: var(--dim); }
+.reader-viewer .viewer-bar .bar4 button.active { color: var(--accent); }
 
 .text-reader .reader-percent {
   min-width: 4ch;
   text-align: right;
-  color: #eceef0;
+  color: var(--text);
 }
 
 .text-reader input[type="range"] {
@@ -5725,7 +5771,7 @@ button.row:active {
 
 .text-reader .reader-size-label {
   flex-basis: 100%;
-  color: #b7bec7;
+  color: var(--dim);
   font-size: var(--text-small);
   padding: 0 6px 3px;
 }
@@ -5833,6 +5879,17 @@ button.row:active {
 
 @media (pointer: coarse) {
   .folder-path .range-hint {
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+  }
+
+  .tabs button { height: 44px; border-radius: 22px; }
+  .tabs { scrollbar-width: thin; }
+  .tabs::-webkit-scrollbar { display: block; height: 3px; }
+  .tabs::-webkit-scrollbar-thumb { background: var(--line-strong); }
+  .folder-path .folder-trail a {
     display: inline-flex;
     align-items: center;
     min-height: 40px;

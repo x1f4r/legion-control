@@ -2330,6 +2330,10 @@ function App() {
     : null;
 
   const isFilesRoot = route.section === 'files' && route.view === 'home' && !route.viewer;
+  // The implicit desktop folder disappears on the phone Files home screen.
+  useEffect(() => {
+    if (isFilesRoot && !wide && filesSelecting && !filesSheet) filesActions.endSelect();
+  }, [isFilesRoot, wide, filesSelecting, filesSheet, filesActions]);
   const isFilesFolder = route.section === 'files' && route.view === 'folder';
   const isFilesSearch = route.section === 'files' && route.view === 'search';
 
@@ -2615,7 +2619,7 @@ function App() {
     function shortcut(e) {
       if (!canJump || e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.shiftKey ||
           !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'k') return;
-      if (e.target.closest?.('input, textarea, select, [contenteditable], [role="dialog"]')) return;
+      if (e.target.closest?.('input:not([type="search"]), textarea, select, [contenteditable], [role="dialog"]')) return;
       e.preventDefault();
       openJump();
     }
@@ -3195,7 +3199,9 @@ function App() {
                 ${visibleToast
                   ? html`
                       <div
-                        class=${visibleToast.tone === 'error' ? 'toast-banner error' : 'toast-banner'}
+                        class=${visibleToast.tone === 'error' ? 'toast-banner error'
+                          : isFilesFolder && !visibleToast.actionLabel && visibleToast.message.length <= 18
+                            ? 'toast-banner file-note' : 'toast-banner'}
                         role=${visibleToast.tone === 'error' ? 'alert' : 'status'}
                       >
                         <span>${visibleToast.message}</span>
@@ -3467,7 +3473,7 @@ function App() {
                   : null}
                 ${renderNav()}
                 ${jumpOpen && html`
-                  <${JumpDialog} machines=${machines} tools=${tools} allowedSet=${allowedSet}
+                  <${JumpDialog} deviceNoun=${deviceNoun} machines=${machines} tools=${tools} allowedSet=${allowedSet}
                     showOffline=${settings.showOffline !== false} technical=${settings.technical} onClose=${closeJump} />
                 `}
               </div>

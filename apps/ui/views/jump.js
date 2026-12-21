@@ -16,7 +16,7 @@ export function JumpButton({ onOpen, compact = false, disabled = false }) {
   `;
 }
 
-function destinations({ machines, tools, allowedSet, showOffline, technical }) {
+function destinations({ deviceNoun, machines, tools, allowedSet, showOffline, technical }) {
   const places = [];
   const add = (title, detail, icon, route) => places.push({ title, detail, icon, href: routeHref(route) });
   for (const [title, icon] of [['Machines', 'machines'], ['Files', 'files'], ['Activity', 'activity'],
@@ -28,11 +28,13 @@ function destinations({ machines, tools, allowedSet, showOffline, technical }) {
     if (!showOffline && !m.reachable && !checking) continue;
     const state = m.reachable ? 'Machine' : checking ? 'Checking' : 'Offline';
     add(m.name, state, 'machines', { section: 'machines', machine: m.name });
+    if (m.reachable) add(m.name, 'Power', 'power', { section: 'machines', machine: m.name, tab: 'power' });
     if (m.reachable) add(m.name, 'Files', 'files', { section: 'files', view: 'folder', machine: m.name });
   }
   add('Favourites', 'Files', 'star', { section: 'files', view: 'favourites' });
   add('Recent', 'Files', 'timer', { section: 'files', view: 'recent' });
-  for (const page of ['Connections', 'Appearance']) {
+  add('This ' + deviceNoun, 'Settings', 'machines', { section: 'settings', page: 'device' });
+  for (const page of ['Connections', 'Appearance', 'Refreshing', 'About']) {
     add(page, 'Settings', 'gear', { section: 'settings', page: page.toLowerCase() });
   }
   for (const { group, items } of buildActionGroups({ tools, allowedSet, technical })) {
@@ -53,7 +55,7 @@ export function JumpDialog(props) {
   const [places] = useState(() => destinations(props));
   const terms = query.toLowerCase().trim().split(/\s+/);
   const matches = places.filter(({ title, detail }) => {
-    const haystack = (title + ' ' + detail).toLowerCase();
+    const haystack = (title + ' ' + detail + (title === 'Settings' ? ' technical details' : '')).toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
 

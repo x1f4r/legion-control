@@ -6,8 +6,14 @@ import { routeHref } from '../lib/route.js';
 export function FolderPath({ machine, path, crumbs, onNavigate, onSelect, selecting }) {
   const trail = useRef(null);
   useLayoutEffect(() => {
-    if (trail.current) trail.current.scrollLeft = trail.current.scrollWidth;
-  }, [machine, path, selecting]);
+    const el = trail.current;
+    const reveal = () => { el.scrollLeft = el.scrollWidth; };
+    reveal();
+    // Select appears only after the listing arrives. Rotation can narrow the trail too.
+    const observer = new ResizeObserver(reveal);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [machine, path, selecting, Boolean(onSelect)]);
   const parent = parentFilePath(path);
   return html`
     <nav class="where folder-path" aria-label="Where this folder is">
@@ -72,8 +78,8 @@ export function useFolderNavigation({
 
   // Entering selection mode replaces swipe wrappers. Restore focus to the new anchor.
   useLayoutEffect(() => {
+    const target = pendingFocus.current || (!selecting && anchor.current);
     if (!selecting) anchor.current = null;
-    const target = pendingFocus.current;
     pendingFocus.current = null;
     if (target) focusEntry(target);
   }, [selecting]);
@@ -101,7 +107,8 @@ export function useFolderNavigation({
     if (!onSelect) return;
     if (!selecting) pendingFocus.current = target;
     if (range) {
-      const first = anchor.current || from || selectedPaths.values().next().value;
+      // Tab can move focus without going through the arrow-key handler.
+      const first = (!selecting && from) || anchor.current || from || selectedPaths.values().next().value;
       let start = ordered.findIndex((entry) => entry.path === first);
       if (start < 0) start = 0;
       const end = ordered.findIndex((entry) => entry.path === target);

@@ -60,21 +60,6 @@ export function VideoSettings({
     const sheet = content.current.closest('.sheet');
     sheet.scrollTop = 0;
     sheet.focus({ preventScroll: true });
-    function cycle(e) {
-      if (e.key !== 'Tab') return;
-      const controls = sheet.querySelectorAll('button, input, select');
-      const first = controls[0];
-      const last = controls[controls.length - 1];
-      if (e.shiftKey && (e.target === first || e.target === sheet)) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && e.target === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    }
-    sheet.addEventListener('keydown', cycle);
-    return () => sheet.removeEventListener('keydown', cycle);
   }, [page]);
 
   const sleepLabel = sleep ? new Date(sleep).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'Off';

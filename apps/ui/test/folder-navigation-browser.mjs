@@ -20,7 +20,6 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     await press('Space');
     assert.equal(await picked(), 1);
     await press('Meta+a');
-    await press('Control+a');
     assert.equal(await picked(), await page.locator('[data-entry-path]').count());
     await press('Escape');
     await focused('notes.txt');
@@ -50,6 +49,21 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     await press('Enter');
     const cells = page.locator('.grid a.cell');
     await cells.first().waitFor();
+    await press('a');
+    await focused('Arrival.mp4');
+    await press('Tab');
+    await focused('Beach.mp4');
+    await press('Shift+ArrowRight');
+    await press('Delete');
+    await sheet.getByText('Delete 2 items?').waitFor();
+    await press('Shift+Tab');
+    assert.ok(await sheet.locator(':focus').count(), 'focus must stay inside Delete');
+    await press('Escape');
+    await page.waitForFunction(() => !history.state?.legionFilesSheet);
+    await press('Control+a');
+    assert.equal(await picked(), await page.locator('[data-entry-path]').count());
+    await press('Escape');
+    await page.waitForFunction(() => !history.state?.legionFilesSelect);
     await cells.first().click({ modifiers: ['Control'] });
     await cells.nth(2).click({ button: 'right' });
     assert.equal(await picked(), 1, 'right-click must not extend the selection');
@@ -72,6 +86,7 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     await press('Enter');
     await page.locator('[data-entry-path][aria-label="Review"]').waitFor();
 
+    await page.waitForFunction(() => !history.state?.legionFilesSheet);
     tracker.setStep('paging inserts new pictures above the focused row');
     await page.goto(`${server.url}/?mock=large#/files/tower//home/me/Archive5000`);
     await page.locator('.vlist-item').first().waitFor();
@@ -91,7 +106,11 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     const phone = tracker.attach(await browser.newPage({
       viewport: { width: 360, height: 768 }, isMobile: true, hasTouch: true,
     }), { label: 'touch selection', collectConsole: errors, collectPage: errors });
-    await phone.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`);
+    await phone.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday/Raw`);
+    await phone.locator('.folder-select').waitFor();
+    assert.ok(await phone.locator('.folder-trail').evaluate((el) =>
+      el.scrollWidth - el.clientWidth - el.scrollLeft < 1), 'the current folder should be visible');
+    await phone.getByRole('button', { name: 'Up one folder' }).tap();
     await phone.locator('.folder-select').tap();
     const tiles = phone.locator('.cell');
     await tiles.first().tap();

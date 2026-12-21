@@ -3132,7 +3132,6 @@ export function FolderBrowser({
                 type="button"
                 class="btn icon"
                 aria-label=${effectiveMode === 'grid' ? 'Show as list' : 'Show as grid'}
-                aria-pressed=${effectiveMode === 'grid' ? 'true' : 'false'}
                 onClick=${onToggleView}
               >
                 <${Icon} name=${effectiveMode === 'grid' ? 'list' : 'grid'} />
@@ -5448,7 +5447,6 @@ export function FilesView({
               type="button"
               class="btn icon"
               aria-label=${filesState.resolvedViewMode === 'grid' ? 'Show as list' : 'Show as grid'}
-              aria-pressed=${filesState.resolvedViewMode === 'grid' ? 'true' : 'false'}
               onClick=${() => {
                 const next = filesState.resolvedViewMode === 'grid' ? 'list' : 'grid';
                 writeFolderViewMode(safeStorage(), activeFolderMachine, resolvedFolderPath, next);
@@ -6249,7 +6247,6 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
           type="button"
           class="btn icon"
           aria-label=${resolvedViewMode === 'grid' ? 'Show as list' : 'Show as grid'}
-          aria-pressed=${resolvedViewMode === 'grid' ? 'true' : 'false'}
           onClick=${() => {
             const next = resolvedViewMode === 'grid' ? 'list' : 'grid';
             writeFolderViewMode(safeStorage(), route.machine, resolvedPath || route.path, next);

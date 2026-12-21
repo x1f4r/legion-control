@@ -436,8 +436,12 @@ browserTest(
       'text viewer Load more append',
     );
     await page.locator('.viewer-top button[aria-label="Close"]').click();
-    // Reopen and verify Wrap lines preference was remembered.
+    // A wide log must not force prose offscreen. Each preference survives reopening.
     await page.locator('.list a.row', { hasText: 'README.md' }).click();
+    await page.locator('.viewer pre.viewer-text.prose').waitFor();
+    assert.equal(await wrapBtn.getAttribute('aria-pressed'), 'true');
+    await page.locator('.viewer-top button[aria-label="Close"]').click();
+    await page.locator('.list a.row', { hasText: 'long-log.txt' }).click();
     await page.locator('.viewer pre.viewer-text.nowrap').waitFor();
     await page.locator('.viewer-text-bar button', { hasText: 'Wrap lines' }).click(); // restore default wrap
     await page.locator('.viewer-top button[aria-label="Close"]').click();

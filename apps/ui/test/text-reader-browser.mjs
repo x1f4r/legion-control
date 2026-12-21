@@ -149,10 +149,14 @@ browserTest('Text reader: appending logs, folder refresh and virtual files repor
     assert.equal(await scroller.evaluate((el) => el.scrollTop), 5000);
     assert.equal((await text.textContent()).length, 262144);
     assert.deepEqual(await page.evaluate(() => window.reads), [0, 131072]);
+    await page.evaluate(() => window.showLog(3, 'Newest entry.\n'));
     await scroller.focus();
     await page.keyboard.press('End');
     await page.getByText('100%', { exact: true }).waitFor();
-    assert.ok((await text.textContent()).endsWith('Appended.\n'));
+    assert.ok((await text.textContent()).endsWith('Newest entry.\n'));
+    await page.evaluate(() => window.showLog(4, 'Tail update.\n'));
+    await page.keyboard.press('End');
+    await page.waitForFunction(() => document.querySelector('pre.viewer-text').textContent.endsWith('Tail update.\n'));
     await page.evaluate(() => window.showLog(3, '', '/proc/meminfo'));
     await page.getByText('MemTotal:   4096 kB', { exact: true }).waitFor();
     assert.equal(await text.evaluate((el) => getComputedStyle(el).fontFamily.includes('mono')), true);

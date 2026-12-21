@@ -350,7 +350,18 @@ export function Sheet({ title, onClose, children, className = '' }) {
       sheetRef.current.focus();
     }
     const onKey = (e) => {
-      if (e.key === 'Escape') {
+      const sheet = sheetRef.current;
+      if (e.defaultPrevented || !sheet || !sheet.contains(e.target)) return;
+      if (e.key === 'Tab') {
+        const controls = [...sheet.querySelectorAll('a[href],button,input,textarea,select,[tabindex]')]
+          .filter((el) => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length);
+        const first = controls[0] || sheet;
+        const last = controls.at(-1) || sheet;
+        if (e.target === sheet || e.target === (e.shiftKey ? first : last)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        }
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         onCloseRef.current();
       }
