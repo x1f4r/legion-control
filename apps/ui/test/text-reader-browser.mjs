@@ -191,6 +191,13 @@ browserTest('Text reader: drag returns to starting percentage without freezing p
     await page.mouse.move(box.x + 2, y);
     await page.mouse.up();
     assert.equal(await slider.inputValue(), '0');
+    // Background layout or paging can change the underlying percentage during a drag.
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2, y);
+    await scroll.evaluate((el) => { el.scrollTop = el.scrollHeight / 5; });
+    await waitForLayoutSettled(page);
+    await page.mouse.move(box.x + 2, y);
+    await page.mouse.up();
     await scroll.evaluate((el) => { el.scrollTop = el.scrollHeight / 3; });
     await waitForLayoutSettled(page);
     assert.ok(Number(await slider.inputValue()) > 10);

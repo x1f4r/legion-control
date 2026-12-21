@@ -448,6 +448,15 @@ browserTest(
           expectRightFactAlignedWithList: tab.expectRightFactAlignedWithList,
         });
 
+        if (tab.name === 'files' && vp.width === 1100) {
+          // A shorter font ascent must not let the Up icon set the breadcrumb baseline.
+          const split = page.locator('.split');
+          await split.evaluate((el) => el.style.setProperty('--sans', 'Arial, sans-serif'));
+          const { leftLabelBase, rightLabelBase } = await measureSplitGeometry(page);
+          assertNear(leftLabelBase.baseline, rightLabelBase.baseline, 1, 'files fallback font label baseline');
+          await split.evaluate((el) => el.style.removeProperty('--sans'));
+        }
+
         if (vp.width === 1440 && vp.height === 900 && SHOTS_DIR) {
           await setTheme(page, 'dark', tracker);
           await maybeShot(page, `${tab.name}-dark`);

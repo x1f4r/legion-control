@@ -3323,6 +3323,10 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     assert.equal(await autoplay.getAttribute('aria-checked'), 'false');
     await autoplay.tap();
     assert.equal(await video.evaluate((v) => v.loop), false);
+    await loop.tap();
+    await autoplay.tap();
+    assert.equal(await video.evaluate((v) => v.loop), true, 'turning off autoplay keeps the current loop');
+    await autoplay.tap();
     await setting('Sleep timer').tap();
     await page.getByText('5 minutes', { exact: true }).tap();
     await page.waitForFunction(() => typeof window.expireTimer === 'function');
@@ -3425,6 +3429,30 @@ browserTest('Player: active playback choices retain contrast on hover and press 
     await page.mouse.down();
     assert.equal(await close.evaluate((el) => getComputedStyle(el, '::before').backgroundColor), 'rgba(255, 255, 255, 0.16)');
     await page.mouse.up();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+browserTest('Player: platform fullscreen exit with settings open leaves a single Back to the folder', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = tracker.attach(await browser.newPage({ viewport: { width: 1100, height: 720 } }));
+    await page.goto(server.url + '/?mock=browser-fs#/files/tower/%2Fhome%2Fme%2FVideos%2FHoliday');
+    const arrival = page.locator('.grid a.cell[aria-label="Arrival.mp4"]');
+    await arrival.click();
+    await page.getByLabel('Full screen', { exact: true }).click();
+    await page.waitForFunction(() => history.state?.legionFullscreen);
+    await page.locator('.player-speed-btn').click();
+    await page.locator('.video-settings').waitFor();
+    await page.evaluate(() => document.exitFullscreen());
+    await page.locator('.video-settings').waitFor({ state: 'detached' });
+    assert.ok(await page.evaluate(() => Boolean(history.state?.legionViewerEntry)));
+    await page.evaluate(() => history.back());
+    await page.locator('.viewer').waitFor({ state: 'detached' });
+    await arrival.waitFor();
   } finally {
     await browser.close();
     await server.stop();

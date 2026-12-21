@@ -1240,7 +1240,10 @@ export function createFullscreenController({
         flushPopWaiters();
       }, 120);
       try {
-        history.back();
+        // A platform exit (e.g. desktop Escape) can dismiss fullscreen while
+        // playback settings still own the top entry. Return directly to the viewer.
+        if (history.state?.legionPlaybackSettings && history.go) history.go(-2);
+        else history.back();
       } catch {
         suppressNextPop = false;
         flushPopWaiters();

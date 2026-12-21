@@ -19,7 +19,9 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [percent, setPercent] = useState(0);
+  // Clear on release too. Native ranges omit change when dragged back to the start.
   const [drag, setDrag] = useState(null);
+  const dragStart = useRef(null);
   const scroller = useRef(null);
   const position = useRef(0);
   const restoring = useRef(null);
@@ -224,10 +226,10 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         type="range" min="0" max="100" step="1" value=${drag ?? percent}
         aria-label="Reading position" aria-valuetext=${`${drag ?? percent}%`}
         tabindex="0"
-        onInput=${(e) => {
-          // Native ranges can omit change when released at the starting value.
-          const value = e.currentTarget.valueAsNumber;
-          setDrag(value === percent ? null : value);
+        onPointerDown=${(e) => { dragStart.current = e.currentTarget.value; }}
+        onInput=${(e) => setDrag(e.currentTarget.valueAsNumber)}
+        onPointerUp=${(e) => {
+          if (e.currentTarget.value === dragStart.current) setDrag(null);
         }}
         onChange=${(e) => seek(Number(e.target.value) / 100)}
         onPointerCancel=${() => setDrag(null)}

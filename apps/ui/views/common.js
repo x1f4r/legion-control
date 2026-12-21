@@ -344,7 +344,7 @@ export function Sheet({ title, onClose, children, className = '' }) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const prev = document.activeElement;
     if (sheetRef.current) {
       sheetRef.current.focus();

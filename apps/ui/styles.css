@@ -5779,6 +5779,8 @@ button.row:active {
 }
 
 .folder-path .folder-up {
+  /* Keep the icon out of the breadcrumb text baseline. */
+  align-self: center;
   display: inline-flex;
   align-items: center;
   justify-content: center;

@@ -1131,7 +1131,7 @@ function useItemLongPress(onTrigger, { disabled = false } = {}) {
       if (firedRef.current) {
         return;
       }
-      onTrigger(payload);
+      onTrigger(payload, e);
     },
     [disabled, onTrigger, cancel],
   );
@@ -2829,9 +2829,11 @@ export function FolderBrowser({
     onGoTo,
     onDelete: caps?.hasRemove && onDelete,
   });
-  const entryLongPress = useItemLongPress((entry) => {
-    if (selecting) selectEntry(entry.path, true, true);
-    else if (onOpenItemSheet) onOpenItemSheet(machine, entry, { canSelect: Boolean(onStartSelectWith) });
+  const entryLongPress = useItemLongPress((entry, contextMenu) => {
+    if (selecting) {
+      // Only a hold extends a touch range. Right-click must leave the selection intact.
+      if (!contextMenu || contextMenu.pointerType === 'touch') selectEntry(entry.path, true, true);
+    } else if (onOpenItemSheet) onOpenItemSheet(machine, entry, { canSelect: Boolean(onStartSelectWith) });
     else onStartSelectWith?.(entry.path);
   });
 

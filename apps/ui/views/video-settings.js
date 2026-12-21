@@ -113,7 +113,10 @@ export function VideoSettings({
           <div class="video-rule"></div>
           <${Setting} icon="repeat-1" label="Loop video" checked=${loop} onClick=${() => setLoop(!loop)} />
           <${Setting} icon="next" label="Autoplay next video" checked=${prefs.autoplay}
-            onClick=${() => { setLoop(false); update({ autoplay: !prefs.autoplay }); }} />
+            onClick=${() => {
+              if (!prefs.autoplay) setLoop(false);
+              update({ autoplay: !prefs.autoplay });
+            }} />
           <${Setting} icon="actions" label="Playback shortcuts" onClick=${() => open('guide')} />
         `}
         ${page === 'speed' && html`

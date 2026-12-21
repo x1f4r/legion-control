@@ -24,10 +24,23 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     assert.equal(await picked(), await page.locator('[data-entry-path]').count());
     await press('Escape');
     await focused('notes.txt');
+    // Capture the first observable selection. A delayed focus effect can overwrite
+    // Select All between a user's first interaction and the following text input.
+    await page.evaluate(() => {
+      const observer = new MutationObserver(() => {
+        const input = document.querySelector('.sheet input');
+        if (!input) return;
+        observer.disconnect();
+        window.initialRenameSelection = document.activeElement === input
+          ? input.value.slice(input.selectionStart, input.selectionEnd) : null;
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    });
     await press('F2');
     const field = sheet.getByLabel('New name');
     await sheet.locator('input:focus').waitFor();
     assert.equal(await field.evaluate((el) => el.value.slice(el.selectionStart, el.selectionEnd)), 'notes');
+    assert.equal(await page.evaluate(() => window.initialRenameSelection), 'notes');
     await press('Control+a');
     assert.equal(await picked(), 0);
     await press('Escape');
@@ -38,6 +51,8 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     const cells = page.locator('.grid a.cell');
     await cells.first().waitFor();
     await cells.first().click({ modifiers: ['Control'] });
+    await cells.nth(2).click({ button: 'right' });
+    assert.equal(await picked(), 1, 'right-click must not extend the selection');
     await cells.nth(2).click({ modifiers: ['Shift'] });
     assert.equal(await picked(), 3);
     await press('Shift+ArrowLeft');

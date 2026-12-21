@@ -1,7 +1,7 @@
 // Sheets for Files: Send to (with destination folder picker), Sort, Folder More, New folder,
 // Rename, Search More filters, and Sync folder actions.
 
-import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import {
   baseFileName,
@@ -1186,10 +1186,10 @@ export function FolderMoreSheet({
 
 // ── New folder & Rename sheets ───────────────────────────────────────────────────────────────
 
-// Sheet focuses its dialog on mount. Move into the field once that has happened.
+// Finalize focus and stem selection in the same commit as Sheet, before the first keystroke.
 function useNameField(selectStem = false) {
   const ref = useRef(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const field = ref.current;
     if (!field) return;
     field.focus();
