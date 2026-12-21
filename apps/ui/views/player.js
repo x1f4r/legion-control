@@ -3,6 +3,7 @@
 // native/browser immersive full screen, and music listening screen with tags, covers & MediaSession.
 
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { VideoSettings } from './video-settings.js';
 import { Icon } from '../icons.js';
 import {
   clampVolume,
@@ -26,7 +27,8 @@ import {
   HOLD_PLAYBACK_RATE,
   MINI_PLAYER_COVER_RADIUS_PX,
   MINI_PLAYER_TRANSITION_MS,
-  PLAYBACK_SPEEDS,
+  readVideoPreferences,
+  VIDEO_PREFS_KEY,
   preferredVideoOrientation,
   queueNeighbors,
   readZoomPreference,
@@ -88,7 +90,8 @@ function readBufferedEnd(media) {
       const end = media.buffered.end(i);
       if (cur >= start - 0.5 && cur <= end + 0.5) return end;
     }
-    return media.buffered.end(media.buffered.length - 1);
+    // A disconnected range ahead of the playhead cannot play through the gap.
+    return 0;
   } catch {
     return 0;
   }
@@ -112,6 +115,7 @@ export function PositionSlider({
   const dragTimeRef = useRef(0);
   const [dragging, setDragging] = useState(false);
   const [dragTime, setDragTime] = useState(0);
+  const [hoverTime, setHoverTime] = useState(null);
 
   const isVisualDragging = dragging || Boolean(externalDragging);
   const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0;
@@ -138,6 +142,7 @@ export function PositionSlider({
     e.stopPropagation();
     if (onInteract) onInteract();
     const t = timeFromClientX(e.clientX);
+    setHoverTime(null);
     draggingRef.current = true;
     dragPointerIdRef.current = e.pointerId;
     dragTimeRef.current = t;
@@ -152,7 +157,10 @@ export function PositionSlider({
   }
 
   function onPointerMove(e) {
-    if (!draggingRef.current) return;
+    if (!draggingRef.current) {
+      if (e.pointerType === 'mouse' && safeDuration) setHoverTime(timeFromClientX(e.clientX));
+      return;
+    }
     if (dragPointerIdRef.current != null && e.pointerId !== dragPointerIdRef.current) return;
     e.stopPropagation();
     const t = timeFromClientX(e.clientX);
@@ -205,6 +213,8 @@ export function PositionSlider({
     }
   }
 
+  const tipTime = dragging ? dragTime : hoverTime;
+  const tipPct = safeDuration ? ((tipTime || 0) / safeDuration) * 100 : 0;
   const valueText = formatPositionValueText(displayTime, safeDuration);
 
   return html`
@@ -220,14 +230,15 @@ export function PositionSlider({
       aria-valuetext=${valueText}
       onPointerDown=${onPointerDown}
       onPointerMove=${onPointerMove}
+      onPointerLeave=${() => setHoverTime(null)}
       onPointerUp=${(e) => finishDrag(e, true)}
       onPointerCancel=${(e) => finishDrag(e, false)}
       onKeyDown=${onKeyDown}
     >
-      ${dragging
+      ${tipTime != null
         ? html`
-            <span class="player-scrub-tip" style=${{ left: `${pct}%` }} aria-hidden="true">
-              ${formatPlayerTime(dragTime)}
+            <span class="player-scrub-tip" style=${{ '--position': `${tipPct}%` }} aria-hidden="true">
+              ${formatPlayerTime(tipTime)}
             </span>
           `
         : null}
@@ -421,10 +432,36 @@ export function VideoPlayer({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(entry?.duration_s > 0 ? entry.duration_s : 0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
-  const [playbackRate, setPlaybackRate] = useState(1);
+  const [prefs, setPrefs] = useState(() => readVideoPreferences(safeStorage()));
+  const playbackRate = prefs.speed;
+  const skipRef = useRef(prefs.skip);
+  skipRef.current = prefs.skip;
+  const [loop, setLoop] = useState(false);
+  const [sleep, setSleep] = useState(null);
+  const [panel, setPanel] = useState(null);
+  const [tracks, setTracks] = useState([]);
+  const updatePrefs = useCallback((change) => setPrefs((prev) => ({ ...prev, ...change })), []);
+  useEffect(() => {
+    try {
+      safeStorage()?.setItem(VIDEO_PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // Settings still work for this session when local storage is full or disabled.
+    }
+  }, [prefs]);
+
+  useEffect(() => {
+    const list = videoRef.current?.textTracks;
+    if (!list) return;
+    const sync = () => setTracks(Array.from(list).filter((t) => t.kind === 'captions' || t.kind === 'subtitles'));
+    sync();
+    const events = ['addtrack', 'removetrack', 'change'];
+    for (const event of events) list.addEventListener(event, sync);
+    return () => {
+      for (const event of events) list.removeEventListener(event, sync);
+    };
+  }, [mediaUrl]);
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
-  const [speedOpen, setSpeedOpen] = useState(false);
   const [canFs, setCanFs] = useState(() =>
     typeof link?.canImmersive === 'function' ? Boolean(link.canImmersive({ element: viewerRef?.current })) : false,
   );
@@ -464,14 +501,22 @@ export function VideoPlayer({
   const lastKeyNavRef = useRef(false);
   const moreOpenRef = useRef(moreOpen);
   moreOpenRef.current = moreOpen;
-  const speedOpenRef = useRef(speedOpen);
-  speedOpenRef.current = speedOpen;
   const queueRef = useRef(queue);
   queueRef.current = queue;
   const durationRef = useRef(duration);
   durationRef.current = duration;
   const currentTimeRef = useRef(currentTime);
-  currentTimeRef.current = currentTime;
+  // Hidden controls need no progress renders. Keep resume and URL recovery using live time.
+  useLayoutEffect(() => {
+    currentTimeRef.current = currentTime;
+  }, [currentTime]);
+  useLayoutEffect(() => {
+    const v = videoRef.current;
+    if (ctrl.visible && !pipActive && !panel && v?.readyState >= 1) {
+      setCurrentTime(v.currentTime);
+      setBufferedEnd(readBufferedEnd(v));
+    }
+  }, [ctrl.visible, pipActive, panel]);
   const mediaUrlRef = useRef(mediaUrl);
   mediaUrlRef.current = mediaUrl;
   const prevIdentityRef = useRef(identity);
@@ -591,7 +636,9 @@ export function VideoPlayer({
     setCurrentTime(0);
     setDuration(entry?.duration_s > 0 ? entry.duration_s : 0);
     setBufferedEnd(0);
-    setSpeedOpen(false);
+    setPanel(null);
+    setLoop(false);
+    controller.setEnded(false);
     controller.setDragging(false);
     controller.setError(false);
     controller.setLoading(true);
@@ -651,11 +698,21 @@ export function VideoPlayer({
     onPipActiveChangeRef.current?.(pipActive);
   }, [pipActive]);
 
-  // Sync `inert` property on overlay container so hidden controls can never be focused or pressed.
-  useEffect(() => {
+  const settingsTrigger = useRef(null);
+  function openSettings(e, page) {
+    settingsTrigger.current = e.currentTarget;
+    setPanel(page);
+  }
+
+  // Make hidden controls inert and return keyboard focus to the button that opened the sheet.
+  useLayoutEffect(() => {
     const el = overlayRef.current;
     if (!el) return;
-    el.inert = !ctrl.visible || pipActive;
+    el.inert = !ctrl.visible || pipActive || Boolean(panel);
+    if (!panel && settingsTrigger.current) {
+      if (!el.inert && lastKeyNavRef.current) settingsTrigger.current.focus({ preventScroll: true });
+      settingsTrigger.current = null;
+    }
     if ((!ctrl.visible || pipActive) && document.activeElement && el.contains(document.activeElement)) {
       try {
         document.activeElement.blur();
@@ -663,12 +720,12 @@ export function VideoPlayer({
         // Ignore blur errors.
       }
     }
-  }, [ctrl.visible, pipActive]);
+  }, [ctrl.visible, pipActive, panel]);
 
-  // Keep overlay visible while More sheet or speed popover is open.
+  // Keep overlay visible while More sheet or playback settings is open.
   useEffect(() => {
-    controller.setMenuOpen(Boolean(moreOpen || speedOpen));
-  }, [moreOpen, speedOpen, controller]);
+    controller.setMenuOpen(Boolean(moreOpen || panel));
+  }, [moreOpen, panel, controller]);
 
   // Screen stays on while video plays (including across a file swap while playing); released on pause/end/close.
   const effectivePlaying = pendingPlayIntent != null ? pendingPlayIntent : ctrl.playing;
@@ -850,6 +907,28 @@ export function VideoPlayer({
     if (handle.clock?.clearTimeout) handle.clock.clearTimeout(handle.id);
     else window.clearTimeout(handle.id);
   }, []);
+
+  // One deadline for the viewing session, including folder autoplay. Never poll on a timer.
+  useEffect(() => {
+    if (!sleep) return;
+    const pause = () => {
+      setSleep(null);
+      wantPlayAfterSwapRef.current = false;
+      const pending = videoRef.current?.readyState >= 1 ? null : false;
+      pendingPlayIntentRef.current = pending;
+      setPendingPlayIntent(pending);
+      videoRef.current?.pause();
+    };
+    const timer = scheduleClockTimeout(pause, Math.max(0, sleep - Date.now()));
+    const check = () => {
+      if (Date.now() >= sleep) pause();
+    };
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      clearClockTimeout(timer);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [sleep, scheduleClockTimeout, clearClockTimeout]);
 
   const showZoomChipFor = useCallback(
     (label) => {
@@ -1122,7 +1201,7 @@ export function VideoPlayer({
     const unsubChange = link.nativePip.onChange(({ active, dismissed }) => {
       if (active) {
         setPipActive(true);
-        setSpeedOpen(false);
+        setPanel(null);
         endHold2x();
         recognizerRef.current?.reset?.();
         spaceHoldRef.current?.cancel?.();
@@ -1175,7 +1254,7 @@ export function VideoPlayer({
     if (!v) return undefined;
     const onEnterWebPip = () => {
       setPipActive(true);
-      setSpeedOpen(false);
+      setPanel(null);
       endHold2x();
     };
     const onLeaveWebPip = () => {
@@ -1186,7 +1265,7 @@ export function VideoPlayer({
       const inPip = v.webkitPresentationMode === 'picture-in-picture';
       setPipActive(inPip);
       if (inPip) {
-        setSpeedOpen(false);
+        setPanel(null);
         endHold2x();
       } else {
         controller.notifyActivity({ show: true });
@@ -1206,7 +1285,7 @@ export function VideoPlayer({
     const mode = pipModeRef.current;
     const v = videoRef.current;
     if (!mode || !v) return;
-    setSpeedOpen(false);
+    setPanel(null);
     if (mode === 'android') {
       syncAndroidPipConfig();
       await link?.nativePip?.enter?.();
@@ -1350,16 +1429,15 @@ export function VideoPlayer({
 
   const applyRate = useCallback(
     (rate) => {
-      setPlaybackRate(rate);
+      updatePrefs({ speed: rate });
       playbackRateRef.current = rate;
-      setSpeedOpen(false);
       if (rate >= HOLD_PLAYBACK_RATE && holdActiveRef.current) {
         endHold2x();
       }
       const v = videoRef.current;
       if (v && !holdActiveRef.current) v.playbackRate = rate;
     },
-    [endHold2x],
+    [endHold2x, updatePrefs],
   );
 
   const handleStartOver = useCallback(() => {
@@ -1453,11 +1531,7 @@ export function VideoPlayer({
           return;
         }
       }
-      if (speedOpenRef.current && e.key === 'Escape') {
-        e.preventDefault();
-        setSpeedOpen(false);
-        return;
-      }
+      if (hasScrim) return;
       const action = classifyPlayerKey(e, {
         mode: 'video',
         isFullscreen: isFullscreenRef.current,
@@ -1483,6 +1557,13 @@ export function VideoPlayer({
       switch (action) {
         case 'toggle_play':
           togglePlay();
+          break;
+        case 'seek_fraction':
+          if (durationRef.current > 0) controller.beginSeek(durationRef.current * Number(e.key) / 10);
+          break;
+        case 'slower':
+        case 'faster':
+          applyRate(Math.min(2, Math.max(0.25, Math.round(playbackRateRef.current * 20 + (action === 'faster' ? 5 : -5)) / 20)));
           break;
         case 'seek_back':
           seekBy(-SEEK_STEP_S);
@@ -1547,6 +1628,7 @@ export function VideoPlayer({
     controller,
     togglePlay,
     seekBy,
+    applyRate,
     showVolume,
     applyVolume,
     muted,
@@ -1623,7 +1705,7 @@ export function VideoPlayer({
         return v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : durationRef.current;
       },
       onTap: (zone) => {
-        controller.handlePictureTap(zone);
+        controller.handlePictureTap(zone, skipRef.current);
       },
       onHoldStart: () => startHold2x(),
       onHoldEnd: () => endHold2x(),
@@ -1673,10 +1755,6 @@ export function VideoPlayer({
 
   function onStagePointerDown(e) {
     if (e.button > 0) return;
-    if (speedOpen) {
-      setSpeedOpen(false);
-      return;
-    }
     const accepted = recognizerRef.current?.onPointerDown(e);
     if (accepted) {
       try {
@@ -1751,6 +1829,7 @@ export function VideoPlayer({
         data-zoom-mode=${effectiveZoomMode}
         data-zoom-scale=${activeVideoScale.toFixed(4)}
         playsinline
+        loop=${loop}
         preload="metadata"
         aria-label=${name}
         onResize=${(e) => {
@@ -1875,15 +1954,18 @@ export function VideoPlayer({
           onMediaTime?.(v);
           if (controller.getState().pendingSeekTime != null) return;
           const t = Number.isFinite(v.currentTime) ? v.currentTime : 0;
-          setCurrentTime(t);
-          setBufferedEnd(readBufferedEnd(v));
+          currentTimeRef.current = t;
+          if (ctrl.visible && !pipActive && !panel) {
+            setCurrentTime(t);
+            setBufferedEnd(readBufferedEnd(v));
+          }
           if (Number.isFinite(v.duration) && v.duration > 0) {
             const now = getPlayerClock()?.now?.() ?? Date.now();
             resumeStore.savePeriodic(identityRef.current, t, v.duration, now);
           }
         }}
         onProgress=${(e) => {
-          if (mediaUrlRef.current && e.currentTarget.getAttribute('src')) {
+          if (ctrl.visible && !pipActive && !panel && mediaUrlRef.current && e.currentTarget.getAttribute('src')) {
             setBufferedEnd(readBufferedEnd(e.currentTarget));
           }
         }}
@@ -1896,6 +1978,11 @@ export function VideoPlayer({
           onMediaEndedRef.current?.(e.currentTarget);
           resumeStore.clear(identityRef.current);
           controller.setEnded(true);
+          if (prefs.autoplay && !loop && queue.next && onNavigateSibling && (!sleep || Date.now() < sleep)) {
+            pendingPlayIntentRef.current = true;
+            setPendingPlayIntent(true);
+            onNavigateSibling(queue.next);
+          }
         }}
         onError=${(e) => {
           if (!mediaUrlRef.current || !e.currentTarget.getAttribute('src')) return;
@@ -2003,9 +2090,14 @@ export function VideoPlayer({
           >
             <${Icon} name=${fullscreenSource === 'button' ? 'back' : 'down'} />
           </button>
-          <span class="name" role="heading" aria-level="2" aria-label=${name} title=${name}>
-            <${FileNameSingle} name=${name} lines=${1} titleOnHover=${false} />
-          </span>
+          <div class="video-title">
+            <div class="name" role="heading" aria-level="2" aria-label=${name} title=${name}><${FileNameSingle} name=${name} lines=${1} titleOnHover=${false} /></div>
+            <small>${machine}${queue.hasOther && queue.index >= 0 ? ` · ${queue.index + 1} of ${queue.items.length}` : ''}</small>
+          </div>
+          <button type="button" class="btn icon" aria-label="Playback settings" aria-haspopup="dialog"
+            onClick=${(e) => openSettings(e, 'settings')}>
+            <${Icon} name="gear" />
+          </button>
           ${pipMode
             ? html`
                 <button
@@ -2024,7 +2116,7 @@ export function VideoPlayer({
             class="btn icon"
             aria-label="More options"
             onClick=${() => {
-              setSpeedOpen(false);
+              setPanel(null);
               if (onOpenMore) onOpenMore();
             }}
           >
@@ -2051,7 +2143,7 @@ export function VideoPlayer({
             aria-label=${effectivePlaying ? 'Pause' : 'Play'}
             onClick=${togglePlay}
           >
-            <${Icon} name=${effectivePlaying ? 'pause' : 'play'} />
+            <${Icon} name=${ctrl.ended ? 'refresh' : effectivePlaying ? 'pause' : 'play'} />
           </button>
           <button
             type="button"
@@ -2076,12 +2168,12 @@ export function VideoPlayer({
             }}
             onCommitSeek=${(target) => controller.beginSeek(target)}
           />
-          <div class="player-times" aria-hidden="true">
-            <span>${formatPlayerTime(displayTime)}</span>
-            <span>${formatRemainingTime(displayTime, duration)}</span>
-          </div>
-
           <div class="player-controls">
+            <button type="button" class="player-times" onClick=${() => updatePrefs({ remaining: !prefs.remaining })}
+              title=${prefs.remaining ? 'Show total duration' : 'Show time remaining'}>
+              <span>${formatPlayerTime(displayTime)}</span>
+              <span>${prefs.remaining ? formatRemainingTime(displayTime, duration) : formatPlayerTime(duration)}</span>
+            </button>
             <div class="player-controls-group">
               ${queue.prev
                 ? html`
@@ -2099,11 +2191,15 @@ export function VideoPlayer({
                 ? html`
                     <button
                       type="button"
-                      class="btn icon player-btn"
+                      class="btn icon player-btn player-next"
                       aria-label="Next video"
                       onClick=${() => onNavigateSibling && onNavigateSibling(queue.next)}
                     >
                       <${Icon} name="next" />
+                      <span class="player-next-label" aria-hidden="true">
+                        <small>Up next</small>
+                        <span>${queue.next.name}</span>
+                      </span>
                     </button>
                   `
                 : null}
@@ -2121,42 +2217,11 @@ export function VideoPlayer({
             </div>
 
             <div class="player-controls-group">
-              <div class="player-speed-wrap">
-                <button
-                  type="button"
-                  class="btn player-btn player-speed-btn"
-                  aria-label=${`Playback speed ${formatSpeed(playbackRate)}`}
-                  aria-haspopup="menu"
-                  aria-expanded=${speedOpen ? 'true' : 'false'}
-                  onClick=${() => {
-                    controller.notifyActivity({ show: true });
-                    setSpeedOpen((v) => !v);
-                  }}
-                >
-                  ${formatSpeed(playbackRate)}
-                </button>
-                ${speedOpen
-                  ? html`
-                      <div class="player-speed-menu" role="menu" aria-label="Playback speed">
-                        ${PLAYBACK_SPEEDS.map(
-                          (rate) => html`
-                            <button
-                              key=${rate}
-                              type="button"
-                              role="menuitemradio"
-                              aria-checked=${rate === playbackRate ? 'true' : 'false'}
-                              class=${rate === playbackRate ? 'active' : ''}
-                              onClick=${() => applyRate(rate)}
-                            >
-                              ${formatSpeed(rate)}
-                            </button>
-                          `,
-                        )}
-                      </div>
-                    `
-                  : null}
-              </div>
-
+              <button type="button" class="btn player-btn player-speed-btn"
+                aria-label=${`Playback speed ${formatSpeed(playbackRate)}`} aria-haspopup="dialog"
+                onClick=${(e) => openSettings(e, 'speed')}>
+                ${formatSpeed(playbackRate)}
+              </button>
               ${canFs
                 ? html`
                     <button
@@ -2173,6 +2238,12 @@ export function VideoPlayer({
           </div>
         </div>
       </div>
+      ${panel && html`
+        <${VideoSettings} page=${panel} open=${setPanel} onClose=${() => setPanel(null)}
+          prefs=${prefs} update=${updatePrefs} applyRate=${applyRate}
+          loop=${loop} setLoop=${setLoop} sleep=${sleep} setSleep=${setSleep}
+          dims=${videoDims} tracks=${tracks} />
+      `}
     </div>
   `;
 }

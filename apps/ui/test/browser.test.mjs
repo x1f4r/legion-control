@@ -25,6 +25,8 @@ import {
 } from './browser-helpers.mjs';
 import { pictureContainerSet } from './picture-containers.mjs';
 import './files-browser.mjs';
+import './folder-navigation-browser.mjs';
+import './text-reader-browser.mjs';
 import './links-after-rename-browser.mjs';
 import './live-refresh-browser.mjs';
 import './long-names-browser.mjs';

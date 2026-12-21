@@ -59,6 +59,7 @@ import { thumbCacheKey } from '../lib/thumb-cache.js';
 import { Notice, OlderMachineNote, ProgressBar, SwipeRow } from './common.js';
 import {
   FolderMoreSheet,
+  GoToFolderSheet,
   ItemSheet,
   MissingItemSheet,
   NewFolderSheet,
@@ -72,6 +73,7 @@ import {
 } from './files-sheets.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
+import { FolderPath, folderOrder, useFolderNavigation } from './folder-navigation.js';
 import { SplitView } from './split-view.js';
 
 const PAGE_SIZE = 200;
@@ -1645,6 +1647,7 @@ function FolderGridCell({
   cls,
   thumbUrl,
   selecting,
+  picked,
   starred,
   registerThumb = null,
   onPointerDown,
@@ -1671,6 +1674,9 @@ function FolderGridCell({
       aria-label=${entry.name}
       title=${entry.name}
       data-thumb-path=${canThumb ? entry.path : undefined}
+      data-entry-path=${entry.path}
+      role=${selecting ? 'checkbox' : undefined}
+      aria-checked=${selecting ? String(picked) : undefined}
       onPointerDown=${onPointerDown}
       onPointerMove=${onPointerMove}
       onPointerUp=${onPointerUp}
@@ -2052,6 +2058,11 @@ export function FolderBrowser({
   onOpenItemSheet = null,
   onToggleSelect,
   onStartSelectWith,
+  onEndSelect,
+  onDelete,
+  onReveal,
+  onRename,
+  onGoTo,
   onToggleStar,
   onSendTo,
   onEnsureAwake,
@@ -2089,20 +2100,8 @@ export function FolderBrowser({
 
   const browserRootRef = useRef(null);
   const pagerRef = useRef(null);
-  const crumbsRef = useRef(null);
   const loadingMoreRef = useRef(false);
   const quietFetchCountRef = useRef(0);
-  const entryLongPress = useItemLongPress(
-    useCallback(
-      (entry) => {
-        if (!entry) return;
-        if (onOpenItemSheet) onOpenItemSheet(machine, entry, { canSelect: Boolean(onStartSelectWith) });
-        else if (onStartSelectWith) onStartSelectWith(entry.path);
-      },
-      [machine, onOpenItemSheet, onStartSelectWith],
-    ),
-    { disabled: selecting },
-  );
   const justAddedTimerRef = useRef(null);
   const abortRef = useRef(null);
   const offsetRef = useRef(0);
@@ -2724,7 +2723,8 @@ export function FolderBrowser({
     if (onViewModeResolved) onViewModeResolved(effectiveMode, resolvedPath);
   }, [effectiveMode, resolvedPath]);
 
-  const visibleEntries = useMemo(() => entries.slice(0, renderLimit), [entries, renderLimit]);
+  const { ordered, grid, rows } = useMemo(() => folderOrder(entries, effectiveMode), [entries, effectiveMode]);
+  const visibleEntries = useMemo(() => ordered.slice(0, renderLimit), [ordered, renderLimit]);
   const hasMoreToRender = visibleEntries.length < entries.length;
 
   const activeReturnTarget = useMemo(() => {
@@ -2737,24 +2737,24 @@ export function FolderBrowser({
   // immediately so the virtual list can scroll straight to it.
   useEffect(() => {
     if (!activeReturnTarget?.path || entries.length === 0) return;
-    const idx = entries.findIndex((e) => e?.path === activeReturnTarget.path);
+    const idx = ordered.findIndex((e) => e?.path === activeReturnTarget.path);
     if (idx >= renderLimit) {
       setRenderLimit((n) => Math.max(n, idx + 1));
     }
-    if (activeReturnTarget.focus && idx >= 0) {
+    if (activeReturnTarget.focus && idx >= 0 && idx < renderLimit) {
       window.requestAnimationFrame(() => {
         const root = browserRootRef.current;
-        if (!root) return;
-        const rows = root.querySelectorAll('a[data-entry-path]');
-        for (const el of rows) {
-          if (el.getAttribute('data-entry-path') === activeReturnTarget.path) {
-            el.focus({ preventScroll: true });
-            break;
-          }
-        }
+        if (!root || document.querySelector('.scrim, .viewer')) return;
+        if (document.activeElement !== document.body && !root.contains(document.activeElement)) return;
+        const target = activeReturnTarget.path;
+        const row = root.querySelector(`a[data-entry-path="${CSS.escape(target)}"]`);
+        if (row) row.focus({ preventScroll: true });
+        // A page may arrive between scrolling and mounting. New grid cells push the
+        // "Other files" rows down, so repeat the jump once using the updated layout.
+        else if (!activeReturnTarget.retried) onReveal?.(target, true);
       });
     }
-  }, [activeReturnTarget, entries, renderLimit]);
+  }, [activeReturnTarget, ordered, renderLimit]);
 
   // When a folder route returns not_found on a reachable machine, walk up up to 6 ancestors
   // with fs.stat to offer the nearest existing parent folder.
@@ -2817,11 +2817,23 @@ export function FolderBrowser({
     };
   }, [link, handleNearEnd, quietRefreshSeq]);
 
-  useEffect(() => {
-    if (crumbsRef.current) {
-      crumbsRef.current.scrollLeft = crumbsRef.current.scrollWidth;
-    }
-  }, [resolvedPath]);
+  const selectEntry = useFolderNavigation({
+    root: browserRootRef, machine, path: resolvedPath, ordered, grid, selecting, selectedPaths,
+    onSelect: reachable && !error && !loading ? onStartSelectWith : null,
+    onToggle: onToggleSelect,
+    onCancel: onEndSelect,
+    onReveal,
+    onNavigate: onNavigateFolder,
+    onRename: caps?.hasMove && onRename,
+    onNewFolder: caps?.hasMkdir && onNewFolder,
+    onGoTo,
+    onDelete: caps?.hasRemove && onDelete,
+  });
+  const entryLongPress = useItemLongPress((entry) => {
+    if (selecting) selectEntry(entry.path, true, true);
+    else if (onOpenItemSheet) onOpenItemSheet(machine, entry, { canSelect: Boolean(onStartSelectWith) });
+    else onStartSelectWith?.(entry.path);
+  });
 
   const { getUrl: getThumbUrl, registerThumb } = useBatchedThumbs({
     machine,
@@ -2876,8 +2888,8 @@ export function FolderBrowser({
     if (entryLongPress.consumeFired()) {
       return;
     }
-    if (selecting) {
-      if (onToggleSelect) onToggleSelect(entry.path);
+    if (onStartSelectWith && (selecting || e.ctrlKey || e.metaKey || e.shiftKey)) {
+      selectEntry(entry.path, e.shiftKey, e.ctrlKey || e.metaKey);
       return;
     }
     if (entry.kind === 'dir') {
@@ -2914,7 +2926,8 @@ export function FolderBrowser({
         href=${href}
         aria-label=${entry.name}
         title=${entry.name}
-        aria-selected=${selecting ? (picked ? 'true' : 'false') : undefined}
+        role=${selecting ? 'checkbox' : undefined}
+        aria-checked=${selecting ? String(picked) : undefined}
         onPointerDown=${(e) => entryLongPress.start(e, entry)}
         onPointerMove=${entryLongPress.move}
         onPointerUp=${entryLongPress.cancel}
@@ -3010,6 +3023,7 @@ export function FolderBrowser({
         cls=${cls}
         thumbUrl=${thumbUrl}
         selecting=${selecting}
+        picked=${picked}
         starred=${starred}
         registerThumb=${registerThumb}
         onPointerDown=${(e) => entryLongPress.start(e, entry)}
@@ -3023,16 +3037,8 @@ export function FolderBrowser({
   }
 
   function renderGrid() {
-    const gridItems = [];
-    const otherItems = [];
-    for (const entry of visibleEntries) {
-      const cat = entryCategory(entry);
-      if (entry.kind === 'dir' || cat === 'image' || cat === 'video') {
-        gridItems.push(entry);
-      } else {
-        otherItems.push(entry);
-      }
-    }
+    const gridItems = grid.slice(0, renderLimit);
+    const otherItems = rows.slice(0, Math.max(0, renderLimit - gridItems.length));
 
     return html`
       <div>
@@ -3136,28 +3142,8 @@ export function FolderBrowser({
 
       ${!hideWideChrome
         ? html`
-            <nav ref=${crumbsRef} class="where" aria-label="Where this folder is">
-              ${crumbs.flatMap((c, i) => {
-                const isLast = i === crumbs.length - 1;
-                const out = [];
-                if (i > 0) out.push(html`<i key=${`sep-${i}`} aria-hidden="true">›</i>`);
-                out.push(html`
-                  <a
-                    key=${`${c.label}-${i}`}
-                    class=${isLast ? 'current' : undefined}
-                    aria-current=${isLast ? 'page' : undefined}
-                    href=${routeHref({ section: 'files', view: 'folder', machine, path: c.path })}
-                    onClick=${(e) => {
-                      e.preventDefault();
-                      onNavigateFolder(machine, c.path);
-                    }}
-                  >
-                    ${c.label}
-                  </a>
-                `);
-                return out;
-              })}
-            </nav>
+            <${FolderPath} machine=${machine} path=${resolvedPath} crumbs=${crumbs}
+              onNavigate=${onNavigateFolder} onSelect=${entries.length > 0 && onStartSelectWith} selecting=${selecting} />
           `
         : null}
 
@@ -4399,7 +4385,6 @@ export function FilesView({
   const [folderSummary, setFolderSummary] = useState({ totalCount: null, totalExact: true });
   const [wideSearchSummary, setWideSearchSummary] = useState({ count: 0, machineCount: 0, searching: false });
   const [wideSearchText, setWideSearchText] = useState(route.query?.q || '');
-  const wideCrumbsRef = useRef(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [viewerEntryCache, setViewerEntryCache] = useState(null);
   const migratedFavNodeRef = useRef(null);
@@ -4485,12 +4470,6 @@ export function FilesView({
   useEffect(() => {
     setWideSearchText(route.query?.q || '');
   }, [route.query?.q, route.view]);
-
-  useEffect(() => {
-    if (wideCrumbsRef.current) {
-      wideCrumbsRef.current.scrollLeft = wideCrumbsRef.current.scrollWidth;
-    }
-  }, [resolvedFolderPath, activeFolderMachine]);
 
   useEffect(() => {
     setRecentFiles(readRecentFiles(safeStorage()));
@@ -4727,11 +4706,12 @@ export function FilesView({
   useEffect(() => {
     filesActions.setMeta({
       caps: dockCaps,
+      machine: activeFolderMachine,
       resolvedPath: resolvedFolderPath,
       entries: folderEntries,
       syncFolders,
     });
-  }, [dockCaps, resolvedFolderPath, folderEntries, syncFolders]);
+  }, [dockCaps, activeFolderMachine, resolvedFolderPath, folderEntries, syncFolders]);
 
   const navigateHref = useCallback(
     (href) => {
@@ -5142,6 +5122,13 @@ export function FilesView({
           onOpenItemSheet=${openItemSheet}
           onToggleSelect=${filesActions.toggleSelect}
           onStartSelectWith=${filesActions.startSelect}
+          onEndSelect=${filesActions.endSelect}
+          onDelete=${requestDelete}
+          onReveal=${(path, retried = false) => setReturnTarget({
+            machine: activeFolderMachine, path, retried, focus: true, token: ++returnTokenRef.current,
+          })}
+          onRename=${(entry) => filesActions.openSheet({ kind: 'rename', machine: activeFolderMachine, entry })}
+          onGoTo=${() => filesActions.openSheet({ kind: 'goTo', machine: activeFolderMachine, path: resolvedFolderPath })}
           onToggleStar=${toggleStar}
           onSendTo=${(m, items) => filesActions.openSheet({ kind: 'send', sourceMachine: m, items })}
           onEnsureAwake=${onEnsureAwake}
@@ -5467,28 +5454,9 @@ export function FilesView({
         `;
       }
       rightLabel = html`
-        <nav ref=${wideCrumbsRef} class="where" aria-label="Where this folder is">
-          ${crumbs.flatMap((c, i) => {
-            const isLast = i === crumbs.length - 1;
-            const out = [];
-            if (i > 0) out.push(html`<i key=${`sep-${i}`} aria-hidden="true">›</i>`);
-            out.push(html`
-              <a
-                key=${`${c.label}-${i}`}
-                class=${isLast ? 'current' : undefined}
-                aria-current=${isLast ? 'page' : undefined}
-                href=${routeHref({ section: 'files', view: 'folder', machine: activeFolderMachine, path: c.path })}
-                onClick=${(e) => {
-                  e.preventDefault();
-                  navigateFolder(activeFolderMachine, c.path);
-                }}
-              >
-                ${c.label}
-              </a>
-            `);
-            return out;
-          })}
-        </nav>
+        <${FolderPath} machine=${activeFolderMachine} path=${resolvedFolderPath} crumbs=${crumbs}
+          onNavigate=${navigateFolder} onSelect=${isReachable && folderEntries.length > 0 && filesActions.startSelect}
+          selecting=${filesState.selecting} />
       `;
       rightBody = folderViewEl;
     } else if (route.view === 'search') {
@@ -5742,6 +5710,7 @@ export function FilesView({
               isStarred=${Boolean(currentFolderFav)}
               isPinned=${Boolean(currentFolderFav?.pinned)}
               onStartSelect=${() => filesActions.startSelect(null)}
+              onGoTo=${() => filesActions.openSheet({ ...sheet, kind: 'goTo' })}
               onNewFolder=${() =>
                 filesActions.openSheet({
                   kind: 'mkdir',
@@ -5762,6 +5731,21 @@ export function FilesView({
                   kind: 'dir',
                 })}
               onToggleHidden=${filesActions.setShowHidden}
+              onClose=${filesActions.closeSheet}
+            />
+          `
+        : null}
+
+      ${sheet?.kind === 'goTo'
+        ? html`
+            <${GoToFolderSheet}
+              machine=${sheet.machine}
+              path=${sheet.path}
+              onGo=${(target) => {
+                const href = routeHref({ section: 'files', view: 'folder', machine: sheet.machine, path: target });
+                if (href === window.location.hash) filesActions.closeSheet();
+                else navigateHref(href);
+              }}
               onClose=${filesActions.closeSheet}
             />
           `
@@ -6102,8 +6086,8 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
 
   if (selecting) {
     const sum = selectionSummary(entries, selectedPaths);
-    const machine = route.machine;
-    const disabled = sum.count === 0;
+    const machine = route.machine || filesState.machine;
+    const disabled = sum.count === 0 || !machine;
     return html`
       <div class="dock">
         <div class="bar4">

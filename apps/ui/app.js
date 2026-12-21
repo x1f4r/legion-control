@@ -928,6 +928,11 @@ function App() {
       } else if (window.history.state?.legionViewerOverlay) {
         viewerHistoryPushedRef.current = true;
       }
+      if (filesSelectHistoryRef.current && !window.history.state?.legionFilesSelect) {
+        filesSelectHistoryRef.current = false;
+        setFilesSelecting(false);
+        setFilesSelectedPaths(new Set());
+      }
       if (
         (prevRoute?.section === 'files' && (next.section !== 'files' || next.machine !== prevRoute.machine || next.path !== prevRoute.path)) ||
         (prevRoute?.section === 'machines' && (next.section !== 'machines' || next.machine !== prevRoute.machine || next.tab !== prevRoute.tab))
@@ -2067,7 +2072,7 @@ function App() {
               parsedTarget.view === cur?.view &&
               parsedTarget.machine === cur?.machine &&
               parsedTarget.path === cur?.path;
-            if (filesSheetHistoryRef.current) {
+            if (filesSheetHistoryRef.current || filesSelectHistoryRef.current) {
               setFilesSheet(null);
               filesSheetHistoryRef.current = false;
               filesHistoryDepthRef.current += 1;
@@ -2157,7 +2162,7 @@ function App() {
           filesSelectHistoryRef.current = true;
         }
         setFilesSelecting(true);
-        setFilesSelectedPaths(initialPath ? new Set([initialPath]) : new Set());
+        setFilesSelectedPaths(initialPath instanceof Set ? initialPath : new Set(initialPath ? [initialPath] : []));
       },
       endSelect() {
         setFilesSelecting(false);
@@ -2900,6 +2905,7 @@ function App() {
           route=${dockRoute}
           filesState=${{
             caps: filesMeta.caps,
+            machine: filesMeta.machine,
             selecting: isPhoneMachineFiles ? false : filesSelecting,
             selectedPaths: filesSelectedPaths,
             entries: filesMeta.entries,

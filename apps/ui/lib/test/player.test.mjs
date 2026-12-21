@@ -48,6 +48,8 @@ import {
   preferredVideoOrientation,
   queueNeighbors,
   readMusicModePreferences,
+  readVideoPreferences,
+  VIDEO_PREFS_KEY,
   readZoomPreference,
   resolveMusicEndedAction,
   resolveMusicPrevAction,
@@ -1987,4 +1989,45 @@ test('computeRenderedVideoRect accounts for object-fit contain letterboxing and 
     height: 200,
   });
   assert.equal(computeRenderedVideoRect({ left: 0, top: 0, width: 0, height: 200 }, 1920, 1080), null);
+});
+
+test('video preferences validate persisted values and recover from invalid storage', () => {
+  const storage = createMemoryStorage();
+  const defaults = { speed: 1, skip: 10, remaining: true, autoplay: false };
+  assert.deepEqual(readVideoPreferences(null), defaults);
+  storage.setItem(VIDEO_PREFS_KEY, '{');
+  assert.deepEqual(readVideoPreferences(storage), defaults);
+  storage.setItem(VIDEO_PREFS_KEY, JSON.stringify({ speed: 9, skip: 7, autoplay: 'false' }));
+  assert.deepEqual(readVideoPreferences(storage), defaults);
+  storage.setItem(VIDEO_PREFS_KEY, JSON.stringify({ speed: 1.058, skip: 20, remaining: false, autoplay: true }));
+  assert.deepEqual(readVideoPreferences(storage), { speed: 1.05, skip: 20, remaining: false, autoplay: true });
+});
+
+test('rapid side taps show accumulated time but seek by one chosen interval per tap', () => {
+  const clock = createFakeClock();
+  const seeks = [];
+  const ctrl = createVideoController({ clock, onSeekDelta: (delta) => seeks.push(delta) });
+  ctrl.setLoading(false);
+  ctrl.setPlaying(true);
+  for (let i = 0; i < 3; i++) {
+    ctrl.handlePictureTap('right', 15);
+    clock.advance(120);
+  }
+  assert.deepEqual(seeks, [15, 15]);
+  assert.deepEqual(ctrl.getState().seekFlash, { direction: 'forward', delta: 30 });
+  clock.advance(DOUBLE_TAP_WINDOW_MS + 1);
+  assert.equal(ctrl.handlePictureTap('right', 15).action, 'toggle');
+  ctrl.handlePictureTap('right', 15);
+  assert.deepEqual(ctrl.getState().seekFlash, { direction: 'forward', delta: 15 });
+});
+
+test('video shortcuts respect range controls, modifiers and music', () => {
+  for (const [key, action] of Object.entries({
+    j: 'seek_back', L: 'seek_forward', 0: 'seek_fraction', 9: 'seek_fraction', '<': 'slower', '>': 'faster',
+  })) {
+    assert.equal(classifyPlayerKey({ key }, { mode: 'video' }), action);
+    assert.equal(classifyPlayerKey({ key, ctrlKey: true }, { mode: 'video' }), null);
+    assert.equal(classifyPlayerKey({ key, target: { tagName: 'INPUT', type: 'range' } }, { mode: 'video' }), null);
+    assert.equal(classifyPlayerKey({ key }, { mode: 'audio' }), null);
+  }
 });

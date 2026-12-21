@@ -30,14 +30,14 @@ import {
   viewerModeFromName,
 } from '../lib/files.js';
 import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
-import { readTextWrapPreference, writeTextWrapPreference } from '../lib/files-store.js';
+import { TEXT_CHUNK_BYTES, textPage } from '../lib/text-reader.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
 import { CopyButton, Notice, Sheet } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import { MusicPlayer, VideoPlayer } from './player.js';
+import { TextReader } from './text-reader.js';
 
-const TEXT_CHUNK_BYTES = 131072; // 128 KiB
 const MEDIA_RECOVERY_WINDOW_MS = 10_000;
 const HTTP_RESTART_RETRY_DELAYS_MS = [250, 500, 1000];
 const PREVIEW_THUMB_SIZE = 512;
@@ -241,7 +241,6 @@ export function FilesViewer({
     pushedHistory: false,
     inFlight: false,
   });
-  const [wrapLines, setWrapLines] = useState(() => readTextWrapPreference(safeStorage()));
   const [retryNonce, setRetryNonce] = useState(0);
   const [binaryTsVideo, setBinaryTsVideo] = useState(() => ({ key: fileKey, active: false }));
   const [mediaState, setMediaState] = useState(() => ({
@@ -252,16 +251,7 @@ export function FilesViewer({
     isFreshAddress: false,
     isMachinePreview: false,
   }));
-  const [textState, setTextState] = useState(() => ({
-    key: fileKey,
-    content: '',
-    size: 0,
-    loaded: 0,
-    eof: true,
-    binary: false,
-    loading: false,
-    error: null,
-  }));
+  const [textState, setTextState] = useState({ key: fileKey });
   const [hashInfo, setHashInfo] = useState(() => ({ key: fileKey, value: null }));
   const [openState, setOpenState] = useState(() => makeIdleOpenState(fileKey));
   const [viewerNotice, setViewerNotice] = useState(null);
@@ -302,19 +292,7 @@ export function FilesViewer({
   );
   const mediaError = managedAudio ? (activeMusicMatches ? musicState.mediaError : null) : activeMedia.error;
 
-  const activeText =
-    textState.key === fileKey
-      ? textState
-      : {
-          key: fileKey,
-          content: '',
-          size: 0,
-          loaded: 0,
-          eof: true,
-          binary: false,
-          loading: false,
-          error: null,
-        };
+  const activeText = textState.key === fileKey ? textState : {};
   const isViewerNotFound = isFileNotFoundError(mediaError) || isFileNotFoundError(activeText.error);
 
   useEffect(() => {
@@ -1113,16 +1091,7 @@ export function FilesViewer({
       isMachinePreview: false,
     });
     setHashInfo({ key: targetKey, value: null });
-    setTextState({
-      key: targetKey,
-      content: '',
-      size: 0,
-      loaded: 0,
-      eof: true,
-      binary: false,
-      loading: false,
-      error: null,
-    });
+    setTextState({ key: targetKey });
 
     const runCall = (tool, args, opts = {}) =>
       capsStore
@@ -1130,9 +1099,7 @@ export function FilesViewer({
         : link.call(tool, args, { ...opts, on: machine });
 
     if (loadCaps && loadCaps.known === false) {
-      if (category === 'text' || isExtensionlessProbe) {
-        setTextState((prev) => ({ ...prev, key: targetKey, loading: true, error: null }));
-      } else if (category === 'image' || category === 'video' || category === 'audio') {
+      if (category === 'image' || category === 'video' || category === 'audio') {
         setMediaState({
           key: targetKey,
           url: null,
@@ -1150,20 +1117,6 @@ export function FilesViewer({
     }
 
     if (category === 'text' || isExtensionlessProbe) {
-      setTextState((prev) =>
-        prev.key === targetKey
-          ? { ...prev, loading: true, error: null }
-          : {
-              key: targetKey,
-              content: '',
-              size: 0,
-              loaded: 0,
-              eof: true,
-              binary: false,
-              loading: true,
-              error: null,
-            },
-      );
       runCall('fs.read', { path, offset: 0, length: TEXT_CHUNK_BYTES }, { signal: ctrl.signal })
         .then((res) => {
           if (ctrl.signal.aborted || activeFileKeyRef.current !== targetKey) return;
@@ -1172,46 +1125,14 @@ export function FilesViewer({
               setBinaryTsVideo({ key: targetKey, active: true });
               return;
             }
-            setTextState({
-              key: targetKey,
-              content: '',
-              size: res.size || 0,
-              loaded: 0,
-              eof: true,
-              binary: true,
-              loading: false,
-              error: null,
-            });
+            setTextState({ key: targetKey, binary: true });
           } else {
-            const content = String(res?.content ?? '');
-            setTextState({
-              key: targetKey,
-              content,
-              size: res?.size ?? content.length,
-              loaded: (res?.offset || 0) + (res?.length ?? content.length),
-              eof: Boolean(res?.eof),
-              binary: false,
-              loading: false,
-              error: null,
-            });
+            setTextState({ key: targetKey, first: textPage(res, 0) });
           }
         })
         .catch((err) => {
           if (ctrl.signal.aborted || activeFileKeyRef.current !== targetKey) return;
-          if (isExtensionlessProbe) {
-            setTextState({
-              key: targetKey,
-              content: '',
-              size: effectiveEntry.size || 0,
-              loaded: 0,
-              eof: true,
-              binary: true,
-              loading: false,
-              error: null,
-            });
-          } else {
-            setTextState((prev) => ({ ...prev, key: targetKey, loading: false, error: err }));
-          }
+          setTextState(isExtensionlessProbe ? { key: targetKey, binary: true } : { key: targetKey, error: err });
         });
     } else if (skipMediaPlayer) {
       // Known-unplayable formats (e.g. WMA, MIDI, AVI, WMV, FLV, RM) skip mounting a player
@@ -1426,7 +1347,7 @@ export function FilesViewer({
       if (
         target &&
         typeof target === 'object' &&
-        (target.tagName === 'INPUT' ||
+        ((target.tagName === 'INPUT' && target.type !== 'range') ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable)
@@ -1491,31 +1412,12 @@ export function FilesViewer({
     };
   }, [moreOpen, technical, caps?.hasHash, capsStore, machine, path, fileKey, activeHash]);
 
-  async function loadMoreText() {
-    if (activeText.loading || activeText.eof) return;
-    const targetKey = fileKey;
-    setTextState((prev) => ({ ...prev, key: targetKey, loading: true, error: null }));
-    try {
-      const readOpts = { on: machine, signal: abortRef.current?.signal };
-      const res = capsStore
-        ? (await capsStore.call('fs.read', { path, offset: activeText.loaded, length: TEXT_CHUNK_BYTES }, readOpts)).value
-        : await link.call('fs.read', { path, offset: activeText.loaded, length: TEXT_CHUNK_BYTES }, readOpts);
-      if (activeFileKeyRef.current !== targetKey) return;
-      const chunk = String(res?.content ?? '');
-      setTextState((prev) => ({
-        ...prev,
-        key: targetKey,
-        content: prev.content + chunk,
-        size: res?.size ?? prev.size,
-        loaded: (res?.offset ?? prev.loaded) + (res?.length ?? chunk.length),
-        eof: Boolean(res?.eof),
-        loading: false,
-      }));
-    } catch (err) {
-      if (err?.code !== 'cancelled' && activeFileKeyRef.current === targetKey) {
-        setTextState((prev) => ({ ...prev, key: targetKey, loading: false, error: err }));
-      }
-    }
+  async function readMoreText(offset, length, signal) {
+    const args = { path, offset, length };
+    const opts = { on: machine, signal };
+    return capsStore
+      ? (await capsStore.call('fs.read', args, opts)).value
+      : link.call('fs.read', args, opts);
   }
 
   function handleRetryMedia() {
@@ -2749,54 +2651,19 @@ export function FilesViewer({
               : 'This file is not plain text.',
         );
       }
-      if (activeText.loading && !activeText.content) {
+      if (!activeText.first) {
         return html`<div class="said"><span>Loading text…</span></div>`;
       }
-      const toggleWrap = () => {
-        setWrapLines((prev) => {
-          const next = !prev;
-          writeTextWrapPreference(safeStorage(), next);
-          return next;
-        });
-      };
-      const showPartial = !activeText.eof || activeText.size > TEXT_CHUNK_BYTES;
-      const sizeLabel = showPartial
-        ? `Showing ${formatBytes(activeText.loaded)} of ${formatBytes(activeText.size)}`
-        : activeText.size > 0
-          ? formatBytes(activeText.size)
-          : '';
+      const readerKey = JSON.stringify([fileKey, activeText.first.size, effectiveEntry.mtime || null]);
       return html`
-        <div>
-          <div class="viewer-text-bar">
-            <span>${sizeLabel}</span>
-            <button
-              type="button"
-              class="btn small"
-              aria-pressed=${wrapLines ? 'true' : 'false'}
-              onClick=${toggleWrap}
-            >
-              Wrap lines
-            </button>
-          </div>
-          <pre class=${wrapLines ? 'viewer-text' : 'viewer-text nowrap'}>${activeText.content || '(Empty file)'}</pre>
-          ${!activeText.eof
-            ? html`
-                <div class="viewer-text-foot">
-                  <span>
-                    Showing ${formatBytes(activeText.loaded)} of ${formatBytes(activeText.size)}
-                  </span>
-                  <button
-                    type="button"
-                    class="btn small"
-                    disabled=${activeText.loading}
-                    onClick=${loadMoreText}
-                  >
-                    ${activeText.loading ? 'Loading…' : 'Load more'}
-                  </button>
-                </div>
-              `
-            : null}
-        </div>
+        <${TextReader}
+          key=${readerKey}
+          fileKey=${readerKey}
+          first=${activeText.first}
+          read=${readMoreText}
+          storage=${safeStorage()}
+          prose=${['txt', 'text', 'md', 'markdown', 'rst'].includes(ext) || isExtensionlessProbe}
+        />
       `;
     }
 
@@ -2942,12 +2809,13 @@ export function FilesViewer({
   const viewerCls = [
     'viewer',
     usingCustomPlayer ? 'player-viewer' : '',
+    isShowingText ? 'reader-viewer' : '',
     effectiveChromeHidden && !usingCustomPlayer ? 'chrome-hidden' : '',
     pipActive ? 'pip-active' : '',
   ]
     .filter(Boolean)
     .join(' ');
-  const stageCls = isShowingText ? 'viewer-stage scrollable' : 'viewer-stage';
+  const stageCls = isShowingText && activeText.first ? 'viewer-stage text-reader' : 'viewer-stage';
   const openBusy = activeOpen.status === 'starting' || activeOpen.status === 'downloading';
   const openingInPlace = activeOpen.status === 'opening';
   const expectedKey = fileKey;

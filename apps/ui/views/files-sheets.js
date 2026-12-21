@@ -1,7 +1,7 @@
 // Sheets for Files: Send to (with destination folder picker), Sort, Folder More, New folder,
 // Rename, Search More filters, and Sync folder actions.
 
-import { html, useEffect, useMemo, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import {
   baseFileName,
@@ -1046,6 +1046,7 @@ export function FolderMoreSheet({
   isStarred,
   isPinned,
   onStartSelect,
+  onGoTo,
   onNewFolder,
   onUpload,
   onToggleStarFolder,
@@ -1060,19 +1061,22 @@ export function FolderMoreSheet({
         <${CopyButton} text=${folderName} label="Copy name" />
       </div>
       <div class="list">
-        <button
-          type="button"
-          class="row"
-          onClick=${() => {
-            if (onStartSelect) onStartSelect();
-            else onClose();
-          }}
-        >
-          <span class="body">
-            <span class="title">Select</span>
-            <span class="sub">Pick files to send, download, or delete</span>
-          </span>
-        </button>
+        ${onStartSelect && html`
+          <button type="button" class="row" onClick=${onStartSelect}>
+            <span class="body">
+              <span class="title">Select</span>
+              <span class="sub">Pick files to send, download, or delete</span>
+            </span>
+          </button>
+        `}
+        ${onGoTo && html`
+          <button type="button" class="row" onClick=${onGoTo} aria-keyshortcuts="Control+Shift+G Meta+Shift+G">
+            <span class="body">
+              <span class="title">Go to folder</span>
+              <span class="sub">Enter a path on ${machine}</span>
+            </span>
+          </button>
+        `}
 
         ${caps?.hasMkdir
           ? html`
@@ -1182,7 +1186,45 @@ export function FolderMoreSheet({
 
 // ── New folder & Rename sheets ───────────────────────────────────────────────────────────────
 
+// Sheet focuses its dialog on mount. Move into the field once that has happened.
+function useNameField(selectStem = false) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const field = ref.current;
+    if (!field) return;
+    field.focus();
+    const dot = field.value.lastIndexOf('.');
+    field.setSelectionRange(0, selectStem && dot > 0 ? dot : field.value.length);
+  }, []);
+  return ref;
+}
+
+export function GoToFolderSheet({ machine, path, onGo, onClose }) {
+  const [target, setTarget] = useState(path);
+  const field = useNameField();
+  return html`
+    <${Sheet} title="Go to folder" onClose=${onClose}>
+      <form onSubmit=${(e) => {
+        e.preventDefault();
+        if (target.trim()) onGo(target.trim());
+      }}>
+        <label class="field">
+          <span>Folder path on ${machine}</span>
+          <input ref=${field} class="input plain" type="text" value=${target}
+            onInput=${(e) => setTarget(e.target.value)}
+            autocomplete="off" autocapitalize="off" spellcheck=${false} />
+        </label>
+        <div class="actions">
+          <button type="button" class="btn" onClick=${onClose}>Cancel</button>
+          <button type="submit" class="btn primary" disabled=${!target.trim()}>Go</button>
+        </div>
+      </form>
+    <//>
+  `;
+}
+
 export function NewFolderSheet({ machine, parentPath, link, capsStore = null, folderChanges = null, onCreated, onClose }) {
+  const field = useNameField();
   const [name, setName] = useState('');
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -1220,6 +1262,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
         <label class="field">
           <span>Folder name</span>
           <input
+            ref=${field}
             class="input plain"
             type="text"
             value=${name}
@@ -1241,6 +1284,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
 }
 
 export function RenameSheet({ machine, entry, link, capsStore = null, folderChanges = null, onRenamed, onClose }) {
+  const field = useNameField(entry?.kind !== 'dir');
   const [name, setName] = useState(entry?.name || baseFileName(entry?.path || ''));
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -1287,6 +1331,7 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
         <label class="field">
           <span>New name</span>
           <input
+            ref=${field}
             class="input plain"
             type="text"
             value=${name}

@@ -1,0 +1,97 @@
+import assert from 'node:assert/strict';
+import { browserTest, launchBrowser, startStaticUiServer, waitForLayoutSettled } from './browser-helpers.mjs';
+
+browserTest('Files folder shortcuts, mixed-grid paging and touch range selection', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  const errors = [];
+  try {
+    const page = tracker.attach(await browser.newPage({ viewport: { width: 1100, height: 720 } }), {
+      label: 'folder shortcuts', collectConsole: errors, collectPage: errors,
+    });
+    const focused = (name) => page.locator(`[data-entry-path][aria-label="${name}"]:focus`).waitFor();
+    const picked = () => page.locator('[data-entry-path][aria-checked=true]').count();
+    const press = (key) => page.keyboard.press(key);
+    const sheet = page.getByRole('dialog');
+    await page.goto(`${server.url}/?mock#/files`);
+    await page.locator('[data-entry-path][aria-label="Documents"]').waitFor();
+    await press('n');
+    await focused('notes.txt');
+    await press('Space');
+    assert.equal(await picked(), 1);
+    await press('Meta+a');
+    await press('Control+a');
+    assert.equal(await picked(), await page.locator('[data-entry-path]').count());
+    await press('Escape');
+    await focused('notes.txt');
+    await press('F2');
+    const field = sheet.getByLabel('New name');
+    await sheet.locator('input:focus').waitFor();
+    assert.equal(await field.evaluate((el) => el.value.slice(el.selectionStart, el.selectionEnd)), 'notes');
+    await press('Control+a');
+    assert.equal(await picked(), 0);
+    await press('Escape');
+    await focused('notes.txt');
+    await press('Meta+Shift+g');
+    await sheet.locator('input:focus').fill('/home/me/Videos/Holiday');
+    await press('Enter');
+    const cells = page.locator('.grid a.cell');
+    await cells.first().waitFor();
+    await cells.first().click({ modifiers: ['Control'] });
+    await cells.nth(2).click({ modifiers: ['Shift'] });
+    assert.equal(await picked(), 3);
+    await press('Shift+ArrowLeft');
+    assert.equal(await picked(), 2);
+    await press('Delete');
+    await sheet.getByText('Delete 2 items?').waitFor();
+    await page.locator('.sheet:focus').waitFor();
+    await press('Escape');
+    await sheet.waitFor({ state: 'hidden' });
+    assert.equal(await picked(), 2);
+    await press('Escape');
+    await focused('Arrival.mp4');
+    await press('Alt+ArrowUp');
+    await focused('Holiday');
+    await press('Control+Shift+n');
+    await sheet.locator('input:focus').fill('Review');
+    await press('Enter');
+    await page.locator('[data-entry-path][aria-label="Review"]').waitFor();
+
+    tracker.setStep('paging inserts new pictures above the focused row');
+    await page.goto(`${server.url}/?mock=large#/files/tower//home/me/Archive5000`);
+    await page.locator('.vlist-item').first().waitFor();
+    await page.getByRole('button', { name: 'Show as grid' }).click();
+    await cells.first().focus();
+    await press('End');
+    await page.locator('.folder-pager', { hasText: '700 of' }).waitFor();
+    await focused('item-0200.txt');
+    await press('Home');
+    await focused('item-0003.jpg');
+    await press('Shift+End');
+    await page.getByText('700 selected').waitFor();
+    await focused('item-0700.txt');
+    assert.ok(await page.locator('[data-entry-path]').count() < 150, 'keep offscreen entries virtualized');
+
+    tracker.setStep('touch selection with a range and parent navigation');
+    const phone = tracker.attach(await browser.newPage({
+      viewport: { width: 360, height: 768 }, isMobile: true, hasTouch: true,
+    }), { label: 'touch selection', collectConsole: errors, collectPage: errors });
+    await phone.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`);
+    await phone.locator('.folder-select').tap();
+    const tiles = phone.locator('.cell');
+    await tiles.first().tap();
+    await tiles.nth(2).dispatchEvent('pointerdown', { pointerType: 'touch', button: 0 });
+    await phone.getByText('3 selected').waitFor();
+    await tiles.nth(2).dispatchEvent('pointerup', { pointerType: 'touch', button: 0 });
+    await tiles.nth(2).dispatchEvent('click');
+    await waitForLayoutSettled(phone);
+    assert.equal(await phone.locator('.cell.picked').count(), 3);
+    await phone.getByRole('button', { name: 'Stop selecting' }).tap();
+    await phone.getByRole('button', { name: 'Up one folder' }).tap();
+    await phone.locator('header.top h1', { hasText: 'Videos' }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

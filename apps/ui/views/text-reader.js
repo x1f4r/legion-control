@@ -1,0 +1,239 @@
+import { html, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { readTextWrapPreference, writeTextWrapPreference } from '../lib/files-store.js';
+import { plainErrorMessage } from '../lib/errors.js';
+import { formatBytes } from '../lib/format.js';
+import {
+  TEXT_CHUNK_BYTES,
+  readReaderSettings,
+  readTextRange,
+  saveReaderSettings,
+} from '../lib/text-reader.js';
+
+export function TextReader({ first, fileKey, read, storage, prose }) {
+  const [settings] = useState(() => readReaderSettings(storage));
+  const [size, setSize] = useState(settings.fontSize);
+  const latestSize = useRef(size);
+  latestSize.current = size;
+  const [wrap, setWrap] = useState(() => readTextWrapPreference(storage));
+  const [pages, setPages] = useState([first]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [percent, setPercent] = useState(0);
+  const [drag, setDrag] = useState(null);
+  const scroller = useRef(null);
+  const position = useRef(0);
+  const pending = useRef(null);
+  const request = useRef(null);
+  const scrolling = useRef(false);
+  const [scrollable, setScrollable] = useState(false);
+  const start = pages[0].offset;
+  const end = pages[pages.length - 1].end;
+  const total = first.size;
+  const hasMore = end < total;
+
+  function updatePosition() {
+    const el = scroller.current;
+    const max = el.scrollHeight - el.clientHeight;
+    setScrollable(max > 0 || total > end - start);
+    const fraction = max > 0 ? Math.max(0, Math.min(1, el.scrollTop / max)) : 0;
+    position.current = total ? (start + fraction * (end - start)) / total : 0;
+    setPercent(position.current === 1 ? 100 : Math.min(99, Math.round(position.current * 100)));
+  }
+
+  // Only a new scroll gesture can start a read. Layout, resume, seeking, and a short
+  // (e.g. single-line) page cannot turn opening a file into a download loop.
+  function onScroll() {
+    const el = scroller.current;
+    const prev = position.current;
+    updatePosition();
+    if (scrolling.current && hasMore && !error && !request.current && position.current > prev &&
+        el.scrollHeight > 2 * el.clientHeight && el.scrollTop + 1.75 * el.clientHeight >= el.scrollHeight) {
+      load('after');
+    }
+  }
+
+  function scrollToPosition(value) {
+    const el = scroller.current;
+    const fraction = (value * total - start) / (end - start || 1);
+    el.scrollTop = Math.round(fraction * (el.scrollHeight - el.clientHeight));
+    updatePosition();
+  }
+
+  // Keep the text bounded even when stepping through a multi-gigabyte log. A neighbouring
+  // page overlaps the previous view, so a line split across a read is still readable.
+  async function load(direction, target) {
+    if (request.current) return;
+    scrolling.current = false;
+    const before = direction === 'before';
+    const after = direction === 'after';
+    const offset = before
+      ? Math.max(0, start - TEXT_CHUNK_BYTES)
+      : after
+        ? end
+        : Math.max(0, Math.min(total - TEXT_CHUNK_BYTES, Math.round(target * total - TEXT_CHUNK_BYTES / 2)));
+    const limit = before ? start : Math.min(total, offset + TEXT_CHUNK_BYTES);
+    const ctrl = new AbortController();
+    request.current = ctrl;
+    setBusy(true);
+    setError('');
+    try {
+      const page = await readTextRange(
+        (at, length) => read(at, length, ctrl.signal), offset, limit, total, !after,
+      );
+      if (ctrl.signal.aborted) return;
+      const el = scroller.current;
+      scrolling.current = false;
+      if (before || after) {
+        // A slow read may finish after the reader has scrolled back into the page
+        // we would evict. Keep that page, and read ahead on the next approach.
+        if (after && pages.length > 1 && el.scrollTop + 3 * el.clientHeight < el.scrollHeight) return;
+        const kept = after ? pages[pages.length - 1] : pages[0];
+        const node = el.querySelector(after ? 'pre span:last-child' : 'pre span:first-child');
+        pending.current = { anchor: kept.offset, top: node.getBoundingClientRect().top };
+        setPages(after ? [kept, page] : [page, kept]);
+      } else {
+        pending.current = { target };
+        setPages([page]);
+      }
+    } catch (err) {
+      if (!ctrl.signal.aborted) setError(plainErrorMessage(err, 'Could not load more text. Try again.'));
+    } finally {
+      if (request.current === ctrl) {
+        request.current = null;
+        setBusy(false);
+      }
+    }
+  }
+
+  function seek(value) {
+    scrolling.current = false;
+    setDrag(null);
+    if (request.current) {
+      request.current.abort();
+      request.current = null;
+      setBusy(false);
+    }
+    if (value * total >= start && value * total <= end) scrollToPosition(value);
+    else load('seek', value);
+  }
+
+  useLayoutEffect(() => {
+    const saved = settings.positions.find((item) => item?.key === fileKey)?.progress;
+    if (Number.isFinite(saved) && saved > 0 && saved <= 1) seek(saved);
+    const persist = () => saveReaderSettings(storage, fileKey, latestSize.current, position.current);
+    window.addEventListener('pagehide', persist);
+    return () => {
+      request.current?.abort();
+      request.current = null;
+      window.removeEventListener('pagehide', persist);
+      persist();
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    const next = pending.current;
+    pending.current = null;
+    if (next?.range) {
+      el.scrollTop += next.range.getBoundingClientRect().top - next.top;
+      updatePosition();
+    } else if (next?.anchor != null) {
+      const kept = el.querySelector('[data-offset="' + next.anchor + '"]');
+      el.scrollTop += kept.getBoundingClientRect().top - next.top;
+      updatePosition();
+    } else {
+      scrollToPosition(next?.target ?? position.current);
+    }
+    const observer = new ResizeObserver(() => {
+      scrolling.current = false;
+      scrollToPosition(position.current);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [pages, size, wrap]);
+
+  useLayoutEffect(() => {
+    function onKey(e) {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || document.querySelector('.scrim')) return;
+      if (e.target.closest?.('input, textarea, select, [contenteditable]')) return;
+      const el = scroller.current;
+      if (e.key === 'Home' || e.key === 'End') seek(e.key === 'Home' ? 0 : 1);
+      else if (e.key === 'PageDown' || e.key === 'PageUp') {
+        scrolling.current = true;
+        el.scrollTop += (e.key === 'PageDown' ? 1 : -1) * Math.max(1, el.clientHeight - 2 * size);
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        scrolling.current = true;
+        el.scrollTop += (e.key === 'ArrowDown' ? 1 : -1) * size * 1.6;
+      } else return;
+      e.preventDefault();
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pages, size]);
+
+  // Hold a visible character still when the line breaks change. Fall back to the
+  // current fraction on engines without either caret hit-testing API.
+  function rememberLine() {
+    scrolling.current = false;
+    const el = scroller.current;
+    if (!el.scrollTop || el.scrollTop + el.clientHeight >= el.scrollHeight) return;
+    const pre = el.querySelector('pre');
+    const x = Math.max(el.getBoundingClientRect().left, pre.getBoundingClientRect().left) + 20;
+    const y = el.getBoundingClientRect().top + size;
+    const point = document.caretPositionFromPoint?.(x, y);
+    const range = point ? document.createRange() : document.caretRangeFromPoint?.(x, y);
+    if (point) range.setStart(point.offsetNode, point.offset);
+    if (range && range.startContainer.nodeType === 3 && pre.contains(range.startContainer)) {
+      pending.current = { range, top: range.getBoundingClientRect().top };
+    }
+  }
+
+  function changeSize(next) {
+    rememberLine();
+    setSize(next);
+  }
+
+  const label = start
+    ? `Showing ${formatBytes(start)}–${formatBytes(end)} of ${formatBytes(total)}`
+    : `Showing ${formatBytes(end)} of ${formatBytes(total)}`;
+  return html`
+    <div class="viewer-text-bar">
+      ${scrollable ? html`<span class="reader-percent">${drag ?? percent}%</span>
+      <input
+        type="range" min="0" max="100" step="1" value=${drag ?? percent}
+        aria-label="Reading position" aria-valuetext=${`${drag ?? percent}%`}
+        tabindex="0"
+        onInput=${(e) => setDrag(Number(e.target.value))}
+        onChange=${(e) => seek(Number(e.target.value) / 100)}
+        onPointerCancel=${() => setDrag(null)}
+      />` : null}
+      <button type="button" class="btn small reader-size" aria-label="Decrease text size"
+        disabled=${size <= 12} onClick=${() => changeSize(size - 2)}>A−</button>
+      <button type="button" class="btn small reader-size" aria-label="Increase text size"
+        disabled=${size >= 28} onClick=${() => changeSize(size + 2)}>A+</button>
+      <button type="button" class="btn small" aria-pressed=${String(wrap)} onClick=${() => {
+        rememberLine();
+        writeTextWrapPreference(storage, !wrap);
+        setWrap(!wrap);
+      }}>Wrap lines</button>
+      ${start || hasMore ? html`<span class="reader-size-label">${label}</span>` : null}
+    </div>
+    ${error ? html`<div class="reader-error" role="alert">${error}</div>` : null}
+    <div class="reader-scroll" ref=${scroller} tabindex="0" role="region" aria-label="File contents"
+      onWheel=${(e) => { scrolling.current = e.deltaY > 0; }}
+      onPointerDown=${(e) => { scrolling.current = e.pointerType === 'touch' || e.target === scroller.current; }}
+      onScroll=${onScroll} aria-busy=${String(busy)}>
+      ${start ? html`<div class="viewer-text-foot">
+        <button type="button" class="btn" disabled=${busy} onClick=${() => load('before')}>Load previous</button>
+      </div>` : null}
+      <pre class=${'viewer-text' + (wrap ? '' : ' nowrap') + (prose ? ' prose' : '')}
+        style=${{ fontSize: size + 'px' }}>${total ? pages.map((page) => html`<span
+          key=${page.offset} data-offset=${page.offset}>${page.content}</span>`) : '(Empty file)'}</pre>
+      ${hasMore ? html`<div class="viewer-text-foot">
+        <button type="button" class="btn" disabled=${busy} onClick=${() => load('after')}>
+          ${busy ? 'Loading…' : 'Load more'}
+        </button>
+      </div>` : null}
+    </div>
+  `;
+}

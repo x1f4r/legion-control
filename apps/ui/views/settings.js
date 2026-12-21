@@ -46,7 +46,7 @@ import {
   formatUpdateTechnicalRows,
 } from '../lib/updates.js';
 
-export const UI_VERSION = '0.2.1';
+export const UI_VERSION = '0.2.2';
 
 function capitalize(word) {
   const s = String(word || '');
