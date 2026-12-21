@@ -20,6 +20,9 @@ browserTest('Shell: Jump to, keyboard and Back, filters and stable folder contro
       await page.evaluate(() => history.back());
       await field.waitFor({ state: 'detached' });
       assert.equal(new URL(page.url()).hash, '#/machines');
+      await jump.click();
+      await field.press('Escape');
+      await page.waitForFunction(() => !document.querySelector('.jump') && !history.state?.legionJump);
       if (width >= 820) {
         const filter = page.getByLabel('Filter machines');
         await filter.fill('studio');
@@ -33,6 +36,11 @@ browserTest('Shell: Jump to, keyboard and Back, filters and stable folder contro
       } else {
         await jump.tap();
       }
+      await field.waitFor();
+      // A late hashchange from the tab switch can arrive after the dialog opens.
+      await page.evaluate(() => window.dispatchEvent(new HashChangeEvent('hashchange')));
+      await waitForLayoutSettled(page);
+      assert.ok(await field.isVisible(), 'A pending route notification must not dismiss Jump to');
       await field.fill('tower files');
       assert.equal(await page.getByRole('option').count(), 1);
       await field.press('Enter');

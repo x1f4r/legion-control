@@ -2999,7 +2999,7 @@ button.row:active {
   --viewer-line: #3a4047;
   --viewer-track: #3a4047;
   --viewer-buf: #89939f;
-  --viewer-tile-ink: #adb6c0;
+  --viewer-tile-ink: #9da4ad;
 }
 
 :root[data-accent="blue"] .viewer {

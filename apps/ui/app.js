@@ -913,6 +913,9 @@ function App() {
 
   useEffect(() => {
     function syncRoute() {
+      // A late hashchange for the underlying tab can follow opening Jump to.
+      // Only a change away from its own history entry should dismiss it.
+      if (!window.history.state?.legionJump) setJumpOpen(false);
       lastHashRef.current = window.location.hash;
       const prevRoute = routeRef.current;
       if (wakeControllerRef.current) {
@@ -958,6 +961,8 @@ function App() {
         return;
       }
       const st = window.history.state;
+      setJumpOpen(Boolean(st?.legionJump));
+      if (st?.legionJump) return;
       if (sheetHistoryRef.current && !st?.legionSheet) {
         sheetHistoryRef.current = false;
         setConfirmRequest(null);
@@ -3026,7 +3031,7 @@ function App() {
       <nav class="nav" aria-label="Main">
         ${wide && html`
           <div class="identity"><img width="34" height="34" src="/icons/legion.svg" alt="" /><span>Legion</span></div>
-          <${JumpButton} onOpen=${openJump} />
+          <${JumpButton} onOpen=${openJump} disabled=${!canJump} />
         `}
         <a
           href="#/machines"

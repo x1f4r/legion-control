@@ -4,12 +4,12 @@ import { Icon } from '../icons.js';
 import { buildActionGroups } from '../lib/actions.js';
 import { routeHref } from '../lib/route.js';
 
-export function JumpButton({ onOpen, compact = false }) {
+export function JumpButton({ onOpen, compact = false, disabled = false }) {
   const keys = navigator.platform?.startsWith('Mac') ? '⌘ K' : 'Ctrl K';
   return html`
     <button type="button" class=${compact ? 'btn icon jump-trigger' : 'jump-trigger'}
       title=${'Jump to (' + keys + ')'} aria-label="Jump to" aria-haspopup="dialog"
-      aria-keyshortcuts="Control+k Meta+k" onClick=${onOpen}>
+      aria-keyshortcuts="Control+k Meta+k" disabled=${disabled} onClick=${onOpen}>
       <${Icon} name="search" />
       ${!compact && html`<span>Jump to</span><kbd>${keys}</kbd>`}
     </button>
@@ -61,14 +61,7 @@ export function JumpDialog(props) {
     const el = dialog.current;
     el.showModal();
     input.current.focus();
-    const dismiss = () => props.onClose();
-    window.addEventListener('popstate', dismiss);
-    window.addEventListener('hashchange', dismiss);
-    return () => {
-      window.removeEventListener('popstate', dismiss);
-      window.removeEventListener('hashchange', dismiss);
-      el.close();
-    };
+    return () => el.close();
   }, []);
 
   useLayoutEffect(() => {
@@ -105,7 +98,7 @@ export function JumpDialog(props) {
           <${Icon} name="search" />
           <input ref=${input} role="combobox" aria-label="Find a destination" aria-controls="jump-list"
             aria-expanded="true" aria-autocomplete="list" aria-activedescendant=${matches.length ? 'place-' + index : undefined}
-            autocomplete="off" spellcheck="false" placeholder="Find a destination"
+            autocomplete="off" spellcheck=${false} placeholder="Find a destination"
             onKeyDown=${keyDown} onInput=${(e) => { setQuery(e.currentTarget.value); setIndex(0); }} />
           <button type="button" class="btn icon" aria-label="Close Jump to" onClick=${props.onClose}>
             <${Icon} name="close" />
