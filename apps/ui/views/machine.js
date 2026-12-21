@@ -852,6 +852,23 @@ function PowerTab({
   const [busy, setBusy] = useState(false);
   const on = targetFor(machine.name, nodeInfo?.node);
 
+  const pendingNotice = useRef(null);
+  const powerError = useRef(null);
+  const powerStatus = useRef(null);
+  useEffect(() => {
+    if (result?.cancelled && !status?.pending) powerStatus.current?.focus();
+  }, [result, status?.pending]);
+  useEffect(() => {
+    const notice = powerError.current || pendingNotice.current;
+    if (busy || !notice) return;
+    // Reveal the outcome after the sheet returns focus to the action button.
+    const frame = requestAnimationFrame(() => {
+      if (result?.scheduled || error) notice.focus({ preventScroll: true });
+      notice.scrollIntoView({ block: 'start' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [machine.name, busy, error, result?.scheduled, status?.pending?.action]);
+
   async function load() {
     if (!machine.reachable) {
       setStatus(null);
@@ -1016,11 +1033,11 @@ function PowerTab({
 
   return html`
     <div>
-      ${error ? html`<${Notice} error=${error} />` : null}
+      ${error ? html`<div ref=${powerError} tabindex="-1"><${Notice} error=${error} /></div>` : null}
 
       ${status?.pending
         ? html`
-            <div class="notice">
+            <div class="notice" role="status" tabindex="-1" ref=${pendingNotice}>
               <strong>Pending ${status.pending.action} on ${machine.name}</strong>
               <span>Scheduled to run soon.</span>
               ${allowedSet?.has('power.cancel')
@@ -1064,7 +1081,7 @@ function PowerTab({
                     ? 'Idle'
                     : status.busy?.state || 'Unknown';
             return html`
-              <div class="list">
+              <div class="list" ref=${powerStatus} tabindex="-1">
                 <dl class=${technical ? 'kv' : 'kv plain'}>
                   <dt>${technical ? 'state' : 'Status'}</dt>
                   <dd>${stateLabel}</dd>
@@ -1096,8 +1113,7 @@ function PowerTab({
           ? html`<div class="empty">Loading power state…</div>`
           : null}
 
-      <p class="label">Power</p>
-      <div class="list">
+      <div class="list power-actions" aria-label="Power actions">
         ${actions.map((item) => {
           const allowed = allowedSet ? allowedSet.has(item.tool) : true;
           return html`

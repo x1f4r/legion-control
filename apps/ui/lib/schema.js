@@ -382,8 +382,8 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
   const reasonLines = formatBusyReasonLines(busyReasons);
 
   function interruptionSummary() {
-    if (jobs.length === 1) return 'One job is running on it and will be interrupted.';
-    if (jobs.length > 1) return `${jobs.length} jobs are running on it and will be interrupted.`;
+    if (jobs.length === 1) return 'One job is running on it and may be interrupted.';
+    if (jobs.length > 1) return `${jobs.length} jobs are running on it and may be interrupted.`;
     if (reasonLines.length > 0) return `It is busy right now: ${reasonLines.join('; ')}.`;
     return 'Nothing is running on it.';
   }
@@ -399,21 +399,21 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
           }
         : {
             title: `Restart ${target} now?`,
-            confirmLabel: jobs.length > 0 ? 'Restart anyway' : `Restart ${target}`,
+            confirmLabel: args?.force ? 'Force restart' : `Restart ${target}`,
             buttonLabel: `Restart ${target}`,
             summary: interruptionSummary(),
           };
     case 'power.shutdown':
       return {
         title: `Shut down ${target} now?`,
-        confirmLabel: jobs.length > 0 ? 'Shut down anyway' : `Shut down ${target}`,
+        confirmLabel: args?.force ? 'Force shut down' : `Shut down ${target}`,
         buttonLabel: `Shut down ${target}`,
         summary: interruptionSummary(),
       };
     case 'power.sleep':
       return {
         title: `Put ${target} to sleep now?`,
-        confirmLabel: jobs.length > 0 ? 'Sleep anyway' : 'Sleep',
+        confirmLabel: args?.force ? 'Force sleep' : 'Sleep',
         buttonLabel: `Sleep ${target}`,
         summary: interruptionSummary(),
       };

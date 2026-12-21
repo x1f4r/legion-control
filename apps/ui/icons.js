@@ -7,6 +7,10 @@ import { html } from './vendor/preact-htm.js';
 export function IconSprite() {
   return html`
     <svg class="sprite" aria-hidden="true">
+      <symbol id="i-search" viewBox="0 0 24 24">
+        <circle cx="10.5" cy="10.5" r="7" />
+        <path d="m16 16 5 5" />
+      </symbol>
       <symbol id="i-machines" viewBox="0 0 24 24">
         <rect x="4" y="4" width="16" height="6.5" rx="2" />
         <rect x="4" y="13.5" width="16" height="6.5" rx="2" />
@@ -17,6 +21,17 @@ export function IconSprite() {
       </symbol>
       <symbol id="i-actions" viewBox="0 0 24 24">
         <path d="M13.5 3 5.5 13.5h6l-1 7.5 8-10.5h-6z" />
+      </symbol>
+      <symbol id="i-speed" viewBox="0 0 24 24">
+        <path d="M4.6 18a9 9 0 1 1 14.8 0H4.6ZM12 14l4-6" />
+        <circle cx="12" cy="14" r="1" />
+      </symbol>
+      <symbol id="i-timer" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 7v5l3 2" />
+      </symbol>
+      <symbol id="i-close" viewBox="0 0 24 24">
+        <path d="m6 6 12 12M18 6 6 18" />
       </symbol>
       <symbol id="i-gear" viewBox="0 0 24 24">
         <path d="M10.4 5.5 10.6 3.2h2.8l.2 2.3 2 .8 1.6-1.6 2 2-1.6 1.6.8 2 2.3.2v2.8l-2.3.2-.8 2 1.6 1.6-2 2-1.6-1.6-2 .8-.2 2.3h-2.8l-.2-2.3-2-.8-1.6 1.6-2-2 1.6-1.6-.8-2-2.3-.2v-2.8l2.3-.2.8-2-1.6-1.6 2-2 1.6 1.6z" />

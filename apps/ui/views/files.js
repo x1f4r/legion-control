@@ -56,9 +56,10 @@ import {
 import { routeHref } from '../lib/route.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { thumbCacheKey } from '../lib/thumb-cache.js';
-import { Notice, OlderMachineNote, ProgressBar, SwipeRow } from './common.js';
+import { MachineName, Notice, OlderMachineNote, ProgressBar, SwipeRow } from './common.js';
 import {
   FolderMoreSheet,
+  GoToFolderSheet,
   ItemSheet,
   MissingItemSheet,
   NewFolderSheet,
@@ -72,6 +73,7 @@ import {
 } from './files-sheets.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
+import { FolderPath, folderOrder, nextAfterDelete, useFolderNavigation } from './folder-navigation.js';
 import { SplitView } from './split-view.js';
 
 const PAGE_SIZE = 200;
@@ -712,7 +714,7 @@ function VirtualFileList({
           anchor.scrollIntoView({ block: 'center', behavior: 'auto' });
         }
         if (
-          !document.querySelector('.viewer, .scrim') &&
+          !document.querySelector('.viewer, .scrim, dialog[open]') &&
           typeof anchor.focus === 'function' &&
           (!document.activeElement || document.activeElement === document.body)
         ) {
@@ -771,7 +773,7 @@ function VirtualFileList({
         const focusEl = rowWrap.querySelector('a.row');
         if (
           focusEl &&
-          !document.querySelector('.viewer, .scrim') &&
+          !document.querySelector('.viewer, .scrim, dialog[open]') &&
           (!document.activeElement ||
             document.activeElement === document.body ||
             el.contains(document.activeElement))
@@ -1129,7 +1131,7 @@ function useItemLongPress(onTrigger, { disabled = false } = {}) {
       if (firedRef.current) {
         return;
       }
-      onTrigger(payload);
+      onTrigger(payload, e);
     },
     [disabled, onTrigger, cancel],
   );
@@ -1645,6 +1647,7 @@ function FolderGridCell({
   cls,
   thumbUrl,
   selecting,
+  picked,
   starred,
   registerThumb = null,
   onPointerDown,
@@ -1671,6 +1674,9 @@ function FolderGridCell({
       aria-label=${entry.name}
       title=${entry.name}
       data-thumb-path=${canThumb ? entry.path : undefined}
+      data-entry-path=${entry.path}
+      role=${selecting ? 'checkbox' : undefined}
+      aria-checked=${selecting ? String(picked) : undefined}
       onPointerDown=${onPointerDown}
       onPointerMove=${onPointerMove}
       onPointerUp=${onPointerUp}
@@ -1943,7 +1949,7 @@ export function FilesHome({
               >
                 <span class="dot off" aria-hidden="true"></span>
                 <span class="body">
-                  <span class="title">${m.name}</span>
+                  <span class="title"><${MachineName} name=${m.name} /></span>
                   <span class="sub">${offlineMachineSub(m)}</span>
                 </span>
                 <span class="chev" aria-hidden="true">›</span>
@@ -1962,7 +1968,7 @@ export function FilesHome({
             >
               <span class="dot" aria-hidden="true"></span>
               <span class="body">
-                <span class="title">${m.name}</span>
+                <span class="title"><${MachineName} name=${m.name} /></span>
                 <span class="sub">${freeSpaceSub(m)}</span>
               </span>
               <span class="chev" aria-hidden="true">›</span>
@@ -2043,6 +2049,10 @@ export function FolderBrowser({
   showHidden,
   selecting,
   selectedPaths,
+  selectionAnchor,
+  folderPositions,
+  dialogOpen,
+  focusedFile,
   viewModeOverride,
   onViewModeResolved,
   onEntriesChange,
@@ -2052,6 +2062,11 @@ export function FolderBrowser({
   onOpenItemSheet = null,
   onToggleSelect,
   onStartSelectWith,
+  onEndSelect,
+  onDelete,
+  onReveal,
+  onRename,
+  onGoTo,
   onToggleStar,
   onSendTo,
   onEnsureAwake,
@@ -2083,26 +2098,15 @@ export function FolderBrowser({
   const [loadingMore, setLoadingMore] = useState(false);
   const [renderLimit, setRenderLimit] = useState(RENDER_STEP);
   const [quietRefreshSeq, setQuietRefreshSeq] = useState(0);
+  const [refreshFailures, setRefreshFailures] = useState(0);
   const [error, setError] = useState(null);
   const [nearestParent, setNearestParent] = useState(null);
   const [justAddedPaths, setJustAddedPaths] = useState(() => new Set());
 
   const browserRootRef = useRef(null);
   const pagerRef = useRef(null);
-  const crumbsRef = useRef(null);
   const loadingMoreRef = useRef(false);
   const quietFetchCountRef = useRef(0);
-  const entryLongPress = useItemLongPress(
-    useCallback(
-      (entry) => {
-        if (!entry) return;
-        if (onOpenItemSheet) onOpenItemSheet(machine, entry, { canSelect: Boolean(onStartSelectWith) });
-        else if (onStartSelectWith) onStartSelectWith(entry.path);
-      },
-      [machine, onOpenItemSheet, onStartSelectWith],
-    ),
-    { disabled: selecting },
-  );
   const justAddedTimerRef = useRef(null);
   const abortRef = useRef(null);
   const offsetRef = useRef(0);
@@ -2145,6 +2149,7 @@ export function FolderBrowser({
   };
 
   useEffect(() => () => {
+    abortRef.current?.abort();
     if (justAddedTimerRef.current) {
       clearTimeout(justAddedTimerRef.current);
       justAddedTimerRef.current = null;
@@ -2216,6 +2221,7 @@ export function FolderBrowser({
       setLoadingMore(false);
       setLoading(true);
       setError(null);
+      setRefreshFailures(0);
       setRenderLimit(RENDER_STEP);
       setOldTruncated(false);
       offsetRef.current = 0;
@@ -2386,6 +2392,7 @@ export function FolderBrowser({
       loadedAtRef.current = nowMs;
 
       releaseQuietCount();
+      setRefreshFailures(0);
       setResolvedPath(actualPath);
       setRawEntries(list);
       setTotalCount(nextTotalCount);
@@ -2420,13 +2427,18 @@ export function FolderBrowser({
       }
     } catch (err) {
       if (activeSignal.aborted) return;
+      // A missed refresh does not invalidate this folder. Never retain a denied or missing listing.
+      if (quiet && lastLoadRef.current && ['timeout', 'busy', 'unreachable'].includes(err?.code)) {
+        setRefreshFailures(n => n + 1);
+        return;
+      }
+      lastLoadRef.current = null;
+      setRefreshFailures(0);
+      p.folderChanges?.deleteCached(p.machine, reqPath);
+      setError(err);
       if (!quiet) {
-        lastLoadRef.current = null;
         setResolvedPath(reqPath);
-        setError(err);
         setLoading(false);
-      } else {
-        setError(err);
       }
     } finally {
       releaseQuietCount();
@@ -2493,18 +2505,21 @@ export function FolderBrowser({
       const cached = folderChanges ? folderChanges.getCached(machine, reqPath) : null;
       if (cached && cached.queryKey === queryKey) {
         setResolvedPath(cached.resolvedPath || reqPath);
-        setRawEntries(cached.rawEntries || []);
+        // A stale cache can trigger a refresh before the next render. Preserve
+        // all loaded pages so it cannot discard the row we are restoring.
+        rawEntriesRef.current = cached.rawEntries || [];
+        setRawEntries(rawEntriesRef.current);
         setTotalCount(cached.totalCount);
         setTotalExact(cached.totalExact);
         setServerSorted(cached.serverSorted);
         setServerFilteredKind(cached.serverFilteredKind);
         setHasMorePages(cached.hasMorePages);
         setOldTruncated(cached.oldTruncated);
-        const cachedCount = (cached.rawEntries || []).length;
+        const cachedCount = rawEntriesRef.current.length;
         setRenderLimit(cachedCount > PAGE_SIZE ? cachedCount : RENDER_STEP);
         setError(null);
         setLoading(false);
-        offsetRef.current = (cached.rawEntries || []).length;
+        offsetRef.current = cachedCount;
         loadedAtRef.current = cached.loadedAt;
         lastLoadRef.current = {
           machine,
@@ -2547,7 +2562,20 @@ export function FolderBrowser({
   useEffect(() => {
     if (!folderChanges || !machine || !reachable) return undefined;
     const reqPath = path || '~';
-    const onChanged = () => {
+    const onChanged = ({ removedPaths }) => {
+      // A slow listing must not leave a confirmed deletion under the keyboard or pointer.
+      if (removedPaths?.size) {
+        const previous = rawEntriesRef.current;
+        const remaining = previous.filter(entry => !removedPaths.has(entry.path));
+        const count = previous.length - remaining.length;
+        if (count) {
+          abortRef.current?.abort();
+          rawEntriesRef.current = remaining;
+          setRawEntries(remaining);
+          setTotalCount(total => total == null ? null : Math.max(0, total - count));
+          offsetRef.current = Math.max(0, offsetRef.current - count);
+        }
+      }
       if (!isForegroundVisible(link)) return;
       coalescedRef.current?.trigger({ highlightNew: true });
     };
@@ -2559,6 +2587,15 @@ export function FolderBrowser({
       for (const u of unsubs) u();
     };
   }, [folderChanges, machine, path, resolvedPath, reachable, link]);
+
+  // Retry briefly without polling an idle or disconnected machine indefinitely.
+  useEffect(() => {
+    if (!reachable || !refreshFailures || refreshFailures > 2) return;
+    const timer = setTimeout(() => {
+      if (isForegroundVisible(link)) coalescedRef.current?.trigger({ highlightNew: false });
+    }, refreshFailures === 1 ? 1000 : 4000);
+    return () => clearTimeout(timer);
+  }, [reachable, refreshFailures, link]);
 
   // Refetch quietly for external changes when returning to foreground/focus if older than 10s.
   useEffect(() => {
@@ -2634,6 +2671,7 @@ export function FolderBrowser({
       if (caps?.hasListCategories && kindFilter) {
         reqArgs.categories = [kindFilter];
       }
+      const request = abortRef.current;
       const nextPromise = capsStore
         ? capsStore
             .call('fs.list', reqArgs, {
@@ -2645,6 +2683,11 @@ export function FolderBrowser({
         : link.call('fs.list', reqArgs, { on: machine, signal: abortRef.current?.signal });
       nextPromise
         .then((res) => {
+          if (request !== abortRef.current || request?.signal.aborted) {
+            loadingMoreRef.current = false;
+            setLoadingMore(false);
+            return;
+          }
           const more = Array.isArray(res?.entries) ? res.entries : [];
           let mergedList = null;
           setRawEntries((prev) => {
@@ -2693,6 +2736,7 @@ export function FolderBrowser({
 
   // Client-side filter & sort guarantees consistent behavior on older nodes too.
   const entries = useMemo(() => {
+    if (!reachable || loading || error) return [];
     const applyCats = Boolean(kindFilter) && !serverFilteredKind;
     const filtered = filterEntries(rawEntries, {
       hidden: showHidden,
@@ -2700,11 +2744,11 @@ export function FolderBrowser({
       keepDirs: true,
     });
     return serverSorted ? filtered : sortEntries(filtered, sortPref);
-  }, [rawEntries, showHidden, kindFilter, serverFilteredKind, serverSorted, sortPref]);
+  }, [reachable, loading, error, rawEntries, showHidden, kindFilter, serverFilteredKind, serverSorted, sortPref]);
 
-  useEffect(() => {
-    if (onEntriesChange) onEntriesChange(entries, resolvedPath);
-  }, [entries, resolvedPath]);
+  useLayoutEffect(() => {
+    if (onEntriesChange) onEntriesChange(entries, resolvedPath, loading && reachable && !error);
+  }, [entries, resolvedPath, loading, reachable, error]);
 
   useEffect(() => {
     if (typeof onTotalChange === 'function') {
@@ -2724,8 +2768,77 @@ export function FolderBrowser({
     if (onViewModeResolved) onViewModeResolved(effectiveMode, resolvedPath);
   }, [effectiveMode, resolvedPath]);
 
-  const visibleEntries = useMemo(() => entries.slice(0, renderLimit), [entries, renderLimit]);
+  const { ordered, grid, rows } = useMemo(() => folderOrder(entries, effectiveMode), [entries, effectiveMode]);
+  const visibleEntries = useMemo(() => ordered.slice(0, renderLimit), [ordered, renderLimit]);
   const hasMoreToRender = visibleEntries.length < entries.length;
+
+  // Back and Forward revisit a history entry. Jump and Go to folder start a new one,
+  // even when the path matches. Wait for the listing before restoring its own pane.
+  const visit = useRef(null);
+  useLayoutEffect(() => {
+    if (!folderPositions || !browserRootRef.current) return;
+    const pane = findScrollParent(browserRootRef.current);
+    const id = history.state?.legionFolder ?? performance.now();
+    if (!history.state?.legionFolder) {
+      try {
+        history.replaceState({ ...history.state, legionFolder: id }, '');
+      } catch {
+        // Embedded browsers can disable history updates.
+      }
+    }
+    const saved = folderPositions.get(id);
+    const position = saved?.machine === machine && saved.path === path ? saved : { machine, path, top: 0 };
+    visit.current = { pane, position };
+    pane.scrollTop = 0;
+    folderPositions.set(id, position);
+    if (folderPositions.size > 100) folderPositions.delete(folderPositions.keys().next().value);
+    const save = () => {
+      if (visit.current) return;
+      position.top = pane.scrollTop;
+      // Don't jump back to an old selection after scrolling it out of view and rotating.
+      const row = document.activeElement;
+      if (row?.dataset.entryPath && focusedFile.current === row.dataset.entryPath && pane.contains(row)) {
+        const bounds = pane.getBoundingClientRect();
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) focusedFile.current = null;
+      }
+    };
+    pane.addEventListener('scroll', save);
+    return () => {
+      position.cursor = focusedFile.current;
+      pane.removeEventListener('scroll', save);
+    };
+  }, [folderPositions, machine, path, reachable]);
+
+  useLayoutEffect(() => {
+    const loaded = lastLoadRef.current;
+    if (!visit.current || loading || loaded?.machine !== machine || loaded.path !== path) return;
+    const { pane, position } = visit.current;
+    visit.current = null;
+    pane.scrollTop = position.top;
+    if (position.cursor && entries.some(item => item.path === position.cursor)) {
+      focusedFile.current = position.cursor;
+      requestAnimationFrame(() => restoreCursor(true));
+    }
+  }, [machine, path, loading, entries]);
+
+  function restoreCursor(returning = false) {
+    if (!focusedFile?.current) return;
+    if (document.activeElement !== document.body && !(returning && document.activeElement.matches('.nav a:not([aria-current])'))) return;
+    browserRootRef.current?.querySelector(`a[data-entry-path="${CSS.escape(focusedFile.current)}"]`)?.focus({ preventScroll: true });
+  }
+
+  useLayoutEffect(() => {
+    if ((!reachable || error) && selecting && !dialogOpen) onEndSelect?.();
+  }, [reachable, error, selecting, dialogOpen]);
+
+  useLayoutEffect(() => {
+    if (!error && !refreshFailures) restoreCursor();
+    const row = document.activeElement;
+    if (refreshFailures > 1 && row?.matches('a[data-entry-path]') && browserRootRef.current?.contains(row)) {
+      row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [refreshFailures > 1, dialogOpen]);
 
   const activeReturnTarget = useMemo(() => {
     if (!returnTarget || !returnTarget.path) return null;
@@ -2737,24 +2850,25 @@ export function FolderBrowser({
   // immediately so the virtual list can scroll straight to it.
   useEffect(() => {
     if (!activeReturnTarget?.path || entries.length === 0) return;
-    const idx = entries.findIndex((e) => e?.path === activeReturnTarget.path);
+    const idx = ordered.findIndex((e) => e?.path === activeReturnTarget.path);
     if (idx >= renderLimit) {
       setRenderLimit((n) => Math.max(n, idx + 1));
     }
-    if (activeReturnTarget.focus && idx >= 0) {
+    if (activeReturnTarget.focus && idx >= 0 && idx < renderLimit) {
       window.requestAnimationFrame(() => {
         const root = browserRootRef.current;
-        if (!root) return;
-        const rows = root.querySelectorAll('a[data-entry-path]');
-        for (const el of rows) {
-          if (el.getAttribute('data-entry-path') === activeReturnTarget.path) {
-            el.focus({ preventScroll: true });
-            break;
-          }
-        }
+        if (!root || document.querySelector('.viewer, .scrim, dialog[open]')) return;
+        // A keypress may have moved focus since the dialog closed or the layout switched.
+        if (document.activeElement !== document.body && (activeReturnTarget.restoreOnly || !root.contains(document.activeElement))) return;
+        const target = activeReturnTarget.path;
+        const row = root.querySelector(`a[data-entry-path="${CSS.escape(target)}"]`);
+        if (row) row.focus({ preventScroll: true });
+        // A page may arrive between scrolling and mounting. New grid cells push the
+        // "Other files" rows down, so repeat the jump once using the updated layout.
+        else if (!activeReturnTarget.retried) onReveal?.(target, true);
       });
     }
-  }, [activeReturnTarget, entries, renderLimit]);
+  }, [activeReturnTarget, ordered, renderLimit]);
 
   // When a folder route returns not_found on a reachable machine, walk up up to 6 ancestors
   // with fs.stat to offer the nearest existing parent folder.
@@ -2817,11 +2931,26 @@ export function FolderBrowser({
     };
   }, [link, handleNearEnd, quietRefreshSeq]);
 
-  useEffect(() => {
-    if (crumbsRef.current) {
-      crumbsRef.current.scrollLeft = crumbsRef.current.scrollWidth;
-    }
-  }, [resolvedPath]);
+  const selectEntry = useFolderNavigation({
+    root: browserRootRef, machine, path: resolvedPath, ordered, grid, selecting, selectedPaths, selectionAnchor,
+    focusedFile,
+    onSelect: reachable && !error && !loading ? onStartSelectWith : null,
+    onToggle: onToggleSelect,
+    onCancel: onEndSelect,
+    onReveal,
+    onNavigate: onNavigateFolder,
+    onRename: caps?.hasMove && onRename,
+    onNewFolder: caps?.hasMkdir && onNewFolder,
+    onGoTo,
+    onDelete: caps?.hasRemove && onDelete,
+  });
+  const entryLongPress = useItemLongPress((entry, contextMenu) => {
+    if (selecting) {
+      // Only a hold extends a touch range. Right-click must leave the selection intact.
+      if (!contextMenu || contextMenu.pointerType === 'touch') selectEntry(entry.path, true, true);
+    } else if (onOpenItemSheet) onOpenItemSheet(machine, entry, { canSelect: Boolean(onStartSelectWith) });
+    else onStartSelectWith?.(entry.path);
+  });
 
   const { getUrl: getThumbUrl, registerThumb } = useBatchedThumbs({
     machine,
@@ -2876,8 +3005,8 @@ export function FolderBrowser({
     if (entryLongPress.consumeFired()) {
       return;
     }
-    if (selecting) {
-      if (onToggleSelect) onToggleSelect(entry.path);
+    if (onStartSelectWith && (selecting || e.ctrlKey || e.metaKey || e.shiftKey)) {
+      selectEntry(entry.path, e.shiftKey, e.ctrlKey || e.metaKey);
       return;
     }
     if (entry.kind === 'dir') {
@@ -2914,7 +3043,8 @@ export function FolderBrowser({
         href=${href}
         aria-label=${entry.name}
         title=${entry.name}
-        aria-selected=${selecting ? (picked ? 'true' : 'false') : undefined}
+        role=${selecting ? 'checkbox' : undefined}
+        aria-checked=${selecting ? String(picked) : undefined}
         onPointerDown=${(e) => entryLongPress.start(e, entry)}
         onPointerMove=${entryLongPress.move}
         onPointerUp=${entryLongPress.cancel}
@@ -2934,17 +3064,19 @@ export function FolderBrowser({
           />
           <span class="sub">${entrySubtitle(entry, technical)}</span>
         </span>
-        ${selecting
-          ? html`<span class="check" aria-hidden="true"></span>`
-          : html`
-              ${starred ? html`<span class="star" aria-label="Favourite">★</span>` : null}
-              ${entry.kind === 'dir' ? html`<span class="chev" aria-hidden="true">›</span>` : null}
-            `}
+        <span class="entry-state">
+          ${selecting
+            ? html`<span class="check" aria-hidden="true"></span>`
+            : html`
+                ${starred ? html`<span class="star" aria-label="Favourite">★</span>` : null}
+                ${entry.kind === 'dir' ? html`<span class="chev" aria-hidden="true">›</span>` : null}
+              `}
+        </span>
       </a>
     `;
 
     if (selecting) {
-      return html`<div key=${entry.path}>${rowEl}</div>`;
+      return html`<div class="entry-line" key=${entry.path}>${rowEl}</div>`;
     }
 
     const swipeActions = [];
@@ -2964,7 +3096,7 @@ export function FolderBrowser({
     }
 
     if (swipeActions.length === 0) {
-      return html`<div key=${entry.path}>${rowEl}</div>`;
+      return html`<div class="entry-line" key=${entry.path}>${rowEl}</div>`;
     }
 
     return html`
@@ -3010,6 +3142,7 @@ export function FolderBrowser({
         cls=${cls}
         thumbUrl=${thumbUrl}
         selecting=${selecting}
+        picked=${picked}
         starred=${starred}
         registerThumb=${registerThumb}
         onPointerDown=${(e) => entryLongPress.start(e, entry)}
@@ -3023,16 +3156,8 @@ export function FolderBrowser({
   }
 
   function renderGrid() {
-    const gridItems = [];
-    const otherItems = [];
-    for (const entry of visibleEntries) {
-      const cat = entryCategory(entry);
-      if (entry.kind === 'dir' || cat === 'image' || cat === 'video') {
-        gridItems.push(entry);
-      } else {
-        otherItems.push(entry);
-      }
-    }
+    const gridItems = grid.slice(0, renderLimit);
+    const otherItems = rows.slice(0, Math.max(0, renderLimit - gridItems.length));
 
     return html`
       <div>
@@ -3122,10 +3247,9 @@ export function FolderBrowser({
                 type="button"
                 class="btn icon"
                 aria-label=${effectiveMode === 'grid' ? 'Show as list' : 'Show as grid'}
-                aria-pressed=${effectiveMode === 'grid' ? 'true' : 'false'}
                 onClick=${onToggleView}
               >
-                <${Icon} name="grid" />
+                <${Icon} name=${effectiveMode === 'grid' ? 'list' : 'grid'} />
               </button>
               <button type="button" class="btn icon" aria-label="More" onClick=${onOpenMore}>
                 <${Icon} name="more" />
@@ -3136,28 +3260,8 @@ export function FolderBrowser({
 
       ${!hideWideChrome
         ? html`
-            <nav ref=${crumbsRef} class="where" aria-label="Where this folder is">
-              ${crumbs.flatMap((c, i) => {
-                const isLast = i === crumbs.length - 1;
-                const out = [];
-                if (i > 0) out.push(html`<i key=${`sep-${i}`} aria-hidden="true">›</i>`);
-                out.push(html`
-                  <a
-                    key=${`${c.label}-${i}`}
-                    class=${isLast ? 'current' : undefined}
-                    aria-current=${isLast ? 'page' : undefined}
-                    href=${routeHref({ section: 'files', view: 'folder', machine, path: c.path })}
-                    onClick=${(e) => {
-                      e.preventDefault();
-                      onNavigateFolder(machine, c.path);
-                    }}
-                  >
-                    ${c.label}
-                  </a>
-                `);
-                return out;
-              })}
-            </nav>
+            <${FolderPath} machine=${machine} path=${resolvedPath} crumbs=${crumbs}
+              onNavigate=${onNavigateFolder} onSelect=${entries.length > 0 && onStartSelectWith} selecting=${selecting} />
           `
         : null}
 
@@ -3318,7 +3422,7 @@ export function FolderBrowser({
                   />
                 `}
 
-      ${oldTruncated
+      ${!error && oldTruncated
         ? html`
             <p class="folder-limit-note">
               Showing the first ${rawEntries.length.toLocaleString()}. Update Legion on ${machine} to see everything.
@@ -3326,7 +3430,7 @@ export function FolderBrowser({
           `
         : null}
 
-      ${hasMoreToRender || hasMorePages
+      ${!error && !loading && (hasMoreToRender || hasMorePages)
         ? html`
             <div ref=${pagerRef} class="folder-pager">
               <span>${formatShowingCount(visibleEntries.length, totalCount, totalExact)}</span>
@@ -3344,6 +3448,14 @@ export function FolderBrowser({
             </div>
           `
         : null}
+      ${refreshFailures > 1 && html`
+        <div class="folder-retry" role="status">
+          <span>Showing the last folder listing</span>
+          <button type="button" class="btn small" onClick=${() => coalescedRef.current?.trigger({ highlightNew: false })}>
+            Retry
+          </button>
+        </div>
+      `}
     </div>
   `;
 }
@@ -4295,6 +4407,8 @@ function SyncFolderView({
 // ── Top-level FilesView orchestrating screens, viewer, and sheets ────────────────────────────
 
 export function FilesView({
+  folderNote = null,
+  dialogOpen = false,
   route,
   wide,
   snapshot,
@@ -4399,7 +4513,6 @@ export function FilesView({
   const [folderSummary, setFolderSummary] = useState({ totalCount: null, totalExact: true });
   const [wideSearchSummary, setWideSearchSummary] = useState({ count: 0, machineCount: 0, searching: false });
   const [wideSearchText, setWideSearchText] = useState(route.query?.q || '');
-  const wideCrumbsRef = useRef(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [viewerEntryCache, setViewerEntryCache] = useState(null);
   const migratedFavNodeRef = useRef(null);
@@ -4412,6 +4525,35 @@ export function FilesView({
   const returnTokenRef = useRef(0);
   const viewerTrackRef = useRef({ machine: null, openedPath: null, currentPath: null });
   const prevFolderRef = useRef({ machine: null, path: null });
+
+  // Keep the file path, not a row element that can disappear during a layout
+  // switch. A dialog temporarily owns focus, including while its opener remounts.
+  const focusedFile = useRef(null);
+  // The folder browser remounts at the split-view breakpoint. Keep both ends of a range.
+  const selectionAnchor = useRef(null);
+  useLayoutEffect(() => {
+    focusedFile.current = null;
+    selectionAnchor.current = null;
+    if (!activeFolderMachine) return;
+    function rememberFocus(e) {
+      if (!e.target.closest('[role="dialog"],dialog,.scrim,.folder-retry,.nav a')) focusedFile.current = e.target.dataset.entryPath;
+    }
+    document.addEventListener('focusin', rememberFocus);
+    return () => document.removeEventListener('focusin', rememberFocus);
+  }, [activeFolderMachine, activeFolderPath]);
+
+  useLayoutEffect(() => {
+    const path = focusedFile.current;
+    if (!path || (!dialogOpen && document.activeElement !== document.body)) return;
+    // Keep the opener mounted behind a dialog across layout changes, so the
+    // next shortcut has a focus target as soon as the dialog closes.
+    const row = document.querySelector(`main a[data-entry-path="${CSS.escape(path)}"]`);
+    if (row) {
+      if (!dialogOpen) row.focus();
+    } else {
+      setReturnTarget({ machine: activeFolderMachine, path, focus: !dialogOpen, restoreOnly: true, token: ++returnTokenRef.current });
+    }
+  }, [wide, dialogOpen]);
 
   // Track viewer open/sibling-swipe/close so closing the viewer scrolls back to the file we ended
   // on (even when swiping far down a virtualized folder list).
@@ -4485,12 +4627,6 @@ export function FilesView({
   useEffect(() => {
     setWideSearchText(route.query?.q || '');
   }, [route.query?.q, route.view]);
-
-  useEffect(() => {
-    if (wideCrumbsRef.current) {
-      wideCrumbsRef.current.scrollLeft = wideCrumbsRef.current.scrollWidth;
-    }
-  }, [resolvedFolderPath, activeFolderMachine]);
 
   useEffect(() => {
     setRecentFiles(readRecentFiles(safeStorage()));
@@ -4727,11 +4863,12 @@ export function FilesView({
   useEffect(() => {
     filesActions.setMeta({
       caps: dockCaps,
+      machine: activeFolderMachine,
       resolvedPath: resolvedFolderPath,
       entries: folderEntries,
       syncFolders,
     });
-  }, [dockCaps, resolvedFolderPath, folderEntries, syncFolders]);
+  }, [dockCaps, activeFolderMachine, resolvedFolderPath, folderEntries, syncFolders]);
 
   const navigateHref = useCallback(
     (href) => {
@@ -4910,7 +5047,7 @@ export function FilesView({
           list.length === 1
             ? `Downloading ${list[0].name || baseFileName(list[0].path)}. Watch progress in Activity.`
             : `Downloading ${list.length} items. Watch progress in Activity.`,
-          { actionLabel: 'Activity', actionHref: '#/activity', transferIds },
+          { actionLabel: 'Activity', actionHref: '#/activity', summary: 'Downloading', transferIds },
         );
       }
     },
@@ -4935,6 +5072,7 @@ export function FilesView({
             onToast(`Uploading to ${machine}. Watch progress in Activity.`, {
               actionLabel: 'Activity',
               actionHref: '#/activity',
+              summary: `Upload → ${machine}`,
               transferIds,
             });
           }
@@ -4983,16 +5121,37 @@ export function FilesView({
   );
 
   const requestDelete = useCallback(
-    (machine, items) => {
+    (machine, items, nextFocus) => {
       const targetCaps = machineCapsFor(machine);
       if (!targetCaps.hasRemove || !onRequestConfirm || !items?.length) return;
       const single = items.length === 1 ? items[0] : null;
       const label = single ? single.name || baseFileName(single.path) : `${items.length} items`;
-      onRequestConfirm({
-        title: `Delete ${label}?`,
-        summary: single
-          ? `Remove ${label} from ${machine}. This cannot be undone.`
-          : `Remove ${items.length} items from ${machine}. This cannot be undone.`,
+      const parent = parentFilePath(items[0].path);
+      const location = parent && items.every(item => parentFilePath(item.path) === parent)
+        ? `${formatPathForDisplay(parent)} on ${machine}`
+        : machine;
+      // Confirm can be retried after a partial failure. Never delete a completed path twice.
+      const removedPaths = new Set();
+      const remainingLabel = () => {
+        const left = items.length - removedPaths.size;
+        if (!removedPaths.size || !left) return label;
+        return left === 1 ? baseFileName(items.at(-1).path) : `${left} remaining items`;
+      };
+      const fromFolder = machine === activeFolderMachine && parent === resolvedFolderPath;
+      let stale = false;
+      const request = {
+        // A refresh can invalidate a pending confirmation, including after a partial failure.
+        onListing(node, path, entries) {
+          if (!fromFolder || stale) return;
+          const kinds = new Map(entries.map(entry => [entry.path, entry.kind]));
+          if (node === machine && path === parent &&
+              items.every(item => removedPaths.has(item.path) || (kinds.has(item.path) && kinds.get(item.path) === item.kind))) return;
+          stale = true;
+          filesActions.closeConfirm();
+          onToast?.('Folder changed. Review the remaining files before deleting.', { tone: 'error' });
+        },
+        get title() { return `Delete ${remainingLabel()}?`; },
+        get summary() { return `Remove ${remainingLabel()} from ${location}. This cannot be undone.`; },
         tool: 'fs.remove',
         targetName: machine,
         args: single ? { path: single.path, recursive: single.kind === 'dir' } : {},
@@ -5012,27 +5171,32 @@ export function FilesView({
           return link.call('fs.remove', { path: single.path, recursive: single.kind === 'dir', dry_run: true }, { on: machine });
         },
         async onConfirm() {
-          const touchedParents = new Set();
-          for (let idx = 0; idx < items.length; idx += 1) {
-            const item = items[idx];
-            if (capsStore) {
-              await capsStore.call(
-                'fs.remove',
-                { path: item.path, recursive: item.kind === 'dir' },
-                { on: machine, optional: ['recursive'] },
-              );
-            } else {
-              await link.call('fs.remove', { path: item.path, recursive: item.kind === 'dir' }, { on: machine });
-            }
-            const parent = parentFilePath(item.path) || '~';
-            touchedParents.add(parent);
-            if (folderChanges && idx < items.length - 1) {
-              folderChanges.changed(machine, parent, { throttle: true, reason: 'delete' });
-            }
-          }
-          filesActions.endSelect();
           const storage = safeStorage();
-          for (const item of items) {
+          for (let idx = 0; idx < items.length; idx += 1) {
+            if (stale) return;
+            const item = items[idx];
+            if (removedPaths.has(item.path)) continue;
+            const parent = parentFilePath(item.path) || '~';
+            const args = { path: item.path, recursive: item.kind === 'dir' };
+            try {
+              if (capsStore) await capsStore.call('fs.remove', args, { on: machine, optional: ['recursive'] });
+              else await link.call('fs.remove', args, { on: machine });
+            } catch (err) {
+              if (removedPaths.size) {
+                setRecentFiles(readRecentFiles(storage));
+                loadFavourites({ forcePeers: true });
+              }
+              if (err?.code !== 'timeout' && err?.code !== 'unreachable') throw err;
+              // The machine may have deleted the file before the reply was lost.
+              // Refresh and require a new confirmation instead of replaying this batch.
+              folderChanges?.changed(machine, parent, { reason: 'delete' });
+              onToast?.('Could not confirm the deletion. Check the folder before trying again.', { tone: 'error' });
+              return;
+            }
+            removedPaths.add(item.path);
+            folderChanges?.changed(machine, parent, {
+              throttle: idx < items.length - 1, reason: 'delete', removedPaths,
+            });
             applyPathRemoved(machine, item.path, item.kind || 'file', {
               storage,
               localNode,
@@ -5043,19 +5207,21 @@ export function FilesView({
             });
           }
           setRecentFiles(readRecentFiles(storage));
-          if (folderChanges) {
-            for (const parent of touchedParents) {
-              folderChanges.changed(machine, parent, { throttle: false, reason: 'delete' });
-            }
-          } else {
-            setReloadToken((n) => n + 1);
-          }
+          if (!folderChanges) setReloadToken((n) => n + 1);
           loadFavourites({ forcePeers: true });
+          // Escape may have dismissed this dialog and started another selection.
+          if (filesActions.confirmation !== request) return;
+          filesActions.endSelect();
+          if (nextFocus) {
+            focusedFile.current = nextFocus;
+            setReturnTarget({ machine, path: nextFocus, focus: true, token: ++returnTokenRef.current });
+          }
           if (onToast) onToast(`Deleted ${label}.`);
         },
-      });
+      };
+      onRequestConfirm(request);
     },
-    [machineCapsFor, onRequestConfirm, capsStore, folderChanges, link, filesActions, route.viewer, loadFavourites, onToast, musicController, musicState],
+    [machineCapsFor, onRequestConfirm, activeFolderMachine, resolvedFolderPath, capsStore, folderChanges, link, filesActions, route.viewer, loadFavourites, onToast, musicController, musicState],
   );
 
   // Wire bulk selection actions triggered from the shell dock.
@@ -5075,10 +5241,11 @@ export function FilesView({
         filesActions.endSelect();
       },
       onBulkDelete(machine, items) {
-        requestDelete(machine, items);
+        const { ordered } = folderOrder(folderEntries, filesState.resolvedViewMode);
+        requestDelete(machine, items, nextAfterDelete(ordered, items));
       },
     });
-  }, [filesActions, startDownload, toggleStar, requestDelete]);
+  }, [filesActions, startDownload, toggleStar, requestDelete, folderEntries, filesState.resolvedViewMode]);
 
   const openItemSheet = useCallback(
     (machine, entry, { canSelect = false } = {}) => {
@@ -5098,9 +5265,11 @@ export function FilesView({
     setReturnTarget(null);
   }, [filesState.viewModeOverride, filesState.sortPref.sort, filesState.sortPref.order, filesState.kindFilter]);
 
+  // Never reuse rows or pending pages from a different machine or directory.
   const folderViewEl = activeFolderMachine
     ? html`
         <${FolderBrowser}
+          key=${`${activeFolderMachine}\0${activeFolderPath}`}
           machine=${activeFolderMachine}
           machineObj=${activeMachineObj}
           path=${activeFolderPath}
@@ -5123,9 +5292,14 @@ export function FilesView({
           showHidden=${filesState.showHidden}
           selecting=${filesState.selecting}
           selectedPaths=${filesState.selectedPaths}
+          folderPositions=${filesActions.folderPositions}
+          dialogOpen=${dialogOpen}
+          selectionAnchor=${selectionAnchor}
+          focusedFile=${focusedFile}
           viewModeOverride=${filesState.viewModeOverride}
           onViewModeResolved=${(m, rPath) => filesActions.setResolvedViewMode(m, rPath)}
-          onEntriesChange=${(list, rPath) => {
+          onEntriesChange=${(list, rPath, loading) => {
+            if (!loading) filesActions.confirmation?.onListing?.(activeFolderMachine, rPath, list);
             setFolderEntries(list);
             setResolvedFolderPath(rPath);
           }}
@@ -5142,6 +5316,13 @@ export function FilesView({
           onOpenItemSheet=${openItemSheet}
           onToggleSelect=${filesActions.toggleSelect}
           onStartSelectWith=${filesActions.startSelect}
+          onEndSelect=${filesActions.endSelect}
+          onDelete=${requestDelete}
+          onReveal=${(path, retried = false) => setReturnTarget({
+            machine: activeFolderMachine, path, retried, focus: true, token: ++returnTokenRef.current,
+          })}
+          onRename=${(entry) => filesActions.openSheet({ kind: 'rename', machine: activeFolderMachine, entry })}
+          onGoTo=${() => filesActions.openSheet({ kind: 'goTo', machine: activeFolderMachine, path: resolvedFolderPath })}
           onToggleStar=${toggleStar}
           onSendTo=${(m, items) => filesActions.openSheet({ kind: 'send', sourceMachine: m, items })}
           onEnsureAwake=${onEnsureAwake}
@@ -5403,7 +5584,27 @@ export function FilesView({
         isReachable && folderSummary.totalCount != null && folderSummary.totalCount > 0
           ? formatFolderTotal(folderSummary.totalCount, folderSummary.totalExact)
           : null;
-      if (!filesState.selecting && isReachable) {
+      if (filesState.selecting) {
+        const sum = selectionSummary(folderEntries, filesState.selectedPaths);
+        rightFact = html`
+          <span class="split-fact" role="status">
+            ${sum.count} selected${sum.allSizesKnown ? ' · ' + formatBytes(sum.totalBytes) : ''}
+          </span>
+        `;
+        const allPicked = folderEntries.length > 0 && sum.count === folderEntries.length;
+        rightTools = html`
+          <div class="files-wide-tools selection-tools">
+            <button type="button" class="btn icon" aria-label="Stop selecting" onClick=${filesActions.endSelect}>
+              <${Icon} name="close" />
+            </button>
+            <${SelectionActions} machine=${activeFolderMachine} caps=${folderCaps} sum=${sum} filesActions=${filesActions} />
+            <button type="button" class="btn small quiet"
+              onClick=${() => filesActions.toggleSelectAll(folderEntries)}>
+              ${allPicked ? 'Deselect all' : 'Select all'}
+            </button>
+          </div>
+        `;
+      } else if (isReachable) {
         rightTools = html`
           <div class="files-wide-tools">
             <input
@@ -5441,14 +5642,13 @@ export function FilesView({
               type="button"
               class="btn icon"
               aria-label=${filesState.resolvedViewMode === 'grid' ? 'Show as list' : 'Show as grid'}
-              aria-pressed=${filesState.resolvedViewMode === 'grid' ? 'true' : 'false'}
               onClick=${() => {
                 const next = filesState.resolvedViewMode === 'grid' ? 'list' : 'grid';
                 writeFolderViewMode(safeStorage(), activeFolderMachine, resolvedFolderPath, next);
                 filesActions.setViewModeOverride(next);
               }}
             >
-              <${Icon} name="grid" />
+              <${Icon} name=${filesState.resolvedViewMode === 'grid' ? 'list' : 'grid'} />
             </button>
             <button
               type="button"
@@ -5467,28 +5667,9 @@ export function FilesView({
         `;
       }
       rightLabel = html`
-        <nav ref=${wideCrumbsRef} class="where" aria-label="Where this folder is">
-          ${crumbs.flatMap((c, i) => {
-            const isLast = i === crumbs.length - 1;
-            const out = [];
-            if (i > 0) out.push(html`<i key=${`sep-${i}`} aria-hidden="true">›</i>`);
-            out.push(html`
-              <a
-                key=${`${c.label}-${i}`}
-                class=${isLast ? 'current' : undefined}
-                aria-current=${isLast ? 'page' : undefined}
-                href=${routeHref({ section: 'files', view: 'folder', machine: activeFolderMachine, path: c.path })}
-                onClick=${(e) => {
-                  e.preventDefault();
-                  navigateFolder(activeFolderMachine, c.path);
-                }}
-              >
-                ${c.label}
-              </a>
-            `);
-            return out;
-          })}
-        </nav>
+        <${FolderPath} machine=${activeFolderMachine} path=${resolvedFolderPath} crumbs=${crumbs}
+          onNavigate=${navigateFolder} onSelect=${isReachable && folderEntries.length > 0 && filesActions.startSelect}
+          selecting=${filesState.selecting} />
       `;
       rightBody = folderViewEl;
     } else if (route.view === 'search') {
@@ -5571,7 +5752,7 @@ export function FilesView({
         leftBody=${leftBody}
         onLeftRefresh=${refreshFilesHome}
         rightTitle=${rightTitle}
-        rightFact=${rightFact}
+        rightFact=${folderNote || rightFact}
         rightTools=${rightTools}
         rightLabel=${rightLabel}
         rightEmpty=${rightEmpty}
@@ -5675,6 +5856,7 @@ export function FilesView({
                       : {
                           actionLabel: 'Activity',
                           actionHref: '#/activity',
+                          summary: info.summary,
                           transferIds: info.transferIds,
                           transferIdsPromise: info.transferIdsPromise,
                           transferJobsPromise: info.transferJobsPromise,
@@ -5741,7 +5923,8 @@ export function FilesView({
               showHidden=${filesState.showHidden}
               isStarred=${Boolean(currentFolderFav)}
               isPinned=${Boolean(currentFolderFav?.pinned)}
-              onStartSelect=${() => filesActions.startSelect(null)}
+              onStartSelect=${folderEntries.length > 0 && (() => filesActions.startSelect(null))}
+              onGoTo=${() => filesActions.openSheet({ ...sheet, kind: 'goTo' })}
               onNewFolder=${() =>
                 filesActions.openSheet({
                   kind: 'mkdir',
@@ -5762,6 +5945,21 @@ export function FilesView({
                   kind: 'dir',
                 })}
               onToggleHidden=${filesActions.setShowHidden}
+              onClose=${filesActions.closeSheet}
+            />
+          `
+        : null}
+
+      ${sheet?.kind === 'goTo'
+        ? html`
+            <${GoToFolderSheet}
+              machine=${sheet.machine}
+              path=${sheet.path}
+              onGo=${(target) => {
+                const href = routeHref({ section: 'files', view: 'folder', machine: sheet.machine, path: target });
+                if (href === window.location.hash) filesActions.closeSheet();
+                else navigateHref(href);
+              }}
               onClose=${filesActions.closeSheet}
             />
           `
@@ -5958,6 +6156,7 @@ export function MachineFilesBrowser({
   return html`
     <div>
       <${FolderBrowser}
+        key=${machine.name}
         machine=${machine.name}
         machineObj=${machine}
         path="~"
@@ -6092,6 +6291,59 @@ const SEARCH_KIND_CHIPS = [
   { id: 'folder', label: 'Folders' },
 ];
 
+function SelectionActions({ machine, caps, sum, filesActions }) {
+  const disabled = sum.count === 0 || !machine;
+  return html`
+    <div class="bar4">
+      ${caps?.hasTransfer || caps?.hasDownload
+        ? html`
+            <button
+              type="button"
+              disabled=${disabled}
+              onClick=${() => filesActions.bulkSend(machine, sum.items)}
+            >
+              <${Icon} name="send" />Send to
+            </button>
+          `
+        : null}
+      ${caps?.hasDownload
+        ? html`
+            <button
+              type="button"
+              disabled=${disabled || sum.fileCount === 0}
+              onClick=${() => filesActions.bulkDownload(machine, sum.items)}
+            >
+              <${Icon} name="download" />Download
+            </button>
+          `
+        : null}
+      ${caps?.hasFavWrite
+        ? html`
+            <button
+              type="button"
+              disabled=${disabled}
+              onClick=${() => filesActions.bulkStar(machine, sum.items)}
+            >
+              <${Icon} name="star" />Star
+            </button>
+          `
+        : null}
+      ${caps?.hasRemove
+        ? html`
+            <button
+              type="button"
+              class="danger"
+              disabled=${disabled}
+              onClick=${() => filesActions.bulkDelete(machine, sum.items)}
+            >
+              <${Icon} name="bin" />Delete
+            </button>
+          `
+        : null}
+    </div>
+  `;
+}
+
 export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
   const { caps, selecting, selectedPaths, entries, resolvedPath, sortPref, kindFilter = '', resolvedViewMode } = filesState;
   const [searchInput, setSearchInput] = useState(route.query?.q || '');
@@ -6102,57 +6354,10 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
 
   if (selecting) {
     const sum = selectionSummary(entries, selectedPaths);
-    const machine = route.machine;
-    const disabled = sum.count === 0;
+    const machine = route.machine || filesState.machine;
     return html`
       <div class="dock">
-        <div class="bar4">
-          ${caps?.hasTransfer || caps?.hasDownload
-            ? html`
-                <button
-                  type="button"
-                  disabled=${disabled}
-                  onClick=${() => filesActions.bulkSend(machine, sum.items)}
-                >
-                  <${Icon} name="send" />Send to
-                </button>
-              `
-            : null}
-          ${caps?.hasDownload
-            ? html`
-                <button
-                  type="button"
-                  disabled=${disabled || sum.fileCount === 0}
-                  onClick=${() => filesActions.bulkDownload(machine, sum.items)}
-                >
-                  <${Icon} name="download" />Download
-                </button>
-              `
-            : null}
-          ${caps?.hasFavWrite
-            ? html`
-                <button
-                  type="button"
-                  disabled=${disabled}
-                  onClick=${() => filesActions.bulkStar(machine, sum.items)}
-                >
-                  <${Icon} name="star" />Star
-                </button>
-              `
-            : null}
-          ${caps?.hasRemove
-            ? html`
-                <button
-                  type="button"
-                  class="danger"
-                  disabled=${disabled}
-                  onClick=${() => filesActions.bulkDelete(machine, sum.items)}
-                >
-                  <${Icon} name="bin" />Delete
-                </button>
-              `
-            : null}
-        </div>
+        <${SelectionActions} machine=${machine} caps=${caps} sum=${sum} filesActions=${filesActions} />
       </div>
     `;
   }
@@ -6245,14 +6450,13 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
           type="button"
           class="btn icon"
           aria-label=${resolvedViewMode === 'grid' ? 'Show as list' : 'Show as grid'}
-          aria-pressed=${resolvedViewMode === 'grid' ? 'true' : 'false'}
           onClick=${() => {
             const next = resolvedViewMode === 'grid' ? 'list' : 'grid';
             writeFolderViewMode(safeStorage(), route.machine, resolvedPath || route.path, next);
             filesActions.setViewModeOverride(next);
           }}
         >
-          <${Icon} name="grid" />
+          <${Icon} name=${resolvedViewMode === 'grid' ? 'list' : 'grid'} />
         </button>
         <button
           type="button"

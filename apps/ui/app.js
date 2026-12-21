@@ -1,6 +1,7 @@
 // Legion interface entry point: startup, hash routing, settings, gestures, polling, and shell.
 
-import { html, render, useCallback, useEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
+import { html, render, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
+import { JumpButton, JumpDialog } from './views/jump.js';
 import { Icon, IconSprite } from './icons.js';
 import { findActionById } from './lib/actions.js';
 import {
@@ -76,7 +77,7 @@ import { createWakeController, setDefaultWakeController } from './lib/wake.js';
 import { createLink } from './link/index.js';
 import { ActionsView } from './views/actions.js';
 import { ActivityView } from './views/activity.js';
-import { Notice, Sheet, WakeSheet } from './views/common.js';
+import { MachineName, Notice, Sheet, WakeSheet } from './views/common.js';
 import { FilesDock, FilesView } from './views/files.js';
 import { FilesViewer } from './views/files-viewer.js';
 import { CommandComposer } from './views/machine.js';
@@ -144,6 +145,12 @@ function ConfirmSheet({ request, technical, onClose }) {
   const [dryError, setDryError] = useState(null);
   const [realError, setRealError] = useState(null);
   const [busy, setBusy] = useState(false);
+
+  const resultRef = useRef(null);
+  useLayoutEffect(() => {
+    // The dry-run trigger disappears. Keep focus on the result, away from Confirm.
+    if (dryResult && document.activeElement === document.body) resultRef.current?.focus();
+  }, [dryResult]);
 
   async function runDry() {
     if (!request.onDryRun) return;
@@ -221,7 +228,7 @@ function ConfirmSheet({ request, technical, onClose }) {
 
       ${dryResult
         ? html`
-            <div class="spaced">
+            <div class="spaced" ref=${resultRef} tabIndex="-1">
               ${dryResult.would_refuse
                 ? technical
                   ? html`
@@ -348,11 +355,14 @@ function App() {
   const popStateInterceptorRef = useRef(null);
   const swipeRef = useRef(null);
   const touchSwipeRef = useRef(null);
-  const scrollByFolderRef = useRef(new Map());
-  const pendingScrollRestoreKeyRef = useRef(null);
   const filesHistoryDepthRef = useRef(0);
   const viewerHistoryPushedRef = useRef(false);
   const pendingReplaceAfterPopRef = useRef(null);
+  const closingOverlay = useRef(false);
+  function popOverlay() {
+    closingOverlay.current = true;
+    window.history.back();
+  }
   const filesSheetHistoryRef = useRef(false);
   const filesSelectHistoryRef = useRef(false);
   const lastHashRef = useRef(window.location.hash);
@@ -386,6 +396,7 @@ function App() {
   const [fleetError, setFleetError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState(null);
+  const [jumpOpen, setJumpOpen] = useState(false);
   const [actionsQuery, setActionsQuery] = useState('');
   const [commandRunsByMachine, setCommandRunsByMachine] = useState({});
   const [commandDraft, setCommandDraft] = useState({
@@ -617,6 +628,7 @@ function App() {
       const nextToast = {
         seq,
         message,
+        summary: opts.summary,
         actionLabel: opts.actionLabel || null,
         actionHref,
         onAction: typeof opts.onAction === 'function' ? opts.onAction : null,
@@ -870,33 +882,6 @@ function App() {
     }
   }, [wide, route.section, route.machine, route.tab, route.tool, route.action, route.jobId, route.page, route.sub]);
 
-  // Mark pending scroll restore only when navigating to a different Files folder (never on live refresh).
-  useEffect(() => {
-    if (route.section !== 'files' || route.view !== 'folder' || route.viewer) {
-      pendingScrollRestoreKeyRef.current = null;
-      return;
-    }
-    pendingScrollRestoreKeyRef.current = `${route.machine || ''}\0${route.path || '~'}`;
-  }, [route.section, route.view, route.machine, route.path, route.viewer]);
-
-  // Restore saved folder scroll position once when arriving at a Files folder (e.g. via Back).
-  useEffect(() => {
-    if (route.section !== 'files' || route.view !== 'folder' || route.viewer) return;
-    const key = `${route.machine || ''}\0${route.path || '~'}`;
-    if (pendingScrollRestoreKeyRef.current !== key) return;
-    const saved = scrollByFolderRef.current.get(key);
-    if (typeof saved === 'number' && saved > 0 && filesMeta.entries.length === 0) {
-      return;
-    }
-    pendingScrollRestoreKeyRef.current = null;
-    if (mainRef.current) {
-      const target = typeof saved === 'number' ? saved : 0;
-      window.requestAnimationFrame(() => {
-        if (mainRef.current) mainRef.current.scrollTop = target;
-      });
-    }
-  }, [route.section, route.view, route.machine, route.path, route.viewer, filesMeta.entries.length]);
-
   useEffect(() => {
     const el = shellRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
@@ -911,13 +896,13 @@ function App() {
 
   useEffect(() => {
     function syncRoute() {
+      // A late hashchange for the underlying tab can follow opening Jump to.
+      // Only a change away from its own history entry should dismiss it.
+      if (!window.history.state?.legionJump) setJumpOpen(false);
       lastHashRef.current = window.location.hash;
       const prevRoute = routeRef.current;
       if (wakeControllerRef.current) {
         wakeControllerRef.current.leaveScreen();
-      }
-      if (prevRoute?.section === 'files' && prevRoute.view === 'folder' && !prevRoute.viewer && mainRef.current) {
-        scrollByFolderRef.current.set(`${prevRoute.machine || ''}\0${prevRoute.path || '~'}`, mainRef.current.scrollTop);
       }
       const next = parseRoute(window.location.hash);
       if (next.section !== 'files') {
@@ -927,6 +912,11 @@ function App() {
         viewerHistoryPushedRef.current = false;
       } else if (window.history.state?.legionViewerOverlay) {
         viewerHistoryPushedRef.current = true;
+      }
+      if (filesSelectHistoryRef.current && !window.history.state?.legionFilesSelect) {
+        filesSelectHistoryRef.current = false;
+        setFilesSelecting(false);
+        setFilesSelectedPaths(new Set());
       }
       if (
         (prevRoute?.section === 'files' && (next.section !== 'files' || next.machine !== prevRoute.machine || next.path !== prevRoute.path)) ||
@@ -943,6 +933,7 @@ function App() {
       });
     }
     function onPopState() {
+      closingOverlay.current = false;
       if (pendingReplaceAfterPopRef.current) {
         const nextHref = pendingReplaceAfterPopRef.current;
         pendingReplaceAfterPopRef.current = null;
@@ -951,6 +942,8 @@ function App() {
         return;
       }
       const st = window.history.state;
+      setJumpOpen(Boolean(st?.legionJump));
+      if (st?.legionJump) return;
       if (sheetHistoryRef.current && !st?.legionSheet) {
         sheetHistoryRef.current = false;
         setConfirmRequest(null);
@@ -1878,7 +1871,7 @@ function App() {
     setConfirmRequest(null);
     if (sheetHistoryRef.current) {
       sheetHistoryRef.current = false;
-      window.history.back();
+      popOverlay();
     }
   }, []);
 
@@ -2052,12 +2045,12 @@ function App() {
 
   const filesActions = useMemo(
     () => ({
+      folderPositions: new Map(),
+      get confirmation() { return confirmRequestRef.current; },
+      closeConfirm,
       pushHref(href) {
         const pushDirect = (targetHref) => {
           const cur = routeRef.current;
-          if (cur?.section === 'files' && cur.view === 'folder' && !cur.viewer && mainRef.current) {
-            scrollByFolderRef.current.set(`${cur.machine || ''}\0${cur.path || '~'}`, mainRef.current.scrollTop);
-          }
           if (targetHref && targetHref !== window.location.hash) {
             const parsedTarget = parseRoute(targetHref);
             const sameUnderlyingRoute =
@@ -2067,7 +2060,7 @@ function App() {
               parsedTarget.view === cur?.view &&
               parsedTarget.machine === cur?.machine &&
               parsedTarget.path === cur?.path;
-            if (filesSheetHistoryRef.current) {
+            if (filesSheetHistoryRef.current || filesSelectHistoryRef.current) {
               setFilesSheet(null);
               filesSheetHistoryRef.current = false;
               filesHistoryDepthRef.current += 1;
@@ -2130,7 +2123,7 @@ function App() {
       },
       openSheet(nextSheet) {
         if (!filesSheetHistoryRef.current) {
-          window.history.pushState({ legionFilesSheet: true }, '');
+          window.history.pushState({ legionFilesSheet: true, legionFolder: history.state?.legionFolder }, '');
           filesSheetHistoryRef.current = true;
         }
         setFilesSheet(nextSheet);
@@ -2139,7 +2132,7 @@ function App() {
         setFilesSheet(null);
         if (filesSheetHistoryRef.current) {
           filesSheetHistoryRef.current = false;
-          window.history.back();
+          popOverlay();
         }
       },
       startSelect(initialPath) {
@@ -2147,24 +2140,25 @@ function App() {
           setFilesSheet(null);
           filesSheetHistoryRef.current = false;
           if (!filesSelectHistoryRef.current) {
-            window.history.replaceState({ legionFilesSelect: true }, '');
+            window.history.replaceState({ legionFilesSelect: true, legionFolder: history.state?.legionFolder }, '');
             filesSelectHistoryRef.current = true;
           } else {
             window.history.back();
           }
         } else if (!filesSelectHistoryRef.current) {
-          window.history.pushState({ legionFilesSelect: true }, '');
+          window.history.pushState({ legionFilesSelect: true, legionFolder: history.state?.legionFolder }, '');
           filesSelectHistoryRef.current = true;
         }
+        if (toastRef.current?.tone !== 'error') clearToast();
         setFilesSelecting(true);
-        setFilesSelectedPaths(initialPath ? new Set([initialPath]) : new Set());
+        setFilesSelectedPaths(initialPath instanceof Set ? initialPath : new Set(initialPath ? [initialPath] : []));
       },
       endSelect() {
         setFilesSelecting(false);
         setFilesSelectedPaths(new Set());
         if (filesSelectHistoryRef.current) {
           filesSelectHistoryRef.current = false;
-          window.history.back();
+          popOverlay();
         }
       },
       finishBulkAction() {
@@ -2318,6 +2312,10 @@ function App() {
     : null;
 
   const isFilesRoot = route.section === 'files' && route.view === 'home' && !route.viewer;
+  // The implicit desktop folder disappears on the phone Files home screen.
+  useEffect(() => {
+    if (isFilesRoot && !wide && filesSelecting && !filesSheet) filesActions.endSelect();
+  }, [isFilesRoot, wide, filesSelecting, filesSheet, filesActions]);
   const isFilesFolder = route.section === 'files' && route.view === 'folder';
   const isFilesSearch = route.section === 'files' && route.view === 'search';
 
@@ -2343,10 +2341,9 @@ function App() {
       route.section === 'activity' ||
       route.section === 'settings' ||
       (route.section === 'actions' && Boolean(route.allTools)));
-  const isWideSplitScreen = isWideSplitHost && !filesSelecting;
   const hasFilesDock =
     (route.section === 'files' &&
-      (filesSelecting || (!wide && (isFilesRoot || isFilesFolder || isFilesSearch)))) ||
+      !wide && (filesSelecting || isFilesRoot || isFilesFolder || isFilesSearch)) ||
     isPhoneMachineFiles;
   const hasDock = isActionsRoot || isPhoneCommand || hasFilesDock;
 
@@ -2585,6 +2582,48 @@ function App() {
       wakeUiState?.sheet,
   );
 
+  const canJump = linkState?.ready && !booting && !pullDisabled && !musicOverlayOpen;
+  const openJump = useCallback(() => {
+    if (!canJump || document.querySelector('.scrim, dialog[open], [aria-modal="true"]')) return;
+    // Escape removes the sheet before Back completes. Pushing now would immediately close Jump.
+    if (closingOverlay.current) {
+      window.addEventListener('popstate', openJump, { once: true });
+      return;
+    }
+    try {
+      history.pushState({ legionJump: true }, '');
+    } catch {
+      // Some embedded browsers restrict history. The dialog still has a Close button.
+    }
+    setJumpOpen(true);
+  }, [canJump]);
+  function closeJump() {
+    setJumpOpen(false);
+    if (history.state?.legionJump) popOverlay();
+  }
+
+  useLayoutEffect(() => {
+    function shortcut(e) {
+      if (!canJump || e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.shiftKey ||
+          !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'k') return;
+      if (e.target.closest?.('input:not([type="search"]), textarea, select, [contenteditable], [role="dialog"]')) return;
+      e.preventDefault();
+      openJump();
+    }
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  }, [canJump, openJump]);
+
+  function phoneTools() {
+    if (wide) return null;
+    return html`
+      <${JumpButton} compact onOpen=${openJump} />
+      <a class="btn icon" href="#/settings" aria-label="Settings">
+        <${Icon} name="gear" />
+      </a>
+    `;
+  }
+
   function settingsHeaderTitle() {
     if (!route.page) return 'Settings';
     if (route.page === 'device') return `This ${deviceNoun}`;
@@ -2603,7 +2642,7 @@ function App() {
   }
 
   function renderHeader() {
-    if (isWideSplitScreen) {
+    if (isWideSplitHost) {
       return null;
     }
 
@@ -2648,6 +2687,7 @@ function App() {
               <${Icon} name="back" />
             </button>
             <h1>${title}</h1>
+            ${inFolderTitle && banner}
           </header>
         `;
       }
@@ -2717,13 +2757,7 @@ function App() {
             Files
             ${machines.length > 0 ? html`<small>${filesSub}</small>` : null}
           </h1>
-          ${!wide
-            ? html`
-                <a class="btn icon" href="#/settings" aria-label="Settings">
-                  <${Icon} name="gear" />
-                </a>
-              `
-            : null}
+          ${phoneTools()}
         </header>
       `;
     }
@@ -2836,14 +2870,6 @@ function App() {
     }
 
     // Root places: Machines, Activity, Actions.
-    const gearBtn = !wide
-      ? html`
-          <a class="btn icon" href="#/settings" aria-label="Settings">
-            <${Icon} name="gear" />
-          </a>
-        `
-      : null;
-
     if (route.section === 'activity') {
       const activeDeviceCount = deviceTransfers.filter(
         (t) => t.state === 'running' || t.state === 'queued',
@@ -2855,9 +2881,9 @@ function App() {
             Activity
             ${runningCount > 0
               ? html`<small>${runningCount} ${runningCount === 1 ? 'thing' : 'things'} running</small>`
-              : null}
+              : html`<small>Nothing running</small>`}
           </h1>
-          ${gearBtn}
+          ${phoneTools()}
         </header>
       `;
     }
@@ -2865,8 +2891,8 @@ function App() {
     if (route.section === 'actions') {
       return html`
         <header class="top">
-          <h1>Actions</h1>
-          ${gearBtn}
+          <h1>Actions<small>Choose a task, then a machine</small></h1>
+          ${phoneTools()}
         </header>
       `;
     }
@@ -2880,7 +2906,7 @@ function App() {
           Machines
           ${machinesSub ? html`<small>${machinesSub}</small>` : null}
         </h1>
-        ${gearBtn}
+        ${phoneTools()}
       </header>
     `;
   }
@@ -2900,6 +2926,7 @@ function App() {
           route=${dockRoute}
           filesState=${{
             caps: filesMeta.caps,
+            machine: filesMeta.machine,
             selecting: isPhoneMachineFiles ? false : filesSelecting,
             selectedPaths: filesSelectedPaths,
             entries: filesMeta.entries,
@@ -2993,7 +3020,18 @@ function App() {
 
     // Root 4 places (plus Settings at the foot of the wide rail).
     return html`
-      <nav class="nav" aria-label="Main">
+      <nav class="nav" aria-label="Main" onClick=${(e) => {
+        // Replace the temporary selection entry so Back reaches the original folder.
+        if (!filesSelecting || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        const hash = e.target.closest('a')?.hash;
+        if (!hash || hash === location.hash) return;
+        e.preventDefault();
+        filesActions.pushHref(hash);
+      }}>
+        ${wide && html`
+          <div class="identity"><img width="34" height="34" src="/icons/legion.svg" alt="" /><span>Legion</span></div>
+          <${JumpButton} onOpen=${openJump} disabled=${!canJump} />
+        `}
         <a
           href="#/machines"
           aria-current=${route.section === 'machines' ? 'page' : undefined}
@@ -3105,6 +3143,59 @@ function App() {
     route.section === 'activity' &&
     Boolean(toast?.suppressOnActivity || toast?.actionHref === '#/activity');
   const visibleToast = hideToastOnRoute ? null : toast;
+  // Keep the list and its controls stationary. Share the folder title row for
+  // confirmations, leaving the full message area available for errors.
+  const inFolderTitle = (isFilesFolder || (wide && isFilesRoot && filesMeta.machine)) &&
+    !filesSelecting && visibleToast && visibleToast.tone !== 'error' &&
+    (!visibleToast.actionLabel || visibleToast.actionHref === '#/activity');
+  const transferSummary = inFolderTitle && visibleToast.summary;
+  const banner = visibleToast
+    ? html`
+        <div
+          class=${visibleToast.tone === 'error' ? 'toast-banner error'
+            : inFolderTitle
+              ? 'toast-banner file-note' : 'toast-banner'}
+          role=${visibleToast.tone === 'error' ? 'alert' : 'status'}
+        >
+          <span class=${transferSummary ? 'transfer-detail' : ''} title=${visibleToast.message}>${visibleToast.message}</span>
+          ${visibleToast.actionLabel && visibleToast.onAction
+            ? html`
+                <button
+                  type="button"
+                  class="btn small primary"
+                  onClick=${() => {
+                    const fn = visibleToast.onAction;
+                    clearToast();
+                    fn();
+                  }}
+                >
+                  ${visibleToast.actionLabel}
+                </button>
+              `
+            : visibleToast.actionLabel && visibleToast.actionHref
+              ? html`
+                  <a
+                    class="btn small primary"
+                    href=${visibleToast.actionHref}
+                    title=${transferSummary ? visibleToast.message : undefined}
+                    onClick=${clearToast}
+                  >
+                    ${transferSummary && html`<b aria-hidden="true"><${MachineName} name=${transferSummary} /></b>`}
+                    ${visibleToast.actionLabel}
+                  </a>
+                `
+              : null}
+          <button
+            type="button"
+            class="btn small quiet"
+            aria-label="Dismiss"
+            onClick=${clearToast}
+          >
+            OK
+          </button>
+        </div>
+      `
+    : null;
   const showMiniPlayer = Boolean(
     linkState?.ready && !booting && !pairingOpen && musicState.loaded && !musicOverlayOpen && !route.viewer,
   );
@@ -3114,7 +3205,7 @@ function App() {
     !showBottomNav ? 'standalone' : '',
     hasDock ? 'docked' : '',
     showMiniPlayer ? 'has-mini' : '',
-    isWideSplitScreen ? 'split-screen' : '',
+    isWideSplitHost ? 'split-screen' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -3153,49 +3244,7 @@ function App() {
           : html`
               <div class=${appClasses}>
                 ${renderHeader()}
-                ${visibleToast
-                  ? html`
-                      <div
-                        class=${visibleToast.tone === 'error' ? 'toast-banner error' : 'toast-banner'}
-                        role=${visibleToast.tone === 'error' ? 'alert' : 'status'}
-                      >
-                        <span>${visibleToast.message}</span>
-                        ${visibleToast.actionLabel && visibleToast.onAction
-                          ? html`
-                              <button
-                                type="button"
-                                class="btn small primary"
-                                onClick=${() => {
-                                  const fn = visibleToast.onAction;
-                                  clearToast();
-                                  fn();
-                                }}
-                              >
-                                ${visibleToast.actionLabel}
-                              </button>
-                            `
-                          : visibleToast.actionLabel && visibleToast.actionHref
-                            ? html`
-                                <a
-                                  class="btn small primary"
-                                  href=${visibleToast.actionHref}
-                                  onClick=${clearToast}
-                                >
-                                  ${visibleToast.actionLabel}
-                                </a>
-                              `
-                            : null}
-                        <button
-                          type="button"
-                          class="btn small quiet"
-                          aria-label="Dismiss"
-                          onClick=${clearToast}
-                        >
-                          OK
-                        </button>
-                      </div>
-                    `
-                  : null}
+                ${!inFolderTitle && banner}
                 <${ScrollContainer}
                   as="main"
                   containerRef=${mainRef}
@@ -3262,6 +3311,8 @@ function App() {
                     : route.section === 'files'
                       ? html`
                           <${FilesView}
+                            folderNote=${inFolderTitle ? banner : null}
+                            dialogOpen=${Boolean(jumpOpen || confirmRequest || filesSheet)}
                             route=${route}
                             wide=${wide}
                             snapshot=${snapshot}
@@ -3427,6 +3478,10 @@ function App() {
                     `
                   : null}
                 ${renderNav()}
+                ${jumpOpen && html`
+                  <${JumpDialog} deviceNoun=${deviceNoun} machines=${machines} tools=${tools} allowedSet=${allowedSet}
+                    showOffline=${settings.showOffline !== false} technical=${settings.technical} onClose=${closeJump} />
+                `}
               </div>
             `}
       ${!musicState.usingNative
@@ -3532,7 +3587,7 @@ function App() {
             <${ConfirmSheet}
               request=${confirmRequest}
               technical=${Boolean(settings.technical)}
-              onClose=${closeConfirm}
+              onClose=${() => { if (confirmRequestRef.current === confirmRequest) closeConfirm(); }}
             />
           `
         : null}

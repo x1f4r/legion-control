@@ -2557,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "legion-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "android_logger",
  "base64 0.23.1",
@@ -2599,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "legion-content"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2615,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "legion-link"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -2631,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "legion-os"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "nix 0.32.0",
@@ -2647,7 +2647,7 @@ dependencies = [
 
 [[package]]
 name = "legion-proto"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2655,7 +2655,7 @@ dependencies = [
 
 [[package]]
 name = "legion-update"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",

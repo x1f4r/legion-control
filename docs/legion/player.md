@@ -24,11 +24,19 @@ the one in `apps/ui/views/files-viewer.js`.
 The video fills the viewer on black, whole picture visible. Over it lies one layer that appears
 and disappears as a whole:
 
-- top: back, the file's name, More (the menu the viewer already has);
-- centre: back 10 seconds, play or pause, forward 10 seconds;
-- bottom: the position bar with elapsed and remaining time, then previous, next, speed
-  (0.5× to 2×), and full screen. Desktop and browser also get volume. Previous and next are
-  absent when the folder has no other video.
+- The top bar shows the file, machine, queue position, playback settings and file actions.
+  Picture in picture appears when supported.
+- The centre has back 10 seconds, play or pause and forward 10 seconds.
+- The bottom bar shows position, time, folder navigation, speed and full screen. Tap the time
+  to switch between total and remaining time. Desktop and browser also get volume. Wide
+  screens name the next video. Hover over the timeline to preview a time without seeking.
+
+Playback settings show the original video dimensions when known. Legion streams the original
+file and offers captions when the player exposes caption or subtitle tracks. Set speed from
+0.25× to 2× in 0.05× steps or use a preset. Choose a double-tap interval of 5, 10, 15, 20, 30
+or 60 seconds. Speed, interval, time display and autoplay are remembered on this device.
+The sleep timer pauses playback after 5 to 60 minutes and stays active across videos in the
+same viewing session. Close the viewer to dismiss it.
 
 Showing and hiding:
 
@@ -37,7 +45,8 @@ Showing and hiding:
 - It stays while paused, while loading, at the end, on an error, while scrubbing, and while
   keyboard focus is inside it.
 - One tap anywhere on the picture toggles it, at once. A second tap within 300 ms on the left or
-  right third seeks 10 seconds instead and puts the layer back as it was.
+  right third seeks by the chosen interval (10 seconds by default) and restores the layer.
+  Keep tapping the same side to skip farther and see the accumulated time.
 - Pressing and holding for 2× leaves the layer's state alone: hidden stays hidden.
 - Hidden controls cannot be focused or pressed.
 
@@ -45,8 +54,8 @@ The position bar: dragging shows the time under the finger and moves the picture
 release, so a slow connection gets one request, not fifty. It shows how much is buffered. A
 stall longer than 400 ms shows a spinner in the centre.
 
-Reaching the end stops there and shows the layer. Videos do not start the next one by
-themselves.
+By default, playback stops at the end. Enable autoplay to continue to the next video in
+folder order. Loop repeats just the current video and takes precedence over autoplay.
 
 **Resume.** A video or recording of ten minutes or more opens where it was left, unless that was
 in its last 5 percent. A chip "Resumed at 12:40 · Start over" shows for five seconds. Positions
@@ -84,7 +93,7 @@ One recogniser decides what a touch on the picture is, from the first pointer do
 | a second pointer goes down | a pinch; anything else in progress is dropped |
 | the finger moves more than 12 px, mostly sideways (within 30 degrees of horizontal), and the layer is visible | a scrub |
 | the finger stays within 12 px for 350 ms, and the video is playing | a hold |
-| the finger lifts before 350 ms within 12 px | a tap (one tap toggles the layer; a second within 300 ms on the left or right third seeks 10 s) |
+| the finger lifts before 350 ms within 12 px | a tap (one tap toggles the layer; a second within 300 ms on the left or right third skips by the chosen interval) |
 | anything else (a vertical drag, a sideways drag with the layer hidden) | nothing, and it does not turn into a tap on release |
 
 Touches that begin within 24 px of the left or right edge, or in the system's bottom gesture area,
@@ -129,10 +138,11 @@ not care. The browser vibration API is not used.
 
 ### Keys (desktop and browser)
 
-Space or `K` play and pause (holding Space longer than 350 ms while playing plays at 2× until
-release without toggling play or pause); left and right 10 seconds; up and down volume; `M` mute;
-`F` full screen; `Z` toggles zoom to fill in full screen; `N` and `P` next and previous; `Esc`
-leaves full screen, then closes.
+Space or `K` toggles playback. Hold Space for 350 ms while playing to watch at 2× until
+release. Left and right arrows or `J` and `L` skip 10 seconds. Use `0` through `9` to jump
+to 0–90% of the video and `<` or `>` to change speed. Up and down adjust volume and `M`
+mutes. Use `F` for full screen, `Z` to zoom in full screen, and `N` or `P` for next or
+previous. Escape closes settings, leaves full screen or closes the viewer in that order.
 
 ## Music
 

@@ -4,6 +4,23 @@ Legion's interface is one set of HTML, CSS, and inline SVG shared across the pho
 desktop app, and browser door. Everything visual follows a small set of rules that can be checked
 by measurement, not taste alone.
 
+## Finding things
+
+Use **Jump to** in the sidebar, the magnifying glass on a phone’s main screens, or
+**Ctrl+K** (**Command+K** on Mac) from a screen or its search field. Type a machine name and “files”
+to go directly to its home folder. Use the arrow keys to choose a result, Enter to open
+it, and Escape or Back to dismiss. Results come from the current fleet and action list.
+Opening an action takes you to its setup screen. It never runs the action.
+
+At 820 px the bottom bar becomes a side rail. At 1320 px it expands to show text beside
+the icons. Machines and Activity have local filters in the left pane. Use Left, Right,
+Home and End to switch machine tabs. Selecting files replaces the folder tools in place.
+Folder confirmations and transfer progress links share the title row. Errors appear above
+the dock. Neither moves the file list.
+
+The Legion mark connects three nodes into an L. The web and native icons use the same
+geometry with platform-specific masks.
+
 ## Icons
 
 All icons live as `<symbol id="i-...">` definitions in `apps/ui/icons.js` on a `24 × 24` grid.

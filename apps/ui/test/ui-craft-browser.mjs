@@ -70,7 +70,7 @@ function buildButtonFixtureHtml() {
   </div>
   <div class="viewer" style="position:static;display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:16px;border-radius:12px;">
     <button type="button" class="btn icon player-center-btn" data-kind="player-center-btn" aria-label="Back 10s">${icon('skip-back-10')}</button>
-    <button type="button" class="btn icon player-center-btn main" data-kind="player-center-main" aria-label="Play">${icon('play')}</button>
+    <button type="button" class="btn icon player-center-btn primary-transport" data-kind="player-center-main" aria-label="Play">${icon('play')}</button>
     <button type="button" class="btn player-speed-btn" data-kind="player-speed-btn">1.5×</button>
     <button type="button" class="btn icon music-ctl-btn" data-kind="music-ctl-btn" data-uses-before="1" aria-label="Next">${icon('next')}</button>
     <button type="button" class="btn icon music-play-btn" data-kind="music-play-btn" aria-label="Play">${icon('play')}</button>

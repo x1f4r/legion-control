@@ -64,7 +64,7 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 0.2.1
+        CFBundleShortVersionString: 0.2.2
         CFBundleVersion: "1.0.0"
     entitlements:
       path: legion-app_iOS/legion-app_iOS.entitlements

@@ -531,7 +531,14 @@ browserTest(
     assert.equal(afterSkips.sameInstance, true);
     assert.equal(afterSkips.stillFullscreen, true);
 
-    // First Back leaves full screen and stays on Beach.mp4 (never reopens Arrival.mp4).
+    // Back from settings keeps the current video and full screen.
+    await page.getByLabel('Playback settings', { exact: true }).click();
+    await page.locator('.video-setting', { hasText: 'Playback speed' }).click();
+    await page.evaluate(() => window.history.back());
+    await page.locator('.video-settings').waitFor({ state: 'detached' });
+    await page.locator('.viewer button[aria-label="Exit full screen"]').waitFor();
+
+    // Back leaves full screen and stays on Beach.mp4 (never reopens Arrival.mp4).
     await page.evaluate(() => window.history.back());
     await page.locator('.viewer button[aria-label="Full screen"]').waitFor({ timeout: 5000 });
     assert.equal(await page.locator('.player-top .name').textContent(), 'Beach.mp4');
@@ -3251,3 +3258,203 @@ browserTest(
     }
   },
 );
+
+browserTest('Player: playback settings, timer, keyboard focus and opt-in autoplay', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser({ autoplay: true });
+  try {
+    const page = tracker.attach(await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true }));
+    page.setDefaultTimeout(5000);
+    await page.addInitScript(() => {
+      window.__LEGION_TEST_PLAYER_CLOCK__ = {
+        now: () => Date.now(),
+        setTimeout(fn, ms) {
+          if (ms > 290_000 && ms <= 300_000) window.expireTimer = fn;
+          return window.setTimeout(fn, ms);
+        },
+        clearTimeout: (id) => window.clearTimeout(id),
+      };
+    });
+    await page.goto(server.url + '/?mock=browser-fs#/files/tower/%2Fhome%2Fme%2FVideos%2FHoliday');
+    await page.locator('.grid a.cell[aria-label="Arrival.mp4"]').tap();
+    const video = page.locator('.viewer video');
+    await waitForMediaReady(video, 'Arrival metadata', { tracker, minReadyState: 1 });
+    const play = page.locator('.player-center-btn.primary-transport');
+    const center = await play.evaluate((btn) => {
+      const midpoint = (rect) => rect.y + rect.height / 2;
+      return midpoint(btn.getBoundingClientRect()) - midpoint(btn.querySelector('svg').getBoundingClientRect());
+    });
+    assert.ok(Math.abs(center) < 1, 'play icon should be centred inside its touch target');
+    const gear = page.getByRole('button', { name: 'Playback settings', exact: true });
+    const setting = (name) => page.locator('.video-setting').filter({ hasText: name });
+    await gear.tap();
+    await page.locator('.video-settings').waitFor();
+    await page.evaluate(() => history.back());
+    await page.locator('.video-settings').waitFor({ state: 'detached' });
+    assert.equal(await page.locator('.player-top .name').textContent(), 'Arrival.mp4');
+    await gear.focus();
+    await page.keyboard.press('Enter');
+    await setting('Playback speed').click();
+    const rate = page.locator('.video-rate input');
+    await rate.press('ArrowRight');
+    assert.equal(await video.evaluate((v) => v.playbackRate), 1.05);
+    await page.keyboard.press('Escape');
+    await gear.waitFor();
+    assert.ok(await gear.evaluate((el) => el === document.activeElement));
+    await page.keyboard.press('5');
+    await page.waitForFunction(() => {
+      const v = document.querySelector('.viewer video');
+      return !v.seeking && Math.abs(v.currentTime - v.duration / 2) < 0.1;
+    });
+    await video.evaluate((v) => { v.addTextTrack('captions', 'English', 'en'); });
+    await gear.tap();
+    await page.getByLabel('Captions').selectOption({ label: 'English' });
+    assert.equal(await video.evaluate((v) => v.textTracks[0].mode), 'showing');
+    await setting('Double-tap').tap();
+    await page.getByText('20 seconds', { exact: true }).tap();
+    await gear.tap();
+    await setting('Playback shortcuts').tap();
+    await page.getByLabel('Back to playback settings').tap();
+    assert.match(await setting('Double-tap').innerText(), /20 seconds/);
+    const loop = setting('Loop video');
+    await loop.tap();
+    assert.equal(await video.evaluate((v) => v.loop), true);
+    const autoplay = setting('Autoplay next');
+    assert.equal(await autoplay.getAttribute('aria-checked'), 'false');
+    await autoplay.tap();
+    assert.equal(await video.evaluate((v) => v.loop), false);
+    await loop.tap();
+    await autoplay.tap();
+    assert.equal(await video.evaluate((v) => v.loop), true, 'turning off autoplay keeps the current loop');
+    await autoplay.tap();
+    await setting('Sleep timer').tap();
+    await page.getByText('5 minutes', { exact: true }).tap();
+    await page.waitForFunction(() => typeof window.expireTimer === 'function');
+    await video.evaluate(async (v) => {
+      v.currentTime = 0;
+      await v.play();
+      window.expireTimer();
+    });
+    assert.ok(await video.evaluate((v) => v.paused));
+    await gear.tap();
+    assert.match(await setting('Sleep timer').innerText(), /Off/);
+    // Let autoplay advance while settings are still visible.
+    await video.evaluate(async (v) => {
+      v.currentTime = v.duration - 0.1;
+      await v.play();
+    });
+    await page.locator('.player-top .name', { hasText: 'Beach.mp4' }).waitFor();
+    await page.waitForFunction(() => {
+      const v = document.querySelector('.viewer video');
+      return v && !v.paused && v.playbackRate === 1.05 &&
+        !history.state?.legionPlaybackSettings && decodeURIComponent(location.hash).includes('Beach.mp4');
+    });
+    await page.evaluate(() => history.back());
+    await page.locator('.viewer').waitFor({ state: 'detached' });
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+browserTest('Player: hover previews without seeking and hidden progress stays idle until reveal', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser({ autoplay: true });
+  try {
+    const page = tracker.attach(await browser.newPage({ viewport: { width: 1024, height: 650 }, hasTouch: true }));
+    await page.goto(server.url + '/?mock=browser-fs#/files/tower/%2Fhome%2Fme%2FVideos%2FHoliday');
+    await page.locator('.grid a.cell[aria-label="Arrival.mp4"]').click();
+    const video = page.locator('.viewer video');
+    await waitForMediaReady(video, 'Arrival metadata', { tracker, minReadyState: 1 });
+    const slider = page.locator('.player-scrub');
+    await slider.hover();
+    await page.locator('.player-scrub-tip').waitFor();
+    await page.mouse.move(155, 215);
+    await page.locator('.player-scrub-tip').waitFor({ state: 'detached' });
+    assert.equal(await video.evaluate((v) => v.currentTime), 0);
+    await video.evaluate((v) => v.play());
+    await page.touchscreen.tap(155, 215);
+    await page.locator('.player-overlay[inert]').waitFor({ state: 'attached' });
+    const watch = await slider.evaluateHandle((el) => {
+      const state = { count: 0 };
+      state.observer = new MutationObserver((records) => { state.count += records.length; });
+      state.observer.observe(el, { attributes: true, subtree: true, childList: true });
+      return state;
+    });
+    await page.waitForFunction(() => document.querySelector('.viewer video').currentTime >= 0.8);
+    const mutations = await watch.evaluate((state) => {
+      state.observer.disconnect();
+      return state.count;
+    });
+    assert.equal(mutations, 0);
+    await page.touchscreen.tap(155, 215);
+    await page.waitForFunction(() => Number(document.querySelector('.player-scrub').ariaValueNow) > 0);
+    await video.evaluate((v) => { v.currentTime = v.duration - 0.1; });
+    await page.getByRole('button', { name: 'Replay', exact: true }).click();
+    await page.waitForFunction(() => {
+      const v = document.querySelector('.viewer video');
+      return !v.paused && !v.ended && v.currentTime < v.duration / 2;
+    });
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+browserTest('Player: active playback choices retain contrast on hover and press in light mode', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = tracker.attach(await browser.newPage({ colorScheme: 'light', viewport: { width: 1100, height: 720 } }));
+    await page.goto(server.url + '/?mock=browser-fs#/files/tower/%2Fhome%2Fme%2FVideos%2FHoliday');
+    await page.locator('.grid a.cell[aria-label="Arrival.mp4"]').click();
+    await page.locator('.player-speed-btn').click();
+    await page.evaluate(() => { document.documentElement.dataset.accent = 'blue'; });
+    const selection = page.locator('.video-settings button[aria-pressed=true]');
+    const colors = () => selection.evaluate((el) => {
+      const css = getComputedStyle(el);
+      return [css.backgroundColor, css.color];
+    });
+    const initial = await colors();
+    await selection.hover();
+    assert.deepEqual(await colors(), initial);
+    await page.mouse.down();
+    assert.deepEqual(await colors(), initial);
+    assert.deepEqual(initial, ['rgb(111, 199, 255)', 'rgb(8, 23, 34)']);
+    await page.mouse.up();
+    await page.waitForFunction(() => !history.state?.legionPlaybackSettings);
+    await page.locator('.player-speed-btn').click();
+    const close = page.getByLabel('Close playback settings');
+    await close.hover();
+    await page.mouse.down();
+    assert.equal(await close.evaluate((el) => getComputedStyle(el, '::before').backgroundColor), 'rgba(255, 255, 255, 0.16)');
+    await page.mouse.up();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
+browserTest('Player: platform fullscreen exit with settings open leaves a single Back to the folder', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = tracker.attach(await browser.newPage({ viewport: { width: 1100, height: 720 } }));
+    await page.goto(server.url + '/?mock=browser-fs#/files/tower/%2Fhome%2Fme%2FVideos%2FHoliday');
+    const arrival = page.locator('.grid a.cell[aria-label="Arrival.mp4"]');
+    await arrival.click();
+    await page.getByLabel('Full screen', { exact: true }).click();
+    await page.waitForFunction(() => history.state?.legionFullscreen);
+    await page.locator('.player-speed-btn').click();
+    await page.locator('.video-settings').waitFor();
+    await page.evaluate(() => document.exitFullscreen());
+    await page.locator('.video-settings').waitFor({ state: 'detached' });
+    assert.ok(await page.evaluate(() => Boolean(history.state?.legionViewerEntry)));
+    await page.evaluate(() => history.back());
+    await page.locator('.viewer').waitFor({ state: 'detached' });
+    await arrival.waitFor();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

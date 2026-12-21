@@ -5,8 +5,14 @@ import { buildActionGroups, findActionById } from '../lib/actions.js';
 import { formatMachineStatusPhrase } from '../lib/activity.js';
 import { routeHref } from '../lib/route.js';
 import { describePowerConfirm } from '../lib/schema.js';
+import { Icon } from '../icons.js';
 import { Notice } from './common.js';
 import { ToolDetail, ToolsView } from './tools.js';
+
+const taskIcon = {
+  sleep: 'timer', wake: 'power', restart: 'refresh', shutdown: 'power', browse: 'files', copy: 'copy',
+  command: 'actions', update: 'download', projects: 'archive', services: 'gear', ping: 'activity', 'add-machine': 'link',
+};
 
 function ActionDetail({
   action,
@@ -412,7 +418,7 @@ export function ActionsView({
   }
 
   return html`
-    <div>
+    <div class="action-library">
       ${groups.length === 0
         ? query && query.trim()
           ? html`<div class="empty">Nothing matches "${query.trim()}".</div>`
@@ -426,7 +432,7 @@ export function ActionsView({
                     if (!item.allowed) {
                       return html`
                         <div key=${item.id} class="tile na" aria-disabled="true">
-                          <strong>${item.title}</strong>
+                          <strong><${Icon} name=${taskIcon[item.id]} />${item.title}</strong>
                           <span>${item.reason}</span>
                           ${technical ? html`<span class="tile-tool">${item.tool}</span>` : null}
                         </div>
@@ -438,7 +444,7 @@ export function ActionsView({
                         class="tile"
                         href=${routeHref({ section: 'actions', action: item.id })}
                       >
-                        <strong>${item.title}</strong>
+                        <strong><${Icon} name=${taskIcon[item.id]} />${item.title}</strong>
                         <span>${item.summary}</span>
                         ${technical ? html`<span class="tile-tool">${item.tool}</span>` : null}
                       </a>
@@ -451,17 +457,19 @@ export function ActionsView({
 
       ${technical
         ? html`
-            <p class="label">Technical</p>
-            <div class="list">
-              <a class="row" href=${routeHref({ section: 'actions', allTools: true })}>
-                <span class="body">
-                  <span class="title">All tools</span>
-                  <span class="sub">
-                    ${`${(tools || []).length} tools from ${nodeInfo?.node || 'this node'}`}
+            <div>
+              <p class="label">Technical</p>
+              <div class="list">
+                <a class="row" href=${routeHref({ section: 'actions', allTools: true })}>
+                  <span class="body">
+                    <span class="title">All tools</span>
+                    <span class="sub">
+                      ${`${(tools || []).length} tools from ${nodeInfo?.node || 'this node'}`}
+                    </span>
                   </span>
-                </span>
-                <span class="chev" aria-hidden="true">›</span>
-              </a>
+                  <span class="chev" aria-hidden="true">›</span>
+                </a>
+              </div>
             </div>
           `
         : null}

@@ -613,7 +613,7 @@ browserTest(
     }
 
     assert.equal(
-      await itemSheet.locator('#sheet-title').textContent(),
+      await itemSheet.getByRole('heading', { level: 2 }).first().textContent(),
       targetRec,
       'Item sheet title must carry the full untruncated name',
     );

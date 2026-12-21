@@ -24,6 +24,25 @@ export const VOLUME_STEP = 0.1;
 export const SEEK_FLASH_MS = 600;
 export const PLAYBACK_SPEEDS = Object.freeze([0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]);
 
+export const VIDEO_PREFS_KEY = 'legion.player.video.v1';
+export const DOUBLE_TAP_STEPS = Object.freeze([5, 10, 15, 20, 30, 60]);
+
+export function readVideoPreferences(storage) {
+  let saved;
+  try {
+    saved = JSON.parse(storage?.getItem(VIDEO_PREFS_KEY) || '{}');
+  } catch {
+    // Invalid or unavailable local storage should never prevent watching a video.
+  }
+  return {
+    speed: Number.isFinite(saved?.speed) && saved.speed >= 0.25 && saved.speed <= 2
+      ? Math.round(saved.speed * 20) / 20 : 1,
+    skip: DOUBLE_TAP_STEPS.includes(saved?.skip) ? saved.skip : SEEK_STEP_S,
+    autoplay: saved?.autoplay === true,
+    remaining: saved?.remaining !== false,
+  };
+}
+
 export const RESUME_STORAGE_KEY = 'legion.player.resume.v1';
 export const MUSIC_MODES_STORAGE_KEY = 'legion.player.musicModes.v1';
 
@@ -963,10 +982,10 @@ export function createVideoController({
   /**
    * Handles a tap on the video picture:
    * - Single tap toggles the overlay layer immediately.
-   * - Second tap within 300 ms on the left or right third seeks -10s/+10s instead and puts
+   * - Second tap within 300 ms on the left or right third seeks by the selected interval and puts
    *   the layer back as it was before the first tap.
    */
-  function handlePictureTap(zone = 'center') {
+  function handlePictureTap(zone = 'center', step = SEEK_STEP_S) {
     const now = clock.now();
     const isSide = zone === 'left' || zone === 'right';
     if (
@@ -980,15 +999,16 @@ export function createVideoController({
         at: now,
         zone,
         layerBeforeFirstTap: restoredVisible,
+        total: (lastTap.total || 0) + step,
       };
-      const delta = zone === 'left' ? -SEEK_STEP_S : SEEK_STEP_S;
+      const delta = zone === 'left' ? -step : step;
       state = {
         ...state,
         visible: restoredVisible,
         cursorHidden: !restoredVisible && state.playing,
       };
       syncHideTimer();
-      flashSeek(zone === 'left' ? 'back' : 'forward', SEEK_STEP_S);
+      flashSeek(zone === 'left' ? 'back' : 'forward', lastTap.total);
       onSeekDelta(delta);
       return { action: 'seek', delta };
     }
@@ -1102,6 +1122,13 @@ export function classifyPlayerKey(
   }
   const lower = key.toLowerCase();
   if (lower === 'k') return 'toggle_play';
+  if (mode === 'video' && !isSliderFocus) {
+    if (lower === 'j') return 'seek_back';
+    if (lower === 'l') return 'seek_forward';
+    if (/^[0-9]$/.test(key)) return 'seek_fraction';
+    if (key === '<') return 'slower';
+    if (key === '>') return 'faster';
+  }
   if (key === 'ArrowLeft') {
     if (isSliderFocus) return null;
     return 'seek_back';
@@ -1213,7 +1240,10 @@ export function createFullscreenController({
         flushPopWaiters();
       }, 120);
       try {
-        history.back();
+        // A platform exit (e.g. desktop Escape) can dismiss fullscreen while
+        // playback settings still own the top entry. Return directly to the viewer.
+        if (history.state?.legionPlaybackSettings && history.go) history.go(-2);
+        else history.back();
       } catch {
         suppressNextPop = false;
         flushPopWaiters();

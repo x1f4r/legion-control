@@ -600,9 +600,18 @@ nothing without a word, daily actions in reach of the thumb, plain words first, 
   switching files while mounted never carries an old address or error onto the next file. Pictures
   zoom with a pinch or double tap, and swiping sideways goes to the next picture in the folder as it
   is currently sorted and filtered. Video and audio use the platform's own player with the content
-  address. Text shows the first 128 KiB and offers more. Everything else shows what it is and two
-  buttons: Open in another app, Download. The viewer's actions (Download, Send to, Star, More) are
-  at the bottom.
+  address. Other formats offer Open in another app and Download. The viewer's actions (Download,
+  Send to, Star, More) are at the bottom.
+- **Reading text.** Use A− and A+ to resize the text, or turn off Wrap lines to scroll wide tables
+  sideways. Drag the position slider to jump through the file. Page Up and Page Down move by a
+  screen, and Home and End take you to the start and end. The reader remembers size, wrapping and
+  an approximate position for up to 40 files on this device. It displays at most two 128 KiB pages.
+  Paging reads both pages together (up to 256 KiB) and checks the retained text for changes
+  before joining them. Scrolling near the end loads more. Use Load more to retry or
+  Load previous to go back beyond the displayed text. Folder refreshes keep the current page
+  in place. Press End again to read newly appended lines. Prose and logs remember
+  their wrapping preferences separately. A change to file size or modification time starts a new reading
+  position on reopen. Reopen a truncated file to read it afresh.
 - **When media is interrupted or will not play**: on a media error (for example a ticket expiring
   during a pause or a door restart), the viewer silently requests one fresh content address for the
   same file, swaps the source, seeks back to where playback stopped, and resumes if it was playing,
@@ -621,6 +630,35 @@ nothing without a word, daily actions in reach of the thumb, plain words first, 
   (size, changed) sit above the box. Results arrive machine by machine; a machine that is off is
   named as not searched.
 - **Thumbnails** are asked for in batches as rows come into view and kept in the device's cache.
+
+### Folder navigation and selection
+
+In the Files tab, tap a folder name in the path to jump to it, or use the up arrow to open
+the parent. **More → Go to folder** opens a path field for the current machine. You can paste
+a path such as `/home/me/Documents` or `C:\Users\me\Documents`.
+
+Tap **Select** beside the path, tap the first item, then hold the last to add a range.
+Tap individual items to toggle them. A mouse can start a selection with Ctrl-click or
+Command-click. Shift-click selects a range and Ctrl-Shift-click or Command-Shift-click adds one.
+
+| Action | Keyboard |
+| --- | --- |
+| Focus an item | Arrow keys, Home, End, or type the start of its name |
+| Open the focused item | Enter or Command-Down |
+| Open the parent folder | Alt-Up or Command-Up |
+| Go to a folder by path | Ctrl-Shift-G or Command-Shift-G |
+| Create a folder | Ctrl-Shift-N or Command-Shift-N |
+| Rename the focused item | F2 selects the name, leaving the last file extension intact |
+| Toggle an item | Space |
+| Extend or shrink a range | Shift with arrows, Home or End |
+| Select all loaded items | Ctrl-A or Command-A |
+| Review a deletion | Delete or Command-Backspace opens a confirmation |
+| Close a dialog or leave selection | Escape |
+
+Shortcuts apply in the folder listing. Text fields keep their editing shortcuts. Some browsers
+reserve shortcuts such as Ctrl-Shift-N. Use **More → New folder** in that case. In a paged
+folder, name matching, End and Select all use the items loaded so far, including offscreen ones.
+Scroll or use **Show more** to load another page. Actions depend on the machine's permissions.
 
 ### Names
 

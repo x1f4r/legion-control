@@ -337,20 +337,52 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
   `;
 }
 
+// Keep the distinguishing suffix visible when a host name needs an ellipsis.
+export function MachineName({ name }) {
+  const chars = Array.from(name);
+  if (chars.length <= 10) return name;
+  return html`
+    <bdi class="host-name" title=${name}><span>${chars.slice(0, -5).join('')}</span>${chars.slice(-5).join('')}</bdi>
+  `;
+}
+
+let sheetSequence = 0;
+
 export function Sheet({ title, onClose, children, className = '' }) {
   const sheetRef = useRef(null);
+  const [titleId] = useState(() => `sheet-title-${++sheetSequence}`);
   // The latest onClose, so a parent that re-renders (a screen refreshing underneath) never moves
   // focus back to the sheet.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const prev = document.activeElement;
     if (sheetRef.current) {
       sheetRef.current.focus();
     }
     const onKey = (e) => {
-      if (e.key === 'Escape') {
+      const sheet = sheetRef.current;
+      if (e.defaultPrevented || !sheet || (e.key !== 'Tab' && e.key !== 'Escape')) return;
+      // A focused action can disappear after a request. Keep the top sheet in charge
+      // even when the browser has moved focus back to the document body.
+      const dialogs = document.querySelectorAll('.sheet[aria-modal="true"], dialog[open]');
+      if (dialogs[dialogs.length - 1] !== sheet) return;
+      if (e.key === 'Tab') {
+        const controls = [...sheet.querySelectorAll('a[href],button,input,textarea,select,summary,[tabindex]')]
+          .filter((el) => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length);
+        const first = controls[0] || sheet;
+        const last = controls.at(-1) || sheet;
+        if (e.target !== sheet && sheet.contains(e.target) && !controls.includes(e.target)) {
+          // A dry-run result is focused for reading, outside the tab order. Start
+          // at the first control in either direction, never at the destructive action.
+          e.preventDefault();
+          first.focus();
+        } else if (e.target === sheet || !sheet.contains(e.target) || e.target === (e.shiftKey ? first : last)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        }
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         onCloseRef.current();
       }
@@ -375,10 +407,10 @@ export function Sheet({ title, onClose, children, className = '' }) {
         class=${className ? `sheet ${className}` : 'sheet'}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="sheet-title"
+        aria-labelledby=${titleId}
         tabIndex="-1"
       >
-        <h2 id="sheet-title">${title}</h2>
+        <h2 id=${titleId}>${title}</h2>
         ${children}
       </div>
     </div>

@@ -163,8 +163,9 @@ test('describePowerConfirm generates plain wording from tool, target, jobs, and 
 
   const busy = describePowerConfirm('power.restart', 'tower', {}, [{ id: '1' }, { id: '2' }], []);
   assert.equal(busy.title, 'Restart tower now?');
-  assert.equal(busy.confirmLabel, 'Restart anyway');
-  assert.equal(busy.summary, '2 jobs are running on it and will be interrupted.');
+  assert.equal(busy.confirmLabel, 'Restart tower');
+  assert.equal(describePowerConfirm('power.restart', 'tower', { force: true }).confirmLabel, 'Force restart');
+  assert.equal(busy.summary, '2 jobs are running on it and may be interrupted.');
 
   const sleep = describePowerConfirm('power.sleep', 'pi', {}, [], ['render']);
   assert.equal(sleep.title, 'Put pi to sleep now?');

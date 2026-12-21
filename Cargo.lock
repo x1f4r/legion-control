@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "legion-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "legion-core",
  "legion-doors",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "legion-content"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "blake3",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "legion-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "blake3",
  "dunce",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "legion-doors"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "form_urlencoded",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "legion-link"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "getrandom 0.4.4",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "legion-net"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "legion-os"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "nix 0.32.0",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "legion-proto"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "legion-sync"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "legion-tools"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "blake3",
@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "legion-update"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "legion-xfer"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "blake3",
  "globset",

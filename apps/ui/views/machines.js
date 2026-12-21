@@ -1,7 +1,7 @@
 // Machines screen: labelled metrics for on machines, calm Off section, and wide split detail.
 
-import { html } from '../vendor/preact-htm.js';
-import { Meter, Notice } from './common.js';
+import { html, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { MachineName, Meter, Notice } from './common.js';
 import {
   formatMachineDetailSubtitle,
   formatMachineStatusPhrase,
@@ -28,7 +28,7 @@ function OnlineMachineCard({ machine, selected, showMetrics }) {
     <a class=${cls} href=${href} aria-current=${selected ? 'true' : undefined}>
       <header>
         <span class=${dotClass} aria-hidden="true"></span>
-        <strong>${machine.name}</strong>
+        <strong><${MachineName} name=${machine.name} /></strong>
         <span>${formatMachineStatusPhrase(machine)}</span>
       </header>
       ${attention ? html`<div class="attention-word">${attention}</div>` : null}
@@ -95,7 +95,7 @@ function OfflineMachineRow({ machine, selected, canWake, wakePending, onEnsureAw
     <div class=${cls}>
       <a class="machine-link" href=${href} aria-current=${selected ? 'true' : undefined} onClick=${handleOpen}>
         <span class=${isAsking ? 'dot asking' : 'dot off'} aria-hidden="true"></span>
-        <strong>${machine.name}</strong>
+        <strong><${MachineName} name=${machine.name} /></strong>
         <span>${formatMachineStatusPhrase(machine, Date.now(), { wakePending })}</span>
       </a>
       ${showWake
@@ -161,12 +161,21 @@ export function MachinesView({
   const justUpdated = updateState?.just_updated || null;
   const rolledBack = updateState?.rolled_back || null;
 
-  const onlineMachines = machines.filter((m) => m.reachable);
-  const askingMachines = machines.filter((m) => !m.reachable && (m.status === 'asking' || m.asking));
-  const offMachines = machines.filter((m) => !m.reachable && m.status !== 'asking' && !m.asking);
+  const [filter, setFilter] = useState('');
+  const needle = wide ? filter.trim().toLowerCase() : '';
+  const shown = needle ? machines.filter((m) => m.name.toLowerCase().includes(needle)) : machines;
+  const onlineMachines = shown.filter((m) => m.reachable);
+  const askingMachines = shown.filter((m) => !m.reachable && (m.status === 'asking' || m.asking));
+  const offMachines = shown.filter((m) => !m.reachable && m.status !== 'asking' && !m.asking);
+
+  const tabsRef = useRef(null);
+  useLayoutEffect(() => {
+    const current = tabsRef.current?.querySelector('[aria-selected=true]');
+    current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [wide, route.tab, route.machine]);
 
   const selectedName = wide
-    ? route.machine || onlineMachines[0]?.name || machines[0]?.name || null
+    ? route.machine || machines.find((m) => m.reachable)?.name || machines[0]?.name || null
     : route.machine || null;
   const selectedMachine = machines.find((m) => m.name === selectedName) || null;
   const hasTopBanner = Boolean(error || rolledBack || justUpdated || syncBanner);
@@ -228,10 +237,10 @@ export function MachinesView({
           `
         : null}
 
-      ${machines.length === 0
-        ? loading
-          ? html`<div class="empty">Checking machines…</div>`
-          : html`<div class="empty">No machines configured yet.</div>`
+      ${needle && !onlineMachines.length && !askingMachines.length && !(showOffline && offMachines.length)
+        ? html`<div class="empty" role="status">No matching machines.</div>`
+        : machines.length === 0
+          ? html`<div class="empty">${loading ? 'Checking machines…' : 'No machines configured yet.'}</div>`
         : html`
             ${onlineMachines.length > 0
               ? html`
@@ -360,6 +369,15 @@ export function MachinesView({
     return html`
       <${SplitView}
         leftTitle="Machines"
+        leftTools=${html`
+          <input type="search" class="input plain" placeholder="Filter machines" aria-label="Filter machines"
+            value=${filter} onInput=${(e) => setFilter(e.currentTarget.value)}
+            onKeyDown=${(e) => {
+              if (e.key !== 'Enter' || e.isComposing) return;
+              const first = onlineMachines[0] || askingMachines[0] || (showOffline && offMachines[0]);
+              if (first) location.hash = routeHref({ section: 'machines', machine: first.name });
+            }} />
+        `}
         leftLabel=${leftLabel}
         leftLabelFact=${leftLabelFact || null}
         leftBody=${listColumn}
@@ -367,18 +385,30 @@ export function MachinesView({
         rightTitle=${selectedMachine
           ? html`
               <span class=${dotClass} aria-hidden="true"></span>
-              <span class="pane-title-text">${selectedMachine.name}</span>
+              <span class="pane-title-text"><${MachineName} name=${selectedMachine.name} /></span>
             `
           : null}
         rightTools=${selectedMachine
           ? html`
-              <div class="tabs" role="tablist" aria-label=${`${selectedMachine.name} sections`}>
+              <div class="tabs" role="tablist" ref=${tabsRef}
+                onKeyDown=${(e) => {
+                  const tabs = Array.from(e.currentTarget.children);
+                  const index = tabs.indexOf(e.target);
+                  if (index < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
+                  const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabs.length - 1 }[e.key];
+                  if (typeof next !== 'number') return;
+                  e.preventDefault();
+                  const tab = tabs[(next + tabs.length) % tabs.length];
+                  tab.focus();
+                  tab.click();
+                }} aria-label=${`${selectedMachine.name} sections`}>
                 ${WIDE_MACHINE_TABS.map(
                   (id) => html`
                     <button
                       type="button"
                       key=${id}
                       role="tab"
+                      tabIndex=${effectiveTab === id ? 0 : -1}
                       aria-selected=${effectiveTab === id ? 'true' : 'false'}
                       onClick=${() => {
                         window.location.hash = routeHref({

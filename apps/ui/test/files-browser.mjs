@@ -436,8 +436,12 @@ browserTest(
       'text viewer Load more append',
     );
     await page.locator('.viewer-top button[aria-label="Close"]').click();
-    // Reopen and verify Wrap lines preference was remembered.
+    // A wide log must not force prose offscreen. Each preference survives reopening.
     await page.locator('.list a.row', { hasText: 'README.md' }).click();
+    await page.locator('.viewer pre.viewer-text.prose').waitFor();
+    assert.equal(await wrapBtn.getAttribute('aria-pressed'), 'true');
+    await page.locator('.viewer-top button[aria-label="Close"]').click();
+    await page.locator('.list a.row', { hasText: 'long-log.txt' }).click();
     await page.locator('.viewer pre.viewer-text.nowrap').waitFor();
     await page.locator('.viewer-text-bar button', { hasText: 'Wrap lines' }).click(); // restore default wrap
     await page.locator('.viewer-top button[aria-label="Close"]').click();
@@ -466,16 +470,19 @@ browserTest(
     await page.locator('.viewer-top .name', { hasText: 'Tickets.pdf' }).waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
 
-    // 16. Large folder (5 000 entries, total_exact: false) paging + scroll position restored on Back.
+    tracker.setStep('Large folder manual and automatic paging, then scroll restoration on Back');
     await page.goto(`${server.url}/?mock=large,inexact#/files/tower//home/me/Archive5000`, { waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Archive5000' }).waitFor();
     await page.getByText('Showing 120 of more than 5,000').waitFor();
-    await page.getByRole('button', { name: 'Show more' }).click();
-    await page.getByText(/Showing (200|240) of more than 5,000/).waitFor();
-    await page.evaluate(() => {
-      const m = document.querySelector('main.main');
-      if (m) m.scrollTop = 900;
-    });
+    // A pointer click would scroll the pager into view and race automatic paging.
+    const showMore = page.getByRole('button', { name: 'Show more' });
+    await showMore.evaluate(button => button.focus({ preventScroll: true }));
+    await page.keyboard.press('Enter');
+    await page.getByText('Showing 200 of more than 5,000').waitFor();
+    await showMore.scrollIntoViewIfNeeded();
+    await page.getByText('Showing 700 of more than 5,000').waitFor();
+    await page.locator('main.main').evaluate(main => { main.scrollTop = 900; });
+    await waitForLayoutSettled(page);
     await page.locator('.list a.row').nth(15).click();
     await page.locator('.viewer').waitFor();
     // Close immediately (even while loading) and verify scroll position comes back.
@@ -774,7 +781,7 @@ async function assertToastDoesNotCoverFirstRow(page, label) {
             });
             return;
           }
-          if (!overlapFrame && cur.toast.bottom > cur.row.y + 0.5) {
+          if (!overlapFrame && cur.toast.bottom > cur.row.y + 0.5 && cur.toast.y < cur.row.bottom - 0.5) {
             overlapFrame = { frame: frames, toast: cur.toast, row: cur.row };
           }
           if (prev && same(prev.toast, cur.toast) && same(prev.row, cur.row)) {
@@ -801,7 +808,7 @@ async function assertToastDoesNotCoverFirstRow(page, label) {
     `${label}: expected two consecutive settled frames with visible .toast-banner and first row (${JSON.stringify(result)})`,
   );
   assert.ok(
-    result.toast.bottom <= result.row.y + 0.5,
+    result.toast.bottom <= result.row.y + 0.5 || result.toast.y >= result.row.bottom - 0.5,
     `${label}: toast (${result.toast.y}..${result.toast.bottom}) must not overlap first row (${result.row.y}..${result.row.bottom})`,
   );
 }

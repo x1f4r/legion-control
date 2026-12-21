@@ -68,7 +68,7 @@ android {
         minSdk = 30
         targetSdk = 37
         versionCode = resolvedVersionCode
-        versionName = "0.2.1"
+        versionName = "0.2.2"
     }
     buildTypes {
         getByName("debug") {
