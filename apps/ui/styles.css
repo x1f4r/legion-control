@@ -5006,7 +5006,7 @@ button.row:active {
 }
 .split-title .file-note { margin-block: -6px; }
 .file-note .btn { padding-inline: 8px; }
-.file-note span {
+.file-note > span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5050,7 +5050,7 @@ button.row:active {
   border-color: var(--bad);
 }
 
-.toast-banner span {
+.toast-banner > span {
   overflow-wrap: anywhere;
   flex: 1;
   min-width: 0;
