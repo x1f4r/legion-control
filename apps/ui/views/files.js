@@ -73,7 +73,7 @@ import {
 } from './files-sheets.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
-import { FolderPath, folderOrder, useFolderNavigation } from './folder-navigation.js';
+import { FolderPath, folderOrder, nextAfterDelete, useFolderNavigation } from './folder-navigation.js';
 import { SplitView } from './split-view.js';
 
 const PAGE_SIZE = 200;
@@ -2147,6 +2147,7 @@ export function FolderBrowser({
   };
 
   useEffect(() => () => {
+    abortRef.current?.abort();
     if (justAddedTimerRef.current) {
       clearTimeout(justAddedTimerRef.current);
       justAddedTimerRef.current = null;
@@ -2422,13 +2423,12 @@ export function FolderBrowser({
       }
     } catch (err) {
       if (activeSignal.aborted) return;
+      p.folderChanges?.deleteCached(p.machine, reqPath);
+      setError(err);
       if (!quiet) {
         lastLoadRef.current = null;
         setResolvedPath(reqPath);
-        setError(err);
         setLoading(false);
-      } else {
-        setError(err);
       }
     } finally {
       releaseQuietCount();
@@ -2698,6 +2698,7 @@ export function FolderBrowser({
 
   // Client-side filter & sort guarantees consistent behavior on older nodes too.
   const entries = useMemo(() => {
+    if (!reachable || loading || error) return [];
     const applyCats = Boolean(kindFilter) && !serverFilteredKind;
     const filtered = filterEntries(rawEntries, {
       hidden: showHidden,
@@ -2705,9 +2706,9 @@ export function FolderBrowser({
       keepDirs: true,
     });
     return serverSorted ? filtered : sortEntries(filtered, sortPref);
-  }, [rawEntries, showHidden, kindFilter, serverFilteredKind, serverSorted, sortPref]);
+  }, [reachable, loading, error, rawEntries, showHidden, kindFilter, serverFilteredKind, serverSorted, sortPref]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (onEntriesChange) onEntriesChange(entries, resolvedPath);
   }, [entries, resolvedPath]);
 
@@ -3348,7 +3349,7 @@ export function FolderBrowser({
                   />
                 `}
 
-      ${oldTruncated
+      ${!error && oldTruncated
         ? html`
             <p class="folder-limit-note">
               Showing the first ${rawEntries.length.toLocaleString()}. Update Legion on ${machine} to see everything.
@@ -3356,7 +3357,7 @@ export function FolderBrowser({
           `
         : null}
 
-      ${hasMoreToRender || hasMorePages
+      ${!error && !loading && (hasMoreToRender || hasMorePages)
         ? html`
             <div ref=${pagerRef} class="folder-pager">
               <span>${formatShowingCount(visibleEntries.length, totalCount, totalExact)}</span>
@@ -4462,8 +4463,14 @@ export function FilesView({
 
   useLayoutEffect(() => {
     const path = focusedFile.current;
-    if (!dialogOpen && path && document.activeElement === document.body) {
-      setReturnTarget({ machine: activeFolderMachine, path, focus: true, restoreOnly: true, token: ++returnTokenRef.current });
+    if (!path || (!dialogOpen && document.activeElement !== document.body)) return;
+    // Keep the opener mounted behind a dialog across layout changes, so the
+    // next shortcut has a focus target as soon as the dialog closes.
+    const row = document.querySelector(`main a[data-entry-path="${CSS.escape(path)}"]`);
+    if (row) {
+      if (!dialogOpen) row.focus();
+    } else {
+      setReturnTarget({ machine: activeFolderMachine, path, focus: !dialogOpen, restoreOnly: true, token: ++returnTokenRef.current });
     }
   }, [wide, dialogOpen]);
 
@@ -5038,11 +5045,13 @@ export function FilesView({
       if (!targetCaps.hasRemove || !onRequestConfirm || !items?.length) return;
       const single = items.length === 1 ? items[0] : null;
       const label = single ? single.name || baseFileName(single.path) : `${items.length} items`;
+      const parent = parentFilePath(items[0].path);
+      const location = parent && items.every(item => parentFilePath(item.path) === parent)
+        ? `${formatPathForDisplay(parent)} on ${machine}`
+        : machine;
       onRequestConfirm({
         title: `Delete ${label}?`,
-        summary: single
-          ? `Remove ${label} from ${machine}. This cannot be undone.`
-          : `Remove ${items.length} items from ${machine}. This cannot be undone.`,
+        summary: `Remove ${label} from ${location}. This cannot be undone.`,
         tool: 'fs.remove',
         targetName: machine,
         args: single ? { path: single.path, recursive: single.kind === 'dir' } : {},
@@ -5130,11 +5139,7 @@ export function FilesView({
       },
       onBulkDelete(machine, items) {
         const { ordered } = folderOrder(folderEntries, filesState.resolvedViewMode);
-        const selected = new Set(items.map(item => item.path));
-        const first = ordered.findIndex(item => selected.has(item.path));
-        const keep = item => !selected.has(item.path);
-        const next = ordered.find((item, index) => index > first && keep(item)) || ordered.findLast(keep);
-        requestDelete(machine, items, next?.path);
+        requestDelete(machine, items, nextAfterDelete(ordered, items));
       },
     });
   }, [filesActions, startDownload, toggleStar, requestDelete, folderEntries, filesState.resolvedViewMode]);
@@ -5157,9 +5162,11 @@ export function FilesView({
     setReturnTarget(null);
   }, [filesState.viewModeOverride, filesState.sortPref.sort, filesState.sortPref.order, filesState.kindFilter]);
 
+  // Never reuse rows or pending pages from a different machine or directory.
   const folderViewEl = activeFolderMachine
     ? html`
         <${FolderBrowser}
+          key=${`${activeFolderMachine}\0${activeFolderPath}`}
           machine=${activeFolderMachine}
           machineObj=${activeMachineObj}
           path=${activeFolderPath}
@@ -5811,7 +5818,7 @@ export function FilesView({
               showHidden=${filesState.showHidden}
               isStarred=${Boolean(currentFolderFav)}
               isPinned=${Boolean(currentFolderFav?.pinned)}
-              onStartSelect=${() => filesActions.startSelect(null)}
+              onStartSelect=${folderEntries.length > 0 && (() => filesActions.startSelect(null))}
               onGoTo=${() => filesActions.openSheet({ ...sheet, kind: 'goTo' })}
               onNewFolder=${() =>
                 filesActions.openSheet({
@@ -6044,6 +6051,7 @@ export function MachineFilesBrowser({
   return html`
     <div>
       <${FolderBrowser}
+        key=${machine.name}
         machine=${machine.name}
         machineObj=${machine}
         path="~"

@@ -853,6 +853,10 @@ function PowerTab({
   const on = targetFor(machine.name, nodeInfo?.node);
 
   const pendingNotice = useRef(null);
+  const powerStatus = useRef(null);
+  useEffect(() => {
+    if (result?.cancelled && !status?.pending) powerStatus.current?.focus();
+  }, [result, status?.pending]);
   useEffect(() => {
     if (busy || !pendingNotice.current) return;
     // The confirmation sheet returns focus to Restart as it closes. Reveal the
@@ -1076,7 +1080,7 @@ function PowerTab({
                     ? 'Idle'
                     : status.busy?.state || 'Unknown';
             return html`
-              <div class="list">
+              <div class="list" ref=${powerStatus} tabindex="-1">
                 <dl class=${technical ? 'kv' : 'kv plain'}>
                   <dt>${technical ? 'state' : 'Status'}</dt>
                   <dd>${stateLabel}</dd>

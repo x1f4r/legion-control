@@ -62,6 +62,14 @@ export function folderOrder(entries, mode) {
   return { ordered: grid.concat(rows), grid, rows };
 }
 
+export function nextAfterDelete(ordered, items, focused) {
+  const removed = new Set(items.map(item => item.path));
+  const start = focused || ordered.find(item => removed.has(item.path));
+  const index = ordered.indexOf(start);
+  const keep = item => !removed.has(item.path);
+  return (ordered.find((item, i) => i > index && keep(item)) || ordered.findLast(keep))?.path;
+}
+
 export function useFolderNavigation({
   root, machine, path, ordered, grid, selecting, selectedPaths, selectionAnchor, focusedFile,
   onSelect, onToggle, onCancel, onReveal, onNavigate, onRename, onNewFolder, onGoTo, onDelete,
@@ -187,9 +195,7 @@ export function useFolderNavigation({
         if (items.length) {
           e.preventDefault();
           if (e.repeat) return;
-          const keep = (entry) => selecting ? !selectedPaths.has(entry.path) : entry !== current;
-          const next = ordered.find((entry, i) => i > index && keep(entry)) || ordered.findLast(keep);
-          onDelete(machine, items, next?.path);
+          onDelete(machine, items, nextAfterDelete(ordered, items, current));
         }
         return;
       }

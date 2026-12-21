@@ -785,6 +785,8 @@ textarea {
   }
 
   .split-label .where a {
+    display: inline-flex;
+    align-items: center;
     min-height: 24px;
     padding: 0;
     line-height: 20px;
@@ -4759,6 +4761,8 @@ button.row:active {
   stroke-linejoin: round;
 }
 
+.folder-not-found-actions a.btn { color: var(--text); }
+
 .folder-not-found-actions {
   display: grid;
   gap: 8px;
@@ -5916,13 +5920,16 @@ button.row:active {
 }
 
 /* Only the trail scrolls sideways. Keep Up and Select in reach on a deep path. */
+.list + .power-actions { margin-top: 12px; }
+
 .where.folder-path {
+  align-items: center;
   overflow: visible;
 }
 
 .folder-path .folder-trail {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex: 1;
   gap: 6px;
   min-width: 0;

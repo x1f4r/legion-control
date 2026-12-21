@@ -215,7 +215,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   useLayoutEffect(() => {
     function onKey(e) {
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || document.querySelector('.scrim')) return;
-      if (e.target.closest?.('input, textarea, select, [contenteditable]')) return;
+      if (e.target.closest?.('input, textarea, select, [contenteditable], .reader-error')) return;
       const el = scroller.current;
       if (e.key === 'Home') seek(0);
       else if (e.key === 'End') {
