@@ -126,9 +126,11 @@ export function useFolderNavigation({
       // Tab can move focus without going through the arrow-key handler.
       const first = (!selecting && from) || anchor.current || from || selectedPaths.values().next().value;
       let start = ordered.findIndex((entry) => entry.path === first);
-      if (start < 0) start = 0;
       const end = ordered.findIndex((entry) => entry.path === target);
       if (end < 0) return;
+      // A refresh can remove the anchor. Never silently extend a stale range to row one.
+      if (start < 0 && from) start = ordered.findIndex(item => item.path === from);
+      if (start < 0) start = first ? end : 0;
       anchor.current = ordered[start].path;
       const paths = additive ? new Set(selectedPaths) : new Set();
       for (let i = Math.min(start, end); i <= Math.max(start, end); i++) paths.add(ordered[i].path);
@@ -211,6 +213,7 @@ export function useFolderNavigation({
         return;
       }
 
+      if (index < 0 && selecting && e.shiftKey && key.startsWith('Arrow') && selectedPaths.size) return;
       let next;
       if (key === 'Home') next = 0;
       else if (key === 'End') next = ordered.length - 1;
@@ -218,8 +221,14 @@ export function useFolderNavigation({
         const columns = focused?.classList.contains('cell')
           ? getComputedStyle(focused.closest('.grid')).gridTemplateColumns.split(/\s+/).length
           : 1;
-        if (index < 0) next = 0;
-        else if (key === 'ArrowDown') next = index < grid.length ? Math.min(grid.length, index + columns) : index + 1;
+        if (index < 0) {
+          // A pointer-only visit can restore a scroll position without a focused file.
+          const pane = root.current.closest('.scroll-container');
+          const top = pane?.getBoundingClientRect().top || 0;
+          const visible = [...root.current.querySelectorAll('a[data-entry-path]')]
+            .find(row => row.getBoundingClientRect().top >= top);
+          next = visible ? ordered.findIndex(item => item.path === visible.dataset.entryPath) : 0;
+        } else if (key === 'ArrowDown') next = index < grid.length ? Math.min(grid.length, index + columns) : index + 1;
         else next = index - columns;
       } else if (grid.length && (key === 'ArrowLeft' || key === 'ArrowRight')) {
         next = index + (key === 'ArrowLeft' ? -1 : 1);

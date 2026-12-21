@@ -141,10 +141,16 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     assert.equal((await row.boundingBox()).y, before.y);
     await press('Escape');
     await page.waitForFunction(() => !history.state?.legionFilesSelect);
-    await page.locator('.nav a[href="#/activity"]').click();
-    await page.locator('.split-right .split-body .vlist-item').first().waitFor({ state: 'detached' });
-    await page.goBack();
-    await page.waitForFunction(() => Math.abs(document.querySelector('.split-right .split-body')?.scrollTop - 1500) < 1);
+    const visit = await page.evaluate(() => history.state.legionFolder);
+    for (const selecting of [false, true]) {
+      if (selecting) await row.click({ modifiers: ['Control'] });
+      await page.locator('.nav a[href="#/activity"]').click();
+      await page.locator('.split-right .split-body .vlist-item').first().waitFor({ state: 'detached' });
+      await page.goBack();
+      await page.waitForFunction(() => Math.abs(document.querySelector('.split-right .split-body')?.scrollTop - 1500) < 1);
+      assert.equal(await page.evaluate(() => history.state.legionFolder), visit);
+      assert.equal(await picked(), 0);
+    }
 
     tracker.setStep('A missing folder on another machine cannot select the previous listing');
     await page.evaluate(() => { location.hash = '#/files/pi//home/me/missing'; });

@@ -3018,7 +3018,14 @@ function App() {
 
     // Root 4 places (plus Settings at the foot of the wide rail).
     return html`
-      <nav class="nav" aria-label="Main">
+      <nav class="nav" aria-label="Main" onClick=${(e) => {
+        // Replace the temporary selection entry so Back reaches the original folder.
+        if (!filesSelecting || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        const hash = e.target.closest('a')?.hash;
+        if (!hash || hash === location.hash) return;
+        e.preventDefault();
+        filesActions.pushHref(hash);
+      }}>
         ${wide && html`
           <div class="identity"><img width="34" height="34" src="/icons/legion.svg" alt="" /><span>Legion</span></div>
           <${JumpButton} onOpen=${openJump} disabled=${!canJump} />

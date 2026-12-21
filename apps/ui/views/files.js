@@ -2051,6 +2051,7 @@ export function FolderBrowser({
   selectedPaths,
   selectionAnchor,
   folderPositions,
+  dialogOpen,
   focusedFile,
   viewModeOverride,
   onViewModeResolved,
@@ -2785,24 +2786,46 @@ export function FolderBrowser({
         // Embedded browsers can disable history updates.
       }
     }
-    visit.current = { pane, top: folderPositions.get(id) || 0 };
+    const saved = folderPositions.get(id);
+    const position = saved?.machine === machine && saved.path === path ? saved : { machine, path, top: 0 };
+    visit.current = { pane, position };
     pane.scrollTop = 0;
+    folderPositions.set(id, position);
+    if (folderPositions.size > 100) folderPositions.delete(folderPositions.keys().next().value);
     const save = () => {
-      if (visit.current) return;
-      folderPositions.set(id, pane.scrollTop);
-      if (folderPositions.size > 100) folderPositions.delete(folderPositions.keys().next().value);
+      if (!visit.current) position.top = pane.scrollTop;
     };
     pane.addEventListener('scroll', save);
-    return () => pane.removeEventListener('scroll', save);
+    return () => {
+      position.cursor = focusedFile.current;
+      pane.removeEventListener('scroll', save);
+    };
   }, [folderPositions, machine, path, reachable]);
 
   useLayoutEffect(() => {
     const loaded = lastLoadRef.current;
     if (!visit.current || loading || loaded?.machine !== machine || loaded.path !== path) return;
-    const { pane, top } = visit.current;
+    const { pane, position } = visit.current;
     visit.current = null;
-    pane.scrollTop = top;
+    pane.scrollTop = position.top;
+    if (position.cursor && entries.some(item => item.path === position.cursor)) {
+      focusedFile.current = position.cursor;
+      requestAnimationFrame(restoreCursor);
+    }
   }, [machine, path, loading, entries]);
+
+  function restoreCursor() {
+    if (!focusedFile?.current || document.activeElement !== document.body) return;
+    browserRootRef.current?.querySelector(`a[data-entry-path="${CSS.escape(focusedFile.current)}"]`)?.focus({ preventScroll: true });
+  }
+
+  useLayoutEffect(() => {
+    if ((!reachable || error) && selecting && !dialogOpen) onEndSelect?.();
+  }, [reachable, error, selecting, dialogOpen]);
+
+  useLayoutEffect(() => {
+    if (!error && !refreshFailures) restoreCursor();
+  }, [refreshFailures]);
 
   const activeReturnTarget = useMemo(() => {
     if (!returnTarget || !returnTarget.path) return null;
@@ -4500,7 +4523,7 @@ export function FilesView({
     selectionAnchor.current = null;
     if (!activeFolderMachine) return;
     function rememberFocus(e) {
-      if (!e.target.closest('[role="dialog"],dialog,.scrim')) focusedFile.current = e.target.dataset.entryPath;
+      if (!e.target.closest('[role="dialog"],dialog,.scrim,.folder-retry')) focusedFile.current = e.target.dataset.entryPath;
     }
     document.addEventListener('focusin', rememberFocus);
     return () => document.removeEventListener('focusin', rememberFocus);
@@ -5127,16 +5150,19 @@ export function FilesView({
           for (let idx = 0; idx < items.length; idx += 1) {
             const item = items[idx];
             if (removedPaths.has(item.path)) continue;
-            if (capsStore) {
-              await capsStore.call(
-                'fs.remove',
-                { path: item.path, recursive: item.kind === 'dir' },
-                { on: machine, optional: ['recursive'] },
-              );
-            } else {
-              await link.call('fs.remove', { path: item.path, recursive: item.kind === 'dir' }, { on: machine });
-            }
             const parent = parentFilePath(item.path) || '~';
+            const args = { path: item.path, recursive: item.kind === 'dir' };
+            try {
+              if (capsStore) await capsStore.call('fs.remove', args, { on: machine, optional: ['recursive'] });
+              else await link.call('fs.remove', args, { on: machine });
+            } catch (err) {
+              if (err?.code !== 'timeout' && err?.code !== 'unreachable') throw err;
+              // The machine may have deleted the file before the reply was lost.
+              // Refresh and require a new confirmation instead of replaying this batch.
+              folderChanges?.changed(machine, parent, { reason: 'delete' });
+              onToast?.('Could not confirm the deletion. Check the folder before trying again.', { tone: 'error' });
+              return;
+            }
             removedPaths.add(item.path);
             folderChanges?.changed(machine, parent, {
               throttle: idx < items.length - 1, reason: 'delete', removedPaths,
@@ -5234,6 +5260,7 @@ export function FilesView({
           selecting=${filesState.selecting}
           selectedPaths=${filesState.selectedPaths}
           folderPositions=${filesActions.folderPositions}
+          dialogOpen=${dialogOpen}
           selectionAnchor=${selectionAnchor}
           focusedFile=${focusedFile}
           viewModeOverride=${filesState.viewModeOverride}

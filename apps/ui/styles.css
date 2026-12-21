@@ -6044,6 +6044,11 @@ a[data-entry-path] {
   -webkit-user-select: none;
 }
 
+/* Reserve space only for file targets. Retry itself must not scroll the pane. */
+[data-no-swipe]:has(> .folder-retry) a[data-entry-path] {
+  scroll-margin-bottom: 84px;
+}
+
 /* Selection remounts swipe rows. Don't anchor a different file under the pointer. */
 .main:has(.folder-path),
 .split-right:has(.folder-path) > .split-body {

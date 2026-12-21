@@ -853,20 +853,21 @@ function PowerTab({
   const on = targetFor(machine.name, nodeInfo?.node);
 
   const pendingNotice = useRef(null);
+  const powerError = useRef(null);
   const powerStatus = useRef(null);
   useEffect(() => {
     if (result?.cancelled && !status?.pending) powerStatus.current?.focus();
   }, [result, status?.pending]);
   useEffect(() => {
-    if (busy || !pendingNotice.current) return;
-    // The confirmation sheet returns focus to Restart as it closes. Reveal the
-    // pending action afterwards, keeping Cancel in reach on short screens.
+    const notice = powerError.current || pendingNotice.current;
+    if (busy || !notice) return;
+    // Reveal the outcome after the sheet returns focus to the action button.
     const frame = requestAnimationFrame(() => {
-      if (result?.scheduled) pendingNotice.current?.focus({ preventScroll: true });
-      pendingNotice.current?.scrollIntoView({ block: 'start' });
+      if (result?.scheduled || error) notice.focus({ preventScroll: true });
+      notice.scrollIntoView({ block: 'start' });
     });
     return () => cancelAnimationFrame(frame);
-  }, [machine.name, busy, result?.scheduled, status?.pending?.action]);
+  }, [machine.name, busy, error, result?.scheduled, status?.pending?.action]);
 
   async function load() {
     if (!machine.reachable) {
@@ -1032,7 +1033,7 @@ function PowerTab({
 
   return html`
     <div>
-      ${error ? html`<${Notice} error=${error} />` : null}
+      ${error ? html`<div ref=${powerError} tabindex="-1"><${Notice} error=${error} /></div>` : null}
 
       ${status?.pending
         ? html`
