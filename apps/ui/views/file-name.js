@@ -477,7 +477,8 @@ export function FileNameList({
           elToIdRef.current.set(entry.el, id);
           if (ioRef.current) {
             ioRef.current.observe(entry.el);
-          } else {
+          } else if (typeof IntersectionObserver !== 'function') {
+            // When supported, the list effect observes early registrations before fitting names.
             visibleIdsRef.current.add(id);
             scheduleMeasure();
           }
