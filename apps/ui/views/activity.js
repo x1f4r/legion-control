@@ -759,9 +759,18 @@ export function ActivityView({
   const hasSelected = Boolean(route.machine && route.jobId);
   const selectedKey = hasSelected ? `${route.machine}:${route.jobId}` : '';
 
+  const [filter, setFilter] = useState('');
+  const needle = wide ? filter.trim().toLowerCase() : '';
+  const shownJobs = useMemo(() => needle ? jobs?.filter((j) =>
+    [friendlyJobName(j), j.machine, friendlyJobState(j, technical).label, technical && j.command]
+      .filter(Boolean).join(' ').toLowerCase().includes(needle)) ?? null : jobs, [jobs, technical, needle]);
+  const shownTransfers = useMemo(() => needle ? deviceTransfers.filter((t) =>
+    [formatDeviceTransferTitle(t, technical), t.machine, t.state]
+      .join(' ').toLowerCase().includes(needle)) : deviceTransfers, [deviceTransfers, technical, needle]);
+
   const firstGroup = useMemo(() => {
-    const combined = (jobs || []).map((j) => ({ _kind: 'job', ...j }));
-    for (const t of deviceTransfers || []) {
+    const combined = (shownJobs || []).map((j) => ({ _kind: 'job', ...j }));
+    for (const t of shownTransfers || []) {
       const mappedState =
         t.state === 'running' ||
         t.state === 'queued' ||
@@ -777,7 +786,7 @@ export function ActivityView({
     }
     const groups = groupActivity(combined);
     return groups[0] || null;
-  }, [jobs, deviceTransfers]);
+  }, [shownJobs, shownTransfers]);
   const firstGroupLabel = firstGroup?.label || 'Recent';
   const runningFact = firstGroup?.key === 'running' ? String(firstGroup.items.length) : null;
 
@@ -803,8 +812,9 @@ export function ActivityView({
     <section>
       ${error ? html`<${Notice} error=${error} />` : null}
       <${ActivityGroups}
-        jobs=${jobs}
-        deviceTransfers=${deviceTransfers}
+        jobs=${shownJobs}
+        deviceTransfers=${shownTransfers}
+        emptyText=${needle ? 'No matching activity.' : undefined}
         includeMachine=${true}
         technical=${technical}
         deviceNoun=${deviceNoun}
@@ -832,6 +842,10 @@ export function ActivityView({
     return html`
       <${SplitView}
         leftTitle="Activity"
+        leftTools=${html`
+          <input type="search" class="input plain" placeholder="Filter activity" aria-label="Filter activity"
+            value=${filter} onInput=${(e) => setFilter(e.currentTarget.value)} />
+        `}
         leftLabel=${firstGroupLabel}
         leftLabelFact=${runningFact}
         leftBody=${listPane}

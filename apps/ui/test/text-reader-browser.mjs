@@ -249,10 +249,13 @@ browserTest('Text reader: closing during slow resume preserves the saved locatio
           return new Promise(() => {});
         },
       }), mount);
+      await new Promise(requestAnimationFrame);
+      const duringSeek = mount.querySelector('input[type=range]').value;
+      const message = mount.querySelector('.reader-size-label').textContent;
       render(null, mount);
-      return [pending.aborted, readReaderSettings(localStorage).positions[0]?.progress];
+      return [pending.aborted, readReaderSettings(localStorage).positions[0]?.progress, duringSeek, message];
     });
-    assert.deepEqual(progress, [true, 0.8]);
+    assert.deepEqual(progress, [true, 0.8, '80', 'Loading 80%…']);
   } finally {
     await browser.close();
     await server.stop();

@@ -2949,17 +2949,19 @@ export function FolderBrowser({
           />
           <span class="sub">${entrySubtitle(entry, technical)}</span>
         </span>
-        ${selecting
-          ? html`<span class="check" aria-hidden="true"></span>`
-          : html`
-              ${starred ? html`<span class="star" aria-label="Favourite">★</span>` : null}
-              ${entry.kind === 'dir' ? html`<span class="chev" aria-hidden="true">›</span>` : null}
-            `}
+        <span class="entry-state">
+          ${selecting
+            ? html`<span class="check" aria-hidden="true"></span>`
+            : html`
+                ${starred ? html`<span class="star" aria-label="Favourite">★</span>` : null}
+                ${entry.kind === 'dir' ? html`<span class="chev" aria-hidden="true">›</span>` : null}
+              `}
+        </span>
       </a>
     `;
 
     if (selecting) {
-      return html`<div key=${entry.path}>${rowEl}</div>`;
+      return html`<div class="entry-line" key=${entry.path}>${rowEl}</div>`;
     }
 
     const swipeActions = [];
@@ -2979,7 +2981,7 @@ export function FolderBrowser({
     }
 
     if (swipeActions.length === 0) {
-      return html`<div key=${entry.path}>${rowEl}</div>`;
+      return html`<div class="entry-line" key=${entry.path}>${rowEl}</div>`;
     }
 
     return html`
@@ -3133,7 +3135,7 @@ export function FolderBrowser({
                 aria-pressed=${effectiveMode === 'grid' ? 'true' : 'false'}
                 onClick=${onToggleView}
               >
-                <${Icon} name="grid" />
+                <${Icon} name=${effectiveMode === 'grid' ? 'list' : 'grid'} />
               </button>
               <button type="button" class="btn icon" aria-label="More" onClick=${onOpenMore}>
                 <${Icon} name="more" />
@@ -5392,7 +5394,23 @@ export function FilesView({
         isReachable && folderSummary.totalCount != null && folderSummary.totalCount > 0
           ? formatFolderTotal(folderSummary.totalCount, folderSummary.totalExact)
           : null;
-      if (!filesState.selecting && isReachable) {
+      if (filesState.selecting) {
+        const sum = selectionSummary(folderEntries, filesState.selectedPaths);
+        const allPicked = folderEntries.length > 0 && sum.count === folderEntries.length;
+        rightTools = html`
+          <div class="files-wide-tools selection-tools">
+            <button type="button" class="btn icon" aria-label="Stop selecting" onClick=${filesActions.endSelect}>
+              <${Icon} name="close" />
+            </button>
+            <strong role="status">${sum.count} selected</strong>
+            ${sum.allSizesKnown && html`<span class="dim">${formatBytes(sum.totalBytes)}</span>`}
+            <button type="button" class="btn small quiet"
+              onClick=${() => filesActions.toggleSelectAll(folderEntries)}>
+              ${allPicked ? 'Deselect all' : 'Select all'}
+            </button>
+          </div>
+        `;
+      } else if (isReachable) {
         rightTools = html`
           <div class="files-wide-tools">
             <input
@@ -5437,7 +5455,7 @@ export function FilesView({
                 filesActions.setViewModeOverride(next);
               }}
             >
-              <${Icon} name="grid" />
+              <${Icon} name=${filesState.resolvedViewMode === 'grid' ? 'list' : 'grid'} />
             </button>
             <button
               type="button"
@@ -6238,7 +6256,7 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
             filesActions.setViewModeOverride(next);
           }}
         >
-          <${Icon} name="grid" />
+          <${Icon} name=${resolvedViewMode === 'grid' ? 'list' : 'grid'} />
         </button>
         <button
           type="button"

@@ -18,6 +18,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   const [pages, setPages] = useState([first]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [seeking, setSeeking] = useState(null);
   const [percent, setPercent] = useState(0);
   // Clear on release too. Native ranges omit change when dragged back to the start.
   const [drag, setDrag] = useState(null);
@@ -49,6 +50,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     const el = scroller.current;
     const prev = position.current;
     updatePosition();
+    if (error && prev !== position.current) restoring.current = null;
     if (scrolling.current && hasMore && !error && !request.current && position.current > prev &&
         el.scrollHeight > 2 * el.clientHeight && el.scrollTop + 1.75 * el.clientHeight >= el.scrollHeight) {
       load('after');
@@ -67,6 +69,8 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   async function load(direction, target) {
     if (request.current) return;
     scrolling.current = false;
+    if (direction === 'seek') setSeeking(Math.round(target * 100));
+    else restoring.current = null;
     const before = direction === 'before';
     const after = direction === 'after';
     const offset = before
@@ -105,6 +109,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     } finally {
       if (request.current === ctrl) {
         request.current = null;
+        setSeeking(null);
         setBusy(false);
       }
     }
@@ -119,8 +124,11 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
       request.current = null;
       setBusy(false);
     }
-    if (value * total >= start && value * total <= end) scrollToPosition(value);
-    else load('seek', value);
+    if (value * total >= start && value * total <= end) {
+      setSeeking(null);
+      setError('');
+      scrollToPosition(value);
+    } else load('seek', value);
   }
 
   useLayoutEffect(() => {
@@ -216,15 +224,16 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     setSize(next);
   }
 
+  const shown = drag ?? seeking ?? percent;
   const label = start
     ? `Showing ${formatBytes(start)}–${formatBytes(end)} of ${formatBytes(total)}`
     : `Showing ${formatBytes(end)} of ${formatBytes(total)}`;
   return html`
     <div class="viewer-text-bar">
-      ${scrollable ? html`<span class="reader-percent">${drag ?? percent}%</span>
+      ${scrollable ? html`<span class="reader-percent">${shown}%</span>
       <input
-        type="range" min="0" max="100" step="1" value=${drag ?? percent}
-        aria-label="Reading position" aria-valuetext=${`${drag ?? percent}%`}
+        type="range" min="0" max="100" step="1" value=${shown}
+        aria-label="Reading position" aria-valuetext=${`${shown}%`}
         tabindex="0"
         onPointerDown=${(e) => { dragStart.current = e.currentTarget.value; }}
         onInput=${(e) => setDrag(e.currentTarget.valueAsNumber)}
@@ -243,7 +252,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         writeTextWrapPreference(storage, !wrap);
         setWrap(!wrap);
       }}>Wrap lines</button>
-      ${start || hasMore ? html`<span class="reader-size-label">${label}</span>` : null}
+      ${start || hasMore ? html`<span class="reader-size-label" role="status">${seeking != null ? `Loading ${seeking}%…` : label}</span>` : null}
     </div>
     ${error ? html`<div class="reader-error" role="alert">${error}</div>` : null}
     <div class="reader-scroll" ref=${scroller} tabindex="0" role="region" aria-label="File contents"

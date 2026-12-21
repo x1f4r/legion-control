@@ -86,7 +86,7 @@ test('Every icon name used across views exists in icons.js and unused icons are 
   const unused = [...defined].filter((name) => !used.has(name)).sort();
   assert.deepEqual(
     unused,
-    ['list', 'upload'],
+    ['upload'],
     `Unused icon list changed (${unused.join(', ') || 'none'}); update this inventory if intentional`,
   );
 });

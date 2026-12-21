@@ -2433,7 +2433,7 @@ export function SettingsView({
   const selectedPage = wide ? route.page || 'device' : route.page || null;
 
   const indexPane = html`
-    <section>
+    <section class="settings-index">
       <div class="list">
         <a
           class=${['row', wide && selectedPage === 'device' ? 'selected' : '']
@@ -2442,6 +2442,7 @@ export function SettingsView({
           href=${routeHref({ section: 'settings', page: 'device' })}
           aria-current=${wide && selectedPage === 'device' ? 'page' : undefined}
         >
+          <${Icon} name="machines" />
           <span class="body">
             <span class="title">This ${deviceNoun}</span>
             <span class="sub">${deviceSub}</span>
@@ -2455,6 +2456,7 @@ export function SettingsView({
           href=${routeHref({ section: 'settings', page: 'connections' })}
           aria-current=${wide && selectedPage === 'connections' ? 'page' : undefined}
         >
+          <${Icon} name="link" />
           <span class="body">
             <span class="title">Connections</span>
             <span class="sub">
@@ -2473,6 +2475,7 @@ export function SettingsView({
           href=${routeHref({ section: 'settings', page: 'appearance' })}
           aria-current=${wide && selectedPage === 'appearance' ? 'page' : undefined}
         >
+          <${Icon} name="grid" />
           <span class="body">
             <span class="title">Appearance</span>
             <span class="sub">${describeAppearance(settings, deviceNoun)}</span>
@@ -2480,6 +2483,7 @@ export function SettingsView({
           <span class="chev" aria-hidden="true">›</span>
         </a>
         <label class="row switch row-switch">
+          <${Icon} name="actions" />
           <span class="body">
             <span class="title">Technical details</span>
             <span class="sub wrap">Show tool names, raw commands and exit codes</span>
@@ -2497,6 +2501,7 @@ export function SettingsView({
           href=${routeHref({ section: 'settings', page: 'refreshing' })}
           aria-current=${wide && selectedPage === 'refreshing' ? 'page' : undefined}
         >
+          <${Icon} name="refresh" />
           <span class="body">
             <span class="title">Refreshing</span>
             <span class="sub">${describeRefreshing(settings)}</span>
@@ -2513,6 +2518,7 @@ export function SettingsView({
           href=${routeHref({ section: 'settings', page: 'about' })}
           aria-current=${wide && selectedPage === 'about' ? 'page' : undefined}
         >
+          <${Icon} name="overview" />
           <span class="body">
             <span class="title">About</span>
             <span class="sub">

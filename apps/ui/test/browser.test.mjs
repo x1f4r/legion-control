@@ -37,6 +37,7 @@ import './player-browser.mjs';
 import './player-pip-browser.mjs';
 import './share-browser.mjs';
 import './split-view-browser.mjs';
+import './shell-browser.mjs';
 import './ui-craft-browser.mjs';
 
 const SHOTS_DIR = process.env.LEGION_UI_SHOTS_DIR || '';

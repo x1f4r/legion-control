@@ -7,6 +7,10 @@ import { html } from './vendor/preact-htm.js';
 export function IconSprite() {
   return html`
     <svg class="sprite" aria-hidden="true">
+      <symbol id="i-search" viewBox="0 0 24 24">
+        <circle cx="10.5" cy="10.5" r="7" />
+        <path d="m16 16 5 5" />
+      </symbol>
       <symbol id="i-machines" viewBox="0 0 24 24">
         <rect x="4" y="4" width="16" height="6.5" rx="2" />
         <rect x="4" y="13.5" width="16" height="6.5" rx="2" />

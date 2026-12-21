@@ -774,7 +774,7 @@ async function assertToastDoesNotCoverFirstRow(page, label) {
             });
             return;
           }
-          if (!overlapFrame && cur.toast.bottom > cur.row.y + 0.5) {
+          if (!overlapFrame && cur.toast.bottom > cur.row.y + 0.5 && cur.toast.y < cur.row.bottom - 0.5) {
             overlapFrame = { frame: frames, toast: cur.toast, row: cur.row };
           }
           if (prev && same(prev.toast, cur.toast) && same(prev.row, cur.row)) {
@@ -801,7 +801,7 @@ async function assertToastDoesNotCoverFirstRow(page, label) {
     `${label}: expected two consecutive settled frames with visible .toast-banner and first row (${JSON.stringify(result)})`,
   );
   assert.ok(
-    result.toast.bottom <= result.row.y + 0.5,
+    result.toast.bottom <= result.row.y + 0.5 || result.toast.y >= result.row.bottom - 0.5,
     `${label}: toast (${result.toast.y}..${result.toast.bottom}) must not overlap first row (${result.row.y}..${result.row.bottom})`,
   );
 }

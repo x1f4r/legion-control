@@ -11,8 +11,8 @@ export function FolderPath({ machine, path, crumbs, onNavigate, onSelect, select
   const parent = parentFilePath(path);
   return html`
     <nav class="where folder-path" aria-label="Where this folder is">
-      ${parent && !selecting && html`
-        <button type="button" class="folder-up" aria-label="Up one folder" title="Up one folder"
+      ${parent && html`
+        <button type="button" class="folder-up" disabled=${selecting} aria-label="Up one folder" title="Up one folder"
           aria-keyshortcuts="Alt+ArrowUp Meta+ArrowUp"
           onClick=${() => onNavigate(machine, parent)}>
           <${Icon} name="down" />

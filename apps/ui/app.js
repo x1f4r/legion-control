@@ -1,6 +1,7 @@
 // Legion interface entry point: startup, hash routing, settings, gestures, polling, and shell.
 
 import { html, render, useCallback, useEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
+import { JumpButton, JumpDialog } from './views/jump.js';
 import { Icon, IconSprite } from './icons.js';
 import { findActionById } from './lib/actions.js';
 import {
@@ -386,6 +387,7 @@ function App() {
   const [fleetError, setFleetError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState(null);
+  const [jumpOpen, setJumpOpen] = useState(false);
   const [actionsQuery, setActionsQuery] = useState('');
   const [commandRunsByMachine, setCommandRunsByMachine] = useState({});
   const [commandDraft, setCommandDraft] = useState({
@@ -2348,7 +2350,6 @@ function App() {
       route.section === 'activity' ||
       route.section === 'settings' ||
       (route.section === 'actions' && Boolean(route.allTools)));
-  const isWideSplitScreen = isWideSplitHost && !filesSelecting;
   const hasFilesDock =
     (route.section === 'files' &&
       (filesSelecting || (!wide && (isFilesRoot || isFilesFolder || isFilesSearch)))) ||
@@ -2590,6 +2591,43 @@ function App() {
       wakeUiState?.sheet,
   );
 
+  const canJump = linkState?.ready && !booting && !pullDisabled && !musicOverlayOpen;
+  const openJump = useCallback(() => {
+    if (!canJump || document.querySelector('.scrim, dialog[open], [aria-modal="true"]')) return;
+    try {
+      history.pushState({ legionJump: true }, '');
+    } catch {
+      // Some embedded browsers restrict history. The dialog still has a Close button.
+    }
+    setJumpOpen(true);
+  }, [canJump]);
+  function closeJump() {
+    setJumpOpen(false);
+    if (history.state?.legionJump) history.back();
+  }
+
+  useEffect(() => {
+    function shortcut(e) {
+      if (!canJump || e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.shiftKey ||
+          !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'k') return;
+      if (e.target.closest?.('input, textarea, select, [contenteditable], [role="dialog"]')) return;
+      e.preventDefault();
+      openJump();
+    }
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  }, [canJump, openJump]);
+
+  function phoneTools() {
+    if (wide) return null;
+    return html`
+      <${JumpButton} compact onOpen=${openJump} />
+      <a class="btn icon" href="#/settings" aria-label="Settings">
+        <${Icon} name="gear" />
+      </a>
+    `;
+  }
+
   function settingsHeaderTitle() {
     if (!route.page) return 'Settings';
     if (route.page === 'device') return `This ${deviceNoun}`;
@@ -2608,7 +2646,7 @@ function App() {
   }
 
   function renderHeader() {
-    if (isWideSplitScreen) {
+    if (isWideSplitHost) {
       return null;
     }
 
@@ -2722,13 +2760,7 @@ function App() {
             Files
             ${machines.length > 0 ? html`<small>${filesSub}</small>` : null}
           </h1>
-          ${!wide
-            ? html`
-                <a class="btn icon" href="#/settings" aria-label="Settings">
-                  <${Icon} name="gear" />
-                </a>
-              `
-            : null}
+          ${phoneTools()}
         </header>
       `;
     }
@@ -2841,14 +2873,6 @@ function App() {
     }
 
     // Root places: Machines, Activity, Actions.
-    const gearBtn = !wide
-      ? html`
-          <a class="btn icon" href="#/settings" aria-label="Settings">
-            <${Icon} name="gear" />
-          </a>
-        `
-      : null;
-
     if (route.section === 'activity') {
       const activeDeviceCount = deviceTransfers.filter(
         (t) => t.state === 'running' || t.state === 'queued',
@@ -2860,9 +2884,9 @@ function App() {
             Activity
             ${runningCount > 0
               ? html`<small>${runningCount} ${runningCount === 1 ? 'thing' : 'things'} running</small>`
-              : null}
+              : html`<small>Nothing running</small>`}
           </h1>
-          ${gearBtn}
+          ${phoneTools()}
         </header>
       `;
     }
@@ -2870,8 +2894,8 @@ function App() {
     if (route.section === 'actions') {
       return html`
         <header class="top">
-          <h1>Actions</h1>
-          ${gearBtn}
+          <h1>Actions<small>Choose a task, then a machine</small></h1>
+          ${phoneTools()}
         </header>
       `;
     }
@@ -2885,7 +2909,7 @@ function App() {
           Machines
           ${machinesSub ? html`<small>${machinesSub}</small>` : null}
         </h1>
-        ${gearBtn}
+        ${phoneTools()}
       </header>
     `;
   }
@@ -3000,6 +3024,10 @@ function App() {
     // Root 4 places (plus Settings at the foot of the wide rail).
     return html`
       <nav class="nav" aria-label="Main">
+        ${wide && html`
+          <div class="identity"><img width="34" height="34" src="/icons/legion.svg" alt="" /><span>Legion</span></div>
+          <${JumpButton} onOpen=${openJump} />
+        `}
         <a
           href="#/machines"
           aria-current=${route.section === 'machines' ? 'page' : undefined}
@@ -3120,7 +3148,7 @@ function App() {
     !showBottomNav ? 'standalone' : '',
     hasDock ? 'docked' : '',
     showMiniPlayer ? 'has-mini' : '',
-    isWideSplitScreen ? 'split-screen' : '',
+    isWideSplitHost ? 'split-screen' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -3433,6 +3461,10 @@ function App() {
                     `
                   : null}
                 ${renderNav()}
+                ${jumpOpen && html`
+                  <${JumpDialog} machines=${machines} tools=${tools} allowedSet=${allowedSet}
+                    showOffline=${settings.showOffline !== false} technical=${settings.technical} onClose=${closeJump} />
+                `}
               </div>
             `}
       ${!musicState.usingNative

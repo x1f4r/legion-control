@@ -248,6 +248,7 @@ export function StartView({
                 </button>
               `
             : null}
+          ${!onCancel && html`<img width="38" height="38" src="/icons/legion.svg" alt="Legion" />`}
           <h1>Pair this device</h1>
         </header>
         <main class="main">
@@ -427,6 +428,7 @@ export function StartView({
   return html`
     <div class="app standalone">
       <header class="top">
+        <img width="38" height="38" src="/icons/legion.svg" alt="Legion" />
         <h1>Connect</h1>
       </header>
       <main class="main">
