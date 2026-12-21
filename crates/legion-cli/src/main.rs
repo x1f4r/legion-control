@@ -400,6 +400,9 @@ async fn serve_stream(
         );
     #[cfg(not(debug_assertions))]
     let downstream_read_timeout = legion_net::stream::DEFAULT_RELAY_READ_TIMEOUT;
+    // Keep the normal startup budget when shortening inactivity checks for tests.
+    #[cfg(debug_assertions)]
+    let host = host.with_relay_startup_timeout(legion_net::stream::DEFAULT_RELAY_READ_TIMEOUT);
     let stream_options = legion_net::stream::StreamServeOptions {
         pairing_id,
         abort_on_revoke: Some(revoke_abort.clone()),

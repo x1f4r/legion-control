@@ -1068,19 +1068,6 @@ struct OpenedDownstream {
     chained: bool,
 }
 
-// The CLI's short test timeout exercises inactivity *after* startup. Keep the
-// normal greeting budget for a cold process and for opening its tunnel.
-#[cfg(debug_assertions)]
-fn startup_options(options: &StreamServeOptions) -> StreamServeOptions {
-    let mut setup = options.clone();
-    if setup.downstream_read_timeout < DOWNSTREAM_GREETING_TIMEOUT
-        && std::env::var_os("LEGION_TEST_RELAY_TIMEOUT_MS").is_some()
-    {
-        setup.downstream_read_timeout = DOWNSTREAM_GREETING_TIMEOUT;
-    }
-    setup
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn open_and_greet_downstream(
     fleet: &Fleet,
@@ -1128,9 +1115,10 @@ async fn open_and_greet_downstream(
     let (stdin, stdout, handle) = pipe.into_parts();
     let mut stdout = AsyncBufReader::with_capacity(OUTPUT_BUFFER, stdout);
 
+    let timeout = options.downstream_read_timeout;
     #[cfg(debug_assertions)]
-    let options = &startup_options(options);
-    let greet_timeout = DOWNSTREAM_GREETING_TIMEOUT.min(options.downstream_read_timeout);
+    let timeout = host.relay_startup_timeout.unwrap_or(timeout);
+    let greet_timeout = DOWNSTREAM_GREETING_TIMEOUT.min(timeout);
     let greet_res = match wait_downstream(
         read_downstream_greeting(&mut stdout, &next_hop, target, chained, is_tunnel, &stderr),
         greet_timeout,
@@ -3127,10 +3115,16 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
         chained,
     } = opened;
 
-    #[cfg(debug_assertions)]
-    let setup = &startup_options(options);
     #[cfg(not(debug_assertions))]
     let setup = options;
+    #[cfg(debug_assertions)]
+    let setup = match host.relay_startup_timeout {
+        Some(timeout) if timeout != options.downstream_read_timeout => &StreamServeOptions {
+            downstream_read_timeout: timeout,
+            ..options.clone()
+        },
+        _ => options,
+    };
     let header_bytes = build_downstream_header(&inner_map, &principal, target, chained, next_hops);
     let header_err = match wait_downstream(
         async {

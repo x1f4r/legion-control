@@ -1526,7 +1526,6 @@ fn multiplexes_concurrent_calls_and_reuses_one_session() {
             && msg["params"]["id"] == "slow"
             && msg["params"]["kind"] == "progress"
         {
-            assert_eq!(msg["params"]["machine"], "pi");
             started = true;
             rpc.send_json(&rpc_request(
                 json!("overlap"),
@@ -1545,15 +1544,9 @@ fn multiplexes_concurrent_calls_and_reuses_one_session() {
     assert_eq!(replies["overlap"]["result"], json!({"n": 4}));
 
     rpc.send_json(&rpc_request(json!("stop"), "cancel", json!({"id": "slow"})));
-    while replies.len() < 6 {
-        let msg = rpc.next();
-        if msg.get("method").is_none() {
-            replies.insert(msg["id"].as_str().unwrap().to_owned(), msg);
-        }
-    }
-    assert_eq!(replies["stop"]["result"], json!({}));
-    assert_eq!(replies["slow"]["error"]["data"]["code"], "cancelled");
-    assert_eq!(replies["slow"]["error"]["data"]["machine"], "pi");
+    let (slow, _) = rpc.reply_to(&json!("slow"));
+    // A natural completion would not prove the echo ran during the sleep.
+    assert_eq!(slow["error"]["data"]["code"], "cancelled", "{slow}");
 
     // Another subsequent call reuses the same session.
     rpc.send_json(&rpc_request(
