@@ -2168,6 +2168,7 @@ function App() {
           window.history.pushState({ legionFilesSelect: true }, '');
           filesSelectHistoryRef.current = true;
         }
+        if (toastRef.current?.tone !== 'error') clearToast();
         setFilesSelecting(true);
         setFilesSelectedPaths(initialPath instanceof Set ? initialPath : new Set(initialPath ? [initialPath] : []));
       },
@@ -2700,6 +2701,7 @@ function App() {
               <${Icon} name="back" />
             </button>
             <h1>${title}</h1>
+            ${inFolderTitle && banner}
           </header>
         `;
       }
@@ -3148,6 +3150,56 @@ function App() {
     route.section === 'activity' &&
     Boolean(toast?.suppressOnActivity || toast?.actionHref === '#/activity');
   const visibleToast = hideToastOnRoute ? null : toast;
+  // Keep the list and its controls stationary. Share the folder title row for
+  // confirmations, leaving the full message area available for errors.
+  const inFolderTitle = (isFilesFolder || (wide && isFilesRoot && filesMeta.machine)) &&
+    !filesSelecting && visibleToast && visibleToast.tone !== 'error' &&
+    (!visibleToast.actionLabel || visibleToast.actionHref === '#/activity');
+  const banner = visibleToast
+    ? html`
+        <div
+          class=${visibleToast.tone === 'error' ? 'toast-banner error'
+            : inFolderTitle
+              ? 'toast-banner file-note' : 'toast-banner'}
+          role=${visibleToast.tone === 'error' ? 'alert' : 'status'}
+        >
+          <span title=${visibleToast.message}>${visibleToast.message}</span>
+          ${visibleToast.actionLabel && visibleToast.onAction
+            ? html`
+                <button
+                  type="button"
+                  class="btn small primary"
+                  onClick=${() => {
+                    const fn = visibleToast.onAction;
+                    clearToast();
+                    fn();
+                  }}
+                >
+                  ${visibleToast.actionLabel}
+                </button>
+              `
+            : visibleToast.actionLabel && visibleToast.actionHref
+              ? html`
+                  <a
+                    class="btn small primary"
+                    href=${visibleToast.actionHref}
+                    onClick=${clearToast}
+                  >
+                    ${visibleToast.actionLabel}
+                  </a>
+                `
+              : null}
+          <button
+            type="button"
+            class="btn small quiet"
+            aria-label="Dismiss"
+            onClick=${clearToast}
+          >
+            OK
+          </button>
+        </div>
+      `
+    : null;
   const showMiniPlayer = Boolean(
     linkState?.ready && !booting && !pairingOpen && musicState.loaded && !musicOverlayOpen && !route.viewer,
   );
@@ -3196,51 +3248,7 @@ function App() {
           : html`
               <div class=${appClasses}>
                 ${renderHeader()}
-                ${visibleToast
-                  ? html`
-                      <div
-                        class=${visibleToast.tone === 'error' ? 'toast-banner error'
-                          : isFilesFolder && !visibleToast.actionLabel && visibleToast.message.length <= 18
-                            ? 'toast-banner file-note' : 'toast-banner'}
-                        role=${visibleToast.tone === 'error' ? 'alert' : 'status'}
-                      >
-                        <span>${visibleToast.message}</span>
-                        ${visibleToast.actionLabel && visibleToast.onAction
-                          ? html`
-                              <button
-                                type="button"
-                                class="btn small primary"
-                                onClick=${() => {
-                                  const fn = visibleToast.onAction;
-                                  clearToast();
-                                  fn();
-                                }}
-                              >
-                                ${visibleToast.actionLabel}
-                              </button>
-                            `
-                          : visibleToast.actionLabel && visibleToast.actionHref
-                            ? html`
-                                <a
-                                  class="btn small primary"
-                                  href=${visibleToast.actionHref}
-                                  onClick=${clearToast}
-                                >
-                                  ${visibleToast.actionLabel}
-                                </a>
-                              `
-                            : null}
-                        <button
-                          type="button"
-                          class="btn small quiet"
-                          aria-label="Dismiss"
-                          onClick=${clearToast}
-                        >
-                          OK
-                        </button>
-                      </div>
-                    `
-                  : null}
+                ${!inFolderTitle && banner}
                 <${ScrollContainer}
                   as="main"
                   containerRef=${mainRef}
@@ -3307,6 +3315,7 @@ function App() {
                     : route.section === 'files'
                       ? html`
                           <${FilesView}
+                            folderNote=${inFolderTitle ? banner : null}
                             route=${route}
                             wide=${wide}
                             snapshot=${snapshot}

@@ -85,14 +85,26 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     setError('');
     try {
       const readRange = (at, length) => read(at, length, ctrl.signal);
-      let page = await readTextRange(readRange, offset, limit, total, !after);
+      // Check a short overlap in the same request. Rotation can replace a file
+      // without changing its size. Never join pages across a mismatching seam.
+      const edge = before ? pages[0].content.slice(0, 64).replace(/[\uD800-\uDBFF]$/, '')
+        : after ? pages.at(-1).content.slice(-64).replace(/^[\uDC00-\uDFFF]/, '') : '';
+      const bytes = edge ? new TextEncoder().encode(edge).length : 0;
+      let page = await readTextRange(readRange, after ? offset - bytes : offset,
+        before ? limit + bytes : limit, total, !after);
+      if (after || before) {
+        const matches = after ? page.content.startsWith(edge) && page.end > end
+          : page.content.endsWith(edge) && page.end === start + bytes;
+        if (!matches) throw new Error('The file changed. Close it and open it again.');
+        page = after ? { ...page, offset, content: page.content.slice(edge.length) }
+          : { ...page, end: start, content: page.content.slice(0, page.content.length - edge.length) };
+      }
       // A log can grow between reads. Follow its new end once, never chase a live writer.
       if (target === 1 && page.end < page.size && !ctrl.signal.aborted) {
         const tail = Math.max(0, page.size - TEXT_CHUNK_BYTES);
         page = await readTextRange(readRange, tail, page.size, page.size, true);
       }
       if (ctrl.signal.aborted) return;
-      if (before && page.end !== start) throw new Error('The file changed. Close it and open it again.');
       const el = scroller.current;
       scrolling.current = false;
       if (before || after) {
@@ -174,19 +186,18 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
       scrollToPosition(next?.target ?? position.current);
     }
     // A percentage alone loses the visible line when a narrow screen rewraps a log.
-    // Sample after scrolling settles so caret hit-testing stays off the scroll path.
+    // Scroll events already coalesce to the display frame. Record the line before
+    // an immediate rotation can reflow it, including during momentum scrolling.
     let width = el.clientWidth;
     let line = visibleLine();
-    let timer;
     function remember() {
-      if (el.clientWidth !== width) return;
-      clearTimeout(timer);
-      timer = setTimeout(() => { line = visibleLine(); }, 80);
+      if (el.clientWidth === width) line = visibleLine();
     }
     const observer = new ResizeObserver(() => {
       scrolling.current = false;
-      if (el.clientWidth !== width && line) {
-        el.scrollTop += line.range.getBoundingClientRect().top - el.getBoundingClientRect().top - line.top;
+      const rect = el.clientWidth !== width && line?.range.getBoundingClientRect();
+      if (rect?.height > 0) {
+        el.scrollTop += rect.top - el.getBoundingClientRect().top - line.top;
         updatePosition();
       } else scrollToPosition(position.current);
       width = el.clientWidth;
@@ -195,7 +206,6 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     observer.observe(el);
     el.addEventListener('scroll', remember);
     return () => {
-      clearTimeout(timer);
       el.removeEventListener('scroll', remember);
       observer.disconnect();
     };

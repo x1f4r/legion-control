@@ -73,7 +73,9 @@ export function SplitView({
               `
             : null}
           ${!isEmptyRight && rightFact
-            ? html`<span class="split-fact">${rightFact}</span>`
+            ? typeof rightFact === 'string'
+              ? html`<span class="split-fact">${rightFact}</span>`
+              : rightFact
             : null}
         </div>
         <div class="split-row split-tools" aria-hidden=${isEmptyRight ? 'true' : undefined}>

@@ -322,6 +322,16 @@ ${logText || (active ? 'Waiting for output…' : 'Nothing was printed.')}</pre>
   `;
 }
 
+function jobBadge(job, technical, pct = transferProgressPct(job.progress)) {
+  if (job.kind === 'transfer') {
+    if ((job.state === 'running' || job.state === 'starting') && pct != null) {
+      return { label: `${pct}%`, cls: 'running' };
+    }
+    if (job.state === 'failed' && !technical) return { label: 'Stopped', cls: 'failed' };
+  }
+  return friendlyJobState(job, technical);
+}
+
 export function ActivityRow({
   job,
   href,
@@ -336,13 +346,7 @@ export function ActivityRow({
   const active = job.state === 'running' || job.state === 'starting';
   const isTransfer = job.kind === 'transfer';
   const pct = isTransfer ? transferProgressPct(job.progress) : null;
-  const baseState = friendlyJobState(job, technical);
-  const stateInfo =
-    isTransfer && active && pct != null
-      ? { label: `${pct}%`, cls: 'running' }
-      : isTransfer && job.state === 'failed' && !technical
-        ? { label: 'Stopped', cls: 'failed' }
-        : baseState;
+  const stateInfo = jobBadge(job, technical, pct);
 
   const title = technical ? job.command || job.name || job.id : friendlyJobName(job);
   const subtitle = isTransfer
@@ -762,10 +766,10 @@ export function ActivityView({
   const [filter, setFilter] = useState('');
   const needle = wide ? filter.trim().toLowerCase() : '';
   const shownJobs = useMemo(() => needle ? jobs?.filter((j) =>
-    [friendlyJobName(j), j.machine, friendlyJobState(j, technical).label, technical && j.command]
+    [friendlyJobName(j), j.machine, jobBadge(j, technical).label, (j.state === 'running' || j.state === 'starting') && 'Running', technical && j.command]
       .filter(Boolean).join(' ').toLowerCase().includes(needle)) ?? null : jobs, [jobs, technical, needle]);
   const shownTransfers = useMemo(() => needle ? deviceTransfers.filter((t) =>
-    [formatDeviceTransferTitle(t, technical), t.machine, t.state]
+    [formatDeviceTransferTitle(t, technical), t.machine, friendlyDeviceTransferState(t, technical).label, t.state === 'running' ? 'Running' : '']
       .join(' ').toLowerCase().includes(needle)) : deviceTransfers, [deviceTransfers, technical, needle]);
 
   const firstGroup = useMemo(() => {

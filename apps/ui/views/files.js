@@ -4284,6 +4284,7 @@ function SyncFolderView({
 // ── Top-level FilesView orchestrating screens, viewer, and sheets ────────────────────────────
 
 export function FilesView({
+  folderNote = null,
   route,
   wide,
   snapshot,
@@ -5557,7 +5558,7 @@ export function FilesView({
         leftBody=${leftBody}
         onLeftRefresh=${refreshFilesHome}
         rightTitle=${rightTitle}
-        rightFact=${rightFact}
+        rightFact=${folderNote || rightFact}
         rightTools=${rightTools}
         rightLabel=${rightLabel}
         rightEmpty=${rightEmpty}

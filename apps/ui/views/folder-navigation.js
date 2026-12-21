@@ -187,7 +187,7 @@ export function useFolderNavigation({
       }
       if (key === ' ' && current) {
         e.preventDefault();
-        if (!e.repeat) select(current.path, e.shiftKey);
+        if (!e.repeat) select(current.path, e.shiftKey, false, current.path);
         return;
       }
 
@@ -227,9 +227,19 @@ export function useFolderNavigation({
   });
   useLayoutEffect(() => {
     const onKey = (event) => keyHandler.current(event);
+    // Capture keyboard focus before the pointer moves it to the end of the range.
+    const onPointer = (e) => {
+      if (selecting || !e.shiftKey || !root.current?.contains(e.target)) return;
+      const focused = document.activeElement;
+      anchor.current = root.current.contains(focused) ? focused.dataset.entryPath : null;
+    };
+    window.addEventListener('pointerdown', onPointer, true);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
+    return () => {
+      window.removeEventListener('pointerdown', onPointer, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [selecting]);
 
   return select;
 }

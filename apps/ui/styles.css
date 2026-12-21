@@ -997,8 +997,7 @@ a.machine:active {
 }
 
 .machine header strong {
-  flex-shrink: 0;
-  max-width: 55%;
+  min-width: 0;
   font: 600 17px var(--mono);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1006,6 +1005,8 @@ a.machine:active {
 }
 
 .machine header span:last-child {
+  flex: 0 0 auto;
+  max-width: 45%;
   margin-left: auto;
   color: var(--dim);
   font-size: var(--text-sub);
@@ -3459,7 +3460,7 @@ button.row:active {
 }
 
 .btn.player-speed-btn {
-  min-width: 44px;
+  min-width: 58px;
   min-height: 44px;
   padding: 0 6px;
   border: 0;
@@ -4993,18 +4994,25 @@ button.row:active {
   color: var(--text);
 }
 
-/* Short file confirmations share title space instead of hiding a thumbnail. */
+/* Fit beside the folder name without increasing the title track height. */
 .toast-banner.file-note {
-  grid-area: bar;
-  inset: auto max(10px, var(--safe-right)) auto auto;
-  top: calc(var(--safe-top) + 4px);
-  padding-block: 0;
+  position: static;
+  align-self: center;
   max-height: none;
-  max-width: 55%;
+  min-width: 0;
+  max-width: min(460px, 72%);
+  margin: 0 0 0 6px;
+  padding: 0 2px 0 10px;
+  gap: 4px;
+  overflow: hidden;
+  box-shadow: none;
 }
-.app.split-screen .toast-banner.file-note {
-  grid-area: main;
-  top: 4px;
+.split-title .file-note { margin-block: -6px; }
+.file-note .btn { padding-inline: 8px; }
+.file-note span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .toast-banner.error {
@@ -5812,7 +5820,7 @@ button.row:active {
 }
 
 .text-reader .reader-error {
-  color: #ffc9b8;
+  color: var(--bad);
   font-size: var(--text-sub);
   padding: 6px var(--pad);
   overflow-wrap: anywhere;
@@ -5842,6 +5850,8 @@ button.row:active {
 }
 
 .folder-path button {
+  align-self: center;
+  min-height: 28px;
   flex: none;
   border: 0;
   background: none;
@@ -5852,8 +5862,6 @@ button.row:active {
 }
 
 .folder-path .folder-up {
-  /* Keep the icon out of the breadcrumb text baseline. */
-  align-self: center;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -5900,6 +5908,8 @@ button.row:active {
     min-width: 40px;
   }
 }
+
+.folder-path i { color: var(--dim); }
 
 .folder-path button:hover,
 .folder-path a:hover {
@@ -6104,6 +6114,9 @@ a[data-entry-path] {
 .selection-tools .btn:last-child { margin-left: auto; }
 .selection-tools .dim { font-size: var(--text-sub); }
 .folder-up:disabled { visibility: hidden; }
+@media (pointer: coarse) {
+  .folder-up:disabled { display: none; }
+}
 @container shell (max-width: 1040px) {
   .selection-tools .dim { display: none; }
 }

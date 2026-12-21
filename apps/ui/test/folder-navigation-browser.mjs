@@ -49,6 +49,17 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     await press('Enter');
     const cells = page.locator('.grid a.cell');
     await cells.first().waitFor();
+    for (const gesture of ['space', 'click']) {
+      await press('a');
+      await focused('Arrival.mp4');
+      await press('Tab');
+      await focused('Beach.mp4');
+      if (gesture === 'space') await press('Shift+Space');
+      else await cells.nth(3).click({ modifiers: ['Shift'] });
+      assert.equal(await picked(), gesture === 'space' ? 1 : 2);
+      await press('Escape');
+      await page.waitForFunction(() => !history.state?.legionFilesSelect);
+    }
     await press('a');
     await focused('Arrival.mp4');
     await press('Tab');

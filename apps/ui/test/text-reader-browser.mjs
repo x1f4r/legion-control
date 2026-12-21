@@ -89,7 +89,7 @@ browserTest('Text reader: bounded paging, failed reads and retry without losing 
     await scrollNearEnd();
     await page.locator('pre [data-offset="262144"]').waitFor();
     assert.equal((await text.textContent()).length, two.length);
-    assert.deepEqual(await page.evaluate(() => window.reads), [0, 131072, 131072, 262144]);
+    assert.deepEqual(await page.evaluate(() => window.reads), [0, 131072 - 64, 131072 - 64, 262144 - 64]);
     const oldEnd = await scroller.evaluate((el) => {
       const node = el.querySelector('pre span:last-child').firstChild;
       const range = document.createRange();
@@ -129,6 +129,7 @@ browserTest('Text reader: appending logs, folder refresh and virtual files repor
           return { offset, length: part.length, size: content.length, content: part, eof: offset + part.length >= content.length };
         },
       };
+      window.rotateLog = () => { content = 'x'.repeat(content.length); };
       window.showLog = (mtime, append = '', path = '/test.log') => {
         content += append;
         const entry = { path, name: path.split('/').pop(), kind: 'file', mtime, size: content.length };
@@ -148,7 +149,11 @@ browserTest('Text reader: appending logs, folder refresh and virtual files repor
     await waitForLayoutSettled(page);
     assert.equal(await scroller.evaluate((el) => el.scrollTop), 5000);
     assert.equal((await text.textContent()).length, 262144);
-    assert.deepEqual(await page.evaluate(() => window.reads), [0, 131072]);
+    assert.deepEqual(await page.evaluate(() => window.reads), [0, 131072 - 64]);
+    await page.evaluate(() => window.rotateLog());
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await page.locator('.reader-error').waitFor();
+    assert.ok(!(await text.textContent()).includes('xxxxx'), 'never combine old and replaced log pages');
     await page.evaluate(() => window.showLog(3, 'Newest entry.\n'));
     await scroller.focus();
     await page.keyboard.press('End');

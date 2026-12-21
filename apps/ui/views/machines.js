@@ -28,7 +28,7 @@ function OnlineMachineCard({ machine, selected, showMetrics }) {
     <a class=${cls} href=${href} aria-current=${selected ? 'true' : undefined}>
       <header>
         <span class=${dotClass} aria-hidden="true"></span>
-        <strong>${machine.name}</strong>
+        <strong title=${machine.name}>${machine.name}</strong>
         <span>${formatMachineStatusPhrase(machine)}</span>
       </header>
       ${attention ? html`<div class="attention-word">${attention}</div>` : null}
