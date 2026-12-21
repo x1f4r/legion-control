@@ -126,6 +126,19 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
     await press('Delete');
     await sheet.getByText('Delete long-log.txt?').waitFor();
 
+    tracker.setStep('A refresh invalidates an open delete confirmation if the file disappears');
+    await page.evaluate(() => {
+      window.__LEGION_MOCK__.vanishPath('tower', '/home/me/Documents/long-log.txt');
+      const now = Date.now;
+      Date.now = () => now() + 20000;
+      window.dispatchEvent(new Event('focus'));
+    });
+    await sheet.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => !history.state?.legionSheet);
+    assert.equal(await page.locator('[aria-label="long-log.txt"]').count(), 0);
+    await press('Escape');
+    await page.waitForFunction(() => !history.state?.legionFilesSelect);
+
     tracker.setStep('Selection keeps the same file under the pointer in a scrolled folder');
     await page.goto(`${server.url}/?mock=large#/files/tower//home/me/Archive5000`);
     await page.locator('.vlist-item').first().waitFor();
@@ -148,6 +161,7 @@ browserTest('Files folder shortcuts, mixed-grid paging and touch range selection
       await page.locator('.split-right .split-body .vlist-item').first().waitFor({ state: 'detached' });
       await page.goBack();
       await page.waitForFunction(() => Math.abs(document.querySelector('.split-right .split-body')?.scrollTop - 1500) < 1);
+      await focused(bottom);
       assert.equal(await page.evaluate(() => history.state.legionFolder), visit);
       assert.equal(await picked(), 0);
     }

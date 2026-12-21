@@ -2747,8 +2747,8 @@ export function FolderBrowser({
   }, [reachable, loading, error, rawEntries, showHidden, kindFilter, serverFilteredKind, serverSorted, sortPref]);
 
   useLayoutEffect(() => {
-    if (onEntriesChange) onEntriesChange(entries, resolvedPath);
-  }, [entries, resolvedPath]);
+    if (onEntriesChange) onEntriesChange(entries, resolvedPath, loading && reachable && !error);
+  }, [entries, resolvedPath, loading, reachable, error]);
 
   useEffect(() => {
     if (typeof onTotalChange === 'function') {
@@ -2793,7 +2793,15 @@ export function FolderBrowser({
     folderPositions.set(id, position);
     if (folderPositions.size > 100) folderPositions.delete(folderPositions.keys().next().value);
     const save = () => {
-      if (!visit.current) position.top = pane.scrollTop;
+      if (visit.current) return;
+      position.top = pane.scrollTop;
+      // Don't jump back to an old selection after scrolling it out of view and rotating.
+      const row = document.activeElement;
+      if (row?.dataset.entryPath && focusedFile.current === row.dataset.entryPath && pane.contains(row)) {
+        const bounds = pane.getBoundingClientRect();
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) focusedFile.current = null;
+      }
     };
     pane.addEventListener('scroll', save);
     return () => {
@@ -2810,12 +2818,13 @@ export function FolderBrowser({
     pane.scrollTop = position.top;
     if (position.cursor && entries.some(item => item.path === position.cursor)) {
       focusedFile.current = position.cursor;
-      requestAnimationFrame(restoreCursor);
+      requestAnimationFrame(() => restoreCursor(true));
     }
   }, [machine, path, loading, entries]);
 
-  function restoreCursor() {
-    if (!focusedFile?.current || document.activeElement !== document.body) return;
+  function restoreCursor(returning = false) {
+    if (!focusedFile?.current) return;
+    if (document.activeElement !== document.body && !(returning && document.activeElement.matches('.nav a:not([aria-current])'))) return;
     browserRootRef.current?.querySelector(`a[data-entry-path="${CSS.escape(focusedFile.current)}"]`)?.focus({ preventScroll: true });
   }
 
@@ -2825,7 +2834,11 @@ export function FolderBrowser({
 
   useLayoutEffect(() => {
     if (!error && !refreshFailures) restoreCursor();
-  }, [refreshFailures]);
+    const row = document.activeElement;
+    if (refreshFailures > 1 && row?.matches('a[data-entry-path]') && browserRootRef.current?.contains(row)) {
+      row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [refreshFailures > 1, dialogOpen]);
 
   const activeReturnTarget = useMemo(() => {
     if (!returnTarget || !returnTarget.path) return null;
@@ -4523,7 +4536,7 @@ export function FilesView({
     selectionAnchor.current = null;
     if (!activeFolderMachine) return;
     function rememberFocus(e) {
-      if (!e.target.closest('[role="dialog"],dialog,.scrim,.folder-retry')) focusedFile.current = e.target.dataset.entryPath;
+      if (!e.target.closest('[role="dialog"],dialog,.scrim,.folder-retry,.nav a')) focusedFile.current = e.target.dataset.entryPath;
     }
     document.addEventListener('focusin', rememberFocus);
     return () => document.removeEventListener('focusin', rememberFocus);
@@ -5124,7 +5137,19 @@ export function FilesView({
         if (!removedPaths.size || !left) return label;
         return left === 1 ? baseFileName(items.at(-1).path) : `${left} remaining items`;
       };
-      onRequestConfirm({
+      const fromFolder = machine === activeFolderMachine && parent === resolvedFolderPath;
+      let stale = false;
+      const request = {
+        // A refresh can invalidate a pending confirmation, including after a partial failure.
+        onListing(node, path, entries) {
+          if (!fromFolder || stale) return;
+          const kinds = new Map(entries.map(entry => [entry.path, entry.kind]));
+          if (node === machine && path === parent &&
+              items.every(item => removedPaths.has(item.path) || (kinds.has(item.path) && kinds.get(item.path) === item.kind))) return;
+          stale = true;
+          filesActions.closeConfirm();
+          onToast?.('Folder changed. Review the remaining files before deleting.', { tone: 'error' });
+        },
         get title() { return `Delete ${remainingLabel()}?`; },
         get summary() { return `Remove ${remainingLabel()} from ${location}. This cannot be undone.`; },
         tool: 'fs.remove',
@@ -5148,6 +5173,7 @@ export function FilesView({
         async onConfirm() {
           const storage = safeStorage();
           for (let idx = 0; idx < items.length; idx += 1) {
+            if (stale) return;
             const item = items[idx];
             if (removedPaths.has(item.path)) continue;
             const parent = parentFilePath(item.path) || '~';
@@ -5156,6 +5182,10 @@ export function FilesView({
               if (capsStore) await capsStore.call('fs.remove', args, { on: machine, optional: ['recursive'] });
               else await link.call('fs.remove', args, { on: machine });
             } catch (err) {
+              if (removedPaths.size) {
+                setRecentFiles(readRecentFiles(storage));
+                loadFavourites({ forcePeers: true });
+              }
               if (err?.code !== 'timeout' && err?.code !== 'unreachable') throw err;
               // The machine may have deleted the file before the reply was lost.
               // Refresh and require a new confirmation instead of replaying this batch.
@@ -5176,19 +5206,22 @@ export function FilesView({
               closeViewer: filesActions.closeViewer,
             });
           }
-          filesActions.endSelect();
           setRecentFiles(readRecentFiles(storage));
           if (!folderChanges) setReloadToken((n) => n + 1);
           loadFavourites({ forcePeers: true });
+          // Escape may have dismissed this dialog and started another selection.
+          if (filesActions.confirmation !== request) return;
+          filesActions.endSelect();
           if (nextFocus) {
             focusedFile.current = nextFocus;
             setReturnTarget({ machine, path: nextFocus, focus: true, token: ++returnTokenRef.current });
           }
           if (onToast) onToast(`Deleted ${label}.`);
         },
-      });
+      };
+      onRequestConfirm(request);
     },
-    [machineCapsFor, onRequestConfirm, capsStore, folderChanges, link, filesActions, route.viewer, loadFavourites, onToast, musicController, musicState],
+    [machineCapsFor, onRequestConfirm, activeFolderMachine, resolvedFolderPath, capsStore, folderChanges, link, filesActions, route.viewer, loadFavourites, onToast, musicController, musicState],
   );
 
   // Wire bulk selection actions triggered from the shell dock.
@@ -5265,7 +5298,8 @@ export function FilesView({
           focusedFile=${focusedFile}
           viewModeOverride=${filesState.viewModeOverride}
           onViewModeResolved=${(m, rPath) => filesActions.setResolvedViewMode(m, rPath)}
-          onEntriesChange=${(list, rPath) => {
+          onEntriesChange=${(list, rPath, loading) => {
+            if (!loading) filesActions.confirmation?.onListing?.(activeFolderMachine, rPath, list);
             setFolderEntries(list);
             setResolvedFolderPath(rPath);
           }}

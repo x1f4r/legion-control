@@ -1011,7 +1011,8 @@ a.machine:active {
 
 .host-name {
   display: flex;
-  white-space: nowrap;
+  /* Keep a word separator at the split between the clipped prefix and suffix. */
+  white-space: pre;
 }
 .host-name > span {
   overflow: hidden;
@@ -6047,6 +6048,12 @@ a[data-entry-path] {
 /* Reserve space only for file targets. Retry itself must not scroll the pane. */
 [data-no-swipe]:has(> .folder-retry) a[data-entry-path] {
   scroll-margin-bottom: 84px;
+}
+
+/* Leave a full row above Retry even on a short phone in landscape. */
+@media (max-width: 819px) and (max-height: 380px) {
+  .app.docked .main .folder-retry { bottom: -14px; padding-block: 0; }
+  [data-no-swipe]:has(> .folder-retry) a[data-entry-path] { scroll-margin-block: 42px; }
 }
 
 /* Selection remounts swipe rows. Don't anchor a different file under the pointer. */

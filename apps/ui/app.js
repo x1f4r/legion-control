@@ -2046,6 +2046,8 @@ function App() {
   const filesActions = useMemo(
     () => ({
       folderPositions: new Map(),
+      get confirmation() { return confirmRequestRef.current; },
+      closeConfirm,
       pushHref(href) {
         const pushDirect = (targetHref) => {
           const cur = routeRef.current;
@@ -2121,7 +2123,7 @@ function App() {
       },
       openSheet(nextSheet) {
         if (!filesSheetHistoryRef.current) {
-          window.history.pushState({ legionFilesSheet: true }, '');
+          window.history.pushState({ legionFilesSheet: true, legionFolder: history.state?.legionFolder }, '');
           filesSheetHistoryRef.current = true;
         }
         setFilesSheet(nextSheet);
@@ -2138,13 +2140,13 @@ function App() {
           setFilesSheet(null);
           filesSheetHistoryRef.current = false;
           if (!filesSelectHistoryRef.current) {
-            window.history.replaceState({ legionFilesSelect: true }, '');
+            window.history.replaceState({ legionFilesSelect: true, legionFolder: history.state?.legionFolder }, '');
             filesSelectHistoryRef.current = true;
           } else {
             window.history.back();
           }
         } else if (!filesSelectHistoryRef.current) {
-          window.history.pushState({ legionFilesSelect: true }, '');
+          window.history.pushState({ legionFilesSelect: true, legionFolder: history.state?.legionFolder }, '');
           filesSelectHistoryRef.current = true;
         }
         if (toastRef.current?.tone !== 'error') clearToast();
@@ -3585,7 +3587,7 @@ function App() {
             <${ConfirmSheet}
               request=${confirmRequest}
               technical=${Boolean(settings.technical)}
-              onClose=${closeConfirm}
+              onClose=${() => { if (confirmRequestRef.current === confirmRequest) closeConfirm(); }}
             />
           `
         : null}
