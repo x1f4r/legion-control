@@ -1004,9 +1004,17 @@ a.machine:active {
   white-space: nowrap;
 }
 
-.machine header span:last-child {
-  flex: 0 0 auto;
-  max-width: 45%;
+.host-name {
+  display: flex;
+  white-space: nowrap;
+}
+.host-name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.machine header > span:last-child {
+  min-width: 0;
   margin-left: auto;
   color: var(--dim);
   font-size: var(--text-sub);
@@ -1038,6 +1046,18 @@ a.machine:active {
 .stat span b {
   font: 500 var(--text-small) var(--mono);
   color: var(--text);
+}
+
+@container (max-width: 310px) {
+  .machine header {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 2px;
+  }
+  .machine header > span:last-child {
+    grid-column: 2;
+    margin-left: 0;
+  }
 }
 
 @container (max-width: 280px) {
@@ -1080,8 +1100,8 @@ a.machine:active {
   font: 500 17px var(--mono);
 }
 
-.machine.off .machine-link span:last-child,
-.machine.asking .machine-link span:last-child {
+.machine.off .machine-link > span:last-child,
+.machine.asking .machine-link > span:last-child {
   margin-left: auto;
   max-width: 100%;
   overflow: hidden;
@@ -1091,7 +1111,7 @@ a.machine:active {
   white-space: nowrap;
 }
 
-.machine.asking .machine-link span:last-child {
+.machine.asking .machine-link > span:last-child {
   color: var(--faint);
 }
 
@@ -1865,12 +1885,17 @@ button.row:active {
   margin: 0 0 6px;
   padding: 5px 4px;
   overflow-x: auto;
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  /* Pinned shadows are covered by the scrolling background at each end. */
+  background:
+    linear-gradient(to right, var(--bg) 60%, transparent) left / 28px 100% local,
+    linear-gradient(to left, var(--bg) 60%, transparent) right / 28px 100% local,
+    linear-gradient(to right, var(--line-strong), transparent) left / 12px 100%,
+    linear-gradient(to left, var(--line-strong), transparent) right / 12px 100%;
+  background-repeat: no-repeat;
 }
-
-.tabs::-webkit-scrollbar {
-  display: none;
-}
+.tabs::-webkit-scrollbar { height: 3px; }
+.tabs::-webkit-scrollbar-thumb { background: var(--line-strong); }
 
 .tabs button {
   flex: none;
@@ -3001,7 +3026,7 @@ button.row:active {
   background: #000;
 }
 
-/* The viewer is always a dark surface (#000 / #0d0e10), so keep dark-theme accent and
+/* Media uses a dark surface (#000 / #0d0e10), so keep dark-theme accent and
    neutral steps regardless of explicit [data-theme="light"] or prefers-color-scheme: light. */
 .viewer {
   --accent: #b6f24a;
@@ -4645,8 +4670,8 @@ button.row:active {
 
 .viewer-text-bar .btn[aria-pressed="true"] {
   border-color: var(--accent);
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent-ink);
+  background: var(--accent);
 }
 
 .viewer-text {
@@ -5014,6 +5039,31 @@ button.row:active {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Let the transfer link carry a compact status. Announce the full file and destination. */
+.file-note .transfer-detail {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+}
+.file-note:has(.transfer-detail) { padding-left: 0; }
+.file-note .transfer-detail + a {
+  flex: 0 1 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 0;
+  font: 500 12px/15px var(--sans);
+  padding-block: 2px;
+}
+@container shell (max-width: 359px) {
+  .top.sub { gap: 2px; padding-inline: 12px; }
+  .top.sub h1 { font-size: 16px; }
+  .top .file-note { margin: 0; gap: 0; }
+  .file-note .btn { padding-inline: 4px; min-width: 36px; }
+}
+.file-note b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .toast-banner.error {
   border-color: var(--bad);
@@ -5714,8 +5764,9 @@ button.row:active {
 }
 
 /* Document reader. Keep both axes in a single native scroller, clear of the viewer controls. */
-.viewer.reader-viewer {
+:root .viewer.reader-viewer {
   --accent: inherit;
+  --accent-ink: inherit;
   --press-surface: inherit;
   color: var(--text);
   background: var(--bg);
@@ -5894,9 +5945,6 @@ button.row:active {
   }
 
   .tabs button { height: 44px; border-radius: 22px; }
-  .tabs { scrollbar-width: thin; }
-  .tabs::-webkit-scrollbar { display: block; height: 3px; }
-  .tabs::-webkit-scrollbar-thumb { background: var(--line-strong); }
   .folder-path .folder-trail a {
     display: inline-flex;
     align-items: center;

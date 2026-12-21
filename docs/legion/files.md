@@ -605,8 +605,9 @@ nothing without a word, daily actions in reach of the thumb, plain words first, 
 - **Reading text.** Use A− and A+ to resize the text, or turn off Wrap lines to scroll wide tables
   sideways. Drag the position slider to jump through the file. Page Up and Page Down move by a
   screen, and Home and End take you to the start and end. The reader remembers size, wrapping and
-  an approximate position for up to 40 files on this device. It reads up to 128 KiB at a time
-  and displays at most two chunks. Scrolling near the end loads more. Use Load more to retry or
+  an approximate position for up to 40 files on this device. It displays at most two 128 KiB pages.
+  Paging reads both pages together (up to 256 KiB) and checks the retained text for changes
+  before joining them. Scrolling near the end loads more. Use Load more to retry or
   Load previous to go back beyond the displayed text. Folder refreshes keep the current page
   in place. Press End again to read newly appended lines. Prose and logs remember
   their wrapping preferences separately. A change to file size or modification time starts a new reading

@@ -85,16 +85,15 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     setError('');
     try {
       const readRange = (at, length) => read(at, length, ctrl.signal);
-      // Check a short overlap in the same request. Rotation can replace a file
-      // without changing its size. Never join pages across a mismatching seam.
-      const edge = before ? pages[0].content.slice(0, 64).replace(/[\uD800-\uDBFF]$/, '')
-        : after ? pages.at(-1).content.slice(-64).replace(/^[\uDC00-\uDFFF]/, '') : '';
-      const bytes = edge ? new TextEncoder().encode(edge).length : 0;
-      let page = await readTextRange(readRange, after ? offset - bytes : offset,
-        before ? limit + bytes : limit, total, !after);
+      // A replacement log can have the same size and identical lines at the seam.
+      // Read both pages together and verify every character we plan to keep.
+      const kept = after ? pages.at(-1) : pages[0];
+      let page = await readTextRange(readRange, after ? kept.offset : offset,
+        before ? kept.end : limit, total, !after);
       if (after || before) {
+        const edge = kept.content;
         const matches = after ? page.content.startsWith(edge) && page.end > end
-          : page.content.endsWith(edge) && page.end === start + bytes;
+          : page.content.endsWith(edge) && page.end === kept.end;
         if (!matches) throw new Error('The file changed. Close it and open it again.');
         page = after ? { ...page, offset, content: page.content.slice(edge.length) }
           : { ...page, end: start, content: page.content.slice(0, page.content.length - edge.length) };
@@ -111,7 +110,6 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         // A slow read may finish after the reader has scrolled back into the page
         // we would evict. Keep that page, and read ahead on the next approach.
         if (after && pages.length > 1 && el.scrollTop + 3 * el.clientHeight < el.scrollHeight) return;
-        const kept = after ? pages[pages.length - 1] : pages[0];
         const node = el.querySelector(after ? 'pre span:last-child' : 'pre span:first-child');
         pending.current = { anchor: kept.offset, top: node.getBoundingClientRect().top };
         setPages(after ? [kept, page] : [page, kept]);
@@ -140,7 +138,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
       request.current = null;
       setBusy(false);
     }
-    if (!refreshEnd && value * total >= start && value * total <= end) {
+    if (!error && !refreshEnd && value * total >= start && value * total <= end) {
       setSeeking(null);
       setError('');
       scrollToPosition(value);

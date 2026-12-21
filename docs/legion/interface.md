@@ -15,7 +15,8 @@ Opening an action takes you to its setup screen. It never runs the action.
 At 820 px the bottom bar becomes a side rail. At 1320 px it expands to show text beside
 the icons. Machines and Activity have local filters in the left pane. Use Left, Right,
 Home and End to switch machine tabs. Selecting files replaces the folder tools in place.
-Status messages appear above the dock without moving the folder.
+Folder confirmations and transfer progress links share the title row. Errors appear above
+the dock. Neither moves the file list.
 
 The Legion mark connects three nodes into an L. The web and native icons use the same
 geometry with platform-specific masks.

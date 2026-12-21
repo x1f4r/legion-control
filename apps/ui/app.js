@@ -1,6 +1,6 @@
 // Legion interface entry point: startup, hash routing, settings, gestures, polling, and shell.
 
-import { html, render, useCallback, useEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
+import { html, render, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
 import { JumpButton, JumpDialog } from './views/jump.js';
 import { Icon, IconSprite } from './icons.js';
 import { findActionById } from './lib/actions.js';
@@ -146,6 +146,12 @@ function ConfirmSheet({ request, technical, onClose }) {
   const [realError, setRealError] = useState(null);
   const [busy, setBusy] = useState(false);
 
+  const resultRef = useRef(null);
+  useLayoutEffect(() => {
+    // The dry-run trigger disappears. Keep focus on the result, away from Confirm.
+    if (dryResult && document.activeElement === document.body) resultRef.current?.focus();
+  }, [dryResult]);
+
   async function runDry() {
     if (!request.onDryRun) return;
     setBusy(true);
@@ -222,7 +228,7 @@ function ConfirmSheet({ request, technical, onClose }) {
 
       ${dryResult
         ? html`
-            <div class="spaced">
+            <div class="spaced" ref=${resultRef} tabIndex="-1">
               ${dryResult.would_refuse
                 ? technical
                   ? html`
@@ -619,6 +625,7 @@ function App() {
       const nextToast = {
         seq,
         message,
+        summary: opts.summary,
         actionLabel: opts.actionLabel || null,
         actionHref,
         onAction: typeof opts.onAction === 'function' ? opts.onAction : null,
@@ -3155,6 +3162,7 @@ function App() {
   const inFolderTitle = (isFilesFolder || (wide && isFilesRoot && filesMeta.machine)) &&
     !filesSelecting && visibleToast && visibleToast.tone !== 'error' &&
     (!visibleToast.actionLabel || visibleToast.actionHref === '#/activity');
+  const transferSummary = inFolderTitle && visibleToast.summary;
   const banner = visibleToast
     ? html`
         <div
@@ -3163,7 +3171,7 @@ function App() {
               ? 'toast-banner file-note' : 'toast-banner'}
           role=${visibleToast.tone === 'error' ? 'alert' : 'status'}
         >
-          <span title=${visibleToast.message}>${visibleToast.message}</span>
+          <span class=${transferSummary ? 'transfer-detail' : ''} title=${visibleToast.message}>${visibleToast.message}</span>
           ${visibleToast.actionLabel && visibleToast.onAction
             ? html`
                 <button
@@ -3183,8 +3191,10 @@ function App() {
                   <a
                     class="btn small primary"
                     href=${visibleToast.actionHref}
+                    title=${transferSummary ? visibleToast.message : undefined}
                     onClick=${clearToast}
                   >
+                    ${transferSummary && html`<b aria-hidden="true">${transferSummary}</b>`}
                     ${visibleToast.actionLabel}
                   </a>
                 `

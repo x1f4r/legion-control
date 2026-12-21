@@ -14,6 +14,15 @@ import { MachineDetail, WIDE_TAB_LABELS } from './machine.js';
 import { OverviewLabelRow } from './machine-overview.js';
 import { SplitView } from './split-view.js';
 
+// Keep the distinguishing suffix visible when a host name needs an ellipsis.
+function MachineName({ name }) {
+  const chars = Array.from(name);
+  if (chars.length <= 10) return name;
+  return html`
+    <bdi class="host-name" title=${name}><span>${chars.slice(0, -5).join('')}</span>${chars.slice(-5).join('')}</bdi>
+  `;
+}
+
 function OnlineMachineCard({ machine, selected, showMetrics }) {
   const metrics = machineMetrics(machine.sys);
   const attention = machineAttentionLabel(machine.sys);
@@ -28,7 +37,7 @@ function OnlineMachineCard({ machine, selected, showMetrics }) {
     <a class=${cls} href=${href} aria-current=${selected ? 'true' : undefined}>
       <header>
         <span class=${dotClass} aria-hidden="true"></span>
-        <strong title=${machine.name}>${machine.name}</strong>
+        <strong><${MachineName} name=${machine.name} /></strong>
         <span>${formatMachineStatusPhrase(machine)}</span>
       </header>
       ${attention ? html`<div class="attention-word">${attention}</div>` : null}
@@ -95,7 +104,7 @@ function OfflineMachineRow({ machine, selected, canWake, wakePending, onEnsureAw
     <div class=${cls}>
       <a class="machine-link" href=${href} aria-current=${selected ? 'true' : undefined} onClick=${handleOpen}>
         <span class=${isAsking ? 'dot asking' : 'dot off'} aria-hidden="true"></span>
-        <strong>${machine.name}</strong>
+        <strong><${MachineName} name=${machine.name} /></strong>
         <span>${formatMachineStatusPhrase(machine, Date.now(), { wakePending })}</span>
       </a>
       ${showWake
@@ -385,7 +394,7 @@ export function MachinesView({
         rightTitle=${selectedMachine
           ? html`
               <span class=${dotClass} aria-hidden="true"></span>
-              <span class="pane-title-text">${selectedMachine.name}</span>
+              <span class="pane-title-text"><${MachineName} name=${selectedMachine.name} /></span>
             `
           : null}
         rightTools=${selectedMachine

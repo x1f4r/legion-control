@@ -306,6 +306,7 @@ export function SendToSheet({
       if (onStarted) {
         onStarted({
           kind: 'download',
+          summary: 'Downloading',
           transferIdsPromise,
           message:
             startedNames.length === 1
@@ -483,6 +484,7 @@ export function SendToSheet({
       onStarted({
         kind: 'transfer',
         transferJobsPromise,
+        summary: `${verb} to ${destMachine}`,
         message: `${verb} ${what} to ${destMachine}. Watch progress in Activity.`,
       });
     }

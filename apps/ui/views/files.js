@@ -4402,6 +4402,19 @@ export function FilesView({
   const viewerTrackRef = useRef({ machine: null, openedPath: null, currentPath: null });
   const prevFolderRef = useRef({ machine: null, path: null });
 
+  // Switching between the phone and split layouts remounts the folder.
+  useLayoutEffect(() => {
+    if (!activeFolderMachine) return;
+    function rememberFocus() {
+      const path = document.activeElement?.dataset.entryPath;
+      if (path && (window.innerWidth >= 820) !== wide) {
+        setReturnTarget({ machine: activeFolderMachine, path, focus: true, token: ++returnTokenRef.current });
+      }
+    }
+    window.addEventListener('resize', rememberFocus);
+    return () => window.removeEventListener('resize', rememberFocus);
+  }, [wide, activeFolderMachine]);
+
   // Track viewer open/sibling-swipe/close so closing the viewer scrolls back to the file we ended
   // on (even when swiping far down a virtualized folder list).
   useEffect(() => {
@@ -4894,7 +4907,7 @@ export function FilesView({
           list.length === 1
             ? `Downloading ${list[0].name || baseFileName(list[0].path)}. Watch progress in Activity.`
             : `Downloading ${list.length} items. Watch progress in Activity.`,
-          { actionLabel: 'Activity', actionHref: '#/activity', transferIds },
+          { actionLabel: 'Activity', actionHref: '#/activity', summary: 'Downloading', transferIds },
         );
       }
     },
@@ -4919,6 +4932,7 @@ export function FilesView({
             onToast(`Uploading to ${machine}. Watch progress in Activity.`, {
               actionLabel: 'Activity',
               actionHref: '#/activity',
+              summary: `Upload → ${machine}`,
               transferIds,
             });
           }
@@ -5662,6 +5676,7 @@ export function FilesView({
                       : {
                           actionLabel: 'Activity',
                           actionHref: '#/activity',
+                          summary: info.summary,
                           transferIds: info.transferIds,
                           transferIdsPromise: info.transferIdsPromise,
                           transferJobsPromise: info.transferJobsPromise,
