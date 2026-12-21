@@ -698,20 +698,21 @@ export function VideoPlayer({
     onPipActiveChangeRef.current?.(pipActive);
   }, [pipActive]);
 
-  const settingsTrigger = useRef(null);
+  const settingsReturnFocus = useRef(null);
   function openSettings(e, page) {
-    settingsTrigger.current = e.currentTarget;
+    // A pointer user expects Space to resume playback. Keyboard users return to their button.
+    settingsReturnFocus.current = e.detail === 0 ? e.currentTarget : viewerRef.current;
     setPanel(page);
   }
 
-  // Make hidden controls inert and return keyboard focus to the button that opened the sheet.
+  // Keep hidden controls inert and restore focus after the sheet closes.
   useLayoutEffect(() => {
     const el = overlayRef.current;
     if (!el) return;
     el.inert = !ctrl.visible || pipActive || Boolean(panel);
-    if (!panel && settingsTrigger.current) {
-      if (!el.inert) settingsTrigger.current.focus({ preventScroll: true });
-      settingsTrigger.current = null;
+    if (!panel && settingsReturnFocus.current) {
+      if (!el.inert) settingsReturnFocus.current.focus({ preventScroll: true });
+      settingsReturnFocus.current = null;
     }
     if ((!ctrl.visible || pipActive) && document.activeElement && el.contains(document.activeElement)) {
       try {

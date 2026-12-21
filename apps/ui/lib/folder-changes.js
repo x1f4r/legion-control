@@ -206,7 +206,7 @@ export function createFolderChangesStore({
     }
   }
 
-  function recordAndNotify(machine, rawPath, { throttle = false, reason = 'write', isParent = false, childPath = null } = {}) {
+  function recordAndNotify(machine, rawPath, { throttle = false, reason = 'write', isParent = false, childPath = null, removedPaths } = {}) {
     const m = String(machine || '');
     const norm = normalizeFolderPath(rawPath);
     if (!m || !norm) return;
@@ -224,6 +224,7 @@ export function createFolderChangesStore({
       reason,
       isParent: Boolean(isParent),
       childPath: childPath || null,
+      removedPaths,
       at: ts,
     };
 
@@ -279,7 +280,8 @@ export function createFolderChangesStore({
     const norm = normalizeFolderPath(folderPath);
     if (!m || !norm) return;
     const { throttle = false, reason = 'write', includeParent = true } = options;
-    recordAndNotify(m, norm, { throttle, reason, isParent: false });
+    if (options.removedPaths?.size) deleteCached(m, norm);
+    recordAndNotify(m, norm, { throttle, reason, removedPaths: options.removedPaths });
 
     if (includeParent) {
       const canon = canonicalize(m, norm);

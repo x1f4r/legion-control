@@ -55,7 +55,7 @@ export function VideoSettings({
     };
   }, []);
 
-  // Keep the focus inside the sheet as the list changes. The player restores the trigger on close.
+  // Keep the focus inside the sheet as the list changes. The player restores focus on close.
   useLayoutEffect(() => {
     const sheet = content.current.closest('.sheet');
     sheet.scrollTop = 0;

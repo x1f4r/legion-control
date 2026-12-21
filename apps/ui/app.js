@@ -358,6 +358,11 @@ function App() {
   const filesHistoryDepthRef = useRef(0);
   const viewerHistoryPushedRef = useRef(false);
   const pendingReplaceAfterPopRef = useRef(null);
+  const closingOverlay = useRef(false);
+  function popOverlay() {
+    closingOverlay.current = true;
+    window.history.back();
+  }
   const filesSheetHistoryRef = useRef(false);
   const filesSelectHistoryRef = useRef(false);
   const lastHashRef = useRef(window.location.hash);
@@ -928,6 +933,7 @@ function App() {
       });
     }
     function onPopState() {
+      closingOverlay.current = false;
       if (pendingReplaceAfterPopRef.current) {
         const nextHref = pendingReplaceAfterPopRef.current;
         pendingReplaceAfterPopRef.current = null;
@@ -1865,7 +1871,7 @@ function App() {
     setConfirmRequest(null);
     if (sheetHistoryRef.current) {
       sheetHistoryRef.current = false;
-      window.history.back();
+      popOverlay();
     }
   }, []);
 
@@ -2124,7 +2130,7 @@ function App() {
         setFilesSheet(null);
         if (filesSheetHistoryRef.current) {
           filesSheetHistoryRef.current = false;
-          window.history.back();
+          popOverlay();
         }
       },
       startSelect(initialPath) {
@@ -2150,7 +2156,7 @@ function App() {
         setFilesSelectedPaths(new Set());
         if (filesSelectHistoryRef.current) {
           filesSelectHistoryRef.current = false;
-          window.history.back();
+          popOverlay();
         }
       },
       finishBulkAction() {
@@ -2577,6 +2583,11 @@ function App() {
   const canJump = linkState?.ready && !booting && !pullDisabled && !musicOverlayOpen;
   const openJump = useCallback(() => {
     if (!canJump || document.querySelector('.scrim, dialog[open], [aria-modal="true"]')) return;
+    // Escape removes the sheet before Back completes. Pushing now would immediately close Jump.
+    if (closingOverlay.current) {
+      window.addEventListener('popstate', openJump, { once: true });
+      return;
+    }
     try {
       history.pushState({ legionJump: true }, '');
     } catch {
@@ -2586,10 +2597,10 @@ function App() {
   }, [canJump]);
   function closeJump() {
     setJumpOpen(false);
-    if (history.state?.legionJump) history.back();
+    if (history.state?.legionJump) popOverlay();
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     function shortcut(e) {
       if (!canJump || e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.shiftKey ||
           !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'k') return;

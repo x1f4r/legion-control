@@ -312,6 +312,6 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         </button>
       </div>` : null}
     </div>
-    ${error ? html`<div class="reader-error" role="alert">${error}</div>` : null}
+    ${error ? html`<div class="reader-error" role="alert" tabindex="0">${error}</div>` : null}
   `;
 }

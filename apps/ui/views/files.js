@@ -2097,6 +2097,7 @@ export function FolderBrowser({
   const [loadingMore, setLoadingMore] = useState(false);
   const [renderLimit, setRenderLimit] = useState(RENDER_STEP);
   const [quietRefreshSeq, setQuietRefreshSeq] = useState(0);
+  const [refreshFailures, setRefreshFailures] = useState(0);
   const [error, setError] = useState(null);
   const [nearestParent, setNearestParent] = useState(null);
   const [justAddedPaths, setJustAddedPaths] = useState(() => new Set());
@@ -2219,6 +2220,7 @@ export function FolderBrowser({
       setLoadingMore(false);
       setLoading(true);
       setError(null);
+      setRefreshFailures(0);
       setRenderLimit(RENDER_STEP);
       setOldTruncated(false);
       offsetRef.current = 0;
@@ -2389,6 +2391,7 @@ export function FolderBrowser({
       loadedAtRef.current = nowMs;
 
       releaseQuietCount();
+      setRefreshFailures(0);
       setResolvedPath(actualPath);
       setRawEntries(list);
       setTotalCount(nextTotalCount);
@@ -2423,10 +2426,16 @@ export function FolderBrowser({
       }
     } catch (err) {
       if (activeSignal.aborted) return;
+      // A missed refresh does not invalidate this folder. Never retain a denied or missing listing.
+      if (quiet && lastLoadRef.current && ['timeout', 'busy', 'unreachable'].includes(err?.code)) {
+        setRefreshFailures(n => n + 1);
+        return;
+      }
+      lastLoadRef.current = null;
+      setRefreshFailures(0);
       p.folderChanges?.deleteCached(p.machine, reqPath);
       setError(err);
       if (!quiet) {
-        lastLoadRef.current = null;
         setResolvedPath(reqPath);
         setLoading(false);
       }
@@ -2552,7 +2561,20 @@ export function FolderBrowser({
   useEffect(() => {
     if (!folderChanges || !machine || !reachable) return undefined;
     const reqPath = path || '~';
-    const onChanged = () => {
+    const onChanged = ({ removedPaths }) => {
+      // A slow listing must not leave a confirmed deletion under the keyboard or pointer.
+      if (removedPaths?.size) {
+        const previous = rawEntriesRef.current;
+        const remaining = previous.filter(entry => !removedPaths.has(entry.path));
+        const count = previous.length - remaining.length;
+        if (count) {
+          abortRef.current?.abort();
+          rawEntriesRef.current = remaining;
+          setRawEntries(remaining);
+          setTotalCount(total => total == null ? null : Math.max(0, total - count));
+          offsetRef.current = Math.max(0, offsetRef.current - count);
+        }
+      }
       if (!isForegroundVisible(link)) return;
       coalescedRef.current?.trigger({ highlightNew: true });
     };
@@ -2564,6 +2586,15 @@ export function FolderBrowser({
       for (const u of unsubs) u();
     };
   }, [folderChanges, machine, path, resolvedPath, reachable, link]);
+
+  // Retry briefly without polling an idle or disconnected machine indefinitely.
+  useEffect(() => {
+    if (!reachable || !refreshFailures || refreshFailures > 2) return;
+    const timer = setTimeout(() => {
+      if (isForegroundVisible(link)) coalescedRef.current?.trigger({ highlightNew: false });
+    }, refreshFailures === 1 ? 1000 : 4000);
+    return () => clearTimeout(timer);
+  }, [reachable, refreshFailures, link]);
 
   // Refetch quietly for external changes when returning to foreground/focus if older than 10s.
   useEffect(() => {
@@ -2639,6 +2670,7 @@ export function FolderBrowser({
       if (caps?.hasListCategories && kindFilter) {
         reqArgs.categories = [kindFilter];
       }
+      const request = abortRef.current;
       const nextPromise = capsStore
         ? capsStore
             .call('fs.list', reqArgs, {
@@ -2650,6 +2682,11 @@ export function FolderBrowser({
         : link.call('fs.list', reqArgs, { on: machine, signal: abortRef.current?.signal });
       nextPromise
         .then((res) => {
+          if (request !== abortRef.current || request?.signal.aborted) {
+            loadingMoreRef.current = false;
+            setLoadingMore(false);
+            return;
+          }
           const more = Array.isArray(res?.entries) ? res.entries : [];
           let mergedList = null;
           setRawEntries((prev) => {
@@ -3375,6 +3412,14 @@ export function FolderBrowser({
             </div>
           `
         : null}
+      ${refreshFailures > 1 && html`
+        <div class="folder-retry" role="status">
+          <span>Showing the last folder listing</span>
+          <button type="button" class="btn small" onClick=${() => coalescedRef.current?.trigger({ highlightNew: false })}>
+            Retry
+          </button>
+        </div>
+      `}
     </div>
   `;
 }
@@ -5049,9 +5094,16 @@ export function FilesView({
       const location = parent && items.every(item => parentFilePath(item.path) === parent)
         ? `${formatPathForDisplay(parent)} on ${machine}`
         : machine;
+      // Confirm can be retried after a partial failure. Never delete a completed path twice.
+      const removedPaths = new Set();
+      const remainingLabel = () => {
+        const left = items.length - removedPaths.size;
+        if (!removedPaths.size || !left) return label;
+        return left === 1 ? baseFileName(items.at(-1).path) : `${left} remaining items`;
+      };
       onRequestConfirm({
-        title: `Delete ${label}?`,
-        summary: `Remove ${label} from ${location}. This cannot be undone.`,
+        get title() { return `Delete ${remainingLabel()}?`; },
+        get summary() { return `Remove ${remainingLabel()} from ${location}. This cannot be undone.`; },
         tool: 'fs.remove',
         targetName: machine,
         args: single ? { path: single.path, recursive: single.kind === 'dir' } : {},
@@ -5071,9 +5123,10 @@ export function FilesView({
           return link.call('fs.remove', { path: single.path, recursive: single.kind === 'dir', dry_run: true }, { on: machine });
         },
         async onConfirm() {
-          const touchedParents = new Set();
+          const storage = safeStorage();
           for (let idx = 0; idx < items.length; idx += 1) {
             const item = items[idx];
+            if (removedPaths.has(item.path)) continue;
             if (capsStore) {
               await capsStore.call(
                 'fs.remove',
@@ -5084,14 +5137,10 @@ export function FilesView({
               await link.call('fs.remove', { path: item.path, recursive: item.kind === 'dir' }, { on: machine });
             }
             const parent = parentFilePath(item.path) || '~';
-            touchedParents.add(parent);
-            if (folderChanges && idx < items.length - 1) {
-              folderChanges.changed(machine, parent, { throttle: true, reason: 'delete' });
-            }
-          }
-          filesActions.endSelect();
-          const storage = safeStorage();
-          for (const item of items) {
+            removedPaths.add(item.path);
+            folderChanges?.changed(machine, parent, {
+              throttle: idx < items.length - 1, reason: 'delete', removedPaths,
+            });
             applyPathRemoved(machine, item.path, item.kind || 'file', {
               storage,
               localNode,
@@ -5101,14 +5150,9 @@ export function FilesView({
               closeViewer: filesActions.closeViewer,
             });
           }
+          filesActions.endSelect();
           setRecentFiles(readRecentFiles(storage));
-          if (folderChanges) {
-            for (const parent of touchedParents) {
-              folderChanges.changed(machine, parent, { throttle: false, reason: 'delete' });
-            }
-          } else {
-            setReloadToken((n) => n + 1);
-          }
+          if (!folderChanges) setReloadToken((n) => n + 1);
           loadFavourites({ forcePeers: true });
           if (nextFocus) {
             focusedFile.current = nextFocus;
