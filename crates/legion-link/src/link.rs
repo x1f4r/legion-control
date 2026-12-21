@@ -439,6 +439,23 @@ impl LinkConfig {
         Ok(entry.clone())
     }
 
+    /// Desktop discovery can learn SSH endpoints through the local CLI before the app
+    /// itself has ever paired. Keep those pins for later, but continue addressing each
+    /// machine through the local CLI until the app has a key for direct connections.
+    fn direct_node(&self, name: &str) -> Option<&NodeLink> {
+        let entry = self.node(name)?;
+        if self.device_key.is_none()
+            && entry.origin == NodeOrigin::Learned
+            && !entry.sealed
+            && let Some(source) = entry.learned_from.as_deref().and_then(|n| self.node(n))
+            && source.local_program.is_some()
+            && source.target.is_none()
+        {
+            return None;
+        }
+        Some(entry)
+    }
+
     /// Looks up a configured node by name.
     pub fn node(&self, name: &str) -> Option<&NodeLink> {
         self.nodes.iter().find(|n| n.node == name)
@@ -1667,6 +1684,10 @@ impl Link {
                 out.push(n.node.clone());
             }
         }
+        // A learned endpoint without a usable transport cannot serve as a relay either.
+        if cfg.device_key.is_none() {
+            out.retain(|name| cfg.direct_node(name).is_some());
+        }
         out
     }
 
@@ -2190,7 +2211,7 @@ impl Link {
                 .config
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (cfg.node(machine).cloned(), cfg.device_key.is_some())
+            (cfg.direct_node(machine).cloned(), cfg.device_key.is_some())
         };
 
         if let Some(ref e) = entry
@@ -3157,7 +3178,7 @@ impl Link {
                 .config
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (cfg.node(machine).cloned(), cfg.device_key.is_some())
+            (cfg.direct_node(machine).cloned(), cfg.device_key.is_some())
         };
 
         // A local-only desktop pipe (e.g. `local`) cannot be relayed through remote SSH peers.
@@ -3794,7 +3815,7 @@ impl Link {
                 .config
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (cfg.node(machine).cloned(), cfg.device_key.is_some())
+            (cfg.direct_node(machine).cloned(), cfg.device_key.is_some())
         };
 
         let allow_direct = !matches!(route_policy, ContentRoutePolicy::RelayOnly(_));
@@ -4610,7 +4631,7 @@ impl Link {
                 .config
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (cfg.node(machine).cloned(), cfg.device_key.is_some())
+            (cfg.direct_node(machine).cloned(), cfg.device_key.is_some())
         };
 
         // A local-only desktop pipe (e.g. `local`) cannot be relayed through remote SSH peers.
@@ -8021,6 +8042,49 @@ mod tests {
         });
 
         (client_r, client_w)
+    }
+
+    #[tokio::test]
+    async fn desktop_learning_and_reload_keep_local_fleet_routes_without_an_app_key() {
+        let opener: SessionOpener = Arc::new(|entry, _, cancel| {
+            Box::pin(async move {
+                assert_eq!(
+                    entry.node, "local",
+                    "no SSH credentials for a direct session"
+                );
+                let (r, w) = spawn_mock_node(entry.node.clone(), false, None);
+                Session::open_io(r, w, &entry.node, None, Duration::from_secs(5), cancel).await
+            })
+        });
+        let config = test_config("local");
+        let link = Link::with_opener(config, LinkOptions::default(), opener.clone());
+        let target = NodeLink::learned("pi", endpoint_target(1), None, "local");
+        let expected = Route::Relay {
+            via: "local".into(),
+        };
+        for phase in ["initial", "discovered", "reopened"] {
+            if phase == "discovered" {
+                link.upsert_node(target.clone());
+            }
+            let active = if phase == "reopened" {
+                let saved = serde_json::to_string(&link.config()).unwrap();
+                Link::with_opener(
+                    serde_json::from_str(&saved).unwrap(),
+                    LinkOptions::default(),
+                    opener.clone(),
+                )
+            } else {
+                link.clone()
+            };
+            assert_eq!(active.tools_machine("pi").await.unwrap().route, expected);
+            let reply = active
+                .call_machine("pi", "sys.info", json!({}), |_| {})
+                .await
+                .unwrap();
+            assert_eq!(reply.route, expected);
+            assert_eq!(reply.value["on"], "pi");
+        }
+        assert_eq!(link.config().node("pi"), Some(&target));
     }
 
     #[tokio::test]
