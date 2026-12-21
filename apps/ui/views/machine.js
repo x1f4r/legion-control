@@ -1097,7 +1097,7 @@ function PowerTab({
           : null}
 
       <p class="label">Power</p>
-      <div class="list">
+      <div class="list power-actions">
         ${actions.map((item) => {
           const allowed = allowedSet ? allowedSet.has(item.tool) : true;
           return html`

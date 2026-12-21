@@ -337,6 +337,15 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
   `;
 }
 
+// Keep the distinguishing suffix visible when a host name needs an ellipsis.
+export function MachineName({ name }) {
+  const chars = Array.from(name);
+  if (chars.length <= 10) return name;
+  return html`
+    <bdi class="host-name" title=${name}><span>${chars.slice(0, -5).join('')}</span>${chars.slice(-5).join('')}</bdi>
+  `;
+}
+
 let sheetSequence = 0;
 
 export function Sheet({ title, onClose, children, className = '' }) {
@@ -364,7 +373,12 @@ export function Sheet({ title, onClose, children, className = '' }) {
           .filter((el) => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length);
         const first = controls[0] || sheet;
         const last = controls.at(-1) || sheet;
-        if (!sheet.contains(e.target) || e.target === sheet || e.target === (e.shiftKey ? first : last)) {
+        if (e.target !== sheet && sheet.contains(e.target) && !controls.includes(e.target)) {
+          // A dry-run result is focused for reading, outside the tab order. Start
+          // at the first control in either direction, never at the destructive action.
+          e.preventDefault();
+          first.focus();
+        } else if (e.target === sheet || !sheet.contains(e.target) || e.target === (e.shiftKey ? first : last)) {
           e.preventDefault();
           (e.shiftKey ? last : first).focus();
         }

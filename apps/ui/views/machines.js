@@ -1,7 +1,7 @@
 // Machines screen: labelled metrics for on machines, calm Off section, and wide split detail.
 
 import { html, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Meter, Notice } from './common.js';
+import { MachineName, Meter, Notice } from './common.js';
 import {
   formatMachineDetailSubtitle,
   formatMachineStatusPhrase,
@@ -13,15 +13,6 @@ import { formatPairSyncNotice } from '../lib/settings.js';
 import { MachineDetail, WIDE_TAB_LABELS } from './machine.js';
 import { OverviewLabelRow } from './machine-overview.js';
 import { SplitView } from './split-view.js';
-
-// Keep the distinguishing suffix visible when a host name needs an ellipsis.
-function MachineName({ name }) {
-  const chars = Array.from(name);
-  if (chars.length <= 10) return name;
-  return html`
-    <bdi class="host-name" title=${name}><span>${chars.slice(0, -5).join('')}</span>${chars.slice(-5).join('')}</bdi>
-  `;
-}
 
 function OnlineMachineCard({ machine, selected, showMetrics }) {
   const metrics = machineMetrics(machine.sys);

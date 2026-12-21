@@ -56,7 +56,7 @@ import {
 import { routeHref } from '../lib/route.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { thumbCacheKey } from '../lib/thumb-cache.js';
-import { Notice, OlderMachineNote, ProgressBar, SwipeRow } from './common.js';
+import { MachineName, Notice, OlderMachineNote, ProgressBar, SwipeRow } from './common.js';
 import {
   FolderMoreSheet,
   GoToFolderSheet,
@@ -714,7 +714,7 @@ function VirtualFileList({
           anchor.scrollIntoView({ block: 'center', behavior: 'auto' });
         }
         if (
-          !document.querySelector('.viewer, .scrim') &&
+          !document.querySelector('.viewer, .scrim, dialog[open]') &&
           typeof anchor.focus === 'function' &&
           (!document.activeElement || document.activeElement === document.body)
         ) {
@@ -773,7 +773,7 @@ function VirtualFileList({
         const focusEl = rowWrap.querySelector('a.row');
         if (
           focusEl &&
-          !document.querySelector('.viewer, .scrim') &&
+          !document.querySelector('.viewer, .scrim, dialog[open]') &&
           (!document.activeElement ||
             document.activeElement === document.body ||
             el.contains(document.activeElement))
@@ -1949,7 +1949,7 @@ export function FilesHome({
               >
                 <span class="dot off" aria-hidden="true"></span>
                 <span class="body">
-                  <span class="title">${m.name}</span>
+                  <span class="title"><${MachineName} name=${m.name} /></span>
                   <span class="sub">${offlineMachineSub(m)}</span>
                 </span>
                 <span class="chev" aria-hidden="true">›</span>
@@ -1968,7 +1968,7 @@ export function FilesHome({
             >
               <span class="dot" aria-hidden="true"></span>
               <span class="body">
-                <span class="title">${m.name}</span>
+                <span class="title"><${MachineName} name=${m.name} /></span>
                 <span class="sub">${freeSpaceSub(m)}</span>
               </span>
               <span class="chev" aria-hidden="true">›</span>
@@ -2492,18 +2492,21 @@ export function FolderBrowser({
       const cached = folderChanges ? folderChanges.getCached(machine, reqPath) : null;
       if (cached && cached.queryKey === queryKey) {
         setResolvedPath(cached.resolvedPath || reqPath);
-        setRawEntries(cached.rawEntries || []);
+        // A stale cache can trigger a refresh before the next render. Preserve
+        // all loaded pages so it cannot discard the row we are restoring.
+        rawEntriesRef.current = cached.rawEntries || [];
+        setRawEntries(rawEntriesRef.current);
         setTotalCount(cached.totalCount);
         setTotalExact(cached.totalExact);
         setServerSorted(cached.serverSorted);
         setServerFilteredKind(cached.serverFilteredKind);
         setHasMorePages(cached.hasMorePages);
         setOldTruncated(cached.oldTruncated);
-        const cachedCount = (cached.rawEntries || []).length;
+        const cachedCount = rawEntriesRef.current.length;
         setRenderLimit(cachedCount > PAGE_SIZE ? cachedCount : RENDER_STEP);
         setError(null);
         setLoading(false);
-        offsetRef.current = (cached.rawEntries || []).length;
+        offsetRef.current = cachedCount;
         loadedAtRef.current = cached.loadedAt;
         lastLoadRef.current = {
           machine,
@@ -2744,7 +2747,7 @@ export function FolderBrowser({
     if (activeReturnTarget.focus && idx >= 0 && idx < renderLimit) {
       window.requestAnimationFrame(() => {
         const root = browserRootRef.current;
-        if (!root || document.querySelector('.scrim, .viewer')) return;
+        if (!root || document.querySelector('.viewer, .scrim, dialog[open]')) return;
         if (document.activeElement !== document.body && !root.contains(document.activeElement)) return;
         const target = activeReturnTarget.path;
         const row = root.querySelector(`a[data-entry-path="${CSS.escape(target)}"]`);
@@ -4285,6 +4288,7 @@ function SyncFolderView({
 
 export function FilesView({
   folderNote = null,
+  dialogOpen = false,
   route,
   wide,
   snapshot,
@@ -4402,18 +4406,25 @@ export function FilesView({
   const viewerTrackRef = useRef({ machine: null, openedPath: null, currentPath: null });
   const prevFolderRef = useRef({ machine: null, path: null });
 
-  // Switching between the phone and split layouts remounts the folder.
+  // Keep the file path, not a row element that can disappear during a layout
+  // switch. A dialog temporarily owns focus, including while its opener remounts.
+  const focusedFile = useRef(null);
   useLayoutEffect(() => {
+    focusedFile.current = null;
     if (!activeFolderMachine) return;
-    function rememberFocus() {
-      const path = document.activeElement?.dataset.entryPath;
-      if (path && (window.innerWidth >= 820) !== wide) {
-        setReturnTarget({ machine: activeFolderMachine, path, focus: true, token: ++returnTokenRef.current });
-      }
+    function rememberFocus(e) {
+      if (!e.target.closest('[role="dialog"],dialog,.scrim')) focusedFile.current = e.target.dataset.entryPath;
     }
-    window.addEventListener('resize', rememberFocus);
-    return () => window.removeEventListener('resize', rememberFocus);
-  }, [wide, activeFolderMachine]);
+    document.addEventListener('focusin', rememberFocus);
+    return () => document.removeEventListener('focusin', rememberFocus);
+  }, [activeFolderMachine, activeFolderPath]);
+
+  useLayoutEffect(() => {
+    const path = focusedFile.current;
+    if (!dialogOpen && path && document.activeElement === document.body) {
+      setReturnTarget({ machine: activeFolderMachine, path, focus: true, token: ++returnTokenRef.current });
+    }
+  }, [wide, dialogOpen]);
 
   // Track viewer open/sibling-swipe/close so closing the viewer scrolls back to the file we ended
   // on (even when swiping far down a virtualized folder list).
@@ -4981,7 +4992,7 @@ export function FilesView({
   );
 
   const requestDelete = useCallback(
-    (machine, items) => {
+    (machine, items, nextFocus) => {
       const targetCaps = machineCapsFor(machine);
       if (!targetCaps.hasRemove || !onRequestConfirm || !items?.length) return;
       const single = items.length === 1 ? items[0] : null;
@@ -5049,6 +5060,10 @@ export function FilesView({
             setReloadToken((n) => n + 1);
           }
           loadFavourites({ forcePeers: true });
+          if (nextFocus) {
+            focusedFile.current = nextFocus;
+            setReturnTarget({ machine, path: nextFocus, focus: true, token: ++returnTokenRef.current });
+          }
           if (onToast) onToast(`Deleted ${label}.`);
         },
       });

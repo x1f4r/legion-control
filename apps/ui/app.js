@@ -77,7 +77,7 @@ import { createWakeController, setDefaultWakeController } from './lib/wake.js';
 import { createLink } from './link/index.js';
 import { ActionsView } from './views/actions.js';
 import { ActivityView } from './views/activity.js';
-import { Notice, Sheet, WakeSheet } from './views/common.js';
+import { MachineName, Notice, Sheet, WakeSheet } from './views/common.js';
 import { FilesDock, FilesView } from './views/files.js';
 import { FilesViewer } from './views/files-viewer.js';
 import { CommandComposer } from './views/machine.js';
@@ -3194,7 +3194,7 @@ function App() {
                     title=${transferSummary ? visibleToast.message : undefined}
                     onClick=${clearToast}
                   >
-                    ${transferSummary && html`<b aria-hidden="true">${transferSummary}</b>`}
+                    ${transferSummary && html`<b aria-hidden="true"><${MachineName} name=${transferSummary} /></b>`}
                     ${visibleToast.actionLabel}
                   </a>
                 `
@@ -3326,6 +3326,7 @@ function App() {
                       ? html`
                           <${FilesView}
                             folderNote=${inFolderTitle ? banner : null}
+                            dialogOpen=${Boolean(jumpOpen || confirmRequest || filesSheet)}
                             route=${route}
                             wide=${wide}
                             snapshot=${snapshot}

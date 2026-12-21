@@ -785,6 +785,7 @@ textarea {
   }
 
   .split-label .where a {
+    min-height: 24px;
     padding: 0;
     line-height: 20px;
   }
@@ -1014,7 +1015,8 @@ a.machine:active {
 }
 
 .machine header > span:last-child {
-  min-width: 0;
+  flex: none;
+  max-width: calc(100% - 13ch);
   margin-left: auto;
   color: var(--dim);
   font-size: var(--text-sub);
@@ -1056,6 +1058,7 @@ a.machine:active {
   }
   .machine header > span:last-child {
     grid-column: 2;
+    max-width: none;
     margin-left: 0;
   }
 }
@@ -1082,6 +1085,7 @@ a.machine:active {
 
 .machine.off .machine-link,
 .machine.asking .machine-link {
+  min-height: 24px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1973,7 +1977,7 @@ button.row:active {
 .btn.danger {
   border-color: var(--bad);
   background: var(--bad);
-  color: #fff;
+  color: var(--bg);
 }
 
 .btn.danger:active:not([disabled]) {
@@ -4664,8 +4668,8 @@ button.row:active {
 }
 
 .viewer-text-bar .btn {
-  color: #fff;
-  border-color: #444;
+  color: var(--text);
+  border-color: var(--line-strong);
 }
 
 .viewer-text-bar .btn[aria-pressed="true"] {
@@ -4703,8 +4707,8 @@ button.row:active {
 }
 
 .viewer-text-foot .btn {
-  color: #fff;
-  border-color: #444;
+  color: var(--text);
+  border-color: var(--line-strong);
 }
 
 .viewer-stage .said {
@@ -4875,13 +4879,15 @@ button.row:active {
 
 .viewer-open-banner-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
 
 .viewer-open-banner-copy {
-  flex: 1;
+  flex: 1 1 16rem;
+  overflow-wrap: anywhere;
   min-width: 0;
   font-size: var(--text-sub);
   color: #e2e5ea;
@@ -4896,6 +4902,7 @@ button.row:active {
 
 .viewer-open-banner-actions {
   display: flex;
+  max-width: 100%;
   flex-wrap: wrap;
   gap: 8px;
   flex: none;
@@ -5047,7 +5054,11 @@ button.row:active {
   height: 1px;
   clip-path: inset(50%);
 }
-.file-note:has(.transfer-detail) { padding-left: 0; }
+.file-note:has(.transfer-detail) {
+  padding-left: 0;
+  max-width: min(460px, calc(100% - 182px));
+}
+.split-title .file-note:has(.transfer-detail) { max-width: min(460px, 65%); }
 .file-note .transfer-detail + a {
   flex: 0 1 auto;
   display: grid;
@@ -5057,13 +5068,18 @@ button.row:active {
   font: 500 12px/15px var(--sans);
   padding-block: 2px;
 }
-@container shell (max-width: 359px) {
+@container shell (max-width: 379px) {
+  .top .file-note:has(.transfer-detail) { max-width: calc(100% - 144px); }
   .top.sub { gap: 2px; padding-inline: 12px; }
+  .top.sub > .dot { margin-inline: 4px; }
   .top.sub h1 { font-size: 16px; }
+  .power-actions .row { flex-wrap: wrap; }
+  .power-actions .body { flex-basis: 100%; }
+  .power-actions .btn { white-space: normal; }
   .top .file-note { margin: 0; gap: 0; }
   .file-note .btn { padding-inline: 4px; min-width: 36px; }
 }
-.file-note b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-note b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .toast-banner.error {
   border-color: var(--bad);
@@ -5794,7 +5810,11 @@ button.row:active {
 }
 
 .reader-viewer :is(.viewer-top, .viewer-bar) { background: var(--bg); }
-.reader-viewer :is(.viewer-top .btn, .viewer-bar .bar4 button, .viewer-text, .btn:not([aria-pressed="true"])) {
+.reader-viewer .viewer-open-banner { background: var(--surface); }
+.reader-viewer .viewer-open-banner-copy { color: var(--text); }
+.reader-viewer .viewer-open-banner-copy small { color: var(--dim); }
+.reader-viewer .viewer-open-banner .btn:not(.primary),
+.reader-viewer :is(.viewer-top .btn, .viewer-bar .bar4 button, .viewer-text) {
   color: var(--text);
   border-color: var(--line-strong);
 }
@@ -5976,6 +5996,8 @@ a[data-entry-path] {
 }
 
 @container shell (max-width: 819px) {
+  /* Selection remounts swipe rows. Browser anchoring on a sibling fights keyboard focus. */
+  .main:has(.folder-path) { overflow-anchor: none; }
   a[data-entry-path] {
     scroll-margin-top: 56px;
   }

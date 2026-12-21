@@ -175,7 +175,10 @@ export function useFolderNavigation({
         const items = selecting ? ordered.filter((item) => selectedPaths.has(item.path)) : current ? [current] : [];
         if (items.length) {
           e.preventDefault();
-          if (!e.repeat) onDelete(machine, items);
+          if (e.repeat) return;
+          const keep = (entry) => selecting ? !selectedPaths.has(entry.path) : entry !== current;
+          const next = ordered.find((entry, i) => i > index && keep(entry)) || ordered.findLast(keep);
+          onDelete(machine, items, next?.path);
         }
         return;
       }
