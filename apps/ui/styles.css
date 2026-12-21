@@ -48,6 +48,7 @@
   --pad: 16px;
   --rail: 84px;
   --tap: 46px;
+  --folder-tap: 28px;
   --row-py: 11px;
   --row-px: 14px;
   --card-p: 14px;
@@ -771,6 +772,7 @@ textarea {
   }
 
   .split-label .where {
+    align-self: center;
     position: static;
     flex: 1 1 auto;
     min-width: 0;
@@ -5919,10 +5921,16 @@ button.row:active {
   }
 }
 
-/* Only the trail scrolls sideways. Keep Up and Select in reach on a deep path. */
 .list + .power-actions { margin-top: 12px; }
 
+/* Match both pane baselines to the height of the folder controls. */
+.split:has(.folder-path) .split-label::before {
+  line-height: var(--folder-tap);
+}
+
+/* Only the trail scrolls sideways. Keep Up and Select in reach on a deep path. */
 .where.folder-path {
+  min-height: var(--folder-tap);
   align-items: center;
   overflow: visible;
 }
@@ -5939,7 +5947,7 @@ button.row:active {
 
 .folder-path button {
   align-self: center;
-  min-height: 28px;
+  min-height: var(--folder-tap);
   flex: none;
   border: 0;
   background: none;
@@ -5981,6 +5989,7 @@ button.row:active {
 }
 
 @media (pointer: coarse) {
+  :root { --folder-tap: 40px; }
   .folder-path .range-hint {
     visibility: visible;
     align-self: center;
@@ -5998,8 +6007,7 @@ button.row:active {
   }
 
   .folder-path button {
-    min-height: 40px;
-    min-width: 40px;
+    min-width: var(--folder-tap);
   }
 }
 
