@@ -1,6 +1,6 @@
 # Maintainer: x1f4r <106302360+x1f4r@users.noreply.github.com>
 pkgname=legion-app
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Desktop controller for Legion nodes and fleets'
 arch=('x86_64' 'aarch64')

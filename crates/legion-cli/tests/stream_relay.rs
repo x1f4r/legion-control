@@ -149,6 +149,10 @@ fn main() -> ExitCode {
 }
 
 fn helper(args: &[String]) -> ExitCode {
+    // Exercise a cold target that takes longer to start than the test's idle interval.
+    if std::env::var_os("LEGION_TEST_DELAY_TUNNEL_GREETING").is_some() {
+        std::thread::sleep(Duration::from_millis(350));
+    }
     match args.first().map(String::as_str) {
         Some("node") => {
             // Args: node <legion_home> <user_home> <subcommand>
@@ -2315,7 +2319,8 @@ fn spawn_gate_stream_with_timeout(
     .env_remove("XDG_CONFIG_HOME")
     .env_remove("XDG_STATE_HOME");
     if let Some(ms) = relay_timeout_ms {
-        cmd.env("LEGION_TEST_RELAY_TIMEOUT_MS", ms.to_string());
+        cmd.env("LEGION_TEST_RELAY_TIMEOUT_MS", ms.to_string())
+            .env("LEGION_TEST_DELAY_TUNNEL_GREETING", "1");
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())

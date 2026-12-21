@@ -289,9 +289,13 @@ pub enum Rule {
 impl Rule {
     /// Whether this rule covers the tool.
     pub fn matches(&self, spec: &ToolSpec) -> bool {
+        self.matches_tool(&spec.name, spec.effect)
+    }
+
+    fn matches_tool(&self, name: &str, effect: Effect) -> bool {
         match self {
-            Rule::Effect(effect) => spec.effect == *effect,
-            Rule::Tools(pattern) => glob::matches(pattern, &spec.name),
+            Rule::Effect(of) => effect == *of,
+            Rule::Tools(pattern) => glob::matches(pattern, name),
         }
     }
 }
@@ -540,10 +544,7 @@ impl Policy {
         let grant = self.grant(principal, paths);
         let role = &grant.role;
         if let Some(effect) = effect {
-            let matches_rule = |rule: &Rule| match rule {
-                Rule::Effect(of) => *of == effect,
-                Rule::Tools(pattern) => glob::matches(pattern, tool),
-            };
+            let matches_rule = |rule: &Rule| rule.matches_tool(tool, effect);
             if let Some(rule) = grant.rules.deny.iter().find(|rule| matches_rule(rule)) {
                 return Err(ErrorBody::new(
                     ErrorCode::Denied,
@@ -776,8 +777,12 @@ impl Grant {
 
     /// Whether this grant's role lets it call the tool.
     pub fn allows(&self, spec: &ToolSpec) -> bool {
-        !self.rules.deny.iter().any(|rule| rule.matches(spec))
-            && self.rules.allow.iter().any(|rule| rule.matches(spec))
+        self.allows_tool(&spec.name, spec.effect)
+    }
+
+    pub(crate) fn allows_tool(&self, name: &str, effect: Effect) -> bool {
+        let matches = |rule: &Rule| rule.matches_tool(name, effect);
+        !self.rules.deny.iter().any(matches) && self.rules.allow.iter().any(matches)
     }
 
     /// Whether this grant's role may use tools of this effect at all, decided as authorising a call

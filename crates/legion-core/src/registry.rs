@@ -1,5 +1,6 @@
 //! The tools a node offers and the configuration files they read.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use serde::de::DeserializeOwned;
 
 use crate::config::{ConfigStore, Document, NodeFile};
 use crate::paths::Paths;
-use crate::policy::Policy;
+use crate::policy::{Grant, Policy};
 use crate::tool::{FnTool, Handler, Tool};
 
 /// One health check a [`ToolSource`] reports to `meta.doctor`.
@@ -218,6 +219,33 @@ impl Registry {
         self.tools.keys().map(String::as_str)
     }
 
+    /// Like filtering Node::tool_specs by grant, without generating the built-in schemas.
+    pub(crate) fn allowed_names(&self, paths: &Paths, grant: &Grant) -> Vec<String> {
+        let mut tools: Vec<_> = self
+            .tools
+            .iter()
+            .map(|(name, tool)| (Cow::Borrowed(name.as_str()), tool.effect()))
+            .collect();
+        for source in &self.sources {
+            tools.extend(
+                source
+                    .specs(paths, self)
+                    .into_iter()
+                    .map(|spec| (Cow::Owned(spec.name), spec.effect)),
+            );
+        }
+        if tools.len() > self.tools.len() {
+            // Resolve shadows before filtering. A denied built-in still hides an extension.
+            tools.sort_by(|a, b| a.0.cmp(&b.0));
+            tools.dedup_by(|a, b| a.0 == b.0);
+        }
+        tools
+            .into_iter()
+            .filter(|(name, effect)| grant.allows_tool(name, *effect))
+            .map(|(name, _)| name.into_owned())
+            .collect()
+    }
+
     /// The configuration documents this node reads.
     pub fn documents(&self) -> &[DocumentInfo] {
         &self.documents
@@ -328,6 +356,13 @@ mod tests {
         let mut registry = Registry::new();
         registry.add_fn("test.echo", Effect::Read, "Echo.", echo);
         registry.add_fn("test.ping", Effect::Read, "Ping.", ping);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let owner = Policy::default().grant("owner", &paths);
+        assert_eq!(
+            registry.allowed_names(&paths, &owner),
+            ["test.echo", "test.ping"]
+        );
         let echo = registry.get("test.echo").unwrap();
         assert_eq!(registry.get("test.ping").unwrap().spec().name, "test.ping");
         assert_eq!(GENERATED.load(Ordering::Relaxed), 0);
@@ -351,14 +386,18 @@ mod tests {
             fn specs(&self, _: &Paths, builtins: &Registry) -> Vec<ToolSpec> {
                 let mut spec = builtins.specs().remove(0);
                 spec.description = self.0.to_owned();
+                spec.effect = Effect::Read;
                 let mut other = spec.clone();
                 other.name = "ext.ping".to_owned();
+                if self.0 == "First." {
+                    other.effect = Effect::Admin;
+                }
                 vec![spec, other]
             }
         }
 
         let mut registry = Registry::new();
-        registry.add_fn("test.ping", Effect::Read, "Built-in.", ping);
+        registry.add_fn("test.ping", Effect::Admin, "Built-in.", ping);
         registry.add_source(Source("First."));
         registry.add_source(Source("Second."));
         let dir = tempfile::tempdir().unwrap();
@@ -370,6 +409,31 @@ mod tests {
         assert_eq!(specs[1].description, "Built-in.");
         assert!(matches!(specs[1], std::borrow::Cow::Borrowed(_)));
         assert_eq!(serde_json::to_value(specs).unwrap(), json!(node.specs()));
+
+        // A later source cannot make a denied tool visible by giving it a weaker effect.
+        let policy: Policy = toml::from_str(
+            r#"
+                [principals.reader]
+                role = "reader"
+                [roles.reader]
+                allow = ["*.ping"]
+                deny = ["effect:admin"]
+            "#,
+        )
+        .unwrap();
+        for principal in ["owner", "reader"] {
+            let grant = policy.grant(principal, node.paths());
+            let expected: Vec<_> = node
+                .specs()
+                .into_iter()
+                .filter(|spec| grant.allows(spec))
+                .map(|spec| spec.name)
+                .collect();
+            assert_eq!(
+                node.registry().allowed_names(node.paths(), &grant),
+                expected
+            );
+        }
     }
 
     #[test]

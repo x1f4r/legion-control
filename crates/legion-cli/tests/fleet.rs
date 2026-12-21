@@ -1494,11 +1494,12 @@ fn multiplexes_concurrent_calls_and_reuses_one_session() {
     );
 
     let mut rpc = laptop.session(&[]);
-    // Send 4 concurrent first calls (including one slow and three fast) before any reply arrives.
+    // Race the first calls to establish the session, then prove overlap even if the
+    // scheduler runs every fast call first. The sleep is cancelled, never timed.
     rpc.send_json(&rpc_request(
         json!("slow"),
         "call",
-        json!({"tool": "test.sleep", "args": {"seconds": 0.4}, "on": "pi"}),
+        json!({"tool": "test.sleep", "args": {"seconds": 30}, "on": "pi"}),
     ));
     rpc.send_json(&rpc_request(
         json!("fast1"),
@@ -1516,22 +1517,36 @@ fn multiplexes_concurrent_calls_and_reuses_one_session() {
         json!({"tool": "test.echo", "args": {"n": 3}, "on": "pi"}),
     ));
 
-    let mut order = Vec::new();
     let mut replies = HashMap::new();
+    let mut started = false;
     while replies.len() < 4 {
         let msg = rpc.next();
-        if msg.get("method").is_none() {
+        if !started
+            && msg["method"] == "event"
+            && msg["params"]["id"] == "slow"
+            && msg["params"]["kind"] == "progress"
+        {
+            started = true;
+            rpc.send_json(&rpc_request(
+                json!("overlap"),
+                "call",
+                json!({"tool": "test.echo", "args": {"n": 4}, "on": "pi"}),
+            ));
+        } else if msg.get("method").is_none() {
             let id = msg["id"].as_str().unwrap().to_owned();
-            order.push(id.clone());
+            assert_ne!(id, "slow", "sleep finished before concurrent calls: {msg}");
             replies.insert(id, msg);
         }
     }
     assert_eq!(replies["fast1"]["result"]["node"], json!("pi"));
     assert_eq!(replies["fast2"]["result"], json!({"n": 2}));
     assert_eq!(replies["fast3"]["result"], json!({"n": 3}));
-    assert_eq!(replies["slow"]["result"], json!({"slept": 0.4}));
-    // At least one fast call finished before the slow 400ms call.
-    assert_ne!(order.first().map(String::as_str), Some("slow"), "{order:?}");
+    assert_eq!(replies["overlap"]["result"], json!({"n": 4}));
+
+    rpc.send_json(&rpc_request(json!("stop"), "cancel", json!({"id": "slow"})));
+    let (slow, _) = rpc.reply_to(&json!("slow"));
+    // A natural completion would not prove the echo ran during the sleep.
+    assert_eq!(slow["error"]["data"]["code"], "cancelled", "{slow}");
 
     // Another subsequent call reuses the same session.
     rpc.send_json(&rpc_request(
@@ -1543,7 +1558,7 @@ fn multiplexes_concurrent_calls_and_reuses_one_session() {
     assert_eq!(after["result"]["node"], json!("pi"));
     assert_eq!(rpc.finish(), 0);
 
-    // Exactly ONE process was spawned for all 5 calls (including concurrent first calls).
+    // Exactly ONE process was spawned for all 6 calls (including concurrent first calls).
     assert_eq!(count_lines(&spawn_log), 1);
 }
 

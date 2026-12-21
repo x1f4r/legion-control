@@ -119,7 +119,7 @@ struct ListEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<Category>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    mime: Option<String>,
+    mime: Option<&'static str>,
 }
 
 /// Result of `fs.list`.
@@ -221,6 +221,7 @@ async fn list(ctx: &Ctx, args: ListArgs) -> Result<ListResult, ToolError> {
             visit_cap,
             deadline,
             reply_bytes,
+            entry_buffer: Vec::new(),
             own_dirs: &own_dirs,
             cancel: &cancel,
             progress: &mut progress,
@@ -260,6 +261,7 @@ struct ListWalk<'a> {
     visit_cap: Option<usize>,
     deadline: Option<Instant>,
     reply_bytes: usize,
+    entry_buffer: Vec<u8>,
     own_dirs: &'a OwnDirFilter,
     cancel: &'a CancellationToken,
     progress: &'a mut Progress,
@@ -315,18 +317,65 @@ where
     page
 }
 
+struct ListMetadata {
+    kind: EntryKind,
+    size: u64,
+    mtime: Option<String>,
+    mode: Option<String>,
+}
+
+impl ListMetadata {
+    fn new(meta: &fs::Metadata) -> Self {
+        Self {
+            kind: EntryKind::from_file_type(meta.file_type()),
+            size: meta.len(),
+            mtime: format_mtime(meta),
+            mode: platform::unix_mode(meta),
+        }
+    }
+
+    /// The open directory pins the parent, so paged lookups need only resolve the
+    /// basename. Never follow the final entry if it is (or became) a symlink.
+    #[cfg(target_os = "linux")]
+    fn at(dir: &fs::File, name: &OsStr) -> io::Result<Self> {
+        use rustix::fs::{AtFlags, FileType, statat};
+
+        let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let mtime = jiff::Timestamp::new(stat.st_mtime, stat.st_mtime_nsec as i32)
+            .ok()
+            .map(|ts| format!("{ts:.3}"));
+        Ok(Self {
+            kind: linux_kind(FileType::from_raw_mode(stat.st_mode)),
+            size: stat.st_size as u64,
+            mtime,
+            mode: Some(format!("{:04o}", stat.st_mode & 0o7777)),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_kind(ty: rustix::fs::FileType) -> EntryKind {
+    use rustix::fs::FileType;
+    match ty {
+        FileType::RegularFile => EntryKind::File,
+        FileType::Directory => EntryKind::Dir,
+        FileType::Symlink => EntryKind::Symlink,
+        _ => EntryKind::Other,
+    }
+}
+
 fn push_list_entry(
     walk: &mut ListWalk<'_>,
     name: String,
     child_path: &Path,
-    meta: &fs::Metadata,
-    kind: EntryKind,
+    meta: ListMetadata,
     precomputed_media: Option<(Option<Category>, Option<&'static str>)>,
 ) -> bool {
     if walk.entries.len() == walk.limit {
         *walk.page_full = true;
         return false;
     }
+    let kind = meta.kind;
     let (category, mime) = precomputed_media.unwrap_or_else(|| {
         if kind == EntryKind::File {
             let info = classify_path(child_path);
@@ -346,15 +395,17 @@ fn push_list_entry(
         name,
         path: path_to_string(child_path),
         kind,
-        size: meta.len(),
-        mtime: format_mtime(meta),
-        mode: platform::unix_mode(meta),
+        size: meta.size,
+        mtime: meta.mtime,
+        mode: meta.mode,
         target,
         category,
-        mime: mime.map(str::to_owned),
+        mime,
     };
-    let entry_bytes =
-        serde_json::to_vec(&entry).map_or(0, |v| v.len()) + usize::from(!walk.entries.is_empty());
+    walk.entry_buffer.clear();
+    let entry_bytes = serde_json::to_writer(&mut walk.entry_buffer, &entry)
+        .map_or(0, |_| walk.entry_buffer.len())
+        + usize::from(!walk.entries.is_empty());
     if !walk.entries.is_empty() && walk.reply_bytes.saturating_add(entry_bytes) > MAX_REPLY_BYTES {
         *walk.page_full = true;
         return false;
@@ -366,107 +417,219 @@ fn push_list_entry(
     true
 }
 
-/// Fast single-level listing when `depth == 1`, sorting by name, on platforms where hiddenness
-/// depends only on the filename, and with no protected-directory filter entries to inspect:
-/// uses `DirEntry::file_type()` (`d_type`) during the scan, partitions only the requested page
-/// with `select_nth_unstable_by`, and runs `symlink_metadata` only for the returned page entries.
-fn list_dir_shallow_by_name(
-    dir: &Path,
-    read_dir: fs::ReadDir,
-    walk: &mut ListWalk<'_>,
-) -> Result<(), ToolError> {
+/// Read one kernel batch, lending names to the visitor without allocating a DirEntry or
+/// OsString per file. A fresh RawDir can resume at the next batch on the same descriptor.
+#[cfg(target_os = "linux")]
+pub(super) fn read_name_batch(
+    dir: &fs::File,
+    buffer: &mut Vec<u8>,
+    mut visit: impl FnMut(&OsStr, Option<EntryKind>) -> bool,
+) -> io::Result<bool> {
+    use rustix::fs::{AtFlags, FileType, RawDir, statat};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut entries = RawDir::new(dir, buffer.spare_capacity_mut());
+    loop {
+        let Some(item) = entries.next() else {
+            return Ok(false);
+        };
+        let item = item?;
+        let name = item.file_name();
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            // Some filesystems (notably network mounts) don't provide d_type.
+            let ty = match item.file_type() {
+                FileType::Unknown => statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map(|stat| FileType::from_raw_mode(stat.st_mode))
+                    .ok(),
+                ty => Some(ty),
+            };
+            if !visit(OsStr::from_bytes(name.to_bytes()), ty.map(linux_kind)) {
+                return Ok(false);
+            }
+        }
+        if entries.is_buffer_empty() {
+            return Ok(true);
+        }
+    }
+}
+
+/// For numbered sequences (photos, tracks, logs), the page cutoff is compared with
+/// thousands of names sharing its prefix. Equally wide digit runs compare bytewise;
+/// use the full natural comparator whenever this shortcut cannot decide the order.
+#[derive(Clone, Copy)]
+struct NumberRun {
+    start: usize,
+    end: usize,
+}
+
+impl NumberRun {
+    fn first(name: &str) -> Option<Self> {
+        let start = name.as_bytes().iter().position(u8::is_ascii_digit)?;
+        let end = start
+            + name.as_bytes()[start..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+        Some(Self { start, end })
+    }
+
+    fn cmp(&self, name: &[u8], pivot: &[u8]) -> Option<Ordering> {
+        let digits = name.get(self.start..self.end)?;
+        if name[..self.start] != pivot[..self.start]
+            || !digits.iter().all(u8::is_ascii_digit)
+            || name.get(self.end).is_some_and(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let order = digits.cmp(&pivot[self.start..self.end]);
+        (order != Ordering::Equal).then_some(order)
+    }
+}
+
+/// Single-level listings only need metadata for the returned page. Once enough names have
+/// accumulated, keep the best offset + limit and discard subsequent names past that cutoff.
+/// Repartition in batches so reverse-ordered directories still take linear selection work.
+fn list_dir_shallow_by_name(dir: &Path, walk: &mut ListWalk<'_>) -> Result<(), ToolError> {
     struct ShallowChild {
         name: String,
         raw_name: Option<OsString>,
         kind: EntryKind,
     }
 
+    let order = walk.order;
+    let compare = |kind: EntryKind, name: &str, b: &ShallowChild| {
+        (kind != EntryKind::Dir)
+            .cmp(&(b.kind != EntryKind::Dir))
+            .then_with(|| {
+                let primary = natural_cmp(name, &b.name);
+                match order {
+                    SortOrder::Asc => primary,
+                    SortOrder::Desc => primary.reverse(),
+                }
+            })
+    };
+    let cmp_children = |a: &ShallowChild, b: &ShallowChild| {
+        compare(a.kind, &a.name, b).then_with(|| a.raw_name.cmp(&b.raw_name))
+    };
+    let keep = walk.offset.saturating_add(walk.limit);
     let mut children: Vec<ShallowChild> = Vec::new();
-    for item in read_dir {
+    let mut number = None::<NumberRun>;
+    let mut add = |file_name: &OsStr, kind: Option<EntryKind>| {
         *walk.visited = walk.visited.saturating_add(1);
         if walk.visited.is_multiple_of(32) && walk.cancel.is_cancelled() {
-            return Err(cancelled_error("fs.list"));
+            return false;
         }
-        let Ok(entry) = item else {
-            continue;
-        };
-        let file_name = entry.file_name();
-        let (name, raw_name) = match file_name.into_string() {
-            Ok(s) => (s, None),
-            Err(os) => (os.to_string_lossy().into_owned(), Some(os)),
-        };
-        if !walk.include_hidden && name.starts_with('.') {
-            continue;
+        let Some(kind) = kind else { return true };
+        if !walk.include_hidden && file_name.as_encoded_bytes().starts_with(b".") {
+            return true;
         }
-        let kind = match entry.file_type() {
-            Ok(ft) => EntryKind::from_file_type(ft),
-            Err(_) => {
-                let child_path = dir.join(raw_name.as_deref().unwrap_or_else(|| OsStr::new(&name)));
-                let Ok(meta) = fs::symlink_metadata(&child_path) else {
-                    continue;
-                };
-                EntryKind::from_file_type(meta.file_type())
-            }
-        };
         if let Some(wanted) = walk.categories
             && kind != EntryKind::Dir
+            && (kind != EntryKind::File
+                || !wanted.contains(&classify_path(Path::new(file_name)).category))
         {
-            if kind != EntryKind::File {
-                continue;
-            }
-            let name_path = Path::new(raw_name.as_deref().unwrap_or_else(|| OsStr::new(&name)));
-            let info = classify_path(name_path);
-            if !wanted.contains(&info.category) {
-                continue;
+            return true;
+        }
+        *walk.total += 1;
+        if children.len() >= keep {
+            let pivot = &children[keep - 1];
+            if (kind == EntryKind::Dir) == (pivot.kind == EntryKind::Dir)
+                && let Some(number) = number
+                && let Some(ord) = number.cmp(file_name.as_encoded_bytes(), pivot.name.as_bytes())
+            {
+                if (order == SortOrder::Asc) == (ord == Ordering::Greater) {
+                    return true;
+                }
+            } else if compare(kind, &file_name.to_string_lossy(), pivot) == Ordering::Greater {
+                return true;
             }
         }
+        let name = file_name.to_string_lossy();
+        let raw_name = matches!(name, std::borrow::Cow::Owned(_)).then(|| file_name.to_owned());
         children.push(ShallowChild {
-            name,
+            name: name.into_owned(),
             raw_name,
             kind,
         });
-    }
+        if children.len() == keep || children.len() == keep.saturating_mul(2) {
+            children.select_nth_unstable_by(keep - 1, cmp_children);
+            children.truncate(keep);
+            number = NumberRun::first(&children[keep - 1].name);
+        }
+        true
+    };
 
-    *walk.total = children.len();
-    if walk.offset >= children.len() || walk.limit == 0 {
-        return Ok(());
-    }
-
-    let order = walk.order;
-    let page = select_and_sort_page(&mut children, walk.offset, walk.limit, |a, b| {
-        let a_rank = usize::from(a.kind != EntryKind::Dir);
-        let b_rank = usize::from(b.kind != EntryKind::Dir);
-        a_rank.cmp(&b_rank).then_with(|| {
-            let primary = natural_cmp(&a.name, &b.name);
-            let ordered = match order {
-                SortOrder::Asc => primary,
-                SortOrder::Desc => primary.reverse(),
+    #[cfg(target_os = "linux")]
+    let scanned_dir = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY)
+            .open(dir)
+            .ok()
+            .filter(|fd| {
+                let mut buffer = Vec::with_capacity(64 * 1024);
+                let mut started = false;
+                loop {
+                    match read_name_batch(fd, &mut buffer, &mut add) {
+                        Ok(true) => started = true,
+                        Ok(false) => break true,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break started,
+                    }
+                }
+            })
+    };
+    #[cfg(not(target_os = "linux"))]
+    let scanned_dir: Option<fs::File> = None;
+    if scanned_dir.is_none() {
+        let read_dir = fs::read_dir(dir).map_err(|error| map_io_error("list", dir, error))?;
+        for item in read_dir {
+            if walk.cancel.is_cancelled() {
+                return Err(cancelled_error("fs.list"));
+            }
+            let Ok(entry) = item else { continue };
+            let Ok(ty) = entry
+                .file_type()
+                .or_else(|_| fs::symlink_metadata(entry.path()).map(|m| m.file_type()))
+            else {
+                continue;
             };
-            ordered.then_with(|| a.raw_name.cmp(&b.raw_name))
-        })
-    });
+            if !add(&entry.file_name(), Some(EntryKind::from_file_type(ty))) {
+                break;
+            }
+        }
+    }
+    if walk.cancel.is_cancelled() {
+        return Err(cancelled_error("fs.list"));
+    }
+    let page = select_and_sort_page(&mut children, walk.offset, walk.limit, cmp_children);
 
     for child in page {
         if walk.cancel.is_cancelled() {
             return Err(cancelled_error("fs.list"));
         }
-        let child_path = dir.join(
-            child
-                .raw_name
-                .as_deref()
-                .unwrap_or_else(|| OsStr::new(&child.name)),
-        );
-        let Ok(meta) = fs::symlink_metadata(&child_path) else {
+        let basename = child
+            .raw_name
+            .as_deref()
+            .unwrap_or_else(|| OsStr::new(&child.name));
+        let child_path = dir.join(basename);
+        let stat = || {
+            #[cfg(target_os = "linux")]
+            if let Some(fd) = &scanned_dir {
+                return ListMetadata::at(fd, basename);
+            }
+            fs::symlink_metadata(&child_path).map(|meta| ListMetadata::new(&meta))
+        };
+        let Ok(meta) = stat() else {
             *walk.total = walk.total.saturating_sub(1);
             continue;
         };
-        let kind = EntryKind::from_file_type(meta.file_type());
         if !push_list_entry(
             walk,
             std::mem::take(&mut child.name),
             &child_path,
-            &meta,
-            kind,
+            meta,
             None,
         ) {
             break;
@@ -482,6 +645,15 @@ fn list_dir(dir: &Path, depth: u32, walk: &mut ListWalk<'_>) -> Result<(), ToolE
     if *walk.stopped_early {
         return Ok(());
     }
+    if depth == 1
+        && walk.max_depth == 1
+        && walk.sort == SortField::Name
+        && !platform::IS_WINDOWS
+        && walk.own_dirs.is_empty()
+    {
+        return list_dir_shallow_by_name(dir, walk);
+    }
+
     let read_dir = match fs::read_dir(dir) {
         Ok(iter) => iter,
         // Failing to read the root directory is an error; an unreadable nested directory during a
@@ -489,15 +661,6 @@ fn list_dir(dir: &Path, depth: u32, walk: &mut ListWalk<'_>) -> Result<(), ToolE
         Err(error) if depth == 1 => return Err(map_io_error("list", dir, error)),
         Err(_) => return Ok(()),
     };
-
-    if depth == 1
-        && walk.max_depth == 1
-        && walk.sort == SortField::Name
-        && !platform::IS_WINDOWS
-        && walk.own_dirs.is_empty()
-    {
-        return list_dir_shallow_by_name(dir, read_dir, walk);
-    }
 
     struct ChildItem {
         name: String,
@@ -595,8 +758,7 @@ fn list_dir(dir: &Path, depth: u32, walk: &mut ListWalk<'_>) -> Result<(), ToolE
                 walk,
                 std::mem::take(&mut child.name),
                 &child.path,
-                &child.meta,
-                child.kind,
+                ListMetadata::new(&child.meta),
                 child.media.take(),
             ) {
                 break;
@@ -631,7 +793,7 @@ fn list_dir(dir: &Path, depth: u32, walk: &mut ListWalk<'_>) -> Result<(), ToolE
         *walk.total = walk.total.saturating_add(1);
 
         if index >= walk.offset && !*walk.page_full {
-            let _ = push_list_entry(walk, name, &child_path, &meta, kind, media);
+            let _ = push_list_entry(walk, name, &child_path, ListMetadata::new(&meta), media);
         }
 
         if kind == EntryKind::Dir
@@ -1146,6 +1308,23 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("file1.jpg"), root.join("link.jpg")).unwrap();
 
+        // Exercise repeated cutoff changes, mixed digit widths and names whose lossy
+        // spelling is identical but whose underlying byte sequences and sizes differ.
+        for n in 0..50 {
+            fs::write(root.join(format!("file{:03}.jpg", (n * 17) % 50)), "").unwrap();
+        }
+        fs::write(root.join("f\u{fffd}"), b"valid replacement character").unwrap();
+        // APFS requires well-formed UTF-8. Exercise collisions with invalid bytes on Linux.
+        #[cfg(target_os = "linux")]
+        for byte in [0xfe, 0xff] {
+            use std::os::unix::ffi::OsStrExt;
+            fs::write(
+                root.join(OsStr::from_bytes(&[b'f', byte])),
+                vec![b'x'; byte as usize],
+            )
+            .unwrap();
+        }
+
         let run_walk = |sort: SortField,
                         order: SortOrder,
                         hidden: bool,
@@ -1176,6 +1355,7 @@ mod tests {
                 visit_cap: None,
                 deadline: None,
                 reply_bytes: 112,
+                entry_buffer: Vec::new(),
                 own_dirs: &own_dirs,
                 cancel: &cancel,
                 progress: &mut progress,

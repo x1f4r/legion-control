@@ -1,6 +1,6 @@
 # Maintainer: x1f4r <106302360+x1f4r@users.noreply.github.com>
 pkgname=legion
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Remote control node and CLI for managing machines'
 arch=('x86_64' 'aarch64')

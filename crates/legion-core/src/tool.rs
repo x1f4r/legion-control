@@ -40,6 +40,11 @@ pub trait Tool: Send + Sync + 'static {
     /// How the tool describes itself.
     fn spec(&self) -> &ToolSpec;
 
+    /// The effect in the tool's spec. Built-in functions know it before generating a schema.
+    fn effect(&self) -> Effect {
+        self.spec().effect
+    }
+
     /// Authorises a call to this tool.
     ///
     /// Most tools use the default implementation, which delegates directly to
@@ -91,6 +96,7 @@ where
 pub(crate) struct FnTool<A, O, F> {
     // Most CLI invocations need just one schema. Authorisation and discovery share it.
     spec: LazyLock<ToolSpec, Box<dyn FnOnce() -> ToolSpec + Send + Sync>>,
+    effect: Effect,
     handler: F,
     types: PhantomData<fn(A) -> O>,
 }
@@ -105,6 +111,7 @@ where
         let name = name.to_owned();
         let description = description.to_owned();
         FnTool {
+            effect,
             spec: LazyLock::new(Box::new(move || ToolSpec {
                 name,
                 description,
@@ -125,6 +132,10 @@ where
 {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn effect(&self) -> Effect {
+        self.effect
     }
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {

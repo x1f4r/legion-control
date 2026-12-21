@@ -1115,7 +1115,10 @@ async fn open_and_greet_downstream(
     let (stdin, stdout, handle) = pipe.into_parts();
     let mut stdout = AsyncBufReader::with_capacity(OUTPUT_BUFFER, stdout);
 
-    let greet_timeout = DOWNSTREAM_GREETING_TIMEOUT.min(options.downstream_read_timeout);
+    let timeout = options.downstream_read_timeout;
+    #[cfg(debug_assertions)]
+    let timeout = host.relay_startup_timeout.unwrap_or(timeout);
+    let greet_timeout = DOWNSTREAM_GREETING_TIMEOUT.min(timeout);
     let greet_res = match wait_downstream(
         read_downstream_greeting(&mut stdout, &next_hop, target, chained, is_tunnel, &stderr),
         greet_timeout,
@@ -3112,13 +3115,23 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
         chained,
     } = opened;
 
+    #[cfg(not(debug_assertions))]
+    let setup = options;
+    #[cfg(debug_assertions)]
+    let setup = match host.relay_startup_timeout {
+        Some(timeout) if timeout != options.downstream_read_timeout => &StreamServeOptions {
+            downstream_read_timeout: timeout,
+            ..options.clone()
+        },
+        _ => options,
+    };
     let header_bytes = build_downstream_header(&inner_map, &principal, target, chained, next_hops);
     let header_err = match wait_downstream(
         async {
             stdin.write_all(&header_bytes).await?;
             stdin.flush().await
         },
-        options.downstream_read_timeout,
+        setup.downstream_read_timeout,
         options.shutdown.as_ref(),
         options.client_gone.as_ref(),
         Some(auth_check.revoke_token()),
@@ -3140,7 +3153,7 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
         DownstreamWait::ClientGone => Some(client_gone_error(host.name())),
         DownstreamWait::TimedOut => Some(downstream_timeout_error(
             target,
-            options.downstream_read_timeout,
+            setup.downstream_read_timeout,
         )),
     };
     if let Some(error) = header_err {
@@ -3166,7 +3179,7 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
         &mut stdout,
         host,
         target,
-        options,
+        setup,
         auth_check,
         None,
         None,

@@ -197,6 +197,8 @@ pub struct Host {
     paths: Paths,
     name: String,
     node: Option<legion_core::Node>,
+    #[cfg(debug_assertions)]
+    pub(crate) relay_startup_timeout: Option<Duration>,
 }
 
 impl Host {
@@ -206,7 +208,16 @@ impl Host {
             paths,
             name: name.into(),
             node: None,
+            #[cfg(debug_assertions)]
+            relay_startup_timeout: None,
         }
+    }
+
+    /// Keep process startup independent of the short inactivity timer in relay tests.
+    #[cfg(debug_assertions)]
+    pub fn with_relay_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.relay_startup_timeout = Some(timeout);
+        self
     }
 
     /// Attaches the running [`legion_core::Node`] so stream operations that rewrite favourites
