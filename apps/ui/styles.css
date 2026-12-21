@@ -3293,13 +3293,13 @@ button.row:active {
   height: 30px;
 }
 
-.btn.icon.player-center-btn.main {
+.btn.icon.player-center-btn.primary-transport {
   width: 68px;
   height: 68px;
   background: #0009;
 }
 
-.btn.icon.player-center-btn.main svg {
+.btn.icon.player-center-btn.primary-transport svg {
   width: 38px;
   height: 38px;
 }
@@ -3462,7 +3462,7 @@ button.row:active {
 
 @media (max-height: 355px) {
   .btn.icon.player-center-btn,
-  .btn.icon.player-center-btn.main {
+  .btn.icon.player-center-btn.primary-transport {
     width: 48px;
     height: 48px;
   }

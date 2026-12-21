@@ -2139,8 +2139,8 @@ export function VideoPlayer({
           </button>
           <button
             type="button"
-            class="btn icon player-center-btn main"
-            aria-label=${effectivePlaying ? 'Pause' : 'Play'}
+            class="btn icon player-center-btn primary-transport"
+            aria-label=${ctrl.ended ? 'Replay' : effectivePlaying ? 'Pause' : 'Play'}
             onClick=${togglePlay}
           >
             <${Icon} name=${ctrl.ended ? 'refresh' : effectivePlaying ? 'pause' : 'play'} />

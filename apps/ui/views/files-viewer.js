@@ -2657,12 +2657,12 @@ export function FilesViewer({
       const readerKey = JSON.stringify([fileKey, activeText.first.size, effectiveEntry.mtime || null]);
       return html`
         <${TextReader}
-          key=${readerKey}
-          fileKey=${readerKey}
+          key=${fileKey}
+          positionKey=${readerKey}
           first=${activeText.first}
           read=${readMoreText}
           storage=${safeStorage()}
-          prose=${['txt', 'text', 'md', 'markdown', 'rst'].includes(ext) || isExtensionlessProbe}
+          prose=${['md', 'markdown', 'rst'].includes(ext)}
         />
       `;
     }

@@ -607,7 +607,8 @@ nothing without a word, daily actions in reach of the thumb, plain words first, 
   screen, and Home and End take you to the start and end. The reader remembers size, wrapping and
   an approximate position for up to 40 files on this device. It reads up to 128 KiB at a time
   and displays at most two chunks. Scrolling near the end loads more. Use Load more to retry or
-  Load previous to go back beyond the displayed text.
+  Load previous to go back beyond the displayed text. Folder refreshes keep the current page
+  in place. Each read picks up changes in log size. Reopen a truncated file to read it afresh.
 - **When media is interrupted or will not play**: on a media error (for example a ticket expiring
   during a pause or a door restart), the viewer silently requests one fresh content address for the
   same file, swaps the source, seeks back to where playback stopped, and resumes if it was playing,

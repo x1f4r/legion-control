@@ -3,7 +3,7 @@ export const TEXT_CHUNK_BYTES = 128 * 1024;
 const READER_KEY = 'legion.files.reader.v1';
 const MAX_POSITIONS = 40;
 
-export function textPage(res, offset, length = TEXT_CHUNK_BYTES, size = res?.size) {
+export function textPage(res, offset, length = TEXT_CHUNK_BYTES, previousSize = 0) {
   if (res?.encoding === 'base64') throw new Error('This part of the file is not plain text.');
   const content = res?.content;
   const count = res?.length ?? new TextEncoder().encode(content).length;
@@ -13,8 +13,11 @@ export function textPage(res, offset, length = TEXT_CHUNK_BYTES, size = res?.siz
       (!count && !res.eof) || (!content && count)) {
     throw new Error('Could not read this part of the file.');
   }
-  if (!Number.isSafeInteger(size) || size < 0 || res.size !== size || end > size ||
-      Boolean(res.eof) !== (end === size)) {
+  // fs.read stats the file before reading. An append can outpace that stat and
+  // virtual files can report zero bytes. A non-EOF read guarantees one more byte.
+  const size = res.eof ? end : Math.max(res.size || previousSize, end + 1);
+  if (!Number.isSafeInteger(res.size) || res.size < 0 || !Number.isSafeInteger(size) ||
+      size < previousSize || (offset > 0 && !count)) {
     throw new Error('The file changed. Close it and open it again.');
   }
   return { offset, end, size, content };

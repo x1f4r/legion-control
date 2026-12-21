@@ -9,7 +9,7 @@ import {
   saveReaderSettings,
 } from '../lib/text-reader.js';
 
-export function TextReader({ first, fileKey, read, storage, prose }) {
+export function TextReader({ first, positionKey, read, storage, prose }) {
   const [settings] = useState(() => readReaderSettings(storage));
   const [size, setSize] = useState(settings.fontSize);
   const latestSize = useRef(size);
@@ -28,7 +28,7 @@ export function TextReader({ first, fileKey, read, storage, prose }) {
   const [scrollable, setScrollable] = useState(false);
   const start = pages[0].offset;
   const end = pages[pages.length - 1].end;
-  const total = first.size;
+  const total = Math.max(pages[0].size, pages[pages.length - 1].size);
   const hasMore = end < total;
 
   function updatePosition() {
@@ -71,7 +71,7 @@ export function TextReader({ first, fileKey, read, storage, prose }) {
       : after
         ? end
         : Math.max(0, Math.min(total - TEXT_CHUNK_BYTES, Math.round(target * total - TEXT_CHUNK_BYTES / 2)));
-    const limit = before ? start : Math.min(total, offset + TEXT_CHUNK_BYTES);
+    const limit = before ? start : offset + TEXT_CHUNK_BYTES;
     const ctrl = new AbortController();
     request.current = ctrl;
     setBusy(true);
@@ -81,6 +81,7 @@ export function TextReader({ first, fileKey, read, storage, prose }) {
         (at, length) => read(at, length, ctrl.signal), offset, limit, total, !after,
       );
       if (ctrl.signal.aborted) return;
+      if (before && page.end !== start) throw new Error('The file changed. Close it and open it again.');
       const el = scroller.current;
       scrolling.current = false;
       if (before || after) {
@@ -92,7 +93,8 @@ export function TextReader({ first, fileKey, read, storage, prose }) {
         pending.current = { anchor: kept.offset, top: node.getBoundingClientRect().top };
         setPages(after ? [kept, page] : [page, kept]);
       } else {
-        pending.current = { target };
+        // Keep the byte selected when the request began, even if a log grew meanwhile.
+        pending.current = { target: target * total / page.size };
         setPages([page]);
       }
     } catch (err) {
@@ -118,9 +120,11 @@ export function TextReader({ first, fileKey, read, storage, prose }) {
   }
 
   useLayoutEffect(() => {
-    const saved = settings.positions.find((item) => item?.key === fileKey)?.progress;
+    // A folder refresh can change mtime. Match saved positions to the opened
+    // revision, but keep the same mounted reader and its pages until navigation.
+    const saved = settings.positions.find((item) => item?.key === positionKey)?.progress;
     if (Number.isFinite(saved) && saved > 0 && saved <= 1) seek(saved);
-    const persist = () => saveReaderSettings(storage, fileKey, latestSize.current, position.current);
+    const persist = () => saveReaderSettings(storage, positionKey, latestSize.current, position.current);
     window.addEventListener('pagehide', persist);
     return () => {
       request.current?.abort();

@@ -29,6 +29,32 @@ export function VideoSettings({
   page, open, onClose, prefs, update, applyRate, loop, setLoop, sleep, setSleep, dims, tracks,
 }) {
   const content = useRef(null);
+  // Android Back calls WebView.goBack(). Give the entire settings sheet a single
+  // history entry above the viewer (and above full screen, when active).
+  useLayoutEffect(() => {
+    const initialHash = location.hash;
+    try {
+      history.pushState({ legionPlaybackSettings: true }, '');
+    } catch {
+      return; // Embedded views can disallow pushState. Escape and Close still work.
+    }
+    const back = () => onClose();
+    window.addEventListener('popstate', back);
+    return () => {
+      window.removeEventListener('popstate', back);
+      if (!history.state?.legionPlaybackSettings) return;
+      // Autoplay or media keys can replace the active video while the sheet
+      // is open. Carry that change down to the viewer entry before routing.
+      const hash = location.hash;
+      if (hash !== initialHash) {
+        window.addEventListener('popstate', () => {
+          if (location.hash === initialHash) history.replaceState(history.state, '', hash);
+        }, { capture: true, once: true });
+      }
+      history.back();
+    };
+  }, []);
+
   // Keep the focus inside the sheet as the list changes. The player restores the trigger on close.
   useLayoutEffect(() => {
     const sheet = content.current.closest('.sheet');

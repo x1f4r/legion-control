@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readReaderSettings, readTextRange, saveReaderSettings, textPage } from '../text-reader.js';
 
-test('text paging keeps byte offsets and rejects gaps, changed files, stalled reads and binary data', () => {
+test('text paging keeps byte offsets and rejects gaps, shrinking files, stalled reads and binary data', () => {
   const part = { offset: 0, content: 'ö', size: 5, eof: false };
   assert.deepEqual(textPage(part, 0), { offset: 0, content: 'ö', end: 2, size: 5 });
   assert.throws(() => textPage(part, 1));
   assert.throws(() => textPage(part, 0, 1));
   assert.throws(() => textPage(part, 0, 2, 6), /changed/);
-  assert.throws(() => textPage({ ...part, eof: true }, 0));
+  assert.throws(() => textPage({ ...part, eof: true }, 0, 2, 5), /changed/);
   assert.throws(() => textPage({ ...part, content: '' }, 0));
   assert.throws(() => textPage({ ...part, encoding: 'base64' }, 0), /plain text/);
   assert.equal(textPage({ content: '', size: 0, eof: true }, 0).end, 0);
@@ -41,4 +41,15 @@ test('only the last 40 places are remembered, and returning to the top clears a 
   assert.equal(readReaderSettings(storage).fontSize, 20);
   assert.doesNotThrow(() => saveReaderSettings(null, 'test', 20, 0.5));
   assert.deepEqual(readReaderSettings(null), { fontSize: 16, positions: [] });
+});
+
+test('text paging accepts growing logs and uses returned bytes for virtual files', () => {
+  const part = { offset: 4, content: 'abc', size: 12, eof: false };
+  assert.equal(textPage(part, 4, 3, 8).size, 12);
+  assert.equal(textPage({ ...part, size: 7 }, 4, 3, 7).size, 8);
+  assert.equal(textPage({ ...part, size: 5, eof: true }, 4, 3, 5).size, 7);
+  const virtual = { content: 'Öl', size: 0, eof: true };
+  assert.deepEqual(textPage(virtual, 0), { content: 'Öl', offset: 0, end: 3, size: 3 });
+  assert.equal(textPage({ ...virtual, eof: false }, 0).size, 4);
+  assert.throws(() => textPage({ offset: 4, content: '', size: 0, eof: true }, 4, 3, 10), /changed/);
 });

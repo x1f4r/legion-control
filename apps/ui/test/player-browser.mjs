@@ -531,7 +531,14 @@ browserTest(
     assert.equal(afterSkips.sameInstance, true);
     assert.equal(afterSkips.stillFullscreen, true);
 
-    // First Back leaves full screen and stays on Beach.mp4 (never reopens Arrival.mp4).
+    // Back from settings keeps the current video and full screen.
+    await page.getByLabel('Playback settings', { exact: true }).click();
+    await page.locator('.video-setting', { hasText: 'Playback speed' }).click();
+    await page.evaluate(() => window.history.back());
+    await page.locator('.video-settings').waitFor({ state: 'detached' });
+    await page.locator('.viewer button[aria-label="Exit full screen"]').waitFor();
+
+    // Back leaves full screen and stays on Beach.mp4 (never reopens Arrival.mp4).
     await page.evaluate(() => window.history.back());
     await page.locator('.viewer button[aria-label="Full screen"]').waitFor({ timeout: 5000 });
     assert.equal(await page.locator('.player-top .name').textContent(), 'Beach.mp4');
@@ -3272,9 +3279,19 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     await page.locator('.grid a.cell[aria-label="Arrival.mp4"]').tap();
     const video = page.locator('.viewer video');
     await waitForMediaReady(video, 'Arrival metadata', { tracker, minReadyState: 1 });
+    const play = page.locator('.player-center-btn.primary-transport');
+    const center = await play.evaluate((btn) => {
+      const midpoint = (rect) => rect.y + rect.height / 2;
+      return midpoint(btn.getBoundingClientRect()) - midpoint(btn.querySelector('svg').getBoundingClientRect());
+    });
+    assert.ok(Math.abs(center) < 1, 'play icon should be centred inside its touch target');
     const gear = page.getByRole('button', { name: 'Playback settings', exact: true });
     const setting = (name) => page.locator('.video-setting').filter({ hasText: name });
-    const close = page.getByRole('button', { name: 'Close playback settings' });
+    await gear.tap();
+    await page.locator('.video-settings').waitFor();
+    await page.evaluate(() => history.back());
+    await page.locator('.video-settings').waitFor({ state: 'detached' });
+    assert.equal(await page.locator('.player-top .name').textContent(), 'Arrival.mp4');
     await gear.focus();
     await page.keyboard.press('Enter');
     await setting('Playback speed').click();
@@ -3317,7 +3334,7 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     assert.ok(await video.evaluate((v) => v.paused));
     await gear.tap();
     assert.match(await setting('Sleep timer').innerText(), /Off/);
-    await close.tap();
+    // Let autoplay advance while settings are still visible.
     await video.evaluate(async (v) => {
       v.currentTime = v.duration - 0.1;
       await v.play();
@@ -3325,8 +3342,11 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     await page.locator('.player-top .name', { hasText: 'Beach.mp4' }).waitFor();
     await page.waitForFunction(() => {
       const v = document.querySelector('.viewer video');
-      return v && !v.paused && v.playbackRate === 1.05;
+      return v && !v.paused && v.playbackRate === 1.05 &&
+        !history.state?.legionPlaybackSettings && decodeURIComponent(location.hash).includes('Beach.mp4');
     });
+    await page.evaluate(() => history.back());
+    await page.locator('.viewer').waitFor({ state: 'detached' });
   } finally {
     await browser.close();
     await server.stop();
@@ -3365,6 +3385,12 @@ browserTest('Player: hover previews without seeking and hidden progress stays id
     assert.equal(mutations, 0);
     await page.touchscreen.tap(155, 215);
     await page.waitForFunction(() => Number(document.querySelector('.player-scrub').ariaValueNow) > 0);
+    await video.evaluate((v) => { v.currentTime = v.duration - 0.1; });
+    await page.getByRole('button', { name: 'Replay', exact: true }).click();
+    await page.waitForFunction(() => {
+      const v = document.querySelector('.viewer video');
+      return !v.paused && !v.ended && v.currentTime < v.duration / 2;
+    });
   } finally {
     await browser.close();
     await server.stop();

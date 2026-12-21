@@ -106,3 +106,58 @@ browserTest('Text reader: bounded paging, failed reads and retry without losing 
     await server.stop();
   }
 });
+
+browserTest('Text reader: appending logs, folder refresh and virtual files reporting zero bytes', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = tracker.attach(await browser.newPage({ viewport: { width: 390, height: 844 } }));
+    page.setDefaultTimeout(5000);
+    await page.goto(server.url + '/?mock');
+    await page.evaluate(async () => {
+      const { h, render } = await import('/vendor/preact-htm.js');
+      const { FilesViewer } = await import('/views/files-viewer.js');
+      const mount = document.body.appendChild(document.createElement('div'));
+      let content = 'Initial output.\n'.repeat(17000);
+      window.reads = [];
+      const link = {
+        async call(name, { offset, length, path }) {
+          if (name !== 'fs.read') throw new Error(name);
+          window.reads.push(offset);
+          if (path === '/proc/meminfo') return { offset, size: 0, content: 'MemTotal:   4096 kB', eof: true };
+          const part = content.slice(offset, offset + length);
+          return { offset, length: part.length, size: content.length, content: part, eof: offset + part.length >= content.length };
+        },
+      };
+      window.showLog = (mtime, append = '', path = '/test.log') => {
+        content += append;
+        const entry = { path, name: path.split('/').pop(), kind: 'file', mtime, size: content.length };
+        render(h(FilesViewer, { path, machine: 'tower', entry, caps: { hasRead: true }, link }), mount);
+      };
+      window.showLog(1);
+    });
+    const scroller = page.locator('.reader-scroll');
+    const text = page.locator('pre.viewer-text');
+    await scroller.waitFor();
+    await page.evaluate(() => window.showLog(1, 'Appended.\n'.repeat(15000)));
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await page.locator('pre [data-offset="131072"]').waitFor();
+    await scroller.evaluate((el) => { el.scrollTop = 5000; });
+    await waitForLayoutSettled(page);
+    await page.evaluate(() => window.showLog(2));
+    await waitForLayoutSettled(page);
+    assert.equal(await scroller.evaluate((el) => el.scrollTop), 5000);
+    assert.equal((await text.textContent()).length, 262144);
+    assert.deepEqual(await page.evaluate(() => window.reads), [0, 131072]);
+    await scroller.focus();
+    await page.keyboard.press('End');
+    await page.getByText('100%', { exact: true }).waitFor();
+    assert.ok((await text.textContent()).endsWith('Appended.\n'));
+    await page.evaluate(() => window.showLog(3, '', '/proc/meminfo'));
+    await page.getByText('MemTotal:   4096 kB', { exact: true }).waitFor();
+    assert.equal(await text.evaluate((el) => getComputedStyle(el).fontFamily.includes('mono')), true);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
