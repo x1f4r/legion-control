@@ -22,6 +22,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   const [drag, setDrag] = useState(null);
   const scroller = useRef(null);
   const position = useRef(0);
+  const restoring = useRef(null);
   const pending = useRef(null);
   const request = useRef(null);
   const scrolling = useRef(false);
@@ -108,6 +109,7 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   }
 
   function seek(value) {
+    restoring.current = null;
     scrolling.current = false;
     setDrag(null);
     if (request.current) {
@@ -123,8 +125,14 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     // A folder refresh can change mtime. Match saved positions to the opened
     // revision, but keep the same mounted reader and its pages until navigation.
     const saved = settings.positions.find((item) => item?.key === positionKey)?.progress;
-    if (Number.isFinite(saved) && saved > 0 && saved <= 1) seek(saved);
-    const persist = () => saveReaderSettings(storage, positionKey, latestSize.current, position.current);
+    if (Number.isFinite(saved) && saved > 0 && saved <= 1) {
+      seek(saved);
+      // A slow remote seek may still be pending when the viewer closes.
+      if (request.current) restoring.current = saved;
+    }
+    const persist = () => saveReaderSettings(
+      storage, positionKey, latestSize.current, restoring.current ?? position.current,
+    );
     window.addEventListener('pagehide', persist);
     return () => {
       request.current?.abort();
@@ -138,8 +146,11 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     const el = scroller.current;
     const next = pending.current;
     pending.current = null;
-    if (next?.range) {
-      el.scrollTop += next.range.getBoundingClientRect().top - next.top;
+    if (next?.target != null) restoring.current = null;
+    const rect = next?.range && el.contains(next.range.startContainer)
+      ? next.range.getBoundingClientRect() : null;
+    if (rect?.height > 0) {
+      el.scrollTop += rect.top - next.top;
       updatePosition();
     } else if (next?.anchor != null) {
       const kept = el.querySelector('[data-offset="' + next.anchor + '"]');
@@ -185,11 +196,17 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
     const x = Math.max(el.getBoundingClientRect().left, pre.getBoundingClientRect().left) + 20;
     const y = el.getBoundingClientRect().top + size;
     const point = document.caretPositionFromPoint?.(x, y);
-    const range = point ? document.createRange() : document.caretRangeFromPoint?.(x, y);
-    if (point) range.setStart(point.offsetNode, point.offset);
-    if (range && range.startContainer.nodeType === 3 && pre.contains(range.startContainer)) {
-      pending.current = { range, top: range.getBoundingClientRect().top };
-    }
+    const fallback = point ? null : document.caretRangeFromPoint?.(x, y);
+    const node = point?.offsetNode ?? fallback?.startContainer;
+    const offset = point?.offset ?? fallback?.startOffset;
+    if (node?.nodeType !== Node.TEXT_NODE || !pre.contains(node) ||
+        !Number.isInteger(offset) || offset < 0 || offset >= node.length) return;
+    // Measure a character, since a collapsed caret can have no rectangle in WebKit.
+    const range = document.createRange();
+    range.setStart(node, offset);
+    range.setEnd(node, offset + 1);
+    const rect = range.getBoundingClientRect();
+    if (rect.height > 0) pending.current = { range, top: rect.top };
   }
 
   function changeSize(next) {
@@ -207,7 +224,11 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
         type="range" min="0" max="100" step="1" value=${drag ?? percent}
         aria-label="Reading position" aria-valuetext=${`${drag ?? percent}%`}
         tabindex="0"
-        onInput=${(e) => setDrag(Number(e.target.value))}
+        onInput=${(e) => {
+          // Native ranges can omit change when released at the starting value.
+          const value = e.currentTarget.valueAsNumber;
+          setDrag(value === percent ? null : value);
+        }}
         onChange=${(e) => seek(Number(e.target.value) / 100)}
         onPointerCancel=${() => setDrag(null)}
       />` : null}

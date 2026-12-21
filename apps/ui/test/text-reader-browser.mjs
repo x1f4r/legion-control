@@ -161,3 +161,93 @@ browserTest('Text reader: appending logs, folder refresh and virtual files repor
     await server.stop();
   }
 });
+
+async function withOpenReader(tracker, run) {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = tracker.attach(await browser.newPage({ viewport: { width: 1100, height: 720 } }));
+    page.setDefaultTimeout(5000);
+    await page.goto(server.url + '/?mock#/files/tower//home/me/Documents');
+    await page.locator('.list a.row', { hasText: 'long-log.txt' }).click();
+    const scroll = page.locator('.reader-scroll');
+    await scroll.waitFor();
+    await run(page, scroll);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+}
+
+browserTest('Text reader: drag returns to starting percentage without freezing progress', (_t, tracker) =>
+  withOpenReader(tracker, async (page, scroll) => {
+    const slider = page.getByLabel('Reading position');
+    const box = await slider.boundingBox();
+    const y = box.y + box.height / 2;
+    await page.mouse.move(box.x + 2, y);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2, y);
+    assert.equal(await slider.inputValue(), '50');
+    await page.mouse.move(box.x + 2, y);
+    await page.mouse.up();
+    assert.equal(await slider.inputValue(), '0');
+    await scroll.evaluate((el) => { el.scrollTop = el.scrollHeight / 3; });
+    await waitForLayoutSettled(page);
+    assert.ok(Number(await slider.inputValue()) > 10);
+    assert.equal(await page.locator('.reader-percent').innerText(), (await slider.inputValue()) + '%');
+  }));
+
+browserTest('Text reader: missing caret and empty caret rectangles fall back to reading progress', (_t, tracker) =>
+  withOpenReader(tracker, async (page, scroll) => {
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    await scroll.evaluate((el) => {
+      el.scrollTop = el.scrollHeight / 3;
+      document.caretPositionFromPoint = () => ({ offsetNode: null, offset: 0 });
+    });
+    await waitForLayoutSettled(page);
+    const slider = page.getByLabel('Reading position');
+    const initial = Number(await slider.inputValue());
+    await page.getByLabel('Increase text size').click();
+    assert.deepEqual(errors, []);
+    assert.equal(await page.locator('pre.viewer-text').evaluate((el) => getComputedStyle(el).fontSize), '18px');
+    await page.evaluate(() => {
+      document.caretPositionFromPoint = () => ({ offsetNode: document.querySelector('pre span').firstChild, offset: 1 });
+      Range.prototype.getBoundingClientRect = () => new DOMRect();
+    });
+    await page.getByText('Wrap lines', { exact: true }).click();
+    await waitForLayoutSettled(page);
+    assert.ok(Math.abs(Number(await slider.inputValue()) - initial) <= 1);
+    assert.deepEqual(errors, []);
+  }));
+
+browserTest('Text reader: closing during slow resume preserves the saved location', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = tracker.attach(await browser.newPage());
+    await page.goto(server.url + '/?mock');
+    const progress = await page.evaluate(async () => {
+      const { h, render } = await import('/vendor/preact-htm.js');
+      const { TextReader } = await import('/views/text-reader.js');
+      const { readReaderSettings, saveReaderSettings } = await import('/lib/text-reader.js');
+      const mount = document.body.appendChild(document.createElement('div'));
+      saveReaderSettings(localStorage, 'log', 16, 0.8);
+      let pending;
+      render(h(TextReader, {
+        positionKey: 'log', storage: localStorage,
+        first: { content: 'start', offset: 0, end: 5, size: 800000 },
+        read: (_offset, _length, signal) => {
+          pending = signal;
+          return new Promise(() => {});
+        },
+      }), mount);
+      render(null, mount);
+      return [pending.aborted, readReaderSettings(localStorage).positions[0]?.progress];
+    });
+    assert.deepEqual(progress, [true, 0.8]);
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

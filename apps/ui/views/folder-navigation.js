@@ -117,9 +117,11 @@ export function useFolderNavigation({
     }
   }
 
+  // Keep the window listener stable through scroll, thumbnail and selection updates.
+  const keyHandler = useRef(null);
   useLayoutEffect(() => {
-    if (!onSelect || !root.current) return;
-    function onKey(e) {
+    keyHandler.current = (e) => {
+      if (!onSelect || !root.current) return;
       if (e.defaultPrevented || e.isComposing || document.querySelector('.scrim, .viewer, [aria-modal="true"]')) return;
       const focused = e.target.closest?.('a[data-entry-path]');
       const inFolder = focused && root.current?.contains(focused);
@@ -214,10 +216,13 @@ export function useFolderNavigation({
       if (e.shiftKey && key.length > 1) select(target, true, false, current?.path);
       else if (!selecting) anchor.current = target;
       focusEntry(target);
-    }
+    };
+  });
+  useLayoutEffect(() => {
+    const onKey = (event) => keyHandler.current(event);
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  });
+  }, []);
 
   return select;
 }

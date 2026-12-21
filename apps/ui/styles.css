@@ -3008,65 +3008,65 @@ button.row:active {
 }
 
 /* Restore light-theme accent inside light sheets opened over the dark viewer. */
-:root[data-theme="light"] .viewer .sheet {
+:root[data-theme="light"] .viewer .sheet:not(.video-settings) {
   --accent: #3b7a00;
   --accent-ink: #ffffff;
   --press-surface: #e3e0d7;
 }
 
-:root[data-theme="light"][data-accent="blue"] .viewer .sheet {
+:root[data-theme="light"][data-accent="blue"] .viewer .sheet:not(.video-settings) {
   --accent: #0b66a8;
   --accent-ink: #ffffff;
 }
 
-:root[data-theme="light"][data-accent="violet"] .viewer .sheet {
+:root[data-theme="light"][data-accent="violet"] .viewer .sheet:not(.video-settings) {
   --accent: #623ec2;
   --accent-ink: #ffffff;
 }
 
-:root[data-theme="light"][data-accent="amber"] .viewer .sheet {
+:root[data-theme="light"][data-accent="amber"] .viewer .sheet:not(.video-settings) {
   --accent: #9c5600;
   --accent-ink: #ffffff;
 }
 
-:root[data-theme="light"][data-accent="rose"] .viewer .sheet {
+:root[data-theme="light"][data-accent="rose"] .viewer .sheet:not(.video-settings) {
   --accent: #b32652;
   --accent-ink: #ffffff;
 }
 
-:root[data-theme="light"][data-accent="neutral"] .viewer .sheet {
+:root[data-theme="light"][data-accent="neutral"] .viewer .sheet:not(.video-settings) {
   --accent: #17181a;
   --accent-ink: #ffffff;
 }
 
 @media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .viewer .sheet {
+  :root:not([data-theme="dark"]) .viewer .sheet:not(.video-settings) {
     --accent: #3b7a00;
     --accent-ink: #ffffff;
     --press-surface: #e3e0d7;
   }
 
-  :root:not([data-theme="dark"])[data-accent="blue"] .viewer .sheet {
+  :root:not([data-theme="dark"])[data-accent="blue"] .viewer .sheet:not(.video-settings) {
     --accent: #0b66a8;
     --accent-ink: #ffffff;
   }
 
-  :root:not([data-theme="dark"])[data-accent="violet"] .viewer .sheet {
+  :root:not([data-theme="dark"])[data-accent="violet"] .viewer .sheet:not(.video-settings) {
     --accent: #623ec2;
     --accent-ink: #ffffff;
   }
 
-  :root:not([data-theme="dark"])[data-accent="amber"] .viewer .sheet {
+  :root:not([data-theme="dark"])[data-accent="amber"] .viewer .sheet:not(.video-settings) {
     --accent: #9c5600;
     --accent-ink: #ffffff;
   }
 
-  :root:not([data-theme="dark"])[data-accent="rose"] .viewer .sheet {
+  :root:not([data-theme="dark"])[data-accent="rose"] .viewer .sheet:not(.video-settings) {
     --accent: #b32652;
     --accent-ink: #ffffff;
   }
 
-  :root:not([data-theme="dark"])[data-accent="neutral"] .viewer .sheet {
+  :root:not([data-theme="dark"])[data-accent="neutral"] .viewer .sheet:not(.video-settings) {
     --accent: #17181a;
     --accent-ink: #ffffff;
   }
@@ -3620,13 +3620,13 @@ button.row:active {
 
 .video-setting[aria-checked="true"] .video-switch,
 .video-settings button[aria-pressed="true"] {
-  background: #b6f24a;
-  color: #11160a;
+  background: var(--accent);
+  color: var(--accent-ink);
 }
 
 .video-setting[aria-checked="true"] .video-switch::after {
   transform: translateX(18px);
-  background: #11160a;
+  background: var(--accent-ink);
 }
 
 .player-speed-menu, .video-choices {
@@ -3651,7 +3651,7 @@ button.row:active {
 }
 
 @media (hover: hover) {
-  .video-settings button:hover, .player-overlay .btn:hover {
+  .video-settings button:not([aria-pressed="true"]):hover, .player-overlay .btn:hover {
     background-color: #ffffff20;
   }
   .player-scrub:hover .player-scrub-track {
@@ -3681,7 +3681,7 @@ button.row:active {
   }
 }
 
-.video-settings button:active {
+.video-settings button:not([aria-pressed="true"]):active {
   background: #ffffff22;
 }
 
@@ -3696,7 +3696,7 @@ button.row:active {
 .video-rate input {
   width: 100%;
   height: 44px;
-  accent-color: #b6f24a;
+  accent-color: var(--accent);
   cursor: pointer;
 }
 

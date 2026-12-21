@@ -28,7 +28,12 @@ export function textPage(res, offset, length = TEXT_CHUNK_BYTES, previousSize = 
 export async function readTextRange(read, offset, end, size, alignStart) {
   let res = await read(offset, end - offset);
   if (alignStart && offset > 0 && res.encoding === 'base64') {
-    const prefix = atob(res.content.slice(0, 4));
+    let prefix;
+    try {
+      prefix = atob(res.content.slice(0, 4));
+    } catch {
+      throw new Error('Could not read this part of the file.');
+    }
     let skip = 0;
     while ((prefix.charCodeAt(skip) & 0xc0) === 0x80) skip++;
     if (skip && offset + skip < end) {

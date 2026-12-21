@@ -3396,3 +3396,37 @@ browserTest('Player: hover previews without seeking and hidden progress stays id
     await server.stop();
   }
 });
+
+browserTest('Player: active playback choices retain contrast on hover and press in light mode', async (_t, tracker) => {
+  const server = await startStaticUiServer();
+  const browser = await launchBrowser();
+  try {
+    const page = tracker.attach(await browser.newPage({ colorScheme: 'light', viewport: { width: 1100, height: 720 } }));
+    await page.goto(server.url + '/?mock=browser-fs#/files/tower/%2Fhome%2Fme%2FVideos%2FHoliday');
+    await page.locator('.grid a.cell[aria-label="Arrival.mp4"]').click();
+    await page.locator('.player-speed-btn').click();
+    await page.evaluate(() => { document.documentElement.dataset.accent = 'blue'; });
+    const selection = page.locator('.video-settings button[aria-pressed=true]');
+    const colors = () => selection.evaluate((el) => {
+      const css = getComputedStyle(el);
+      return [css.backgroundColor, css.color];
+    });
+    const initial = await colors();
+    await selection.hover();
+    assert.deepEqual(await colors(), initial);
+    await page.mouse.down();
+    assert.deepEqual(await colors(), initial);
+    assert.deepEqual(initial, ['rgb(111, 199, 255)', 'rgb(8, 23, 34)']);
+    await page.mouse.up();
+    await page.waitForFunction(() => !history.state?.legionPlaybackSettings);
+    await page.locator('.player-speed-btn').click();
+    const close = page.getByLabel('Close playback settings');
+    await close.hover();
+    await page.mouse.down();
+    assert.equal(await close.evaluate((el) => getComputedStyle(el, '::before').backgroundColor), 'rgba(255, 255, 255, 0.16)');
+    await page.mouse.up();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});

@@ -27,6 +27,8 @@ test('a random seek into a UTF-8 character realigns once and keeps the original 
   assert.deepEqual(calls, [[1, 6], [4, 3]]);
   await assert.rejects(readTextRange(read, 1, 7, 7, false), /plain text/);
   assert.equal(calls.length, 3);
+  const malformed = async () => ({ encoding: 'base64', content: '???' });
+  await assert.rejects(readTextRange(malformed, 1, 7, 7, true), /Could not read/);
 });
 
 test('only the last 40 places are remembered, and returning to the top clears a place', () => {
