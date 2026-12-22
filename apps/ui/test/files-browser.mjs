@@ -471,7 +471,9 @@ browserTest(
     await page.locator('header.top h1', { hasText: 'Archive5000' }).waitFor();
     await page.getByText('Showing 120 of more than 5,000').waitFor();
     await page.getByRole('button', { name: 'Show more' }).click();
-    await page.getByText(/Showing (200|240) of more than 5,000/).waitFor();
+    // The list also loads pages by itself while its end is near the viewport, so a slow runner can
+    // pass 200 before this looks. Any count past the first 120 means more rows were appended.
+    await page.getByText(/Showing (?!120 )[\d,]+ of more than 5,000/).waitFor();
     await page.evaluate(() => {
       const m = document.querySelector('main.main');
       if (m) m.scrollTop = 900;

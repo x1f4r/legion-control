@@ -60,15 +60,25 @@ fn a_session_runs_calls_concurrently_cancels_the_right_one_and_ends_with_its_inp
             .all(|event| event["params"]["kind"] == json!("progress"))
     );
 
+    // On a stalled runner the 0.2 s call can answer before any of the reads below, so keep every
+    // reply seen on the way.
+    let mut replies: std::collections::HashMap<String, Value> = before
+        .into_iter()
+        .filter(|message| message.get("method").is_none())
+        .map(|message| (message["id"].to_string(), message))
+        .collect();
+
     // Make sure the slow call is running before it is cancelled.
     loop {
         let message = session.next();
         if message["method"] == json!("event") && message["params"]["id"] == json!("slow") {
             break;
         }
+        if message.get("method").is_none() {
+            replies.insert(message["id"].to_string(), message);
+        }
     }
     session.send_json(&request(json!(3), "cancel", json!({"id": "slow"})));
-    let mut replies = std::collections::HashMap::new();
     while replies.len() < 3 {
         let message = session.next();
         if message.get("method").is_none() {
