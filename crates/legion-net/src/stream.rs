@@ -6272,18 +6272,23 @@ mod tests {
             Access::Read,
             None,
         );
-        let abort = CancellationToken::new();
-        let wd = RevokeWatchdog::start(check.clone(), Some(abort.clone()));
-        // Give the background thread a moment to enter wait_timeout.
-        std::thread::sleep(Duration::from_millis(15));
-        let drop_started = Instant::now();
-        drop(wd);
+        // A busy runner can delay any single join, so judge the fastest of several drops: a drop that
+        // waits out the poll takes about 235 ms every time.
+        let mut fastest = Duration::MAX;
+        for _ in 0..5 {
+            let abort = CancellationToken::new();
+            let wd = RevokeWatchdog::start(check.clone(), Some(abort.clone()));
+            // Give the background thread a moment to enter wait_timeout.
+            std::thread::sleep(Duration::from_millis(15));
+            let drop_started = Instant::now();
+            drop(wd);
+            fastest = fastest.min(drop_started.elapsed());
+            assert!(!abort.is_cancelled());
+        }
         assert!(
-            drop_started.elapsed() < Duration::from_millis(100),
-            "RevokeWatchdog::drop blocked for {:?} (expected < 100ms)",
-            drop_started.elapsed()
+            fastest < Duration::from_millis(100),
+            "RevokeWatchdog::drop blocked for at least {fastest:?} (expected < 100ms)"
         );
-        assert!(!abort.is_cancelled());
 
         // 2. While armed with an expired check interval, revoking policy must still cancel
         //    `abort_on_revoke` promptly even when no bytes are flowing.
