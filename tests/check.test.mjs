@@ -77,10 +77,19 @@ test('the rust leg runs fmt, every test with Clippy beside them, and the generat
   ]);
 });
 
+test('CI lints for every system at once, and runs only the tests on each', { skip: process.platform === 'win32' }, (t) => {
+  const { run } = scratch(t);
+  assert.deepEqual(run('rust-tests').calls, [
+    'node scripts/check-rust-tests.mjs --workspace',
+    'node scripts/legion-tools-doc.mjs --bin target/debug/legion --check',
+  ]);
+  assert.equal(run('clippy').calls[0], 'cargo fmt --all --check');
+});
+
 test('an unknown component name is refused with usage and exit status 2', { skip: process.platform === 'win32' }, (t) => {
   const { run } = scratch(t);
   const bad = run('unknown');
   assert.equal(bad.status, 2);
-  assert.match(bad.stderr, /Usage: .* \[all\|scripts\|rust\]/);
+  assert.match(bad.stderr, /Usage: .* \[all\|scripts\|rust\|rust-tests\|clippy\]/);
   assert.deepEqual(bad.calls, []);
 });

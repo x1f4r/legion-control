@@ -30,7 +30,7 @@ export const READS = {
 };
 
 // The slowest programs, first in the queue so that none of them is left running alone at the end.
-const FIRST = ['thumb_worker', 'thumb_mem', 'transfer', 'pairing', 'simulator', 'legion_tools', 'exec', 'power', 'stream_relay'];
+const FIRST = ['thumb_worker', 'thumb_mem', 'sync', 'transfer', 'pairing', 'legion_tools', 'exec', 'power', 'stream_relay'];
 
 const REPORT_AFTER_MS = 60_000;
 

@@ -147,6 +147,38 @@ jobs:
         if: ${{ !cancelled() }}
         run: npm --prefix apps/ui/test audit --audit-level=low
 
+  # Clippy links nothing, so one Linux runner lints the code of all three systems in about the time
+  # that Windows took to lint its own, and the tests have the other runners to themselves.
+  clippy:
+    name: Clippy (every system)
+    if: *ordinary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          sh scripts/retry-fetch.sh -- rustup toolchain install
+          sh scripts/retry-fetch.sh -- rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/build/
+            target/*/debug/build/
+            !target/debug/build/legion-*/**
+            !target/*/debug/build/legion-*/**
+          key: rust-lint-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}
+          restore-keys: rust-lint-
+      - run: bash scripts/check.sh clippy
+
   # Everything Rust on one system, built once. Main builds the workspace from scratch, runs every
   # test and leaves behind what it built. A pull request starts from that: it compiles what it
   # changed and runs the test programs that came out different (scripts/check-rust-tests.mjs).
@@ -195,7 +227,7 @@ jobs:
             sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
             sudo rm -f /usr/sbin/policy-rc.d
           fi
-      - run: bash scripts/check.sh rust
+      - run: bash scripts/check.sh rust-tests
         shell: bash
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: older

@@ -10,7 +10,8 @@ held to before it is merged.
     ./scripts/check.sh rust      # cargo fmt, cargo clippy, cargo test, generated tool reference check
 
 `./scripts/check.sh` with no argument runs both legs. CI runs the same legs on Linux, macOS, and
-Windows, together with:
+Windows, except that one Linux runner formats and lints the code of all three (`./scripts/check.sh
+clippy`, which works anywhere), together with:
 
 - each changed crate on its own, and the transfer suites with the features that are off by default;
 - ShellCheck (`shellcheck -S warning` on every tracked `*.sh` file) and PSScriptAnalyzer (`./scripts/check-powershell.ps1` on every tracked `*.ps1` file);

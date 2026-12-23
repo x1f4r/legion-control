@@ -77,11 +77,16 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
   assert.match(job('lint'), /bash scripts\/check\.sh scripts/);
   const rust = job('rust');
   assert.match(rust, /'\["ubuntu-latest", "macos-latest", "windows-latest"\]'/);
-  assert.match(rust, /- run: bash scripts\/check\.sh rust\n/);
+  assert.match(rust, /- run: bash scripts\/check\.sh rust-tests\n/);
   // Only a pull request that touches nothing they read leaves the scripts out on macOS and Windows.
   assert.match(rust, /if: \$\{\{ runner\.os != 'Linux' && steps\.plan\.outputs\.scripts == 'true' \}\}\n +shell: bash\n +run: bash scripts\/check\.sh scripts/);
   const check = read('scripts/check.sh');
   assert.match(check, /cargo fmt --all --check/);
+  // One runner lints what all three systems compile, for the targets that ship.
+  assert.match(job('clippy'), /- run: bash scripts\/check\.sh clippy$/m);
+  const systems = ['x86_64-unknown-linux-gnu', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc'].join(' ');
+  assert.ok(job('clippy').includes(`rustup target add ${systems}\n`));
+  assert.ok(read('scripts/check-clippy.sh').includes(`set -- ${systems}\n`));
   assert.match(check, /node scripts\/check-rust-tests\.mjs --clippy --workspace/);
   assert.match(check, /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
 
@@ -99,7 +104,7 @@ test('main builds from nothing and tests everything, and pull requests start fro
   const rust = job('rust');
   assert.ok(rust.includes("LEGION_TEST_SINCE_SNAPSHOT: ${{ github.event_name == 'pull_request' && '1' || '' }}"));
   // A snapshot is only worth something after every step before it has passed.
-  assert.ok(rust.indexOf('ci-snapshot.mjs save') > rust.indexOf('check.sh rust'));
+  assert.ok(rust.indexOf('ci-snapshot.mjs save') > rust.indexOf('check.sh rust-tests'));
   const save = steps(rust, 6).find(each => each.includes('ci-snapshot.mjs save'));
   assert.doesNotMatch(save, /always\(\)|cancelled\(\)|failure\(\)/);
   assert.match(save, /github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.restored\.outputs\.workspace-found == ''\)/);

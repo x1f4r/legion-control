@@ -39,8 +39,8 @@ test('a program that already passed is left out only when nothing it is made of 
 });
 
 test('the slowest programs start first and the others keep their order', () => {
-  assert.deepEqual(longestFirst(['b', 'simulator', 'a', 'thumb_worker'].map(name => ({ name }))).map(each => each.name),
-    ['thumb_worker', 'simulator', 'b', 'a']);
+  assert.deepEqual(longestFirst(['b', 'sync', 'a', 'thumb_worker'].map(name => ({ name }))).map(each => each.name),
+    ['thumb_worker', 'sync', 'b', 'a']);
 });
 
 // A test that opens a file of another crate, or of the repository, has to say so in READS. Without
