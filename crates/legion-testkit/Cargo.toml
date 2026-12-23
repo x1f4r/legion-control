@@ -1,0 +1,11 @@
+[package]
+name = "legion-testkit"
+description = "Runs the tests of binaries without the standard harness, each in a process of its own and several at once."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

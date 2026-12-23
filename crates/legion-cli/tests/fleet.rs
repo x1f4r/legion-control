@@ -9,7 +9,6 @@ mod common;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -28,11 +27,6 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(HELPER_FLAG) {
         return run_helper(&args[1..]);
     }
-
-    let filter = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
     let tests: &[Test] = &[
         (
             "routes_call_to_remote_node_via_cli_rpc_and_mcp",
@@ -131,36 +125,7 @@ fn main() -> ExitCode {
             pipe_handle_drop_is_non_blocking_and_kills_lingering_child,
         ),
     ];
-
-    let mut failed = Vec::new();
-    let mut ran = 0;
-    for (name, test) in tests {
-        if filter.is_some_and(|f| !name.contains(f)) {
-            continue;
-        }
-        ran += 1;
-        let started = Instant::now();
-        let outcome = catch_unwind(AssertUnwindSafe(test));
-        let verdict = if outcome.is_ok() { "ok" } else { "FAILED" };
-        println!(
-            "test {name} ... {verdict} ({:.2}s)",
-            started.elapsed().as_secs_f64()
-        );
-        if outcome.is_err() {
-            failed.push(*name);
-        }
-    }
-    println!(
-        "\ntest result: {} passed, {} failed",
-        ran - failed.len(),
-        failed.len()
-    );
-    if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        println!("failures: {}", failed.join(", "));
-        ExitCode::FAILURE
-    }
+    legion_testkit::main(tests, |test| test())
 }
 
 /// Cross-platform child helper modes invoked by `fleet.toml` `command = [...]` entries.

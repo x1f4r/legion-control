@@ -30,10 +30,6 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(HELPER_FLAG) {
         return run_helper(&args[1..]);
     }
-    let filter = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
     let tests: &[Test] = &[
         (
             "local_tools_gate_dry_run_policy_and_exclusive_jobs",
@@ -64,35 +60,7 @@ fn main() -> ExitCode {
             switch_looks_at_every_system_however_short_the_wait,
         ),
     ];
-    let mut failed = Vec::new();
-    let mut ran = 0;
-    for (name, test) in tests {
-        if filter.is_some_and(|f| !name.contains(f)) {
-            continue;
-        }
-        ran += 1;
-        let started = Instant::now();
-        let outcome = std::panic::catch_unwind(test);
-        let verdict = if outcome.is_ok() { "ok" } else { "FAILED" };
-        println!(
-            "test {name} ... {verdict} ({:.2}s)",
-            started.elapsed().as_secs_f64()
-        );
-        if outcome.is_err() {
-            failed.push(*name);
-        }
-    }
-    println!(
-        "\ntest result: {} passed, {} failed",
-        ran - failed.len(),
-        failed.len()
-    );
-    if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        println!("failures: {}", failed.join(", "));
-        ExitCode::FAILURE
-    }
+    legion_testkit::main(tests, |test| test())
 }
 
 /// The modes this binary runs in when a node's fleet.toml or a job starts it.

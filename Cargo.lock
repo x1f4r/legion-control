@@ -1126,6 +1126,7 @@ dependencies = [
  "legion-doors",
  "legion-net",
  "legion-os",
+ "legion-testkit",
  "legion-tools",
  "qrcode",
  "serde",
@@ -1226,6 +1227,7 @@ dependencies = [
  "legion-link",
  "legion-os",
  "legion-proto",
+ "legion-testkit",
  "legion-tools",
  "legion-update",
  "legion-xfer",
@@ -1243,6 +1245,7 @@ dependencies = [
 name = "legion-os"
 version = "0.2.1"
 dependencies = [
+ "legion-testkit",
  "libc",
  "nix 0.32.0",
  "process-wrap",
@@ -1286,6 +1289,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "legion-testkit"
+version = "0.2.1"
+
+[[package]]
 name = "legion-tools"
 version = "0.2.1"
 dependencies = [
@@ -1303,6 +1310,7 @@ dependencies = [
  "legion-core",
  "legion-os",
  "legion-proto",
+ "legion-testkit",
  "legion-update",
  "legion-xfer",
  "nix 0.32.0",

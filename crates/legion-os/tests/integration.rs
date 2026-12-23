@@ -36,15 +36,8 @@ fn main() -> ExitCode {
         return run_helper(&mode);
     }
 
-    let filter = env::args().skip(1).find(|arg| !arg.starts_with('-'));
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("failed to build tokio test runtime");
-
     type TestFn = fn() -> Pin<Box<dyn Future<Output = ()>>>;
-    let tests: Vec<(&str, TestFn)> = vec![
+    let tests: &[(&str, TestFn)] = &[
         ("run_argv_echo_env_cwd_stdin_and_exit_code", || {
             Box::pin(test_run_argv_echo_env_cwd_stdin_and_exit_code())
         }),
@@ -145,35 +138,13 @@ fn main() -> ExitCode {
             || Box::pin(test_macos_is_alive_stays_true_until_killed_child_releases_flock()),
         ),
     ];
-
-    let selected: Vec<(&str, TestFn)> = tests
-        .into_iter()
-        .filter(|(name, _)| filter.as_deref().is_none_or(|f| name.contains(f)))
-        .collect();
-
-    println!("running {} integration tests", selected.len());
-    let mut failures = Vec::new();
-    for (name, test_fn) in selected {
-        let start = Instant::now();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.block_on(test_fn());
-        }));
-        match outcome {
-            Ok(()) => println!("test {name} ... ok ({:?})", start.elapsed()),
-            Err(_) => {
-                println!("test {name} ... FAILED ({:?})", start.elapsed());
-                failures.push(name);
-            }
-        }
-    }
-
-    if failures.is_empty() {
-        println!("integration test result: ok");
-        ExitCode::SUCCESS
-    } else {
-        eprintln!("failed integration tests: {}", failures.join(", "));
-        ExitCode::FAILURE
-    }
+    legion_testkit::main(tests, |test| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio test runtime");
+        runtime.block_on(test());
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -15,7 +15,6 @@
 use std::env;
 use std::future::Future;
 use std::io::{Read, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, ExitCode, Stdio};
@@ -41,141 +40,13 @@ pub fn main(tests: &[Test]) -> ExitCode {
     if let Ok(mode) = env::var(HELPER) {
         return helper(&mode, env::args().skip(1).collect());
     }
-    let options = match Options::parse(env::args().skip(1)) {
-        Ok(options) => options,
-        Err(problem) => {
-            eprintln!("error: {problem}");
-            return ExitCode::from(101);
-        }
-    };
-    let chosen: Vec<&Test> = tests
-        .iter()
-        .filter(|(name, _)| options.runs(name))
-        .collect();
-    if options.list {
-        for (name, _) in &chosen {
-            println!("{name}: test");
-        }
-        println!("\n{} tests, 0 benchmarks", chosen.len());
-        return ExitCode::SUCCESS;
-    }
-    println!("\nrunning {} tests", chosen.len());
-    let mut failed = Vec::new();
-    for (name, test) in &chosen {
-        let started = Instant::now();
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(test());
-        }));
-        let verdict = if outcome.is_ok() { "ok" } else { "FAILED" };
-        println!(
-            "test {name} ... {verdict} ({:.1}s)",
-            started.elapsed().as_secs_f64()
-        );
-        if outcome.is_err() {
-            failed.push(*name);
-        }
-    }
-    println!(
-        "\ntest result: {} passed, {} failed",
-        chosen.len() - failed.len(),
-        failed.len()
-    );
-    if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        println!("failures: {}", failed.join(", "));
-        ExitCode::FAILURE
-    }
-}
-
-/// What the arguments a test binary is given ask for, as libtest reads them.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Options {
-    /// Name the tests instead of running them.
-    pub list: bool,
-    /// Only tests whose name contains one of these, or equals one with `exact`.
-    pub filters: Vec<String>,
-    /// Leave out tests whose name contains one of these.
-    pub skip: Vec<String>,
-    /// Filters must match a whole name.
-    pub exact: bool,
-    /// Only ignored tests were asked for, and none of these is.
-    pub only_ignored: bool,
-}
-
-impl Options {
-    /// Reads libtest's arguments. Options that change only how results are shown are accepted and
-    /// have no effect; one this runner does not know is an error, so a misread never passes as a
-    /// run of no tests.
-    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
-        const SHOWN: [&str; 9] = [
-            "--nocapture",
-            "--show-output",
-            "-q",
-            "--quiet",
-            "--include-ignored",
-            "--report-time",
-            "--ensure-time",
-            "--test",
-            "--no-capture",
-        ];
-        const WITH_VALUE: [&str; 6] = [
-            "--format",
-            "--test-threads",
-            "--logfile",
-            "--color",
-            "-Z",
-            "--shuffle-seed",
-        ];
-        let mut options = Options::default();
-        let mut args = args.into_iter();
-        while let Some(arg) = args.next() {
-            let (flag, inline) = match arg.split_once('=') {
-                Some((flag, value)) if arg.starts_with("--") => {
-                    (flag.to_owned(), Some(value.to_owned()))
-                }
-                _ => (arg.clone(), None),
-            };
-            match flag.as_str() {
-                "--list" => options.list = true,
-                "--exact" => options.exact = true,
-                "--ignored" => options.only_ignored = true,
-                "--skip" => {
-                    let value = inline
-                        .or_else(|| args.next())
-                        .ok_or("--skip needs a value")?;
-                    options.skip.push(value);
-                }
-                flag if SHOWN.contains(&flag) || flag == "--shuffle" => {}
-                flag if WITH_VALUE.contains(&flag) => {
-                    if inline.is_none() && args.next().is_none() {
-                        return Err(format!("{flag} needs a value"));
-                    }
-                }
-                flag if flag.starts_with('-') => return Err(format!("unknown option {flag}")),
-                _ => options.filters.push(arg),
-            }
-        }
-        Ok(options)
-    }
-
-    /// Whether the test called `name` is to run.
-    pub fn runs(&self, name: &str) -> bool {
-        let matches = |filter: &String| {
-            if self.exact {
-                name == filter
-            } else {
-                name.contains(filter.as_str())
-            }
-        };
-        !self.only_ignored
-            && (self.filters.is_empty() || self.filters.iter().any(matches))
-            && !self.skip.iter().any(|skip| name.contains(skip.as_str()))
-    }
+    legion_testkit::main(tests, |test| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(test());
+    })
 }
 
 /// The parts a helper child can play.

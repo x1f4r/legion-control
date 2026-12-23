@@ -13,7 +13,9 @@ mod audio_fixtures;
 mod picture_fixtures;
 
 use std::fs;
+use std::future::Future;
 use std::io::Write as _;
+use std::pin::Pin;
 use std::process::{ExitCode, Stdio};
 #[cfg(unix)]
 use std::sync::Arc;
@@ -35,6 +37,9 @@ use serde_json::json;
 #[global_allocator]
 static ALLOCATOR: legion_os::capped_alloc::CappedAlloc =
     legion_os::capped_alloc::CappedAlloc::new();
+
+/// One test: its name and its body.
+type Test = (&'static str, fn() -> Pin<Box<dyn Future<Output = ()>>>);
 
 struct TimeoutGuard;
 
@@ -62,43 +67,111 @@ fn main() -> ExitCode {
     }
     legion_tools::fs::enable_thumb_worker_self();
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("build tokio runtime");
-
-    runtime.block_on(async {
-        test_worker_sandbox_blocks_files_network_and_process_spawn().await;
-        test_worker_sandbox_unavailable_and_dev_override().await;
-        test_ffmpeg_sandbox_blocks_network_and_unauthorized_files().await;
-        test_measured_baseline_and_honest_12mp_never_false_killed().await;
-        test_honest_corpus_all_formats_extremes_sizes_and_fits().await;
-        test_lying_headers_and_sibling_survival().await;
-        test_32_large_files_do_not_inflate_parent_rss().await;
-        test_worker_memory_kill_caches_bad_file_and_keeps_siblings().await;
-        test_worker_timeout_kills_slow_decode().await;
-        test_mpeg_ts_sniffing_in_find_and_thumb().await;
-        test_ffmpeg_blocks_dref_and_pixel_bomb().await;
-        test_video_suite_1080p_4k_hevc10_8k_longgop_and_portrait_rotation().await;
+    let tests: &[Test] = &[
+        (
+            "worker_sandbox_blocks_files_network_and_process_spawn",
+            || Box::pin(worker_sandbox_blocks_files_network_and_process_spawn()),
+        ),
+        ("worker_sandbox_unavailable_and_dev_override", || {
+            Box::pin(worker_sandbox_unavailable_and_dev_override())
+        }),
+        (
+            "ffmpeg_sandbox_blocks_network_and_unauthorized_files",
+            || Box::pin(ffmpeg_sandbox_blocks_network_and_unauthorized_files()),
+        ),
+        (
+            "measured_baseline_and_honest_12mp_never_false_killed",
+            || Box::pin(measured_baseline_and_honest_12mp_never_false_killed()),
+        ),
+        ("honest_corpus_all_formats_extremes_sizes_and_fits", || {
+            Box::pin(honest_corpus_all_formats_extremes_sizes_and_fits())
+        }),
+        ("lying_headers_and_sibling_survival", || {
+            Box::pin(lying_headers_and_sibling_survival())
+        }),
+        ("thirty_two_large_files_do_not_inflate_parent_rss", || {
+            Box::pin(thirty_two_large_files_do_not_inflate_parent_rss())
+        }),
+        (
+            "worker_memory_kill_caches_bad_file_and_keeps_siblings",
+            || Box::pin(worker_memory_kill_caches_bad_file_and_keeps_siblings()),
+        ),
+        ("worker_timeout_kills_slow_decode", || {
+            Box::pin(worker_timeout_kills_slow_decode())
+        }),
+        ("mpeg_ts_sniffing_in_find_and_thumb", || {
+            Box::pin(mpeg_ts_sniffing_in_find_and_thumb())
+        }),
+        ("ffmpeg_blocks_dref_and_pixel_bomb", || {
+            Box::pin(ffmpeg_blocks_dref_and_pixel_bomb())
+        }),
+        (
+            "video_suite_1080p_4k_hevc10_8k_longgop_and_portrait_rotation",
+            || Box::pin(video_suite_1080p_4k_hevc10_8k_longgop_and_portrait_rotation()),
+        ),
         #[cfg(target_os = "linux")]
-        test_external_sigkill_and_sigterm_do_not_poison_bad_cache().await;
+        (
+            "external_sigkill_and_sigterm_do_not_poison_bad_cache",
+            || Box::pin(external_sigkill_and_sigterm_do_not_poison_bad_cache()),
+        ),
         #[cfg(unix)]
-        test_fifo_swap_race_never_hangs_any_fs_or_xfer_tool().await;
-        test_gif_many_extension_blocks_and_32_parallel_workers_stay_within_budget().await;
-        test_worker_cli_rejects_absurd_args_without_allocating().await;
-        test_audio_tags_and_covers_through_real_worker_and_benchmarks().await;
-        test_reply_budget_real_worker_node_memory_and_completion().await;
-        test_in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap().await;
-        test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_uncached().await;
-        test_property_hostile_bounds_through_real_worker().await;
-        test_container_pictures_through_real_worker().await;
-        test_decoder_panics_end_in_a_cached_clean_error().await;
-        test_cap_is_lowered_only_before_the_last_decode().await;
-        test_tiff_layout_bombs_end_before_the_decoder_allocates().await;
-        test_heif_catalogue_bombs_end_before_heic_rs_parses_them().await;
-    });
-
-    ExitCode::SUCCESS
+        ("fifo_swap_race_never_hangs_any_fs_or_xfer_tool", || {
+            Box::pin(fifo_swap_race_never_hangs_any_fs_or_xfer_tool())
+        }),
+        (
+            "gif_many_extension_blocks_and_32_parallel_workers_stay_within_budget",
+            || Box::pin(gif_many_extension_blocks_and_32_parallel_workers_stay_within_budget()),
+        ),
+        ("worker_cli_rejects_absurd_args_without_allocating", || {
+            Box::pin(worker_cli_rejects_absurd_args_without_allocating())
+        }),
+        (
+            "audio_tags_and_covers_through_real_worker_and_benchmarks",
+            || Box::pin(audio_tags_and_covers_through_real_worker_and_benchmarks()),
+        ),
+        (
+            "reply_budget_real_worker_node_memory_and_completion",
+            || Box::pin(reply_budget_real_worker_node_memory_and_completion()),
+        ),
+        (
+            "in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap",
+            || Box::pin(in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap()),
+        ),
+        (
+            "failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_uncached",
+            || {
+                Box::pin(
+                    failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_uncached(),
+                )
+            },
+        ),
+        ("property_hostile_bounds_through_real_worker", || {
+            Box::pin(property_hostile_bounds_through_real_worker())
+        }),
+        ("container_pictures_through_real_worker", || {
+            Box::pin(container_pictures_through_real_worker())
+        }),
+        ("decoder_panics_end_in_a_cached_clean_error", || {
+            Box::pin(decoder_panics_end_in_a_cached_clean_error())
+        }),
+        ("cap_is_lowered_only_before_the_last_decode", || {
+            Box::pin(cap_is_lowered_only_before_the_last_decode())
+        }),
+        ("tiff_layout_bombs_end_before_the_decoder_allocates", || {
+            Box::pin(tiff_layout_bombs_end_before_the_decoder_allocates())
+        }),
+        (
+            "heif_catalogue_bombs_end_before_heic_rs_parses_them",
+            || Box::pin(heif_catalogue_bombs_end_before_heic_rs_parses_them()),
+        ),
+    ];
+    legion_testkit::main(tests, |test| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        runtime.block_on(test());
+    })
 }
 
 fn encode_solid_jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
@@ -235,7 +308,7 @@ fn build_parser_diff_oom_jpeg() -> Vec<u8> {
     out
 }
 
-async fn test_measured_baseline_and_honest_12mp_never_false_killed() {
+async fn measured_baseline_and_honest_12mp_never_false_killed() {
     let baseline = legion_tools::fs::measured_worker_baseline_bytes_for_test();
     let profile = if cfg!(debug_assertions) {
         "debug"
@@ -394,7 +467,7 @@ fn wrap_vp8l_with_vips_trailing_exif(vp8l_file: &[u8], width: u32, height: u32) 
     riff
 }
 
-async fn test_honest_corpus_all_formats_extremes_sizes_and_fits() {
+async fn honest_corpus_all_formats_extremes_sizes_and_fits() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -657,7 +730,7 @@ async fn test_honest_corpus_all_formats_extremes_sizes_and_fits() {
     );
 }
 
-async fn test_lying_headers_and_sibling_survival() {
+async fn lying_headers_and_sibling_survival() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -752,7 +825,7 @@ async fn test_lying_headers_and_sibling_survival() {
     );
 }
 
-async fn test_32_large_files_do_not_inflate_parent_rss() {
+async fn thirty_two_large_files_do_not_inflate_parent_rss() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -803,7 +876,7 @@ async fn test_32_large_files_do_not_inflate_parent_rss() {
     );
 }
 
-async fn test_worker_memory_kill_caches_bad_file_and_keeps_siblings() {
+async fn worker_memory_kill_caches_bad_file_and_keeps_siblings() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -931,7 +1004,7 @@ async fn test_worker_memory_kill_caches_bad_file_and_keeps_siblings() {
     );
 }
 
-async fn test_worker_timeout_kills_slow_decode() {
+async fn worker_timeout_kills_slow_decode() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -1080,7 +1153,7 @@ async fn test_worker_timeout_kills_slow_decode() {
     );
 }
 
-async fn test_mpeg_ts_sniffing_in_find_and_thumb() {
+async fn mpeg_ts_sniffing_in_find_and_thumb() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -1314,7 +1387,7 @@ fn build_mov_with_dref(secret_name: &str) -> Vec<u8> {
     mov
 }
 
-async fn test_ffmpeg_blocks_dref_and_pixel_bomb() {
+async fn ffmpeg_blocks_dref_and_pixel_bomb() {
     let has_ffmpeg = std::process::Command::new("ffmpeg")
         .arg("-version")
         .stdin(Stdio::null())
@@ -1337,8 +1410,6 @@ async fn test_ffmpeg_blocks_dref_and_pixel_bomb() {
     fs::write(&dref_mp4, build_mov_with_dref("secret_frame.jpg")).unwrap();
 
     // 2. MKV containing a 10000x10000 MJPEG frame (100 MP > 64 MP `-max_pixels`): must be blocked!
-    let huge_frame = home.join("huge.jpg");
-    fs::write(&huge_frame, encode_solid_jpeg(10_000, 10_000, [10, 20, 30])).unwrap();
     let bomb_mkv = home.join("bomb.mkv");
     let status = std::process::Command::new("ffmpeg")
         .args([
@@ -1347,17 +1418,22 @@ async fn test_ffmpeg_blocks_dref_and_pixel_bomb() {
             "-loglevel",
             "error",
             "-y",
+            "-f",
+            "lavfi",
             "-i",
-            huge_frame.to_str().unwrap(),
+            "color=c=gray:s=10000x10000",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "yuvj420p",
             "-c:v",
-            "copy",
+            "mjpeg",
             bomb_mkv.to_str().unwrap(),
         ])
         .stdin(Stdio::null())
         .status()
         .unwrap();
-    assert!(status.success(), "ffmpeg failed to mux bomb.mkv");
-    let _ = fs::remove_file(&huge_frame);
+    assert!(status.success(), "ffmpeg failed to write bomb.mkv");
 
     // 3. Normal MP4 video to confirm valid videos still thumbnail cleanly.
     let legit_mp4 = home.join("legit.mp4");
@@ -1442,7 +1518,7 @@ fn ffmpeg_has_encoder(name: &str) -> bool {
         })
 }
 
-async fn test_video_suite_1080p_4k_hevc10_8k_longgop_and_portrait_rotation() {
+async fn video_suite_1080p_4k_hevc10_8k_longgop_and_portrait_rotation() {
     if !ffmpeg_available() {
         return;
     }
@@ -1650,7 +1726,17 @@ fn find_child_thumb_workers(parent_pid: u32) -> Vec<u32> {
 }
 
 #[cfg(target_os = "linux")]
-async fn test_external_sigkill_and_sigterm_do_not_poison_bad_cache() {
+fn cached_entries(cache_dir: &std::path::Path) -> usize {
+    fs::read_dir(cache_dir).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".thumb"))
+            .count()
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn external_sigkill_and_sigterm_do_not_poison_bad_cache() {
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
 
@@ -1675,6 +1761,21 @@ async fn test_external_sigkill_and_sigterm_do_not_poison_bad_cache() {
     let cache_dir = paths.thumb_cache_dir();
     let node = Arc::new(Node::new(paths, legion_tools::registry()));
     let my_pid = std::process::id();
+
+    // The first picture in a process also starts workers that only try the sandbox out. Get them
+    // over with, so that the one killed below is the one decoding the picture.
+    let small = home.join("small.jpg");
+    fs::write(&small, encode_solid_jpeg(64, 64, [1, 2, 3])).unwrap();
+    let warm = node
+        .call(Call::new(
+            Door::Cli,
+            "fs.thumb",
+            json!({"paths": [small.to_string_lossy()], "size": 256}),
+        ))
+        .await
+        .unwrap();
+    assert!(warm["results"][0].get("ok").is_some(), "{warm}");
+    let cached_before = cached_entries(&cache_dir);
 
     for (label, sig) in [("sigkill", Signal::SIGKILL), ("sigterm", Signal::SIGTERM)] {
         let img = home.join(format!("ext_{label}.png"));
@@ -1734,15 +1835,9 @@ async fn test_external_sigkill_and_sigterm_do_not_poison_bad_cache() {
         );
 
         // No bad-file entry may exist on disk for this file.
-        let disk_entries = fs::read_dir(&cache_dir)
-            .map(|it| {
-                it.filter_map(Result::ok)
-                    .filter(|e| e.file_name().to_string_lossy().ends_with(".thumb"))
-                    .count()
-            })
-            .unwrap_or(0);
-        // Only earlier successful positive entries (0 on first iter, 1 on second iter) may exist.
-        let expected_before_retry = usize::from(label == "sigterm");
+        let disk_entries = cached_entries(&cache_dir);
+        // Only earlier successful positive entries may exist: one more on the second iteration.
+        let expected_before_retry = cached_before + usize::from(label == "sigterm");
         assert_eq!(
             disk_entries, expected_before_retry,
             "external {label} must not poison thumb-cache (found {disk_entries} entries)"
@@ -1766,7 +1861,7 @@ async fn test_external_sigkill_and_sigterm_do_not_poison_bad_cache() {
 }
 
 #[cfg(unix)]
-async fn test_fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
+async fn fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -1990,7 +2085,7 @@ fn build_real_valid_16x16_gif_with_n_comments(n_comments: usize) -> Vec<u8> {
     out
 }
 
-async fn test_gif_many_extension_blocks_and_32_parallel_workers_stay_within_budget() {
+async fn gif_many_extension_blocks_and_32_parallel_workers_stay_within_budget() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -2090,7 +2185,7 @@ async fn test_gif_many_extension_blocks_and_32_parallel_workers_stay_within_budg
     }
 }
 
-async fn test_worker_cli_rejects_absurd_args_without_allocating() {
+async fn worker_cli_rejects_absurd_args_without_allocating() {
     let exe = std::env::current_exe().expect("current exe");
     let t0 = Instant::now();
     let out = std::process::Command::new(&exe)
@@ -2125,7 +2220,7 @@ async fn test_worker_cli_rejects_absurd_args_without_allocating() {
     );
 }
 
-async fn test_audio_tags_and_covers_through_real_worker_and_benchmarks() {
+async fn audio_tags_and_covers_through_real_worker_and_benchmarks() {
     use audio_fixtures as af;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2344,7 +2439,7 @@ async fn test_audio_tags_and_covers_through_real_worker_and_benchmarks() {
     );
 }
 
-async fn test_reply_budget_real_worker_node_memory_and_completion() {
+async fn reply_budget_real_worker_node_memory_and_completion() {
     use audio_fixtures as af;
 
     const LINK_LINE_LIMIT: usize = 16 * 1024 * 1024;
@@ -2522,7 +2617,7 @@ async fn test_reply_budget_real_worker_node_memory_and_completion() {
     }
 }
 
-async fn test_in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap() {
+async fn in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap() {
     use audio_fixtures as af;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -2821,7 +2916,7 @@ async fn test_in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mi
     );
 }
 
-async fn test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_uncached() {
+async fn failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_uncached() {
     use audio_fixtures as af;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2875,7 +2970,7 @@ async fn test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_sta
         res1["results"][0]
     );
     assert!(
-        legion_tools::fs::peak_worker_rss_for_test() > 0,
+        legion_tools::fs::worker_runs_for_test() > 0,
         "first request should have run the real worker"
     );
     let count_cache = || {
@@ -2906,7 +3001,7 @@ async fn test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_sta
         .await
         .unwrap();
     assert_eq!(
-        legion_tools::fs::peak_worker_rss_for_test(),
+        legion_tools::fs::worker_runs_for_test(),
         0,
         "second request for cached bad embedded cover must not spawn a worker"
     );
@@ -2950,7 +3045,7 @@ async fn test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_sta
         .unwrap();
     assert!(res_fallback_cached["results"][0].get("ok").is_some());
     assert_eq!(
-        legion_tools::fs::peak_worker_rss_for_test(),
+        legion_tools::fs::worker_runs_for_test(),
         0,
         "subsequent fallback call must hit cached bad embedded + cached folder cover with 0 workers"
     );
@@ -2968,7 +3063,7 @@ async fn test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_sta
         .await
         .unwrap();
     assert!(
-        legion_tools::fs::peak_worker_rss_for_test() > 0,
+        legion_tools::fs::worker_runs_for_test() > 0,
         "different (size, fit) must not share (256, contain) bad entry"
     );
     assert_eq!(count_cache(), before_other + 1);
@@ -3057,7 +3152,7 @@ async fn test_failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_sta
     );
 }
 
-async fn test_property_hostile_bounds_through_real_worker() {
+async fn property_hostile_bounds_through_real_worker() {
     use audio_fixtures as af;
 
     // Each worker enforces its own per-file decode timeout and memory cap; these generous limits
@@ -3504,7 +3599,7 @@ impl Drop for SimulateSandboxGuard {
 /// upright, an expensive preview gets exactly one relaunch with a larger heap cap, a preview that
 /// lies to its decoder is stopped by the allocator cap and remembered as bad while its sibling
 /// succeeds, hostile structures fail cleanly, and the source size limits hold.
-async fn test_container_pictures_through_real_worker() {
+async fn container_pictures_through_real_worker() {
     use base64::Engine as _;
     use picture_fixtures as pf;
 
@@ -4016,7 +4111,7 @@ fn assert_sandbox_blocked(label: &str, out: &legion_os::run::RunOutput) {
     }
 }
 
-async fn test_worker_sandbox_blocks_files_network_and_process_spawn() {
+async fn worker_sandbox_blocks_files_network_and_process_spawn() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -4260,7 +4355,7 @@ async fn test_worker_sandbox_blocks_files_network_and_process_spawn() {
     );
 }
 
-async fn test_worker_sandbox_unavailable_and_dev_override() {
+async fn worker_sandbox_unavailable_and_dev_override() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -4494,7 +4589,7 @@ fn run_dev_override_selftest() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn test_ffmpeg_sandbox_blocks_network_and_unauthorized_files() {
+async fn ffmpeg_sandbox_blocks_network_and_unauthorized_files() {
     let dir = tempfile::tempdir().unwrap();
     let allowed_dir = dir.path().join("media");
     let secret_dir = dir.path().join("secrets");
@@ -4767,7 +4862,7 @@ fn leaks_decoder_internals(text: &str) -> bool {
 /// `failed` error with a fixed message, nothing on stderr, and a bad-file record, both in the
 /// worker and through `fs.thumb`. A planar tiled TIFF, which made `tiff` assert in every build, is
 /// refused before it reaches the decoder.
-async fn test_decoder_panics_end_in_a_cached_clean_error() {
+async fn decoder_panics_end_in_a_cached_clean_error() {
     use picture_fixtures as pf;
 
     let dir = tempfile::tempdir().unwrap();
@@ -4865,7 +4960,7 @@ async fn test_decoder_panics_end_in_a_cached_clean_error() {
 /// can run. Lowering it earlier left a fallback, or a second check of the same picture, under a
 /// cap sized for something else, and valid files died at the allocator cap and were remembered
 /// as bad.
-async fn test_cap_is_lowered_only_before_the_last_decode() {
+async fn cap_is_lowered_only_before_the_last_decode() {
     use picture_fixtures as pf;
 
     let dir = tempfile::tempdir().unwrap();
@@ -4924,7 +5019,7 @@ async fn test_cap_is_lowered_only_before_the_last_decode() {
 /// TIFF layouts that made `tiff` allocate hundreds of MiB, or decode gigabytes of tile padding,
 /// for a tiny picture are refused from the worker's own IFD parse: under the 112 MiB cap the
 /// server gives a first attempt, each ends in an error frame, never at the allocator cap.
-async fn test_tiff_layout_bombs_end_before_the_decoder_allocates() {
+async fn tiff_layout_bombs_end_before_the_decoder_allocates() {
     use picture_fixtures as pf;
 
     let dir = tempfile::tempdir().unwrap();
@@ -4967,7 +5062,7 @@ async fn test_tiff_layout_bombs_end_before_the_decoder_allocates() {
 /// property associations, parameter sets that code a far larger frame than the container
 /// declares) are refused from the worker's own checks: under the 112 MiB cap of a first attempt,
 /// each ends in an error frame within a second, never at the allocator cap.
-async fn test_heif_catalogue_bombs_end_before_heic_rs_parses_them() {
+async fn heif_catalogue_bombs_end_before_heic_rs_parses_them() {
     use picture_fixtures as pf;
 
     let dir = tempfile::tempdir().unwrap();

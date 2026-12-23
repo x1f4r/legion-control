@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use legion_core::CancellationToken;
 use legion_core::proto::{ErrorCode, EventKind};
+use legion_testkit::Options;
 use serde_json::{Value, json};
-use support::{Events, Fixture, HELPER, Options, Test, alive, read_pids, this_binary};
+use support::{Events, Fixture, HELPER, Test, alive, read_pids, this_binary};
 
 fn main() -> ExitCode {
     let tests: &[Test] = &[

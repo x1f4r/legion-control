@@ -17,6 +17,7 @@ legion-link = { path = "crates/legion-link" }
 legion-content = { path = "crates/legion-content" }
 legion-core = { path = "crates/legion-core" }
 legion-net = { path = "crates/legion-net" }
+legion-testkit = { path = "crates/legion-testkit" }
 legion-tools = { path = "crates/legion-tools" }
 legion-update = { path = "crates/legion-update" }
 legion-xfer = { path = "crates/legion-xfer" }

@@ -12,7 +12,6 @@ mod common;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -30,10 +29,6 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(HELPER_FLAG) {
         return helper(&args[1..]);
     }
-    let filter = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
     let tests: &[Test] = &[
         (
             "relayed_get_ranges_keep_open_and_dual_audit",
@@ -116,36 +111,7 @@ fn main() -> ExitCode {
             tunnel_admission_follows_how_the_session_arrived_not_hops,
         ),
     ];
-
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    for &(name, body) in tests {
-        if let Some(f) = filter
-            && !name.contains(f)
-        {
-            continue;
-        }
-        let started = Instant::now();
-        match catch_unwind(AssertUnwindSafe(body)) {
-            Ok(()) => {
-                println!(
-                    "test {name} ... ok ({:.2}s)",
-                    started.elapsed().as_secs_f64()
-                );
-                passed += 1;
-            }
-            Err(_) => {
-                println!("test {name} ... FAILED");
-                failed += 1;
-            }
-        }
-    }
-    println!("\ntest result: {passed} passed, {failed} failed");
-    if failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
+    legion_testkit::main(tests, |test| test())
 }
 
 fn helper(args: &[String]) -> ExitCode {

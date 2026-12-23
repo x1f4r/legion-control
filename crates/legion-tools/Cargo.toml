@@ -53,6 +53,7 @@ nix.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+legion-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal"] }
 
 # These re-execute their own binary as the child processes they need, so they cannot use the
