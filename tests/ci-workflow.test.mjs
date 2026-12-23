@@ -50,11 +50,7 @@ test('every action is pinned to the full commit of the release named beside it',
 test('every job has a time limit, and every checkout leaves no credentials behind', () => {
   assert.ok(all.size >= 6, [...all.keys()].join(', '));
   for (const [id, lines] of all) {
-    if (id === 'rust') {
-      assert.ok(lines.includes("    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 30 }}"), 'allow time for a cold Windows build and cache upload');
-    } else {
-      assert.ok(lines.some(line => /^ {4}timeout-minutes: \d+$/.test(line)), `${id} has no timeout-minutes`);
-    }
+    assert.ok(lines.some(line => /^ {4}timeout-minutes: \d+$/.test(line)), `${id} has no timeout-minutes`);
     lines.forEach((line, at) => {
       if (/uses: actions\/checkout@/.test(line)) assert.match(lines.slice(at + 1, at + 3).join('\n'), /persist-credentials: false/, `${id} keeps the checkout's token`);
     });
@@ -68,76 +64,83 @@ test('a newer push cancels the older run of a pull request, and a push to main i
   assert.match(concurrency, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
 });
 
-test('the scripts and Rust legs run across Linux, macOS and Windows, and UI browser tests run on Linux', () => {
-  const scripts = job('scripts');
-  assert.match(scripts, /os: \[ubuntu-latest, macos-latest, windows-latest\]/);
-  assert.match(scripts, /bash scripts\/check\.sh scripts/);
-
+test('scripts, formatting, lints and Rust tests run on every system, and UI browser tests on Linux', () => {
+  assert.match(job('lint'), /bash scripts\/check\.sh scripts/);
   const rust = job('rust');
-  assert.match(rust, /'?\["ubuntu-latest", "macos-latest", "windows-latest"\]'?|\[ubuntu-latest, macos-latest, windows-latest\]/);
-  const split = "runner.os != 'Linux' && github.event_name != 'workflow_dispatch'";
-  assert.ok(rust.includes("bash scripts/check.sh ${{ " + split + " && 'rust-tests' || 'rust' }}"));
-  assert.ok(scripts.includes("Check formatting and Clippy\n        if: " + split));
-  assert.match(scripts, /cargo fmt --all --check\s+cargo clippy --workspace --all-targets --locked -- -D warnings/);
-  assert.match(read('scripts/check.sh'), /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
-  assert.match(job('rust-link'), /cargo build --lib -p legion-link --features ssh --locked --target aarch64-linux-android/);
-  assert.match(scripts, /Cross-check legion-link for iOS\n +if: runner.os == 'macOS'/);
-  for (const target of ['aarch64-apple-ios', 'aarch64-apple-ios-sim']) {
-    assert.ok(scripts.split('\n').some(line => line.trim() === `cargo build --lib -p legion-link --features ssh --locked --target ${target}`));
-  }
+  assert.match(rust, /'\["ubuntu-latest", "macos-latest", "windows-latest"\]'/);
+  assert.match(rust, /- run: bash scripts\/check\.sh rust\n/);
+  // Only a pull request that touches nothing they read leaves the scripts out on macOS and Windows.
+  assert.match(rust, /if: \$\{\{ runner\.os != 'Linux' && steps\.plan\.outputs\.scripts == 'true' \}\}\n +shell: bash\n +run: bash scripts\/check\.sh scripts/);
+  const check = read('scripts/check.sh');
+  assert.match(check, /cargo fmt --all --check/);
+  assert.match(check, /node scripts\/check-rust-tests\.mjs --clippy --workspace/);
+  assert.match(check, /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
 
-  const ui = job('ui-browser');
-  assert.match(ui, /node --test apps\/ui\/test\/browser-ci\.mjs/);
+  assert.match(job('ui-browser'), /node --test apps\/ui\/test\/browser-ci\.mjs/);
   assert.match(read('apps/ui/test/browser-ci.mjs'), /await import\('\.\/browser\.test\.mjs'\)/);
 });
 
-test('Rust CI keeps all native tests, isolated builds and release throughput checks', () => {
-  const native = job('rust');
-  assert.match(native, /LEGION_TEST_JOBS: .*runner.os == 'Windows' && '3' \|\| '5'/);
-  assert.match(native, /LEGION_TEST_GROUP: .*runner.os == 'Windows' && 'native' \|\| 'all'/);
-  const disk = job('windows-disk');
-  assert.match(disk, /runs-on: windows-latest/);
-  assert.equal(disk.match(/^    if: .+$/m)?.[0], native.match(/^    if: .+$/m)?.[0]);
-  assert.match(disk, /bash scripts\/check\.sh rust/);
-  assert.match(disk, /LEGION_TEST_GROUP: disk/);
-  assert.match(disk, /LEGION_TEST_JOBS: '1'/);
-  const throughput = job('rust-throughput');
-  assert.match(throughput, /\["ubuntu-latest", "windows-latest"\]/);
-  const nativeGate = native.match(/^    if: \$\{\{ (.+) \}\}$/m)[1];
-  assert.equal(throughput.match(/^    if: .+$/m)?.[0], '    if: ${{ !cancelled() && (' + nativeGate + ') }}');
-  assert.match(throughput, /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk/);
-  const resilience = throughput.split('- name: Run Windows sync resilience tests')[1];
-  assert.ok(resilience && !resilience.includes('Measure 1,000-file apply throughput'));
-  assert.ok(resilience.includes("if: ${{ !cancelled() && runner.os == 'Windows' }}"));
-  assert.match(resilience, /bash scripts\/check\.sh rust-tests\s+env:\s+LEGION_TEST_GROUP: resilience\s+LEGION_TEST_JOBS: '1'/);
-  assert.doesNotMatch(native + throughput, /ci-pr-profile|CARGO_PROFILE_RELEASE/);
-  const isolated = job('rust-move-between-places');
-  assert.match(isolated, /cargo test -p legion-net -p legion-cli --features move-between-places --locked/);
-  assert.match(isolated, /for dir in crates\/\*\/; do[\s\S]*cargo test -p "\$crate" --no-run --locked/);
-  // The staggered jobs still run after failures and keep the dispatch filters.
-  const gate = isolated.match(/^    if: \$\{\{ (.+) \}\}$/m)[1];
-  for (const id of ['scripts', 'rust-link', 'script-lint', 'ui-browser', 'audit']) {
-    assert.equal(job(id).match(/^    if: .+$/m)?.[0], '    if: ${{ !cancelled() && (' + gate + ') }}');
+test('main builds from nothing and tests everything, and pull requests start from what it left', () => {
+  const rust = job('rust');
+  const step = (text) => rust.split(/^ {6}- /m).find(each => each.includes(text)) ?? '';
+  const pr = "if: github.event_name == 'pull_request'";
+  // Main must never read a snapshot: it is what vouches for the tests a pull request leaves out.
+  assert.ok(step('id: snapshot').includes(pr));
+  assert.ok(step('ci-snapshot.mjs restore').includes(pr));
+  assert.ok(rust.includes("LEGION_TEST_SINCE_SNAPSHOT: ${{ github.event_name == 'pull_request' && '1' || '' }}"));
+  assert.ok(rust.includes("restore-keys: ${{ github.event_name == 'pull_request' && format("));
+  // A snapshot is only worth something after every step before it has passed.
+  assert.ok(rust.indexOf('ci-snapshot.mjs save') > rust.indexOf('check.sh rust'));
+  assert.doesNotMatch(step('ci-snapshot.mjs save'), /always\(\)|cancelled\(\)|failure\(\)/);
+  assert.match(step('ci-snapshot.mjs save'), /github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.snapshot\.outputs\.cache-matched-key == ''\)/);
+  // A build that carries its commit's revision would never match the snapshot.
+  assert.match(checks, /^ {2}LEGION_BUILD_REV: [0-9a-f]{12}$/m);
+  const old = job('old-snapshots');
+  assert.match(old, /^ {4}if: github\.event_name == 'push'$/m);
+  assert.match(old, /ref=refs\/heads\/main/);
+});
+
+test('the jobs a pull request may leave out are the ones the plan names, and they outlive a failure elsewhere', () => {
+  const planner = job('private-data');
+  assert.ok(planner.indexOf('ci-plan.mjs') < planner.indexOf('check-private-data.mjs'), 'the plan is settled before the check can fail');
+  assert.match(planner, /fetch-depth: 2/);
+  const expected = {
+    'rust-variants': ['features', 'alone'], 'rust-throughput': ['throughput'], 'ui-browser': ['browser'],
+  };
+  for (const [id, outputs] of Object.entries(expected)) {
+    const gate = /^ {4}if: (.+)$/m.exec(job(id))[1];
+    assert.match(gate, /^\$\{\{ !cancelled\(\) && /);
+    assert.deepEqual([...gate.matchAll(/needs\.private-data\.outputs\.(\w+)/g)].map(match => match[1]), outputs, id);
+    for (const output of outputs) assert.ok(planner.includes(`${output}: \${{ steps.plan.outputs.${output} }}`));
   }
+  assert.match(job('rust-variants'), /check-rust-tests\.mjs --clippy -p legion-net -p legion-cli --features move-between-places/);
+  assert.match(job('rust-variants'), /for crate in \$CRATES; do cargo check -p "\$crate" --all-targets --locked; done/);
+  assert.match(job('rust-throughput'), /os: \[ubuntu-latest, windows-latest\]/);
+  assert.match(job('rust-throughput'), /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk/);
+  assert.doesNotMatch(job('rust') + job('rust-throughput'), /ci-pr-profile|CARGO_PROFILE_RELEASE/);
 });
 
 test('the sealed-session interop test runs on Linux against a pinned pre-sealed legion, never skipped', () => {
-  const rust = job('rust-link');
-  assert.match(rust, /runs-on: ubuntu-latest/);
-  assert.match(rust, /cargo build --locked -p legion-cli --bin legion/);
+  const rust = job('rust');
+  assert.ok(rust.includes("LEGION_REQUIRE_REAL_BINARY: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}"));
   const build = /- name: Build a pre-sealed legion for the interop tests\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
-  assert.doesNotMatch(build, /^ +if:/m);
   // Main has sealed sessions itself, so the older peer must be a fixed commit from before them.
-  assert.match(build, /INTEROP_BASE: [0-9a-f]{40}\n/);
+  assert.match(rust, /INTEROP_BASE: [0-9a-f]{40}\n/);
+  assert.match(rust, /key: legion-pre-sealed-\$\{\{ env\.INTEROP_BASE \}\}/);
+  assert.match(build, /if: \$\{\{ runner\.os == 'Linux' && steps\.older\.outputs\.cache-hit != 'true' \}\}/);
   assert.match(build, /git fetch --no-tags --depth=1 origin "\$INTEROP_BASE"/);
-  assert.doesNotMatch(build, /origin main/);
   assert.match(build, /git archive FETCH_HEAD/);
   assert.match(build, /-p legion-cli --bin legion --locked/);
-  assert.match(build, /--target-dir "\$PWD\/target\/main-base"/);
   const link = /- name: Check legion-link with all features\n((?: {8}.*\n)+)/.exec(`${rust}\n`)?.[1] ?? '';
-  assert.match(link, /LEGION_MAIN_BIN="\$PWD\/target\/main-base\/debug\/legion"/);
-  assert.match(link, /LEGION_REQUIRE_REAL_BINARY=1 cargo test -p legion-link --all-features --locked/);
-  assert.ok(rust.indexOf('Build a pre-sealed legion for the interop tests') < rust.indexOf('Check legion-link with all features'));
+  assert.match(link, /if: runner\.os == 'Linux'\n/);
+  assert.match(link, /LEGION_BIN: .*\/target\/debug\/legion\n/);
+  assert.match(link, /LEGION_MAIN_BIN: .*\/target\/legion-pre-sealed\n/);
+  assert.match(link, /node scripts\/check-rust-tests\.mjs --clippy -p legion-link --all-features/);
+  assert.ok(rust.indexOf('bash scripts/check.sh rust') < rust.indexOf('Check legion-link with all features'), 'it starts the program built there');
+});
+
+test('the shipped program holds neither the in-process SSH client nor the test switch', () => {
+  assert.match(job('rust'), /cargo tree -p legion-cli -e normal,build,features --locked[\s\S]*for unwanted in russh 'feature "testing"'/);
 });
 
 test('only private-data reads a repository secret in checks.yml', () => {
@@ -151,8 +154,8 @@ test('only private-data reads a repository secret in checks.yml', () => {
 });
 
 test('every shell script goes through ShellCheck, and every PowerShell script through a pinned PSScriptAnalyzer', () => {
-  assert.match(job('script-lint'), /git ls-files -z -- '\*\.sh' \| xargs -0 shellcheck -S warning/);
-  const powershell = job('script-lint');
+  assert.match(job('lint'), /git ls-files -z -- '\*\.sh' \| xargs -0 shellcheck -S warning/);
+  const powershell = job('lint');
   const versions = [...powershell.matchAll(/PSScriptAnalyzer -RequiredVersion (\S+)/g)].map(match => match[1]);
   assert.equal(versions.length, 2, 'installed and imported at a version named both times');
   assert.equal(versions[0], versions[1]);
@@ -453,7 +456,8 @@ test('legion-app.yml preview desktop builds are workflow_dispatch-only, use vars
 });
 
 test('dependency audit runs cargo-audit, cargo-deny, and npm audit, and every allow-listed advisory gives a reason', () => {
-  const audit = job('audit');
+  const audit = job('lint');
+  assert.match(audit, /sha256sum --check/);
   assert.match(audit, /cargo audit --deny warnings --file Cargo\.lock/);
   assert.match(audit, /cargo audit --deny warnings --file apps\/legion-app\/src-tauri\/Cargo\.lock/);
   assert.match(audit, /cargo deny check/);

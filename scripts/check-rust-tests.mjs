@@ -1,84 +1,155 @@
-// Cargo runs whole test binaries serially, even when they spend most of their time
-// waiting on subprocesses. Let Cargo build the workspace once, then have Cargo run
-// independent targets concurrently, preserving crate cwd, environment and custom harnesses.
-import { execFileSync, spawn } from 'node:child_process';
+// Builds the Rust tests once and runs the test programs side by side, each as Cargo would: in its
+// package's directory, with its own harness. Cargo itself runs them one after another, although
+// most of them spend their time waiting for the programs they start.
+//
+//   node scripts/check-rust-tests.mjs [--clippy] [cargo test arguments, --workspace unless given]
+//
+// With --clippy, Clippy goes over the same selection meanwhile. It runs at the lowest priority, so
+// it gets the processor time the waiting tests leave and takes none from them.
+//
+// With LEGION_TEST_SINCE_SNAPSHOT=1 and a snapshot from main (scripts/ci-snapshot.mjs), a program
+// is left out when it is the very one that already passed there: Cargo did not have to rebuild it,
+// and nothing it reads while it runs has changed. Main itself always runs every one.
+import { spawn } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
+import { changedFiles, readSnapshot, trackedFiles } from './ci-snapshot.mjs';
 
-const jobs = Number(process.env.LEGION_TEST_JOBS);
-if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error('Expected a positive LEGION_TEST_JOBS');
+// What a package's tests read outside its own directory while they run. What they compile in needs
+// no entry: Cargo tracks that. tests/check-rust-tests.test.mjs holds this list to the sources.
+export const READS = {
+  'legion-core': [
+    'crates/legion-content/src/media.rs',
+    'apps/',
+  ],
+  'legion-cli': ['examples/legion/'],
+  // Its interop tests start the legion program, and any crate can be part of that.
+  'legion-link': ['crates/'],
+};
 
-const targets = new Map();
-let complete = false;
-for await (const line of createInterface({ input: process.stdin })) {
-  const { reason, profile, target, executable, package_id, success } = JSON.parse(line);
-  complete = reason === 'build-finished' && success;
-  if (reason !== 'compiler-artifact' || !profile.test || !executable) continue;
-  const [kind] = target.kind;
-  if (kind === 'lib' || kind === 'bin') continue;
-  if (kind !== 'test') throw new Error(`Unhandled test target: ${kind} ${target.name}`);
-  // --workspace --test NAME selects *all* crates with this test name.
-  if (!targets.has(target.name)) targets.set(target.name, new Set());
-  targets.get(target.name).add(package_id);
-}
-if (!complete) throw new Error('Incomplete Cargo test build');
-if (!targets.size) throw new Error('No integration tests found');
+// The slowest programs, first in the queue so that none of them is left running alone at the end.
+const FIRST = ['thumb_worker', 'thumb_mem', 'transfer', 'pairing', 'simulator', 'legion_tools', 'exec', 'power', 'stream_relay'];
 
-// Explicit --test also matches disabled targets (e.g. legion-link's ssh-only
-// pairing test). Only omit a package if Cargo didn't build that named test.
-const { packages } = JSON.parse(execFileSync('cargo', ['metadata', '--no-deps', '--locked', '--format-version=1']));
-// These binaries each take roughly a minute or more on hosted Windows runners.
-// Start them early instead of letting one run alone after the queue drains.
-const longTests = new Set(['thumb_worker', 'review3_resilience', 'review4_resilience']);
-// Each job must see its full selection. Native excludes both disk groups.
-const group = process.env.LEGION_TEST_GROUP || 'all';
-const diskOnly = group === 'disk' || group === 'resilience';
-const disk = new Set(process.argv.slice(2));
-if ((group === 'all') !== (disk.size === 0)) throw new Error('Invalid disk selection');
-for (const name of disk) {
-  if (!targets.has(name)) throw new Error(`Missing disk test: ${name}`);
-}
-const queue = diskOnly ? [] : [['--lib', '--bins'], ['--doc']];
-for (const [name, active] of targets) {
-  if (group === 'native' && disk.has(name)) continue;
-  if (diskOnly && !disk.has(name)) throw new Error(`Unexpected disk test: ${name}`);
-  const args = ['--test', name];
-  for (const pkg of packages) {
-    if (!active.has(pkg.id) && pkg.targets.some(t => t.kind.includes('test') && t.name === name)) {
-      args.push('--exclude', pkg.name);
-    }
+const REPORT_AFTER_MS = 60_000;
+
+/** The test programs and changed binaries named by Cargo's build messages, one JSON per line. */
+export async function builtTests(lines, root) {
+  const tests = [];
+  const rebuilt = new Set();
+  let success = false;
+  for await (const line of lines) {
+    if (!line.startsWith('{')) continue;
+    const { reason, profile, target, executable, manifest_path, fresh, success: ok } = JSON.parse(line);
+    if (reason === 'build-finished') success = ok;
+    if (reason !== 'compiler-artifact' || !executable) continue;
+    const directory = path.dirname(manifest_path);
+    const pkg = path.basename(directory);
+    if (profile.test) {
+      tests.push({ pkg, name: target.name, kind: target.kind[0], executable, directory, fresh });
+    } else if (!fresh) rebuilt.add(pkg);
   }
-  if (longTests.has(name)) queue.unshift(args);
-  else queue.push(args);
+  if (!success) throw new Error('The test build did not finish');
+  if (!tests.length) throw new Error('No tests found');
+  for (const test of tests) test.inside = `${path.relative(root, test.directory).split(path.sep).join('/')}/`;
+  return { tests, rebuilt };
 }
 
-async function run(selection) {
-  const child = spawn('cargo', ['test', '--workspace', '--locked', '--no-fail-fast', ...selection], {
-    stdio: ['inherit', 'pipe', 'pipe'],
+/** The tests something changed for since the snapshot the build started from. */
+export function affected({ tests, rebuilt }, changed) {
+  return tests.filter(test => {
+    if (!test.fresh || rebuilt.has(test.pkg)) return true;
+    const reads = [test.inside, ...(READS[test.pkg] ?? [])];
+    return changed.some(file => reads.some(each => file.startsWith(each)));
   });
-  // Concurrent harnesses can otherwise splice partial test results into one line.
-  createInterface({ input: child.stdout }).on('line', line => console.log(line));
-  createInterface({ input: child.stderr }).on('line', line => console.error(line));
-  const status = await new Promise((resolve, reject) => {
-    child.once('error', reject);
-    child.once('close', resolve);
+}
+
+export function longestFirst(tests) {
+  const rank = ({ name }) => (FIRST.includes(name) ? FIRST.indexOf(name) : FIRST.length);
+  return [...tests].sort((a, b) => rank(a) - rank(b));
+}
+
+function start(command, args, options) {
+  const child = spawn(command, args, options);
+  return { child, done: new Promise(resolve => {
+    child.once('error', error => resolve(`could not start: ${error.message}`));
+    child.once('close', (code, signal) => resolve(code === 0 ? null : signal ? `ended by ${signal}` : `exit code ${code}`));
+  }) };
+}
+
+const grouped = process.env.GITHUB_ACTIONS === 'true';
+
+/** Runs one program and prints its output in one piece when it is over. */
+async function run({ label, command, args = [], cwd, env, idle = false }) {
+  const began = Date.now();
+  const output = [];
+  const { child, done } = start(command, args, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  // The programs it starts inherit this on every system.
+  if (idle && child.pid) try { os.setPriority(child.pid, os.constants.priority.PRIORITY_LOW); } catch { /* it already ended */ }
+  child.stdout.on('data', data => output.push(data));
+  child.stderr.on('data', data => output.push(data));
+  const report = setInterval(() => {
+    console.log(`${label} is still running after ${Math.round((Date.now() - began) / 1000)} s`);
+  }, REPORT_AFTER_MS);
+  const problem = await done;
+  clearInterval(report);
+  const seconds = (Date.now() - began) / 1000;
+  const text = Buffer.concat(output).toString('utf8').trimEnd();
+  const title = `${problem ? 'FAILED' : 'ok'} ${label} (${seconds.toFixed(1)} s)`;
+  if (problem) console.log(`${title}: ${problem}\n${text}\n`);
+  else console.log(grouped ? `::group::${title}\n${text}\n::endgroup::` : title);
+  return { label, seconds, problem };
+}
+
+async function main(args) {
+  const root = process.cwd();
+  const clippy = args.includes('--clippy');
+  let selection = args.filter(arg => arg !== '--clippy');
+  if (!selection.some(arg => arg === '--workspace' || arg === '-p')) selection = ['--workspace', ...selection];
+  const jobs = Number(process.env.LEGION_TEST_JOBS || os.availableParallelism() + 1);
+  if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error('LEGION_TEST_JOBS must be a positive number');
+
+  const began = Date.now();
+  const { child, done } = start('cargo',
+    ['test', ...selection, '--locked', '--no-run', '--message-format=json-render-diagnostics'],
+    { stdio: ['ignore', 'pipe', 'inherit'] });
+  const built = await builtTests(createInterface({ input: child.stdout }), root);
+  const problem = await done;
+  if (problem) throw new Error(`The test build failed: ${problem}`);
+  console.log(`Built ${built.tests.length} test programs in ${((Date.now() - began) / 1000).toFixed(1)} s`);
+
+  let chosen = built.tests;
+  const snapshot = process.env.LEGION_TEST_SINCE_SNAPSHOT === '1' ? readSnapshot(root) : null;
+  if (snapshot) {
+    chosen = affected(built, changedFiles(snapshot, trackedFiles(root)));
+    const left = built.tests.filter(test => !chosen.includes(test)).map(({ pkg, name }) => `${pkg}/${name}`);
+    if (left.length) console.log(`Unchanged since they passed on main, not run again (${left.length}): ${left.join(', ')}`);
+  }
+
+  const queue = longestFirst(chosen).map(({ pkg, name, executable, directory }) => ({
+    label: `${pkg}/${name}`, command: executable, cwd: directory, env: { CARGO_MANIFEST_DIR: directory },
+  }));
+  queue.push({ label: 'doc tests', command: 'cargo', args: ['test', ...selection, '--locked', '--doc'], cwd: root });
+  const results = [];
+  const testing = Date.now();
+  const lint = clippy && run({
+    label: 'clippy', command: 'cargo', cwd: root, idle: true,
+    args: ['clippy', ...selection, '--all-targets', '--locked', '--', '-D', 'warnings'],
   });
-  if (status !== 0) {
-    console.error(`Failed: cargo test --workspace ${selection.join(' ')}`);
+  await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, async () => {
+    while (queue.length) results.push(await run(queue.shift()));
+  }));
+  if (lint) results.push(await lint);
+
+  const slowest = [...results].sort((a, b) => b.seconds - a.seconds).slice(0, 8);
+  console.log(`\nRan ${results.length} programs in ${((Date.now() - testing) / 1000).toFixed(1)} s. Slowest:`);
+  for (const { label, seconds } of slowest) console.log(`  ${seconds.toFixed(1).padStart(6)} s  ${label}`);
+  const failed = results.filter(result => result.problem);
+  if (failed.length) {
+    console.error(`\nFailed: ${failed.map(result => result.label).join(', ')}`);
     process.exitCode = 1;
   }
 }
 
-// Sync deadlines and the one-second watchdog check are sensitive to disk load.
-// Run each alone before starting the parallel workers, including when a previous suite failed.
-if (!diskOnly) {
-  for (const name of ['transfer', 'pairing', 'keep_open']) {
-    const index = queue.findIndex(args => args[1] === name);
-    if (index < 0) throw new Error(`Missing ${name} suite`);
-    await run(queue.splice(index, 1)[0]);
-  }
-}
-async function worker() {
-  while (queue.length) await run(queue.shift());
-}
-
-await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, worker));
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv.slice(2));

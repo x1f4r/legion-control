@@ -12,11 +12,15 @@ held to before it is merged.
 `./scripts/check.sh` with no argument runs both legs. CI runs the same legs on Linux, macOS, and
 Windows, together with:
 
-- `legion-link` cross-compilation checks for Android and iOS targets;
+- each changed crate on its own, and the transfer suites with the features that are off by default;
 - ShellCheck (`shellcheck -S warning` on every tracked `*.sh` file) and PSScriptAnalyzer (`./scripts/check-powershell.ps1` on every tracked `*.ps1` file);
 - headless browser end-to-end UI tests (`node --test apps/ui/test/browser.test.mjs`);
 - real-SSH end-to-end tests (`.github/workflows/legion-e2e.yml`) on Linux, macOS, and Windows;
 - Linux `.deb` and Arch `PKGBUILD` container verification (`.github/workflows/legion-packages.yml`).
+
+A pull request starts from what the last run on main built, compiles what it changed, and leaves out
+the test programs that came out the same as on main (`scripts/check-rust-tests.mjs`) and the jobs it
+cannot affect (`scripts/ci-plan.mjs`). Main builds from nothing and runs everything.
 
 When you add or change a built-in tool or its schema, regenerate the tool reference before
 committing:
