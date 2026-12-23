@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { builtFrom, crateGraph } from '../scripts/ci-plan.mjs';
 
 // What CI does cannot run here, but what it is told to do can be read. These hold the workflow to
 // the rules its comments state, so a change that breaks one fails on the desk and not in the run.
@@ -9,7 +10,9 @@ const repository = path.resolve(import.meta.dirname, '..');
 // A Windows checkout may give the workflow CRLF line endings; every rule below is read per line.
 const read = (file) => fs.readFileSync(path.join(repository, file), 'utf8').replaceAll('\r\n', '\n');
 const workflows = fs.readdirSync(path.join(repository, '.github', 'workflows')).filter(name => /\.ya?ml$/.test(name)).map(name => `.github/workflows/${name}`);
+const actions = fs.globSync('.github/actions/*/action.yml', { cwd: repository });
 const checks = read('.github/workflows/checks.yml');
+const rustAction = read('.github/actions/rust/action.yml');
 
 // The jobs of a workflow by id, each as its lines, read by indentation: a job is a key two spaces
 // in under `jobs:`, and every line after it that is indented further, or blank, is the job's.
@@ -33,8 +36,14 @@ const job = (id) => {
 
 test('every action is pinned to the full commit of the release named beside it', () => {
   const pins = new Map();
-  for (const file of workflows) {
+  for (const file of [...workflows, ...actions]) {
     for (const line of read(file).split('\n').filter(each => /^\s*-?\s*uses:/.test(each))) {
+      // One of our own comes with the checkout.
+      const own = /uses: \.\/(\.github\/actions\/[\w-]+)$/.exec(line)?.[1];
+      if (own) {
+        assert.ok(fs.existsSync(path.join(repository, own, 'action.yml')), `${file}: ${own} does not exist`);
+        continue;
+      }
       const pin = /^\s*-?\s*uses: ([\w.-]+\/[\w.-]+(?:\/[\w.-]+)*)@([0-9a-f]{40}) # (v\d+\.\d+\.\d+)$/.exec(line);
       assert.ok(pin, `${file}: ${line.trim()} is not pinned to a commit with its version beside it`);
       // An action of one repository at two commits is a pin that was only half updated.
@@ -81,23 +90,37 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
 });
 
 test('main builds from nothing and tests everything, and pull requests start from what it left', () => {
-  const rust = job('rust');
-  const step = (text) => rust.split(/^ {6}- /m).find(each => each.includes(text)) ?? '';
-  const pr = "if: github.event_name == 'pull_request'";
+  const steps = (text, indent) => text.split(new RegExp(`^ {${indent}}- `, 'm'));
+  const step = (text) => steps(rustAction, 4).find(each => each.includes(text)) ?? '';
   // Main must never read a snapshot: it is what vouches for the tests a pull request leaves out.
-  assert.ok(step('id: snapshot').includes(pr));
-  assert.ok(step('ci-snapshot.mjs restore').includes(pr));
+  assert.match(step('id: workspace'), /if: github\.event_name == 'pull_request'\n/);
+  assert.match(step('ci-snapshot.mjs restore'), /^if: github\.event_name == 'pull_request'\n/);
+  assert.match(step('id: deps'), /restore-keys: \$\{\{ github\.event_name == 'pull_request' && format\(/);
+  const rust = job('rust');
   assert.ok(rust.includes("LEGION_TEST_SINCE_SNAPSHOT: ${{ github.event_name == 'pull_request' && '1' || '' }}"));
-  assert.ok(rust.includes("restore-keys: ${{ github.event_name == 'pull_request' && format("));
   // A snapshot is only worth something after every step before it has passed.
   assert.ok(rust.indexOf('ci-snapshot.mjs save') > rust.indexOf('check.sh rust'));
-  assert.doesNotMatch(step('ci-snapshot.mjs save'), /always\(\)|cancelled\(\)|failure\(\)/);
-  assert.match(step('ci-snapshot.mjs save'), /github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.snapshot\.outputs\.cache-matched-key == ''\)/);
-  // A build that carries its commit's revision would never match the snapshot.
-  assert.match(checks, /^ {2}LEGION_BUILD_REV: [0-9a-f]{12}$/m);
+  const save = steps(rust, 6).find(each => each.includes('ci-snapshot.mjs save'));
+  assert.doesNotMatch(save, /always\(\)|cancelled\(\)|failure\(\)/);
+  assert.match(save, /github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.restored\.outputs\.workspace-found == ''\)/);
+  // The snapshot fits only a build with the same revision, and with the settings the action makes.
+  const revision = /^ {2}LEGION_BUILD_REV: ([0-9a-f]{12})$/m.exec(checks)[1];
+  assert.ok(read('scripts/ci-node.sh').includes(`\nLEGION_BUILD_REV=${revision} cargo test --workspace --locked --no-run --test setup\n`));
+  assert.match(rustAction, /CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0/);
+  // Whoever only needs the program builds it that way too, rather than most of the workspace again.
+  for (const file of workflows.filter(each => /\/(checks|legion-app|legion-e2e)\.yml$/.test(each))) {
+    assert.doesNotMatch(read(file), /cargo build --locked --bin legion/, file);
+  }
   const old = job('old-snapshots');
   assert.match(old, /^ {4}if: github\.event_name == 'push'$/m);
   assert.match(old, /ref=refs\/heads\/main/);
+});
+
+test('the e2e scenario runs for every crate the program is built from', () => {
+  const paths = /^ {2}pull_request:\n {4}paths:\n((?: {6}.*\n)+)/m.exec(read('.github/workflows/legion-e2e.yml'))[1];
+  const crates = [...paths.matchAll(/- crates\/([\w-]+)\/\*\*/g)].map(match => match[1]);
+  // The testkit is only ever part of a test.
+  assert.deepEqual(crates, [...builtFrom(crateGraph(repository), ['legion-cli'])].filter(name => name !== 'legion-testkit').sort());
 });
 
 test('the jobs a pull request may leave out are the ones the plan names, and they outlive a failure elsewhere', () => {
@@ -240,7 +263,8 @@ test('legion-app.yml covers every platform with timeouts, credential-free checko
   assert.match(appJobs.get('ios').join('\n'), /rm -rf src-tauri\/gen\/apple\/build/);
   const ipa = appJobs.get('ios-ipa').join('\n');
   const iosGate = appJobs.get('ios').find(line => line.startsWith('    if: ')).slice(8);
-  assert.equal(ipa.match(/^    if: .+$/m)?.[0], '    if: ${{ !cancelled() && (' + iosGate + ') }}');
+  // A pull request builds the same app for the simulator, and main for a device as well.
+  assert.equal(ipa.match(/^    if: .+$/m)?.[0], `    if: \${{ github.event_name != 'pull_request' && ${iosGate} }}`);
   assert.match(ipa, /rm -rf src-tauri\/gen\/apple\/build/);
   assert.match(ipa, /cargo tauri ios build --target aarch64 --no-sign --ci/);
   assert.match(ipa, /check-binary-paths\.mjs/);
@@ -416,11 +440,12 @@ test('legion-app.yml preview desktop builds are workflow_dispatch-only, use vars
   ];
   for (const [jobId, osName, artifactName] of desktopExpectations) {
     const body = appJobs.get(jobId).join('\n');
-    const previewGateRe = /if: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.preview \}\}/g;
+    const previewGateRe = /if: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.preview && matrix\.phase == 'bundle' \}\}/g;
     const gateCount = (body.match(previewGateRe) ?? []).length;
     assert.equal(
       gateCount,
-      3,
+      // Linux also installs what its static node is linked with.
+      jobId === 'linux-desktop' ? 4 : 3,
       `legion-app.yml:${jobId} must gate validate, build, and upload preview steps on workflow_dispatch && inputs.preview`,
     );
     assert.match(
@@ -543,31 +568,35 @@ test('the node, UI and native app packages advertise the same release version', 
   }
 });
 
-test('only PR checks use the fast profile and desktop PRs still exercise both packaging and updates', () => {
+test('only builds that nobody installs use the fast profile', () => {
   for (const file of workflows) {
     for (const [id, lines] of jobs(read(file))) {
       for (const step of lines.join('\n').split(/^      - /m)) {
-        if (step.includes('bash scripts/ci-pr-profile.sh')) {
-          assert.match(step, /^        if: github\.event_name == 'pull_request'$/m, `${file}: ${id}`);
-        }
+        if (!step.includes('bash scripts/ci-pr-profile.sh')) continue;
+        const update = file.endsWith('/legion-app.yml') ? " || matrix.phase == 'update'" : '';
+        assert.ok(step.includes(`\n        if: github.event_name == 'pull_request'${update}\n`), `${file}: ${id}`);
       }
     }
   }
+  // Dependencies built that way are kept apart from those of a bundle that ships.
+  assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-${{ github.event_name != 'pull_request' && matrix.phase == 'bundle' && 'shipped' || 'fast' }}-"));
+});
+
+test('each desktop job tries the app, its bundle and its update as the plan says', () => {
   const app = jobs(read('.github/workflows/legion-app.yml'));
+  for (const id of ['rust-check', 'android', 'linux-desktop', 'ios', 'ios-ipa', 'macos-desktop', 'windows-desktop']) {
+    assert.match(app.get(id).join('\n'), /^ {4}needs: plan$/m, id);
+  }
   for (const platform of ['linux', 'macos', 'windows']) {
     const desktop = app.get(`${platform}-desktop`).join('\n');
     assert.match(desktop, /fail-fast: false/);
-    if (platform === 'macos') {
-      const bundle = app.get('macos-bundle').join('\n');
-      assert.ok(desktop.includes(`github.event_name == 'pull_request' && '["update"]' || '["full"]'`));
-      assert.match(desktop, /steps: &macos_steps/);
-      assert.match(bundle, /^    if: github\.event_name == 'pull_request'$/m);
-      assert.match(bundle, /phase: \[bundle\]/);
-      assert.match(bundle, /steps: \*macos_steps/);
-    } else {
-      assert.ok(desktop.includes(`github.event_name == 'pull_request' && '["bundle","update"]' || '["full"]'`));
-    }
-    assert.match(desktop, /- id: build\n +if: matrix.phase != 'update'/);
-    assert.match(desktop, /- name: Verify .* self-update from local node .*\n +if: matrix.phase != 'bundle'/);
+    assert.ok(desktop.includes(`phase: \${{ fromJSON(needs.plan.outputs.${platform}) }}`));
+    assert.match(desktop, platform === 'linux' ? /- id: build\n +if: matrix.phase != 'update'/ : /- id: build\n +if: matrix.phase == 'bundle'/);
+    assert.match(desktop, /- name: Verify .* self-update from local node .*\n +if: matrix.phase == 'update'/);
+  }
+  for (const platform of ['macos', 'windows']) {
+    const desktop = app.get(`${platform}-desktop`).join('\n');
+    assert.match(desktop, /- name: Run unit tests .*\n +if: matrix.phase != 'update'/);
+    assert.match(desktop, /- name: Launch the debug app, verify content media decoding and IPC isolation\n +if: matrix.phase != 'update'/);
   }
 });

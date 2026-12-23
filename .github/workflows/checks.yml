@@ -53,6 +53,7 @@ concurrency:
   group: checks-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # Every action is pinned to the commit of the release named beside it, so a tag that moves cannot
+# change what runs here. Dependabot (.github/dependabot.yml) proposes the updates.
 jobs:
   # Which of the other jobs a pull request can affect is settled here, in passing, by the job that
   # is over first. Its verdict on private data holds none of them up.
@@ -177,36 +178,8 @@ jobs:
       - id: plan
         shell: bash
         run: node scripts/ci-plan.mjs >> "$GITHUB_OUTPUT"
-      # The runners come with rustup, so the toolchain is installed through it rather than through an
-      # action that would be one more thing to pin. rust-toolchain.toml names the release and its
-      # components, so CI builds with the compiler a local checkout does.
-      - name: Install Rust
-        shell: bash
-        run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      # What the workspace depends on. Only pull requests make do with an older lockfile's outputs:
-      # packed again beside the new ones they once grew a macOS cache to 1.3 GB.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: deps
-        with: &deps
-          path: &deps_paths |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
-          key: rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: ${{ github.event_name == 'pull_request' && format('rust-deps-{0}-{1}-', runner.os, runner.arch) || '' }}
-      # The workspace itself, as main last built and tested it.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: snapshot
-        if: github.event_name == 'pull_request'
-        with: &snapshot
-          path: &snapshot_paths target/debug/build/legion-*/
-          key: rust-workspace-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: rust-workspace-${{ runner.os }}-${{ runner.arch }}-
-      - name: Date unchanged files back
-        if: github.event_name == 'pull_request'
-        run: node scripts/ci-snapshot.mjs restore
+      - uses: ./.github/actions/rust
+        id: restored
       - name: Test the scripts and the UI's own code
         if: ${{ runner.os != 'Linux' && steps.plan.outputs.scripts == 'true' }}
         shell: bash
@@ -320,17 +293,22 @@ jobs:
           }
       # Kept by main for every pull request. One that found nothing to start from keeps its own.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ steps.deps.outputs.cache-hit != 'true' && (github.event_name == 'push' || steps.deps.outputs.cache-matched-key == '') }}
+        if: ${{ steps.restored.outputs.deps-exact != 'true' && (github.event_name == 'push' || steps.restored.outputs.deps-found == '') }}
         with:
-          path: *deps_paths
-          key: ${{ steps.deps.outputs.cache-primary-key }}
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/build/
+            !target/debug/build/legion-*/**
+          key: ${{ steps.restored.outputs.deps-key }}
       - id: keep
-        if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && steps.snapshot.outputs.cache-matched-key == '') }}
+        if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && steps.restored.outputs.workspace-found == '') }}
         run: node scripts/ci-snapshot.mjs save
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.keep.outcome == 'success'
         with:
-          path: *snapshot_paths
+          path: target/debug/build/legion-*/
           key: rust-workspace-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
 
   # Pull requests start from the newest snapshot only, and the older ones would push the other
@@ -368,11 +346,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Install Rust
-        shell: bash
-        run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: *deps
+      - uses: ./.github/actions/rust
       - name: Check and test move-between-places
         if: needs.private-data.outputs.features == 'true'
         run: node scripts/check-rust-tests.mjs --clippy -p legion-net -p legion-cli --features move-between-places
@@ -427,24 +401,14 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Install Rust
-        shell: bash
-        run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: *deps
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'pull_request'
-        with: *snapshot
-      - name: Date unchanged files back
-        if: github.event_name == 'pull_request'
-        run: node scripts/ci-snapshot.mjs restore
-      # The same build as in the Rust job, so that its snapshot serves here too: a test that starts
-      # the program makes Cargo build it.
+      - uses: ./.github/actions/rust
       - name: Build legion
-        run: cargo test --workspace --locked --no-run --test setup
+        run: bash scripts/ci-node.sh
       - name: Install browser test driver
         run: sh scripts/retry-fetch.sh -- npm --prefix apps/ui/test ci
       - name: Run headless browser end-to-end test
+        env:
+          LEGION_BIN: ${{ github.workspace }}/target/debug/legion
         run: node --test apps/ui/test/browser-ci.mjs
 
   macos-pipe-relay:

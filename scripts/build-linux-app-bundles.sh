@@ -5,12 +5,16 @@
 #
 # Usage:
 #   scripts/build-linux-app-bundles.sh [--sequence <YYYYMMDDHHMM>] [--build-log <path>] [--preview-key <pubkey.pem>]
+#                                      [--version <x.y.z>] [--bundles <deb,appimage>]
 #
 # Optional environment variables:
 #   LEGION_BUILD_SEQUENCE   Positive update sequence (overridden by --sequence).
 #   LEGION_BUILD_REV        Git revision embedded in the app (defaults to git HEAD).
 #   LEGION_APP_U22_CACHE    Host cache directory for the container's tauri-cli binary
 #                           (default: ${XDG_CACHE_HOME:-$HOME/.cache}/legion-app-u22).
+#   LEGION_APP_U22_CONTAINER  Name of a container to build in, started when it is missing and left
+#                           running. Several builds with the same preview key can share one, which
+#                           installs the build packages once. Remove it with docker rm --force.
 #
 # Preview update keys are only forwarded when explicitly passed via --preview-key so
 # ordinary release-keyed builds can never inherit LEGION_PREVIEW_UPDATE_KEY from the shell.
@@ -24,6 +28,8 @@ die() {
 SEQUENCE="${LEGION_BUILD_SEQUENCE:-}"
 BUILD_LOG=""
 PREVIEW_KEY=""
+VERSION=""
+BUNDLES="deb,appimage"
 
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
@@ -54,9 +60,19 @@ while [[ "$#" -gt 0 ]]; do
       PREVIEW_KEY="${1#--preview-key=}"
       shift
       ;;
+    --version)
+      [[ "$#" -ge 2 ]] || die "--version requires a value."
+      VERSION="$2"
+      shift 2
+      ;;
+    --bundles)
+      [[ "$#" -ge 2 ]] || die "--bundles requires a value."
+      BUNDLES="$2"
+      shift 2
+      ;;
     -h|--help)
       cat <<'EOF'
-Usage: scripts/build-linux-app-bundles.sh [--sequence <YYYYMMDDHHMM>] [--build-log <path>] [--preview-key <pubkey.pem>]
+Usage: scripts/build-linux-app-bundles.sh [--sequence <YYYYMMDDHHMM>] [--build-log <path>] [--preview-key <pubkey.pem>] [--version <x.y.z>] [--bundles <deb,appimage>]
 EOF
       exit 0
       ;;
@@ -97,7 +113,7 @@ if [[ -z "$BUILD_REV" ]] && command -v git >/dev/null 2>&1 \
   BUILD_REV="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)"
 fi
 
-BASE_VER="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "${REPO_ROOT}/apps/legion-app/src-tauri/Cargo.toml")"
+BASE_VER="${VERSION:-$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "${REPO_ROOT}/apps/legion-app/src-tauri/Cargo.toml")}"
 [[ -n "$BASE_VER" ]] || die "Could not read version from apps/legion-app/src-tauri/Cargo.toml."
 
 TAURI_CFG=""
@@ -126,9 +142,10 @@ DOCKER_ENVS=(
   -e "LEGION_BUILD_REV=${BUILD_REV}"
   -e "LEGION_BUILD_SEQUENCE=${SEQUENCE}"
   -e "TAURI_CFG=${TAURI_CFG}"
+  -e "BUNDLES=${BUNDLES}"
 )
-# Only CI sets these overrides for disposable pull request builds.
-if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
+# Only scripts/ci-pr-profile.sh sets these overrides, for builds that nobody installs.
+if [[ -n ${LEGION_DISPOSABLE_BUILD:-} ]]; then
   DOCKER_ENVS+=(-e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e CARGO_PROFILE_RELEASE_OPT_LEVEL)
 fi
 if [[ -n "$PREVIEW_KEY" ]]; then
@@ -156,23 +173,25 @@ cleanup_ownership() {
 }
 trap cleanup_ownership EXIT
 
-sh /workspace/legion-control/scripts/retry-fetch.sh -- apt-get update -qq
-sh /workspace/legion-control/scripts/retry-fetch.sh --quiet -- apt-get install -y -qq --no-install-recommends \
-  build-essential \
-  ca-certificates \
-  curl \
-  dpkg-dev \
-  file \
-  libayatana-appindicator3-dev \
-  libgtk-3-dev \
-  librsvg2-dev \
-  libssl-dev \
-  libwebkit2gtk-4.1-dev \
-  libxdo-dev \
-  patchelf \
-  pkg-config \
-  squashfs-tools \
-  xdg-utils
+if ! dpkg -s libwebkit2gtk-4.1-dev >/dev/null 2>&1; then
+  sh /workspace/legion-control/scripts/retry-fetch.sh -- apt-get update -qq
+  sh /workspace/legion-control/scripts/retry-fetch.sh --quiet -- apt-get install -y -qq --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    curl \
+    dpkg-dev \
+    file \
+    libayatana-appindicator3-dev \
+    libgtk-3-dev \
+    librsvg2-dev \
+    libssl-dev \
+    libwebkit2gtk-4.1-dev \
+    libxdo-dev \
+    patchelf \
+    pkg-config \
+    squashfs-tools \
+    xdg-utils
+fi
 
 export HOME=/home/me
 export CARGO_HOME=/u22-cache/cargo-home
@@ -200,7 +219,7 @@ rm -rf src-tauri/target/release/bundle
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${HOME}=/build/home --remap-path-prefix=${CARGO_HOME}=/cargo --remap-path-prefix=/workspace/legion-control=/build"
 export APPIMAGE_EXTRACT_AND_RUN=1
 
-BUILD_ARGS=(build --bundles deb,appimage)
+BUILD_ARGS=(build --bundles "$BUNDLES")
 if [[ -n "${TAURI_CFG:-}" ]]; then
   BUILD_ARGS+=(--config "$TAURI_CFG")
 fi
@@ -216,15 +235,18 @@ fi
 CONTAINER_EOF
 )"
 
+if [[ -n "${LEGION_APP_U22_CONTAINER:-}" ]]; then
+  "${DOCKER_CMD[@]}" container inspect "$LEGION_APP_U22_CONTAINER" >/dev/null 2>&1 ||
+    "${DOCKER_CMD[@]}" run --detach --rm --init --name "$LEGION_APP_U22_CONTAINER" \
+      "${DOCKER_MOUNTS[@]}" ubuntu:22.04 sleep infinity >/dev/null
+  RUN=(exec "${DOCKER_ENVS[@]}" "$LEGION_APP_U22_CONTAINER")
+else
+  RUN=(run --rm "${DOCKER_MOUNTS[@]}" "${DOCKER_ENVS[@]}" ubuntu:22.04)
+fi
+
 if [[ -n "$BUILD_LOG" ]]; then
   mkdir -p "$(dirname -- "$BUILD_LOG")"
-  "${DOCKER_CMD[@]}" run --rm \
-    "${DOCKER_MOUNTS[@]}" \
-    "${DOCKER_ENVS[@]}" \
-    ubuntu:22.04 bash -c "$CONTAINER_SCRIPT" 2>&1 | tee "$BUILD_LOG"
+  "${DOCKER_CMD[@]}" "${RUN[@]}" bash -c "$CONTAINER_SCRIPT" 2>&1 | tee "$BUILD_LOG"
 else
-  "${DOCKER_CMD[@]}" run --rm \
-    "${DOCKER_MOUNTS[@]}" \
-    "${DOCKER_ENVS[@]}" \
-    ubuntu:22.04 bash -c "$CONTAINER_SCRIPT"
+  "${DOCKER_CMD[@]}" "${RUN[@]}" bash -c "$CONTAINER_SCRIPT"
 fi

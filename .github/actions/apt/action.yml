@@ -1,0 +1,28 @@
+name: Debian packages
+description: >-
+  Installs packages from a cache. The runners' mirror at times serves 200 KB/s, which made this the
+  slowest step of a job; the packages themselves install in seconds.
+inputs:
+  packages:
+    description: The packages, separated by spaces
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      # What has to be fetched depends on what the runner's image already holds.
+      run: |
+        hash="$(printf '%s\n' $PACKAGES | sort | sha256sum | cut -c1-16)"
+        echo "prefix=apt-$ImageOS-$(uname -m)-$hash-" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/legion-apt
+        key: ${{ steps.key.outputs.prefix }}${{ env.ImageVersion }}
+        restore-keys: ${{ steps.key.outputs.prefix }}
+    - shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: bash scripts/ci-apt.sh $PACKAGES

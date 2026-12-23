@@ -28,6 +28,7 @@ MEDIA_TIMEOUT=90
 POLL_INTERVAL=1
 RETRY_SLEEP=3
 SCREENSHOT_SETTLE=2
+APPEARANCES="dark light"
 RESUME_SCRIPT="${SCRIPT_DIR}/ios-sim-resume.sh"
 FIXTURE_SCRIPT="${SCRIPT_DIR}/ci-media-fixture.mjs"
 RESUME_CYCLES=3
@@ -48,6 +49,7 @@ Options:
   --poll-interval <secs>           Sleep between stage polls (default: 1)
   --retry-sleep <secs>             Sleep before attempt 2/2 (default: 3)
   --screenshot-settle <secs>       Settle seconds before each screenshot (default: 2)
+  --appearances <list>             Looks to take a screenshot of, in order (default: "dark light")
   --resume-script <path>           Path to ios-sim-resume.sh
   --fixture-script <path>          Path to ci-media-fixture.mjs
   --resume-cycles <n>              Background/return cycles passed to ios-sim-resume.sh (default: 3)
@@ -73,6 +75,7 @@ while [ "$#" -gt 0 ]; do
     --poll-interval) POLL_INTERVAL="$2"; shift 2 ;;
     --retry-sleep) RETRY_SLEEP="$2"; shift 2 ;;
     --screenshot-settle) SCREENSHOT_SETTLE="$2"; shift 2 ;;
+    --appearances) APPEARANCES="$2"; shift 2 ;;
     --resume-script) RESUME_SCRIPT="$2"; shift 2 ;;
     --fixture-script) FIXTURE_SCRIPT="$2"; shift 2 ;;
     --resume-cycles) RESUME_CYCLES="$2"; shift 2 ;;
@@ -270,7 +273,8 @@ run_simulator_once() {
     --verify-resume \
     --out "$media_out" >/dev/null &
   fixture_pid=$!
-  xcrun simctl ui "$UDID" appearance dark || true
+  # A new simulator is light, and each change of that takes it most of a minute.
+  [ "$APPEARANCES" = light ] || xcrun simctl ui "$UDID" appearance "${APPEARANCES%% *}" || true
   if ! wait "$fixture_pid"; then
     echo "Failed ${KIND} at stage: fixture setup (ready=0, pairing=0, media_check=0, resume=0)"
     stop_fixture_sshd "$media_work"
@@ -470,16 +474,16 @@ SWIFT
 }
 
 capture_screenshots() {
-  if [ "$SCREENSHOT_SETTLE" != "0" ]; then
-    sleep "$SCREENSHOT_SETTLE"
-  fi
-  shoot "$UDID" "${SHOTS_DIR}/${KIND}-dark.png" || return 1
-
-  xcrun simctl ui "$UDID" appearance light || true
-  if [ "$SCREENSHOT_SETTLE" != "0" ]; then
-    sleep "$SCREENSHOT_SETTLE"
-  fi
-  shoot "$UDID" "${SHOTS_DIR}/${KIND}-light.png"
+  local appearance
+  for appearance in $APPEARANCES; do
+    if [ "$appearance" != "${APPEARANCES%% *}" ]; then
+      xcrun simctl ui "$UDID" appearance "$appearance" || true
+    fi
+    if [ "$SCREENSHOT_SETTLE" != "0" ]; then
+      sleep "$SCREENSHOT_SETTLE"
+    fi
+    shoot "$UDID" "${SHOTS_DIR}/${KIND}-${appearance}.png" || return 1
+  done
 }
 
 rc=0

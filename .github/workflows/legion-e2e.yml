@@ -9,10 +9,26 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
-      - crates/**
-      - scripts/ci-pr-profile.sh
+      # What the program is built from, held to the manifests by tests/ci-workflow.test.mjs.
+      - crates/legion-cli/**
+      - crates/legion-content/**
+      - crates/legion-core/**
+      - crates/legion-doors/**
+      - crates/legion-link/**
+      - crates/legion-net/**
+      - crates/legion-os/**
+      - crates/legion-pixels/**
+      - crates/legion-proto/**
+      - crates/legion-tools/**
+      - crates/legion-update/**
+      - crates/legion-xfer/**
+      - '!crates/*/tests/**'
+      - '!**/*.md'
       - install/**
+      - scripts/ci-node.sh
+      - scripts/ci-snapshot.mjs
       - scripts/legion-e2e.mjs
+      - .github/actions/rust/**
       - .github/workflows/legion-e2e.yml
   # Once a week every platform runs the scenario as shipped: the release profile, and the full
   # ten-minute power delay waited out, which pull requests shorten or skip.
@@ -61,35 +77,21 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      E2E_PROFILE: pr
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: ./.github/actions/rust
+      - name: Build legion (as the Rust checks do)
         shell: bash
-        run: sh scripts/retry-fetch.sh -- rustup toolchain install
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: &e2e_deps
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
-            target/release/build/
-            !target/release/build/legion-*/**
-          key: cargo-e2e-${{ runner.os }}-${{ env.E2E_PROFILE }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-      - name: Use parallel release code generation on pull requests
-        if: github.event_name == 'pull_request'
-        shell: bash
-        run: bash scripts/ci-pr-profile.sh
-      - run: cargo build --release --locked -p legion-cli
+        run: bash scripts/ci-node.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: legion-windows-cli
-          path: target/release/legion.exe
+          path: target/debug/legion.exe
           if-no-files-found: error
           retention-days: 14
           overwrite: true
@@ -121,7 +123,9 @@ jobs:
     # Manual and weekly runs still wait out the full ten-minute power delay.
     timeout-minutes: 60
     env:
-      E2E_PROFILE: ${{ github.event_name == 'pull_request' && 'pr' || inputs.build_profile || 'release' }}
+      # A pull request tests the build the Rust checks test, which is compiled already but for what
+      # it changes. The weekly run tests an optimised one, as it is shipped.
+      E2E_PROFILE: ${{ github.event_name == 'pull_request' && 'debug' || inputs.build_profile || 'release' }}
     steps: &scenarios
       # Two commits deep, so the driver can see from the merge commit what a pull request changes
       # and wait out the cancelled restart only when that can matter.
@@ -134,31 +138,30 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Install Rust
+      - uses: ./.github/actions/rust
         if: runner.os != 'Windows' || github.event_name != 'pull_request'
+      - name: Build legion (as the Rust checks do)
+        if: runner.os != 'Windows' && github.event_name == 'pull_request'
         shell: bash
-        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+        run: bash scripts/ci-node.sh
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: runner.os != 'Windows' || (github.event_name == 'workflow_dispatch' && (matrix.shell != 'powershell' || (inputs.target_os == 'windows' && inputs.windows_shell == 'powershell')))
-        with: *e2e_deps
+        if: ${{ github.event_name != 'pull_request' && env.E2E_PROFILE == 'release' && matrix.shell != 'powershell' }}
+        with: &release_deps
+          path: |
+            target/release/build/
+            !target/release/build/legion-*/**
+          key: cargo-e2e-${{ runner.os }}-release-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'workflow_dispatch' && matrix.shell == 'powershell' && (inputs.target_os != 'windows' || inputs.windows_shell != 'powershell')
-        with: *e2e_deps
-      - name: Use parallel release code generation on pull requests
-        if: github.event_name == 'pull_request'
-        shell: bash
-        run: bash scripts/ci-pr-profile.sh
-      - name: Build legion (release)
-        if: inputs.build_profile != 'debug' && (runner.os != 'Windows' || github.event_name != 'pull_request')
-        run: cargo build --release --locked -p legion-cli
-      - name: Build legion (debug)
-        if: inputs.build_profile == 'debug'
-        run: cargo build --locked -p legion-cli
+        if: ${{ github.event_name != 'pull_request' && env.E2E_PROFILE == 'release' && matrix.shell == 'powershell' }}
+        with: *release_deps
+      - name: Build legion
+        if: github.event_name != 'pull_request'
+        run: cargo build --profile ${{ env.E2E_PROFILE == 'debug' && 'dev' || 'release' }} --locked -p legion-cli
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: runner.os == 'Windows' && github.event_name == 'pull_request'
         with:
           name: legion-windows-cli
-          path: target/release
+          path: target/debug
 
       # Linux and macOS: a second sshd of the system's own, started for this job on a loopback
       # port with a configuration, host key and authorized_keys made here, so nothing about the
@@ -418,7 +421,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         env:
-          E2E_BIN: target/${{ inputs.build_profile == 'debug' && 'debug' || 'release' }}/legion
+          E2E_BIN: target/${{ env.E2E_PROFILE }}/legion
           E2E_SANDBOX_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.sandbox_only && 'true' || 'false' }}
         run: |
           set -euo pipefail
@@ -447,7 +450,7 @@ jobs:
         shell: pwsh
         env:
           E2E_SHELL: ${{ matrix.shell }}
-          E2E_BIN: target/${{ inputs.build_profile == 'debug' && 'debug' || 'release' }}/legion.exe
+          E2E_BIN: target/${{ env.E2E_PROFILE }}/legion.exe
           E2E_SANDBOX_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.sandbox_only && 'true' || 'false' }}
         run: |
           $ErrorActionPreference = 'Stop'

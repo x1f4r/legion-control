@@ -280,7 +280,7 @@ test('ios-sim-check.sh has valid bash syntax and is wired into legion-app.yml', 
   const workflow = fs.readFileSync(WORKFLOW, 'utf8');
   assert.match(workflow, /bash scripts\/ios-sim-check\.sh/);
   assert.match(workflow, /'scripts\/ios-sim-check\.sh'/);
-  assert.match(workflow, /device: \[iphone, ipad\]/);
+  assert.match(workflow, /device: \$\{\{ fromJSON\(needs\.plan\.outputs\.ios\) \}\}/);
   assert.match(workflow, /SIM_KIND: \$\{\{ matrix\.device \}\}/);
   assert.match(workflow, /--kind "\$SIM_KIND"/);
   assert.match(workflow, /name: legion-ios-screenshots-\$\{\{ matrix\.device \}\}/);

@@ -1,0 +1,57 @@
+name: Rust workspace
+description: >-
+  Installs the pinned toolchain and restores what main built: the third-party crates and, on pull
+  requests, the workspace itself as main last built and tested it. Needs Node and a checkout.
+outputs:
+  deps-key:
+    description: The key the third-party crates belong under
+    value: ${{ steps.deps.outputs.cache-primary-key }}
+  deps-exact:
+    description: Whether they were there for exactly this lockfile
+    value: ${{ steps.deps.outputs.cache-hit }}
+  deps-found:
+    description: The key they were restored from, if any
+    value: ${{ steps.deps.outputs.cache-matched-key }}
+  workspace-found:
+    description: The key the workspace was restored from, if any
+    value: ${{ steps.workspace.outputs.cache-matched-key }}
+runs:
+  using: composite
+  steps:
+    # Every job has to build the same way, or none could use what another built. The runners never
+    # reuse incremental state, and debug symbols of throwaway programs serve nobody.
+    - shell: bash
+      run: printf '%s\n' CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 >> "$GITHUB_ENV"
+    # The tests write a great many small files, and the system disk of these machines is slow.
+    - if: runner.os == 'Windows'
+      shell: bash
+      run: printf '%s\n' "TEMP=$RUNNER_TEMP" "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+    # The runners come with rustup, so the toolchain is installed through it rather than through an
+    # action that would be one more thing to pin. rust-toolchain.toml names the release and its
+    # components, so CI builds with the compiler a local checkout does.
+    - shell: bash
+      run: sh scripts/retry-fetch.sh -- rustup toolchain install
+    # Only pull requests make do with an older lockfile's outputs: packed again beside the new ones
+    # they once grew a macOS cache to 1.3 GB.
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: deps
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/debug/build/
+          !target/debug/build/legion-*/**
+        key: rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+        restore-keys: ${{ github.event_name == 'pull_request' && format('rust-deps-{0}-{1}-', runner.os, runner.arch) || '' }}
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: workspace
+      if: github.event_name == 'pull_request'
+      with:
+        path: target/debug/build/legion-*/
+        key: rust-workspace-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+        restore-keys: rust-workspace-${{ runner.os }}-${{ runner.arch }}-
+    # Cargo goes by file times, and a checkout makes every file look new.
+    - if: github.event_name == 'pull_request'
+      shell: bash
+      run: node scripts/ci-snapshot.mjs restore

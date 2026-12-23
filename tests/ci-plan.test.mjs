@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
-import { builtFrom, changedFiles, crateGraph, plan } from '../scripts/ci-plan.mjs';
+import { appPlan, builtFrom, changedFiles, crateGraph, plan } from '../scripts/ci-plan.mjs';
 
 const graph = crateGraph(path.resolve(import.meta.dirname, '..'));
 const needed = files => Object.entries(plan(files, graph)).filter(([, value]) => value === true).map(([job]) => job);
@@ -33,4 +33,32 @@ test('a crate is built alone when it changes, and when a manifest below it does'
   const dependents = Object.keys(graph).filter(name => builtFrom(graph, [name]).has('legion-xfer'));
   assert.deepEqual(alone('crates/legion-xfer/Cargo.toml'), dependents);
   assert.ok(dependents.length > 2);
+});
+
+test('the app is tried where a change can break it, and packed and updated where that is at stake', () => {
+  const app = (...files) => Object.entries(appPlan(files, graph)).filter(([, value]) => value !== false && value !== '[]')
+    .map(([job, value]) => value === true ? job : `${job} ${JSON.parse(value).join('+')}`);
+  const src = 'apps/legion-app/src-tauri';
+  assert.deepEqual(app('docs/legion/files.md', 'crates/legion-link/tests/link.rs', 'apps/ui/test/browser.test.mjs'), []);
+  assert.deepEqual(app('crates/legion-tools/src/lib.rs', 'Cargo.lock'), ['rust']);
+  assert.deepEqual(app('apps/ui/app.js'), ['rust', 'linux bundle']);
+  const everywhere = ['rust', 'android', 'linux bundle', 'ios iphone', 'macos app', 'windows app'];
+  assert.deepEqual(app('crates/legion-link/src/link.rs'), everywhere);
+  assert.deepEqual(app(`${src}/src/content.rs`), everywhere);
+  assert.deepEqual(app(`${src}/gen/android/app/build.gradle.kts`), ['android']);
+  assert.deepEqual(app(`${src}/gen/apple/project.yml`), ['ios iphone+ipad']);
+  for (const file of ['crates/legion-update/src/trust.rs', `${src}/src/updater/desktop.rs`]) {
+    assert.deepEqual(app(file), ['rust', 'android', 'linux bundle+update', 'ios iphone', 'macos app+update', 'windows app+update'], file);
+  }
+  const all = ['rust', 'android', 'linux bundle+update', 'ios iphone+ipad', 'macos bundle+update', 'windows bundle+update'];
+  assert.deepEqual(app('.github/workflows/legion-app.yml'), all);
+});
+
+test('main packs and updates the app for every change to it, and a run started by hand does everything', () => {
+  const everything = appPlan(null, graph);
+  assert.equal(everything.rust && everything.android, true);
+  assert.deepEqual(JSON.parse(everything.macos), ['bundle', 'update']);
+  assert.deepEqual(appPlan(['crates/legion-link/src/link.rs'], graph, true), everything);
+  assert.deepEqual(appPlan(['apps/ui/app.js'], graph, true), everything);
+  assert.equal(appPlan(['crates/legion-sync/src/engine.rs'], graph, true).macos, '[]');
 });
