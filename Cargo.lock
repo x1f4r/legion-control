@@ -1274,6 +1274,7 @@ dependencies = [
  "globset",
  "legion-os",
  "legion-proto",
+ "legion-sync",
  "legion-xfer",
  "proptest",
  "redb",

@@ -24,6 +24,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 
 use crate::codec::{decode_record, decode_string_list, encode_record, encode_string_list};
 use crate::error::{INDEX_DAMAGED_PROBLEM_SENTENCE, Result, SyncError};
+use crate::flush::Flush;
 use crate::model::{
     BinEntry, DeferredItem, FolderMeta, HeldBackRecord, INDEX_SCHEMA_VERSION, IndexRecord,
     MIN_MIGRATABLE_SCHEMA_VERSION, MemberId, PageLimit, PeerCursor, PendingOp, RecordsPage,
@@ -151,6 +152,95 @@ fn sync_parent_dir_if_exists(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn open_database(path: &Path, flush: Flush) -> std::result::Result<Database, redb::DatabaseError> {
+    match flush {
+        Flush::Disk => Database::open(path),
+        #[cfg(feature = "testing")]
+        Flush::Skip => page_cache_only::open(path, false),
+    }
+}
+
+fn create_database(
+    path: &Path,
+    flush: Flush,
+) -> std::result::Result<Database, redb::DatabaseError> {
+    match flush {
+        Flush::Disk => Database::create(path),
+        #[cfg(feature = "testing")]
+        Flush::Skip => page_cache_only::open(path, true),
+    }
+}
+
+/// The same database file with commits that do not wait for the disk.
+#[cfg(feature = "testing")]
+mod page_cache_only {
+    use std::fs::OpenOptions;
+    use std::ops::Bound;
+    use std::path::Path;
+
+    use redb::backends::FileBackend;
+    use redb::{BackendError, Database, DatabaseError, StorageBackend};
+
+    #[derive(Debug)]
+    struct PageCacheOnly(FileBackend);
+
+    pub(super) fn open(path: &Path, create: bool) -> Result<Database, DatabaseError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(path)
+            .map_err(redb::StorageError::from)?;
+        Database::builder().create_with_backend(PageCacheOnly(FileBackend::new(file)))
+    }
+
+    impl StorageBackend for PageCacheOnly {
+        fn sync_data(&self) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn len(&self) -> Result<u64, BackendError> {
+            self.0.len()
+        }
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+            self.0.read(offset, out)
+        }
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
+            self.0.set_len(len)
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+            self.0.write(offset, data)
+        }
+        fn close(&self) -> Result<(), BackendError> {
+            self.0.close()
+        }
+        // The locks still keep a second opener out, as on a real open.
+        fn try_lock_range(&self, from: Bound<u64>, to: Bound<u64>) -> Result<bool, BackendError> {
+            self.0.try_lock_range(from, to)
+        }
+        fn try_lock_shared_range(
+            &self,
+            from: Bound<u64>,
+            to: Bound<u64>,
+        ) -> Result<bool, BackendError> {
+            self.0.try_lock_shared_range(from, to)
+        }
+        fn lock_range(&self, from: Bound<u64>, to: Bound<u64>) -> Result<(), BackendError> {
+            self.0.lock_range(from, to)
+        }
+        fn lock_shared_range(&self, from: Bound<u64>, to: Bound<u64>) -> Result<(), BackendError> {
+            self.0.lock_shared_range(from, to)
+        }
+        fn unlock_range(&self, from: Bound<u64>, to: Bound<u64>) -> Result<(), BackendError> {
+            self.0.unlock_range(from, to)
+        }
+        fn query_lock_range(&self, from: Bound<u64>, to: Bound<u64>) -> Result<bool, BackendError> {
+            self.0.query_lock_range(from, to)
+        }
+    }
+}
+
 impl RedbIndexStore {
     /// Opens or creates the folder's single durable sync index inside
     /// `<folder_root>/.legion-sync/index.redb`, verifying that this filesystem supports durable
@@ -169,6 +259,7 @@ impl RedbIndexStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let path_label = path.display().to_string();
+        let flush = Flush::here();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
             && let Err(err) = std::fs::create_dir_all(parent)
@@ -203,7 +294,7 @@ impl RedbIndexStore {
             let mut db = if existed {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 loop {
-                    match Database::open(path) {
+                    match open_database(path, flush) {
                         Ok(db) => break db,
                         Err(redb::DatabaseError::DatabaseAlreadyOpen)
                             if std::time::Instant::now() < deadline =>
@@ -232,7 +323,7 @@ impl RedbIndexStore {
                     }
                 }
             } else {
-                Database::create(path).map_err(|err| match err {
+                create_database(path, flush).map_err(|err| match err {
                     redb::DatabaseError::Storage(redb::StorageError::Io(io_err))
                         if is_non_durable_fs_io_error(&io_err) =>
                     {
@@ -412,7 +503,7 @@ impl RedbIndexStore {
                 other if existed => damaged_err(&path_label, other),
                 other => unsupported_durable_index_err(&path_label, other),
             })?;
-            if !existed {
+            if !existed && flush.waits() {
                 sync_parent_dir_if_exists(path)?;
             }
 

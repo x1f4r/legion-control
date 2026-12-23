@@ -16,13 +16,31 @@ use legion_sync::{
 };
 use legion_xfer::{Hash, Timestamp};
 
-pub fn scratch() -> tempfile::TempDir {
+/// A folder on the real disk whose sync folders and indexes do not wait for flushes: nothing in
+/// these tests cuts the power, and waiting was nearly all they did on a slow disk. What must reach
+/// the disk is held by the durability audit, the power-loss simulator and `real_disk.rs`.
+pub struct Scratch {
+    dir: tempfile::TempDir,
+    _skip: legion_sync::testing::SkipDiskFlushes,
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = tempfile::TempDir;
+    fn deref(&self) -> &Self::Target {
+        &self.dir
+    }
+}
+
+pub fn scratch() -> Scratch {
     let base = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/legion-sync-tests");
     fs::create_dir_all(&base).unwrap();
-    tempfile::Builder::new()
-        .prefix("t")
-        .tempdir_in(base)
-        .unwrap()
+    Scratch {
+        dir: tempfile::Builder::new()
+            .prefix("t")
+            .tempdir_in(base)
+            .unwrap(),
+        _skip: legion_sync::testing::skip_disk_flushes(),
+    }
 }
 
 pub struct EnginePeer<'a, F: SyncFs, S: IndexStore> {

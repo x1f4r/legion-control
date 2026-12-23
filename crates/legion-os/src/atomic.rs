@@ -132,7 +132,9 @@ pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8], options: WriteOptions)
 
 /// Persist private sync state with a write-through rename on Windows. Ordinary writes,
 /// including regenerable caches, retain their existing rename and retry behavior.
-pub fn write_sync_state(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
+///
+/// `durable` is `false` only for a sync folder a test opened without disk flushes.
+pub fn write_sync_state(path: impl AsRef<Path>, bytes: &[u8], durable: bool) -> Result<()> {
     #[cfg(windows)]
     let commit = platform::replace_write_through;
     #[cfg(not(windows))]
@@ -140,7 +142,7 @@ pub fn write_sync_state(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     write_atomic_from_reader_prepared(
         path,
         &mut io::Cursor::new(bytes),
-        WriteOptions::with_mode(0o600),
+        WriteOptions::with_mode(0o600).no_sync(!durable),
         |_| Ok(()),
         commit,
     )?;
