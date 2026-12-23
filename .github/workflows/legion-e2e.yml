@@ -14,6 +14,10 @@ on:
       - install/**
       - scripts/legion-e2e.mjs
       - .github/workflows/legion-e2e.yml
+  # Once a week every platform runs the scenario as shipped: the release profile, and the full
+  # ten-minute power delay waited out, which pull requests shorten or skip.
+  schedule:
+    - cron: '23 2 * * 1'
   workflow_dispatch:
     inputs:
       sandbox_only:
@@ -114,13 +118,16 @@ jobs:
             || '[{"name":"Linux","os":"ubuntu-latest"},{"name":"macOS","os":"macos-latest"},{"name":"Windows, cmd","os":"windows-latest","shell":"cmd"},{"name":"Windows, PowerShell","os":"windows-latest","shell":"powershell"}]'
           ) }}
     runs-on: ${{ matrix.os }}
-    # Manual runs still wait out the full ten-minute power delay.
+    # Manual and weekly runs still wait out the full ten-minute power delay.
     timeout-minutes: 60
     env:
-      E2E_PROFILE: ${{ github.event_name == 'pull_request' && 'pr' || inputs.build_profile }}
+      E2E_PROFILE: ${{ github.event_name == 'pull_request' && 'pr' || inputs.build_profile || 'release' }}
     steps: &scenarios
+      # Two commits deep, so the driver can see from the merge commit what a pull request changes
+      # and wait out the cancelled restart only when that can matter.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
       # The driver runs on Node, and the far node runs this same node binary for the programs it
       # starts, since both nodes live on this runner.

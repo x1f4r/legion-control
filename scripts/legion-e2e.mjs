@@ -149,6 +149,31 @@ export function realPowerTiming(maximum, env) {
   return { maximum, delay: maximum, timeout: undefined };
 }
 
+// What a delayed restart is made of: the power tools, the job check they ask, the detached
+// processes and shells under them, and the binary that starts the runner.
+const POWER_CODE = [
+  'crates/legion-tools/src/power', 'crates/legion-tools/src/job', 'crates/legion-os/',
+  'crates/legion-cli/src/main.rs', 'Cargo.lock', 'rust-toolchain.toml',
+  'scripts/legion-e2e.mjs', '.github/workflows/legion-e2e.yml',
+];
+
+/**
+ * Whether step l4 waits until the cancelled restart and shutdown would have happened. By then l2
+ * and l3 have already seen the only thing that could act gone: the runner process on Unix, and
+ * Windows' own scheduled shutdown. So a pull request that touches none of that code skips the wait
+ * of about two minutes. `changed` is null when the changed files are unknown, and then it waits.
+ */
+export function waitsOutPower(env, changed) {
+  if (env.GITHUB_EVENT_NAME !== 'pull_request' || !changed?.length) return true;
+  return changed.some(file => POWER_CODE.some(prefix => file.startsWith(prefix)));
+}
+
+/** The files a pull request changes, from the merge commit GitHub checks out, or null. */
+function changedFiles() {
+  const result = spawnSync('git', ['diff', '--name-only', '--no-renames', 'HEAD^1', 'HEAD'], { cwd: repository, encoding: 'utf8', windowsHide: true });
+  return result.status === 0 ? result.stdout.split('\n').filter(Boolean) : null;
+}
+
 /**
  * The operating system's own way of stopping what the far node may have scheduled: Windows'
  * `shutdown /a`; on Unix killing the far node's delayed runner, by the mode and the directory only
@@ -1822,7 +1847,8 @@ step('k2 an extension tool with a shell command on far prints the argument verba
 // --- l. power for real, called off ---------------------------------------------------------------
 //
 // Schedule a real restart and a real shutdown of this runner and call each off with power.cancel.
-// Wait past the time they were due to see the machine still up on the same boot. On Windows this
+// Wait past the time they were due to see the machine still up on the same boot, except on a pull
+// request that leaves the power code alone (waitsOutPower). On Windows this
 // is the operating system's own `shutdown /r /t <n>` accepted and its own `shutdown /a` calling it
 // off. On Linux and macOS the delayed runner really started, detached, and really stopped.
 //
@@ -1967,11 +1993,12 @@ step('l3 the same for a real shutdown', async () => {
   return scheduleAndCallOff('shutdown');
 }, ['l2']);
 
-step('l4 after the time they were due, far still answers on the same boot', async () => {
+step('l4 far still answers on the same boot, after the time they were due when power code changed', async () => {
   if (!opts.realPower) return 'not run: needs --real-power';
+  const wait = waitsOutPower(process.env, changedFiles());
   try {
     // A little past the later of the two, then once more to be sure nothing was merely late.
-    while (Date.now() < realPower.lastDue + 30_000) {
+    while (wait && Date.now() < realPower.lastDue + 30_000) {
       const status = ok('power.status', {}, { on: 'far' });
       check(status.boot_id === realPower.boot, 'far booted again while the cancelled actions were due', status);
       await sleep(Math.min(60_000, Math.max(1000, realPower.lastDue + 30_000 - Date.now())));
@@ -1981,6 +2008,7 @@ step('l4 after the time they were due, far still answers on the same boot', asyn
     const version = ok('meta.version', {}, { on: 'far' });
     check(version.node === 'far', 'far does not answer as far', version);
     for (const line of realPower.said) console.log(`    ${line}`);
+    if (!wait) return `on boot ${status.boot_id} with nothing pending; the due time was not waited out, because no power code changed`;
     return `still up on boot ${status.boot_id}, ${Math.round((Date.now() - realPower.lastDue) / 1000)} s past the last due time`;
   } finally {
     abortPowerOutright();
