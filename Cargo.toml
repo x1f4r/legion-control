@@ -17,6 +17,7 @@ legion-link = { path = "crates/legion-link" }
 legion-content = { path = "crates/legion-content" }
 legion-core = { path = "crates/legion-core" }
 legion-net = { path = "crates/legion-net" }
+legion-pixels = { path = "crates/legion-pixels" }
 legion-testkit = { path = "crates/legion-testkit" }
 legion-tools = { path = "crates/legion-tools" }
 legion-update = { path = "crates/legion-update" }
@@ -108,6 +109,8 @@ dbg_macro = "warn"
 # boxing it everywhere would cost readability for no measurable gain.
 result_large_err = "allow"
 
+[profile.dev.package.legion-pixels]
+opt-level = 3
 [profile.dev.package.image]
 opt-level = 3
 [profile.dev.package.zune-jpeg]
@@ -150,6 +153,8 @@ opt-level = 2
 [profile.test.package.toml_writer]
 opt-level = 2
 [profile.test.package.winnow]
+opt-level = 2
+[profile.test.package.jiff]
 opt-level = 2
 
 [profile.release]
