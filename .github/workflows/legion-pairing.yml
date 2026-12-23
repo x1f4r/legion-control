@@ -14,12 +14,18 @@ on:
       - scripts/ci-pr-profile.sh
       - scripts/pairing-openssh-test.sh
       - .github/workflows/legion-pairing.yml
+  # A pull request runs this when it touches pairing itself. The pairing tests of legion-cli and
+  # legion-link run for every change to the program, and main runs this for each of them as well.
   pull_request:
     paths:
-      - Cargo.toml
-      - Cargo.lock
       - rust-toolchain.toml
-      - crates/**
+      - crates/legion-cli/src/pair.rs
+      - crates/legion-link/examples/**
+      - crates/legion-link/src/invite.rs
+      - crates/legion-link/src/key.rs
+      - crates/legion-link/src/ssh.rs
+      - crates/legion-net/src/gate.rs
+      - crates/legion-tools/src/device/**
       - scripts/ci-pr-profile.sh
       - scripts/pairing-openssh-test.sh
       - .github/workflows/legion-pairing.yml

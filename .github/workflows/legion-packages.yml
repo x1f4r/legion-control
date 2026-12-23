@@ -17,15 +17,14 @@ on:
       - scripts/check-binary-paths.mjs
       - scripts/legion-distro-test.sh
       - .github/workflows/legion-packages.yml
+  # A pull request runs this when it changes what is packaged or how. The program's own code is
+  # tested elsewhere before the merge, and main packages every change to it.
   pull_request:
     paths:
-      - Cargo.toml
-      - Cargo.lock
       - rust-toolchain.toml
       - LICENSE
-      - crates/**
+      - crates/*/build.rs
       - scripts/ci-pr-profile.sh
-      - apps/ui/**
       - packaging/**
       - scripts/check-binary-paths.mjs
       - scripts/legion-distro-test.sh
