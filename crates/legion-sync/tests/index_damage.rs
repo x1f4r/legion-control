@@ -1,13 +1,12 @@
 //! Real-disk safety regression tests: damaged, 0-byte, missing, and panicking index stores.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::safety_common::*;
 use legion_sync::{
     BinEntry, DeferredItem, FolderMeta, HeldBackRecord, INDEX_DAMAGED_PROBLEM_SENTENCE,
     IndexRecord, IndexStore, MemberId, MemberState, MemoryIndexStore, MemoryInstanceTokenStore,
@@ -15,7 +14,6 @@ use legion_sync::{
     StoreBatch, SyncEngine, SyncError, SyncProblem,
 };
 use legion_xfer::Hash;
-use safety_common::*;
 
 #[test]
 fn i1_truncated_or_torn_index() {

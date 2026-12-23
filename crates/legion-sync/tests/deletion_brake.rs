@@ -1,15 +1,13 @@
 //! Real-disk safety regression tests: move-aware, windowed outbound and inbound deletion brakes.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::fs;
 
+use crate::safety_common::*;
 use legion_sync::{
     DeletionBrakeDecision, InboundDeletionBrakeDecision, MemberState, ProblemKind, ScanOptions,
     SyncError,
 };
-use safety_common::*;
 
 #[test]
 fn b1_renaming_a_large_folder_trips_the_brake() {

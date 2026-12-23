@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [features]
 # Lets a test open a folder and its index without waiting for the disk (see src/flush.rs). This
@@ -29,6 +30,14 @@ unicode-normalization.workspace = true
 legion-sync = { path = ".", features = ["testing"] }
 proptest.workspace = true
 tempfile.workspace = true
+
+[[test]]
+name = "sync"
+path = "tests/main.rs"
+
+[[test]]
+name = "perf_scale"
+path = "tests/perf_scale.rs"
 
 [lints]
 workspace = true

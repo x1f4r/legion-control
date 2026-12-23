@@ -4,13 +4,12 @@
 //! `RealFs` durability tracing.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+use crate::safety_common::*;
 use legion_sync::{
     FetchOptions, FolderConfig, FolderMeta, HandshakeHello, IndexRecord, IndexStore,
     MAX_PAGE_BYTES, MIN_MIGRATABLE_SCHEMA_VERSION, MemberState, MemoryIndexStore,
@@ -21,7 +20,6 @@ use legion_sync::{
 };
 use legion_xfer::hash::hash_bytes;
 use legion_xfer::{EntryKind, Hash};
-use safety_common::*;
 
 type E = SyncEngine<RealFs, RedbIndexStore>;
 

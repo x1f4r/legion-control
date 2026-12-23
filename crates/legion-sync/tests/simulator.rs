@@ -10,13 +10,13 @@
 //!
 //! Replay any failing seed with:
 //! ```text
-//! LEGION_SYNC_SEED=<seed> cargo test -p legion-sync --release --test simulator replay_seed -- --nocapture
+//! LEGION_SYNC_SEED=<seed> cargo test -p legion-sync --release --test sync replay_seed -- --nocapture
 //! ```
 //!
 //! Run long mode (override range with `LEGION_SYNC_SEED_START` and `LEGION_SYNC_SEEDS`):
 //! ```text
 //! LEGION_SYNC_SEED_START=0 LEGION_SYNC_SEEDS=5000000 \
-//!   cargo test -p legion-sync --release --test simulator simulator_long_mode -- --ignored --nocapture
+//!   cargo test -p legion-sync --release --test sync simulator_long_mode -- --ignored --nocapture
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -3123,7 +3123,7 @@ impl SimWorld {
         panic!(
             "\n=== SIMULATOR INVARIANT VIOLATION ===\n\
              seed: {} (scenario: {})\n\
-             replay: LEGION_SYNC_SEED={} cargo test -p legion-sync --release --test simulator replay_seed -- --nocapture\n\
+             replay: LEGION_SYNC_SEED={} cargo test -p legion-sync --release --test sync replay_seed -- --nocapture\n\
              violation: {}\n\
              trace ({} steps):\n  {}\n",
             self.root_seed,
