@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use legion_core::proto::{ErrorBody, ErrorCode, Target, ToolList};
 use legion_core::{
-    BUILD, CANCEL_GRACE, Call, CancellationToken, Door, EventSink, Node, Paths, RouteOutcome,
-    Router, VERSION, format_version_line,
+    CANCEL_GRACE, Call, CancellationToken, Door, EventSink, Node, Paths, RouteOutcome, Router,
+    VERSION, format_version_line,
 };
 use legion_doors::mcp::{self, McpDoor};
 use legion_net::stream::Host;
@@ -44,6 +44,7 @@ static ALLOCATOR: legion_os::capped_alloc::CappedAlloc =
 
 fn main() -> ExitCode {
     legion_core::record_current_exe();
+    legion_core::record_build(option_env!("LEGION_BUILD_ID"));
     if let Some(code) = legion_tools::job::try_supervise_cli(std::env::args_os().skip(1)) {
         return code;
     }
@@ -64,7 +65,10 @@ fn main() -> ExitCode {
     };
     match command {
         Command::Version => {
-            out(&format!("{}\n", format_version_line(VERSION, BUILD)));
+            out(&format!(
+                "{}\n",
+                format_version_line(VERSION, legion_core::build())
+            ));
             ExitCode::SUCCESS
         }
         Command::Help { tool: None, .. } => {

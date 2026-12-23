@@ -1933,7 +1933,7 @@ fn meta_update_from_local_binary_replaces_temp_copy_and_keeps_prev() {
     );
     assert_eq!(
         updated.get("build").and_then(Value::as_str),
-        legion_core::BUILD
+        option_env!("LEGION_BUILD_ID")
     );
     assert!(install_dir.join(format!("{exe_name}.prev")).is_file());
     assert!(

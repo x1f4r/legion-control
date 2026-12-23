@@ -1,5 +1,8 @@
 //! Records the source revision for `legion --version`, `meta.version`, and `hello`.
 //!
+//! It lives with the binary, not in `legion-core`: every commit changes it, and nothing below the
+//! binary should rebuild for that.
+//!
 //! Prefers `LEGION_BUILD_REV` when set (used by release builds), otherwise queries git for the
 //! 12-character commit hash and whether tracked files are modified, and omits the revision cleanly
 //! outside a git checkout (such as a source tarball). Never fails the build.
