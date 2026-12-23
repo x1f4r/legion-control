@@ -22,10 +22,13 @@ runs:
     # reuse incremental state, and debug symbols of throwaway programs serve nobody.
     - shell: bash
       run: printf '%s\n' CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 >> "$GITHUB_ENV"
-    # The tests write a great many small files, and the system disk of these machines is slow.
+    # The tests write a great many small files, and the system disk of these machines is slow. A
+    # directory of its own, since the app trusts no legion it finds below the temporary one.
     - if: runner.os == 'Windows'
       shell: bash
-      run: printf '%s\n' "TEMP=$RUNNER_TEMP" "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      run: |
+        mkdir -p "$RUNNER_TEMP/tmp"
+        printf '%s\n' "TEMP=$RUNNER_TEMP\\tmp" "TMP=$RUNNER_TEMP\\tmp" >> "$GITHUB_ENV"
     # The runners come with rustup, so the toolchain is installed through it rather than through an
     # action that would be one more thing to pin. rust-toolchain.toml names the release and its
     # components, so CI builds with the compiler a local checkout does.

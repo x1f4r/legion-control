@@ -147,7 +147,7 @@ jobs:
             !apps/legion-app/src-tauri/target/debug/build/legion-*/**
           key: app-debug-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('app-debug-{0}-{1}-', runner.os, runner.arch) || '' }}
-      - name: Build legion (as the Rust checks do)
+      - name: Build legion
         run: bash scripts/ci-node.sh
       - name: Format, clippy and unit tests
         env:
@@ -1952,7 +1952,7 @@ jobs:
             --build-log $buildLog
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "nsis_path=apps/legion-app/src-tauri/target/release/bundle/nsis/$($nsis.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-      - name: Build legion (as the Rust checks do)
+      - name: Build legion
         if: matrix.phase != 'update'
         shell: bash
         run: bash scripts/ci-node.sh

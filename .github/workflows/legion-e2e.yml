@@ -69,6 +69,10 @@ permissions:
 concurrency:
   group: legion-e2e-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  # A pull request tests an unoptimised build, which main has compiled already but for what the
+  # pull request changes. The weekly run tests an optimised one.
+  E2E_PROFILE: ${{ github.event_name == 'pull_request' && 'debug' || inputs.build_profile || 'release' }}
 # Every action is pinned to the commit of the release named beside it, as in checks.yml.
 jobs:
   # Both Windows shells exercise the same executable on separate VMs.
@@ -85,7 +89,7 @@ jobs:
         with:
           node-version: 24
       - uses: ./.github/actions/rust
-      - name: Build legion (as the Rust checks do)
+      - name: Build legion
         shell: bash
         run: bash scripts/ci-node.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -122,10 +126,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Manual and weekly runs still wait out the full ten-minute power delay.
     timeout-minutes: 60
-    env:
-      # A pull request tests the build the Rust checks test, which is compiled already but for what
-      # it changes. The weekly run tests an optimised one, as it is shipped.
-      E2E_PROFILE: ${{ github.event_name == 'pull_request' && 'debug' || inputs.build_profile || 'release' }}
     steps: &scenarios
       # Two commits deep, so the driver can see from the merge commit what a pull request changes
       # and wait out the cancelled restart only when that can matter.
@@ -140,7 +140,7 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/rust
         if: runner.os != 'Windows' || github.event_name != 'pull_request'
-      - name: Build legion (as the Rust checks do)
+      - name: Build legion
         if: runner.os != 'Windows' && github.event_name == 'pull_request'
         shell: bash
         run: bash scripts/ci-node.sh

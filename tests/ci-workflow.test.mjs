@@ -106,11 +106,15 @@ test('main builds from nothing and tests everything, and pull requests start fro
   // A snapshot is only worth something after every step before it has passed.
   assert.ok(rust.indexOf('ci-snapshot.mjs save') > rust.indexOf('check.sh rust-tests'));
   const save = steps(rust, 6).find(each => each.includes('ci-snapshot.mjs save'));
-  assert.doesNotMatch(save, /always\(\)|cancelled\(\)|failure\(\)/);
-  assert.match(save, /github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.restored\.outputs\.workspace-found == ''\)/);
+  assert.match(save, /^id: keep\n +if: \*keeps\n/);
+  assert.match(rust, /if: &keeps \$\{\{ github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.restored\.outputs\.workspace-found == ''\) \}\}\n/);
   // The snapshot fits only a build with the same revision, and with the settings the action makes.
   const revision = /^ {2}LEGION_BUILD_REV: ([0-9a-f]{12})$/m.exec(checks)[1];
-  assert.ok(read('scripts/ci-node.sh').includes(`\nLEGION_BUILD_REV=${revision} cargo test --workspace --locked --no-run --test setup\n`));
+  const node = read('scripts/ci-node.sh');
+  assert.ok(node.includes(`\nLEGION_BUILD_REV=${revision} cargo build --locked --bin legion\n`));
+  // The tests' own program only records what it should do to the machine, so no other job may get it.
+  assert.doesNotMatch(node, /cargo test/);
+  assert.ok(rust.indexOf('ci-node.sh') > rust.indexOf('check.sh rust-tests') && rust.indexOf('ci-node.sh') < rust.indexOf('actions/cache/save@'));
   assert.match(rustAction, /CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0/);
   // Whoever only needs the program builds it that way too, rather than most of the workspace again.
   for (const file of workflows.filter(each => /\/(checks|legion-app|legion-e2e)\.yml$/.test(each))) {

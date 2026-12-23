@@ -324,6 +324,11 @@ jobs:
             Remove-Item -LiteralPath $tmpLocal -Recurse -Force -ErrorAction SilentlyContinue
           }
       # Kept by main for every pull request. One that found nothing to start from keeps its own.
+      # The browser, app and e2e jobs use the program too, but as it ships.
+      - name: Build legion for the other jobs
+        if: &keeps ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && steps.restored.outputs.workspace-found == '') }}
+        shell: bash
+        run: bash scripts/ci-node.sh
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ steps.restored.outputs.deps-exact != 'true' && (github.event_name == 'push' || steps.restored.outputs.deps-found == '') }}
         with:
@@ -335,7 +340,7 @@ jobs:
             !target/debug/build/legion-*/**
           key: ${{ steps.restored.outputs.deps-key }}
       - id: keep
-        if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && steps.restored.outputs.workspace-found == '') }}
+        if: *keeps
         run: node scripts/ci-snapshot.mjs save
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.keep.outcome == 'success'
