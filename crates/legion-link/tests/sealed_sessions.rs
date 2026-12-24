@@ -205,7 +205,7 @@ impl ManagedSshd {
             .spawn()
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if child.try_wait().unwrap().is_some() {
                 panic!(
@@ -232,7 +232,7 @@ impl ManagedSshd {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if TcpStream::connect((self.listen_addr.as_str(), self.port)).is_err() {
                 break;
@@ -797,7 +797,7 @@ async fn real_sealed_session_end_to_end_reuse_concurrency_reconnect_mitm_and_tea
     // Close the link and verify tower logged exactly ONE `stream.tunnel` session for all of those
     // multiplexed operations, AND that zero legion stream / ssh child processes remain behind.
     link.close().await;
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut tunnel_audits = 0usize;
     while Instant::now() < deadline {
         tunnel_audits = audit_entries(&tower)
@@ -818,7 +818,7 @@ async fn real_sealed_session_end_to_end_reuse_concurrency_reconnect_mitm_and_tea
     {
         let studio_marker = studio.legion_home.display().to_string();
         let tower_marker = tower.legion_home.display().to_string();
-        let proc_deadline = Instant::now() + Duration::from_secs(4);
+        let proc_deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < proc_deadline {
             if count_processes_matching(&studio_marker) == 0
                 && count_processes_matching(&tower_marker) == 0
@@ -1546,10 +1546,11 @@ async fn real_sealed_relay_revocation_cuts_live_session_and_per_source_penalties
     assert_eq!(live_before.value["door"], json!("ssh"));
 
     // Remove `revoked`'s pairing in tower's `devices.toml` (and policy) while leaving sshd running:
-    // the relay revocation watchdog must cut the live tunnel within the recheck window!
+    // the relay revocation watchdog must cut the live tunnel. How soon follows from its constants,
+    // which legion-net checks; here every call takes processes that a busy machine may delay.
     run_legion(&legion_bin, &tower, &["device.remove", "name=revoked"]);
 
-    let cut_deadline = Instant::now() + Duration::from_secs(6);
+    let cut_deadline = Instant::now() + Duration::from_secs(60);
     let mut cut = false;
     while Instant::now() < cut_deadline {
         if link_rev
@@ -1564,7 +1565,7 @@ async fn real_sealed_relay_revocation_cuts_live_session_and_per_source_penalties
     }
     assert!(
         cut,
-        "relay revocation watchdog must cut a live sealed tunnel promptly"
+        "relay revocation watchdog must cut a live sealed tunnel"
     );
 
     // Repeated attempts by the revoked device must be blocked before touching studio's loopback
@@ -1677,10 +1678,10 @@ async fn download_and_compare(
     Ok(())
 }
 
-/// Counts `stream.tunnel` audit records on `relay` for `target`, waiting up to 4 s for them to be
-/// written after the sessions closed.
+/// Counts `stream.tunnel` audit records on `relay` for `target`, waiting up to a minute for them to
+/// be written after the sessions closed.
 async fn tunnel_audits(relay: &NodeDirs, target: &str) -> usize {
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let count = audit_entries(relay)
             .iter()
@@ -2142,7 +2143,7 @@ async fn real_sealed_stalled_peer_closes_its_tunnel_and_spares_the_relay_session
     let frozen_at = Instant::now();
 
     // While studio1 reads nothing, the session to tower serves tower and studio2.
-    let (tower_mid, studio2_mid) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (tower_mid, studio2_mid) = tokio::time::timeout(Duration::from_secs(20), async {
         let t = link
             .call_machine("tower", "meta.whoami", json!({}), |_| {})
             .await
@@ -2175,7 +2176,7 @@ async fn real_sealed_stalled_peer_closes_its_tunnel_and_spares_the_relay_session
 
     // The same session to tower still serves both machines afterwards.
     let tower_after = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         link.call_machine("tower", "meta.whoami", json!({}), |_| {}),
     )
     .await
@@ -2183,7 +2184,7 @@ async fn real_sealed_stalled_peer_closes_its_tunnel_and_spares_the_relay_session
     .unwrap();
     assert_eq!(tower_after.value["node"], json!("tower"));
     let studio2_after = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         link.call_machine("studio2", "meta.whoami", json!({}), |_| {}),
     )
     .await

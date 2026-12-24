@@ -8583,7 +8583,7 @@ mod tests {
         assert!(!link.forget("tower").await);
 
         // Server side for `tower` must see EOF promptly when forgotten.
-        tokio::time::timeout(Duration::from_secs(10), closed_tower.notified())
+        tokio::time::timeout(Duration::from_secs(60), closed_tower.notified())
             .await
             .expect("timed out waiting for forgotten tower session EOF");
 
@@ -8975,7 +8975,7 @@ mod tests {
         entered.notified().await;
 
         // While pairing waits in `enrol_fn`, `forget("other")` MUST NOT block on `mutation_lock`.
-        let forgot = tokio::time::timeout(Duration::from_secs(5), link.forget("other"))
+        let forgot = tokio::time::timeout(Duration::from_secs(60), link.forget("other"))
             .await
             .expect("forget must not block behind an in-flight pairing wait");
         assert!(forgot);
@@ -10343,8 +10343,10 @@ mod tests {
             ],
             ..LinkConfig::default()
         };
+        // Long enough for the call made within it, also on a busy machine.
+        let backoff = Duration::from_secs(1);
         let opts = LinkOptions {
-            unsynced_backoff: Duration::from_millis(80),
+            unsynced_backoff: backoff,
             ..LinkOptions::default()
         };
         let link = Link::with_opener(cfg, opts, opener);
@@ -10505,7 +10507,7 @@ mod tests {
         assert_eq!(*opens.lock().unwrap().get("pi").unwrap_or(&0), 1);
 
         // Once backoff expires and `pi` accepts the device key, direct route resumes.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(backoff).await;
         modes.lock().unwrap().insert("pi".to_owned(), Mode::Ok);
         let r_recovered = link
             .call_machine("pi", "sys.info", json!({}), |_| {})

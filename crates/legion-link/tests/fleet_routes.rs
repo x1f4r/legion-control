@@ -166,7 +166,7 @@ impl ManagedSshd {
             .spawn()
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if child.try_wait().unwrap().is_some() {
                 panic!(
@@ -190,7 +190,7 @@ impl ManagedSshd {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if TcpStream::connect(("127.0.0.1", self.port)).is_err() {
                 break;
@@ -902,7 +902,7 @@ async fn real_two_sshd_relayed_streams_then_learn_switches_to_direct() {
         partial_put.flush().await.unwrap();
         // Wait until the bytes have crossed sshd -> tower -> pi onto disk before cancelling.
         let part_file = user_b.join("uploads/relayed.bin.legion-part");
-        let part_deadline = Instant::now() + Duration::from_secs(5);
+        let part_deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < part_deadline {
             if fs::metadata(&part_file).is_ok_and(|m| m.len() >= 48 * 1024) {
                 break;

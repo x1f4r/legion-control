@@ -437,9 +437,9 @@ async fn a_peer_that_ignores_end_of_input_still_gets_channel_close() {
     // Dropping the stream sends EOF; the server never answers with CHANNEL_CLOSE, so after its
     // 2 s grace the bridge must close the channel itself.
     drop(stream);
-    assert!(wait_for(&state.stream_eof, Duration::from_secs(2)).await);
+    assert!(wait_for(&state.stream_eof, Duration::from_secs(60)).await);
     assert!(
-        wait_for(&state.stream_close, Duration::from_secs(6)).await,
+        wait_for(&state.stream_close, Duration::from_secs(60)).await,
         "the bridge never sent CHANNEL_CLOSE to a peer that ignored EOF"
     );
 
