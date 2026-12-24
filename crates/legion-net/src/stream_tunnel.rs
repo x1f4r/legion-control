@@ -804,8 +804,8 @@ mod tests {
 
     use super::*;
     use crate::stream::{
-        CAP_STREAM_RELAY_TUNNEL, CAP_STREAM_TUNNEL, Host, RECHECK_INTERVAL_TIME,
-        RECHECK_POLL_INTERVAL, STREAM_PROTOCOL, StreamServeOptions, serve_with_options,
+        CAP_STREAM_RELAY_TUNNEL, CAP_STREAM_TUNNEL, Host, STREAM_PROTOCOL, StreamServeOptions,
+        serve_with_options,
     };
 
     fn make_host(dir: &std::path::Path, name: &str, port: u16, hosts: &[&str]) -> Host {
@@ -1468,16 +1468,13 @@ mod tests {
             "default = \"owner\"\n\n[principals.minimal]\nrole = \"nobody\"\n",
         )
         .unwrap();
-        // It comes one check and one poll after the revocation. The minute only tells a tunnel that
-        // is cut from one that stays.
-        assert!(RECHECK_INTERVAL_TIME + RECHECK_POLL_INTERVAL < Duration::from_secs(3));
-        let cut_started = Instant::now();
+        // Six seconds, but counted in waits: a busy machine delays them and the watchdog alike.
+        let cut = (0..120).any(|_| {
+            thread::sleep(Duration::from_millis(50));
+            serve_thread.is_finished()
+        });
+        assert!(cut, "the tunnel outlived its grant");
         let outcome = serve_thread.join().unwrap();
-        assert!(
-            cut_started.elapsed() < Duration::from_secs(60),
-            "revocation took too long: {:?}",
-            cut_started.elapsed()
-        );
         let err = outcome.unwrap_err();
         assert_eq!(err.code, ErrorCode::Denied);
     }

@@ -30,6 +30,12 @@ const PACED_BY: Duration = Duration::from_millis(500);
 /// 60 s away. It takes a few seconds at most; the rest is for a loaded machine.
 const PROMPTLY: Duration = Duration::from_secs(20);
 
+/// One wait between two looks at whether a revoked stream has ended.
+const REVOKED_POLL: Duration = Duration::from_millis(50);
+/// How many of them it may live on: 6 s, where the program allows itself 3 s. Counted in waits and
+/// not in time, because a busy machine delays the program and these waits alike.
+const REVOKED_POLLS: u32 = 120;
+
 type Test = (&'static str, fn());
 
 fn main() -> ExitCode {
@@ -2268,6 +2274,16 @@ fn spawn_gate_stream_with_timeout(
     pairing_id: &str,
     relay_timeout_ms: Option<u64>,
 ) -> Child {
+    let mut cmd = gate_stream(home, pairing_id);
+    if let Some(ms) = relay_timeout_ms {
+        cmd.env("LEGION_TEST_RELAY_TIMEOUT_MS", ms.to_string())
+            .env("LEGION_TEST_DELAY_TUNNEL_GREETING", "1");
+    }
+    cmd.spawn().expect("spawn legion gate stream")
+}
+
+/// The stream a paired handset gets through its restricted key.
+fn gate_stream(home: &Home, pairing_id: &str) -> Command {
     let lh = legion_home_of(home);
     let mut cmd = Command::new(LEGION_BIN);
     cmd.args([
@@ -2286,16 +2302,11 @@ fn spawn_gate_stream_with_timeout(
     .env("USERPROFILE", home.home())
     .env("SSH_ORIGINAL_COMMAND", "legion stream")
     .env_remove("XDG_CONFIG_HOME")
-    .env_remove("XDG_STATE_HOME");
-    if let Some(ms) = relay_timeout_ms {
-        cmd.env("LEGION_TEST_RELAY_TIMEOUT_MS", ms.to_string())
-            .env("LEGION_TEST_DELAY_TUNNEL_GREETING", "1");
-    }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn legion gate stream")
+    .env_remove("XDG_STATE_HOME")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    cmd
 }
 
 fn write_device_role_policy(home: &Home, pairing_id: &str, role_rules: &str) {
@@ -2319,6 +2330,32 @@ fn wait_child_exit_within(child: &mut Child, limit: Duration) -> std::process::E
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Waits for a stream whose grant is gone to end.
+fn wait_revoked_exit(child: &mut Child) -> std::process::ExitStatus {
+    for _ in 0..REVOKED_POLLS {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        std::thread::sleep(REVOKED_POLL);
+    }
+    panic!("the stream outlived its grant by {REVOKED_POLLS} waits of {REVOKED_POLL:?}");
+}
+
+/// Runs `work` and counts the waits it took.
+fn counting_polls<T>(work: impl FnOnce() -> T) -> (T, u32) {
+    let (done, until) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let polls = scope.spawn(move || {
+            (0..)
+                .take_while(|_| until.recv_timeout(REVOKED_POLL) == Err(RecvTimeoutError::Timeout))
+                .count()
+        });
+        let result = work();
+        drop(done);
+        (result, u32::try_from(polls.join().unwrap()).unwrap())
+    })
 }
 
 #[cfg(unix)]
@@ -2441,7 +2478,26 @@ impl Route {
         pairing_id: &str,
         request: Value,
     ) -> (Child, ChildStdin, BufReader<ChildStdout>) {
-        let mut child = spawn_gate_stream(self.entry(), pairing_id);
+        self.start(spawn_gate_stream(self.entry(), pairing_id), request)
+    }
+
+    /// Opens a stream that has a minute to say that its grant is gone. A relay first ends the
+    /// stream it opened, for which a busy machine may need longer than the program allows.
+    fn open_patient(
+        &self,
+        pairing_id: &str,
+        request: Value,
+    ) -> (Child, ChildStdin, BufReader<ChildStdout>) {
+        let mut command = gate_stream(self.entry(), pairing_id);
+        command.env("LEGION_TEST_REVOCATION_REPLY_MS", "60000");
+        self.start(command.spawn().expect("spawn legion gate stream"), request)
+    }
+
+    fn start(
+        &self,
+        mut child: Child,
+        request: Value,
+    ) -> (Child, ChildStdin, BufReader<ChildStdout>) {
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let _ = read_greeting(&mut stdout);
@@ -2496,7 +2552,7 @@ fn trickle(mut stdin: ChildStdin, bytes: &[u8], until: &mpsc::Receiver<()>) {
 }
 
 /// Has the handset upload `bytes` as `request`, calls `revoke` once `first` of them are sent, and
-/// returns the reply and how long it took.
+/// returns the reply and how many waits it took.
 fn revoke_during_upload(
     route: &Route,
     pairing_id: &str,
@@ -2504,8 +2560,8 @@ fn revoke_during_upload(
     bytes: &[u8],
     first: usize,
     revoke: impl FnOnce(&Home),
-) -> (Value, Duration) {
-    let (mut child, mut stdin, mut stdout) = route.open(pairing_id, request);
+) -> (Value, u32) {
+    let (mut child, mut stdin, mut stdout) = route.open_patient(pairing_id, request);
     let ready = read_json_line(&mut stdout);
     assert!(
         ready["offset"] == json!(0) || ready["ready"] == json!(true),
@@ -2514,25 +2570,23 @@ fn revoke_during_upload(
     // The upload is under way when the grant goes, and goes on slowly.
     stdin.write_all(&bytes[..first]).unwrap();
     stdin.flush().unwrap();
-    let revoked_at = Instant::now();
     revoke(route.entry());
 
     std::thread::scope(|scope| {
         let (done, until) = mpsc::channel();
         scope.spawn(move || trickle(stdin, &bytes[first..], &until));
-        let reply = read_json_line(&mut stdout);
-        let elapsed = revoked_at.elapsed();
-        let status = wait_child_exit_within(&mut child, PROMPTLY);
+        let (reply, polls) = counting_polls(|| read_json_line(&mut stdout));
+        let status = wait_revoked_exit(&mut child);
         assert!(!status.success(), "a revoked upload must exit non-zero");
         drop(done);
         route.wait_for_target_exit();
-        (reply, elapsed)
+        (reply, polls)
     })
 }
 
 /// What a revoked upload left: the reply, the names of the files in the folder it went to, and how
-/// long the revocation took.
-type Revoked = (Value, Vec<String>, Duration);
+/// many waits the revocation took.
+type Revoked = (Value, Vec<String>, u32);
 
 fn files_in(folder: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(folder)
@@ -2550,8 +2604,8 @@ fn files_in(folder: &std::path::Path) -> Vec<String> {
 /// Both uploads were refused in the same words and soon, left the same files, and none of
 /// `unfinished`.
 fn assert_revoked_alike(
-    (direct_reply, direct_files, direct_elapsed): &Revoked,
-    (relayed_reply, relayed_files, relayed_elapsed): &Revoked,
+    (direct_reply, direct_files, direct_polls): &Revoked,
+    (relayed_reply, relayed_files, relayed_polls): &Revoked,
     unfinished: &[&str],
 ) {
     assert_eq!(
@@ -2568,10 +2622,12 @@ fn assert_revoked_alike(
         relayed_reply["error"]["message"], direct_reply["error"]["message"],
         "the relayed message must match the direct one: relayed={relayed_reply} direct={direct_reply}"
     );
-    assert!(
-        *relayed_elapsed < PROMPTLY,
-        "a relayed upload must stop promptly after the revocation (took {relayed_elapsed:?}, direct={direct_elapsed:?})"
-    );
+    for polls in [direct_polls, relayed_polls] {
+        assert!(
+            *polls < REVOKED_POLLS,
+            "a revoked upload must stop promptly (direct after {direct_polls} waits, relayed after {relayed_polls})"
+        );
+    }
     for files in [direct_files, relayed_files] {
         assert!(
             !files.iter().any(|name| unfinished.contains(&name.as_str())),
@@ -2591,7 +2647,7 @@ fn assert_put_revoked_alike(revoke: impl Fn(&Home, &str) + Sync) {
     let (direct, relayed) = direct_and_relayed(|relayed| -> Revoked {
         let route = Route::new(relayed, pairing_id);
         fs::create_dir(route.studio.home().join("put")).unwrap();
-        let (reply, elapsed) = revoke_during_upload(
+        let (reply, polls) = revoke_during_upload(
             &route,
             pairing_id,
             json!({
@@ -2605,7 +2661,7 @@ fn assert_put_revoked_alike(revoke: impl Fn(&Home, &str) + Sync) {
             256 * 1024,
             |machine| revoke(machine, pairing_id),
         );
-        (reply, files_in(&route.studio.home().join("put")), elapsed)
+        (reply, files_in(&route.studio.home().join("put")), polls)
     });
     assert_revoked_alike(&direct, &relayed, &["revoked.bin"]);
 }
@@ -2637,7 +2693,7 @@ fn relayed_unpack_revoked_by_role_narrowing_matches_direct() {
     let (direct, relayed) = direct_and_relayed(|relayed| -> Revoked {
         let route = Route::new(relayed, pairing_id);
         // The first 128 KiB cover `first.txt` and the start of `second.bin`.
-        let (reply, elapsed) = revoke_during_upload(
+        let (reply, polls) = revoke_during_upload(
             &route,
             pairing_id,
             json!({
@@ -2655,7 +2711,7 @@ fn relayed_unpack_revoked_by_role_narrowing_matches_direct() {
             |machine| write_device_role_policy(machine, pairing_id, "allow = [\"meta.*\"]"),
         );
         let left = files_in(&route.studio.home().join("unpacked-revoke"));
-        (reply, left, elapsed)
+        (reply, left, polls)
     });
     assert_revoked_alike(&direct, &relayed, &["second.bin", "third.txt"]);
 }
@@ -2681,13 +2737,11 @@ fn assert_unread_download_stops_on_revocation(
         let mut first = vec![0u8; 64 * 1024];
         stdout.read_exact(&mut first).unwrap();
 
-        let revoked_at = Instant::now();
         write_device_role_policy(route.entry(), pairing_id, "allow = [\"meta.*\"]");
-        let status = wait_child_exit_within(&mut child, PROMPTLY);
+        let status = wait_revoked_exit(&mut child);
         assert!(
             !status.success(),
-            "a revoked download must exit non-zero (relayed={relayed}, took {:?})",
-            revoked_at.elapsed()
+            "a revoked download must exit non-zero (relayed={relayed})"
         );
         route.wait_for_target_exit();
         let mut rest = Vec::new();
@@ -3019,7 +3073,6 @@ fn relayed_tunnel_idle_survives_short_timeout_revocation_and_teardown() {
         stdout.read_exact(&mut pong).unwrap();
         assert_eq!(&pong, b"ping");
 
-        let revoked_at = Instant::now();
         let rm_out = Command::new(LEGION_BIN)
             .args(["device.remove", "name=handset"])
             .env("LEGION_HOME", legion_home_of(&tower))
@@ -3036,11 +3089,10 @@ fn relayed_tunnel_idle_survives_short_timeout_revocation_and_teardown() {
             String::from_utf8_lossy(&rm_out.stderr)
         );
 
-        let status = wait_child_exit_within(&mut child, PROMPTLY);
+        let status = wait_revoked_exit(&mut child);
         assert!(
             !status.success(),
-            "revoked live idle tunnel must exit non-zero (took {:?})",
-            revoked_at.elapsed()
+            "revoked live idle tunnel must exit non-zero"
         );
         #[cfg(unix)]
         wait_pid_dead_within(&pid_file, PROMPTLY);

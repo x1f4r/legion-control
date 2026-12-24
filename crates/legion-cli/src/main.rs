@@ -353,6 +353,15 @@ async fn serve_rpc(
     }
 }
 
+/// A time that a test sets for a debug build. A program that ships never looks.
+fn test_time(name: &str) -> Option<Duration> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let ms = std::env::var(name).ok()?.trim().parse().ok()?;
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
 /// `legion stream`: one bulk-data operation on stdin and stdout. Its reason for failing, when it
 /// fails, goes to stderr whether or not it could still be said on stdout.
 async fn serve_stream(
@@ -393,17 +402,10 @@ async fn serve_stream(
     };
 
     let revoke_abort = CancellationToken::new();
-    #[cfg(debug_assertions)]
-    let downstream_read_timeout = std::env::var("LEGION_TEST_RELAY_TIMEOUT_MS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map_or(
-            legion_net::stream::DEFAULT_RELAY_READ_TIMEOUT,
-            Duration::from_millis,
-        );
-    #[cfg(not(debug_assertions))]
-    let downstream_read_timeout = legion_net::stream::DEFAULT_RELAY_READ_TIMEOUT;
+    let downstream_read_timeout = test_time("LEGION_TEST_RELAY_TIMEOUT_MS")
+        .unwrap_or(legion_net::stream::DEFAULT_RELAY_READ_TIMEOUT);
+    let revocation_reply_time = test_time("LEGION_TEST_REVOCATION_REPLY_MS")
+        .unwrap_or(legion_net::stream::REVOCATION_REPLY_TIME);
     // Keep the normal startup budget when shortening inactivity checks for tests.
     #[cfg(debug_assertions)]
     let host = host.with_relay_startup_timeout(legion_net::stream::DEFAULT_RELAY_READ_TIMEOUT);
@@ -432,7 +434,7 @@ async fn serve_stream(
     let outcome = tokio::select! {
         result = &mut served => Some(result),
         () = revoke_abort.cancelled() => {
-            tokio::time::timeout(legion_net::stream::REVOCATION_REPLY_TIME, served)
+            tokio::time::timeout(revocation_reply_time, served)
                 .await
                 .ok()
         }

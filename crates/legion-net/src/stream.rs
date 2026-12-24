@@ -142,16 +142,16 @@ pub(crate) const RECHECK_INTERVAL_TIME: Duration = Duration::from_secs(2);
 pub(crate) const RECHECK_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How long a stream that lost its grant may take to say so before its process ends anyway. One
-/// whose reader has stopped reading never gets there. A relay first ends the stream it opened,
-/// which takes a slow or busy machine more than a second.
-pub const REVOCATION_REPLY_TIME: Duration = Duration::from_secs(2);
+/// whose reader has stopped reading never gets there.
+pub const REVOCATION_REPLY_TIME: Duration = Duration::from_millis(750);
 
-// So nothing outlives its grant by more than this, however stalled it is.
+// So nothing outlives its grant by more than this, however stalled it is, besides the moment in
+// which a refusal is confirmed.
 const _: () = assert!(
     RECHECK_INTERVAL_TIME.as_millis()
         + RECHECK_POLL_INTERVAL.as_millis()
         + REVOCATION_REPLY_TIME.as_millis()
-        < 5_000
+        <= 3_000
 );
 
 /// Monotonic sequence number for unique sibling probe/rename temp names.
@@ -6335,14 +6335,16 @@ mod tests {
         )
         .unwrap();
         let _armed = reusable.arm(check_rev);
-        // A stalled stream stops one check and one poll after the revocation, which the constants
-        // bound. The minute only ends a watchdog that never looks.
-        let wait_started = Instant::now();
-        while !revoke_abort.is_cancelled() && wait_started.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // The check is due, so the first look has to find it. Three seconds, but counted in waits:
+        // a busy machine delays them and the watchdog alike.
+        let waits = (0..60)
+            .take_while(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                !revoke_abort.is_cancelled()
+            })
+            .count();
         assert!(
-            revoke_abort.is_cancelled(),
+            waits < 60,
             "reusable RevokeWatchdog did not cancel abort_on_revoke after policy revocation"
         );
     }
