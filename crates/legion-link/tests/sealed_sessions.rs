@@ -1591,9 +1591,13 @@ async fn real_sealed_relay_revocation_cuts_live_session_and_per_source_penalties
 /// `size` bytes of a deterministic pattern for `seed`, built once up front so that sending and
 /// checking them costs the test next to nothing and the tunnel, not the test, sets the pace.
 fn pattern(size: usize, seed: u8) -> Vec<u8> {
-    (0..size)
-        .map(|pos| (pos.wrapping_mul(31).wrapping_add(usize::from(seed)) % 251) as u8)
-        .collect()
+    // It repeats after 251 bytes. Copying those takes a debug build 30 times less time.
+    let period: Vec<u8> = (0..251)
+        .map(|pos| ((pos * 31 + usize::from(seed)) % 251) as u8)
+        .collect();
+    let mut bytes = period.repeat(size.div_ceil(period.len()));
+    bytes.truncate(size);
+    bytes
 }
 
 /// Writes `data` to `rel_path` under `node`'s home and returns the BLAKE3 hash `legion` reports.
