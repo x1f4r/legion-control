@@ -208,13 +208,14 @@ test('CI measures once nothing else runs, and a measurement has a record of its 
   assert.doesNotMatch(run(messages(0), []).stdout, /apply_throughput/, 'a desk may be busy with something else');
 
   const pull = { GITHUB_ACTIONS: 'true', LEGION_TEST_RECORD: 'pull' };
-  const slow = run(messages(199), [], pull);
+  const floor = Number(MEASURED[0].env.LEGION_SYNC_BENCH_FLOOR);
+  const slow = run(messages(floor - 1), [], pull);
   assert.equal(slow.status, 1);
-  assert.match(slow.stdout, /FAILED legion-sync\/sync perf_scale::apply_throughput_1k\w* .*exit code 1\ndone\n200 --ignored --exact --nocapture perf_scale::apply_throughput_1k/);
-  const again = run(messages(199), [], pull);
+  assert.match(slow.stdout, /FAILED legion-sync\/sync perf_scale::apply_throughput_1k\w* .*exit code 1\ndone\n\d+ --ignored --exact --nocapture perf_scale::apply_throughput_1k/);
+  const again = run(messages(floor - 1), [], pull);
   assert.equal(again.status, 1, 'the program passed, the measurement did not');
   assert.match(again.stdout, /not run again \(2\)/);
-  assert.equal(run(messages(200), [], pull).status, 0);
+  assert.equal(run(messages(floor), [], pull).status, 0);
 
   // A name nothing has would pass without measuring anything.
   for (const { pkg, test: name } of MEASURED) {
