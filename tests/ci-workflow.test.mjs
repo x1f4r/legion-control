@@ -232,6 +232,8 @@ test('every job a plan can leave out says so when it passed, by the name the pla
     for (const key of Object.values(JSON.parse(keys))) assert.ok(!everywhere.has(key) && everywhere.add(key), `${key} names two jobs`);
     for (const [id, lines] of jobs(text)) {
       const own = lines.join('\n');
+      // Behind the pipe a planner that fails would leave everything out, unless the shell is told to look.
+      for (const step of own.split(/^      - /m)) if (step.includes('ci-plan.mjs') && step.includes('| tee')) assert.match(step, /\n {8}shell: bash\n/, `${name}: ${id}`);
       if (own.includes('scripts/ci-plan.mjs')) assert.match(own, /actions: read\n[^]*GH_TOKEN: \$\{\{ github\.token \}\}\n/, `${name}: ${id}`);
       // Nothing may come after it that could still fail. The Rust job says it of a step of its own.
       if (own.includes('./.github/actions/passed') && id !== 'rust') assert.match(own, /uses: \.\/\.github\/actions\/passed\n +with:\n +key: .*\n*$/, `${name}: ${id}`);

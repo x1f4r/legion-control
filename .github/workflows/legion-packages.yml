@@ -80,6 +80,8 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+        # So that a planner that fails does not leave everything out behind the pipe.
+        shell: bash
         run: node scripts/ci-plan.mjs legion-packages amd64=build-amd64 arm64=verify-arm64 | tee -a "$GITHUB_OUTPUT"
 
   build-amd64:

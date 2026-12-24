@@ -51,6 +51,8 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+        # So that a planner that fails does not leave everything out behind the pipe.
+        shell: bash
         run: node scripts/ci-plan.mjs | tee -a "$GITHUB_OUTPUT"
       # The lint job runs this too, without the private terms. Here they come from a repository
       # secret, which a pull request from a fork does not get; the check then says it had none and
