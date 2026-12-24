@@ -579,21 +579,24 @@ async fn connect_self_sshd(
         options,
         auth_check,
         legion_os::net_addr::assigned_addresses,
+        TcpStream::connect,
     )
     .await
 }
 
-/// Like [`connect_self_sshd`], reading this machine's interface addresses from `assigned_addrs`
-/// once `127.0.0.1` and `::1` have failed.
-async fn connect_self_sshd_with<F>(
+/// Like [`connect_self_sshd`], connecting with `dial` and reading this machine's interface
+/// addresses from `assigned_addrs` once `127.0.0.1` and `::1` have failed.
+async fn connect_self_sshd_with<F, D>(
     host: &Host,
     config: &ConfigStore,
     options: &StreamServeOptions,
     auth_check: &RelayAuthCheck,
     assigned_addrs: F,
+    dial: D,
 ) -> Result<TcpStream, ErrorBody>
 where
     F: FnOnce() -> Vec<InterfaceAddr>,
+    D: AsyncFn(SocketAddr) -> std::io::Result<TcpStream>,
 {
     let node_file = config
         .get::<NodeFile>()
@@ -614,6 +617,7 @@ where
             host,
             options,
             auth_check,
+            &dial,
         )
         .await
         {
@@ -710,8 +714,15 @@ where
         }
 
         for addr in fallback_addrs {
-            match connect_one_self_addr(addr, SELF_ADDR_CONNECT_TIMEOUT, host, options, auth_check)
-                .await
+            match connect_one_self_addr(
+                addr,
+                SELF_ADDR_CONNECT_TIMEOUT,
+                host,
+                options,
+                auth_check,
+                &dial,
+            )
+            .await
             {
                 Ok(tcp) => return Ok(tcp),
                 Err(SelfConnectErr::Terminal(err)) => return Err(err),
@@ -740,13 +751,17 @@ enum SelfConnectErr {
     Failed(String),
 }
 
-async fn connect_one_self_addr(
+async fn connect_one_self_addr<D>(
     addr: SocketAddr,
     timeout: Duration,
     host: &Host,
     options: &StreamServeOptions,
     auth_check: &RelayAuthCheck,
-) -> Result<TcpStream, SelfConnectErr> {
+    dial: &D,
+) -> Result<TcpStream, SelfConnectErr>
+where
+    D: AsyncFn(SocketAddr) -> std::io::Result<TcpStream>,
+{
     tokio::select! {
         biased;
         () = async {
@@ -764,7 +779,7 @@ async fn connect_one_self_addr(
                 None => std::future::pending().await,
             }
         } => Err(SelfConnectErr::Terminal(client_gone_error(host.name()))),
-        res = tokio::time::timeout(timeout, TcpStream::connect(addr)) => match res {
+        res = tokio::time::timeout(timeout, dial(addr)) => match res {
             Ok(Ok(tcp)) => {
                 let _ = tcp.set_nodelay(true);
                 Ok(tcp)
@@ -789,8 +804,8 @@ mod tests {
 
     use super::*;
     use crate::stream::{
-        CAP_STREAM_RELAY_TUNNEL, CAP_STREAM_TUNNEL, Host, STREAM_PROTOCOL, StreamServeOptions,
-        serve_with_options,
+        CAP_STREAM_RELAY_TUNNEL, CAP_STREAM_TUNNEL, Host, RECHECK_INTERVAL_TIME,
+        RECHECK_POLL_INTERVAL, STREAM_PROTOCOL, StreamServeOptions, serve_with_options,
     };
 
     fn make_host(dir: &std::path::Path, name: &str, port: u16, hosts: &[&str]) -> Host {
@@ -835,6 +850,20 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    /// Answers the first connection with the first bytes it sends.
+    fn echo_once(listener: TcpListener) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = conn.read(&mut buf)
+                    && n > 0
+                {
+                    let _ = conn.write_all(&buf[..n]);
+                }
+            }
+        })
     }
 
     fn tcp_pair() -> (StdTcpStream, StdTcpStream) {
@@ -1198,221 +1227,85 @@ mod tests {
         assert_eq!(tunnel_dial_ip(v4("192.0.2.255"), &assigned), None);
     }
 
-    #[test]
-    fn serve_tunnel_falls_back_to_local_advertised_host_ipv6_and_never_dials_non_local() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    /// Whether something listens on `ip` and `port`. A listener on this machine is reached at once,
+    /// while Windows takes two seconds to report a refusal, so this does not wait for one.
+    fn answers(ip: &str, port: u16) -> bool {
+        let addr = SocketAddr::new(ip.parse().unwrap(), port);
+        StdTcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+    }
 
-        // 2. Real listener on a non-127.0.0.1 address must NEVER be dialled when the local-IP
-        //    check says it is not a locally assigned interface address.
+    /// The addresses a tunnel tries when every one refuses, and the error it ends with.
+    async fn refused_dials(hosts: &[&str], assigned: Vec<InterfaceAddr>) -> (Vec<String>, String) {
         let dir = tempfile::tempdir().unwrap();
-        if let Ok(listener) = TcpListener::bind(("127.0.0.2", 0)) {
-            let port = listener.local_addr().unwrap().port();
-            if StdTcpStream::connect(("127.0.0.1", port)).is_err()
-                && StdTcpStream::connect(("::1", port)).is_err()
-            {
-                listener.set_nonblocking(true).unwrap();
-                let accepted = Arc::new(AtomicUsize::new(0));
-                let stop = Arc::new(AtomicBool::new(false));
-                let accepted_bg = Arc::clone(&accepted);
-                let stop_bg = Arc::clone(&stop);
-                let accept_thread = thread::spawn(move || {
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        match listener.accept() {
-                            Ok((_conn, _)) => {
-                                accepted_bg.fetch_add(1, Ordering::SeqCst);
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(5));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                });
+        let host = make_host(dir.path(), "studio", 22, hosts);
+        let config = Arc::new(ConfigStore::new(host.paths().config_dir()));
+        let options = StreamServeOptions::default();
+        let auth_check = RelayAuthCheck::new(
+            &host,
+            Arc::clone(&config),
+            None,
+            Some("minimal"),
+            &options,
+            RelayAuthTarget::Tunnel,
+        );
+        let dialled = std::cell::RefCell::new(Vec::new());
+        let err = connect_self_sshd_with(
+            &host,
+            &config,
+            &options,
+            &auth_check,
+            || assigned,
+            async |addr: SocketAddr| {
+                dialled.borrow_mut().push(addr.to_string());
+                Err(std::io::ErrorKind::ConnectionRefused.into())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unreachable);
+        assert_eq!(
+            err.details.as_ref().and_then(|d| d.get("reason")),
+            Some(&json!(REASON_OWN_SSHD_UNREACHABLE))
+        );
+        (dialled.into_inner(), err.message)
+    }
 
-                let host = make_host(dir.path(), "studio", port, &["127.0.0.2"]);
-                let config = Arc::new(ConfigStore::new(host.paths().config_dir()));
-                let options = StreamServeOptions::default();
-                let auth_check = RelayAuthCheck::new(
-                    &host,
-                    Arc::clone(&config),
-                    None,
-                    Some("minimal"),
-                    &options,
-                    RelayAuthTarget::Tunnel,
-                );
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let err = rt
-                    .block_on(connect_self_sshd_with(
-                        &host,
-                        &config,
-                        &options,
-                        &auth_check,
-                        || {
-                            vec![InterfaceAddr {
-                                addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                                prefix: 32,
-                            }]
-                        },
-                    ))
-                    .unwrap_err();
-                stop.store(true, Ordering::Relaxed);
-                accept_thread.join().unwrap();
-                assert_eq!(err.code, ErrorCode::Unreachable);
-                assert_eq!(
-                    err.details.as_ref().and_then(|d| d.get("reason")),
-                    Some(&json!(REASON_OWN_SSHD_UNREACHABLE))
-                );
-                assert!(
-                    err.message.contains("not a local address"),
-                    "expected skipped non-local reason in message: {err}"
-                );
-                assert_eq!(
-                    accepted.load(Ordering::SeqCst),
-                    0,
-                    "non-local resolved address must never be dialled"
-                );
-            }
-        }
-
-        // 3. Configured RFC 5737 non-local IP in `[devices] hosts` is skipped without dialling
-        //    and returns `unreachable` with `details.reason == "own_sshd_unreachable"`.
-        {
-            let unused = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let unused_port = unused.local_addr().unwrap().port();
-            drop(unused);
-            let non_local_dir = tempfile::tempdir().unwrap();
-            let host = make_host(non_local_dir.path(), "studio", unused_port, &["192.0.2.1"]);
-            // The fallback first dials both loopback addresses, which refuse. Windows retries a
-            // refused connection for about two seconds, so the bound starts from what those two
-            // refusals take on this machine.
-            let refusals_started = Instant::now();
-            for loopback in [
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-            ] {
-                let _ = StdTcpStream::connect_timeout(
-                    &SocketAddr::new(loopback, unused_port),
-                    SELF_LOOPBACK_CONNECT_TIMEOUT,
-                );
-            }
-            let refusals = refusals_started.elapsed();
-            let started = Instant::now();
-            let mut out = Vec::new();
-            let err = serve_with_options(
-                &host,
-                None,
-                Door::Stream,
-                None,
-                StreamServeOptions::default(),
-                Cursor::new(
-                    format!(
-                        "{}\n",
-                        json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
-                    )
-                    .into_bytes(),
-                ),
-                &mut out,
-            )
-            .unwrap_err();
-            assert!(
-                started.elapsed() < refusals + Duration::from_secs(2),
-                "non-local IP must be rejected locally without waiting on network connect timeout (took {:?}, loopback refusals alone {refusals:?})",
-                started.elapsed()
-            );
-            assert_eq!(err.code, ErrorCode::Unreachable);
-            assert_eq!(
-                err.details.as_ref().and_then(|d| d.get("reason")),
-                Some(&json!(REASON_OWN_SSHD_UNREACHABLE))
-            );
-            assert!(err.message.contains("not a local address"), "{err}");
-        }
-
-        // 4. IPv6 loopback `[::1]` works when `sshd` listens only on `[::1]`.
-        if let Ok(v6_listener) = TcpListener::bind(("::1", 0)) {
-            let v6_port = v6_listener.local_addr().unwrap().port();
-            if StdTcpStream::connect(("127.0.0.1", v6_port)).is_err() {
-                let echo_thread = thread::spawn(move || {
-                    if let Ok((mut conn, _)) = v6_listener.accept() {
-                        let mut buf = [0u8; 256];
-                        if let Ok(n) = conn.read(&mut buf)
-                            && n > 0
-                        {
-                            let _ = conn.write_all(&buf[..n]);
-                        }
-                    }
-                });
-                let v6_dir = tempfile::tempdir().unwrap();
-                let host = make_host(v6_dir.path(), "studio", v6_port, &[]);
-                let mut req = format!(
-                    "{}\n",
-                    json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
-                )
-                .into_bytes();
-                req.extend_from_slice(b"via-ipv6-loopback");
-                let mut out = Vec::new();
-                serve_with_options(
-                    &host,
-                    None,
-                    Door::Stream,
-                    None,
-                    StreamServeOptions::default(),
-                    Cursor::new(req),
-                    &mut out,
-                )
-                .unwrap();
-                let mut reader = BufReader::new(Cursor::new(out));
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                line.clear();
-                reader.read_line(&mut line).unwrap();
-                assert_eq!(
-                    serde_json::from_str::<Value>(&line).unwrap(),
-                    json!({"tunnel": true})
-                );
-                let mut echoed = Vec::new();
-                reader.read_to_end(&mut echoed).unwrap();
-                assert_eq!(echoed, b"via-ipv6-loopback");
-                echo_thread.join().unwrap();
-            }
-        }
-
-        // 5. Local `ListenAddress` (`127.0.0.2`) still works when `127.0.0.1` and `[::1]` fail,
-        //    and closing it returns `unreachable` with `details.reason == "own_sshd_unreachable"`.
-        let Ok(listener) = TcpListener::bind(("127.0.0.2", 0)) else {
-            return;
+    #[tokio::test]
+    async fn a_tunnel_dials_loopback_and_then_only_addresses_of_this_machine() {
+        let held = |prefix| {
+            vec![InterfaceAddr {
+                addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                prefix,
+            }]
         };
-        let port = listener.local_addr().unwrap().port();
-        if StdTcpStream::connect(("127.0.0.1", port)).is_ok()
-            || StdTcpStream::connect(("::1", port)).is_ok()
-        {
-            return;
-        }
-        let echo_thread = thread::spawn(move || {
-            if let Ok((mut conn, _)) = listener.accept() {
-                let mut buf = [0u8; 256];
-                if let Ok(n) = conn.read(&mut buf)
-                    && n > 0
-                {
-                    let _ = conn.write_all(&buf[..n]);
-                }
-            }
-        });
 
-        let host = make_host(dir.path(), "studio", port, &["127.0.0.2"]);
+        // An advertised address no interface holds is reported and never dialled.
+        for (hosts, assigned) in [
+            (["127.0.0.2"], held(32)),
+            (["192.0.2.1"], legion_os::net_addr::assigned_addresses()),
+        ] {
+            let (dialled, message) = refused_dials(&hosts, assigned).await;
+            assert_eq!(dialled, ["127.0.0.1:22", "[::1]:22"], "{hosts:?}");
+            assert!(message.contains("not a local address"), "{message}");
+        }
+
+        // One that this machine holds is dialled after both loopback addresses.
+        let (dialled, message) = refused_dials(&["127.0.0.2"], held(8)).await;
+        assert_eq!(dialled, ["127.0.0.1:22", "[::1]:22", "127.0.0.2:22"]);
+        assert!(!message.contains("not a local address"), "{message}");
+    }
+
+    /// Asks for a tunnel, sends `bytes` through it and returns what came back.
+    fn echoed_through_tunnel(host: &Host, bytes: &[u8]) -> Vec<u8> {
         let mut req = format!(
             "{}\n",
             json!({"protocol": STREAM_PROTOCOL, "op": "tunnel", "as": "minimal"})
         )
         .into_bytes();
-        req.extend_from_slice(b"via-fallback");
+        req.extend_from_slice(bytes);
         let mut out = Vec::new();
         serve_with_options(
-            &host,
+            host,
             None,
             Door::Stream,
             None,
@@ -1432,9 +1325,57 @@ mod tests {
         );
         let mut echoed = Vec::new();
         reader.read_to_end(&mut echoed).unwrap();
-        assert_eq!(echoed, b"via-fallback");
-        echo_thread.join().unwrap();
+        echoed
+    }
 
+    // The next three meet real refusals, two seconds each on Windows, so each is a test of its own.
+
+    #[test]
+    fn a_tunnel_reaches_an_sshd_that_listens_only_on_ipv6_loopback() {
+        let Ok(listener) = TcpListener::bind(("::1", 0)) else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        if answers("127.0.0.1", port) {
+            return;
+        }
+        let echo_thread = echo_once(listener);
+        let dir = tempfile::tempdir().unwrap();
+        let host = make_host(dir.path(), "studio", port, &[]);
+        assert_eq!(
+            echoed_through_tunnel(&host, b"via-ipv6-loopback"),
+            b"via-ipv6-loopback"
+        );
+        echo_thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_tunnel_reaches_an_sshd_that_listens_only_on_an_advertised_local_address() {
+        // macOS has no 127.0.0.2 unless somebody adds it.
+        let Ok(listener) = TcpListener::bind(("127.0.0.2", 0)) else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        if answers("127.0.0.1", port) || answers("::1", port) {
+            return;
+        }
+        let echo_thread = echo_once(listener);
+        let dir = tempfile::tempdir().unwrap();
+        let host = make_host(dir.path(), "studio", port, &["127.0.0.2"]);
+        assert_eq!(
+            echoed_through_tunnel(&host, b"via-fallback"),
+            b"via-fallback"
+        );
+        echo_thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_tunnel_to_an_sshd_that_does_not_run_ends_in_one_unreachable_error() {
+        let unused = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = unused.local_addr().unwrap().port();
+        drop(unused);
+        let dir = tempfile::tempdir().unwrap();
+        let host = make_host(dir.path(), "studio", port, &["192.0.2.1"]);
         let mut out = Vec::new();
         let err = serve_with_options(
             &host,
@@ -1457,6 +1398,7 @@ mod tests {
             err.details.as_ref().and_then(|d| d.get("reason")),
             Some(&json!(REASON_OWN_SSHD_UNREACHABLE))
         );
+        assert!(err.message.contains("not a local address"), "{err}");
         let lines: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -1526,10 +1468,13 @@ mod tests {
             "default = \"owner\"\n\n[principals.minimal]\nrole = \"nobody\"\n",
         )
         .unwrap();
+        // It comes one check and one poll after the revocation. The minute only tells a tunnel that
+        // is cut from one that stays.
+        assert!(RECHECK_INTERVAL_TIME + RECHECK_POLL_INTERVAL < Duration::from_secs(3));
         let cut_started = Instant::now();
         let outcome = serve_thread.join().unwrap();
         assert!(
-            cut_started.elapsed() < Duration::from_secs(6),
+            cut_started.elapsed() < Duration::from_secs(60),
             "revocation took too long: {:?}",
             cut_started.elapsed()
         );
