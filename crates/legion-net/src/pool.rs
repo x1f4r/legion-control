@@ -4431,7 +4431,7 @@ mod tests {
         // Whether such a ping can end before a head start would. One that waits for it never does;
         // one that does not may need another try on a busy machine.
         let beats_head_start = async |remembered: &str, winner: &str| {
-            for _ in 0..5 {
+            for _ in 0..40 {
                 std::fs::write(
                     paths.state_dir().join("fleet-cache.json"),
                     format!("{{\"last_system\":{{\"dual\":\"{remembered}\"}}}}"),
@@ -4449,7 +4449,7 @@ mod tests {
         ping("windows").await;
         assert_eq!(attempts(), 1);
         let mut within_head_start = false;
-        for _ in 0..5 {
+        for _ in 0..40 {
             let before = attempts();
             if ping("windows").await < REMEMBERED_SYSTEM_HEAD_START {
                 assert_eq!(

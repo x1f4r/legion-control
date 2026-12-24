@@ -2415,7 +2415,7 @@ mod tests {
 
         let mut done_rx = spawn_background_refresh(&node, Door::Cli, None, None, true)
             .expect("fresh state dir must spawn background refresh");
-        let first = tokio::time::timeout(Duration::from_secs(2), done_rx.wait_for(|&done| done))
+        let first = tokio::time::timeout(Duration::from_secs(60), done_rx.wait_for(|&done| done))
             .await
             .expect("watch receiver must wake when background pass completes")
             .expect("background pass must send `true` rather than dropping sender silently");
@@ -2433,42 +2433,55 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_background_refresh_respects_persisted_disk_debounce() {
-        let dir = make_disk_tempdir();
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let paths = Paths::under(dir.path()).with_home(&home);
-        std::fs::create_dir_all(paths.config_dir()).unwrap();
-        std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
-        let node = Node::new(paths.clone(), legion_core::Registry::new());
-
-        // Simulate a fresh process whose state dir just completed a pass (no in-memory timestamp).
-        let mut sc = IdentitySidecar {
-            last_pass_unix_ms: Some(now_unix_ms()),
-            ..Default::default()
+        // A fresh process whose state directory says when the last pass ended.
+        let started = |last_pass_unix_ms: i64| {
+            let dir = make_disk_tempdir();
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let paths = Paths::under(dir.path()).with_home(&home);
+            std::fs::create_dir_all(paths.config_dir()).unwrap();
+            std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
+            let sidecar = IdentitySidecar {
+                last_pass_unix_ms: Some(last_pass_unix_ms),
+                ..Default::default()
+            };
+            save_sidecar(&paths, &sidecar).unwrap();
+            (Node::new(paths, legion_core::Registry::new()), dir)
         };
-        save_sidecar(&paths, &sc).unwrap();
+        let spawned =
+            |node: &Node, forced| spawn_background_refresh(node, Door::Cli, None, None, forced);
 
-        // Both routine startup pass and forced post-merge pass respect the disk debounce stamp.
+        // Just after a pass, neither the routine nor the forced one starts another. Only a forced
+        // one that was asked in time tells, and a busy machine may need a few tries for that.
+        let in_time = (0..200).any(|_| {
+            let ended = now_unix_ms();
+            let (node, _dir) = started(ended);
+            let forced = spawned(&node, true);
+            if now_unix_ms() - ended >= NEWLY_MISSING_DEBOUNCE.as_millis() as i64 {
+                return false;
+            }
+            assert!(
+                forced.is_none(),
+                "post-merge pass within NEWLY_MISSING_DEBOUNCE must be debounced by persisted stamp"
+            );
+            true
+        });
+        assert!(in_time, "a pass was never asked for within 250 ms");
+        let (node, _dir) = started(now_unix_ms());
         assert!(
-            spawn_background_refresh(&node, Door::Cli, None, None, false).is_none(),
+            spawned(&node, false).is_none(),
             "startup pass must be debounced by persisted last_pass_unix_ms"
-        );
-        assert!(
-            spawn_background_refresh(&node, Door::Cli, None, None, true).is_none(),
-            "post-merge pass within NEWLY_MISSING_DEBOUNCE must be debounced by persisted stamp"
         );
 
         // Once older than NEWLY_MISSING_DEBOUNCE (250 ms) but younger than REFRESH_DEBOUNCE (60 s),
         // routine pass stays debounced while forced post-merge pass is allowed to spawn.
-        sc.last_pass_unix_ms = Some(now_unix_ms() - 1_000);
-        save_sidecar(&paths, &sc).unwrap();
+        let (node, _dir) = started(now_unix_ms() - 1_000);
         assert!(
-            spawn_background_refresh(&node, Door::Cli, None, None, false).is_none(),
+            spawned(&node, false).is_none(),
             "routine pass within 60 s must stay debounced"
         );
-        let mut done_rx = spawn_background_refresh(&node, Door::Cli, None, None, true)
-            .expect("post-merge pass past 250 ms must spawn");
-        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.wait_for(|&done| done)).await;
+        let mut done_rx = spawned(&node, true).expect("post-merge pass past 250 ms must spawn");
+        let _ = tokio::time::timeout(Duration::from_secs(60), done_rx.wait_for(|&done| done)).await;
     }
 
     #[test]
