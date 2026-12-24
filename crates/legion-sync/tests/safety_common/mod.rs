@@ -32,7 +32,14 @@ impl std::ops::Deref for Scratch {
 }
 
 pub fn scratch() -> Scratch {
-    let base = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/legion-sync-tests");
+    // On a real disk, which the temporary directory of a Unix system may not be. Windows has it on
+    // one, and only there CI's machines have a disk that is not slow.
+    let base = if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from(std::env::var("HOME").unwrap()).join(".cache")
+    }
+    .join("legion-sync-tests");
     fs::create_dir_all(&base).unwrap();
     Scratch {
         dir: tempfile::Builder::new()
