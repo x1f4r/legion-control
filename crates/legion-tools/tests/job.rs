@@ -907,6 +907,19 @@ async fn cancel_stops_setsid_descendants_even_after_exit() {
     }
 }
 
+/// The status of a job whose supervisor is gone. The job counts as supervised for as long as its
+/// lock is held, and Windows takes a moment to release the locks of a process that has ended.
+async fn status_without_supervisor(fixture: &Fixture, id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = fixture.call("job.status", json!({"id": id})).await.unwrap();
+        if status["supervised"] != json!(true) || tokio::time::Instant::now() > deadline {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn forced_cancel_works_when_supervisor_was_killed_first() {
     let fixture = Fixture::new();
     let mut cleanup = Cleanup::new(&fixture);
@@ -946,7 +959,7 @@ async fn forced_cancel_works_when_supervisor_was_killed_first() {
 
     // With the supervisor gone while the command tree still runs, the job stays `running` with
     // `supervised: false`, and forced cancel stops the detached handle and records `cancelled`.
-    let mid = fixture.call("job.status", json!({"id": id})).await.unwrap();
+    let mid = status_without_supervisor(&fixture, &id).await;
     if mid["state"] == json!("running") {
         assert_eq!(mid["supervised"], json!(false), "{mid:#}");
 
@@ -1087,7 +1100,7 @@ async fn killed_supervisor_and_reboot_yield_interrupted() {
     }
 
     if family.iter().any(alive) {
-        let unsupervised = fixture.call("job.status", json!({"id": id})).await.unwrap();
+        let unsupervised = status_without_supervisor(&fixture, &id).await;
         assert_eq!(unsupervised["state"], json!("running"), "{unsupervised:#}");
         assert_eq!(unsupervised["supervised"], json!(false), "{unsupervised:#}");
         let detail = unsupervised["detail"].as_str().unwrap();
@@ -1116,7 +1129,7 @@ async fn killed_supervisor_and_reboot_yield_interrupted() {
     }
 
     // Once nothing is active and no exit record exists, state becomes `interrupted` and busy clears.
-    let interrupted = fixture.call("job.status", json!({"id": id})).await.unwrap();
+    let interrupted = status_without_supervisor(&fixture, &id).await;
     assert_eq!(
         interrupted["state"],
         json!("interrupted"),
