@@ -1345,8 +1345,8 @@ mod tests {
                     max_global: 8,
                     retry_after_secs: 3,
                 },
-                write_idle_timeout: Duration::from_millis(350),
-                min_rate_window: Duration::from_secs(5),
+                write_idle_timeout: Duration::from_secs(1),
+                min_rate_window: Duration::from_secs(60),
                 min_rate_bytes: 40 * 1024,
                 ..ContentStreamLimits::default()
             });
@@ -1384,7 +1384,10 @@ mod tests {
             conn.write_all(get.as_bytes()).await.unwrap();
             stalled.push(conn);
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Once its answer has begun, a reader holds its slot.
+        for conn in &stalled {
+            conn.peek(&mut [0u8; 1]).await.unwrap();
+        }
 
         // 3. A 3rd concurrent request gets 429 Too Many Requests + Retry-After + Connection: close.
         {
@@ -1420,10 +1423,11 @@ mod tests {
             assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
         }
 
-        // 5. After write_idle_timeout (350ms), the server drops the stalled connections and frees
-        //    their permits so a fresh range read succeeds even while the stalled sockets remain open.
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        {
+        // 5. After write_idle_timeout, the server drops the stalled connections and frees their
+        //    permits so a fresh range read succeeds even while the stalled sockets remain open.
+        //    The minimum rate alone would drop them only after min_rate_window.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
             let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             let get = format!(
                 "GET {content_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-15\r\nConnection: close\r\n\r\n"
@@ -1432,10 +1436,14 @@ mod tests {
             let mut reply = Vec::new();
             conn.read_to_end(&mut reply).await.unwrap();
             let reply = String::from_utf8_lossy(&reply);
+            if reply.starts_with("HTTP/1.1 206 ") {
+                break;
+            }
             assert!(
-                reply.starts_with("HTTP/1.1 206 "),
+                reply.starts_with("HTTP/1.1 429 ") && tokio::time::Instant::now() < deadline,
                 "expected stalled streams to time out and free slots: {reply}"
             );
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         drop(stalled);
