@@ -274,6 +274,13 @@ test('no program that people install is built the way the throwaway ones are', (
   assert.doesNotMatch(read('scripts/check-rust-tests.mjs'), /'build'/);
 });
 
+test('a pull request that changes a dependency links the static package', () => {
+  const paths = /^ {2}pull_request:\n {4}paths:\n((?: {6}.*\n)+)/m.exec(read('.github/workflows/legion-packages.yml'))[1];
+  const listed = [...paths.matchAll(/^ {6}- (\S+)$/gm)].map(match => match[1]);
+  // Nothing else links it with musl, and a crate with C code of its own can compile and still not do that.
+  for (const file of ['Cargo.toml', 'Cargo.lock', 'crates/legion-core/Cargo.toml']) assert.ok(listed.some(each => path.matchesGlob(file, each)), file);
+});
+
 test('the e2e scenario runs for every crate the program is built from', () => {
   const paths = /^ {2}pull_request:\n {4}paths:\n((?: {6}.*\n)+)/m.exec(read('.github/workflows/legion-e2e.yml'))[1];
   const crates = [...paths.matchAll(/- crates\/([\w-]+)\/\*\*/g)].map(match => match[1]);

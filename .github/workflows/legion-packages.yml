@@ -20,11 +20,14 @@ on:
       - scripts/legion-distro-test.sh
       - scripts/pairing-openssh-test.sh
       - .github/workflows/legion-packages.yml
-  # A pull request runs this when it changes what is packaged or how, or pairing itself. The
-  # program's own code is tested elsewhere before the merge, the pairing tests of legion-cli and
-  # legion-link among it, and main packages every change to it.
+  # A pull request runs this when it changes what is packaged or how, a dependency, which only here
+  # is linked with musl, or pairing itself. The program's own code is tested elsewhere before the
+  # merge, the pairing tests of legion-cli and legion-link among it, and main packages every change.
   pull_request:
     paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/*/Cargo.toml
       - rust-toolchain.toml
       - LICENSE
       - crates/*/build.rs
