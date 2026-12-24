@@ -142,7 +142,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo deny check
-          cargo deny --manifest-path apps/legion-app/src-tauri/Cargo.toml check
+          # The app takes our crates by path, so a version changed in the root manifest can leave its
+          # lockfile behind.
+          cargo deny --locked --manifest-path apps/legion-app/src-tauri/Cargo.toml check
       - name: Audit UI test dependencies (npm audit)
         if: ${{ !cancelled() }}
         run: npm --prefix apps/ui/test audit --audit-level=low
@@ -164,7 +166,7 @@ jobs:
         run: |
           set -euo pipefail
           sh scripts/retry-fetch.sh -- rustup toolchain install
-          sh scripts/retry-fetch.sh -- rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
+          sh scripts/retry-fetch.sh -- rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -172,9 +174,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/debug/build/*
+            target/release/build/*
             target/*/debug/build/*
-            !target/debug/build/legion-*
-            !target/*/debug/build/legion-*
+            target/*/release/build/*
+            !target/**/build/legion-*
           key: rust-lint-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}
           restore-keys: rust-lint-
       - run: bash scripts/check.sh clippy
@@ -399,6 +402,9 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           CRATES: ${{ needs.private-data.outputs.alone }}
+        env:
+          # Unlike everywhere else here, the program finds its revision itself, as in a checkout.
+          LEGION_BUILD_REV: ''
         run: |
           set -euo pipefail
           for crate in $CRATES; do cargo check -p "$crate" --all-targets --locked; done

@@ -10,7 +10,7 @@ test('every job runs on main and when a change can reach all of them', () => {
   const all = plan(null, graph);
   assert.ok(Object.entries(all).every(([job, value]) => value === (job === 'alone' ? Object.keys(graph).join(' ') : true)), JSON.stringify(all));
   assert.equal(changedFiles('.', { GITHUB_EVENT_NAME: 'push' }), null);
-  for (const file of ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/clippy.toml', 'scripts/ci-plan.mjs']) {
+  for (const file of ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/clippy.toml', 'scripts/ci-plan.mjs', 'scripts/check-rust-tests.mjs', '.github/actions/rust/action.yml']) {
     assert.deepEqual(plan([file], graph), all, file);
   }
 });
@@ -23,15 +23,16 @@ test('a pull request runs what its files are part of', () => {
   assert.deepEqual(needed(['crates/legion-net/tests/stream.rs']), ['features']);
   assert.deepEqual(needed(['crates/legion-proto/src/lib.rs']), ['features', 'throughput', 'browser']);
   assert.deepEqual(needed(['apps/ui/app.js']), ['scripts', 'browser']);
-  assert.deepEqual(needed(['install/legion.sh']), ['scripts']);
+  assert.deepEqual(needed(['crates/legion-tools/tests/fixtures/pictures/one.heic']), ['browser'], 'its pictures come from there');
+  assert.deepEqual(needed(['install/legion.sh']), ['scripts', 'e2e']);
 });
 
-test('a crate is built alone when it changes, and when a manifest below it does', () => {
+test('a crate is built alone when it or one below it changes', () => {
   const alone = file => plan([file], graph).alone.split(' ').filter(Boolean);
   assert.deepEqual(alone('docs/legion/files.md'), []);
-  assert.deepEqual(alone('crates/legion-net/src/lib.rs'), ['legion-net']);
+  assert.deepEqual(alone('crates/legion-net/tests/stream.rs'), ['legion-net']);
   const dependents = Object.keys(graph).filter(name => builtFrom(graph, [name]).has('legion-xfer'));
-  assert.deepEqual(alone('crates/legion-xfer/Cargo.toml'), dependents);
+  for (const file of ['Cargo.toml', 'src/lib.rs']) assert.deepEqual(alone(`crates/legion-xfer/${file}`), dependents, file);
   assert.ok(dependents.length > 2);
 });
 
@@ -47,8 +48,8 @@ test('the app is tried where a change can break it, and packed and updated where
   const everywhere = ['rust', 'android', 'linux bundle', 'ios iphone', 'macos app', 'windows app'];
   assert.deepEqual(app('crates/legion-link/src/link.rs'), everywhere);
   assert.deepEqual(app(`${src}/src/content.rs`), everywhere);
-  assert.deepEqual(app(`${src}/gen/android/app/build.gradle.kts`), ['android', 'phone']);
-  assert.deepEqual(app(`${src}/gen/apple/project.yml`), ['ipa', 'ios iphone+ipad']);
+  assert.deepEqual(app(`${src}/gen/android/app/build.gradle.kts`), ['rust', 'android', 'phone']);
+  assert.deepEqual(app(`${src}/gen/apple/project.yml`), ['rust', 'ipa', 'ios iphone+ipad']);
   assert.deepEqual(app('scripts/legion-app-distro-test.sh'), ['linux bundle+update', 'distros']);
   // Another version of a crate can ask for more than the app's own code does.
   assert.deepEqual(app(`${src}/Cargo.lock`), ['rust', 'android', 'phone', 'ipa', ...everywhere.slice(2), 'distros']);

@@ -3,21 +3,39 @@
 #
 #   scripts/check-clippy.sh [target ...]
 #
+# Without arguments, the workspace and its tests are linted for the systems the tests run on, and
+# then the program alone as a release builds it: without debug assertions, and that also for the
+# processors no test runs on.
+#
 # Clippy reads the code of the target it is given and links nothing, so Windows and macOS code
 # needs neither their machines nor their SDKs: scripts/no-cc.sh answers for their C compilers.
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
-[[ $# -gt 0 ]] || set -- x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
 host="$(rustc -vV | sed -n 's/^host: //p')"
 status=0
-for target in "$@"; do
-  echo "== $target"
-  settings=()
-  if [[ $target != "$host" ]]; then
+
+# lint "<cargo arguments>" <target ...>: all of them at once, and a finding for one hides no other.
+lint() {
+  local target name
+  local settings=(SDKROOT=/)
+  local targets=()
+  local -r what=$1
+  shift
+  for target in "$@"; do
+    targets+=(--target "$target")
+    [[ $target != "$host" ]] || continue
     name=${target//-/_}
-    settings=("CC_$name=$PWD/scripts/no-cc.sh" "CXX_$name=$PWD/scripts/no-cc.sh" "AR_$name=$PWD/scripts/no-cc.sh" SDKROOT=/)
-  fi
-  # A finding for one system does not hide those for the next.
-  env "${settings[@]}" cargo clippy --workspace --all-targets --locked --target "$target" -- -D warnings || status=$?
-done
+    settings+=("CC_$name=$PWD/scripts/no-cc.sh" "CXX_$name=$PWD/scripts/no-cc.sh" "AR_$name=$PWD/scripts/no-cc.sh")
+  done
+  echo "== $what: $*"
+  # shellcheck disable=SC2086 # Several arguments in one.
+  env "${settings[@]}" cargo clippy $what --keep-going --locked "${targets[@]}" -- -D warnings || status=$?
+}
+
+if [[ $# -gt 0 ]]; then
+  lint '--workspace --all-targets' "$@"
+else
+  lint '--workspace --all-targets' x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
+  lint '--release --package legion-cli' aarch64-unknown-linux-musl x86_64-apple-darwin x86_64-pc-windows-msvc
+fi
 exit "$status"

@@ -13,7 +13,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 // A change to one of these can affect any job that builds something.
-const EVERYTHING = /^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.cargo\/.*|crates\/[^/]+|scripts\/(ci-|retry-).*)$/;
+const EVERYTHING = /^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.cargo\/config.*|\.github\/actions\/.*|crates\/[^/]+|scripts\/(ci-|retry-|check-rust-tests).*)$/;
 // Nothing here is part of a crate that depends on the one it lies in.
 const OWN = /^crates\/[^/]+\/(tests|benches|examples)\/|\.md$/;
 
@@ -51,9 +51,8 @@ export function plan(changed, graph) {
   const under = (...places) => changed.some(file => places.some(place => file.startsWith(place)) && !file.endsWith('.md'));
   const needs = condition => every || condition();
 
-  const manifests = changed?.filter(file => /^crates\/[^/]+\/Cargo\.toml$/.test(file)).map(crateOf) ?? [];
-  const alone = Object.keys(graph).filter(name => needs(() => under(`crates/${name}/`)
-    || manifests.some(each => builtFrom(graph, [name]).has(each))));
+  // With the crates that use one, since the features they ask it for may no longer be enough.
+  const alone = Object.keys(graph).filter(name => needs(() => under(`crates/${name}/`) || built(name)));
 
   return {
     // The script and UI unit tests on macOS and Windows. Linux always runs them.
@@ -66,7 +65,7 @@ export function plan(changed, graph) {
     // The real-disk benchmark of the sync engine.
     throughput: needs(() => under('.github/workflows/checks.yml', 'crates/legion-sync/tests/perf_scale.rs') || built('legion-sync')),
     // The UI in a real browser against a real node.
-    browser: needs(() => under('.github/workflows/checks.yml', 'apps/ui/') || built('legion-cli')),
+    browser: needs(() => under('.github/workflows/checks.yml', 'apps/ui/', 'crates/legion-tools/tests/fixtures/') || built('legion-cli')),
   };
 }
 
@@ -87,6 +86,7 @@ export function appJobs(graph) {
     paths(/^apps\/legion-app\/src-tauri\/(?!gen\/|linux\/|Info\.ios|tauri\.(android|linux)|deny\.toml)/));
   // The app carries neither the tests nor the design notes, see its build.rs.
   const ui = paths(/^apps\/ui\/(?!test\/|design\/)/);
+  const own = file => file.startsWith('apps/legion-app/') && !/\.md$|\/deny\.toml$/.test(file);
   const linux = paths(/^(apps\/legion-app\/src-tauri\/(linux\/|tauri\.linux)|scripts\/(build-linux-app-bundles|legion-app-distro-test))/);
   const apple = paths(/^(apps\/legion-app\/src-tauri\/(gen\/apple\/|Info\.ios)|scripts\/ios-sim-)/);
   const android = paths(/^(apps\/legion-app\/(src-tauri\/(gen\/android\/|tauri\.android)|[^/]+$)|scripts\/retry-gradle)/);
@@ -100,9 +100,10 @@ export function appJobs(graph) {
   const settings = file => shared(file) && !/^Cargo\./.test(file);
   const job = (from, when) => ({ from: any(shared, ui, node, from), when: any(settings, when) });
   return {
-    // Also starts the app on Linux, with the interface in a system web view (Chromium has a job in
-    // checks.yml), and has it play what the node serves.
-    rust: { from: any(shared, app, node, ui), when: any(shared, app, node, ui) },
+    // The tests compare the lists and settings of every system, so they concern all of the app's
+    // files. The job also starts the app on Linux, with the interface in a system web view
+    // (Chromium has a job in checks.yml), and has it play what the node serves.
+    rust: { from: any(shared, own, node, ui), when: any(shared, own, node, ui) },
     'linux-bundle': job(any(app, linux), any(app, linux)),
     'linux-update': job(any(app, linux), any(updater, publisher, linux)),
     // The packages on every system they are for, rather than on the oldest and the newest.

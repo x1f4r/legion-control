@@ -36,6 +36,9 @@ test('a program that already passed is left out only when nothing it is made of 
   assert.deepEqual(chosen(tests, ['crates/legion-os/tests/fixtures/one.bin']), ['os'], 'a file of its own');
   assert.deepEqual(chosen(tests, ['examples/legion/fleet.toml']), ['cli'], 'a file it reads elsewhere');
   assert.deepEqual(chosen(tests, [], ['legion-cli']), ['cli'], 'the program its tests start');
+  for (const file of ['scripts/check-rust-tests.mjs', '.github/workflows/checks.yml', '.github/actions/rust/action.yml']) {
+    assert.deepEqual(chosen(tests, [file]), ['core', 'cli', 'os'], `${file} decides how they run`);
+  }
 });
 
 test('the slowest programs start first and the others keep their order', () => {
@@ -47,8 +50,13 @@ test('the slowest programs start first and the others keep their order', () => {
 // that a pull request that changes the file would not run it.
 test('every crate whose tests leave its own directory at run time is listed with what they read', () => {
   const leaving = new Set();
+  const places = fs.readdirSync(repository, { withFileTypes: true }).filter(each => each.isDirectory() && /^\w+$/.test(each.name));
+  const outside = new RegExp(`(?<!include(?:_str|_bytes)?!\\(\\s*|path = )"[^"\\n]*\\.\\./(?:${places.map(each => each.name).join('|')})/`);
+  for (const reading of ['concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/legion/files.md")', 'root.join("../../docs/legion")', '"../../docs/"']) assert.match(reading, outside);
+  assert.doesNotMatch('include_str!("../../../apps/ui/one.js")', outside);
   for (const file of fs.globSync('crates/*/{src,tests}/**/*.rs', { cwd: repository })) {
     const text = fs.readFileSync(path.join(repository, file), 'utf8');
+    if (outside.test(text)) leaving.add(file.split(path.sep)[1]);
     for (const { index } of text.matchAll(/env!\("CARGO_MANIFEST_DIR"\)/g)) {
       // The rest of the expression decides where it leads.
       const expression = text.slice(index, text.indexOf(';', index));

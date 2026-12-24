@@ -23,6 +23,7 @@ on:
       - crates/legion-link/examples/**
       - crates/legion-link/src/invite.rs
       - crates/legion-link/src/key.rs
+      - crates/legion-link/src/link.rs
       - crates/legion-link/src/ssh.rs
       - crates/legion-net/src/gate.rs
       - crates/legion-tools/src/device/**

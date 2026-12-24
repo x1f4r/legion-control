@@ -9,14 +9,15 @@
 //
 // With LEGION_TEST_SINCE_SNAPSHOT=1 and a snapshot from main (scripts/ci-snapshot.mjs), a program
 // is left out when it is the very one that already passed there: Cargo did not have to rebuild it,
-// and nothing it reads while it runs has changed. Main itself always runs every one.
+// and neither what it reads while it runs nor how it is run has changed. Main itself always runs
+// every one.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { changedFiles, readSnapshot, trackedFiles } from './ci-snapshot.mjs';
+import { changedSince, readSnapshot } from './ci-snapshot.mjs';
 
 // What a package's tests read outside its own directory while they run. What they compile in needs
 // no entry: Cargo tracks that. tests/check-rust-tests.test.mjs holds this list to the sources.
@@ -27,8 +28,14 @@ export const READS = {
   ],
   'legion-cli': ['examples/legion/'],
   // Its interop tests start the legion program, and any crate can be part of that.
-  'legion-link': ['crates/'],
+  'legion-link': ['crates/', 'Cargo.toml', 'Cargo.lock'],
 };
+
+// How the tests are run and with which settings. Everything passed under the old one only.
+const HARNESS = [
+  '.cargo/config', '.github/actions/rust/', '.github/workflows/checks.yml', 'rust-toolchain.toml',
+  'scripts/check-rust-tests.mjs', 'scripts/check.sh', 'scripts/ci-snapshot.mjs',
+];
 
 // The slowest programs, first in the queue so that none of them is left running alone at the end.
 const FIRST = ['thumb_worker', 'thumb_mem', 'sync', 'transfer', 'pairing', 'legion_tools', 'exec', 'power', 'stream_relay'];
@@ -59,6 +66,7 @@ export async function builtTests(lines, root) {
 
 /** The tests something changed for since the snapshot the build started from. */
 export function affected({ tests, rebuilt }, changed) {
+  if (changed.some(file => HARNESS.some(each => file.startsWith(each)))) return tests;
   return tests.filter(test => {
     if (!test.fresh || rebuilt.has(test.pkg)) return true;
     const reads = [test.inside, ...(READS[test.pkg] ?? [])];
@@ -125,9 +133,9 @@ async function main(args) {
   let chosen = built.tests;
   const snapshot = process.env.LEGION_TEST_SINCE_SNAPSHOT === '1' ? readSnapshot(root) : null;
   if (snapshot) {
-    chosen = affected(built, changedFiles(snapshot, trackedFiles(root)));
+    chosen = affected(built, changedSince(snapshot, root));
     const left = built.tests.filter(test => !chosen.includes(test)).map(({ pkg, name }) => `${pkg}/${name}`);
-    if (left.length) console.log(`Unchanged since they passed on main, not run again (${left.length}): ${left.join(', ')}`);
+    if (left.length) console.log(`Unchanged since they passed in the run of ${snapshot.from}, not run again (${left.length}): ${left.join(', ')}`);
   }
 
   const queue = longestFirst(chosen).map(({ pkg, name, executable, directory }) => ({
