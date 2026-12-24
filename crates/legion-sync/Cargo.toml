@@ -35,9 +35,11 @@ tempfile.workspace = true
 name = "sync"
 path = "tests/main.rs"
 
+# The benchmarks of `sync` alone, for CI to build optimised: `--test perf_scale` asks for it.
 [[test]]
 name = "perf_scale"
 path = "tests/perf_scale.rs"
+test = false
 
 [lints]
 workspace = true
