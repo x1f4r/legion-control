@@ -166,6 +166,15 @@ test('a pull request tries two nodes over real ssh on every system', () => {
   assert.ok(rust.indexOf('ci-node.sh') < rust.indexOf('legion-e2e-unix.sh'));
 });
 
+test('no program that ships is linked the way the throwaway ones on Windows are', () => {
+  assert.match(rustAction, /if: runner\.os == 'Windows'\n[^]*?CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld\.exe/);
+  const uses = /uses: \.\/\.github\/actions\/rust$/m;
+  for (const name of ['legion-release', 'legion-packages']) assert.doesNotMatch(read(`.github/workflows/${name}.yml`), uses, name);
+  const windows = jobs(read('.github/workflows/legion-app.yml')).get('windows-desktop').join('\n');
+  assert.match(windows, /runs-on: windows-latest/);
+  assert.doesNotMatch(windows, uses);
+});
+
 test('the e2e scenario runs for every crate the program is built from', () => {
   const paths = /^ {2}pull_request:\n {4}paths:\n((?: {6}.*\n)+)/m.exec(read('.github/workflows/legion-e2e.yml'))[1];
   const crates = [...paths.matchAll(/- crates\/([\w-]+)\/\*\*/g)].map(match => match[1]);

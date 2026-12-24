@@ -29,6 +29,14 @@ runs:
       run: |
         mkdir -p "$RUNNER_TEMP/tmp"
         printf '%s\n' "TEMP=$RUNNER_TEMP\\tmp" "TMP=$RUNNER_TEMP\\tmp" >> "$GITHUB_ENV"
+    # Some fifty test programs are linked here, each with most of the workspace in it. The linker that
+    # comes with Rust does that faster than Microsoft's, and the debug file rustc asks for whatever
+    # the profile says is as large again as the program. What we ship is built without this action.
+    - if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        printf '%s\n' CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld.exe \
+          'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Clink-arg=/DEBUG:NONE' >> "$GITHUB_ENV"
     # The runners come with rustup, so the toolchain is installed through it rather than through an
     # action that would be one more thing to pin. rust-toolchain.toml names the release and its
     # components, so CI builds with the compiler a local checkout does.
@@ -45,7 +53,7 @@ runs:
           ~/.cargo/git/db/
           target/debug/build/*
           !target/debug/build/legion-*
-        key: rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+        key: rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.github/actions/rust/action.yml') }}
         restore-keys: ${{ github.event_name == 'pull_request' && format('rust-deps-{0}-{1}-', runner.os, runner.arch) || '' }}
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: workspace
