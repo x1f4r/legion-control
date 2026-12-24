@@ -2472,6 +2472,18 @@ fn in_deleted_directory(path: &str) -> bool {
         .any(|pair| pair == ["$Extend", "$Deleted"])
 }
 
+/// Whether `path`, which was there and could not be resolved, was removed, renamed or replaced in
+/// between, rather than being a link that leads nowhere. Only a link can do that: where any other
+/// file is found now, the one that could not be resolved is gone. Windows has more errors than
+/// "not found" for a file that is replaced while it is open.
+fn changed_meanwhile(path: &Path, error: &io::Error) -> bool {
+    let not_found = error.kind() == io::ErrorKind::NotFound;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => (not_found || cfg!(windows)) && !is_link(path, &meta),
+        Err(now) => not_found && now.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 /// Resolves every part of an absolute path that exists, symbolic links and `..` included, and
 /// appends the parts that do not exist yet as they are.
 ///
@@ -2499,18 +2511,10 @@ fn resolve(path: &Path) -> Result<Resolved, Unresolved> {
                             link: None,
                         });
                     }
+                    Err(ref error) if vanish_retries < 8 && changed_meanwhile(&existing, error) => {
+                        vanish_retries += 1;
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        // A regular file removed or renamed concurrently between
-                        // `symlink_metadata` and `canonicalize` is absent, not a dangling link.
-                        if vanish_retries < 8
-                            && matches!(
-                                std::fs::symlink_metadata(&existing),
-                                Err(ref e) if e.kind() == io::ErrorKind::NotFound
-                            )
-                        {
-                            vanish_retries += 1;
-                            continue;
-                        }
                         return Err(Unresolved::Unclear(
                             ErrorCode::NotFound,
                             format!(
@@ -3381,6 +3385,9 @@ paths = ["~/projects/**"]
                 done.store(true, std::sync::atomic::Ordering::Release);
             });
             while !done.load(std::sync::atomic::Ordering::Acquire) {
+                if let Err(reason) = resolve(&file) {
+                    panic!("{reason:?}");
+                }
                 assert_eq!(confined.check("~/projects/shared.txt"), Ok(file.clone()));
             }
         });
