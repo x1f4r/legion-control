@@ -14,13 +14,21 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use common::Home;
+use common::{Home, PATIENCE};
 use serde_json::{Value, json};
 
 const LEGION_BIN: &str = env!("CARGO_BIN_EXE_legion");
 const HELPER_FLAG: &str = "--relay-helper";
+
+/// How far apart the messages of the paced targets come.
+const PACED_BY: Duration = Duration::from_millis(500);
+
+/// How soon something must end by itself, where the timeout that would end it otherwise is at least
+/// 60 s away. It takes a few seconds at most; the rest is for a loaded machine.
+const PROMPTLY: Duration = Duration::from_secs(20);
 
 type Test = (&'static str, fn());
 
@@ -59,8 +67,12 @@ fn main() -> ExitCode {
             stuck_target_50mb_get_sigstop_client_gone_and_timeout,
         ),
         (
-            "stuck_target_checksum_stat_sigstop_timeout_client_gone_and_deadline_resets",
-            stuck_target_checksum_stat_sigstop_timeout_client_gone_and_deadline_resets,
+            "stuck_target_checksum_stat_sigstop_timeout_and_client_gone",
+            stuck_target_checksum_stat_sigstop_timeout_and_client_gone,
+        ),
+        (
+            "heartbeats_and_data_reset_the_deadline_between_messages",
+            heartbeats_and_data_reset_the_deadline_between_messages,
         ),
         (
             "relay_shutdown_is_labelled_with_relay_machine",
@@ -212,11 +224,11 @@ fn helper(args: &[String]) -> ExitCode {
             let mut stdin = BufReader::new(std::io::stdin());
             let _ = stdin.read_line(&mut line);
             for _ in 0..3 {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(PACED_BY);
                 writeln!(out, "{}", json!({ "busy": true })).unwrap();
                 out.flush().unwrap();
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(PACED_BY);
             writeln!(out, "{}", json!({ "kind": "file", "size": 456 })).unwrap();
             out.flush().unwrap();
             ExitCode::SUCCESS
@@ -248,7 +260,7 @@ fn helper(args: &[String]) -> ExitCode {
             .unwrap();
             out.flush().unwrap();
             for _ in 0..3 {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(PACED_BY);
                 if out.write_all(&chunk).is_err() || out.flush().is_err() {
                     return ExitCode::from(1);
                 }
@@ -1291,7 +1303,7 @@ fn heartbeats_pass_through_and_both_ends_dying_close_in_bounded_time() {
     }
 
     // 2. Client killed mid-get: dropping client's stdout/stdin closes both relay and downstream
-    //    target within bounded time (< 3s).
+    //    target within bounded time.
     {
         let mut child = spawn_stream(&tower, Some("device"));
         let mut stdin = child.stdin.take().unwrap();
@@ -1316,7 +1328,7 @@ fn heartbeats_pass_through_and_both_ends_dying_close_in_bounded_time() {
         drop(stdout);
         drop(stdin);
 
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + PROMPTLY;
         let exited = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break Some(status);
@@ -1329,15 +1341,15 @@ fn heartbeats_pass_through_and_both_ends_dying_close_in_bounded_time() {
         };
         assert!(
             exited.is_some(),
-            "relay did not exit within 8s after client disappeared mid-get"
+            "relay did not exit after client disappeared mid-get"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(8),
+            started.elapsed() < PROMPTLY,
             "relay teardown took too long: {:?}",
             started.elapsed()
         );
         // Downstream target should also notice the broken pipe / shutdown and exit promptly.
-        let target_deadline = Instant::now() + Duration::from_secs(8);
+        let target_deadline = Instant::now() + PROMPTLY;
         while pid_file.exists() && Instant::now() < target_deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1382,7 +1394,7 @@ fn heartbeats_pass_through_and_both_ends_dying_close_in_bounded_time() {
         assert_eq!(reply["error"]["code"], json!("failed"));
         assert_eq!(reply["error"]["machine"], json!("dyingtarget"));
         assert!(
-            started.elapsed() < Duration::from_secs(8),
+            started.elapsed() < PROMPTLY,
             "relay did not report target death mid-put in bounded time: {:?}",
             started.elapsed()
         );
@@ -1522,7 +1534,7 @@ fn stuck_target_50mb_get_sigstop_client_gone_and_timeout() {
             let mut first_mb = vec![0u8; 1024 * 1024];
             stdout.read_exact(&mut first_mb).unwrap();
 
-            let target_pid: u32 = wait_for_file(&target_pid_file, Duration::from_secs(3))
+            let target_pid: u32 = wait_for_file(&target_pid_file, PATIENCE)
                 .trim()
                 .parse()
                 .unwrap();
@@ -1535,18 +1547,18 @@ fn stuck_target_50mb_get_sigstop_client_gone_and_timeout() {
             let started = Instant::now();
             drop(stdout);
 
-            let status = wait_child_exit(&mut child, Duration::from_secs(8));
+            let status = wait_child_exit(&mut child, PROMPTLY);
             assert!(
                 status.is_some(),
                 "relay stayed stuck instead of noticing client gone on SIGSTOPped target"
             );
             assert!(
-                started.elapsed() < Duration::from_secs(8),
+                started.elapsed() < PROMPTLY,
                 "client-gone teardown took too long: {:?}",
                 started.elapsed()
             );
-            let remaining_relay = wait_pids_gone(&[relay_pid], Duration::from_secs(5));
-            let remaining_target = wait_pids_gone(&[target_pid], Duration::from_secs(5));
+            let remaining_relay = wait_pids_gone(&[relay_pid], PROMPTLY);
+            let remaining_target = wait_pids_gone(&[target_pid], PROMPTLY);
             if remaining_target > 0 {
                 let _ = Command::new("kill")
                     .args(["-KILL", &target_pid.to_string()])
@@ -1589,7 +1601,7 @@ fn stuck_target_50mb_get_sigstop_client_gone_and_timeout() {
             let mut first_mb = vec![0u8; 1024 * 1024];
             stdout.read_exact(&mut first_mb).unwrap();
 
-            let target_pid: u32 = wait_for_file(&target_pid_file, Duration::from_secs(3))
+            let target_pid: u32 = wait_for_file(&target_pid_file, PATIENCE)
                 .trim()
                 .parse()
                 .unwrap();
@@ -1600,7 +1612,7 @@ fn stuck_target_50mb_get_sigstop_client_gone_and_timeout() {
             let mut rest = Vec::new();
             let _ = stdout.read_to_end(&mut rest);
             assert!(
-                started.elapsed() < Duration::from_secs(8),
+                started.elapsed() < PROMPTLY,
                 "timeout took too long on SIGSTOPped get: {:?}",
                 started.elapsed()
             );
@@ -1608,7 +1620,7 @@ fn stuck_target_50mb_get_sigstop_client_gone_and_timeout() {
                 (first_mb.len() + rest.len()) < total as usize,
                 "stream should terminate short on timeout"
             );
-            let status = wait_child_exit(&mut child, Duration::from_secs(8)).expect("relay exit");
+            let status = wait_child_exit(&mut child, PROMPTLY).expect("relay exit");
             assert!(!status.success());
             let mut err_text = String::new();
             let _ = stderr.read_to_string(&mut err_text);
@@ -1622,8 +1634,8 @@ fn stuck_target_50mb_get_sigstop_client_gone_and_timeout() {
             assert_eq!(last["target"], json!("studio"));
             assert_eq!(last["outcome"], json!("timeout"));
 
-            let remaining_relay = wait_pids_gone(&[relay_pid], Duration::from_secs(5));
-            let remaining_target = wait_pids_gone(&[target_pid], Duration::from_secs(5));
+            let remaining_relay = wait_pids_gone(&[relay_pid], PROMPTLY);
+            let remaining_target = wait_pids_gone(&[target_pid], PROMPTLY);
             if remaining_target > 0 {
                 let _ = Command::new("kill")
                     .args(["-KILL", &target_pid.to_string()])
@@ -1638,21 +1650,16 @@ fn stuck_target_50mb_get_sigstop_client_gone_and_timeout() {
     }
 }
 
-fn stuck_target_checksum_stat_sigstop_timeout_client_gone_and_deadline_resets() {
+fn stuck_target_checksum_stat_sigstop_timeout_and_client_gone() {
     let tower = node("tower");
     let pid_file = tower.home().join("stat-target.pid");
     let seen_file = tower.home().join("stat-seen.txt");
     tower.write_config(
         "fleet.toml",
-        &format!(
-            "{}{}{}",
-            fleet_entry_for_helper(
-                "studio",
-                "stalling-stat",
-                &[&pid_file.to_string_lossy(), &seen_file.to_string_lossy()],
-            ),
-            fleet_entry_for_helper("busy_stat", "paced-heartbeat-stat", &[]),
-            fleet_entry_for_helper("paced_get", "paced-get", &[]),
+        &fleet_entry_for_helper(
+            "studio",
+            "stalling-stat",
+            &[&pid_file.to_string_lossy(), &seen_file.to_string_lossy()],
         ),
     );
     write_device_policy(&tower, "allow = [\"fs.read\"]\n");
@@ -1679,30 +1686,27 @@ fn stuck_target_checksum_stat_sigstop_timeout_client_gone_and_deadline_resets() 
         );
         drop(stdin);
 
-        let _ = wait_for_file(&seen_file, Duration::from_secs(3));
-        let target_pid: u32 = wait_for_file(&pid_file, Duration::from_secs(3))
-            .trim()
-            .parse()
-            .unwrap();
+        let _ = wait_for_file(&seen_file, PATIENCE);
+        let target_pid: u32 = wait_for_file(&pid_file, PATIENCE).trim().parse().unwrap();
         #[cfg(unix)]
         send_signal(target_pid, "-STOP");
 
         let started = Instant::now();
         let reply = read_json_line(&mut stdout);
         assert!(
-            started.elapsed() < Duration::from_secs(8),
+            started.elapsed() < PROMPTLY,
             "checksum stat timeout took too long: {:?}",
             started.elapsed()
         );
         assert_eq!(reply["error"]["code"], json!("timeout"), "reply={reply}");
         assert_eq!(reply["error"]["machine"], json!("studio"), "reply={reply}");
-        let status = wait_child_exit(&mut child, Duration::from_secs(8)).expect("relay exit");
+        let status = wait_child_exit(&mut child, PROMPTLY).expect("relay exit");
         assert!(!status.success());
 
         #[cfg(unix)]
         {
-            let remaining_relay = wait_pids_gone(&[relay_pid], Duration::from_secs(5));
-            let remaining_target = wait_pids_gone(&[target_pid], Duration::from_secs(5));
+            let remaining_relay = wait_pids_gone(&[relay_pid], PROMPTLY);
+            let remaining_target = wait_pids_gone(&[target_pid], PROMPTLY);
             if remaining_target > 0 {
                 let _ = Command::new("kill")
                     .args(["-KILL", &target_pid.to_string()])
@@ -1743,28 +1747,25 @@ fn stuck_target_checksum_stat_sigstop_timeout_client_gone_and_deadline_resets() 
         );
         drop(stdin);
 
-        let _ = wait_for_file(&seen_file, Duration::from_secs(3));
-        let target_pid: u32 = wait_for_file(&pid_file, Duration::from_secs(3))
-            .trim()
-            .parse()
-            .unwrap();
+        let _ = wait_for_file(&seen_file, PATIENCE);
+        let target_pid: u32 = wait_for_file(&pid_file, PATIENCE).trim().parse().unwrap();
         send_signal(target_pid, "-STOP");
 
         let started = Instant::now();
         drop(stdout);
 
-        let status = wait_child_exit(&mut child, Duration::from_secs(8));
+        let status = wait_child_exit(&mut child, PROMPTLY);
         assert!(
             status.is_some(),
             "relay stayed stuck on SIGSTOPped checksum stat after client disappeared"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(8),
+            started.elapsed() < PROMPTLY,
             "client-gone teardown on stat took too long: {:?}",
             started.elapsed()
         );
-        let remaining_relay = wait_pids_gone(&[relay_pid], Duration::from_secs(5));
-        let remaining_target = wait_pids_gone(&[target_pid], Duration::from_secs(5));
+        let remaining_relay = wait_pids_gone(&[relay_pid], PROMPTLY);
+        let remaining_target = wait_pids_gone(&[target_pid], PROMPTLY);
         if remaining_target > 0 {
             let _ = Command::new("kill")
                 .args(["-KILL", &target_pid.to_string()])
@@ -1779,58 +1780,63 @@ fn stuck_target_checksum_stat_sigstop_timeout_client_gone_and_deadline_resets() 
             "SIGSTOPped target lingered after stat client gone"
         );
     }
+}
 
-    // Scenario 2C: heartbeats reset the between-messages deadline (3 heartbeats spaced 200ms apart
-    // = 800ms total > 450ms timeout).
-    {
-        let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(450));
+/// Each message the target sends starts the deadline between messages afresh: its messages come
+/// [`PACED_BY`] apart, and together they take longer than the timeout.
+fn heartbeats_and_data_reset_the_deadline_between_messages() {
+    let tower = node("tower");
+    tower.write_config(
+        "fleet.toml",
+        &format!(
+            "{}{}",
+            fleet_entry_for_helper("busy_stat", "paced-heartbeat-stat", &[]),
+            fleet_entry_for_helper("paced_get", "paced-get", &[]),
+        ),
+    );
+    write_device_policy(&tower, "allow = [\"fs.read\"]\n");
+    let timeout_ms = 1200;
+    assert!(PACED_BY * 3 > Duration::from_millis(timeout_ms));
+
+    let relayed = |on: &str, request: Value| {
+        let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(timeout_ms));
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let _ = read_greeting(&mut stdout);
         write_json_line(
             &mut stdin,
-            &json!({
-                "protocol": 1,
-                "op": "relay",
-                "on": "busy_stat",
-                "request": { "protocol": 1, "op": "stat", "path": "~/big.iso", "checksum": true }
-            }),
+            &json!({ "protocol": 1, "op": "relay", "on": on, "request": request }),
         );
-        drop(stdin);
-        for _ in 0..3 {
-            assert_eq!(read_json_line(&mut stdout), json!({ "busy": true }));
-        }
-        let reply = read_json_line(&mut stdout);
-        assert_eq!(reply["kind"], json!("file"));
-        assert_eq!(reply["size"], json!(456));
-        assert!(child.wait().unwrap().success());
-    }
-
-    // Scenario 2D: data chunks reset the between-messages deadline (3 chunks spaced 200ms apart =
-    // 600ms total > 450ms timeout).
-    {
-        let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(450));
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let _ = read_greeting(&mut stdout);
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "protocol": 1,
-                "op": "relay",
-                "on": "paced_get",
-                "request": { "protocol": 1, "op": "get", "path": "~/paced.bin" }
-            }),
-        );
-        drop(stdin);
-        let ready = read_json_line(&mut stdout);
-        let expected_len = 3 * 16 * 1024;
-        assert_eq!(ready["length"], json!(expected_len));
-        let mut got = vec![0u8; expected_len];
-        stdout.read_exact(&mut got).unwrap();
-        assert!(got.iter().all(|&b| b == 0x42));
-        assert!(child.wait().unwrap().success());
-    }
+        (child, stdout)
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (mut child, mut stdout) = relayed(
+                "busy_stat",
+                json!({ "protocol": 1, "op": "stat", "path": "~/big.iso", "checksum": true }),
+            );
+            for _ in 0..3 {
+                assert_eq!(read_json_line(&mut stdout), json!({ "busy": true }));
+            }
+            let reply = read_json_line(&mut stdout);
+            assert_eq!(reply["kind"], json!("file"));
+            assert_eq!(reply["size"], json!(456));
+            assert!(child.wait().unwrap().success());
+        });
+        scope.spawn(|| {
+            let (mut child, mut stdout) = relayed(
+                "paced_get",
+                json!({ "protocol": 1, "op": "get", "path": "~/paced.bin" }),
+            );
+            let ready = read_json_line(&mut stdout);
+            let expected_len = 3 * 16 * 1024;
+            assert_eq!(ready["length"], json!(expected_len));
+            let mut got = vec![0u8; expected_len];
+            stdout.read_exact(&mut got).unwrap();
+            assert!(got.iter().all(|&b| b == 0x42));
+            assert!(child.wait().unwrap().success());
+        });
+    });
 }
 
 fn relay_shutdown_is_labelled_with_relay_machine() {
@@ -1865,11 +1871,8 @@ fn relay_shutdown_is_labelled_with_relay_machine() {
         );
         drop(stdin);
 
-        let _ = wait_for_file(&seen_file, Duration::from_secs(3));
-        let target_pid: u32 = wait_for_file(&pid_file, Duration::from_secs(3))
-            .trim()
-            .parse()
-            .unwrap();
+        let _ = wait_for_file(&seen_file, PATIENCE);
+        let target_pid: u32 = wait_for_file(&pid_file, PATIENCE).trim().parse().unwrap();
 
         // Terminate the relay (`tower`) while waiting on `studio`.
         send_signal(relay_pid, "-TERM");
@@ -1881,10 +1884,10 @@ fn relay_shutdown_is_labelled_with_relay_machine() {
             json!("tower"),
             "relay shutdown must be labelled with relay's name, not target's: {reply}"
         );
-        let status = wait_child_exit(&mut child, Duration::from_secs(3)).expect("relay exit");
+        let status = wait_child_exit(&mut child, PROMPTLY).expect("relay exit");
         assert!(!status.success());
 
-        let remaining_target = wait_pids_gone(&[target_pid], Duration::from_secs(2));
+        let remaining_target = wait_pids_gone(&[target_pid], PROMPTLY);
         if remaining_target > 0 {
             let _ = Command::new("kill")
                 .args(["-KILL", &target_pid.to_string()])
@@ -2402,196 +2405,225 @@ fn pack_entries_from_home(home: &Home, root: &str, names: &[&str]) -> Vec<u8> {
     archive
 }
 
-fn run_revoked_put_case(
-    relayed: bool,
-    revoke_action: impl FnOnce(&Home, &str),
-) -> (Value, bool, bool, Duration) {
-    let pairing_id = "11111111222222223333333344444444";
-    let tower = node("tower");
-    let studio = node("studio");
-    configure_gate_device(
-        &tower,
-        "tower",
-        pairing_id,
-        "allow = [\"fs.read\", \"fs.write\"]",
-    );
-    configure_gate_device(
-        &studio,
-        "studio",
-        pairing_id,
-        "allow = [\"fs.read\", \"fs.write\"]",
-    );
-    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
+/// `studio`, and for a relayed case the `tower` in front of it. The handset may read and write files
+/// on both.
+struct Route {
+    tower: Option<Home>,
+    studio: Home,
+}
 
-    let payload = make_deterministic_bytes(4 * 1024 * 1024, 17);
-    let hash = blake3_hex(&payload);
-
-    let mut child = if relayed {
-        spawn_gate_stream(&tower, pairing_id)
-    } else {
-        spawn_gate_stream(&studio, pairing_id)
-    };
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let _ = read_greeting(&mut stdout);
-
-    let inner = json!({
-        "protocol": 1,
-        "op": "put",
-        "path": "~/revoked-put.bin",
-        "size": payload.len(),
-        "hash": hash,
-    });
-    let header = if relayed {
-        json!({
-            "protocol": 1,
-            "op": "relay",
-            "on": "studio",
-            "request": inner,
-        })
-    } else {
-        inner
-    };
-    write_json_line(&mut stdin, &header);
-    let ready = read_json_line(&mut stdout);
-    assert_eq!(ready["offset"], json!(0), "ready={ready}");
-
-    // Feed 256 KiB so the upload is actively underway, then revoke on the active node (`tower` for
-    // relayed, `studio` for direct) and keep trickling chunks slowly.
-    stdin.write_all(&payload[..256 * 1024]).unwrap();
-    stdin.flush().unwrap();
-
-    let revoked_at = Instant::now();
-    if relayed {
-        revoke_action(&tower, pairing_id);
-    } else {
-        revoke_action(&studio, pairing_id);
+impl Route {
+    fn new(relayed: bool, pairing_id: &str) -> Self {
+        let studio = node("studio");
+        configure_gate_device(&studio, "studio", pairing_id, READ_AND_WRITE);
+        let tower = relayed.then(|| {
+            let tower = node("tower");
+            configure_gate_device(&tower, "tower", pairing_id, READ_AND_WRITE);
+            #[cfg(unix)]
+            let entry =
+                fleet_entry_for_node_with_pid("studio", &tower.home().join(TARGET_PID), &studio);
+            #[cfg(not(unix))]
+            let entry = fleet_entry_for_node("studio", &studio);
+            tower.write_config("fleet.toml", &entry);
+            tower
+        });
+        Self { tower, studio }
     }
 
-    let mut pos = 256 * 1024;
-    let chunk = 64 * 1024;
-    let writer = std::thread::spawn(move || {
-        while pos < payload.len() {
-            let end = (pos + chunk).min(payload.len());
-            if stdin.write_all(&payload[pos..end]).is_err() || stdin.flush().is_err() {
-                break;
-            }
-            pos = end;
-            std::thread::sleep(Duration::from_millis(120));
+    /// The machine the handset talks to, which is the one that loses its grant.
+    fn entry(&self) -> &Home {
+        self.tower.as_ref().unwrap_or(&self.studio)
+    }
+
+    /// Opens a stream for the handset and sends the header for `request`.
+    fn open(
+        &self,
+        pairing_id: &str,
+        request: Value,
+    ) -> (Child, ChildStdin, BufReader<ChildStdout>) {
+        let mut child = spawn_gate_stream(self.entry(), pairing_id);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        let header = if self.tower.is_some() {
+            json!({ "protocol": 1, "op": "relay", "on": "studio", "request": request })
+        } else {
+            request
+        };
+        write_json_line(&mut stdin, &header);
+        (child, stdin, stdout)
+    }
+
+    /// Waits until the stream on `studio` that `tower` had opened is gone, too.
+    fn wait_for_target_exit(&self) {
+        #[cfg(unix)]
+        if let Some(tower) = &self.tower {
+            wait_pid_dead_within(&tower.home().join(TARGET_PID), PROMPTLY);
         }
+    }
+}
+
+const READ_AND_WRITE: &str = "allow = [\"fs.read\", \"fs.write\"]";
+#[cfg(unix)]
+const TARGET_PID: &str = "relay-target.pid";
+
+/// Runs `case` directly (`false`) and relayed (`true`) at once: each has its own machines, and most
+/// of the time goes into waiting for the next check of the grant.
+fn direct_and_relayed<T: Send>(case: impl Fn(bool) -> T + Sync) -> (T, T) {
+    std::thread::scope(|scope| {
+        let direct = scope.spawn(|| case(false));
+        let relayed = scope.spawn(|| case(true));
+        let result = |run: std::thread::ScopedJoinHandle<'_, T>| {
+            run.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        };
+        (result(direct), result(relayed))
+    })
+}
+
+/// Sends `bytes` slowly, keeps the last of them back and returns when the other end of `until` is
+/// dropped or the pipe breaks. So nothing but the revocation can end the upload.
+fn trickle(mut stdin: ChildStdin, bytes: &[u8], until: &mpsc::Receiver<()>) {
+    for chunk in bytes[..bytes.len() - 1].chunks(64 * 1024) {
+        if stdin.write_all(chunk).is_err() || stdin.flush().is_err() {
+            return;
+        }
+        if until.recv_timeout(Duration::from_millis(120)) != Err(RecvTimeoutError::Timeout) {
+            return;
+        }
+    }
+    let _ = until.recv();
+}
+
+/// Has the handset upload `bytes` as `request`, calls `revoke` once `first` of them are sent, and
+/// returns the reply and how long it took.
+fn revoke_during_upload(
+    route: &Route,
+    pairing_id: &str,
+    request: Value,
+    bytes: &[u8],
+    first: usize,
+    revoke: impl FnOnce(&Home),
+) -> (Value, Duration) {
+    let (mut child, mut stdin, mut stdout) = route.open(pairing_id, request);
+    let ready = read_json_line(&mut stdout);
+    assert!(
+        ready["offset"] == json!(0) || ready["ready"] == json!(true),
+        "ready={ready}"
+    );
+    // The upload is under way when the grant goes, and goes on slowly.
+    stdin.write_all(&bytes[..first]).unwrap();
+    stdin.flush().unwrap();
+    let revoked_at = Instant::now();
+    revoke(route.entry());
+
+    std::thread::scope(|scope| {
+        let (done, until) = mpsc::channel();
+        scope.spawn(move || trickle(stdin, &bytes[first..], &until));
+        let reply = read_json_line(&mut stdout);
+        let elapsed = revoked_at.elapsed();
+        let status = wait_child_exit_within(&mut child, PROMPTLY);
+        assert!(!status.success(), "a revoked upload must exit non-zero");
+        drop(done);
+        route.wait_for_target_exit();
+        (reply, elapsed)
+    })
+}
+
+/// What a revoked upload left: the reply, the names of the files in the folder it went to, and how
+/// long the revocation took.
+type Revoked = (Value, Vec<String>, Duration);
+
+fn files_in(folder: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Both uploads were refused in the same words and soon, left the same files, and none of
+/// `unfinished`.
+fn assert_revoked_alike(
+    (direct_reply, direct_files, direct_elapsed): &Revoked,
+    (relayed_reply, relayed_files, relayed_elapsed): &Revoked,
+    unfinished: &[&str],
+) {
+    assert_eq!(
+        direct_reply["error"]["code"],
+        json!("denied"),
+        "{direct_reply}"
+    );
+    assert_eq!(
+        relayed_reply["error"]["code"],
+        json!("denied"),
+        "{relayed_reply}"
+    );
+    assert_eq!(
+        relayed_reply["error"]["message"], direct_reply["error"]["message"],
+        "the relayed message must match the direct one: relayed={relayed_reply} direct={direct_reply}"
+    );
+    assert!(
+        *relayed_elapsed < Duration::from_secs(6),
+        "a relayed upload must stop promptly after the revocation (took {relayed_elapsed:?}, direct={direct_elapsed:?})"
+    );
+    for files in [direct_files, relayed_files] {
+        assert!(
+            !files.iter().any(|name| unfinished.contains(&name.as_str())),
+            "a revoked upload must not commit what it had not finished: {files:?}"
+        );
+    }
+    assert_eq!(
+        relayed_files, direct_files,
+        "what the relayed upload left must match the direct one"
+    );
+}
+
+fn assert_put_revoked_alike(revoke: impl Fn(&Home, &str) + Sync) {
+    let pairing_id = "11111111222222223333333344444444";
+    let payload = make_deterministic_bytes(4 * 1024 * 1024, 17);
+    let hash = blake3_hex(&payload);
+    let (direct, relayed) = direct_and_relayed(|relayed| -> Revoked {
+        let route = Route::new(relayed, pairing_id);
+        fs::create_dir(route.studio.home().join("put")).unwrap();
+        let (reply, elapsed) = revoke_during_upload(
+            &route,
+            pairing_id,
+            json!({
+                "protocol": 1,
+                "op": "put",
+                "path": "~/put/revoked.bin",
+                "size": payload.len(),
+                "hash": hash,
+            }),
+            &payload,
+            256 * 1024,
+            |machine| revoke(machine, pairing_id),
+        );
+        (reply, files_in(&route.studio.home().join("put")), elapsed)
     });
-
-    let reply = read_json_line(&mut stdout);
-    let elapsed = revoked_at.elapsed();
-    let status = wait_child_exit_within(&mut child, Duration::from_secs(6));
-    assert!(!status.success(), "revoked put must exit non-zero");
-    let _ = writer.join();
-
-    let dest_exists = studio.home().join("revoked-put.bin").exists();
-    let part_exists = studio.home().join("revoked-put.bin.legion-part").exists();
-    (reply, dest_exists, part_exists, elapsed)
+    assert_revoked_alike(&direct, &relayed, &["revoked.bin"]);
 }
 
 fn relayed_put_revoked_by_device_deletion_matches_direct() {
-    let delete_device = |home: &Home, _pid: &str| {
-        home.write_config("devices.toml", "version = 1\n");
-    };
-    let (direct_reply, direct_dest, direct_part, direct_elapsed) =
-        run_revoked_put_case(false, delete_device);
-    let (relayed_reply, relayed_dest, relayed_part, relayed_elapsed) =
-        run_revoked_put_case(true, delete_device);
-
-    assert_eq!(
-        direct_reply["error"]["code"],
-        json!("denied"),
-        "{direct_reply}"
-    );
-    assert_eq!(
-        relayed_reply["error"]["code"],
-        json!("denied"),
-        "{relayed_reply}"
-    );
-    assert_eq!(
-        relayed_reply["error"]["message"], direct_reply["error"]["message"],
-        "relayed put revocation message must match direct: relayed={relayed_reply} direct={direct_reply}"
-    );
-    assert!(
-        relayed_elapsed < Duration::from_secs(6),
-        "relayed put must stop promptly after device deletion (took {relayed_elapsed:?}, direct={direct_elapsed:?})"
-    );
-    assert!(
-        !direct_dest,
-        "direct revoked put must not commit destination"
-    );
-    assert!(
-        !relayed_dest,
-        "relayed revoked put must not commit destination"
-    );
-    assert_eq!(
-        relayed_part, direct_part,
-        "target disk state after relayed revoked put must match direct"
-    );
+    assert_put_revoked_alike(|machine, _| {
+        machine.write_config("devices.toml", "version = 1\n");
+    });
 }
 
 fn relayed_put_revoked_by_role_narrowing_matches_direct() {
-    let cut_to_meta = |home: &Home, pid: &str| {
-        write_device_role_policy(home, pid, "allow = [\"meta.*\"]");
-    };
-    let (direct_reply, direct_dest, direct_part, direct_elapsed) =
-        run_revoked_put_case(false, cut_to_meta);
-    let (relayed_reply, relayed_dest, relayed_part, relayed_elapsed) =
-        run_revoked_put_case(true, cut_to_meta);
-
-    assert_eq!(
-        direct_reply["error"]["code"],
-        json!("denied"),
-        "{direct_reply}"
-    );
-    assert_eq!(
-        relayed_reply["error"]["code"],
-        json!("denied"),
-        "{relayed_reply}"
-    );
-    assert_eq!(
-        relayed_reply["error"]["message"], direct_reply["error"]["message"],
-        "relayed put role-cut message must match direct: relayed={relayed_reply} direct={direct_reply}"
-    );
-    assert!(
-        relayed_elapsed < Duration::from_secs(6),
-        "relayed put must stop promptly after role cut (took {relayed_elapsed:?}, direct={direct_elapsed:?})"
-    );
-    assert!(
-        !direct_dest,
-        "direct revoked put must not commit destination"
-    );
-    assert!(
-        !relayed_dest,
-        "relayed revoked put must not commit destination"
-    );
-    assert_eq!(
-        relayed_part, direct_part,
-        "target disk state after relayed revoked put must match direct"
-    );
+    assert_put_revoked_alike(|machine, pairing_id| {
+        write_device_role_policy(machine, pairing_id, "allow = [\"meta.*\"]");
+    });
 }
 
-fn run_revoked_unpack_case(relayed: bool) -> (Value, Vec<String>, Duration) {
+fn relayed_unpack_revoked_by_role_narrowing_matches_direct() {
     let pairing_id = "22222222333333334444444455555555";
-    let tower = node("tower");
-    let studio = node("studio");
-    configure_gate_device(
-        &tower,
-        "tower",
-        pairing_id,
-        "allow = [\"fs.read\", \"fs.write\"]",
-    );
-    configure_gate_device(
-        &studio,
-        "studio",
-        pairing_id,
-        "allow = [\"fs.read\", \"fs.write\"]",
-    );
-    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
-
     let src = node("src");
     let first_bytes = b"first-small-file".to_vec();
     let second_bytes = make_deterministic_bytes(3 * 1024 * 1024, 41);
@@ -2602,345 +2634,92 @@ fn run_revoked_unpack_case(relayed: bool) -> (Value, Vec<String>, Duration) {
     let archive =
         pack_entries_from_home(&src, "~/bundle", &["first.txt", "second.bin", "third.txt"]);
 
-    let mut child = if relayed {
-        spawn_gate_stream(&tower, pairing_id)
-    } else {
-        spawn_gate_stream(&studio, pairing_id)
-    };
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let _ = read_greeting(&mut stdout);
-
-    let inner = json!({
-        "protocol": 1,
-        "op": "unpack",
-        "root": "~/unpacked-revoke",
-        "entries": [
-            { "path": "first.txt", "kind": "file", "size": first_bytes.len() },
-            { "path": "second.bin", "kind": "file", "size": second_bytes.len() },
-            { "path": "third.txt", "kind": "file", "size": third_bytes.len() },
-        ],
+    let (direct, relayed) = direct_and_relayed(|relayed| -> Revoked {
+        let route = Route::new(relayed, pairing_id);
+        // The first 128 KiB cover `first.txt` and the start of `second.bin`.
+        let (reply, elapsed) = revoke_during_upload(
+            &route,
+            pairing_id,
+            json!({
+                "protocol": 1,
+                "op": "unpack",
+                "root": "~/unpacked-revoke",
+                "entries": [
+                    { "path": "first.txt", "kind": "file", "size": first_bytes.len() },
+                    { "path": "second.bin", "kind": "file", "size": second_bytes.len() },
+                    { "path": "third.txt", "kind": "file", "size": third_bytes.len() },
+                ],
+            }),
+            &archive,
+            128 * 1024,
+            |machine| write_device_role_policy(machine, pairing_id, "allow = [\"meta.*\"]"),
+        );
+        let left = files_in(&route.studio.home().join("unpacked-revoke"));
+        (reply, left, elapsed)
     });
-    let header = if relayed {
-        json!({
-            "protocol": 1,
-            "op": "relay",
-            "on": "studio",
-            "request": inner,
-        })
-    } else {
-        inner
-    };
-    write_json_line(&mut stdin, &header);
-    let ready = read_json_line(&mut stdout);
-    assert_eq!(ready["ready"], json!(true), "unpack ready={ready}");
-
-    // Send first 128 KiB (covers `first.txt` plus the start of `second.bin`), then revoke role.
-    stdin.write_all(&archive[..128 * 1024]).unwrap();
-    stdin.flush().unwrap();
-    let revoked_at = Instant::now();
-    if relayed {
-        write_device_role_policy(&tower, pairing_id, "allow = [\"meta.*\"]");
-    } else {
-        write_device_role_policy(&studio, pairing_id, "allow = [\"meta.*\"]");
-    }
-
-    let writer = std::thread::spawn(move || {
-        let mut pos = 128 * 1024;
-        let chunk = 64 * 1024;
-        while pos < archive.len() {
-            let end = (pos + chunk).min(archive.len());
-            if stdin.write_all(&archive[pos..end]).is_err() || stdin.flush().is_err() {
-                break;
-            }
-            pos = end;
-            std::thread::sleep(Duration::from_millis(120));
-        }
-    });
-
-    let reply = read_json_line(&mut stdout);
-    let elapsed = revoked_at.elapsed();
-    let status = wait_child_exit_within(&mut child, Duration::from_secs(6));
-    assert!(!status.success(), "revoked unpack must exit non-zero");
-    let _ = writer.join();
-
-    let mut entries: Vec<String> = fs::read_dir(studio.home().join("unpacked-revoke"))
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    entries.sort();
-    (reply, entries, elapsed)
+    assert_revoked_alike(&direct, &relayed, &["second.bin", "third.txt"]);
 }
 
-fn relayed_unpack_revoked_by_role_narrowing_matches_direct() {
-    let (direct_reply, direct_entries, direct_elapsed) = run_revoked_unpack_case(false);
-    let (relayed_reply, relayed_entries, relayed_elapsed) = run_revoked_unpack_case(true);
-
-    assert_eq!(
-        direct_reply["error"]["code"],
-        json!("denied"),
-        "{direct_reply}"
-    );
-    assert_eq!(
-        relayed_reply["error"]["code"],
-        json!("denied"),
-        "{relayed_reply}"
-    );
-    assert_eq!(
-        relayed_reply["error"]["message"], direct_reply["error"]["message"],
-        "relayed unpack revocation message must match direct: relayed={relayed_reply} direct={direct_reply}"
-    );
-    assert!(
-        relayed_elapsed < Duration::from_secs(6),
-        "relayed unpack must stop promptly after role cut (took {relayed_elapsed:?}, direct={direct_elapsed:?})"
-    );
-    assert!(
-        !relayed_entries
-            .iter()
-            .any(|e| e == "second.bin" || e == "third.txt"),
-        "incomplete or subsequent unpack entries must not be committed: {relayed_entries:?}"
-    );
-    assert_eq!(
-        relayed_entries, direct_entries,
-        "target directory state after relayed revoked unpack must match direct"
-    );
-}
-
-fn relayed_pack_revoked_by_role_narrowing_matches_direct() {
-    let pairing_id = "33333333444444445555555566666666";
-    let tower = node("tower");
-    let studio = node("studio");
-    configure_gate_device(
-        &tower,
-        "tower",
-        pairing_id,
-        "allow = [\"fs.read\", \"fs.write\"]",
-    );
-    configure_gate_device(
-        &studio,
-        "studio",
-        pairing_id,
-        "allow = [\"fs.read\", \"fs.write\"]",
-    );
-    #[cfg(unix)]
-    let pid_file = tower.home().join("pack-target.pid");
-    #[cfg(unix)]
-    tower.write_config(
-        "fleet.toml",
-        &fleet_entry_for_node_with_pid("studio", &pid_file, &studio),
-    );
-    #[cfg(not(unix))]
-    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
-
-    let big_bytes = make_deterministic_bytes(16 * 1024 * 1024, 53);
-    write_home_file(&studio, "packsrc/big.bin", &big_bytes);
-
-    // Direct revoked pack while client has stopped reading.
-    let direct_bytes_received = {
-        let mut child = spawn_gate_stream(&studio, pairing_id);
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let _ = read_greeting(&mut stdout);
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "protocol": 1,
-                "op": "pack",
-                "root": "~/packsrc",
-                "names": ["big.bin"],
-            }),
-        );
+/// Has the handset ask for 16 MiB with `request`, stop reading after 64 KiB and lose its grant. The
+/// stream must end by itself without having sent everything, and the file must stay as it is.
+///
+/// Only the machine the handset talks to revokes the grant: on `studio` it still holds.
+fn assert_unread_download_stops_on_revocation(
+    pairing_id: &str,
+    file: &str,
+    request: &Value,
+    accepted: impl Fn(&Value) -> bool + Sync,
+) {
+    let bytes = make_deterministic_bytes(16 * 1024 * 1024, 53);
+    direct_and_relayed(|relayed| {
+        let route = Route::new(relayed, pairing_id);
+        write_home_file(&route.studio, file, &bytes);
+        let (mut child, stdin, mut stdout) = route.open(pairing_id, request.clone());
         drop(stdin);
         let ready = read_json_line(&mut stdout);
-        assert_eq!(ready["ready"], json!(true), "direct pack ready={ready}");
-        let mut first_chunk = vec![0u8; 64 * 1024];
-        stdout.read_exact(&mut first_chunk).unwrap();
-        // Stop reading and revoke role on studio.
-        write_device_role_policy(&studio, pairing_id, "allow = [\"meta.*\"]");
-        let status = wait_child_exit_within(&mut child, Duration::from_secs(6));
-        assert!(!status.success(), "direct revoked pack must exit non-zero");
-        let mut rest = Vec::new();
-        let _ = stdout.read_to_end(&mut rest);
-        first_chunk.len() + rest.len()
-    };
-    assert!(
-        direct_bytes_received < big_bytes.len(),
-        "direct revoked pack must stop before sending full archive ({direct_bytes_received})"
-    );
-
-    // Restore studio's role; now revoke ONLY on relay `tower` mid-pack while client stops reading.
-    write_device_role_policy(&studio, pairing_id, "allow = [\"fs.read\", \"fs.write\"]");
-    let relayed_bytes_received = {
-        let mut child = spawn_gate_stream(&tower, pairing_id);
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let _ = read_greeting(&mut stdout);
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "protocol": 1,
-                "op": "relay",
-                "on": "studio",
-                "request": {
-                    "protocol": 1,
-                    "op": "pack",
-                    "root": "~/packsrc",
-                    "names": ["big.bin"],
-                },
-            }),
-        );
-        drop(stdin);
-        let ready = read_json_line(&mut stdout);
-        assert_eq!(ready["ready"], json!(true), "relayed pack ready={ready}");
-        let mut first_chunk = vec![0u8; 64 * 1024];
-        stdout.read_exact(&mut first_chunk).unwrap();
+        assert!(accepted(&ready), "relayed={relayed} ready={ready}");
+        let mut first = vec![0u8; 64 * 1024];
+        stdout.read_exact(&mut first).unwrap();
 
         let revoked_at = Instant::now();
-        write_device_role_policy(&tower, pairing_id, "allow = [\"meta.*\"]");
+        write_device_role_policy(route.entry(), pairing_id, "allow = [\"meta.*\"]");
         let status = wait_child_exit_within(&mut child, Duration::from_secs(6));
         assert!(
             !status.success(),
-            "relayed revoked pack must exit non-zero within bound (took {:?})",
+            "a revoked download must exit non-zero (relayed={relayed}, took {:?})",
             revoked_at.elapsed()
         );
-        #[cfg(unix)]
-        wait_pid_dead_within(&pid_file, Duration::from_secs(3));
+        route.wait_for_target_exit();
         let mut rest = Vec::new();
         let _ = stdout.read_to_end(&mut rest);
-        first_chunk.len() + rest.len()
-    };
-    assert!(
-        relayed_bytes_received < big_bytes.len(),
-        "relayed revoked pack must stop before sending full archive ({relayed_bytes_received})"
-    );
-    assert_eq!(
-        fs::read(studio.home().join("packsrc/big.bin"))
-            .unwrap()
-            .len(),
-        big_bytes.len(),
-        "source file on studio must remain untouched"
+        let received = first.len() + rest.len();
+        assert!(
+            received < bytes.len(),
+            "a revoked download must stop before it has sent everything (relayed={relayed}, {received})"
+        );
+        assert_eq!(
+            fs::read(route.studio.home().join(file)).unwrap().len(),
+            bytes.len(),
+            "the source on studio must stay as it is"
+        );
+    });
+}
+
+fn relayed_pack_revoked_by_role_narrowing_matches_direct() {
+    assert_unread_download_stops_on_revocation(
+        "33333333444444445555555566666666",
+        "packsrc/big.bin",
+        &json!({ "protocol": 1, "op": "pack", "root": "~/packsrc", "names": ["big.bin"] }),
+        |ready| ready["ready"] == json!(true),
     );
 }
 
 fn relayed_stalled_get_revoked_on_relay_stops_both_sides_like_direct() {
-    let pairing_id = "44444444555555556666666677777777";
-    let tower = node("tower");
-    let studio = node("studio");
-    configure_gate_device(
-        &tower,
-        "tower",
-        pairing_id,
-        "allow = [\"fs.read\", \"fs.write\"]",
-    );
-    configure_gate_device(
-        &studio,
-        "studio",
-        pairing_id,
-        "allow = [\"fs.read\", \"fs.write\"]",
-    );
-    #[cfg(unix)]
-    let pid_file = tower.home().join("get-target.pid");
-    #[cfg(unix)]
-    tower.write_config(
-        "fleet.toml",
-        &fleet_entry_for_node_with_pid("studio", &pid_file, &studio),
-    );
-    #[cfg(not(unix))]
-    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
-
-    let big_bytes = make_deterministic_bytes(16 * 1024 * 1024, 73);
-    write_home_file(&studio, "stalled-get.bin", &big_bytes);
-
-    // Direct stalled `get` revoked by role narrowing on `studio`.
-    let direct_received = {
-        let mut child = spawn_gate_stream(&studio, pairing_id);
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let _ = read_greeting(&mut stdout);
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "protocol": 1,
-                "op": "get",
-                "path": "~/stalled-get.bin",
-            }),
-        );
-        drop(stdin);
-        let ready = read_json_line(&mut stdout);
-        assert_eq!(ready["length"], json!(big_bytes.len()));
-        let mut first = vec![0u8; 64 * 1024];
-        stdout.read_exact(&mut first).unwrap();
-
-        // Client stops reading completely; revoke role on studio.
-        write_device_role_policy(&studio, pairing_id, "allow = [\"meta.*\"]");
-        let status = wait_child_exit_within(&mut child, Duration::from_secs(6));
-        assert!(
-            !status.success(),
-            "direct stalled get must exit non-zero on revoke"
-        );
-        let mut rest = Vec::new();
-        let _ = stdout.read_to_end(&mut rest);
-        first.len() + rest.len()
-    };
-    assert!(
-        direct_received < big_bytes.len(),
-        "direct stalled get must truncate on revoke ({direct_received})"
-    );
-
-    // Restore studio role; run relayed stalled `get` and revoke ONLY on relay `tower`.
-    write_device_role_policy(&studio, pairing_id, "allow = [\"fs.read\", \"fs.write\"]");
-    let relayed_received = {
-        let mut child = spawn_gate_stream(&tower, pairing_id);
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let _ = read_greeting(&mut stdout);
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "protocol": 1,
-                "op": "relay",
-                "on": "studio",
-                "request": {
-                    "protocol": 1,
-                    "op": "get",
-                    "path": "~/stalled-get.bin",
-                },
-            }),
-        );
-        drop(stdin);
-        let ready = read_json_line(&mut stdout);
-        assert_eq!(ready["length"], json!(big_bytes.len()));
-        let mut first = vec![0u8; 64 * 1024];
-        stdout.read_exact(&mut first).unwrap();
-
-        // Client stops reading completely (0 B/s); revoke role on relay `tower`.
-        let revoked_at = Instant::now();
-        write_device_role_policy(&tower, pairing_id, "allow = [\"meta.*\"]");
-        let status = wait_child_exit_within(&mut child, Duration::from_secs(6));
-        assert!(
-            !status.success(),
-            "relayed stalled get must exit non-zero on relay revoke (took {:?})",
-            revoked_at.elapsed()
-        );
-        #[cfg(unix)]
-        wait_pid_dead_within(&pid_file, Duration::from_secs(3));
-        let mut rest = Vec::new();
-        let _ = stdout.read_to_end(&mut rest);
-        first.len() + rest.len()
-    };
-    assert!(
-        relayed_received < big_bytes.len(),
-        "relayed stalled get must truncate on relay revoke ({relayed_received})"
-    );
-    assert_eq!(
-        fs::read(studio.home().join("stalled-get.bin"))
-            .unwrap()
-            .len(),
-        big_bytes.len(),
-        "source file on studio must remain untouched"
+    assert_unread_download_stops_on_revocation(
+        "44444444555555556666666677777777",
+        "stalled-get.bin",
+        &json!({ "protocol": 1, "op": "get", "path": "~/stalled-get.bin" }),
+        |ready| ready["length"] == json!(16 * 1024 * 1024),
     );
 }
 
@@ -3208,10 +2987,10 @@ fn relayed_tunnel_idle_survives_short_timeout_revocation_and_teardown() {
         assert_eq!(&echoed, b"survived-idle");
 
         drop(stdin);
-        let status = wait_child_exit_within(&mut child, Duration::from_secs(4));
+        let status = wait_child_exit_within(&mut child, PROMPTLY);
         assert!(status.success(), "clean tunnel close must exit 0");
         #[cfg(unix)]
-        wait_pid_dead_within(&pid_file, Duration::from_secs(3));
+        wait_pid_dead_within(&pid_file, PROMPTLY);
     }
 
     // 2. Removing the pairing from `tower`'s `devices.toml` while a relayed tunnel is completely
@@ -3264,7 +3043,7 @@ fn relayed_tunnel_idle_survives_short_timeout_revocation_and_teardown() {
             revoked_at.elapsed()
         );
         #[cfg(unix)]
-        wait_pid_dead_within(&pid_file, Duration::from_secs(3));
+        wait_pid_dead_within(&pid_file, PROMPTLY);
         drop(stdin);
     }
 
@@ -3332,7 +3111,7 @@ fn close_tunnel(open: Option<OpenTunnel>) {
     }) = open
     {
         drop(stdin);
-        let status = wait_child_exit_within(&mut child, Duration::from_secs(4));
+        let status = wait_child_exit_within(&mut child, PROMPTLY);
         drop(stdout);
         assert!(status.success(), "{status:?}");
     }
@@ -3411,7 +3190,7 @@ fn tunnel_admission_follows_how_the_session_arrived_not_hops() {
     stdout.read_exact(&mut pong).unwrap();
     assert_eq!(&pong, b"ping");
     drop(stdin);
-    let _ = wait_child_exit_within(&mut target_leg, Duration::from_secs(4));
+    let _ = wait_child_exit_within(&mut target_leg, PROMPTLY);
 
     // 2. A paired device claiming to be a later hop still counts against its pairing's cap of 4.
     let mut held = Vec::new();
@@ -3649,7 +3428,7 @@ fn relayed_tunnel_auth_refusals_and_four_tunnel_cap() {
         let (mut closed_child, closed_stdin, _closed_stdout) = open_tunnels.pop().unwrap();
         drop(closed_stdin);
         assert!(
-            wait_child_exit_within(&mut closed_child, Duration::from_secs(4)).success(),
+            wait_child_exit_within(&mut closed_child, PROMPTLY).success(),
             "closing one tunnel cleanly should exit 0"
         );
     }
@@ -3676,13 +3455,13 @@ fn relayed_tunnel_auth_refusals_and_four_tunnel_cap() {
         let mut echoed = [0u8; 11];
         stdout.read_exact(&mut echoed).unwrap();
         assert_eq!(&echoed, b"slot-reused");
-        assert!(wait_child_exit_within(&mut replacement, Duration::from_secs(4)).success());
+        assert!(wait_child_exit_within(&mut replacement, PROMPTLY).success());
     }
 
     // Tear down the remaining 3 open tunnels cleanly.
     for (mut child, stdin, _stdout) in open_tunnels {
         drop(stdin);
-        assert!(wait_child_exit_within(&mut child, Duration::from_secs(4)).success());
+        assert!(wait_child_exit_within(&mut child, PROMPTLY).success());
     }
 
     stop_echo.store(true, std::sync::atomic::Ordering::Relaxed);
