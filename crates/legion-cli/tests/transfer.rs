@@ -3069,28 +3069,28 @@ allow = ["*"]
         ));
         let job_id = started["job"]["id"].as_str().unwrap().to_owned();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let worker_pid = loop {
+        let worker = loop {
             let st = ok(&call_tool(&ctl, "job.status", json!({"id": &job_id}), &[]));
             if st["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0
-                && let Some(pid) = st["detach"]["process"]["pid"].as_u64()
+                && let Ok(worker) = serde_json::from_value(st["detach"]["process"].clone())
             {
-                break u32::try_from(pid).unwrap();
+                break worker;
             }
             assert!(Instant::now() < deadline, "worker made no progress: {st}");
             std::thread::sleep(Duration::from_millis(30));
         };
-        #[cfg(unix)]
-        {
-            let _ = Command::new("kill")
-                .args(["-9", &worker_pid.to_string()])
-                .status();
-        }
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/PID", &worker_pid.to_string()])
-                .status();
-        }
+        // By its id and when it started: the worker may be done by now, and its id belong to another
+        // process.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(legion_os::procid::kill_process(
+                &worker,
+                true,
+                Duration::ZERO,
+            ))
+            .unwrap();
         // Wait until the worker process is gone and job.status sees `interrupted` (or finished).
         let kill_deadline = Instant::now() + Duration::from_secs(10);
         loop {

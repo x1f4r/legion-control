@@ -20,6 +20,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use legion_core::CancellationToken;
 use legion_core::proto::{ErrorCode, EventKind};
+use legion_os::procid::{self, ProcessId};
 use serde_json::{Value, json};
 use support::{Events, Fixture, HELPER, Test, this_binary};
 
@@ -199,7 +200,8 @@ fn fake_ssh(args: &[String]) -> ExitCode {
         .iter()
         .map(|name| ((*name).to_owned(), json!(env::var(name).ok())))
         .collect();
-    let record = json!({"pid": std::process::id(), "env": seen});
+    let process = procid::of_pid(std::process::id()).unwrap().unwrap();
+    let record = json!({"process": process, "env": seen});
     let target = PathBuf::from(&args[0]);
     let partial = target.with_extension("partial");
     std::fs::write(&partial, record.to_string()).unwrap();
@@ -1410,14 +1412,14 @@ async fn remote_git_never_prompts_and_stops_when_cancelled() {
         cancel.clone(),
     );
     tokio::pin!(pulling);
-    let pid = loop {
+    let ssh: ProcessId = loop {
         tokio::select! {
             result = &mut pulling => panic!("the pull ended before it was cancelled: {result:?}"),
             () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
         }
         if let Ok(text) = std::fs::read_to_string(&record) {
             let seen: Value = serde_json::from_str(&text).unwrap();
-            break u32::try_from(seen["pid"].as_u64().unwrap()).unwrap();
+            break serde_json::from_value(seen["process"].clone()).unwrap();
         }
     };
     let started = std::time::Instant::now();
@@ -1426,7 +1428,7 @@ async fn remote_git_never_prompts_and_stops_when_cancelled() {
     assert_eq!(error.code, ErrorCode::Cancelled, "{error:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert!(
-        !support::alive(pid),
+        !support::alive(&ssh),
         "ssh was left running after the call returned"
     );
 }

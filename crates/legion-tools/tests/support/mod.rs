@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use legion_core::proto::{ErrorBody, EventKind};
 use legion_core::{Call, CancellationToken, Door, EventSink, Node, Paths};
-use serde_json::Value;
+use legion_os::procid::{self, ProcessId};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 /// The variable that turns the test binary into a helper child.
 pub const HELPER: &str = "LEGION_TEST_HELPER";
@@ -145,13 +147,12 @@ fn helper(mode: &str, args: Vec<String>) -> ExitCode {
             let _ignoring = stubborn.then(ignore_terminate);
             let mode = if stubborn { "stubborn" } else { "sleep" };
             let mut grandchild = spawn_helper(mode, &["60"]);
-            let line = format!("{} {}", std::process::id(), grandchild.id());
-            write_atomically(Path::new(&args[0]), &line);
+            write_processes(Path::new(&args[0]), &[std::process::id(), grandchild.id()]);
             let _ = writeln!(stdout, "started");
             let _ = stdout.flush();
             let _ = grandchild.wait();
         }
-        // Spawns a worker thread, writes "<pid> <worker_tid>" to the given file (on Linux), and
+        // Spawns a worker thread, writes `[pid, worker_tid]` to the given file (on Linux), and
         // sleeps so tests can verify thread IDs are refused without harming the process.
         "threaded" => {
             let own = std::process::id();
@@ -162,8 +163,8 @@ fn helper(mode: &str, args: Vec<String>) -> ExitCode {
             });
             let _ = ready_rx.recv();
             let worker_tid = find_other_linux_tid(own).unwrap_or(own);
-            let line = format!("{own} {worker_tid}");
-            write_atomically(Path::new(&args[0]), &line);
+            let ids = json!([own, worker_tid]).to_string();
+            write_atomically(Path::new(&args[0]), &ids);
             let _ = writeln!(stdout, "started");
             let _ = stdout.flush();
             std::thread::sleep(Duration::from_secs(60));
@@ -239,16 +240,23 @@ fn write_atomically(path: &Path, text: &str) {
     std::fs::rename(&partial, path).unwrap();
 }
 
-/// Waits until `path` exists and returns the process ids written in it.
-pub async fn read_pids(path: &Path) -> Vec<u32> {
+/// Writes down for [`read_written`] which running processes have these ids.
+pub fn write_processes(path: &Path, pids: &[u32]) {
+    let processes: Vec<ProcessId> = pids
+        .iter()
+        .map(|&pid| procid::of_pid(pid).unwrap().unwrap())
+        .collect();
+    write_atomically(path, &json!(processes).to_string());
+}
+
+/// Waits until `path` exists and returns what is written in it.
+pub async fn read_written<T: DeserializeOwned>(path: &Path) -> T {
     let text = wait_for(Duration::from_secs(60), || {
         std::fs::read_to_string(path).ok()
     })
     .await
     .unwrap_or_else(|| panic!("{} was never written", path.display()));
-    text.split_whitespace()
-        .map(|pid| pid.parse().unwrap())
-        .collect()
+    serde_json::from_str(&text).unwrap()
 }
 
 /// Polls `check` until it returns something or `limit` passes.
@@ -265,16 +273,23 @@ pub async fn wait_for<T>(limit: Duration, mut check: impl FnMut() -> Option<T>) 
     }
 }
 
-/// Whether a process with this id is running (a zombie is not).
-pub fn alive(pid: u32) -> bool {
-    matches!(legion_os::procid::of_pid(pid), Ok(Some(_)))
+/// Whether this very process is running (a zombie is not). The system gives the id of one that
+/// ended to another, so ids alone would take that one for it.
+pub fn alive(process: &ProcessId) -> bool {
+    procid::is_alive(process)
 }
 
 /// Waits a while for a process to be gone.
-pub async fn gone(pid: u32) -> bool {
-    wait_for(Duration::from_secs(30), || (!alive(pid)).then_some(()))
+pub async fn gone(process: &ProcessId) -> bool {
+    wait_for(Duration::from_secs(30), || (!alive(process)).then_some(()))
         .await
         .is_some()
+}
+
+/// Whether a child that the test has not waited for is running (a zombie is not). Until then its
+/// id belongs to no other process.
+pub fn child_runs(pid: u32) -> bool {
+    matches!(procid::of_pid(pid), Ok(Some(_)))
 }
 
 /// The events a call delivered, in order.

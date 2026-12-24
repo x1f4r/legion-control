@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use legion_core::CancellationToken;
 use legion_core::proto::{ErrorCode, EventKind};
+use legion_os::procid::ProcessId;
 use legion_testkit::Options;
 use serde_json::{Value, json};
-use support::{Events, Fixture, HELPER, Test, alive, read_pids, this_binary};
+use support::{Events, Fixture, HELPER, Test, alive, read_written, this_binary};
 
 fn main() -> ExitCode {
     let tests: &[Test] = &[
@@ -243,8 +244,8 @@ async fn a_timeout_ends_the_command_and_everything_it_started() {
         assert!(ran.get("exit_code").is_none() || ran["exit_code"] != json!(0));
         assert!(started.elapsed() < Duration::from_secs(60));
         if ran["stdout"].as_str().unwrap().trim() == "started" {
-            for pid in read_pids(&pids).await {
-                assert!(!alive(pid), "process {pid} outlived the timeout");
+            for process in read_written::<Vec<ProcessId>>(&pids).await {
+                assert!(!alive(&process), "process {process} outlived the timeout");
             }
             ended_a_family = true;
             break;
@@ -350,7 +351,7 @@ async fn cancelling_the_call_stops_the_whole_tree() {
         cancel.clone(),
     );
     let cancelling = async {
-        let family = read_pids(&pids).await;
+        let family: Vec<ProcessId> = read_written(&pids).await;
         cancel.cancel();
         family
     };
@@ -360,8 +361,11 @@ async fn cancelling_the_call_stops_the_whole_tree() {
     assert!(error.message.contains("stopped"), "{}", error.message);
     assert_eq!(family.len(), 2);
     // Not after a while: the moment the call has returned.
-    for pid in family {
-        assert!(!alive(pid), "process {pid} outlived the cancelled call");
+    for process in family {
+        assert!(
+            !alive(&process),
+            "process {process} outlived the cancelled call"
+        );
     }
 }
 
