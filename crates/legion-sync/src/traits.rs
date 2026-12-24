@@ -618,6 +618,13 @@ pub trait IndexStore {
     /// Loads the stored [`FolderMeta`], or `Ok(None)` if this store has not yet been initialized.
     fn load_meta(&self) -> Result<Option<FolderMeta>>;
 
+    /// Loads the stored [`FolderMeta`] for reading only. A store may hand out one decoded value
+    /// to every caller until the entry changes, because the entry can list tens of thousands of
+    /// recently created files and every served file reads it.
+    fn load_shared_meta(&self) -> Result<Option<Arc<FolderMeta>>> {
+        Ok(self.load_meta()?.map(Arc::new))
+    }
+
     /// Loads one [`IndexRecord`] by exact relative path.
     fn get_record(&self, path: &str) -> Result<Option<IndexRecord>>;
 
