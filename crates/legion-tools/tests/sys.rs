@@ -425,9 +425,29 @@ fn parent_of(pid: u32) -> Option<u32> {
 }
 
 /// The sys tools read the system on the blocking pool: on a single-threaded runtime, a task that
-/// wakes every few milliseconds keeps waking while they run.
+/// wakes every few milliseconds keeps waking while they run. A busy machine holds everything up now
+/// and then, but a tool that reads on the runtime does so every time.
 async fn the_runtime_stays_free_while_the_system_is_read() {
-    let worst = tokio::task::spawn_blocking(|| {
+    // Sleeping through a CPU sample on the runtime would hold it for 250 ms. Windows timers tick
+    // every 15 ms and its runners stall now and then, so there only a gross stall counts.
+    let limit = if std::env::consts::OS == "windows" {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(200)
+    };
+    let mut held = Vec::new();
+    while held.len() < 3 {
+        let worst = longest_hold_of_the_runtime().await;
+        if worst < limit {
+            return;
+        }
+        held.push(worst);
+    }
+    panic!("the runtime was held for {held:?}");
+}
+
+async fn longest_hold_of_the_runtime() -> Duration {
+    tokio::task::spawn_blocking(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -461,15 +481,7 @@ async fn the_runtime_stays_free_while_the_system_is_read() {
         })
     })
     .await
-    .unwrap();
-    // Sleeping through a CPU sample on the runtime would hold it for 250 ms. Windows timers tick
-    // every 15 ms and its runners stall now and then, so there only a gross stall counts.
-    let limit = if std::env::consts::OS == "windows" {
-        Duration::from_secs(1)
-    } else {
-        Duration::from_millis(200)
-    };
-    assert!(worst < limit, "the runtime was held for {worst:?}");
+    .unwrap()
 }
 
 async fn procs_hides_secrets_in_command_lines() {
