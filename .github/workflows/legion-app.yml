@@ -168,7 +168,8 @@ jobs:
       - name: Compile the app and its tests
         run: &debug_build |
           cargo test --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked --no-run
-          cargo build --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
+          # With the feature its tests ask for, or Tauri and all else that uses Tokio is compiled twice.
+          cargo build --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked --features tokio/test-util
       # Before anything is tried, so a failure does not cost the next run the same compilation.
       - if: steps.debug_deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -27,7 +27,7 @@ lint() {
     name=${target//-/_}
     settings+=("CC_$name=$PWD/scripts/no-cc.sh" "CXX_$name=$PWD/scripts/no-cc.sh" "AR_$name=$PWD/scripts/no-cc.sh")
   done
-  echo "== $what: $*"
+  echo "== ${what%% --config*}: $*"
   # shellcheck disable=SC2086 # Several arguments in one.
   env "${settings[@]}" cargo clippy $what --keep-going --locked "${targets[@]}" -- -D warnings || status=$?
 }
@@ -36,6 +36,11 @@ if [[ $# -gt 0 ]]; then
   lint '--workspace --all-targets' "$@"
 else
   lint '--workspace --all-targets' x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc
-  lint '--release --package legion-cli' aarch64-unknown-linux-musl x86_64-apple-darwin x86_64-pc-windows-msvc
+  # By this and not by --release, for which every third-party crate would be checked once more.
+  release='--package legion-cli'
+  for crate in crates/*/; do
+    release+=" --config profile.dev.package.$(basename "$crate").debug-assertions=false"
+  done
+  lint "$release" aarch64-unknown-linux-musl x86_64-apple-darwin x86_64-pc-windows-msvc
 fi
 exit "$status"

@@ -187,23 +187,24 @@ opt-level = 2
 codegen-units = 1
 
 # Large device and favorites registries stress TOML parsing under real sync
-# deadlines. Keep debug assertions and overflow checks in the test profile.
-[profile.test.package.toml]
+# deadlines. Keep debug assertions and overflow checks in the test profile. Set for `dev`, which
+# `test` inherits, so that the program and its tests share these crates.
+[profile.dev.package.toml]
 opt-level = 2
 codegen-units = 1
-[profile.test.package.toml_edit]
+[profile.dev.package.toml_edit]
 opt-level = 2
 codegen-units = 1
-[profile.test.package.toml_parser]
+[profile.dev.package.toml_parser]
 opt-level = 2
 codegen-units = 1
-[profile.test.package.toml_writer]
+[profile.dev.package.toml_writer]
 opt-level = 2
 codegen-units = 1
-[profile.test.package.winnow]
+[profile.dev.package.winnow]
 opt-level = 2
 codegen-units = 1
-[profile.test.package.jiff]
+[profile.dev.package.jiff]
 opt-level = 2
 codegen-units = 1
 

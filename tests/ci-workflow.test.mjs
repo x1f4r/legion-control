@@ -86,11 +86,16 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
   // One runner lints what all three systems compile, for the targets that ship.
   assert.match(job('lint'), /if: \$\{\{ !cancelled\(\) && env\.LINT_RUST == 'true' \}\}\n +run: bash scripts\/check\.sh clippy$/m);
   const script = read('scripts/check-clippy.sh');
-  const targets = what => new RegExp(`^  lint '${what}' ([\\w -]+)$`, 'm').exec(script)[1].split(' ');
-  const tested = targets('--workspace --all-targets');
+  const targets = what => new RegExp(`^  lint ${what} ([\\w -]+)$`, 'm').exec(script)[1].split(' ');
+  const tested = targets("'--workspace --all-targets'");
   assert.deepEqual(tested, ['x86_64-unknown-linux-gnu', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc']);
   // Together with the program without debug assertions, for what no runner here compiles by itself.
-  const shipped = targets('--release --package legion-cli');
+  const shipped = targets('"\\$release"');
+  assert.ok(script.includes(`  release='--package legion-cli'
+  for crate in crates/*/; do
+    release+=" --config profile.dev.package.$(basename "$crate").debug-assertions=false"
+  done
+`));
   const released = [...read('.github/workflows/legion-release.yml').matchAll(/- target: (\S+)/g)].map(match => match[1]);
   assert.deepEqual(released.filter(target => !shipped.includes(target)).sort(), ['aarch64-apple-darwin', 'x86_64-unknown-linux-musl']);
   const installed = /rustup target add (.+)\n/.exec(job('lint'))[1].split(' ');
