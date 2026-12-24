@@ -83,6 +83,20 @@ jobs:
   assert.deepEqual(changes('two.sh', 'three.sh'), ['second']);
   assert.deepEqual(changes('# kept', '# gone'), ['second']);
   for (const [from, to] of [['# The same.', '# Another.'], ['# Waits', '# Still waits'], ['docs/**', 'crates/**']]) assert.deepEqual(changes(from, to), [], from);
+  const waits = needs => workflowJobs(workflow.replace('needs: first', needs)).get('second').includes('*glob');
+  for (const needs of ['needs: "first"', 'needs: first # why', 'needs: [ third, first ]', "needs: ['first']", 'needs:\n      - third\n      - first # why']) assert.ok(waits(needs), needs);
+  assert.throws(() => waits('needs: fist'), /needs fist, which/);
+});
+
+test('the crate graph has every crate a manifest names, whatever it is called', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-graph-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const crate = (name, manifest) => (fs.mkdirSync(path.join(dir, 'crates', name), { recursive: true }), fs.writeFileSync(path.join(dir, 'crates', name, 'Cargo.toml'), manifest));
+  crate('legion-net', '[package]\nname = "legion-net"\n');
+  crate('legion-net-v2', '[package]\nname = "legion-net-v2"\n# Not legion-tls.\n[dependencies]\nlegion-net.workspace = true\n');
+  crate('legion-tls', '[package]\nname = "legion-tls"\n[dev-dependencies.legion-net-v2]\npath = "../legion-net-v2"\n');
+  crate('legion-app', '[package]\nname = "legion-app"\n[dependencies]\n"legion-tls" = "1"\nnet = { package = "legion-net", version = "1" }\n');
+  assert.deepEqual(crateGraph(dir), { 'legion-app': ['legion-net', 'legion-tls'], 'legion-net': [], 'legion-net-v2': ['legion-net'], 'legion-tls': ['legion-net-v2'] });
 });
 
 test('a job uses the scripts and actions it names, and what those name', () => {

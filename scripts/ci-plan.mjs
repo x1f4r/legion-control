@@ -36,10 +36,10 @@ const OWN = /^crates\/[^/]+\/(tests|benches|examples)\/|\.md$/;
 /** Each crate with the workspace crates its manifest names, in any section. */
 export function crateGraph(root = '.') {
   const dir = path.join(root, 'crates');
-  return Object.fromEntries(fs.globSync('*/Cargo.toml', { cwd: dir }).map(path.dirname).sort().map(name => {
-    const manifest = fs.readFileSync(path.join(dir, name, 'Cargo.toml'), 'utf8');
-    const named = [...manifest.matchAll(/^(legion-[a-z]+)(?=\s*=|\.workspace)/gm)].map(match => match[1]);
-    return [name, [...new Set(named)].filter(each => each !== name)];
+  const names = fs.globSync('*/Cargo.toml', { cwd: dir }).map(path.dirname).sort();
+  return Object.fromEntries(names.map(name => {
+    const manifest = fs.readFileSync(path.join(dir, name, 'Cargo.toml'), 'utf8').replace(/#.*/g, '');
+    return [name, names.filter(each => each !== name && new RegExp(`(?<![\\w-])${each}(?![\\w-])`).test(manifest))];
   }));
 }
 
@@ -87,7 +87,10 @@ export function workflowJobs(workflow) {
     const parts = new Set([settings, job]);
     for (const part of parts) {
       for (const [, name] of part.matchAll(/(?:- |: )\*([\w-]+)$/gm)) parts.add(anchored(name));
-      for (const [, names] of part.matchAll(/^ {4}needs: \[?([^\]\n]+)/gm)) names.split(/, */).forEach(name => parts.add(jobs.get(name)));
+      for (const [, names] of part.matchAll(/^ {4}needs:(.*(?:\n +- .*)*)/gm)) for (const [name] of names.replace(/ #.*/g, '').matchAll(/[a-z_][\w-]*/gi)) {
+        if (!jobs.has(name)) throw new Error(`A job needs ${name}, which its workflow does not have.`);
+        parts.add(jobs.get(name));
+      }
     }
     return [...parts].join('\n');
   };
