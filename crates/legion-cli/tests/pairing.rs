@@ -2739,21 +2739,23 @@ fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() 
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        {
-            let mut stdin = child.stdin.take().unwrap();
-            writeln!(
-                stdin,
-                "{}",
-                rpc_request(json!(1), "call", json!({"tool": "meta.whoami", "args": {}}))
-            )
-            .unwrap();
-        }
+        // A session that is refused may be gone before it is written to; its output says why.
+        let _ = writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            rpc_request(json!(1), "call", json!({"tool": "meta.whoami", "args": {}}))
+        );
         child.wait_with_output().unwrap()
     };
 
     // Prime the ControlMaster so A records its parent sshd session before B revokes phone-a.
     let before_revoke = whoami_via_ctl();
-    assert!(before_revoke.status.success());
+    assert!(
+        before_revoke.status.success()
+            && String::from_utf8_lossy(&before_revoke.stdout).contains("phone-a"),
+        "{before_revoke:?}\n{}",
+        sshd_a.logs()
+    );
     assert!(ctl_is_alive());
 
     // Make A unreachable from B while keeping sshd_a and phone-a's ControlMaster live.
