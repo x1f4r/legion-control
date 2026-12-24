@@ -347,7 +347,8 @@ jobs:
           java-version: '21'
       # Restore slim Gradle wrapper and dependency caches with prefix restore-keys instead of
       # setup-java's exact-key-only full ~/.gradle/caches archive. Both are saved right after the
-      # Gradle steps (with the daemon stopped) so an emulator flake never discards them.
+      # Gradle steps (with the daemon stopped) so an emulator flake never discards them. What Gradle
+      # makes of the libraries, the build scripts and the plugins' Kotlin takes longer than the app.
       - id: gradle-wrapper-cache
         name: Restore Gradle wrapper cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -362,11 +363,14 @@ jobs:
         name: Restore Gradle dependency cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
+          path: &gradle_deps |
             ~/.gradle/caches/modules-2/files-2.1
             ~/.gradle/caches/modules-2/metadata-*
             ~/.gradle/caches/jars-*
             ~/.gradle/caches/*/generated-gradle-jars
+            ~/.gradle/caches/*/transforms
+            ~/.gradle/caches/*/kotlin-dsl
+            ~/.gradle/caches/build-cache-1
             !~/.gradle/caches/**/*.lock
             !~/.gradle/caches/**/gc.properties
           key: legion-app-gradle-deps-v1-${{ runner.os }}-${{ hashFiles('apps/legion-app/src-tauri/gen/android/build.gradle.kts', 'apps/legion-app/src-tauri/gen/android/settings.gradle', 'apps/legion-app/src-tauri/gen/android/app/build.gradle.kts', 'apps/legion-app/src-tauri/gen/android/buildSrc/build.gradle.kts', 'apps/legion-app/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
@@ -402,8 +406,9 @@ jobs:
             armv7-linux-androideabi \
             i686-linux-android
       - *app_registry
-      # With the Kotlin files wry and tauri write into the project while they build. Cargo takes them
-      # for new when they are missing from the checkout, and compiles both and all above them twice.
+      # With the files wry and tauri write into the project while they build. Cargo takes them for
+      # new when they are missing from the checkout. As the app is built once to write them and once
+      # more by Gradle, all that depends on them would then be compiled twice.
       - id: android_deps
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -412,6 +417,8 @@ jobs:
             apps/legion-app/src-tauri/target/debug/build/*
             !apps/legion-app/src-tauri/target/**/build/legion-*
             apps/legion-app/src-tauri/gen/android/app/src/main/java/com/x1f4r/legion/generated/
+            apps/legion-app/src-tauri/gen/android/app/tauri.build.gradle.kts
+            apps/legion-app/src-tauri/gen/android/tauri.settings.gradle
           key: app-android-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock', '.github/actions/rust/action.yml') }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('app-android-{0}-', runner.os) || '' }}
       - name: Install verified Tauri CLI
@@ -424,6 +431,7 @@ jobs:
           EXACT: ${{ steps.android_deps.outputs.cache-hit }}
           # The emulator runs one of them. The other is what phones have.
           TARGETS: --target x86_64 ${{ needs.plan.outputs.phone == 'true' && '--target aarch64' || '' }}
+          GRADLE_OPTS: -Dorg.gradle.caching=true
         run: |
           set -euo pipefail
           bash ../../scripts/ci-node.sh &
@@ -455,6 +463,7 @@ jobs:
       - id: android-kotlin-tests
         name: Run Android Kotlin unit tests
         working-directory: apps/legion-app/src-tauri/gen/android
+        # Without Gradle's build cache, which would hand out the result of an earlier run.
         run: bash "$GITHUB_WORKSPACE/scripts/retry-gradle.sh" -- ./gradlew :app:testUniversalDebugUnitTest
       - id: gradle-cache-prep
         name: Stop Gradle daemon and prune lock files before caching
@@ -495,13 +504,7 @@ jobs:
         if: always() && steps.android-kotlin-tests.outcome == 'success' && steps.gradle-deps-cache.outputs.cache-hit != 'true' && steps.gradle-cache-prep.outputs.has_deps == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.gradle/caches/modules-2/files-2.1
-            ~/.gradle/caches/modules-2/metadata-*
-            ~/.gradle/caches/jars-*
-            ~/.gradle/caches/*/generated-gradle-jars
-            !~/.gradle/caches/**/*.lock
-            !~/.gradle/caches/**/gc.properties
+          path: *gradle_deps
           key: ${{ steps.gradle-deps-cache.outputs.cache-primary-key }}
       - name: Enable KVM for the Android emulator
         run: |
@@ -2446,6 +2449,8 @@ jobs:
               $rollbacks = @(Get-ChildItem -LiteralPath $appUpdates -Filter 'rollback-*.json' -File -ErrorAction SilentlyContinue)
               if ($rollbacks.Count -ne 0) { throw "$phase produced unexpected rollback file(s): $($rollbacks.Name -join ', ')" }
               if (Test-Path -LiteralPath $currentJson) { Get-Content -LiteralPath $currentJson }
+              # With the time of each step, for whoever wonders what this waits for.
+              if (Test-Path -LiteralPath $supLog) { Get-Content -LiteralPath $supLog }
             }
 
             $proc1 = Start-Process -FilePath $exe.FullName -RedirectStandardOutput (Join-Path $diag 'run1-stdout.log') -RedirectStandardError (Join-Path $diag 'run1-stderr.log') -PassThru

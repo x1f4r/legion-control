@@ -682,6 +682,19 @@ test('legion-app.yml:android restores and saves slim Gradle wrapper/dependency c
   assert.match(androidBody, /key: legion-app-gradle-deps-v1-\$\{\{ runner\.os \}\}-/);
   assert.match(androidBody, /restore-keys: legion-app-gradle-deps-v1-\$\{\{ runner\.os \}\}-/);
   assert.match(androidBody, /~\/\.gradle\/caches\/modules-2\/files-2\.1/);
+  for (const kept of ['transforms', 'kotlin-dsl', 'generated-gradle-jars']) {
+    assert.ok(androidBody.includes(`~/.gradle/caches/*/${kept}\n`), `Gradle makes ${kept} anew in every run`);
+  }
+
+  // The app is built with Gradle's build cache. The tests are not, or they would not run again.
+  const step = (from, to) => androidBody.slice(androidBody.indexOf(from), androidBody.indexOf(to));
+  assert.match(step('name: Build Android debug APK', 'id: android-kotlin-tests'), /GRADLE_OPTS: -Dorg\.gradle\.caching=true/);
+  assert.doesNotMatch(step('id: android-kotlin-tests', 'id: gradle-cache-prep'), /caching=true|--build-cache/);
+
+  // Files the build writes and then depends on: missing, they make it compile the app twice.
+  for (const written of ['app/src/main/java/com/x1f4r/legion/generated/', 'app/tauri.build.gradle.kts', 'tauri.settings.gradle']) {
+    assert.ok(androidBody.includes(`apps/legion-app/src-tauri/gen/android/${written}\n`), written);
+  }
 
   // Stops the Gradle daemon and saves both caches before booting the emulator.
   const stopIdx = androidBody.indexOf('./gradlew --stop');
