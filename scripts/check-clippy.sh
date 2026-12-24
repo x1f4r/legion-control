@@ -17,7 +17,9 @@ status=0
 # lint "<cargo arguments>" <target ...>: all of them at once, and a finding for one hides no other.
 lint() {
   local target name
-  local settings=(SDKROOT=/)
+  # cc-rs asks xcrun where the SDK is, unless a directory other than / is named. Only a Mac has one.
+  local settings=("SDKROOT=$PWD")
+  [[ $host != *-apple-* ]] || settings=(SDKROOT=/)
   local targets=()
   local -r what=$1
   shift
