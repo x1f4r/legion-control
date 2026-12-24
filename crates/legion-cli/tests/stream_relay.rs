@@ -2551,14 +2551,16 @@ fn trickle(mut stdin: ChildStdin, bytes: &[u8], until: &mpsc::Receiver<()>) {
     let _ = until.recv();
 }
 
-/// Has the handset upload `bytes` as `request`, calls `revoke` once `first` of them are sent, and
-/// returns the reply and how many waits it took.
+/// Has the handset upload `bytes` as `request`, calls `revoke` once `first` of them are sent and
+/// `arrived` says that `studio` has what it is to have of them, and returns the reply and how many
+/// waits it took.
 fn revoke_during_upload(
     route: &Route,
     pairing_id: &str,
     request: Value,
     bytes: &[u8],
     first: usize,
+    arrived: impl Fn(&Home) -> bool,
     revoke: impl FnOnce(&Home),
 ) -> (Value, u32) {
     let (mut child, mut stdin, mut stdout) = route.open_patient(pairing_id, request);
@@ -2570,11 +2572,23 @@ fn revoke_during_upload(
     // The upload is under way when the grant goes, and goes on slowly.
     stdin.write_all(&bytes[..first]).unwrap();
     stdin.flush().unwrap();
+    // A file is put in its place when more comes in after it, so a little more does.
+    let mut rest = bytes[first..].chunks(256);
+    let mut sent = first;
+    let deadline = Instant::now() + PATIENCE;
+    while !arrived(&route.studio) {
+        assert!(Instant::now() < deadline, "the upload never got under way");
+        let more = rest.next().unwrap();
+        stdin.write_all(more).unwrap();
+        stdin.flush().unwrap();
+        sent += more.len();
+        std::thread::sleep(Duration::from_millis(20));
+    }
     revoke(route.entry());
 
     std::thread::scope(|scope| {
         let (done, until) = mpsc::channel();
-        scope.spawn(move || trickle(stdin, &bytes[first..], &until));
+        scope.spawn(move || trickle(stdin, &bytes[sent..], &until));
         let (reply, polls) = counting_polls(|| read_json_line(&mut stdout));
         let status = wait_revoked_exit(&mut child);
         assert!(!status.success(), "a revoked upload must exit non-zero");
@@ -2659,6 +2673,7 @@ fn assert_put_revoked_alike(revoke: impl Fn(&Home, &str) + Sync) {
             }),
             &payload,
             256 * 1024,
+            |_| true,
             |machine| revoke(machine, pairing_id),
         );
         (reply, files_in(&route.studio.home().join("put")), polls)
@@ -2708,12 +2723,14 @@ fn relayed_unpack_revoked_by_role_narrowing_matches_direct() {
             }),
             &archive,
             128 * 1024,
+            |studio| studio.home().join("unpacked-revoke/first.txt").exists(),
             |machine| write_device_role_policy(machine, pairing_id, "allow = [\"meta.*\"]"),
         );
         let left = files_in(&route.studio.home().join("unpacked-revoke"));
         (reply, left, polls)
     });
     assert_revoked_alike(&direct, &relayed, &["second.bin", "third.txt"]);
+    assert!(direct.1.contains(&"first.txt".to_owned()), "{:?}", direct.1);
 }
 
 /// Has the handset ask for 16 MiB with `request`, stop reading after 64 KiB and lose its grant. The
