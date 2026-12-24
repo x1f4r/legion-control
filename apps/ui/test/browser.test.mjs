@@ -227,8 +227,9 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   const towerCard = page.locator('a.machine', { hasText: 'tower' });
   await towerCard.waitFor();
   await towerCard.getByText('Processor').waitFor();
-  await towerCard.getByText('Memory').waitFor();
-  await towerCard.getByText('Storage').waitFor();
+  // With the value, because the card of a machine that runs low also says "Storage almost full".
+  await towerCard.getByText(/^Memory \d+%$/).waitFor();
+  await towerCard.getByText(/^Storage \d+%$/).waitFor();
 
   const piCard = page.locator('a.machine', { hasText: 'pi' });
   await piCard.waitFor();
