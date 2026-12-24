@@ -128,21 +128,20 @@ test('main builds from nothing and tests everything, and pull requests start fro
   }
   assert.ok(rust.includes(`LEGION_TEST_RECORD: ${event}\n`));
   // The snapshot of a build that broke off would leave more to compile for everyone after it.
-  assert.ok(rust.indexOf('ci-snapshot.mjs save') > rust.indexOf('ci-node.sh'));
   const save = steps(rust, 6).find(each => each.includes('ci-snapshot.mjs save'));
-  assert.match(save, /!cancelled\(\) && steps\.program\.outcome == 'success' && /);
+  const built = /if: \$\{\{ !cancelled\(\) && steps\.program\.outcome == 'success' && steps\.tests\.outputs\.built == 'true' && /;
+  assert.match(save, built);
   assert.match(save, /github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.restored\.outputs\.workspace-found == ''\)/);
   // The third-party crates survive a failed test, but only a complete set may take their key.
   const deps = steps(rust, 6).find(each => each.includes('key: ${{ steps.restored.outputs.deps-key }}'));
-  assert.match(deps, /if: \$\{\{ !cancelled\(\) && steps\.program\.outcome == 'success' && /);
-  assert.match(steps(rust, 6).find(each => each.includes('id: program')), /steps\.tests\.outputs\.built == 'true'/);
+  assert.match(deps, built);
   // The snapshot fits only a build with the same revision, and with the settings the action makes.
   const revision = /^ {2}LEGION_BUILD_REV: ([0-9a-f]{12})$/m.exec(checks)[1];
   const node = read('scripts/ci-node.sh');
   assert.ok(node.includes(`\nLEGION_BUILD_REV=${revision} cargo \${LEGION_CARGO_CONFIG:+--config "$LEGION_CARGO_CONFIG"} build --locked --bin legion\n`));
   // The tests' own program only records what it should do to the machine, so no other job may get it.
   assert.doesNotMatch(node, /cargo test/);
-  assert.ok(rust.indexOf('ci-node.sh') > rust.indexOf('check.sh rust-tests') && rust.indexOf('ci-node.sh') < rust.indexOf('actions/cache/save@'));
+  assert.ok(rust.indexOf('ci-node.sh') < rust.indexOf('actions/cache/save@'));
   assert.match(rustAction, /CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 LEGION_CARGO_CONFIG=\.github\/actions\/rust\/throwaway\.toml /);
   // Whoever only needs the program builds it that way too, rather than most of the workspace again.
   for (const file of workflows.filter(each => /\/(checks|legion-app|legion-e2e)\.yml$/.test(each))) {
@@ -174,12 +173,16 @@ test('a pull request tries two nodes over real ssh on every system', () => {
   assert.match(own.get('plan').join('\n'), /ci-plan\.mjs legion-e2e cmd powershell /);
   assert.match(own.get('windows-e2e').join('\n'), /os: \[windows-latest\]\n +shell: \$\{\{ fromJSON\(needs\.plan\.outputs\.jobs\) \}\}\n/);
   assert.match(own.get('e2e').join('\n'), /if: github\.event_name != 'pull_request'\n/);
-  // Linux and macOS do it in the Rust job, after the tests and with the program as it ships.
+  // Linux and macOS do it in the Rust job, beside the tests and with the program as it ships.
   const rust = job('rust');
   const scenario = rust.split(/^ {6}- /m).find(step => step.includes('scripts/legion-e2e-unix.sh'));
   assert.match(scenario, /runner\.os != 'Windows' && github\.event_name == 'pull_request' && steps\.plan\.outputs\.e2e == 'true'/);
-  assert.match(scenario, /run: bash scripts\/legion-e2e-unix\.sh target\/debug\/legion --real-power\n/);
-  assert.ok(rust.indexOf('ci-node.sh') < rust.indexOf('legion-e2e-unix.sh'));
+  assert.match(scenario, /cp target\/debug\/legion target\/shipped\/legion\n +bash scripts\/ci-beside\.sh start e2e bash scripts\/legion-e2e-unix\.sh target\/shipped\/legion --real-power\n/);
+  assert.match(rust, /id: e2e\n +if: \$\{\{ !cancelled\(\) && steps\.started\.outcome == 'success' \}\}\n +run: bash scripts\/ci-beside\.sh wait e2e\n/);
+  // The program beside the tests only pretends to restart the machine, and replaces the one that
+  // ships, so that one is built and copied first.
+  const order = ['ci-node.sh', 'ci-beside.sh start e2e', 'check.sh rust-tests', 'ci-beside.sh wait e2e'].map(each => rust.indexOf(each));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
 });
 
 test('every job a plan can leave out says so when it passed, by the name the plan gives it', () => {

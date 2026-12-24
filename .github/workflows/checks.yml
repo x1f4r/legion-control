@@ -211,8 +211,29 @@ jobs:
         uses: ./.github/actions/apt
         with:
           packages: ffmpeg
+      # The program as it ships, which the end-to-end scenario and the browser, app and e2e jobs use.
+      # What was built is kept by main for every pull request, and by a pull request that found
+      # nothing to start from for itself. Before the tests, whose own build of the program goes to
+      # the same place, so that the scenario can run beside them.
+      - name: Build legion as it ships
+        id: program
+        if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && (steps.plan.outputs.e2e == 'true' || steps.restored.outputs.workspace-found == '')) }}
+        shell: bash
+        run: bash scripts/ci-node.sh
+      # Two nodes over real ssh, on the systems where that takes a minute. Windows has jobs of its
+      # own in legion-e2e.yml, which also says what this is and tries all of them once a week. The
+      # runner is thrown away after the job, so here, and only here, the far node really schedules a
+      # restart and a shutdown and calls them off. Most of it is waiting to see that neither comes.
+      - name: Start two nodes over real ssh (Linux and macOS)
+        id: started
+        if: ${{ runner.os != 'Windows' && github.event_name == 'pull_request' && steps.plan.outputs.e2e == 'true' }}
+        run: |
+          mkdir -p target/shipped
+          cp target/debug/legion target/shipped/legion
+          bash scripts/ci-beside.sh start e2e bash scripts/legion-e2e-unix.sh target/shipped/legion --real-power
       # Linux checks the scripts and the UI's own code in a job of its own.
       - id: tests
+        if: ${{ !cancelled() && steps.restored.outcome == 'success' }}
         shell: bash
         run: bash scripts/check.sh rust-tests ${{ runner.os != 'Linux' && steps.plan.outputs.scripts == 'true' && '--scripts' || '' }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -283,14 +304,6 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $tmpLocal -Recurse -Force -ErrorAction SilentlyContinue
           }
-      # The program as it ships, which the end-to-end scenario below and the browser, app and e2e
-      # jobs use. What was built is kept by main for every pull request, and by a pull request that
-      # found nothing to start from for itself.
-      - name: Build legion as it ships
-        id: program
-        if: ${{ !cancelled() && steps.tests.outputs.built == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && (steps.plan.outputs.e2e == 'true' || steps.restored.outputs.workspace-found == ''))) }}
-        shell: bash
-        run: bash scripts/ci-node.sh
       # Also after a failure, or when a newer push ends this run: what has passed has passed.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ always() && env.LEGION_TEST_RECORD != '' }}
@@ -299,7 +312,7 @@ jobs:
           key: rust-passed-${{ env.LEGION_TEST_RECORD }}-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
       # What was compiled is as good after a failed test as before it.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ !cancelled() && steps.program.outcome == 'success' && steps.restored.outputs.deps-exact != 'true' && (github.event_name == 'push' || steps.restored.outputs.deps-found == '') }}
+        if: ${{ !cancelled() && steps.program.outcome == 'success' && steps.tests.outputs.built == 'true' && steps.restored.outputs.deps-exact != 'true' && (github.event_name == 'push' || steps.restored.outputs.deps-found == '') }}
         with:
           path: |
             ~/.cargo/registry/index/
@@ -309,21 +322,17 @@ jobs:
             !target/debug/build/legion-*
           key: ${{ steps.restored.outputs.deps-key }}
       - id: keep
-        if: ${{ !cancelled() && steps.program.outcome == 'success' && (github.event_name == 'push' || (github.event_name == 'pull_request' && steps.restored.outputs.workspace-found == '')) }}
+        if: ${{ !cancelled() && steps.program.outcome == 'success' && steps.tests.outputs.built == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && steps.restored.outputs.workspace-found == '')) }}
         run: node scripts/ci-snapshot.mjs save
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ !cancelled() && steps.keep.outcome == 'success' }}
         with:
           path: target/debug/build/legion-*/
           key: rust-snapshot-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-      # Two nodes over real ssh, on the systems where that takes a minute. Windows has jobs of its
-      # own in legion-e2e.yml, which also says what this is and tries all of them once a week. The
-      # runner is thrown away after the job, so here, and only here, the far node really schedules a
-      # restart and a shutdown and calls them off.
       - name: Try two nodes over real ssh (Linux and macOS)
-        if: ${{ !cancelled() && runner.os != 'Windows' && github.event_name == 'pull_request' && steps.plan.outputs.e2e == 'true' && steps.program.outcome == 'success' }}
         id: e2e
-        run: bash scripts/legion-e2e-unix.sh target/debug/legion --real-power
+        if: ${{ !cancelled() && steps.started.outcome == 'success' }}
+        run: bash scripts/ci-beside.sh wait e2e
       - uses: ./.github/actions/passed
         if: ${{ !cancelled() && steps.e2e.outcome == 'success' }}
         with:
