@@ -63,26 +63,45 @@ async function assertNoToolNames(page, label) {
   assert.deepEqual(matches, [], `Tool name(s) leaked in plain mode (${label}): ${matches.join(', ')}`);
 }
 
-browserTest(
-  'Files tab: history back, deep reload, viewer & video seek, selection & Send to, search, star/pin, sync, and transfers',
-  { timeout: 120_000 },
-  async (_t, tracker) => {
+/** One part of the Files tab in a context of its own, with no console or page error at the end. */
+function filesTabTest(name, viewport, run) {
+  browserTest(`Files tab: ${name}`, { timeout: 120_000 }, async (_t, tracker) => {
     const server = await startStaticUiServer();
     const browser = await launchBrowser({ autoplay: true });
     const consoleErrors = [];
     const pageErrors = [];
 
     try {
-      const ctx = await browser.newContext({
-        viewport: { width: 390, height: 844 },
-        colorScheme: 'dark',
-      });
+      const ctx = await browser.newContext({ viewport, colorScheme: 'dark' });
       const page = tracker.attach(await ctx.newPage(), {
-        label: 'phone',
+        label: `${viewport.width}x${viewport.height}`,
         collectConsole: consoleErrors,
         collectPage: pageErrors,
       });
+      await run({ server, page, tracker });
+      await ctx.close();
+      assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('\n')}`);
+      assert.deepEqual(consoleErrors, [], `Console/CSP errors: ${consoleErrors.join('\n')}`);
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  });
+}
 
+const PHONE = { width: 390, height: 844 };
+
+/** Opens Holiday, which defaults to a grid, as a list. */
+async function openHolidayAsList(page, server) {
+  await page.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
+  await page.locator('.dock button[aria-label="Show as list"]').click();
+  await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).waitFor();
+}
+
+filesTabTest(
+  'first screen, three folders deep and back, and a reload on a deep address',
+  PHONE,
+  async ({ server, page }) => {
     // 1. Start on Machines, open Files 4th tab, inspect Files first screen.
     await page.goto(`${server.url}/?mock#/machines`, { waitUntil: 'domcontentloaded' });
     await page.getByText('3 are on, 2 are off').waitFor();
@@ -139,6 +158,14 @@ browserTest(
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Holiday' }).waitFor();
     await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).waitFor();
+  },
+);
+
+filesTabTest(
+  'viewer pictures, video seek, unplayable video, PDF, sound and long names',
+  PHONE,
+  async ({ server, page, tracker }) => {
+    await openHolidayAsList(page, server);
 
     // 5. Open a picture and swipe to the next picture in the current sort order.
     await page.locator('.list a.row', { hasText: 'IMG_2041.jpg' }).click();
@@ -275,6 +302,14 @@ browserTest(
     await page.locator('.viewer').waitFor();
     await page.locator('.viewer-top button[aria-label="Close"]').click();
     await page.locator('.viewer').waitFor({ state: 'hidden' });
+  },
+);
+
+filesTabTest(
+  'selection, Send to, star, pin and search',
+  PHONE,
+  async ({ server, page, tracker }) => {
+    await openHolidayAsList(page, server);
 
     // 10. Select files + folder: size hidden when a folder is selected, shown when only sized files are selected.
     await page.locator('.dock button[aria-label="More"]').click();
@@ -384,7 +419,13 @@ browserTest(
     await page.getByText('Nothing found. Try a shorter word or fewer filters.').waitFor();
     await page.getByRole('button', { name: 'Clear filters' }).click();
     assert.equal(await page.locator('.filters button[aria-pressed="true"]').count(), 0);
+  },
+);
 
+filesTabTest(
+  'a synced folder, empty and denied folders, and the text viewer',
+  PHONE,
+  async ({ server, page, tracker }) => {
     // 13. Kept in sync folder screen.
     await page.goto(`${server.url}/?mock#/files/@sync/sync-camera`, { waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Camera' }).waitFor();
@@ -441,7 +482,13 @@ browserTest(
     await page.locator('.viewer pre.viewer-text.nowrap').waitFor();
     await page.locator('.viewer-text-bar button', { hasText: 'Wrap lines' }).click(); // restore default wrap
     await page.locator('.viewer-top button[aria-label="Close"]').click();
+  },
+);
 
+filesTabTest(
+  'transfers in Activity, a large folder, and a thumbnail that is busy',
+  PHONE,
+  async ({ server, page, tracker }) => {
     // 15. Activity screen with transfers & non-blocking device transfer queue controls (pause/resume/open).
     await page.goto(`${server.url}/?mock=transfers#/activity`, { waitUntil: 'domcontentloaded' });
     await page.getByText('Copying Arrival.mp4 to pi').waitFor();
@@ -502,45 +549,31 @@ browserTest(
     await page.goto(`${server.url}/?mock=nosync#/files`, { waitUntil: 'domcontentloaded' });
     await page.getByText('Pinned').waitFor();
     assert.equal(await page.getByText('Kept in sync').count(), 0);
+  },
+);
 
-    await ctx.close();
-
+filesTabTest(
+  'wide desktop layout',
+  { width: 1100, height: 720 },
+  async ({ server, page, tracker }) => {
     // 18. Wide desktop layout (1100x720) screenshots and assertions.
     tracker.setStep('wide desktop Files layout');
-    const wideCtx = await browser.newContext({
-      viewport: { width: 1100, height: 720 },
-      colorScheme: 'dark',
-    });
-    const widePage = tracker.attach(await wideCtx.newPage(), {
-      label: 'wide',
-      collectConsole: consoleErrors,
-      collectPage: pageErrors,
-    });
+    await page.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
+    await page.locator('.split').waitFor();
+    await page.locator('nav.nav a', { hasText: 'Files' }).waitFor();
+    await page.locator('.grid .cell').first().waitFor();
+    await tracker.waitForLocator(page.locator('.grid .cell img').first(), 'wide grid first thumbnail');
+    await maybeFilesShot(page, '13-wide-grid');
 
-    await widePage.goto(`${server.url}/?mock#/files/tower//home/me/Videos/Holiday`, { waitUntil: 'domcontentloaded' });
-    await widePage.locator('.split').waitFor();
-    await widePage.locator('nav.nav a', { hasText: 'Files' }).waitFor();
-    await widePage.locator('.grid .cell').first().waitFor();
-    await tracker.waitForLocator(widePage.locator('.grid .cell img').first(), 'wide grid first thumbnail');
-    await maybeFilesShot(widePage, '13-wide-grid');
+    await page.locator('.files-wide-tools button[aria-label="Show as list"]').click();
+    await page.locator('.list a.row', { hasText: 'Arrival.mp4' }).waitFor();
+    await maybeFilesShot(page, '12-wide-files', { alsoLight: true });
 
-    await widePage.locator('.files-wide-tools button[aria-label="Show as list"]').click();
-    await widePage.locator('.list a.row', { hasText: 'Arrival.mp4' }).waitFor();
-    await maybeFilesShot(widePage, '12-wide-files', { alsoLight: true });
-
-    await widePage.goto(`${server.url}/?mock=transfers#/activity`, { waitUntil: 'domcontentloaded' });
-    await widePage.getByText('Copying Arrival.mp4 to pi').waitFor();
-    await maybeFilesShot(widePage, '14-wide-activity-transfers');
-
-    await wideCtx.close();
-
-    assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('\n')}`);
-    assert.deepEqual(consoleErrors, [], `Console/CSP errors: ${consoleErrors.join('\n')}`);
-  } finally {
-    await browser.close();
-    await server.stop();
-  }
-});
+    await page.goto(`${server.url}/?mock=transfers#/activity`, { waitUntil: 'domcontentloaded' });
+    await page.getByText('Copying Arrival.mp4 to pi').waitFor();
+    await maybeFilesShot(page, '14-wide-activity-transfers');
+  },
+);
 
 browserTest(
   'Files tab degrades cleanly against an old node with none of the new tools (?mock=old)',

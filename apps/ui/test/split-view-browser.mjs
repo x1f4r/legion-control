@@ -338,10 +338,9 @@ function assertSplitAligned(m, label, { expectRightContent = true, expectMatchin
   }
 }
 
-browserTest(
-  'split view aligns structurally across viewports, all five tabs, breakpoint edges, long names, empty right, and dual scrolling',
-  { timeout: 120_000 },
-  async (_t, tracker) => {
+/** One group of split-view checks: its own server and browser, and no console or page error at the end. */
+function splitViewTest(name, run) {
+  browserTest(`split view: ${name}`, { timeout: 120_000 }, async (_t, tracker) => {
     const server = await startStaticUiServer();
     const browser = await launchBrowser();
 
@@ -349,85 +348,112 @@ browserTest(
     const pageErrors = [];
 
     try {
-    // ── 1. All five tabs across 1100x720, 1440x900, and 1920x1080 ──────────────────────────────
-    const tabs = [
-      {
-        name: 'machines',
-        url: '/?mock#/machines',
-        ready: async (page) => {
-          await page.locator('.split-left a.machine', { hasText: 'tower' }).waitFor();
-          await page.locator('.split-right h2.pane-title', { hasText: 'tower' }).waitFor();
-          await page.locator('.split-right .list .gauge').first().waitFor();
-          // Counts sit on the section labels they describe ("ON … 3", "OFF … 2").
-          assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'ON');
-          assert.equal(await page.locator('.split-left .split-label-fact').innerText(), '3');
-          assert.equal(
-            await page.locator('.split-left .label-row', { hasText: 'OFF' }).locator('.label-fact').innerText(),
-            '2',
-          );
-        },
-        expectRightFactAlignedWithList: false,
-      },
-      {
-        name: 'files',
-        url: '/?mock#/files',
-        ready: async (page) => {
-          await page.locator('.split-left .pane-title', { hasText: 'Files' }).waitFor();
-          await page.locator('.split-right .pane-title', { hasText: 'Home' }).waitFor();
-          await page.locator('.split-right .split-fact', { hasText: /items/ }).waitFor();
-          await page.locator('.split-right .split-body .list .row').first().waitFor();
-          // When PINNED is first, its label has no machines fact; "3 ON" sits on the MACHINES label.
-          assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'PINNED');
-          assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
-          assert.equal(
-            await page.locator('.split-left .label-row', { hasText: 'MACHINES' }).locator('.label-fact').innerText(),
-            '3 ON',
-          );
-        },
-        expectRightFactAlignedWithList: true,
-      },
-      {
-        name: 'activity',
-        url: '/?mock#/activity/tower/j-backup-1',
-        ready: async (page) => {
-          await page.locator('.split-left .pane-title', { hasText: 'Activity' }).waitFor();
-          await page.locator('.split-right .pane-title', { hasText: 'Photo backup' }).waitFor();
-          await page.locator('.split-right .split-body .list').first().waitFor();
-          assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'RUNNING NOW');
-          assert.equal(await page.locator('.split-left .split-label-fact').innerText(), '2');
-        },
-        expectRightFactAlignedWithList: true,
-      },
-      {
-        name: 'settings',
-        url: '/?mock#/settings/device',
-        ready: async (page) => {
-          await page.locator('.split-left .pane-title', { hasText: 'Settings' }).waitFor();
-          await page.locator('.split-right .pane-title', { hasText: /This / }).waitFor();
-          await page.locator('.split-right .split-body .list').first().waitFor();
-          assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'GENERAL');
-          assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
-        },
-        expectRightFactAlignedWithList: false,
-      },
-      {
-        name: 'tools',
-        url: '/?mock=tech#/actions/all',
-        ready: async (page) => {
-          await page.locator('.split-left .pane-title', { hasText: 'All tools' }).waitFor();
-          await page.locator('.split-right .pane-title .pane-title-text').waitFor();
-          await page.locator('.split-right .split-body .list, .split-right .split-body .field').first().waitFor();
-          // Total tool count sits on the All tools title, not on the first family label ("AUDIT").
-          await page.locator('.split-left .split-title .split-fact', { hasText: /^\d+$/ }).waitFor();
-          assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
-        },
-        expectRightFactAlignedWithList: false,
-        // Tools detail starts with a description paragraph before the first form card.
-        expectMatchingFirstTop: false,
-      },
-    ];
+      await run({ server, browser, tracker, consoleErrors, pageErrors });
+      assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('\n')}`);
+      assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('\n')}`);
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  });
+}
 
-    for (const vp of VIEWPORTS) {
+/** The same for one page at 1440x900. */
+function edgeCaseTest(name, run) {
+  splitViewTest(`${name} at 1440x900`, async ({ server, browser, tracker, consoleErrors, pageErrors }) => {
+    const edgeCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'dark' });
+    const edgePage = tracker.attach(await edgeCtx.newPage(), {
+      label: 'edge',
+      collectConsole: consoleErrors,
+      collectPage: pageErrors,
+    });
+    await run({ server, tracker, edgePage });
+    await edgeCtx.close();
+  });
+}
+
+// ── 1. All five tabs across 1100x720, 1440x900, and 1920x1080 ──────────────────────────────────
+const TABS = [
+  {
+    name: 'machines',
+    url: '/?mock#/machines',
+    ready: async (page) => {
+      await page.locator('.split-left a.machine', { hasText: 'tower' }).waitFor();
+      await page.locator('.split-right h2.pane-title', { hasText: 'tower' }).waitFor();
+      await page.locator('.split-right .list .gauge').first().waitFor();
+      // Counts sit on the section labels they describe ("ON … 3", "OFF … 2").
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'ON');
+      assert.equal(await page.locator('.split-left .split-label-fact').innerText(), '3');
+      assert.equal(
+        await page.locator('.split-left .label-row', { hasText: 'OFF' }).locator('.label-fact').innerText(),
+        '2',
+      );
+    },
+    expectRightFactAlignedWithList: false,
+  },
+  {
+    name: 'files',
+    url: '/?mock#/files',
+    ready: async (page) => {
+      await page.locator('.split-left .pane-title', { hasText: 'Files' }).waitFor();
+      await page.locator('.split-right .pane-title', { hasText: 'Home' }).waitFor();
+      await page.locator('.split-right .split-fact', { hasText: /items/ }).waitFor();
+      await page.locator('.split-right .split-body .list .row').first().waitFor();
+      // When PINNED is first, its label has no machines fact; "3 ON" sits on the MACHINES label.
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'PINNED');
+      assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
+      assert.equal(
+        await page.locator('.split-left .label-row', { hasText: 'MACHINES' }).locator('.label-fact').innerText(),
+        '3 ON',
+      );
+    },
+    expectRightFactAlignedWithList: true,
+  },
+  {
+    name: 'activity',
+    url: '/?mock#/activity/tower/j-backup-1',
+    ready: async (page) => {
+      await page.locator('.split-left .pane-title', { hasText: 'Activity' }).waitFor();
+      await page.locator('.split-right .pane-title', { hasText: 'Photo backup' }).waitFor();
+      await page.locator('.split-right .split-body .list').first().waitFor();
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'RUNNING NOW');
+      assert.equal(await page.locator('.split-left .split-label-fact').innerText(), '2');
+    },
+    expectRightFactAlignedWithList: true,
+  },
+  {
+    name: 'settings',
+    url: '/?mock#/settings/device',
+    ready: async (page) => {
+      await page.locator('.split-left .pane-title', { hasText: 'Settings' }).waitFor();
+      await page.locator('.split-right .pane-title', { hasText: /This / }).waitFor();
+      await page.locator('.split-right .split-body .list').first().waitFor();
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'GENERAL');
+      assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
+    },
+    expectRightFactAlignedWithList: false,
+  },
+  {
+    name: 'tools',
+    url: '/?mock=tech#/actions/all',
+    ready: async (page) => {
+      await page.locator('.split-left .pane-title', { hasText: 'All tools' }).waitFor();
+      await page.locator('.split-right .pane-title .pane-title-text').waitFor();
+      await page.locator('.split-right .split-body .list, .split-right .split-body .field').first().waitFor();
+      // Total tool count sits on the All tools title, not on the first family label ("AUDIT").
+      await page.locator('.split-left .split-title .split-fact', { hasText: /^\d+$/ }).waitFor();
+      assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
+    },
+    expectRightFactAlignedWithList: false,
+    // Tools detail starts with a description paragraph before the first form card.
+    expectMatchingFirstTop: false,
+  },
+];
+
+for (const vp of VIEWPORTS) {
+  splitViewTest(
+    `all five tabs align at ${vp.width}x${vp.height}`,
+    async ({ server, browser, tracker, consoleErrors, pageErrors }) => {
       const ctx = await browser.newContext({ viewport: vp, colorScheme: 'dark' });
       const page = tracker.attach(await ctx.newPage(), {
         label: `${vp.width}x${vp.height}`,
@@ -435,7 +461,7 @@ browserTest(
         collectPage: pageErrors,
       });
 
-      for (const tab of tabs) {
+      for (const tab of TABS) {
         tracker.setStep(`split view ${tab.name} @ ${vp.width}x${vp.height}`);
         await page.goto(`${server.url}${tab.url}`, { waitUntil: 'domcontentloaded' });
         await tab.ready(page);
@@ -458,9 +484,14 @@ browserTest(
       }
 
       await ctx.close();
-    }
+    },
+  );
+}
 
-    // ── 2. Breakpoint edges: 819px (phone) vs 820px (split) ────────────────────────────────────
+// ── 2. Breakpoint edges: 819px (phone) vs 820px (split) ────────────────────────────────────────
+splitViewTest(
+  'the breakpoint lies between 819px and 820px',
+  async ({ server, browser, tracker }) => {
     for (const routeHash of ['#/files', '#/machines']) {
       tracker.setStep(`breakpoint 819px ${routeHash}`);
       const phoneCtx = await browser.newContext({ viewport: { width: 819, height: 720 }, colorScheme: 'dark' });
@@ -482,16 +513,14 @@ browserTest(
       assert.ok(navBoxSplit && navBoxSplit.width <= 90 && navBoxSplit.height >= 700, `820px ${routeHash}: left rail expected`);
       await splitCtx.close();
     }
+  },
+);
 
-    // ── 3. Edge cases at 1440x900: long names, empty right pane, dual scrolling ────────────────
-    const edgeCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'dark' });
-    const edgePage = tracker.attach(await edgeCtx.newPage(), {
-      label: 'edge',
-      collectConsole: consoleErrors,
-      collectPage: pageErrors,
-    });
-
-    // 3a. Files with a long folder name and a long machine name.
+// ── 3. Edge cases at 1440x900: long names, empty right pane, dual scrolling ────────────────────
+// 3a. Files with a long folder name and a long machine name.
+edgeCaseTest(
+  'long names truncate and stay aligned',
+  async ({ server, tracker, edgePage }) => {
     tracker.setStep('files long names @ 1440x900');
     const longHref = routeHref({
       section: 'files',
@@ -532,8 +561,13 @@ browserTest(
       `Long folder title must not collide with item count: ${JSON.stringify(longTitleTruncated)}`,
     );
     await maybeShot(edgePage, 'files-long-names');
+  },
+);
 
-    // 3b. Files with an empty right pane.
+// 3b. Files with an empty right pane.
+edgeCaseTest(
+  'an empty right pane stays aligned',
+  async ({ server, tracker, edgePage }) => {
     tracker.setStep('files empty right @ 1440x900');
     await edgePage.goto(`${server.url}/?mock=emptyright#/files`, { waitUntil: 'domcontentloaded' });
     await tracker.waitForLocator(
@@ -563,8 +597,13 @@ browserTest(
     assertSplitAligned(actEmptyMetrics, 'activity empty right @ 1440x900', {
       expectRightContent: false,
     });
+  },
+);
 
-    // 3b-ii. Files when nothing is pinned or synced (?mock=old): MACHINES is first and carries "3 ON".
+// 3b-ii. Files when nothing is pinned or synced (?mock=old): MACHINES is first and carries "3 ON".
+edgeCaseTest(
+  'MACHINES comes first when nothing is pinned',
+  async ({ server, tracker, edgePage }) => {
     tracker.setStep('files machines-first @ 1440x900');
     await edgePage.goto(`${server.url}/?mock=old#/files`, { waitUntil: 'domcontentloaded' });
     await tracker.waitForLocator(edgePage.locator('.split-left .split-label-text', { hasText: /^MACHINES$/i }), 'MACHINES label');
@@ -577,8 +616,13 @@ browserTest(
       expectMatchingFirstTop: false,
       expectRightFactAlignedWithList: false,
     });
+  },
+);
 
-    // 3c. Files with a list long enough to scroll in BOTH panes.
+// 3c. Files with a list long enough to scroll in BOTH panes.
+edgeCaseTest(
+  'both panes scroll under pinned rows',
+  async ({ server, tracker, edgePage }) => {
     tracker.setStep('files dual scrolling @ 1440x900');
     await edgePage.goto(`${server.url}/?mock=longlist#/files`, { waitUntil: 'domcontentloaded' });
     await tracker.waitForLocator(edgePage.locator('.split-right .split-fact', { hasText: /items/ }), 'longlist item count');
@@ -628,14 +672,5 @@ browserTest(
       [],
       `Gutter violations after scrolling: ${JSON.stringify(scrollAfter.gutterViolations)}`,
     );
-
-    await edgeCtx.close();
-
-    assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('\n')}`);
-    assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('\n')}`);
-  } finally {
-    await browser.close();
-    await server.stop();
-  }
-},
+  },
 );

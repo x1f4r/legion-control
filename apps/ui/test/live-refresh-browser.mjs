@@ -40,10 +40,9 @@ async function realTouchSwipe(page, cdp, { startX, startY, endX, endY, steps = 1
   });
 }
 
-browserTest(
-  'touch pull-to-refresh works across phone screens and respects scroll, early release, horizontal swipe, and edge back',
-  { timeout: 120_000 },
-  async (_t, tracker) => {
+/** One screen pulled down by touch, on its own page so that the screens are tested side by side. */
+function pullTest(name, run) {
+  browserTest(`touch pull-to-refresh: ${name}`, { timeout: 120_000 }, async (_t, tracker) => {
     const srv = await startStaticUiServer();
     const browser = await launchBrowser();
 
@@ -63,257 +62,7 @@ browserTest(
 
       const cdp = await context.newCDPSession(page);
 
-      // 1. Machines screen: pull down arms past 64px, enters refreshing for >=400ms, then settles.
-      tracker.setStep('machines pull-to-refresh');
-      await page.goto(`${srv.url}/?mock=1#/machines`, { waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(page.locator('.machine').first(), 'machines list visible', { state: 'visible' });
-
-      // Observe every data-pull-state transition directly in the page so CPU stalls between
-      // Playwright IPC hops cannot miss the 400ms refreshing window.
-      await page.evaluate(() => {
-        const main = document.querySelector('main.main');
-        const transitions = [{ state: main?.getAttribute('data-pull-state') || '', at: performance.now() }];
-        const obs = new MutationObserver(() => {
-          const next = main?.getAttribute('data-pull-state') || '';
-          if (transitions[transitions.length - 1]?.state !== next) {
-            transitions.push({ state: next, at: performance.now() });
-          }
-        });
-        if (main) obs.observe(main, { attributes: true, attributeFilter: ['data-pull-state'] });
-        window.__pullStateAudit = { transitions, stop: () => obs.disconnect() };
-      });
-
-      await realTouchSwipe(page, cdp, {
-        startX: 195,
-        startY: 220,
-        endX: 195,
-        endY: 360,
-        steps: 12,
-        stepDelayMs: 18,
-      });
-      await tracker.waitForFn(
-        page,
-        () => {
-          const t = window.__pullStateAudit?.transitions || [];
-          const hasRefreshing = t.some((x) => x.state === 'refreshing');
-          const cur = document.querySelector('main.main')?.getAttribute('data-pull-state');
-          return hasRefreshing && cur === 'idle';
-        },
-        null,
-        'machines pull-to-refresh to enter refreshing and return to idle',
-      );
-      const transitions = await page.evaluate(() => {
-        window.__pullStateAudit?.stop();
-        return window.__pullStateAudit?.transitions || [];
-      });
-      const armedIdx = transitions.findIndex((x) => x.state === 'armed');
-      const refreshingIdx = transitions.findIndex((x, idx) => idx > armedIdx && x.state === 'refreshing');
-      const idleAfterIdx = transitions.findIndex((x, idx) => idx > refreshingIdx && x.state === 'idle');
-      assert.ok(armedIdx >= 0, `Machines pull should arm past 64px; transitions=${JSON.stringify(transitions)}`);
-      assert.ok(
-        refreshingIdx > armedIdx,
-        `Machines pull should enter refreshing on release; transitions=${JSON.stringify(transitions)}`,
-      );
-      assert.ok(
-        idleAfterIdx > refreshingIdx,
-        `Machines pull should return to idle after refresh; transitions=${JSON.stringify(transitions)}`,
-      );
-      const dwellMs = transitions[idleAfterIdx].at - transitions[refreshingIdx].at;
-      assert.ok(
-        dwellMs >= 380,
-        `Indicator must stay in refreshing for at least 400ms (observed ${Math.round(dwellMs)}ms; transitions=${JSON.stringify(transitions)})`,
-      );
-
-      // 2. Nested folder in Files tab: external file appears on pull-to-refresh.
-      tracker.setStep('files nested folder early-release and pull-to-refresh');
-      await page.goto(`${srv.url}/?mock=1#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(page.locator('.where'), 'Documents breadcrumbs', { state: 'visible' });
-      await tracker.waitForLocator(page.locator('main .list .row').first(), 'Documents first row', { state: 'visible' });
-
-      // Early release (<64px) must cancel without refreshing.
-      await page.evaluate(() => {
-        window.__LEGION_MOCK__.addExternalFile('tower', '/home/me/Documents', 'early-release-check.txt');
-      });
-      await realTouchSwipe(page, cdp, {
-        startX: 195,
-        startY: 240,
-        endX: 195,
-        endY: 280,
-        steps: 8,
-        stepDelayMs: 16,
-      });
-      await tracker.waitForFn(
-        page,
-        () => document.querySelector('main.main')?.getAttribute('data-pull-state') === 'idle',
-        null,
-        'early release under 64px to cancel back to idle',
-      );
-      await waitForLayoutSettled(page, 2);
-      assert.equal(
-        await page.locator('text=early-release-check.txt').count(),
-        0,
-        'Early release must not refresh the folder',
-      );
-
-      // Horizontal swipe across middle of list must not trigger pull-to-refresh.
-      tracker.setStep('horizontal swipe must not trigger pull-to-refresh');
-      await realTouchSwipe(page, cdp, {
-        startX: 280,
-        startY: 300,
-        endX: 120,
-        endY: 315,
-        steps: 10,
-        stepDelayMs: 16,
-      });
-      await waitForLayoutSettled(page, 2);
-      assert.equal(
-        await page.locator('text=early-release-check.txt').count(),
-        0,
-        'Horizontal swipe must not trigger pull-to-refresh',
-      );
-
-      // Full downward pull refreshes the nested folder and reveals the external file.
-      tracker.setStep('full downward pull refreshes Documents');
-      await realTouchSwipe(page, cdp, {
-        startX: 195,
-        startY: 240,
-        endX: 195,
-        endY: 370,
-        steps: 12,
-        stepDelayMs: 18,
-      });
-      await tracker.waitForLocator(page.locator('text=early-release-check.txt'), 'early-release-check.txt after pull', {
-        state: 'visible',
-      });
-      await tracker.waitForFn(
-        page,
-        () => document.querySelector('main.main')?.getAttribute('data-pull-state') === 'idle',
-        null,
-        'Documents pull-to-refresh to settle to idle',
-      );
-
-      // 3. Left-edge back gesture inside nested folder still steps one folder up!
-      tracker.setStep('left-edge back gesture inside nested folder');
-      await realTouchSwipe(page, cdp, {
-        startX: 10,
-        startY: 420,
-        endX: 170,
-        endY: 424,
-        steps: 10,
-        stepDelayMs: 14,
-      });
-      await tracker.waitForFn(
-        page,
-        () => window.location.hash === '#/files/tower//home/me',
-        null,
-        'left-edge back swipe hash to step one folder up to /home/me',
-      );
-
-      // 4. Pull while scrolled down scrolls up instead of triggering pull-to-refresh.
-      tracker.setStep('pull while scrolled down scrolls up without refreshing');
-      await page.goto(`${srv.url}/?mock=1,large#/files/tower//home/me/Archive5000`, { waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(page.locator('main .list .row').first(), 'Archive5000 first row', { state: 'visible' });
-      await page.evaluate(() => {
-        const m = document.querySelector('main.main');
-        if (m) m.scrollTop = 360;
-        window.__LEGION_MOCK__.addExternalFile('tower', '/home/me/Archive5000', '000-scrolled-check.txt');
-      });
-      const beforeScroll = await page.evaluate(() => document.querySelector('main.main').scrollTop);
-      assert.ok(beforeScroll >= 300, `expected scrollTop >= 300, got ${beforeScroll}`);
-
-      await realTouchSwipe(page, cdp, {
-        startX: 195,
-        startY: 220,
-        endX: 195,
-        endY: 380,
-        steps: 12,
-        stepDelayMs: 18,
-      });
-      await tracker.waitForFn(
-        page,
-        (prev) => (document.querySelector('main.main')?.scrollTop ?? prev) < prev,
-        beforeScroll,
-        'pull while scrolled down to decrease scrollTop',
-      );
-      await waitForLayoutSettled(page, 2);
-      assert.equal(
-        await page.locator('text=000-scrolled-check.txt').count(),
-        0,
-        'Pull while scrolled down must not refresh',
-      );
-
-      // 5. Folder under a machine's Files tab.
-      tracker.setStep('machine Files tab pull-to-refresh');
-      await page.goto(`${srv.url}/?mock=1#/machines/tower/files`, { waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(page.locator('main .list .row').first(), 'machine Files first row', { state: 'visible' });
-      await page.evaluate(() => {
-        window.__LEGION_MOCK__.addExternalFile('tower', '/home/me', 'machine-tab-fresh.txt');
-      });
-      await realTouchSwipe(page, cdp, {
-        startX: 195,
-        startY: 240,
-        endX: 195,
-        endY: 370,
-        steps: 12,
-        stepDelayMs: 18,
-      });
-      await tracker.waitForLocator(page.locator('text=machine-tab-fresh.txt'), 'machine-tab-fresh.txt after pull', {
-        state: 'visible',
-      });
-      await tracker.waitForFn(
-        page,
-        () => document.querySelector('main.main')?.getAttribute('data-pull-state') === 'idle',
-        null,
-        'machine Files pull-to-refresh to settle to idle',
-      );
-
-      // 6. Search results pull-to-refresh.
-      tracker.setStep('search results pull-to-refresh');
-      await page.goto(`${srv.url}/?mock=1#/files/@search?q=freshsearch`, { waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(page.locator('text=Nothing found'), 'empty search state', { state: 'visible' });
-      await page.evaluate(() => {
-        window.__LEGION_MOCK__.addExternalFile('tower', '/home/me/Documents', 'freshsearch-note.txt');
-      });
-      await realTouchSwipe(page, cdp, {
-        startX: 195,
-        startY: 240,
-        endX: 195,
-        endY: 370,
-        steps: 12,
-        stepDelayMs: 18,
-      });
-      await tracker.waitForLocator(page.locator('text=freshsearch-note.txt'), 'freshsearch-note.txt after pull', {
-        state: 'visible',
-      });
-      await tracker.waitForFn(
-        page,
-        () => document.querySelector('main.main')?.getAttribute('data-pull-state') === 'idle',
-        null,
-        'search pull-to-refresh to settle to idle',
-      );
-
-      // 7. Activity screen pull-to-refresh.
-      tracker.setStep('activity pull-to-refresh');
-      await page.goto(`${srv.url}/?mock=1#/activity`, { waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(page.locator('main .list .row').first(), 'activity first row', { state: 'visible' });
-      await page.evaluate(() => {
-        window.__LEGION_MOCK__.addExternalJob('tower', {
-          id: 'j-pull-activity-1',
-          name: 'Pull activity check',
-          state: 'succeeded',
-        });
-      });
-      await realTouchSwipe(page, cdp, {
-        startX: 195,
-        startY: 240,
-        endX: 195,
-        endY: 370,
-        steps: 12,
-        stepDelayMs: 18,
-      });
-      await tracker.waitForLocator(page.locator('text=Pull activity check'), 'Pull activity check job after pull', {
-        state: 'visible',
-      });
+      await run({ page, cdp, srv, tracker });
 
       assert.deepEqual(errors, [], `Unexpected browser errors:\n${errors.join('\n')}`);
       await context.close();
@@ -321,8 +70,272 @@ browserTest(
       await browser.close();
       await srv.stop();
     }
-  },
-);
+  });
+}
+
+// Machines screen: pull down arms past 64px, enters refreshing for >=400ms, then settles.
+pullTest('Machines arms past 64px, refreshes and settles', async ({ page, cdp, srv, tracker }) => {
+  tracker.setStep('machines pull-to-refresh');
+  await page.goto(`${srv.url}/?mock=1#/machines`, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('.machine').first(), 'machines list visible', { state: 'visible' });
+
+  // Observe every data-pull-state transition directly in the page so CPU stalls between
+  // Playwright IPC hops cannot miss the 400ms refreshing window.
+  await page.evaluate(() => {
+    const main = document.querySelector('main.main');
+    const transitions = [{ state: main?.getAttribute('data-pull-state') || '', at: performance.now() }];
+    const obs = new MutationObserver(() => {
+      const next = main?.getAttribute('data-pull-state') || '';
+      if (transitions[transitions.length - 1]?.state !== next) {
+        transitions.push({ state: next, at: performance.now() });
+      }
+    });
+    if (main) obs.observe(main, { attributes: true, attributeFilter: ['data-pull-state'] });
+    window.__pullStateAudit = { transitions, stop: () => obs.disconnect() };
+  });
+
+  await realTouchSwipe(page, cdp, {
+    startX: 195,
+    startY: 220,
+    endX: 195,
+    endY: 360,
+    steps: 12,
+    stepDelayMs: 18,
+  });
+  await tracker.waitForFn(
+    page,
+    () => {
+      const t = window.__pullStateAudit?.transitions || [];
+      const hasRefreshing = t.some((x) => x.state === 'refreshing');
+      const cur = document.querySelector('main.main')?.getAttribute('data-pull-state');
+      return hasRefreshing && cur === 'idle';
+    },
+    null,
+    'machines pull-to-refresh to enter refreshing and return to idle',
+  );
+  const transitions = await page.evaluate(() => {
+    window.__pullStateAudit?.stop();
+    return window.__pullStateAudit?.transitions || [];
+  });
+  const armedIdx = transitions.findIndex((x) => x.state === 'armed');
+  const refreshingIdx = transitions.findIndex((x, idx) => idx > armedIdx && x.state === 'refreshing');
+  const idleAfterIdx = transitions.findIndex((x, idx) => idx > refreshingIdx && x.state === 'idle');
+  assert.ok(armedIdx >= 0, `Machines pull should arm past 64px; transitions=${JSON.stringify(transitions)}`);
+  assert.ok(
+    refreshingIdx > armedIdx,
+    `Machines pull should enter refreshing on release; transitions=${JSON.stringify(transitions)}`,
+  );
+  assert.ok(
+    idleAfterIdx > refreshingIdx,
+    `Machines pull should return to idle after refresh; transitions=${JSON.stringify(transitions)}`,
+  );
+  const dwellMs = transitions[idleAfterIdx].at - transitions[refreshingIdx].at;
+  assert.ok(
+    dwellMs >= 380,
+    `Indicator must stay in refreshing for at least 400ms (observed ${Math.round(dwellMs)}ms; transitions=${JSON.stringify(transitions)})`,
+  );
+});
+
+// Nested folder in Files tab: external file appears on pull-to-refresh.
+pullTest('a nested folder respects early release, horizontal swipe and edge back', async ({ page, cdp, srv, tracker }) => {
+  tracker.setStep('files nested folder early-release and pull-to-refresh');
+  await page.goto(`${srv.url}/?mock=1#/files/tower//home/me/Documents`, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('.where'), 'Documents breadcrumbs', { state: 'visible' });
+  await tracker.waitForLocator(page.locator('main .list .row').first(), 'Documents first row', { state: 'visible' });
+
+  // Early release (<64px) must cancel without refreshing.
+  await page.evaluate(() => {
+    window.__LEGION_MOCK__.addExternalFile('tower', '/home/me/Documents', 'early-release-check.txt');
+  });
+  await realTouchSwipe(page, cdp, {
+    startX: 195,
+    startY: 240,
+    endX: 195,
+    endY: 280,
+    steps: 8,
+    stepDelayMs: 16,
+  });
+  await tracker.waitForFn(
+    page,
+    () => document.querySelector('main.main')?.getAttribute('data-pull-state') === 'idle',
+    null,
+    'early release under 64px to cancel back to idle',
+  );
+  await waitForLayoutSettled(page, 2);
+  assert.equal(
+    await page.locator('text=early-release-check.txt').count(),
+    0,
+    'Early release must not refresh the folder',
+  );
+
+  // Horizontal swipe across middle of list must not trigger pull-to-refresh.
+  tracker.setStep('horizontal swipe must not trigger pull-to-refresh');
+  await realTouchSwipe(page, cdp, {
+    startX: 280,
+    startY: 300,
+    endX: 120,
+    endY: 315,
+    steps: 10,
+    stepDelayMs: 16,
+  });
+  await waitForLayoutSettled(page, 2);
+  assert.equal(
+    await page.locator('text=early-release-check.txt').count(),
+    0,
+    'Horizontal swipe must not trigger pull-to-refresh',
+  );
+
+  // Full downward pull refreshes the nested folder and reveals the external file.
+  tracker.setStep('full downward pull refreshes Documents');
+  await realTouchSwipe(page, cdp, {
+    startX: 195,
+    startY: 240,
+    endX: 195,
+    endY: 370,
+    steps: 12,
+    stepDelayMs: 18,
+  });
+  await tracker.waitForLocator(page.locator('text=early-release-check.txt'), 'early-release-check.txt after pull', {
+    state: 'visible',
+  });
+  await tracker.waitForFn(
+    page,
+    () => document.querySelector('main.main')?.getAttribute('data-pull-state') === 'idle',
+    null,
+    'Documents pull-to-refresh to settle to idle',
+  );
+
+  // Left-edge back gesture inside nested folder still steps one folder up!
+  tracker.setStep('left-edge back gesture inside nested folder');
+  await realTouchSwipe(page, cdp, {
+    startX: 10,
+    startY: 420,
+    endX: 170,
+    endY: 424,
+    steps: 10,
+    stepDelayMs: 14,
+  });
+  await tracker.waitForFn(
+    page,
+    () => window.location.hash === '#/files/tower//home/me',
+    null,
+    'left-edge back swipe hash to step one folder up to /home/me',
+  );
+});
+
+// Pull while scrolled down scrolls up instead of triggering pull-to-refresh.
+pullTest('a scrolled folder scrolls up instead', async ({ page, cdp, srv, tracker }) => {
+  tracker.setStep('pull while scrolled down scrolls up without refreshing');
+  await page.goto(`${srv.url}/?mock=1,large#/files/tower//home/me/Archive5000`, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('main .list .row').first(), 'Archive5000 first row', { state: 'visible' });
+  await page.evaluate(() => {
+    const m = document.querySelector('main.main');
+    if (m) m.scrollTop = 360;
+    window.__LEGION_MOCK__.addExternalFile('tower', '/home/me/Archive5000', '000-scrolled-check.txt');
+  });
+  const beforeScroll = await page.evaluate(() => document.querySelector('main.main').scrollTop);
+  assert.ok(beforeScroll >= 300, `expected scrollTop >= 300, got ${beforeScroll}`);
+
+  await realTouchSwipe(page, cdp, {
+    startX: 195,
+    startY: 220,
+    endX: 195,
+    endY: 380,
+    steps: 12,
+    stepDelayMs: 18,
+  });
+  await tracker.waitForFn(
+    page,
+    (prev) => (document.querySelector('main.main')?.scrollTop ?? prev) < prev,
+    beforeScroll,
+    'pull while scrolled down to decrease scrollTop',
+  );
+  await waitForLayoutSettled(page, 2);
+  assert.equal(
+    await page.locator('text=000-scrolled-check.txt').count(),
+    0,
+    'Pull while scrolled down must not refresh',
+  );
+});
+
+// Folder under a machine's Files tab.
+pullTest('the Files tab of a machine', async ({ page, cdp, srv, tracker }) => {
+  tracker.setStep('machine Files tab pull-to-refresh');
+  await page.goto(`${srv.url}/?mock=1#/machines/tower/files`, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('main .list .row').first(), 'machine Files first row', { state: 'visible' });
+  await page.evaluate(() => {
+    window.__LEGION_MOCK__.addExternalFile('tower', '/home/me', 'machine-tab-fresh.txt');
+  });
+  await realTouchSwipe(page, cdp, {
+    startX: 195,
+    startY: 240,
+    endX: 195,
+    endY: 370,
+    steps: 12,
+    stepDelayMs: 18,
+  });
+  await tracker.waitForLocator(page.locator('text=machine-tab-fresh.txt'), 'machine-tab-fresh.txt after pull', {
+    state: 'visible',
+  });
+  await tracker.waitForFn(
+    page,
+    () => document.querySelector('main.main')?.getAttribute('data-pull-state') === 'idle',
+    null,
+    'machine Files pull-to-refresh to settle to idle',
+  );
+});
+
+// Search results pull-to-refresh.
+pullTest('search results', async ({ page, cdp, srv, tracker }) => {
+  tracker.setStep('search results pull-to-refresh');
+  await page.goto(`${srv.url}/?mock=1#/files/@search?q=freshsearch`, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('text=Nothing found'), 'empty search state', { state: 'visible' });
+  await page.evaluate(() => {
+    window.__LEGION_MOCK__.addExternalFile('tower', '/home/me/Documents', 'freshsearch-note.txt');
+  });
+  await realTouchSwipe(page, cdp, {
+    startX: 195,
+    startY: 240,
+    endX: 195,
+    endY: 370,
+    steps: 12,
+    stepDelayMs: 18,
+  });
+  await tracker.waitForLocator(page.locator('text=freshsearch-note.txt'), 'freshsearch-note.txt after pull', {
+    state: 'visible',
+  });
+  await tracker.waitForFn(
+    page,
+    () => document.querySelector('main.main')?.getAttribute('data-pull-state') === 'idle',
+    null,
+    'search pull-to-refresh to settle to idle',
+  );
+});
+
+// Activity screen pull-to-refresh.
+pullTest('Activity', async ({ page, cdp, srv, tracker }) => {
+  tracker.setStep('activity pull-to-refresh');
+  await page.goto(`${srv.url}/?mock=1#/activity`, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('main .list .row').first(), 'activity first row', { state: 'visible' });
+  await page.evaluate(() => {
+    window.__LEGION_MOCK__.addExternalJob('tower', {
+      id: 'j-pull-activity-1',
+      name: 'Pull activity check',
+      state: 'succeeded',
+    });
+  });
+  await realTouchSwipe(page, cdp, {
+    startX: 195,
+    startY: 240,
+    endX: 195,
+    endY: 370,
+    steps: 12,
+    stepDelayMs: 18,
+  });
+  await tracker.waitForLocator(page.locator('text=Pull activity check'), 'Pull activity check job after pull', {
+    state: 'visible',
+  });
+});
 
 browserTest(
   'live folder refresh updates open folders on upload, background copy, rename, delete, mkdir, off-screen cache, and >10s resume',
@@ -467,10 +480,10 @@ browserTest(
       await tracker.waitForLocator(page.locator('.where'), 'pi Films breadcrumbs', { state: 'visible' });
 
       // Dismiss the toast right away to verify background transfer tracking does NOT depend on toast!
-      const okBtn = page.locator('.toast-banner button[aria-label="Dismiss"]');
-      if (await okBtn.isVisible().catch(() => false)) {
-        await okBtn.click();
-      }
+      // Looking and pressing are one step in the page: the toast can leave by itself in between.
+      await page
+        .locator('.toast-banner button[aria-label="Dismiss"]')
+        .evaluateAll((buttons) => buttons[0]?.click());
 
       // Wait for the background transfer to finish and automatically appear in pi's Films folder.
       await tracker.waitForLocator(
