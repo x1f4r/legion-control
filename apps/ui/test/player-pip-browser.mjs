@@ -647,7 +647,11 @@ browserTest(
         `Active transfer should keep polling while tab is hidden; audit saw: ${JSON.stringify(addedDuringHiddenTransfer.map((e) => e.tool))}`,
       );
 
-      // Once the transfer has finished while hidden, polling must stop completely (0 new calls).
+      // Once the transfer has finished while hidden, polling must stop completely (0 new calls). The
+      // row has the news from the list; the app follows the transfer by itself as well, and asks once
+      // more, a second and a half later at most, before it knows.
+      await calls.settled();
+      await page.clock.runFor(2_000);
       await calls.settled();
       const countAfterTransferDone = readAuditEntries(fleet.auditPath).length;
       await page.clock.runFor(10_000);
