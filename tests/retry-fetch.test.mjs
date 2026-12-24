@@ -827,6 +827,29 @@ test(
 );
 
 test(
+  'retry-fetch.ps1 tries again when .NET fails in the place of the command (with pwsh)',
+  { skip: !HAS_PWSH },
+  async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-fetch-ps-dotnet-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const counterFile = path.join(dir, 'count.txt');
+    fs.writeFileSync(counterFile, '');
+    const block = `{
+  Add-Content -LiteralPath '${counterFile}' -Value 'run'
+  if (@(Get-Content -LiteralPath '${counterFile}').Count -lt 2) { throw [System.Threading.SynchronizationLockException]::new() }
+  'module installed'
+}`;
+    const res = await run(
+      'pwsh',
+      ['-NoProfile', '-Command', `& '${PS_SCRIPT}' -Attempts 3 -Delays 0 -ScriptBlock ${block}; exit $LASTEXITCODE`],
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stderr, /failed with transient fetch error; retrying/);
+    assert.match(res.stdout, /module installed/);
+  },
+);
+
+test(
   'retry-fetch.ps1 -VerifyCommand retries an install that exits 0 after a 504 without the tool (with pwsh)',
   { skip: !HAS_PWSH || process.platform === 'win32' },
   async (t) => {
