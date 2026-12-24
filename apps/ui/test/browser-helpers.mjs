@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
@@ -52,15 +52,48 @@ export function findBrowser() {
   throw new Error('No Chromium or Chrome binary found; set LEGION_CHROME.');
 }
 
+// Browsers no test is using, by their switches. Starting one costs as much as loading the app, so
+// a finished test passes its browser on. Contexts keep storage, cookies and permissions apart, and
+// no two tests use one browser at the same time: full screen, Picture in Picture and media focus
+// belong to the whole browser.
+const idleBrowsers = new Map();
+
+after(async () => {
+  const browsers = [...idleBrowsers.values()].flat();
+  idleBrowsers.clear();
+  await Promise.all(browsers.map((browser) => browser.close()));
+});
+
 export async function launchBrowser({ autoplay = false, extraArgs = [] } = {}) {
   const args = ['--no-sandbox', '--disable-gpu'];
   if (autoplay) args.push('--autoplay-policy=no-user-gesture-required');
   args.push(...extraArgs);
-  return chromium.launch({
+  const key = args.join(' ');
+  if (!idleBrowsers.has(key)) idleBrowsers.set(key, []);
+  const idle = idleBrowsers.get(key);
+
+  let browser = idle.pop();
+  while (browser && !browser.isConnected()) browser = idle.pop();
+  browser ??= await chromium.launch({
     executablePath: findBrowser(),
     headless: true,
     args,
   });
+  let closed = false;
+  return {
+    newContext: (options) => browser.newContext(options),
+    newPage: (options) => browser.newPage(options),
+    async close() {
+      if (closed) return;
+      closed = true;
+      try {
+        await Promise.all(browser.contexts().map((context) => context.close()));
+        idle.push(browser);
+      } catch {
+        await browser.close();
+      }
+    },
+  };
 }
 
 function safePageUrl(page) {
@@ -697,7 +730,22 @@ export async function closeHttpServer(server, timeoutMs = 5_000) {
   });
 }
 
-export async function startStaticUiServer({ uiRoot = UI_ROOT, extraHandler = null, cacheControl = 'no-store' } = {}) {
+const staticFiles = new Map();
+
+/** What is at `full`, read once per run: a page load asks for more than sixty modules. */
+function staticFile(full) {
+  if (!staticFiles.has(full)) {
+    const found = fs.existsSync(full) && !fs.statSync(full).isDirectory();
+    staticFiles.set(full, found ? fs.readFileSync(full) : null);
+  }
+  return staticFiles.get(full);
+}
+
+/**
+ * Serves the interface with `?mock` data. Each context starts with an empty cache, so a test never
+ * sees another's files, but the second page it loads need not fetch and compile the modules again.
+ */
+export async function startStaticUiServer({ uiRoot = UI_ROOT, extraHandler = null } = {}) {
   const server = http.createServer((req, res) => {
     if (extraHandler && extraHandler(req, res) === true) return;
     const parsed = new URL(req.url || '/', 'http://127.0.0.1');
@@ -711,7 +759,8 @@ export async function startStaticUiServer({ uiRoot = UI_ROOT, extraHandler = nul
     }
     if (rel === '/') rel = '/index.html';
     const full = path.resolve(uiRoot, `.${rel}`);
-    if (!full.startsWith(uiRoot) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+    const body = full.startsWith(uiRoot) ? staticFile(full) : null;
+    if (!body) {
       res.writeHead(404);
       res.end('Not found');
       return;
@@ -719,12 +768,13 @@ export async function startStaticUiServer({ uiRoot = UI_ROOT, extraHandler = nul
     const ext = path.extname(full).toLowerCase();
     const headers = {
       'Content-Type': MIME_BY_EXT[ext] || 'application/octet-stream',
+      'Content-Length': body.length,
       'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': ext === '.html' ? 'no-store' : 'max-age=3600',
     };
-    if (cacheControl) headers['Cache-Control'] = cacheControl;
     if (ext === '.html') headers['Content-Security-Policy'] = MOCK_TEST_CSP;
     res.writeHead(200, headers);
-    fs.createReadStream(full).pipe(res);
+    res.end(body);
   });
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Static UI server did not start listening within 10s')), 10_000);
