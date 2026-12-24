@@ -158,7 +158,38 @@ test('main builds from nothing and tests everything, and pull requests start fro
   const old = job('old-caches');
   // Main's and a pull request's own, and never those of another branch.
   assert.match(old, /\?ref=\$GITHUB_REF&/);
-  assert.match(read('.github/workflows/drop-caches.yml'), /\?ref=\$GITHUB_REF&/);
+});
+
+test('a closed pull request takes its own caches with it and never those of main', { skip: process.platform === 'win32' && 'the job runs on Linux' }, t => {
+  const drop = read('.github/workflows/drop-caches.yml');
+  assert.match(drop, /^ {4}types: \[closed\]$/m);
+  const script = drop.slice(drop.indexOf('run: |\n') + 'run: |\n'.length);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-drop-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Lists the files of a directory named after the ref, and removes the one it is to delete.
+  fs.writeFileSync(path.join(dir, 'gh'), `#!/bin/bash
+case "$*" in
+  "api -X GET repos/owner/name/actions/caches -f ref="*) cd "$CACHES/\${6#ref=}" 2>/dev/null && ls || true ;;
+  "api -X DELETE repos/owner/name/actions/caches/"*) find "$CACHES" -type f -name "\${4##*/}" -delete ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const left = head => {
+    const caches = fs.mkdtempSync(path.join(dir, 'caches-'));
+    ['refs/heads/main', 'refs/pull/7/merge', 'refs/pull/7/merge', 'refs/pull/70/merge', 'refs/heads/some/fix'].forEach((ref, id) => {
+      fs.mkdirSync(path.join(caches, ref), { recursive: true });
+      fs.writeFileSync(path.join(caches, ref, `${id}`), '');
+    });
+    // As GitHub fills them in for a pull request that was merged.
+    const event = { 'github.token': 'none', 'github.event.number': 7, 'github.head_ref': head, 'github.event.repository.default_branch': 'main' };
+    const set = [...drop.matchAll(/^ {10}([A-Z_]+): (.*)$/gm)].map(([, name, value]) => [name, value.replace(/\$\{\{ (\S+) \}\}/g, (_, asked) => event[asked])]);
+    const { status, stderr } = spawnSync('bash', ['-c', script], { encoding: 'utf8', timeout: 30_000,
+      env: { ...process.env, ...Object.fromEntries(set), PATH: `${dir}:${process.env.PATH}`, CACHES: caches, GITHUB_REPOSITORY: 'owner/name', GITHUB_REF: 'refs/heads/main' } });
+    assert.equal(status, 0, stderr);
+    return fs.readdirSync(caches, { recursive: true, withFileTypes: true }).filter(file => file.isFile()).map(file => file.name).sort().join(' ');
+  };
+  assert.equal(left('some/fix'), '0 3');
+  assert.equal(left('main'), '0 3 4', 'a pull request from main into another branch');
 });
 
 test('every job that keeps what it compiled packs it at half the size', () => {

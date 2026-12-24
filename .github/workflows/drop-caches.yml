@@ -15,9 +15,17 @@ jobs:
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
+          # Its own, and those of runs started by hand on its branch. GITHUB_REF is neither: once the
+          # pull request is merged, that is main.
+          MERGE: refs/pull/${{ github.event.number }}/merge
+          BRANCH: refs/heads/${{ github.head_ref }}
+          MAIN: refs/heads/${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           caches="repos/$GITHUB_REPOSITORY/actions/caches"
-          while ids="$(gh api "$caches?ref=$GITHUB_REF&per_page=100" --jq '.actions_caches[].id')" && [[ -n $ids ]]; do
-            for id in $ids; do gh api -X DELETE "$caches/$id"; done
+          for ref in "$MERGE" "$BRANCH"; do
+            [[ $ref != "$MAIN" ]] || continue
+            while ids="$(gh api -X GET "$caches" -f ref="$ref" -F per_page=100 --jq '.actions_caches[].id')" && [[ -n $ids ]]; do
+              for id in $ids; do gh api -X DELETE "$caches/$id"; done
+            done
           done
