@@ -150,6 +150,15 @@ opt-level = 3
 [profile.dev.package.base64]
 opt-level = 3
 
+# The hash of every file and the sync index with the JSON it holds. Unoptimised they are half of
+# what the sync tests compute, and they change so rarely that a build seldom compiles them.
+[profile.dev.package.blake3]
+opt-level = 2
+[profile.dev.package.redb]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+
 # Large device and favorites registries stress TOML parsing under real sync
 # deadlines. Keep debug assertions and overflow checks in the test profile.
 [profile.test.package.toml]
