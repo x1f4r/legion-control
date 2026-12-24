@@ -37,7 +37,6 @@ jobs:
       clippy: ${{ steps.plan.outputs.clippy }}
       features: ${{ steps.plan.outputs.features }}
       alone: ${{ steps.plan.outputs.alone }}
-      throughput: ${{ steps.plan.outputs.throughput }}
       browser: ${{ steps.plan.outputs.browser }}
       keys: ${{ steps.plan.outputs.keys }}
     steps:
@@ -405,45 +404,6 @@ jobs:
       - uses: ./.github/actions/passed
         with:
           key: ${{ fromJSON(needs.private-data.outputs.keys).variants }}
-
-  # An idle runner for the real-disk benchmark. Its release build shares nothing with the others.
-  rust-throughput:
-    name: Sync throughput (${{ matrix.os }})
-    needs: private-data
-    if: ${{ !cancelled() && needs.private-data.outputs.throughput == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # A pull request tries one system, and main the slower one as well.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        shell: bash
-        run: |
-          set -euo pipefail
-          sh scripts/retry-fetch.sh -- rustup toolchain install
-          sh scripts/ci-zstd.sh
-      # Only third-party release outputs, never the benchmark, its files or a workspace crate.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            target/release/build/*
-            !target/release/build/legion-*
-          key: sync-bench-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-      # Linux manages about 2300 files/s and Windows 1100, so this notices a slowdown by a factor of
-      # ten and leaves room for a slow disk.
-      - name: Measure 1,000-file apply throughput
-        env:
-          LEGION_SYNC_BENCH_FLOOR: '200'
-        run: cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk -- --ignored --nocapture
-      - uses: ./.github/actions/passed
-        with:
-          key: ${{ fromJSON(needs.private-data.outputs.keys).throughput }}
 
   ui-browser:
     name: UI browser

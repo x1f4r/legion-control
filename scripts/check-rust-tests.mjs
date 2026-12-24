@@ -45,6 +45,16 @@ const SYSTEM = ['ImageOS', 'ImageVersion'];
 // The slowest programs, first in the queue so that none of them is left running alone at the end.
 const FIRST = ['thumb_worker', 'thumb_mem', 'sync', 'transfer', 'pairing', 'legion_tools', 'exec', 'power', 'stream_relay'];
 
+// What CI measures after all other tests, as an ignored test of a program, and the least it accepts.
+// Even unoptimised the sync engine waits for the disk: GitHub's Linux manages about 2300 files/s,
+// Windows 570 to 1100 and macOS 520. A slow disk must not fail this, a much slower engine has to.
+export const MEASURED = [
+  {
+    pkg: 'legion-sync', name: 'sync', test: 'perf_scale::apply_throughput_1k_small_files_real_disk',
+    env: { LEGION_SYNC_BENCH_FLOOR: process.platform === 'linux' ? '200' : '100' },
+  },
+];
+
 const REPORT_AFTER_MS = 60_000;
 
 /** Where the records are, and how many entries one keeps. */
@@ -183,6 +193,12 @@ async function main(args) {
     await scripts;
     throw error;
   }
+  if (grouped) {
+    const measured = MEASURED.flatMap(({ pkg, name, test, env }) => tests.filter(each => each.pkg === pkg && each.name === name)
+      .map(each => ({ ...each, name: `${name} ${test}`, measures: { args: ['--ignored', '--exact', '--nocapture', test], env } })));
+    if (selection.includes('--workspace') && measured.length !== MEASURED.length) throw new Error('A program named in MEASURED is no longer built');
+    tests.push(...measured);
+  }
   console.log(`Built ${tests.length} test programs in ${((Date.now() - began) / 1000).toFixed(1)} s`);
   // CI keeps the third-party crates once they are all compiled, whatever the tests say then.
   if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'built=true\n');
@@ -203,10 +219,12 @@ async function main(args) {
   const { GITHUB_REF: ref = 'here', GITHUB_RUN_NUMBER: number = '' } = process.env;
   const here = `${ref.replace(/^refs\/(heads\/)?/, '')}${number && ` run ${number}`}`;
 
-  const queue = longestFirst(chosen).map(test => ({
+  let queue = longestFirst(chosen).map(test => ({
     label: `${test.pkg}/${test.name}`, command: test.executable, cwd: test.directory,
-    env: { CARGO_MANIFEST_DIR: test.directory }, mark: marks.get(test),
+    ...test.measures, env: { CARGO_MANIFEST_DIR: test.directory, ...test.measures?.env }, mark: marks.get(test), alone: Boolean(test.measures),
   }));
+  const measurements = queue.filter(({ alone }) => alone);
+  queue = queue.filter(({ alone }) => !alone);
   queue.push({ label: 'doc tests', command: 'cargo', args: [...HOW, 'test', ...selection, '--locked', '--doc'], cwd: root });
   const results = [];
   const testing = Date.now();
@@ -214,18 +232,20 @@ async function main(args) {
     label: 'clippy', command: 'cargo', cwd: root, idle: true,
     args: [...HOW, 'clippy', ...selection, '--all-targets', '--locked', '--', '-D', 'warnings'],
   });
-  await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, async () => {
-    while (queue.length) {
-      const { mark, ...program } = queue.shift();
+  const work = async (programs) => {
+    while (programs.length) {
+      const { mark, ...program } = programs.shift();
       const result = await run(program);
       results.push(result);
       if (!mark || result.problem) continue;
       passed[mark] = here;
       writeRecord(root, recording, passed);
     }
-  }));
+  };
+  await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, () => work(queue)));
   if (lint) results.push(await lint);
   if (scripts) results.push(await scripts);
+  await work(measurements);
 
   const slowest = [...results].sort((a, b) => b.seconds - a.seconds).slice(0, 8);
   console.log(`\nRan ${results.length} programs in ${((Date.now() - testing) / 1000).toFixed(1)} s. Slowest:`);

@@ -1,6 +1,5 @@
 //! Every test of this crate that uses only its public interface, in one program: a program per file
-//! would compile and link the same generic code once for each of them. `perf_scale` can be built on
-//! its own as well, which CI does, optimised, to measure throughput.
+//! would compile and link the same generic code once for each of them.
 
 mod safety_common;
 

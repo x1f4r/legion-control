@@ -130,8 +130,6 @@ export function checksJobs(graph, uses = jobUses()) {
     scripts: job('rust', file => !/^(crates|docs|\.github)\/|\.md$/.test(file)),
     // Transfers and streams with the feature that is still off by default.
     features: job('rust-variants', under('crates/legion-net/', 'crates/legion-cli/'), builtWith(graph, 'legion-net', 'legion-cli')),
-    // The real-disk benchmark of the sync engine.
-    throughput: job('rust-throughput', under('crates/legion-sync/tests/perf_scale.rs'), builtWith(graph, 'legion-sync')),
     // Two nodes over real ssh, on Linux and macOS. legion-e2e.yml does the same on Windows.
     e2e: job('rust', under('install/'), builtWith(graph, 'legion-cli')),
     // The UI in a real browser against a real node.
@@ -176,7 +174,6 @@ export function plan(changed, graph, { files, passed } = NOTHING, { system = pro
     clippy: keyOf('clippy', jobs.clippy, files),
     // Each crate on its own is compiled by the job that tries the features, so all of them count.
     variants: keyOf('variants', any(jobs.features, under('crates/')), files),
-    throughput: keyOf('throughput', jobs.throughput, files),
     e2e: keyOf(`e2e-${system}`, jobs.e2e, files),
     browser: keyOf('browser', jobs.browser, files),
   };
@@ -192,7 +189,6 @@ export function plan(changed, graph, { files, passed } = NOTHING, { system = pro
     features: again('features', keys.variants),
     // Crates to build without the rest of the workspace.
     alone: passed.has(keys.variants) ? '' : alone.join(' '),
-    throughput: again('throughput'),
     e2e: again('e2e'),
     browser: again('browser'),
     keys: JSON.stringify(keys),

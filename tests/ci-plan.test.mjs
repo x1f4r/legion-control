@@ -27,10 +27,10 @@ test('every job runs on main and when a change can reach all of them', () => {
 test('a pull request runs what its files are part of', () => {
   assert.ok(builtFrom(graph, ['legion-cli']).has('legion-proto'), 'dependencies of dependencies count');
   assert.deepEqual(needed(['docs/legion/files.md', 'crates/legion-sync/README.md']), []);
-  assert.deepEqual(needed(['crates/legion-sync/src/engine.rs']), ['clippy', 'throughput']);
+  assert.deepEqual(needed(['crates/legion-sync/src/engine.rs']), ['clippy']);
   assert.deepEqual(needed(['crates/legion-sync/tests/simulator.rs']), ['clippy']);
   assert.deepEqual(needed(['crates/legion-net/tests/stream.rs']), ['clippy', 'features']);
-  assert.deepEqual(needed(['crates/legion-proto/src/lib.rs']), ['clippy', 'features', 'throughput', 'e2e', 'browser']);
+  assert.deepEqual(needed(['crates/legion-proto/src/lib.rs']), ['clippy', 'features', 'e2e', 'browser']);
   assert.deepEqual(needed(['apps/ui/app.js']), ['scripts', 'browser']);
   assert.deepEqual(needed(['crates/legion-tools/tests/fixtures/pictures/one.heic']), ['clippy', 'browser'], 'its pictures come from there');
   assert.deepEqual(needed(['install/legion.sh']), ['scripts', 'e2e']);
@@ -216,7 +216,7 @@ test('a job that passed on an earlier push runs again only when a file that conc
   assert.deepEqual(again('crates/legion-sync/tests/simulator.rs'), ['clippy', 'scripts', 'features']);
   assert.deepEqual(again('crates/legion-net/src/lib.rs'), ['clippy', 'scripts', 'features', 'e2e', 'browser']);
   assert.deepEqual(again('install/legion.sh'), ['scripts', 'e2e']);
-  assert.deepEqual(again('Cargo.lock'), ['clippy', 'scripts', 'features', 'throughput', 'e2e', 'browser']);
+  assert.deepEqual(again('Cargo.lock'), ['clippy', 'scripts', 'features', 'e2e', 'browser']);
   const crates = (...changed) => plan(ALL, graph, { files: now(...changed), passed }, { system: 'Linux' }).alone;
   assert.equal(crates('apps/ui/app.js'), '');
   assert.match(crates('crates/legion-sync/tests/simulator.rs'), /legion-net/, 'all crates the pull request changes, not those of the last push');
@@ -287,7 +287,7 @@ test('of every job it says why it runs or not', () => {
   const checks = heard(options => plan(['crates/legion-sync/src/engine.rs'], graph, before, options));
   assert.deepEqual(checks, {
     'each crate alone': 'true for legion-sync', clippy: 'false passed on an earlier push with the same files', scripts: 'false nothing that concerns it changed', features: 'false nothing that concerns it changed',
-    throughput: 'true for crates/legion-sync/src/engine.rs', e2e: 'false nothing that concerns it changed', browser: 'false nothing that concerns it changed',
+    e2e: 'false nothing that concerns it changed', browser: 'false nothing that concerns it changed',
   });
   const app = heard(options => appPlan(['crates/legion-link/src/link.rs'], graph, options));
   assert.deepEqual(Object.keys(app), Object.keys(appJobs(graph)));

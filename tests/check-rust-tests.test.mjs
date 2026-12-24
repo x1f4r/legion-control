@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { READS, builtTests, fingerprints, longestFirst } from '../scripts/check-rust-tests.mjs';
+import { MEASURED, READS, builtTests, fingerprints, longestFirst } from '../scripts/check-rust-tests.mjs';
 
 const repository = path.resolve(import.meta.dirname, '..');
 const posix = { skip: process.platform === 'win32' };
@@ -195,4 +195,30 @@ test('a pull request leaves out what passed on main or on an earlier push, and m
   git('add', 'crates');
   assert.deepEqual(ran(run(messages('exit 0', 'exit 0 # changed', 'exit 0 # fixed'), [], pull)), ['one', 'three', 'two']);
   assert.deepEqual(ran(run(messages('exit 0', 'exit 0', 'exit 0'), [])), ['one', 'three', 'two'], 'without a record everything runs');
+});
+
+test('CI measures once nothing else runs, and a measurement has a record of its own', posix, (t) => {
+  const { root, program, run } = scratch(t);
+  spawnSync('git', ['init', '-q'], { cwd: root });
+  const messages = (floor) => [
+    program('legion-sync', 'sync', `if [ -z "$*" ]; then sleep 0.3; echo done > ${root}/done; exit 0; fi\ncat ${root}/done; echo "$LEGION_SYNC_BENCH_FLOOR $*"; test ${floor} -ge "$LEGION_SYNC_BENCH_FLOOR"`),
+    program('a', 'other', 'test -z "$*"'), finished,
+  ];
+  fs.mkdirSync(path.join(root, 'crates/legion-sync'), { recursive: true });
+  assert.doesNotMatch(run(messages(0), []).stdout, /apply_throughput/, 'a desk may be busy with something else');
+
+  const pull = { GITHUB_ACTIONS: 'true', LEGION_TEST_RECORD: 'pull' };
+  const slow = run(messages(199), [], pull);
+  assert.equal(slow.status, 1);
+  assert.match(slow.stdout, /FAILED legion-sync\/sync perf_scale::apply_throughput_1k\w* .*exit code 1\ndone\n200 --ignored --exact --nocapture perf_scale::apply_throughput_1k/);
+  const again = run(messages(199), [], pull);
+  assert.equal(again.status, 1, 'the program passed, the measurement did not');
+  assert.match(again.stdout, /not run again \(2\)/);
+  assert.equal(run(messages(200), [], pull).status, 0);
+
+  // A name nothing has would pass without measuring anything.
+  for (const { pkg, test: name } of MEASURED) {
+    const [file, fn] = name.split('::');
+    assert.match(fs.readFileSync(path.join(repository, `crates/${pkg}/tests/${file}.rs`), 'utf8'), new RegExp(`#\\[ignore[^\\n]*\\r?\\nfn ${fn}\\(`));
+  }
 });

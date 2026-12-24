@@ -281,7 +281,7 @@ test('the jobs a pull request may leave out are the ones the plan names, and the
   assert.ok(planner.indexOf('ci-plan.mjs') < planner.indexOf('check-private-data.mjs'), 'the plan is settled before the check can fail');
   assert.match(planner, /fetch-depth: 2/);
   const expected = {
-    'rust-variants': ['features', 'alone'], 'rust-throughput': ['throughput'], 'ui-browser': ['browser'],
+    'rust-variants': ['features', 'alone'], 'ui-browser': ['browser'],
   };
   for (const [id, outputs] of Object.entries(expected)) {
     const gate = /^ {4}if: (.+)$/m.exec(job(id))[1];
@@ -291,9 +291,7 @@ test('the jobs a pull request may leave out are the ones the plan names, and the
   }
   assert.match(job('rust-variants'), /check-rust-tests\.mjs --clippy -p legion-net -p legion-cli --features move-between-places/);
   assert.match(job('rust-variants'), /for crate in \$CRATES; do cargo check -p "\$crate" --all-targets --locked; done/);
-  assert.match(job('rust-throughput'), /github\.event_name == 'pull_request' && '\["ubuntu-latest"\]' \|\| '\["ubuntu-latest", "windows-latest"\]'/);
-  assert.match(job('rust-throughput'), /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk/);
-  assert.doesNotMatch(job('rust') + job('rust-throughput'), /ci-throwaway|CARGO_PROFILE_RELEASE/);
+  assert.doesNotMatch(job('rust'), /ci-throwaway|CARGO_PROFILE_RELEASE/);
 });
 
 test('the sealed-session interop test runs on Linux against a pinned pre-sealed legion, never skipped', () => {
