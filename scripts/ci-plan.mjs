@@ -280,11 +280,9 @@ export function appJobs(graph, uses = jobUses()) {
 
 /**
  * The jobs of the app workflow to run: those a pull request or a push to main concerns, or all. Each
- * system has one job, which builds the app once for all of its parts. Only where the bundle is built
- * as it ships does the update, which is not, get a job of its own. A preview is packed by a job that
- * has seen both work.
+ * system has one job, which builds the app once for all of its parts.
  */
-export function appPlan(changed, graph, { main = false, shipped = false, preview = false, files, passed, uses, tell = () => {} } = {}) {
+export function appPlan(changed, graph, { main = false, files, passed, uses, tell = () => {} } = {}) {
   const all = appJobs(graph, uses);
   // Each part has a record of its own, so that a later push repeats only what its changes concern.
   const records = Object.fromEntries(Object.entries(all).map(([part, { when }]) => [part, keyOf(`app-${part}`, when, files)]));
@@ -300,17 +298,16 @@ export function appPlan(changed, graph, { main = false, shipped = false, preview
     tell(part, runs, why);
   }
   const keys = {};
-  // The parts of a system in the jobs they are done by. `beside` are done with a part, by its job.
+  // The parts of a system, for its one job if there is any. `beside` are done with a part.
   const phases = (group, beside = {}) => {
     let own = [...needed].filter(part => part.startsWith(`${group}-`)).map(part => part.slice(group.length + 1));
     // The job that makes the release bundle also does what the one for the app alone does.
     if (own.includes('bundle')) own = own.filter(part => part !== 'app');
-    if (own.length && (preview || !shipped)) own = [own.join('+')];
-    for (const phase of own) {
-      const parts = phase.split('+').flatMap(part => [`${group}-${part}`, ...(beside[part] ?? []).filter(other => needed.has(other))]);
-      keys[`${group}-${phase}`] = joined(parts.map(part => records[part]));
-    }
-    return JSON.stringify(own);
+    if (!own.length) return '[]';
+    const phase = own.join('+');
+    const parts = own.flatMap(part => [`${group}-${part}`, ...(beside[part] ?? []).filter(other => needed.has(other))]);
+    keys[`${group}-${phase}`] = joined(parts.map(part => records[part]));
+    return JSON.stringify([phase]);
   };
   const devices = ['iphone', 'ipad'].filter(device => needed.has(`ios-${device}`));
   const [android, phone, rust, ipa] = ['android', 'phone', 'rust', 'ipa'].map(part => needed.has(part));
@@ -374,7 +371,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const reasons = [];
   const tell = (job, runs, why) => reasons.push(`- ${job} ${runs ? 'runs' : 'is left out'}: ${why.replaceAll(/[\r\n`<]/g, ' ')}`);
   const outputs = !workflow ? plan(changed, graph, before, { tell })
-    : workflow === 'app' ? appPlan(changed, graph, { main: process.env.GITHUB_EVENT_NAME === 'push', shipped: process.env.SHIPPED === 'true', preview: process.env.PREVIEW === 'true', ...before, tell })
+    : workflow === 'app' ? appPlan(changed, graph, { main: process.env.GITHUB_EVENT_NAME === 'push', ...before, tell })
       : listedPlan(workflow, fs.readFileSync(`.github/workflows/${workflow}.yml`, 'utf8'), Object.fromEntries(jobs.map(job => job.split('='))), before, { tell });
   for (const [name, value] of Object.entries(outputs)) console.log(`${name}=${value}`);
   console.error(reasons.join('\n'));

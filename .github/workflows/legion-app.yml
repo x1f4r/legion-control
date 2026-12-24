@@ -110,10 +110,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
-          PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.preview || '' }}
-        # Without the commit main was at before the push, every job runs.
         # So that a planner that fails does not leave everything out behind the pipe.
         shell: bash
+        # Without the commit main was at before the push, every job runs.
         run: |
           [ -z "$BEFORE" ] || git fetch --quiet --no-tags --depth=1 origin "$BEFORE" || BEFORE=''
           node scripts/ci-plan.mjs app | tee -a "$GITHUB_OUTPUT"

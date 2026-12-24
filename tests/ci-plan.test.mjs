@@ -201,15 +201,9 @@ test('main packs and updates the app for every change to it or to its node, and 
     assert.equal(appPlan([file], graph, { main: true }).ipa, true, file);
   }
   assert.equal(appPlan(['crates/legion-sync/src/engine.rs'], graph, { main: true }).macos, '[]', 'not part of the program yet');
-  // The bundle as it ships and the throwaway ones of the update have nothing to share.
-  const shipped = appPlan(null, graph, { shipped: true });
-  // A preview is for people to install, so the job that packs it must have done all of it.
-  const preview = appPlan(null, graph, { shipped: true, preview: true });
-  for (const system of ['linux', 'macos', 'windows']) {
-    assert.deepEqual(JSON.parse(shipped[system]), ['bundle', 'update']);
-    assert.deepEqual(JSON.parse(preview[system]), ['bundle+update']);
-  }
-  assert.deepEqual(JSON.parse(preview.ios), ['iphone', 'ipad']);
+  // Also for a preview, which people install, so the job that packs it must have done all of it.
+  for (const system of ['linux', 'macos', 'windows']) assert.deepEqual(JSON.parse(everything[system]), ['bundle+update'], system);
+  assert.deepEqual(JSON.parse(everything.ios), ['iphone', 'ipad']);
 });
 
 const HEAD = [['Cargo.lock', '1'], ['apps/ui/app.js', '2'], ['apps/legion-app/src-tauri/src/content.rs', '3'], ['apps/legion-app/src-tauri/tauri.conf.json', '4'],
