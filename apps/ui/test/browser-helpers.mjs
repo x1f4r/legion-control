@@ -105,6 +105,25 @@ function safePageUrl(page) {
   }
 }
 
+/**
+ * `locator.waitFor`, but noticing sooner: Playwright looks again after 20, 50, 100 and 100 ms and
+ * from then on only every 500 ms, so an element that takes 300 ms costs almost 800.
+ */
+export async function waitForState(locator, { state = 'visible', timeout = DEFAULT_WAIT_MS } = {}) {
+  const inState = {
+    visible: () => locator.isVisible(),
+    hidden: () => locator.isHidden(),
+    attached: async () => (await locator.count()) === 1,
+    detached: async () => (await locator.count()) === 0,
+  }[state];
+  const lookOftenUntil = Date.now() + Math.min(timeout, 5_000);
+  while (Date.now() < lookOftenUntil) {
+    if (await inState()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await locator.waitFor({ state, timeout });
+}
+
 export function createTestTracker({ getServerStderr = null } = {}) {
   let currentStep = 'setup';
   let activePage = null;
@@ -209,7 +228,7 @@ export function createTestTracker({ getServerStderr = null } = {}) {
     const page = opts.page || locator.page?.() || activePage;
     const { page: _ignored, ...waitOpts } = opts;
     try {
-      await locator.waitFor({ timeout: DEFAULT_WAIT_MS, ...waitOpts });
+      await waitForState(locator, { timeout: DEFAULT_WAIT_MS, ...waitOpts });
     } catch (err) {
       throw annotateError(err, { step: `waiting for ${step}`, page });
     }
