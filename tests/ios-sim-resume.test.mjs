@@ -157,7 +157,7 @@ test('ios-sim-resume.sh has valid bash syntax and is wired into legion-app.yml v
   execFileSync('bash', ['-n', SCRIPT], { encoding: 'utf8' });
   const workflow = fs.readFileSync(WORKFLOW, 'utf8');
   const checkScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'ios-sim-check.sh'), 'utf8');
-  assert.match(workflow, /'scripts\/ios-sim-resume\.sh'/);
+  assert.match(workflow, /'scripts\/ios-sim-\*'/);
   assert.match(workflow, /bash scripts\/ios-sim-check\.sh/);
   assert.match(checkScript, /ios-sim-resume\.sh/);
   assert.doesNotMatch(workflow, /com\.apple\.Preferences[^\n]*\n\s*sleep 3\n\s*xcrun simctl launch/);

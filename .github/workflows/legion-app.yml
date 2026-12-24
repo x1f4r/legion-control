@@ -8,8 +8,7 @@ on:
       - '.github/workflows/legion-app.yml'
       - 'scripts/build-desktop-preview.mjs'
       - 'scripts/build-linux-app-bundles.sh'
-      - 'scripts/ios-sim-check.sh'
-      - 'scripts/ios-sim-resume.sh'
+      - 'scripts/ios-sim-*'
       - 'scripts/legion-app-distro-test.sh'
       - 'scripts/retry-gradle.sh'
       - 'scripts/ci-*'
@@ -23,8 +22,7 @@ on:
       - '.github/workflows/legion-app.yml'
       - 'scripts/build-desktop-preview.mjs'
       - 'scripts/build-linux-app-bundles.sh'
-      - 'scripts/ios-sim-check.sh'
-      - 'scripts/ios-sim-resume.sh'
+      - 'scripts/ios-sim-*'
       - 'scripts/legion-app-distro-test.sh'
       - 'scripts/retry-gradle.sh'
       - 'scripts/ci-*'
@@ -123,15 +121,7 @@ jobs:
             libxdo-dev patchelf file curl build-essential xvfb dbus-x11 gstreamer1.0-plugins-base
             gstreamer1.0-plugins-good
       - name: Install sshd
-        run: |
-          set -euo pipefail
-          if [ ! -x /usr/sbin/sshd ] && ! command -v sshd >/dev/null 2>&1; then
-            # Keep the system sshd service stopped; tests spawn throwaway loopback instances.
-            printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
-            sudo chmod 755 /usr/sbin/policy-rc.d
-            sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
-            sudo rm -f /usr/sbin/policy-rc.d
-          fi
+        run: sh scripts/ci-sshd.sh
       # What the app is built from besides our own crates. Main saves these and pull requests read
       # them, so both have to build in the same way: `debug` in every job, `shipped` for the bundles
       # of main, and `fast` for those of a pull request and for the updates tried in either.
@@ -1199,18 +1189,15 @@ jobs:
 
   # Each device gets its own Mac. Booting CoreSimulator earlier starved
   # rustup, cache restores and the two concurrent builds on these VMs.
+  # One job for both devices: they run the same app, and macOS runners are hard to come by.
   ios:
-    name: iOS and iPadOS (${{ matrix.device }})
+    name: iOS and iPadOS
     needs: plan
     if: needs.plan.outputs.ios != '[]' && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'ios')
     runs-on: macos-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        device: ${{ fromJSON(needs.plan.outputs.ios) }}
     env:
-      SIM_KIND: ${{ matrix.device }}
+      DEVICES: ${{ join(fromJSON(needs.plan.outputs.ios), ' ') }}
       APPEARANCES: ${{ github.event_name == 'pull_request' && 'light' || 'dark light' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1236,13 +1223,21 @@ jobs:
         working-directory: apps/legion-app
         run: |
           set -euo pipefail
-          # Overlap cold device discovery with compilation. Defer boot to the smoke test.
-          xcrun simctl list devices available --json > "$RUNNER_TEMP/sim-devices.json" &
-          list_pid=$!
-          # Xcode and the node have distinct target directories.
-          bash ../../scripts/ci-node.sh &
-          node_pid=$!
-          trap 'kill "$node_pid" "$list_pid" 2>/dev/null || true' ERR
+          # Beside Xcode, which has a target directory of its own: the node, and then the first boot
+          # of the simulator. That takes two minutes, most of them waiting, and Xcode leaves the
+          # processors half idle by then. The smoke test judges the boot, and repeats it if need be.
+          (
+            set -euo pipefail
+            xcrun simctl list devices available --json > "$RUNNER_TEMP/sim-devices.json" &
+            bash ../../scripts/ci-node.sh
+            wait "$!"
+            # shellcheck disable=SC2086 # One word for each device.
+            node ../../scripts/ios-sim-select.mjs "$RUNNER_TEMP/sim-devices.json" $DEVICES | tee "$RUNNER_TEMP/simulators"
+            read -r _ udid _ < "$RUNNER_TEMP/simulators"
+            xcrun simctl boot "$udid" || true
+          ) &
+          beside=$!
+          trap 'kill "$beside" 2>/dev/null || true' ERR
           rm -rf src-tauri/gen/apple/build
           export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
           # Xcode's build service does not forward arbitrary shell env vars to Run Script phases,
@@ -1258,45 +1253,11 @@ jobs:
             --sequence "$LEGION_BUILD_SEQUENCE" \
             --forbid-preview-key \
             --build-log "$RUNNER_TEMP/ios-sim-build.log"
-          wait "$node_pid"
-          wait "$list_pid"
+          wait "$beside"
           trap - ERR
           printf 'SIM_APP=%s/%s\n' "$PWD" "$SIM_APP" >> "$GITHUB_ENV"
-      - name: Select ${{ matrix.device }} simulator
-        run: |
-          set -euo pipefail
-          read -r udid name < <(python3 - "$SIM_KIND" "$RUNNER_TEMP/sim-devices.json" << 'PY'
-          import json, re, sys
-
-          with open(sys.argv[2]) as devices:
-              data = json.load(devices)
-          def runtime_key(rt):
-              return [int(x) for x in re.findall(r'\d+', rt)]
-
-          ios_runtimes = sorted(
-              [rt for rt in data.get("devices", {}) if "SimRuntime.iOS-" in rt],
-              key=runtime_key,
-              reverse=True,
-          )
-          for rt in ios_runtimes:
-              devs = [d for d in data["devices"][rt] if d.get("isAvailable")]
-              iphones = [d for d in devs if d["name"].startswith("iPhone")]
-              ipads = [d for d in devs if d["name"].startswith("iPad")]
-              if iphones and ipads:
-                  iphones.sort(key=lambda d: (0 if "Pro" not in d["name"] and "SE" not in d["name"] and "e" not in d["name"].split()[-1] else 1, d["name"]))
-                  ipads.sort(key=lambda d: (0 if "Air" in d["name"] or "Pro" in d["name"] else 1, d["name"]))
-                  selected = iphones[0] if sys.argv[1] == "iphone" else ipads[0]
-                  print(selected["udid"], selected["name"].replace(" ", "_"))
-                  sys.exit(0)
-          sys.exit("No available iOS simulator runtime with both iPhone and iPad devices found.")
-          PY
-          )
-
-          echo "Selected $name ($udid)"
-          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
-          echo "SIM_NAME=$name" >> "$GITHUB_ENV"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.device == 'iphone' && steps.ios_cache.outputs.cache-hit != 'true'
+        if: steps.ios_cache.outputs.cache-hit != 'true'
         with:
           path: *mobile_deps
           key: ${{ steps.ios_cache.outputs.cache-primary-key }}
@@ -1306,19 +1267,21 @@ jobs:
           LEGION_BIN="$GITHUB_WORKSPACE/target/debug/legion"
           test -d "$SIM_APP"
           test -x "$LEGION_BIN"
-          bash scripts/ios-sim-check.sh \
-            --kind "$SIM_KIND" \
-            --udid "$SIM_UDID" \
-            --dev-name "$SIM_NAME" \
-            --sim-app "$SIM_APP" \
-            --legion-bin "$LEGION_BIN" \
-            --runner-temp "$RUNNER_TEMP" \
-            --appearances "$APPEARANCES" \
-            --shots-dir ci-shots/ios
-          for appearance in $APPEARANCES; do test -s "ci-shots/ios/$SIM_KIND-$appearance.png"; done
+          while read -r kind udid name; do
+            bash scripts/ios-sim-check.sh \
+              --kind "$kind" \
+              --udid "$udid" \
+              --dev-name "$name" \
+              --sim-app "$SIM_APP" \
+              --legion-bin "$LEGION_BIN" \
+              --runner-temp "$RUNNER_TEMP" \
+              --appearances "$APPEARANCES" \
+              --shots-dir ci-shots/ios < /dev/null
+            for appearance in $APPEARANCES; do test -s "ci-shots/ios/$kind-$appearance.png"; done
+          done < "$RUNNER_TEMP/simulators"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: legion-ios-screenshots-${{ matrix.device }}
+          name: legion-ios-screenshots
           path: ci-shots/ios/*.png
           if-no-files-found: error
 

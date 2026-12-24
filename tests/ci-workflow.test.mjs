@@ -151,6 +151,21 @@ test('no cache of third-party crates carries our own', () => {
   }
 });
 
+test('a pull request tries two nodes over real ssh on every system', () => {
+  const e2e = read('.github/workflows/legion-e2e.yml');
+  const own = jobs(e2e);
+  // Every step reads the profile, also those outside the job that builds.
+  assert.match(e2e, /^env:\n(?: {2}#.*\n)* {2}E2E_PROFILE: \$\{\{ github\.event_name == 'pull_request' && 'debug' \|\| /m);
+  assert.match(own.get('windows-e2e').join('\n'), /shell: cmd \}[^]*shell: powershell \}/);
+  assert.match(own.get('e2e').join('\n'), /if: github\.event_name != 'pull_request'\n/);
+  // Linux and macOS do it in the Rust job, after the tests and with the program as it ships.
+  const rust = job('rust');
+  const scenario = rust.split(/^ {6}- /m).find(step => step.includes('scripts/legion-e2e-unix.sh'));
+  assert.match(scenario, /runner\.os != 'Windows' && github\.event_name == 'pull_request' && steps\.plan\.outputs\.e2e == 'true'/);
+  assert.match(scenario, /run: bash scripts\/legion-e2e-unix\.sh target\/debug\/legion --real-power\n/);
+  assert.ok(rust.indexOf('ci-node.sh') < rust.indexOf('legion-e2e-unix.sh'));
+});
+
 test('the e2e scenario runs for every crate the program is built from', () => {
   const paths = /^ {2}pull_request:\n {4}paths:\n((?: {6}.*\n)+)/m.exec(read('.github/workflows/legion-e2e.yml'))[1];
   const crates = [...paths.matchAll(/- crates\/([\w-]+)\/\*\*/g)].map(match => match[1]);

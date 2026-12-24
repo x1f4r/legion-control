@@ -221,15 +221,7 @@ jobs:
         run: bash scripts/check.sh scripts
       - name: Ensure sshd is installed (Linux)
         if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          if [ ! -x /usr/sbin/sshd ] && ! command -v sshd >/dev/null 2>&1; then
-            printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
-            sudo chmod 755 /usr/sbin/policy-rc.d
-            sh scripts/retry-fetch.sh -- sudo apt-get update -q
-            sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
-            sudo rm -f /usr/sbin/policy-rc.d
-          fi
+        run: sh scripts/ci-sshd.sh
       - id: tests
         shell: bash
         run: bash scripts/check.sh rust-tests
@@ -327,12 +319,12 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $tmpLocal -Recurse -Force -ErrorAction SilentlyContinue
           }
-      # What follows is kept by main for every pull request, and by a pull request that found
-      # nothing to start from for itself. The browser, app and e2e jobs use the program too, but
-      # as it ships.
-      - name: Build legion for the other jobs
+      # The program as it ships, which the end-to-end scenario below and the browser, app and e2e
+      # jobs use. What was built is kept by main for every pull request, and by a pull request that
+      # found nothing to start from for itself.
+      - name: Build legion as it ships
         id: program
-        if: ${{ !cancelled() && steps.tests.outputs.built == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && steps.restored.outputs.workspace-found == '')) }}
+        if: ${{ !cancelled() && steps.tests.outputs.built == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && (steps.plan.outputs.e2e == 'true' || steps.restored.outputs.workspace-found == ''))) }}
         shell: bash
         run: bash scripts/ci-node.sh
       # The third-party crates are as good after a failed test as before it.
@@ -356,6 +348,21 @@ jobs:
         with:
           path: target/debug/build/legion-*/
           key: rust-workspace-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+      # Two nodes over real ssh, on the systems where that takes a minute. Windows has jobs of its
+      # own in legion-e2e.yml, which also says what this is and tries all of them once a week. The
+      # runner is thrown away after the job, so here, and only here, the far node really schedules a
+      # restart and a shutdown and calls them off.
+      - name: Try two nodes over real ssh (Linux and macOS)
+        if: ${{ !cancelled() && runner.os != 'Windows' && github.event_name == 'pull_request' && steps.plan.outputs.e2e == 'true' && steps.program.outcome == 'success' }}
+        id: e2e
+        run: bash scripts/legion-e2e-unix.sh target/debug/legion --real-power
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.e2e.outcome == 'failure' }}
+        with:
+          name: legion-e2e-${{ matrix.os }}
+          path: ${{ runner.temp }}/legion-e2e/work/artifacts
+          if-no-files-found: ignore
+          retention-days: 14
 
   # Pull requests start from the newest snapshot only, and the older ones would push the other
   # caches out of the repository's 10 GB.
@@ -395,6 +402,9 @@ jobs:
       - uses: ./.github/actions/rust
       - name: Check and test move-between-places
         if: needs.private-data.outputs.features == 'true'
+        env:
+          # Unlike everywhere else here, the program finds its revision itself, as in a checkout.
+          LEGION_BUILD_REV: ''
         run: node scripts/check-rust-tests.mjs --clippy -p legion-net -p legion-cli --features move-between-places
       # Checking each crate with its tests on its own catches feature unification bugs where a crate
       # only compiles because another workspace member enabled a dependency feature.
@@ -402,9 +412,6 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           CRATES: ${{ needs.private-data.outputs.alone }}
-        env:
-          # Unlike everywhere else here, the program finds its revision itself, as in a checkout.
-          LEGION_BUILD_REV: ''
         run: |
           set -euo pipefail
           for crate in $CRATES; do cargo check -p "$crate" --all-targets --locked; done

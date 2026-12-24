@@ -21,7 +21,7 @@ test('a pull request runs what its files are part of', () => {
   assert.deepEqual(needed(['crates/legion-sync/src/engine.rs']), ['throughput']);
   assert.deepEqual(needed(['crates/legion-sync/tests/simulator.rs']), []);
   assert.deepEqual(needed(['crates/legion-net/tests/stream.rs']), ['features']);
-  assert.deepEqual(needed(['crates/legion-proto/src/lib.rs']), ['features', 'throughput', 'browser']);
+  assert.deepEqual(needed(['crates/legion-proto/src/lib.rs']), ['features', 'throughput', 'e2e', 'browser']);
   assert.deepEqual(needed(['apps/ui/app.js']), ['scripts', 'browser']);
   assert.deepEqual(needed(['crates/legion-tools/tests/fixtures/pictures/one.heic']), ['browser'], 'its pictures come from there');
   assert.deepEqual(needed(['install/legion.sh']), ['scripts', 'e2e']);
@@ -64,6 +64,7 @@ test('main packs and updates the app for every change to it or to its node, and 
   const everything = appPlan(null, graph);
   assert.equal(everything.rust && everything.android, true);
   assert.deepEqual(JSON.parse(everything.macos), ['bundle', 'update']);
+  assert.deepEqual(JSON.parse(appPlan(['.github/workflows/legion-app.yml'], graph).macos), ['bundle+update'], 'one macOS runner for a pull request');
   assert.deepEqual(appPlan(['crates/legion-link/src/link.rs'], graph, { main: true }), everything);
   assert.deepEqual(appPlan(['apps/ui/app.js'], graph, { main: true }), everything);
   assert.deepEqual(appPlan(['crates/legion-doors/src/lib.rs'], graph, { main: true }), everything);

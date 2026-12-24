@@ -3,6 +3,9 @@ name: Legion e2e
 # reaches one over real ssh: the system ssh client, a real sshd, the far side's login shell, the
 # fixed remote command strings, scp for fleet.install and `legion gate` behind a forced key, on each
 # platform GitHub can lend us, Windows included, where no owner's machine is on to try it.
+#
+# For a pull request this is only about Windows: the Rust jobs of checks.yml run the scenario on
+# Linux and macOS, right after the tests, with the program they have built.
 on:
   pull_request:
     paths:
@@ -102,16 +105,14 @@ jobs:
 
   e2e:
     name: Legion e2e (${{ matrix.name }})
-    # Unix runners build locally. Manual dispatch also builds locally
-    # on Windows, with the selected shell and profile.
+    # Every runner builds for itself, with the selected profile.
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
         include: >-
           ${{ fromJSON(
-            github.event_name == 'pull_request'
-              && '[{"name":"Linux","os":"ubuntu-latest"},{"name":"macOS","os":"macos-latest"}]'
-            || (inputs.target_os == 'linux'
+            (inputs.target_os == 'linux'
               && '[{"name":"Linux","os":"ubuntu-latest"}]')
             || (inputs.target_os == 'macos'
               && '[{"name":"macOS","os":"macos-latest"}]')
@@ -139,11 +140,7 @@ jobs:
         with:
           node-version: 24
       - uses: ./.github/actions/rust
-        if: runner.os != 'Windows' || github.event_name != 'pull_request'
-      - name: Build legion
-        if: runner.os != 'Windows' && github.event_name == 'pull_request'
-        shell: bash
-        run: bash scripts/ci-node.sh
+        if: github.event_name != 'pull_request'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ github.event_name != 'pull_request' && env.E2E_PROFILE == 'release' && matrix.shell != 'powershell' }}
         with: &release_deps
@@ -158,97 +155,10 @@ jobs:
         if: github.event_name != 'pull_request'
         run: cargo build --profile ${{ env.E2E_PROFILE == 'debug' && 'dev' || 'release' }} --locked -p legion-cli
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request'
         with:
           name: legion-windows-cli
           path: target/debug
-
-      # Linux and macOS: a second sshd of the system's own, started for this job on a loopback
-      # port with a configuration, host key and authorized_keys made here, so nothing about the
-      # runner's own ssh setup matters and nothing listens beyond 127.0.0.1. The far node is this
-      # same account: a second user would need a home, a shell and, on macOS, directory services
-      # and SSH group membership set up first, while what makes a node a node is its LEGION_HOME,
-      # which sshd's SetEnv gives every session, the gated key's included. Its `~` is the
-      # account's real home, so fleet.install lands in ~/.local/bin as it would anywhere else; the
-      # near node lives under the work directory and is told its LEGION_HOME by the driver.
-      - name: Start a loopback sshd for the far node (Linux and macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          e2e="$RUNNER_TEMP/legion-e2e"
-          keys="$e2e/ssh"
-          far_home="$e2e/far"
-          far_bin="$HOME/.local/bin/legion"
-          mkdir -p "$keys" "$far_home"
-          chmod 700 "$e2e" "$keys"
-          if [ ! -x /usr/sbin/sshd ]; then
-            # The package would start its own sshd on every interface; policy-rc.d keeps it down.
-            printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
-            sudo chmod 755 /usr/sbin/policy-rc.d
-            sh scripts/retry-fetch.sh -- sudo apt-get update -q
-            sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
-            sudo rm -f /usr/sbin/policy-rc.d
-          fi
-          for key in host far gate; do
-            ssh-keygen -q -t ed25519 -N '' -C "legion-e2e-$key" -f "$keys/$key"
-          done
-          # The gated key may only ever start `legion gate`, with the binary where fleet.install
-          # will put it; the driver checks that fleet.install agrees. Pass `--home` explicitly
-          # because `legion gate` ignores `LEGION_HOME` from the SSH session environment.
-          {
-            cat "$keys/far.pub"
-            printf "command=\"'%s' gate --as e2e:gate --home '%s'\",restrict %s\n" "$far_bin" "$far_home" "$(cat "$keys/gate.pub")"
-          } > "$keys/authorized_keys"
-          chmod 600 "$keys/authorized_keys"
-          cat > "$keys/sshd_config" <<EOF
-          ListenAddress 127.0.0.1
-          Port 2222
-          HostKey $keys/host
-          PidFile $keys/sshd.pid
-          AuthorizedKeysFile $keys/authorized_keys
-          AllowUsers $(id -un)
-          PubkeyAuthentication yes
-          PasswordAuthentication no
-          KbdInteractiveAuthentication no
-          PermitRootLogin no
-          UsePAM yes
-          SetEnv LEGION_HOME=$far_home
-          Subsystem sftp internal-sftp
-          LogLevel VERBOSE
-          EOF
-          if sudo /usr/sbin/sshd -G -f /dev/null -o PerSourcePenalties=no >/dev/null 2>&1; then
-            echo 'PerSourcePenalties no' >> "$keys/sshd_config"
-          fi
-          if [ "$RUNNER_OS" = Linux ]; then sudo mkdir -p /run/sshd; fi
-          sudo /usr/sbin/sshd -t -f "$keys/sshd_config"
-          sudo /usr/sbin/sshd -f "$keys/sshd_config" -E "$e2e/sshd.log"
-          printf '[127.0.0.1]:2222 %s\n' "$(cut -d' ' -f1,2 "$keys/host.pub")" > "$keys/known_hosts"
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          cat >> ~/.ssh/config <<EOF
-          Host legion-e2e-far legion-e2e-gate
-            HostName 127.0.0.1
-            Port 2222
-            User $(id -un)
-            IdentitiesOnly yes
-            UserKnownHostsFile $keys/known_hosts
-            StrictHostKeyChecking yes
-          Host legion-e2e-far
-            IdentityFile $keys/far
-          Host legion-e2e-gate
-            IdentityFile $keys/gate
-          EOF
-          chmod 600 ~/.ssh/config
-          ssh -T -o BatchMode=yes legion-e2e-far 'printf "far session: LEGION_HOME=%s\n" "$LEGION_HOME"'
-          {
-            echo "E2E_DIR=$e2e"
-            echo "E2E_FAR_HOME=$far_home"
-            echo "E2E_FAR_BIN=$far_bin"
-            echo "E2E_FAR_AUTH_KEYS=$keys/authorized_keys"
-            echo "E2E_FAR_HOST_KEY=$keys/host.pub"
-            echo "E2E_SSHD_LOG=$e2e/sshd.log"
-          } >> "$GITHUB_ENV"
 
       # Windows: the OpenSSH Server capability and its service, as an owner would enable it, bound
       # to 127.0.0.1. The runner's account is an administrator, so sshd reads its keys from
@@ -421,28 +331,8 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         env:
-          E2E_BIN: target/${{ env.E2E_PROFILE }}/legion
-          E2E_SANDBOX_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.sandbox_only && 'true' || 'false' }}
-        run: |
-          set -euo pipefail
-          args=(
-            scripts/legion-e2e.mjs
-            --bin "$E2E_BIN"
-            --work "$E2E_DIR/work"
-            --far legion-e2e-far
-            --gate legion-e2e-gate
-            --far-home "$E2E_FAR_HOME"
-            --far-bin "$E2E_FAR_BIN"
-            --far-auth-keys "$E2E_FAR_AUTH_KEYS"
-            --far-host-key "$E2E_FAR_HOST_KEY"
-            --far-port 2222
-          )
-          if [ "$E2E_SANDBOX_ONLY" = "true" ]; then
-            args+=(--only a,b,f1,g1,g5)
-          else
-            args+=(--real-power)
-          fi
-          node "${args[@]}"
+          SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.sandbox_only && '--only a,b,f1,g1,g5' || '--real-power' }}
+        run: bash scripts/legion-e2e-unix.sh "target/$E2E_PROFILE/legion" $SCOPE
       # From PowerShell rather than Git's bash, whose PATH would put Git's own ssh ahead of the
       # Windows OpenSSH client people use.
       - name: Run the scenario (Windows)
@@ -490,8 +380,8 @@ jobs:
 
       # What there is to read when it fails: both audit logs, the doctor's answers, every call the
       # driver made, and sshd's log. None of it is key material, and the check below makes sure.
-      - name: Gather what the failure left
-        if: failure()
+      - name: Gather what the failure left (Windows)
+        if: failure() && runner.os == 'Windows'
         shell: bash
         run: |
           set -u
@@ -502,11 +392,7 @@ jobs:
           fi
           out="$E2E_DIR/work/artifacts"
           mkdir -p "$out"
-          if [ "$RUNNER_OS" = Windows ]; then
-            powershell -NoProfile -Command "Get-Content -LiteralPath \$env:E2E_SSHD_LOG -ErrorAction SilentlyContinue" > "$out/sshd.log" || true
-          else
-            sudo cat "$E2E_SSHD_LOG" > "$out/sshd.log" || true
-          fi
+          powershell -NoProfile -Command "Get-Content -LiteralPath \$env:E2E_SSHD_LOG -ErrorAction SilentlyContinue" > "$out/sshd.log" || true
           if grep -rIl -e 'PRIVATE KEY' "$out"; then
             echo 'A private key ended up among the artifacts; not uploading them.'
             rm -rf "$out"
@@ -516,7 +402,7 @@ jobs:
         if: failure()
         with:
           name: legion-e2e-${{ matrix.os }}-${{ matrix.shell || 'default' }}
-          path: ${{ env.E2E_DIR }}/work/artifacts
+          path: ${{ runner.temp }}/legion-e2e/work/artifacts
           if-no-files-found: ignore
           retention-days: 14
 

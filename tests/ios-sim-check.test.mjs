@@ -279,11 +279,11 @@ test('ios-sim-check.sh has valid bash syntax and is wired into legion-app.yml', 
   execFileSync('bash', ['-n', SCRIPT], { encoding: 'utf8' });
   const workflow = fs.readFileSync(WORKFLOW, 'utf8');
   assert.match(workflow, /bash scripts\/ios-sim-check\.sh/);
-  assert.match(workflow, /'scripts\/ios-sim-check\.sh'/);
-  assert.match(workflow, /device: \$\{\{ fromJSON\(needs\.plan\.outputs\.ios\) \}\}/);
-  assert.match(workflow, /SIM_KIND: \$\{\{ matrix\.device \}\}/);
-  assert.match(workflow, /--kind "\$SIM_KIND"/);
-  assert.match(workflow, /name: legion-ios-screenshots-\$\{\{ matrix\.device \}\}/);
+  assert.match(workflow, /'scripts\/ios-sim-\*'/);
+  // Every device of the plan is chosen beside the build and then checked, whatever the script reads.
+  assert.match(workflow, /DEVICES: \$\{\{ join\(fromJSON\(needs\.plan\.outputs\.ios\), ' '\) \}\}/);
+  assert.match(workflow, /ios-sim-select\.mjs "\$RUNNER_TEMP\/sim-devices\.json" \$DEVICES \| tee "\$RUNNER_TEMP\/simulators"/);
+  assert.match(workflow, /while read -r kind udid name; do\n[^]*?--shots-dir ci-shots\/ios < \/dev\/null\n[^]*?done < "\$RUNNER_TEMP\/simulators"/);
   assert.match(fs.readFileSync(SCRIPT, 'utf8'), /ios-sim-resume\.sh/);
 });
 
