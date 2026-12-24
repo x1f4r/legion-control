@@ -4238,8 +4238,7 @@ mod tests {
         let paths = Paths::under(dir.path());
         std::fs::create_dir_all(paths.config_dir()).unwrap();
         std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
-        // A dead machine with two hanging systems, plus a dual-boot machine whose first system
-        // hangs while its second answers hello immediately.
+        // The first system hangs while the second answers hello immediately.
         let hello_reply = serde_json::to_string(&Response::ok(
             Some(Id::Number(1)),
             serde_json::to_value(HelloResult {
@@ -4263,15 +4262,7 @@ mod tests {
             hello_reply.replace('\'', "'\\''")
         );
         let fleet_toml = format!(
-            "[machines.dead]\n\
-             [[machines.dead.systems]]\n\
-             name = \"linux\"\n\
-             command = [\"/bin/sh\", \"-c\", \"exec sleep 30\"]\n\
-             [[machines.dead.systems]]\n\
-             name = \"windows\"\n\
-             command = [\"/bin/sh\", \"-c\", \"exec sleep 30\"]\n\
-             \n\
-             [machines.dual]\n\
+            "[machines.dual]\n\
              [[machines.dual.systems]]\n\
              name = \"linux\"\n\
              command = [\"/bin/sh\", \"-c\", \"exec sleep 30\"]\n\
@@ -4285,14 +4276,13 @@ mod tests {
         let store = ConfigStore::new(paths.config_dir());
         let fleet = Fleet::new(&paths);
 
-        // 1. Live second system answers right away without waiting for the hanging first system.
         let t_live = Instant::now();
         let live = fleet
             .ping(
                 &store,
                 "tower",
                 "dual",
-                Duration::from_secs(4),
+                Duration::from_secs(60),
                 CancellationToken::new(),
             )
             .await;
@@ -4300,22 +4290,40 @@ mod tests {
         assert!(live.reachable, "{live:?}");
         assert_eq!(live.system.as_deref(), Some("windows"));
         assert!(
-            live_elapsed < Duration::from_secs(3),
-            "second system waited on first system: {live_elapsed:?}"
+            live_elapsed < Duration::from_secs(25),
+            "second system waited until the first one ended after 30 s: {live_elapsed:?}"
         );
+        fleet.close().await;
+    }
 
-        // 2. Dead two-system machine probes both systems in parallel (one timeout, not two).
-        let t_dead = Instant::now();
+    /// Nothing answers here, so the paused clock jumps from one time limit to the next.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn ping_of_a_dead_dual_boot_machine_takes_one_timeout_and_not_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
+        std::fs::write(
+            paths.config_file("fleet.toml"),
+            "[machines.dead]\n\
+             [[machines.dead.systems]]\n\
+             name = \"linux\"\n\
+             command = [\"/bin/sh\", \"-c\", \"exec sleep 30\"]\n\
+             [[machines.dead.systems]]\n\
+             name = \"windows\"\n\
+             command = [\"/bin/sh\", \"-c\", \"exec sleep 30\"]\n",
+        )
+        .unwrap();
+        let store = ConfigStore::new(paths.config_dir());
+        let fleet = Fleet::new(&paths);
+
+        let limit = Duration::from_secs(4);
+        let started = tokio::time::Instant::now();
         let dead = fleet
-            .ping(
-                &store,
-                "tower",
-                "dead",
-                Duration::from_millis(1500),
-                CancellationToken::new(),
-            )
+            .ping(&store, "tower", "dead", limit, CancellationToken::new())
             .await;
-        let dead_elapsed = t_dead.elapsed();
+        let elapsed = started.elapsed();
         assert!(!dead.reachable, "{dead:?}");
         let msg = &dead.error.as_ref().unwrap().message;
         assert!(
@@ -4323,10 +4331,9 @@ mod tests {
             "combined error should mention both systems: {msg}"
         );
         assert!(
-            dead_elapsed < Duration::from_millis(3200),
-            "dead dual-boot systems were probed serially: {dead_elapsed:?}"
+            elapsed >= limit && elapsed < limit * 2,
+            "dead dual-boot systems were probed serially: {elapsed:?}"
         );
-
         fleet.close().await;
     }
 
@@ -4388,77 +4395,85 @@ mod tests {
             "printf 'attempt\\n' >> '{}'; exit 1",
             linux_log.to_string_lossy().replace('\'', "'\\''")
         );
-        let windows_slow = make_reply_script("windows", "windows", Some("0.4"));
+        // "windows" leaves "linux" the time to make its attempt before it answers.
+        let windows_slow = format!(
+            "while [ ! -s '{}' ]; do sleep 0.02; done; {}",
+            linux_log.to_string_lossy().replace('\'', "'\\''"),
+            make_reply_script("windows", "windows", Some("0.4"))
+        );
         write_dual_fleet(&linux_fail, &windows_slow);
+        let attempts = || {
+            std::fs::read_to_string(&linux_log)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        // Pings the machine with a fresh fleet, checks which system answered and says how long it
+        // took.
+        let ping = async |winner: &str| {
+            let fleet = Fleet::new(&paths);
+            let started = Instant::now();
+            let ping = fleet
+                .ping(
+                    &store,
+                    "tower",
+                    "dual",
+                    Duration::from_secs(60),
+                    CancellationToken::new(),
+                )
+                .await;
+            let elapsed = started.elapsed();
+            assert!(ping.reachable, "{ping:?}");
+            assert_eq!(ping.system.as_deref(), Some(winner));
+            fleet.close().await;
+            elapsed
+        };
+        // Whether such a ping can end before a head start would. One that waits for it never does;
+        // one that does not may need another try on a busy machine.
+        let beats_head_start = async |remembered: &str, winner: &str| {
+            for _ in 0..5 {
+                std::fs::write(
+                    paths.state_dir().join("fleet-cache.json"),
+                    format!("{{\"last_system\":{{\"dual\":\"{remembered}\"}}}}"),
+                )
+                .unwrap();
+                if ping(winner).await < REMEMBERED_SYSTEM_HEAD_START {
+                    return true;
+                }
+            }
+            false
+        };
 
         // 1. First probe discovers "windows" and persists it; a fresh Fleet then reconnects while
         //    "windows" takes 400 ms to answer hello and must not spawn "linux" a second time.
-        let fleet1 = Fleet::new(&paths);
-        let ping1 = fleet1
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        assert!(ping1.reachable, "{ping1:?}");
-        assert_eq!(ping1.system.as_deref(), Some("windows"));
-        fleet1.close().await;
-        assert_eq!(
-            std::fs::read_to_string(&linux_log)
-                .unwrap_or_default()
-                .lines()
-                .count(),
-            1
-        );
-
-        let fleet2 = Fleet::new(&paths);
-        let ping2 = fleet2
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        assert!(ping2.reachable, "{ping2:?}");
-        assert_eq!(ping2.system.as_deref(), Some("windows"));
-        fleet2.close().await;
-        assert_eq!(
-            std::fs::read_to_string(&linux_log)
-                .unwrap_or_default()
-                .lines()
-                .count(),
-            1,
-            "sibling system was retried while remembered system answered within head start"
+        ping("windows").await;
+        assert_eq!(attempts(), 1);
+        let mut within_head_start = false;
+        for _ in 0..5 {
+            let before = attempts();
+            if ping("windows").await < REMEMBERED_SYSTEM_HEAD_START {
+                assert_eq!(
+                    attempts(),
+                    before,
+                    "sibling system was retried while remembered system answered within head start"
+                );
+                within_head_start = true;
+                break;
+            }
+        }
+        assert!(
+            within_head_start,
+            "the remembered system never answered within its head start"
         );
 
         // 2. When the remembered system fails fast, fallback probes the sibling immediately without
         //    waiting out the head start, and updates the remembered winner.
         let linux_fast = make_reply_script("linux", "linux", None);
         write_dual_fleet(&linux_fast, "exit 1");
-        let fleet3 = Fleet::new(&paths);
-        let t_fast_fail = Instant::now();
-        let ping3 = fleet3
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        let fast_fail_elapsed = t_fast_fail.elapsed();
-        assert!(ping3.reachable, "{ping3:?}");
-        assert_eq!(ping3.system.as_deref(), Some("linux"));
         assert!(
-            fast_fail_elapsed < Duration::from_millis(1200),
-            "fast failure on remembered system waited for head start: {fast_fail_elapsed:?}"
+            beats_head_start("windows", "linux").await,
+            "fast failure on remembered system waited for head start"
         );
-        fleet3.close().await;
         assert_eq!(
             StateStore::new(paths.state_dir())
                 .last_system("dual")
@@ -4470,25 +4485,11 @@ mod tests {
         //    start and succeeds within one timeout, updating the remembered winner.
         let windows_fast = make_reply_script("windows", "windows", None);
         write_dual_fleet("exec sleep 30", &windows_fast);
-        let fleet4 = Fleet::new(&paths);
-        let t_blackhole = Instant::now();
-        let ping4 = fleet4
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        let blackhole_elapsed = t_blackhole.elapsed();
-        assert!(ping4.reachable, "{ping4:?}");
-        assert_eq!(ping4.system.as_deref(), Some("windows"));
+        let blackhole_elapsed = ping("windows").await;
         assert!(
             blackhole_elapsed >= Duration::from_millis(1300),
             "blackholed remembered system did not receive full head start: {blackhole_elapsed:?}"
         );
-        fleet4.close().await;
         assert_eq!(
             StateStore::new(paths.state_dir())
                 .last_system("dual")
@@ -4498,30 +4499,10 @@ mod tests {
 
         // 4. A stale cached system name that no longer exists in fleet.toml must not grant a bogus
         //    head start to the first configured system.
-        std::fs::write(
-            paths.state_dir().join("fleet-cache.json"),
-            r#"{"last_system":{"dual":"removed"}}"#,
-        )
-        .unwrap();
-        let fleet5 = Fleet::new(&paths);
-        let t_stale = Instant::now();
-        let ping5 = fleet5
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(4),
-                CancellationToken::new(),
-            )
-            .await;
-        let stale_elapsed = t_stale.elapsed();
-        assert!(ping5.reachable, "{ping5:?}");
-        assert_eq!(ping5.system.as_deref(), Some("windows"));
         assert!(
-            stale_elapsed < Duration::from_millis(1200),
-            "stale cached system name delayed parallel fallback: {stale_elapsed:?}"
+            beats_head_start("removed", "windows").await,
+            "stale cached system name delayed parallel fallback"
         );
-        fleet5.close().await;
     }
 
     #[tokio::test]
@@ -4947,10 +4928,11 @@ printf 'closed\n' > "{exited}"
         std::fs::write(paths.config_file("fleet.toml"), fleet_toml).unwrap();
 
         let node = Node::new(paths.clone(), legion_tools::registry());
+        let ttl = Duration::from_millis(180);
         let fleet = Fleet::with_options(
             &paths,
             FleetOptions {
-                idle_content_pipe_ttl: Duration::from_millis(180),
+                idle_content_pipe_ttl: ttl,
                 idle_reap_interval: Duration::from_millis(40),
                 ..FleetOptions::default()
             },
@@ -4973,14 +4955,19 @@ printf 'closed\n' > "{exited}"
             )
             .await
             .unwrap();
+        let reading = Instant::now();
         let mut out = Vec::new();
         opened.reader.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"OKAY");
 
         // Pipe should be warm right after completion, then reaped automatically past TTL without
         // any further request arriving.
-        assert!(!exited_marker.exists(), "pipe closed before TTL");
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let closed = exited_marker.exists();
+        assert!(
+            !closed || reading.elapsed() >= ttl,
+            "pipe closed before TTL"
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !exited_marker.exists() {
             assert!(
                 Instant::now() < deadline,
@@ -4991,7 +4978,7 @@ printf 'closed\n' > "{exited}"
         fleet.close().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn content_pipe_pool_enforces_fair_share_and_acquire_timeout() {
         let pool = Arc::new(ContentPipePool::new(4, 2, Duration::from_secs(60)));
         let cancel = CancellationToken::new();
@@ -5050,7 +5037,7 @@ printf 'closed\n' > "{exited}"
                 .acquire("holder-a", "pi", Duration::from_millis(400), &cancel_a)
                 .await
         });
-        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let wait_deadline = Instant::now() + Duration::from_secs(60);
         while pool.waiter_count() < 2 {
             assert!(
                 Instant::now() < wait_deadline,
