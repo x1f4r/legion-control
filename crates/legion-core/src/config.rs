@@ -278,9 +278,7 @@ pub fn parse<D: Document>(path: &Path, bytes: &[u8]) -> Result<D, ErrorBody> {
             .with_details(json!({"file": path})),
         }
     })?;
-    let says_nothing = !D::EMPTY_IS_DEFAULT
-        && toml::from_str::<toml::Table>(text).is_ok_and(|table| table.is_empty());
-    if says_nothing {
+    if !D::EMPTY_IS_DEFAULT && says_nothing(text) {
         let file = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
@@ -306,6 +304,16 @@ pub fn parse<D: Document>(path: &Path, bytes: &[u8]) -> Result<D, ErrorBody> {
         .with_details(json!({"file": path}))
     })?;
     Ok(document)
+}
+
+/// Whether `text`, which parsed as TOML, holds only blank lines and comments. Every key and every
+/// table starts a line of its own, so the lines tell without parsing the document a second time.
+fn says_nothing(text: &str) -> bool {
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .lines()
+        .map(str::trim_start)
+        .all(|line| line.is_empty() || line.starts_with('#'))
 }
 
 /// Parses arbitrary TOML bytes into `T`, returning `(message, Some(1-based line))` on UTF-8 or
@@ -757,6 +765,27 @@ mod tests {
         assert_eq!(store.get::<Sample>().unwrap().colour, "tan");
         std::fs::remove_file(&file).unwrap();
         assert_eq!(store.get::<Sample>().unwrap().colour, "");
+    }
+
+    #[test]
+    fn a_document_says_nothing_exactly_when_it_parses_to_no_keys() {
+        for text in [
+            "",
+            "\n\n",
+            " \t",
+            "# a comment",
+            "\u{feff}# a comment\r\n\r\n",
+            "\t # one\n#two = 2\n",
+            "a = 1",
+            "\u{feff}a = 1",
+            "\n  a = 1 # one",
+            "[a]",
+            "# above\n[[a]]\n",
+            "a = \"\"\"\n# not a comment\n\"\"\"",
+        ] {
+            let table: toml::Table = toml::from_str(text).unwrap();
+            assert_eq!(says_nothing(text), table.is_empty(), "{text:?}");
+        }
     }
 
     #[test]
