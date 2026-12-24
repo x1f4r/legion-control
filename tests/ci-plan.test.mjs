@@ -107,7 +107,7 @@ test('GitHub starts a workflow for every script that only its jobs use', () => {
   const used = (file, text) => helpers.filter(each => [...workflowJobs(text).keys()].some(job => uses(file, job)(each)));
   const tried = used(CHECKS, read(CHECKS));
   assert.ok(tried.includes('scripts/ci-plan.mjs'));
-  for (const name of ['legion-app', 'legion-e2e', 'legion-packages', 'legion-pairing']) {
+  for (const name of ['legion-app', 'legion-e2e', 'legion-packages']) {
     const file = `.github/workflows/${name}.yml`;
     const text = read(file);
     const lists = [...text.matchAll(/^ {4}paths:\n((?: {6}.*\n)+)/gm)].map(([, list]) => [...list.matchAll(/^ {6}- '?([^'\n]+)'?$/gm)].map(match => match[1]));
@@ -183,15 +183,20 @@ test('the app is tried where a change can break it, and packed and updated where
 test('main packs and updates the app for every change to it or to its node, and a run started by hand does everything', () => {
   const everything = appPlan(null, graph);
   assert.equal(everything.rust && everything.android, true);
-  assert.deepEqual(JSON.parse(everything.macos), ['bundle', 'update']);
-  assert.deepEqual(JSON.parse(appPlan(['rust-toolchain.toml'], graph).macos), ['bundle+update'], 'one runner for each system in a pull request');
+  assert.deepEqual(JSON.parse(everything.macos), ['bundle+update'], 'one runner for each system');
+  assert.deepEqual(appPlan(['rust-toolchain.toml'], graph).macos, everything.macos);
   assert.deepEqual(appPlan(['crates/legion-link/src/link.rs'], graph, { main: true }), everything);
   assert.deepEqual(appPlan(['apps/ui/app.js'], graph, { main: true }), everything);
   assert.deepEqual(appPlan(['crates/legion-doors/src/lib.rs'], graph, { main: true }), everything);
   assert.equal(appPlan(['crates/legion-sync/src/engine.rs'], graph, { main: true }).macos, '[]', 'not part of the program yet');
+  // The bundle as it ships and the throwaway ones of the update have nothing to share.
+  const shipped = appPlan(null, graph, { shipped: true });
   // A preview is for people to install, so the job that packs it must have done all of it.
-  const preview = appPlan(null, graph, { preview: true });
-  for (const system of ['linux', 'macos', 'windows']) assert.deepEqual(JSON.parse(preview[system]), ['bundle+update']);
+  const preview = appPlan(null, graph, { shipped: true, preview: true });
+  for (const system of ['linux', 'macos', 'windows']) {
+    assert.deepEqual(JSON.parse(shipped[system]), ['bundle', 'update']);
+    assert.deepEqual(JSON.parse(preview[system]), ['bundle+update']);
+  }
   assert.deepEqual(JSON.parse(preview.ios), ['iphone', 'ipad']);
 });
 

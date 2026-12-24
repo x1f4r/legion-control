@@ -163,7 +163,7 @@ DOCKER_ENVS=(
   -e "TAURI_CFG=${TAURI_CFG}"
   -e "BUNDLES=${BUNDLES}"
 )
-# Only scripts/ci-pr-profile.sh sets these overrides, for builds that nobody installs.
+# Only scripts/ci-throwaway.sh sets these overrides, for builds that nobody installs.
 if [[ -n ${LEGION_DISPOSABLE_BUILD:-} ]]; then
   DOCKER_ENVS+=(-e LEGION_DISPOSABLE_BUILD -e CARGO_INCREMENTAL -e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e CARGO_PROFILE_RELEASE_OPT_LEVEL)
 fi

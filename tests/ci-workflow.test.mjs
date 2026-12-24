@@ -211,7 +211,7 @@ test('every job a plan can leave out says so when it passed, by the name the pla
   const planned = {
     checks: plan(null, graph, before),
     'legion-app': appPlan(['rust-toolchain.toml'], graph, before),
-    ...Object.fromEntries(['legion-e2e', 'legion-packages', 'legion-pairing'].map(name => {
+    ...Object.fromEntries(['legion-e2e', 'legion-packages'].map(name => {
       const workflow = read(`.github/workflows/${name}.yml`);
       const own = new RegExp(`ci-plan\\.mjs ${name} (.*) \\|`).exec(workflow)[1].split(' ').map(each => each.split('='));
       return [name, listedPlan(name, workflow, Object.fromEntries(own), before)];
@@ -245,7 +245,7 @@ test('a cache of compiled crates is named after what sets how they are built', (
       const settings = [];
       if (/uses: \.\/\.github\/actions\/rust$|^ {6}- \*rust_workspace$/m.test(text)) settings.push('.github/actions/rust/action.yml');
       for (const key of lines.filter(line => /^\s+key: .*hashFiles\(.*Cargo\.lock'/.test(line) && !/registry/.test(line))) {
-        const own = text.includes('scripts/ci-pr-profile.sh') && !/key: app-debug-/.test(key) ? [...settings, 'scripts/ci-pr-profile.sh'] : settings;
+        const own = text.includes('scripts/ci-throwaway.sh') && !/key: app-debug-/.test(key) ? [...settings, 'scripts/ci-throwaway.sh'] : settings;
         for (const each of own) assert.ok(key.includes(`'${each}'`), `${file}: ${id} does not name ${each} in ${key.trim()}`);
         seen += own.length;
       }
@@ -293,7 +293,7 @@ test('the jobs a pull request may leave out are the ones the plan names, and the
   assert.match(job('rust-variants'), /for crate in \$CRATES; do cargo check -p "\$crate" --all-targets --locked; done/);
   assert.match(job('rust-throughput'), /github\.event_name == 'pull_request' && '\["ubuntu-latest"\]' \|\| '\["ubuntu-latest", "windows-latest"\]'/);
   assert.match(job('rust-throughput'), /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk/);
-  assert.doesNotMatch(job('rust') + job('rust-throughput'), /ci-pr-profile|CARGO_PROFILE_RELEASE/);
+  assert.doesNotMatch(job('rust') + job('rust-throughput'), /ci-throwaway|CARGO_PROFILE_RELEASE/);
 });
 
 test('the sealed-session interop test runs on Linux against a pinned pre-sealed legion, never skipped', () => {
@@ -735,31 +735,50 @@ test('the node, UI and native app packages advertise the same release version', 
 });
 
 test('only builds that nobody installs use the fast profile', (t) => {
+  // main packs the Linux package as it ships and builds what it is tried with after that.
+  const steps = new Map([["github.event_name == 'pull_request'", 0], ["github.event_name == 'push'", 0], ["env.SHIPPED != 'true'", 0], ["env.SHIPPED != 'true' || matrix.phase == 'update'", 0]]);
   for (const file of workflows) {
-    for (const [id, lines] of jobs(read(file))) {
+    const text = read(file);
+    for (const [id, lines] of jobs(text)) {
       for (const step of lines.join('\n').split(/^      - /m)) {
-        if (!step.includes('bash scripts/ci-pr-profile.sh')) continue;
-        const update = file.endsWith('/legion-app.yml') && id !== 'ios-ipa' ? " || matrix.phase == 'update'" : '';
-        assert.ok(step.includes(`\n        if: github.event_name == 'pull_request'${update}\n`), `${file}: ${id}`);
-        // Outside a pull request the script itself refuses, unless it is told what the build is for.
-        if (update) assert.ok(step.includes("ci-pr-profile.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}"), id);
+        if (!step.includes('bash scripts/ci-throwaway.sh')) continue;
+        const when = /\n {8}if: (.*)\n/.exec(step)?.[1];
+        assert.ok(steps.has(when), `${file}: ${id}`);
+        steps.set(when, steps.get(when) + 1);
+        // For a run that packs for people the script itself refuses, unless it is told what the build is for.
+        if (when.endsWith("'update'")) assert.ok(step.includes("ci-throwaway.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}"), id);
+        assert.match(text, /\n {2}SHIPPED: \$\{\{ github\.event_name == 'schedule' \|\| github\.event_name == 'workflow_dispatch' \}\}\n/, file);
+        assert.match(text, /\n {2}schedule:\n {4}- cron: /, `${file} builds what ships once a week`);
       }
     }
   }
+  assert.deepEqual([...steps.values()], [1, 1, 2, 3]);
+  const packages = jobs(read('.github/workflows/legion-packages.yml')).get('build-amd64').join('\n');
+  const order = ['-p legion-cli', 'actions/upload-artifact@', "if: github.event_name == 'push'", '--example link', 'archlinux:latest pkgbuild'].map(each => packages.indexOf(each));
+  assert.ok(order[0] > 0);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
   // Dependencies built that way are kept apart from those of a bundle that ships.
-  assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-${{ github.event_name != 'pull_request' && contains(matrix.phase, 'bundle') && 'shipped' || 'fast' }}-"));
-  assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-ipa-${{ github.event_name == 'pull_request' && 'fast' || 'shipped' }}-"));
-  const run = (event, ...args) => {
+  assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-${{ env.SHIPPED == 'true' && contains(matrix.phase, 'bundle') && 'shipped' || 'fast' }}-"));
+  assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-ipa-${{ env.SHIPPED == 'true' && 'shipped' || 'fast' }}-"));
+  const run = (event, ref, ...args) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-ci-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const env = path.join(dir, 'env');
-    const { status } = spawnSync('bash', ['scripts/ci-pr-profile.sh', ...args], { cwd: repository, env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_ENV: env } });
+    const { status } = spawnSync('bash', ['scripts/ci-throwaway.sh', ...args], { cwd: repository, env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_REF_TYPE: ref, GITHUB_ENV: env } });
     return [status, fs.existsSync(env)];
   };
-  assert.deepEqual(run('pull_request'), [0, true]);
-  assert.deepEqual(run('push', '--update-test'), [0, true]);
-  assert.deepEqual(run('push'), [1, false]);
-  assert.deepEqual(run('workflow_dispatch', ''), [1, false]);
+  assert.deepEqual(run('pull_request', 'branch'), [0, true]);
+  assert.deepEqual(run('push', 'branch', ''), [0, true]);
+  assert.deepEqual(run('workflow_dispatch', 'branch', '--update-test'), [0, true]);
+  assert.deepEqual(run('push', 'tag'), [1, false]);
+  assert.deepEqual(run('schedule', 'branch'), [1, false]);
+  assert.deepEqual(run('workflow_dispatch', 'branch', ''), [1, false]);
+});
+
+test('a package that is not built as it ships says so in its name', () => {
+  const names = workflows.flatMap(file => [...read(file).matchAll(/^ {10}name: (legion-(?:linux-bundles|ios-unsigned-ipa|macos-dmg|windows-nsis|pkg-amd64).*)$/gm)].map(([, name]) => name));
+  assert.equal(names.length, 5);
+  for (const name of names) assert.match(name, /^[\w-]+\$\{\{ env\.LEGION_DISPOSABLE_BUILD && '-throwaway' \|\| '' \}\}$/);
 });
 
 test('what the app jobs compiled is kept before anything can fail on it', () => {

@@ -2,7 +2,7 @@ name: Rerun lost jobs
 # A job GitHub had no machine for counts as failed. This runs it again, twice at most.
 on:
   workflow_run:
-    workflows: [Checks, Legion App, Legion e2e, Legion packages, Legion pairing]
+    workflows: [Checks, Legion App, Legion e2e, Legion packages]
     types: [completed]
 permissions:
   actions: write

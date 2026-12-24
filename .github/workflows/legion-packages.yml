@@ -1,7 +1,9 @@
 name: Legion packages
 # Build the static Linux binary, package it as a .deb, and verify installation, real tools, real
 # loopback OpenSSH interop, systemd unit verification, self-update refusal, upgrade, and removal on
-# every supported Linux distribution.
+# every supported Linux distribution. The same binary then pairs a device with real OpenSSH 8.9
+# (ubuntu:22.04) and 9.2 (debian:12): 12-digit expiry-time, ssh-keyscan host keys, StrictModes yes,
+# enrolment, gate enforcement, streamed exec.run and revocation, also through legion-link's own client.
 on:
   push:
     branches: [main]
@@ -11,30 +13,46 @@ on:
       - rust-toolchain.toml
       - LICENSE
       - crates/**
-      - scripts/ci-pr-profile.sh
+      - scripts/ci-throwaway.sh
       - apps/ui/**
       - packaging/**
       - scripts/check-binary-paths.mjs
       - scripts/legion-distro-test.sh
+      - scripts/pairing-openssh-test.sh
       - .github/workflows/legion-packages.yml
-  # A pull request runs this when it changes what is packaged or how. The program's own code is
-  # tested elsewhere before the merge, and main packages every change to it.
+  # A pull request runs this when it changes what is packaged or how, or pairing itself. The
+  # program's own code is tested elsewhere before the merge, the pairing tests of legion-cli and
+  # legion-link among it, and main packages every change to it.
   pull_request:
     paths:
       - rust-toolchain.toml
       - LICENSE
       - crates/*/build.rs
-      - scripts/ci-pr-profile.sh
+      - crates/legion-cli/src/pair.rs
+      - crates/legion-link/examples/**
+      - crates/legion-link/src/invite.rs
+      - crates/legion-link/src/key.rs
+      - crates/legion-link/src/link.rs
+      - crates/legion-link/src/ssh.rs
+      - crates/legion-net/src/gate.rs
+      - crates/legion-tools/src/device/**
+      - scripts/ci-throwaway.sh
       - packaging/**
       - scripts/check-binary-paths.mjs
       - scripts/legion-distro-test.sh
+      - scripts/pairing-openssh-test.sh
       - .github/workflows/legion-packages.yml
+  # The arm64 package and the build from source on Arch as they ship as well.
+  schedule:
+    - cron: '13 1 * * 0'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: legion-packages-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  SHIPPED: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 # Every action is pinned to the commit of the release named beside it, matching checks.yml.
 jobs:
   # Leaves out what passed on an earlier push of the pull request with the same files.
@@ -74,7 +92,7 @@ jobs:
       - name: Use parallel release code generation on pull requests
         if: github.event_name == 'pull_request'
         shell: bash
-        run: bash scripts/ci-pr-profile.sh
+        run: bash scripts/ci-throwaway.sh
       - name: Install Rust and musl target
         shell: bash
         run: |
@@ -92,7 +110,7 @@ jobs:
             !target/release/build/legion-*
             target/*-unknown-linux-musl/release/build/*
             !target/*-unknown-linux-musl/release/build/legion-*
-          key: cargo-pkg-amd64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/ci-pr-profile.sh') }}
+          key: cargo-pkg-amd64-${{ github.event_name == 'pull_request' && 'fast' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/ci-throwaway.sh') }}
       - name: Install musl-tools
         shell: bash
         run: |
@@ -109,6 +127,7 @@ jobs:
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           workspace="$(pwd -P)"
           export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${HOME}=/build/home --remap-path-prefix=${cargo_home}=/cargo --remap-path-prefix=${workspace}=/build"
+          echo "RUSTFLAGS=$RUSTFLAGS" >> "$GITHUB_ENV"
           cargo build --release --locked --target x86_64-unknown-linux-musl -p legion-cli
           node scripts/check-binary-paths.mjs target/x86_64-unknown-linux-musl/release/legion
           file target/x86_64-unknown-linux-musl/release/legion
@@ -133,12 +152,23 @@ jobs:
           ls -lh target/packages/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: legion-pkg-amd64
+          name: legion-pkg-amd64${{ env.LEGION_DISPOSABLE_BUILD && '-throwaway' || '' }}
           path: |
             target/packages/legion_*_amd64.deb
             target/x86_64-unknown-linux-musl/release/legion
           if-no-files-found: error
-      - name: Verify amd64 .deb and Arch PKGBUILDs
+      # main packs this one as it ships. The client that pairs with it and the build from source on
+      # Arch are thrown away.
+      - name: Use parallel release code generation for what nobody installs
+        if: github.event_name == 'push'
+        shell: bash
+        run: bash scripts/ci-throwaway.sh
+      - name: Build the client of the pairing test
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p legion-link --features ssh --example link
+      - name: Verify amd64 .deb, Arch PKGBUILDs and OpenSSH pairing
         shell: bash
         env:
           LEGION_STATIC_BIN: target/x86_64-unknown-linux-musl/release/legion
@@ -146,13 +176,17 @@ jobs:
           set -euo pipefail
           deb=(target/packages/legion_*_amd64.deb)
           [[ ${#deb[@]} == 1 && -s "${deb[0]}" ]]
+          bin="$PWD/target/x86_64-unknown-linux-musl/release"
           # Start the Arch source build first. Normalize exit 255 so xargs runs every check.
           {
-            echo archlinux:latest pkgbuild
-            for image in debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04; do
-              echo "$image" "${deb[0]}"
+            echo legion-distro-test.sh archlinux:latest pkgbuild
+            for image in ubuntu:22.04 debian:12; do
+              echo pairing-openssh-test.sh "$image" --bin "$bin/legion" --link-bin "$bin/examples/link"
             done
-          } | xargs -n 2 -P 4 bash -c 'bash scripts/legion-distro-test.sh "$@" || exit 1' _
+            for image in debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04; do
+              echo legion-distro-test.sh "$image" "${deb[0]}"
+            done
+          } | xargs -L 1 -P 4 bash -c 'script="$1"; shift; bash "scripts/$script" "$@" || exit 1' _
       - uses: ./.github/actions/passed
         with:
           key: ${{ fromJSON(needs.plan.outputs.keys).amd64 }}
@@ -167,10 +201,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Use parallel release code generation on pull requests
-        if: github.event_name == 'pull_request'
+      - name: Use parallel release code generation for what nobody installs
+        if: env.SHIPPED != 'true'
         shell: bash
-        run: bash scripts/ci-pr-profile.sh
+        run: bash scripts/ci-throwaway.sh
       - name: Install Rust and musl target
         shell: bash
         run: |
@@ -188,7 +222,7 @@ jobs:
             !target/release/build/legion-*
             target/*-unknown-linux-musl/release/build/*
             !target/*-unknown-linux-musl/release/build/legion-*
-          key: cargo-pkg-arm64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/ci-pr-profile.sh') }}
+          key: cargo-pkg-arm64-${{ env.SHIPPED == 'true' && 'release' || 'fast' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/ci-throwaway.sh') }}
       - name: Install musl-tools
         shell: bash
         run: |
