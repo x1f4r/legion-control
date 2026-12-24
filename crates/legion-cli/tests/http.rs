@@ -107,6 +107,10 @@ fn main() -> ExitCode {
             only_a_dropped_stream_cancels_its_call,
         ),
         (
+            "a_quiet_event_stream_says_something_every_few_seconds",
+            a_quiet_event_stream_says_something_every_few_seconds,
+        ),
+        (
             "an_mcp_session_belongs_to_its_token",
             an_mcp_session_belongs_to_its_token,
         ),
@@ -617,42 +621,52 @@ fn every_other_path_needs_a_good_token() {
     fixture.home.write_config("tokens.toml", &tokens);
     let server = Server::start(&fixture.home);
     let wrong = format!("{}x", fixture.phone);
-    let mut messages = Vec::new();
-    for (method, path) in [
-        ("GET", "/v1/tools"),
-        ("POST", "/v1/call"),
-        ("POST", "/mcp"),
-        ("GET", "/nothing/here"),
-    ] {
-        for (token, header) in [
-            (None, None),
-            (Some(wrong.as_str()), None),
-            (Some(expired), None),
-            (None, Some(format!("Basic {}", fixture.phone))),
-            (None, Some(fixture.phone.clone())),
-        ] {
-            let mut headers = auth(token);
-            if let Some(header) = header {
-                headers.push(("Authorization", header));
-            }
-            let started = Instant::now();
-            let reply = http(server.port, method, path, &headers, b"{}");
-            assert_eq!(reply.status, 401, "{method} {path} {headers:?}");
-            assert!(started.elapsed() >= Duration::from_millis(150));
-            assert!(
-                reply
-                    .header("www-authenticate")
-                    .is_some_and(|challenge| challenge.starts_with("Bearer")),
-                "{:?}",
-                reply.headers
-            );
-            let body = reply.json();
-            assert_eq!(body["code"], json!("denied"));
-            if token.is_some() {
+    let headers = [
+        auth(None),
+        auth(Some(&wrong)),
+        auth(Some(expired)),
+        vec![("Authorization", format!("Basic {}", fixture.phone))],
+        vec![("Authorization", fixture.phone.clone())],
+    ];
+    // A refusal is held back for a while, so the five kinds of bad tokens are tried side by side.
+    let mut messages: Vec<Value> = std::thread::scope(|scope| {
+        let refused = |headers: &[(&'static str, String)]| -> Vec<Value> {
+            let mut messages = Vec::new();
+            for (method, path) in [
+                ("GET", "/v1/tools"),
+                ("POST", "/v1/call"),
+                ("POST", "/mcp"),
+                ("GET", "/nothing/here"),
+            ] {
+                let started = Instant::now();
+                let reply = http(server.port, method, path, headers, b"{}");
+                assert_eq!(reply.status, 401, "{method} {path} {headers:?}");
+                assert!(started.elapsed() >= Duration::from_millis(150));
+                assert!(
+                    reply
+                        .header("www-authenticate")
+                        .is_some_and(|challenge| challenge.starts_with("Bearer")),
+                    "{:?}",
+                    reply.headers
+                );
+                let body = reply.json();
+                assert_eq!(body["code"], json!("denied"));
                 messages.push(body["message"].clone());
             }
-        }
-    }
+            messages
+        };
+        let runs: Vec<_> = headers
+            .iter()
+            .map(|headers| scope.spawn(move || refused(headers)))
+            .collect();
+        // Only the second and the third carry a bearer token that is wrong or expired.
+        runs.into_iter()
+            .map(|run| run.join().unwrap())
+            .skip(1)
+            .take(2)
+            .flatten()
+            .collect()
+    });
     // A wrong token and an expired one are refused in the same words.
     messages.dedup();
     assert_eq!(messages, [json!("The bearer token is invalid or expired.")]);
@@ -2268,9 +2282,13 @@ fn only_a_dropped_stream_cancels_its_call() {
     drop(reader);
     let line = audited(&fixture.home, |line| line["tool"] == json!("test.sleep"));
     assert_eq!(line["outcome"], json!("cancelled"));
+}
 
-    // The JSON API's stream says something every few seconds while its call is quiet, so a
-    // client that vanished is noticed.
+/// The JSON API's stream says something every few seconds while its call is quiet, so a client that
+/// vanished is noticed.
+fn a_quiet_event_stream_says_something_every_few_seconds() {
+    let fixture = Fixture::new();
+    let server = Server::start(&fixture.home);
     let marker = fixture.home.home().join("quiet-started");
     let argv = [
         std::env::current_exe()
