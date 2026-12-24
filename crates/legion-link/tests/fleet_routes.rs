@@ -15,15 +15,13 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod common;
-
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{
+use crate::common::{
     current_user, find_sshd, find_tool, real_legion_bin_with_sshd, strict_tempdir, toml_literal,
 };
 use legion_link::proto::ErrorCode;

@@ -69,6 +69,21 @@ test('every crate whose tests leave its own directory at run time is listed with
   for (const each of Object.values(READS).flat()) assert.ok(fs.existsSync(path.join(repository, each)), each);
 });
 
+// Where one program holds the tests of several files, Cargo looks for no others by itself.
+test('every test file of a crate that lists its test programs is in one of them', () => {
+  let some = 0;
+  for (const manifest of fs.globSync('crates/*/Cargo.toml', { cwd: repository })) {
+    const text = fs.readFileSync(path.join(repository, manifest), 'utf8');
+    if (!/^autotests = false/m.test(text)) continue;
+    some += 1;
+    const main = fs.readFileSync(path.join(repository, path.dirname(manifest), 'tests/main.rs'), 'utf8');
+    const listed = [...text.matchAll(/^\[\[test\]\]\r?\nname = "(\w+)"/gm), ...main.matchAll(/^mod (\w+);/gm)].map(match => match[1]);
+    const files = fs.globSync(`${path.dirname(manifest)}/tests/*.rs`, { cwd: repository }).map(file => path.basename(file, '.rs'));
+    assert.deepEqual(files.filter(file => file !== 'main' && !listed.includes(file)), [], `${manifest}: not in any test program`);
+  }
+  assert.ok(some > 0);
+});
+
 // The runner itself, with a cargo that reports three programs and notes what it was asked.
 function scratch(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'legion-tests-')));

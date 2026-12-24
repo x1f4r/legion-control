@@ -22,8 +22,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod common;
-
 use std::env;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
@@ -33,7 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{
+use crate::common::{
     current_user, find_sshd, find_tool, real_legion_bin_with_sshd, strict_tempdir, toml_literal,
 };
 use legion_link::proto::ErrorCode;
@@ -1437,10 +1435,10 @@ async fn real_sealed_origin_main_interop_both_directions() {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
     else {
-        if common::require_real_binary() {
+        if crate::common::require_real_binary() {
             panic!(
                 "sealed_sessions::real_sealed_origin_main_interop_both_directions: LEGION_MAIN_BIN is not set (required because {} is enabled; build a pre-tunnel `legion` binary and set LEGION_MAIN_BIN)",
-                common::REQUIRE_REAL_BINARY_ENV
+                crate::common::REQUIRE_REAL_BINARY_ENV
             );
         }
         eprintln!(

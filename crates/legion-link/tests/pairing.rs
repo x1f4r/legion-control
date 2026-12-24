@@ -15,8 +15,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod common;
-
 use std::fs::{self, File, OpenOptions};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -26,7 +24,7 @@ use std::time::{Duration, Instant};
 /// Generous backstop used only as a hang guard on explicit hand-over waits; never a timing budget.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
-use common::{
+use crate::common::{
     current_user, find_sshd, find_tool, real_legion_bin_with_sshd, strict_tempdir, toml_literal,
 };
 use legion_link::proto::{ErrorCode, PROTOCOL};
