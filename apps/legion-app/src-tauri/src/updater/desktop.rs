@@ -2990,8 +2990,8 @@ pub const WINDOWS_NSIS_SUPERVISOR_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 $script:supLockStream = $null
 
-# The only module this needs beyond the core, by its path. Left to find it, PowerShell may go through
-# every module on the machine at the first New-Object, and the update waits for that.
+# The only module this needs beyond the core, by its path. Left to find it, PowerShell goes through
+# every module on the machine at the first New-Object, which took 20 to 30 seconds on a CI runner.
 try {
   Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
 } catch {}

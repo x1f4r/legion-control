@@ -70,7 +70,7 @@ jobs:
     timeout-minutes: 15
     env:
       CARGO_INCREMENTAL: 0
-      CLIPPY: ${{ needs.private-data.outputs.clippy }}
+      LINT_RUST: ${{ needs.private-data.outputs.clippy }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,13 +98,13 @@ jobs:
         shell: bash
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
       - name: Install Rust for the other systems
-        if: ${{ !cancelled() && env.CLIPPY == 'true' }}
+        if: ${{ !cancelled() && env.LINT_RUST == 'true' }}
         run: |
           set -euo pipefail
           sh scripts/retry-fetch.sh -- rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc
           sh scripts/ci-zstd.sh
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ !cancelled() && env.CLIPPY == 'true' }}
+        if: ${{ !cancelled() && env.LINT_RUST == 'true' }}
         with:
           path: |
             ~/.cargo/registry/index/
@@ -118,7 +118,7 @@ jobs:
           key: rust-lint-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}
           restore-keys: rust-lint-
       - name: Clippy for every system
-        if: ${{ !cancelled() && env.CLIPPY == 'true' }}
+        if: ${{ !cancelled() && env.LINT_RUST == 'true' }}
         run: bash scripts/check.sh clippy
       # The projects' own release builds, held to the checksums below. Compiling them took minutes.
       - name: Install cargo-audit and cargo-deny
@@ -154,7 +154,7 @@ jobs:
         run: npm --prefix apps/ui/test audit --audit-level=low
       - uses: ./.github/actions/passed
         with:
-          key: ${{ env.CLIPPY == 'true' && fromJSON(needs.private-data.outputs.keys).clippy || '' }}
+          key: ${{ env.LINT_RUST == 'true' && fromJSON(needs.private-data.outputs.keys).clippy || '' }}
 
   # Everything Rust on one system, built once. Main builds the workspace from scratch, runs every
   # test and leaves behind what it built and which programs passed. A pull request starts from that:
