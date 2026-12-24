@@ -1161,6 +1161,15 @@ button.row:active {
   color: var(--dim);
 }
 
+/* A row settles after it is shown: its name gets its fitted lines, and its icon becomes a picture.
+   Press on something that is gone at the release, and the browser sends no click. So a press lands
+   on what stays. */
+.fn-slot > *,
+.thumb > *,
+.grid .cell > * {
+  pointer-events: none;
+}
+
 .fn-match {
   background: color-mix(in srgb, var(--accent) 24%, transparent);
   color: inherit;

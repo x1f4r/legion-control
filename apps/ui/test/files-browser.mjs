@@ -486,6 +486,55 @@ filesTabTest(
 );
 
 filesTabTest(
+  'a tap counts although the row settles under the finger',
+  PHONE,
+  async ({ server, page, tracker }) => {
+    // Names are fitted in the next frame, so without one they stay as they are first shown.
+    await page.addInitScript(() => {
+      const next = window.requestAnimationFrame.bind(window);
+      let held = null;
+      window.requestAnimationFrame = (run) => (held ? held.push(run) && -1 : next(run));
+      window.holdFrames = () => (held = []);
+      window.releaseFrames = () => {
+        const runs = held;
+        held = null;
+        runs.forEach(next);
+      };
+    });
+    await page.goto(`${server.url}/?mock#/files/tower/~`, { waitUntil: 'domcontentloaded' });
+    const folder = page.locator('.list a.row', { hasText: 'Documents' });
+    await tracker.waitForLocator(folder, 'Documents row');
+    await page.evaluate(() => window.holdFrames());
+    await folder.click();
+
+    const name = page.locator('.list a.row', { hasText: 'README.md' }).locator('.fn-slot');
+    await tracker.waitForLocator(name, 'README.md row');
+    assert.equal(await name.getAttribute('data-fn-ready'), '0');
+    const box = await name.boundingBox();
+    await page.mouse.move(box.x + 20, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.evaluate(() => window.releaseFrames());
+    await tracker.waitForLocator(page.locator('.list a.row .fn-slot[data-fn-ready="1"]', { hasText: 'README.md' }), 'fitted name');
+    await page.mouse.up();
+    await tracker.waitForLocator(page.locator('.viewer'), 'viewer for README.md');
+
+    // An icon becomes a picture whenever its thumbnail arrives, in a list and in a grid.
+    const pressed = (selector) =>
+      page.locator(selector).first().evaluate((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        const target = document.elementFromPoint(x + width / 2, y + height / 2);
+        return target === el ? 'the picture' : target.className;
+      });
+    await openHolidayAsList(page, server);
+    await tracker.waitForLocator(page.locator('.list .thumb img').first(), 'thumbnail in the list');
+    assert.equal(await pressed('.list .thumb img'), 'thumb');
+    await page.locator('.dock button[aria-label="Show as grid"]').click();
+    await tracker.waitForLocator(page.locator('.grid .cell img').first(), 'thumbnail in the grid');
+    assert.equal(await pressed('.grid .cell img'), 'cell');
+  },
+);
+
+filesTabTest(
   'transfers in Activity, a large folder, and a thumbnail that is busy',
   PHONE,
   async ({ server, page, tracker }) => {
