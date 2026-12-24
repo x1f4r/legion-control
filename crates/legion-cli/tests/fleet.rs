@@ -1973,25 +1973,26 @@ fn hop_limit_stops_deliberate_loop_and_allows_valid_multi_hop() {
     assert_eq!(direct_tower.code, 0, "{}", direct_tower.stdout);
     assert_eq!(direct_tower.json()["node"], json!("b"));
 
+    let mut a_rpc = node_a.caller();
     // Direct forward where receiver's own name differs from the fleet alias does not self-loop.
-    let direct_alias = node_a.run(&["meta.version", "--on", "b_alias"]);
+    let direct_alias = a_rpc.run(&["meta.version", "--on", "b_alias"]);
     assert_eq!(direct_alias.code, 0, "{}", direct_alias.stdout);
     assert_eq!(direct_alias.json()["node"], json!("b"));
 
     // Explicit `via = "b"` reaches C through B.
-    let reached = node_a.run(&["meta.version", "--on", "c"]);
+    let reached = a_rpc.run(&["meta.version", "--on", "c"]);
     assert_eq!(reached.code, 0, "{}", reached.stdout);
     assert_eq!(reached.json()["node"], json!("c"));
 
     // Explicit `via = "b"` for a target B does not know fails with `not_found` from relay B.
-    let missing_on_relay = node_a.run(&["meta.version", "--on", "ghost"]);
+    let missing_on_relay = a_rpc.run(&["meta.version", "--on", "ghost"]);
     assert_eq!(missing_on_relay.code, 1, "{}", missing_on_relay.stdout);
     let err = missing_on_relay.json();
     assert_eq!(err["code"], json!("not_found"), "{err}");
     assert_eq!(err["machine"], json!("b"), "{err}");
 
     // Deliberate cross-node `via` loop stops with `failed` after exceeding 3 hops.
-    let looped = node_a.run(&["meta.version", "--on", "loopbox"]);
+    let looped = a_rpc.run(&["meta.version", "--on", "loopbox"]);
     assert_eq!(looped.code, 1, "{}", looped.stdout);
     let err = looped.json();
     assert_eq!(err["code"], json!("failed"), "{err}");
@@ -2088,8 +2089,9 @@ allow = ["effect:read"]
         "{checks:?}"
     );
 
+    let mut laptop_rpc = laptop.caller();
     // fleet.list reports configured machines without making network calls.
-    let listed = laptop.run(&["fleet.list"]);
+    let listed = laptop_rpc.run(&["fleet.list"]);
     assert_eq!(listed.code, 0, "{}", listed.stdout);
     assert_eq!(listed.json()["node"], json!("laptop"));
     assert_eq!(listed.json()["machines"][0]["name"], json!("pi"));
@@ -2116,7 +2118,7 @@ allow = ["effect:read"]
     assert_eq!(results[2]["error"]["code"], json!("not_found"));
 
     // fleet.add adds a machine while preserving comments; replacing reports replaced: true.
-    let added = laptop.run(&[
+    let added = laptop_rpc.run(&[
         "fleet.add",
         "name=tower",
         "ssh=tower.example",
@@ -2126,7 +2128,7 @@ allow = ["effect:read"]
     assert_eq!(added.code, 0, "{}", added.stdout);
     assert_eq!(added.json(), json!({"name": "tower", "added": true}));
 
-    let replaced = laptop.run(&["fleet.add", "name=tower", "ssh=tower2.example"]);
+    let replaced = laptop_rpc.run(&["fleet.add", "name=tower", "ssh=tower2.example"]);
     assert_eq!(replaced.code, 0, "{}", replaced.stdout);
     assert_eq!(replaced.json(), json!({"name": "tower", "replaced": true}));
 
@@ -2137,7 +2139,7 @@ allow = ["effect:read"]
     assert!(text.contains("tower2.example"), "{text}");
 
     // fleet.remove removes tower while preserving comments and pi.
-    let removed = laptop.run(&["fleet.remove", "name=tower"]);
+    let removed = laptop_rpc.run(&["fleet.remove", "name=tower"]);
     assert_eq!(removed.code, 0, "{}", removed.stdout);
     assert_eq!(removed.json(), json!({"name": "tower", "removed": true}));
     let text = fs::read_to_string(&fleet_path).unwrap();
@@ -2146,7 +2148,7 @@ allow = ["effect:read"]
     assert!(!text.contains("tower2.example"), "{text}");
 
     // Non-admin role is denied fleet.add, fleet.remove, and fleet.discover add=true.
-    let add_denied = laptop.run(&[
+    let add_denied = laptop_rpc.run(&[
         "fleet.add",
         "name=tower",
         "ssh=tower.example",
@@ -2156,7 +2158,7 @@ allow = ["effect:read"]
     assert_eq!(add_denied.code, 1);
     assert_eq!(add_denied.json()["code"], json!("denied"));
 
-    let discover_add_denied = laptop.run(&["fleet.discover", "add=true", "--as", "phone"]);
+    let discover_add_denied = laptop_rpc.run(&["fleet.discover", "add=true", "--as", "phone"]);
     assert_eq!(discover_add_denied.code, 1);
     assert_eq!(discover_add_denied.json()["code"], json!("denied"));
 
@@ -2276,8 +2278,9 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
         ),
     );
 
+    let mut tower_rpc = tower.caller();
     // 1. `fleet.ping` reports `name_mismatch` per machine (including relayed peers) and omits it when matching.
-    let ping = tower.run(&["fleet.ping"]);
+    let ping = tower_rpc.run(&["fleet.ping"]);
     assert_eq!(ping.code, 0, "{}", ping.stdout);
     let results = ping.json()["results"].as_array().unwrap().clone();
     let by_machine = |name: &str| {
@@ -2361,7 +2364,7 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
     assert_eq!(err["machine"], json!("explicit-box"), "{err}");
 
     // Relayed `device.endpoint` also refuses with `conflict` (`details.kind == "name_mismatch"`).
-    let ep_relayed = tower.run(&["device.endpoint", "--on", "behind"]);
+    let ep_relayed = tower_rpc.run(&["device.endpoint", "--on", "behind"]);
     assert_eq!(ep_relayed.code, 1, "{}", ep_relayed.stdout);
     let rel_err = ep_relayed.json();
     assert_eq!(rel_err["code"], json!("conflict"), "{rel_err}");
@@ -2383,7 +2386,7 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
     );
 
     // Fan-out `device.endpoint --on all` keeps tower's own endpoint while returning conflict/name_mismatch for studio.
-    let ep_all = tower.run(&["device.endpoint", "--on", "all"]);
+    let ep_all = tower_rpc.run(&["device.endpoint", "--on", "all"]);
     assert_eq!(ep_all.code, 0, "{}", ep_all.stdout);
     let all_res = &ep_all.json()["results"];
     assert_eq!(all_res["tower"]["ok"]["node"], json!("tower"), "{all_res}");
@@ -2404,7 +2407,7 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
     );
 
     // 4. Forwarded `device.invite` refuses a mismatched machine BEFORE touching its `authorized_keys`.
-    let inv = tower.run(&[
+    let inv = tower_rpc.run(&[
         "device.invite",
         "name=handset",
         "role=observer",
@@ -2536,8 +2539,9 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
     let studio_node_path = legion_home_of(&studio).join("config").join("node.toml");
     let fixed_node_path = legion_home_of(&fixed).join("config").join("node.toml");
 
+    let mut tower_rpc = tower.caller();
     // 1. `fleet.sync direction=status` reports all three mismatches without modifying anything.
-    let status = tower.run(&["fleet.sync", "direction=status"]);
+    let status = tower_rpc.run(&["fleet.sync", "direction=status"]);
     assert_eq!(status.code, 0, "{}", status.stdout);
     let st_names = &status.json()["node_names"];
     assert_eq!(
@@ -2555,7 +2559,7 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
     );
 
     // 2. `fleet.sync direction=push dry_run=true` previews setting `studio` without writing anything.
-    let dry = tower.run(&["fleet.sync", "direction=push", "dry_run=true"]);
+    let dry = tower_rpc.run(&["fleet.sync", "direction=push", "dry_run=true"]);
     assert_eq!(dry.code, 0, "{}", dry.stdout);
     assert_eq!(
         dry.json()["node_names"][studio_fleet_name]["status"],
@@ -2662,11 +2666,12 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
         "older node mismatch omits explicit: {legacy_listed}"
     );
 
-    let ep_ok = tower.run(&["device.endpoint", "--on", studio_fleet_name]);
+    let mut tower_rpc = tower.caller();
+    let ep_ok = tower_rpc.run(&["device.endpoint", "--on", studio_fleet_name]);
     assert_eq!(ep_ok.code, 0, "{}", ep_ok.stdout);
     assert_eq!(ep_ok.json()["node"], json!(studio_fleet_name));
 
-    let ep_legacy = tower.run(&["device.endpoint", "--on", "legacy"]);
+    let ep_legacy = tower_rpc.run(&["device.endpoint", "--on", "legacy"]);
     assert_eq!(ep_legacy.code, 1, "{}", ep_legacy.stdout);
     assert_eq!(ep_legacy.json()["code"], json!("conflict"));
     assert_eq!(ep_legacy.json()["details"]["kind"], json!("name_mismatch"));
@@ -2675,7 +2680,7 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
         json!("legacy calls itself someones-laptop.")
     );
 
-    let status_after = tower.run(&[
+    let status_after = tower_rpc.run(&[
         "fleet.sync",
         "direction=status",
         &format!("machines=[\"{studio_fleet_name}\"]"),
@@ -2688,7 +2693,7 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
     );
 
     // 5. Direct `config.set_name` refusals: explicit mismatch and non-admin caller.
-    let refused_explicit = tower.run(&["config.set_name", "name=fixed", "--on", "fixed"]);
+    let refused_explicit = tower_rpc.run(&["config.set_name", "name=fixed", "--on", "fixed"]);
     assert_eq!(refused_explicit.code, 1, "{}", refused_explicit.stdout);
     assert_eq!(refused_explicit.json()["code"], json!("conflict"));
     assert_eq!(
@@ -2700,7 +2705,7 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
         original_fixed_node_toml
     );
 
-    let idempotent = tower.run(&[
+    let idempotent = tower_rpc.run(&[
         "config.set_name",
         &format!("name={studio_fleet_name}"),
         "--on",
@@ -2709,7 +2714,7 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
     assert_eq!(idempotent.code, 0, "{}", idempotent.stdout);
     assert_eq!(idempotent.json()["changed"], json!(false));
 
-    let refused_role = tower.run(&["config.set_name", "name=tower", "--as", "viewer"]);
+    let refused_role = tower_rpc.run(&["config.set_name", "name=tower", "--as", "viewer"]);
     assert_eq!(refused_role.code, 1, "{}", refused_role.stdout);
     assert_eq!(refused_role.json()["code"], json!("denied"));
 }

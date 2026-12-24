@@ -789,14 +789,15 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
         ),
     );
 
+    let mut home_rpc = home.caller();
     // Non-admin role cannot read or write ~/.ssh/authorized_keys or [devices] authorized_keys.
     for target in [&default_auth, &custom_auth] {
         let p = target.to_string_lossy();
-        let read = home.run(&["fs.read", &format!("path={p}"), "--as", "helper"]);
+        let read = home_rpc.run(&["fs.read", &format!("path={p}"), "--as", "helper"]);
         assert_eq!(read.code, 1);
         assert_eq!(read.json()["code"], json!("denied"));
 
-        let write = home.run(&[
+        let write = home_rpc.run(&[
             "fs.write",
             &format!("path={p}"),
             "content=ssh-ed25519 AAAA evil",
@@ -813,7 +814,7 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
         ".authorized_keys.legion-tmp-1-0-0",
     ] {
         let p = custom_dir.join(sibling_name);
-        let write = home.run(&[
+        let write = home_rpc.run(&[
             "fs.write",
             &format!("path={}", p.to_string_lossy()),
             "content=evil",
@@ -827,7 +828,7 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
     // Sibling file in custom_dir is still writable by editor, proving only authorized_keys
     // and its lock/staging siblings are blocked.
     let sibling = custom_dir.join("ok.txt");
-    let ok_write = home.run(&[
+    let ok_write = home_rpc.run(&[
         "fs.write",
         &format!("path={}", sibling.to_string_lossy()),
         "content=hello",
@@ -854,7 +855,7 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
             dotfiles.join(".authorized_keys.legion.lock"),
             dotfiles.join(".authorized_keys.legion-tmp-42-0-999"),
         ] {
-            let write = home.run(&[
+            let write = home_rpc.run(&[
                 "fs.write",
                 &format!("path={}", target.to_string_lossy()),
                 "content=ssh-ed25519 AAAA evil",
@@ -875,7 +876,7 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
         );
 
         let other_dotfile = dotfiles.join("other.txt");
-        let ok_dotfile = home.run(&[
+        let ok_dotfile = home_rpc.run(&[
             "fs.write",
             &format!("path={}", other_dotfile.to_string_lossy()),
             "content=ok",
@@ -887,7 +888,7 @@ fn non_admin_roles_cannot_edit_ssh_or_configured_authorized_keys_via_file_tools(
 
     // And the device.* admin tools themselves are denied to editor.
     for tool in ["device.invite", "device.list", "device.remove"] {
-        let run = home.run(&[tool, "--as", "helper"]);
+        let run = home_rpc.run(&[tool, "--as", "helper"]);
         assert_eq!(run.code, 1);
         assert_eq!(run.json()["code"], json!("denied"));
     }

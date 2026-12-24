@@ -339,20 +339,22 @@ fn meta_init_empty_idempotent_and_generated_roles() {
     );
     home.write_config("policy.toml", &policy_with_principals);
 
+    let mut home_rpc = home.caller();
     // Observer: can read inside ~/projects, denied outside ~/projects, cannot write or read audit.
-    assert_eq!(home.run(&["meta.version", "--as", "viewer"]).code, 0);
+    assert_eq!(home_rpc.run(&["meta.version", "--as", "viewer"]).code, 0);
     assert_eq!(
-        home.run(&["fs.list", "path=~/projects", "--as", "viewer"])
+        home_rpc
+            .run(&["fs.list", "path=~/projects", "--as", "viewer"])
             .code,
         0
     );
-    let viewer_outside = home.run(&["fs.list", "path=~/.ssh", "--as", "viewer"]);
+    let viewer_outside = home_rpc.run(&["fs.list", "path=~/.ssh", "--as", "viewer"]);
     assert_eq!(viewer_outside.code, 1);
     assert_eq!(viewer_outside.json()["code"], json!("denied"));
-    let viewer_audit = home.run(&["audit.tail", "--as", "viewer"]);
+    let viewer_audit = home_rpc.run(&["audit.tail", "--as", "viewer"]);
     assert_eq!(viewer_audit.code, 1);
     assert_eq!(viewer_audit.json()["code"], json!("denied"));
-    let viewer_write = home.run(&[
+    let viewer_write = home_rpc.run(&[
         "fs.write",
         "path=~/projects/app/nope.txt",
         "content=x",
@@ -363,7 +365,7 @@ fn meta_init_empty_idempotent_and_generated_roles() {
     assert_eq!(viewer_write.json()["code"], json!("denied"));
 
     // Editor: can write under ~/projects, denied outside ~/projects, denied exec/destroy/admin.
-    let ed_write = home.run(&[
+    let ed_write = home_rpc.run(&[
         "fs.write",
         "path=~/projects/app/hello.txt",
         "content=hi",
@@ -371,13 +373,13 @@ fn meta_init_empty_idempotent_and_generated_roles() {
         "writer",
     ]);
     assert_eq!(ed_write.code, 0, "{}", ed_write.stdout);
-    let ed_outside = home.run(&["fs.list", "path=~/.ssh", "--as", "writer"]);
+    let ed_outside = home_rpc.run(&["fs.list", "path=~/.ssh", "--as", "writer"]);
     assert_eq!(ed_outside.code, 1);
     assert_eq!(ed_outside.json()["code"], json!("denied"));
-    let ed_exec = home.run(&["exec.run", "cmd=echo hi", "--as", "writer"]);
+    let ed_exec = home_rpc.run(&["exec.run", "cmd=echo hi", "--as", "writer"]);
     assert_eq!(ed_exec.code, 1);
     assert_eq!(ed_exec.json()["code"], json!("denied"));
-    let ed_proj_add = home.run(&[
+    let ed_proj_add = home_rpc.run(&[
         "proj.add",
         "name=x",
         "path=~/projects/app",
@@ -386,7 +388,7 @@ fn meta_init_empty_idempotent_and_generated_roles() {
     ]);
     assert_eq!(ed_proj_add.code, 1);
     assert_eq!(ed_proj_add.json()["code"], json!("denied"));
-    let ed_xfer = home.run(&[
+    let ed_xfer = home_rpc.run(&[
         "fs.transfer",
         "from=~/projects/app/hello.txt",
         "to=~/projects/app/hello2.txt",
@@ -395,21 +397,21 @@ fn meta_init_empty_idempotent_and_generated_roles() {
     ]);
     assert_eq!(ed_xfer.code, 1);
     assert_eq!(ed_xfer.json()["code"], json!("denied"));
-    let ed_audit = home.run(&["audit.tail", "--as", "writer"]);
+    let ed_audit = home_rpc.run(&["audit.tail", "--as", "writer"]);
     assert_eq!(ed_audit.code, 1);
     assert_eq!(ed_audit.json()["code"], json!("denied"));
-    let ed_admin = home.run(&["token.list", "--as", "writer"]);
+    let ed_admin = home_rpc.run(&["token.list", "--as", "writer"]);
     assert_eq!(ed_admin.code, 1);
     assert_eq!(ed_admin.json()["code"], json!("denied"));
 
     // Operator: can write, destroy, and read audit, but cannot administer or run power tools.
-    let op_remove = home.run(&["fs.remove", "path=~/projects/app/hello.txt", "--as", "ops"]);
+    let op_remove = home_rpc.run(&["fs.remove", "path=~/projects/app/hello.txt", "--as", "ops"]);
     assert_eq!(op_remove.code, 0, "{}", op_remove.stdout);
-    assert_eq!(home.run(&["audit.tail", "--as", "ops"]).code, 0);
-    let op_admin = home.run(&["token.list", "--as", "ops"]);
+    assert_eq!(home_rpc.run(&["audit.tail", "--as", "ops"]).code, 0);
+    let op_admin = home_rpc.run(&["token.list", "--as", "ops"]);
     assert_eq!(op_admin.code, 1);
     assert_eq!(op_admin.json()["code"], json!("denied"));
-    let op_init = home.run(&["meta.init", "--as", "ops"]);
+    let op_init = home_rpc.run(&["meta.init", "--as", "ops"]);
     assert_eq!(op_init.code, 1);
     assert_eq!(op_init.json()["code"], json!("denied"));
 }
@@ -616,6 +618,7 @@ role = \"owner\"
     )
     .unwrap();
 
+    let mut laptop_rpc = laptop.caller();
     // 1. Disallowed document names are refused locally and remotely.
     for bad in [
         "node.toml",
@@ -623,15 +626,15 @@ role = \"owner\"
         "tools.d/../node.toml",
         "other.toml",
     ] {
-        let sync_bad = laptop.run(&["fleet.sync", &format!("documents=[\"{bad}\"]")]);
+        let sync_bad = laptop_rpc.run(&["fleet.sync", &format!("documents=[\"{bad}\"]")]);
         assert_eq!(sync_bad.code, 1, "{bad}");
         assert_eq!(sync_bad.json()["code"], json!("invalid_args"), "{bad}");
 
-        let read_bad = laptop.run(&["config.read", &format!("document={bad}")]);
+        let read_bad = laptop_rpc.run(&["config.read", &format!("document={bad}")]);
         assert_eq!(read_bad.code, 1, "{bad}");
         assert_eq!(read_bad.json()["code"], json!("invalid_args"), "{bad}");
 
-        let write_bad = laptop.run(&[
+        let write_bad = laptop_rpc.run(&[
             "config.write",
             &format!("document={bad}"),
             "content=name = \"x\"\n",
@@ -641,12 +644,12 @@ role = \"owner\"
     }
 
     // 2. Non-admin role is denied on the local end.
-    let local_denied = laptop.run(&["fleet.sync", "--as", "ops"]);
+    let local_denied = laptop_rpc.run(&["fleet.sync", "--as", "ops"]);
     assert_eq!(local_denied.code, 1);
     assert_eq!(local_denied.json()["code"], json!("denied"));
 
     // 3. Initial status shows only_here without writing anything to pi or sidecars.
-    let status = laptop.run(&[
+    let status = laptop_rpc.run(&[
         "fleet.sync",
         "documents=[\"policy.toml\",\"projects.toml\",\"tools.d/demo.hello.toml\"]",
     ]);
@@ -718,7 +721,7 @@ role = \"owner\"
     );
 
     // 5. Status after push reports same.
-    let status_same = laptop.run(&[
+    let status_same = laptop_rpc.run(&[
         "fleet.sync",
         "documents=[\"policy.toml\",\"projects.toml\",\"tools.d/demo.hello.toml\"]",
     ]);
@@ -731,7 +734,7 @@ role = \"owner\"
     let projects_v2 =
         "[projects.demo.on]\nlaptop = \"~/projects/demo\"\npi = \"~/projects/demo\"\n";
     laptop.write_config("projects.toml", projects_v2);
-    let push_v2 = laptop.run(&[
+    let push_v2 = laptop_rpc.run(&[
         "fleet.sync",
         "direction=push",
         "documents=[\"projects.toml\"]",
@@ -752,7 +755,7 @@ role = \"owner\"
     pi.write_config("projects.toml", projects_pi_edit);
     laptop.write_config("projects.toml", projects_laptop_edit);
 
-    let conflict = laptop.run(&[
+    let conflict = laptop_rpc.run(&[
         "fleet.sync",
         "direction=push",
         "documents=[\"projects.toml\"]",
@@ -767,7 +770,7 @@ role = \"owner\"
         projects_pi_edit
     );
 
-    let forced = laptop.run(&[
+    let forced = laptop_rpc.run(&[
         "fleet.sync",
         "direction=push",
         "documents=[\"projects.toml\"]",
@@ -807,7 +810,7 @@ role = \"owner\"
     )
     .unwrap();
 
-    let pulled = laptop.run(&["fleet.sync", "direction=pull", "from=pi"]);
+    let pulled = laptop_rpc.run(&["fleet.sync", "direction=pull", "from=pi"]);
     assert_eq!(pulled.code, 0, "{}", pulled.stdout);
     let pulled_pi = &pulled.json()["results"]["pi"];
     assert_eq!(
@@ -850,7 +853,7 @@ role = \"owner\"
         "name = \"demo.hello\"\ndescription = \"Remote edit.\"\neffect = \"read\"\ncmd = \"echo remote\"\n",
     )
     .unwrap();
-    let pull_conflict = laptop.run(&[
+    let pull_conflict = laptop_rpc.run(&[
         "fleet.sync",
         "direction=pull",
         "from=pi",
@@ -862,7 +865,7 @@ role = \"owner\"
     );
 
     // 9. Invalid policy refused by receiver with sender told why (existing policy kept).
-    let invalid_policy = laptop.run(&[
+    let invalid_policy = laptop_rpc.run(&[
         "config.write",
         "document=policy.toml",
         "content=default = 123\n",
@@ -884,7 +887,7 @@ role = \"owner\"
 
     // Also verify invalid projects.toml pushed through fleet.sync is refused by receiver and reported to sender.
     laptop.write_config("projects.toml", "[projects.bad]\nunknown_key = 1\n");
-    let bad_push = laptop.run(&[
+    let bad_push = laptop_rpc.run(&[
         "fleet.sync",
         "direction=push",
         "documents=[\"projects.toml\"]",
@@ -917,7 +920,7 @@ deny = [\"effect:power\", \"effect:admin\"]
 role = \"operator\"
 ";
     pi.write_config("policy.toml", pi_narrow_policy);
-    let remote_denied = laptop.run(&[
+    let remote_denied = laptop_rpc.run(&[
         "fleet.sync",
         "direction=status",
         "documents=[\"projects.toml\"]",
@@ -1101,10 +1104,11 @@ role = \"ssh_allowed\"
 ",
     );
 
+    let mut home_rpc = home.caller();
     // Direct stat/read on ~/.ssh/id_ed25519 and ~/.claude.json refused for unconfined non-admin and `~/**`.
     for principal in ["wide", "homey"] {
         for target in ["~/.ssh/id_ed25519", "~/.claude.json"] {
-            let stat = home.run(&["fs.stat", &format!("path={target}"), "--as", principal]);
+            let stat = home_rpc.run(&["fs.stat", &format!("path={target}"), "--as", principal]);
             assert_eq!(stat.code, 1, "{principal} {target}");
             assert_eq!(stat.json()["code"], json!("denied"));
             assert!(
@@ -1129,7 +1133,7 @@ role = \"ssh_allowed\"
     );
 
     // Recursive tools skip secret locations and report them in `skipped`.
-    let listed = home.run(&["fs.list", "path=~", "hidden=true", "--as", "wide"]);
+    let listed = home_rpc.run(&["fs.list", "path=~", "hidden=true", "--as", "wide"]);
     assert_eq!(listed.code, 0, "{}", listed.stdout);
     let listed_json = listed.json();
     let skipped = listed_json["skipped"].as_array().unwrap();
@@ -1154,7 +1158,7 @@ role = \"ssh_allowed\"
         "{listed_json}"
     );
 
-    let found = home.run(&["fs.find", "path=~", "ignore=false", "--as", "wide"]);
+    let found = home_rpc.run(&["fs.find", "path=~", "ignore=false", "--as", "wide"]);
     assert_eq!(found.code, 0, "{}", found.stdout);
     let found_json = found.json();
     assert!(
@@ -1174,7 +1178,7 @@ role = \"ssh_allowed\"
         "{found_json}"
     );
 
-    let grepped = home.run(&[
+    let grepped = home_rpc.run(&[
         "fs.grep",
         "path=~",
         "pattern=SECRET_",
@@ -1197,7 +1201,7 @@ role = \"ssh_allowed\"
         "{grepped_json}"
     );
 
-    let manifest = home.run(&["fs.manifest", "path=~", "--as", "wide"]);
+    let manifest = home_rpc.run(&["fs.manifest", "path=~", "--as", "wide"]);
     assert_eq!(manifest.code, 0, "{}", manifest.stdout);
     let manifest_json = manifest.json();
     assert!(
@@ -1228,7 +1232,7 @@ role = \"ssh_allowed\"
     );
 
     // Owner (admin) is not blocked.
-    let owner_read = home.run(&["fs.read", "path=~/.ssh/id_ed25519"]);
+    let owner_read = home_rpc.run(&["fs.read", "path=~/.ssh/id_ed25519"]);
     assert_eq!(owner_read.code, 0, "{}", owner_read.stdout);
 
     // Top-level `secrets = [...]` in policy.toml behaves identically to built-in secret locations.
@@ -1237,7 +1241,9 @@ role = \"ssh_allowed\"
     fs::write(user_home.join("custom_vault").join("secret.txt"), "VAULT").unwrap();
     // `.npmrc` is NOT blocked until the owner adds it to `secrets`.
     assert_eq!(
-        home.run(&["fs.read", "path=~/.npmrc", "--as", "wide"]).code,
+        home_rpc
+            .run(&["fs.read", "path=~/.npmrc", "--as", "wide"])
+            .code,
         0
     );
 
@@ -1254,15 +1260,15 @@ allow = [\"effect:read\", \"effect:write\"]
 role = \"wide\"
 ",
     );
-    let denied_npmrc = home.run(&["fs.read", "path=~/.npmrc", "--as", "wide"]);
+    let denied_npmrc = home_rpc.run(&["fs.read", "path=~/.npmrc", "--as", "wide"]);
     assert_eq!(denied_npmrc.code, 1);
     assert_eq!(denied_npmrc.json()["code"], json!("denied"));
 
-    let denied_parent = home.run(&["fs.mkdir", "path=~/missing_vault", "--as", "wide"]);
+    let denied_parent = home_rpc.run(&["fs.mkdir", "path=~/missing_vault", "--as", "wide"]);
     assert_eq!(denied_parent.code, 1);
     assert_eq!(denied_parent.json()["code"], json!("denied"));
 
-    let listed_custom = home.run(&["fs.list", "path=~", "hidden=true", "--as", "wide"]);
+    let listed_custom = home_rpc.run(&["fs.list", "path=~", "hidden=true", "--as", "wide"]);
     assert_eq!(listed_custom.code, 0, "{}", listed_custom.stdout);
     assert!(
         listed_custom.json()["skipped"]
@@ -1351,8 +1357,9 @@ fn config_write_and_sync_validate_tools_d_strictly() {
     let fleet_toml = format!("[machines.pi]\ncommand = {}\n", toml_argv(&run_argv(&pi)));
     laptop.write_config("fleet.toml", &fleet_toml);
 
+    let mut laptop_rpc = laptop.caller();
     // 1. Reserved family refused.
-    let reserved = laptop.run(&[
+    let reserved = laptop_rpc.run(&[
         "config.write",
         "document=tools.d/meta.evil.toml",
         "content=name = \"meta.evil\"\ndescription = \"Evil.\"\neffect = \"read\"\ncmd = \"echo x\"\n",
@@ -1369,7 +1376,7 @@ fn config_write_and_sync_validate_tools_d_strictly() {
 
     // 2. Built-in tool shadowing refused (including non-reserved families such as config.* and agent.*).
     for builtin in ["config.read", "agent.list"] {
-        let shadow = laptop.run(&[
+        let shadow = laptop_rpc.run(&[
             "config.write",
             &format!("document=tools.d/{builtin}.toml"),
             &format!(
@@ -1388,7 +1395,7 @@ fn config_write_and_sync_validate_tools_d_strictly() {
     }
 
     // 3. Unknown field refused.
-    let unknown = laptop.run(&[
+    let unknown = laptop_rpc.run(&[
         "config.write",
         "document=tools.d/demo.bad.toml",
         "content=name = \"demo.bad\"\ndescription = \"Bad.\"\neffect = \"read\"\ncmd = \"echo x\"\nextra = 1\n",
@@ -1396,7 +1403,7 @@ fn config_write_and_sync_validate_tools_d_strictly() {
     assert_eq!(unknown.code, 1, "{}", unknown.stdout);
 
     // 4. File name stem mismatch refused.
-    let mismatch = laptop.run(&[
+    let mismatch = laptop_rpc.run(&[
         "config.write",
         "document=tools.d/aaa.toml",
         "content=name = \"demo.greet\"\ndescription = \"Greet.\"\neffect = \"read\"\ncmd = \"echo hi\"\n",
@@ -1423,7 +1430,7 @@ fn config_write_and_sync_validate_tools_d_strictly() {
     )
     .unwrap();
 
-    let pushed = laptop.run(&[
+    let pushed = laptop_rpc.run(&[
         "fleet.sync",
         "direction=push",
         "documents=[\"tools.d/demo.greet.toml\"]",
@@ -1480,6 +1487,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
     );
     laptop.write_config("fleet.toml", &fleet_toml);
 
+    let mut laptop_rpc = laptop.caller();
     // 1. Direct config.write with expect_absent=true creates once, then returns conflict.
     let v1 = "[projects.app.on]\nlaptop = \"~/projects/app\"\n";
     let created = laptop.run(&[
@@ -1490,7 +1498,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
     ]);
     assert_eq!(created.code, 0, "{}", created.stdout);
 
-    let exists_conflict = laptop.run(&[
+    let exists_conflict = laptop_rpc.run(&[
         "config.write",
         "document=projects.toml",
         "content=[projects.other.on]\nlaptop = \"~/projects/other\"\n",
@@ -1504,7 +1512,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
     );
 
     // Combining expect_hash and expect_absent is refused with invalid_args.
-    let both_preconds = laptop.run(&[
+    let both_preconds = laptop_rpc.run(&[
         "config.write",
         "document=projects.toml",
         &format!("content={v1}"),
@@ -1516,7 +1524,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
 
     // 2. Pushing to a peer where the file appears between config.read and config.write conflicts
     // because fleet.sync sends expect_absent=true; the peer's newly created file stays intact.
-    let race_push = laptop.run(&[
+    let race_push = laptop_rpc.run(&[
         "fleet.sync",
         "direction=push",
         "machines=[\"racer\"]",
@@ -1535,7 +1543,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
     );
 
     // 3. Directional status: same -> changed_here -> changed_there -> both.
-    let push_pi = laptop.run(&[
+    let push_pi = laptop_rpc.run(&[
         "fleet.sync",
         "direction=push",
         "machines=[\"pi\"]",
@@ -1548,7 +1556,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
 
     let local_edit = "[projects.app.on]\nlaptop = \"~/projects/app_local\"\n";
     laptop.write_config("projects.toml", local_edit);
-    let st_here = laptop.run(&[
+    let st_here = laptop_rpc.run(&[
         "fleet.sync",
         "machines=[\"pi\"]",
         "documents=[\"projects.toml\"]",
@@ -1563,7 +1571,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
     laptop.write_config("projects.toml", v1);
     let remote_edit = "[projects.app.on]\npi = \"~/projects/app_pi\"\n";
     pi.write_config("projects.toml", remote_edit);
-    let st_there = laptop.run(&[
+    let st_there = laptop_rpc.run(&[
         "fleet.sync",
         "machines=[\"pi\"]",
         "documents=[\"projects.toml\"]",
@@ -1576,7 +1584,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
     );
 
     laptop.write_config("projects.toml", local_edit);
-    let st_both = laptop.run(&[
+    let st_both = laptop_rpc.run(&[
         "fleet.sync",
         "machines=[\"pi\"]",
         "documents=[\"projects.toml\"]",
@@ -1605,7 +1613,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
     )
     .unwrap();
 
-    let push_tools = laptop.run(&[
+    let push_tools = laptop_rpc.run(&[
         "fleet.sync",
         "direction=push",
         "machines=[\"pi\"]",
@@ -1624,7 +1632,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
     fs::remove_file(config_dir(&laptop).join("tools.d").join("demo.one.toml")).unwrap();
     fs::remove_file(config_dir(&pi).join("tools.d").join("demo.two.toml")).unwrap();
 
-    let st_removed = laptop.run(&["fleet.sync", "machines=[\"pi\"]"]);
+    let st_removed = laptop_rpc.run(&["fleet.sync", "machines=[\"pi\"]"]);
     let st_pi = &st_removed.json()["results"]["pi"];
     assert_eq!(
         st_pi["tools.d/demo.one.toml"]["status"],
@@ -1638,7 +1646,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
     );
 
     // Push does not delete demo.one on pi; pull does not delete demo.two on laptop.
-    let push_after_rm = laptop.run(&[
+    let push_after_rm = laptop_rpc.run(&[
         "fleet.sync",
         "direction=push",
         "machines=[\"pi\"]",
@@ -1655,7 +1663,7 @@ fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {
             .is_file()
     );
 
-    let pull_after_rm = laptop.run(&[
+    let pull_after_rm = laptop_rpc.run(&[
         "fleet.sync",
         "direction=pull",
         "from=pi",
@@ -1719,10 +1727,11 @@ role = \"wide\"
         std::os::unix::fs::symlink(&fake, user_home.join("projects").join("codex_link")).unwrap();
     }
 
+    let mut home_rpc = home.caller();
     // 1. unpack (`fs.transfer` directory into `~/`): refuses `.codex` symlink, `.gemini` dir,
     // `.docker` file, and `.local/share/note.txt` (missing parent `.local/share`), while still
     // transferring benign `ok.txt`.
-    let xfer_dir = home.run(&[
+    let xfer_dir = home_rpc.run(&[
         "fs.transfer",
         "from=~/projects/src/",
         "to=~/",
@@ -1741,7 +1750,7 @@ role = \"wide\"
 
     // 2. put (`fs.transfer` single file to `~/.codex` and `~/.codex/note.txt`): refused.
     for target in ["~/.codex", "~/.codex/note.txt"] {
-        let put_res = home.run(&[
+        let put_res = home_rpc.run(&[
             "fs.transfer",
             "from=~/projects/payload.txt",
             &format!("to={target}"),
@@ -1765,7 +1774,7 @@ role = \"wide\"
         ],
         vec!["fs.write", "path=~/.codex", "content=hi", "--as", "wide"],
     ] {
-        let res = home.run(&args);
+        let res = home_rpc.run(&args);
         assert_eq!(res.code, 1, "{args:?}: {}", res.stdout);
         assert_eq!(res.json()["code"], json!("denied"), "{args:?}");
         assert!(fs::symlink_metadata(user_home.join(".codex")).is_err());
@@ -1773,7 +1782,7 @@ role = \"wide\"
 
     // 4. fs.mkdir on `~/.codex` and `~/.codex/sub` (parents=true): refused.
     for target in ["~/.codex", "~/.codex/sub"] {
-        let res = home.run(&[
+        let res = home_rpc.run(&[
             "fs.mkdir",
             &format!("path={target}"),
             "parents=true",
@@ -1805,7 +1814,7 @@ role = \"wide\"
         if recursive {
             args.push("recursive=true");
         }
-        let res = home.run(&args);
+        let res = home_rpc.run(&args);
         assert_eq!(res.code, 1, "copy {label}: {}", res.stdout);
         assert_eq!(res.json()["code"], json!("denied"), "copy {label}");
         assert!(fs::symlink_metadata(user_home.join(".codex")).is_err());
@@ -1826,7 +1835,7 @@ role = \"wide\"
     };
     for &(label, from) in move_sources {
         let from_arg = format!("from={from}");
-        let res = home.run(&["fs.move", &from_arg, "to=~/.codex", "--as", "wide"]);
+        let res = home_rpc.run(&["fs.move", &from_arg, "to=~/.codex", "--as", "wide"]);
         assert_eq!(res.code, 1, "move {label}: {}", res.stdout);
         assert_eq!(res.json()["code"], json!("denied"), "move {label}");
         assert!(fs::symlink_metadata(user_home.join(".codex")).is_err());
