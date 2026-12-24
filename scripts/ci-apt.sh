@@ -7,7 +7,11 @@ mkdir -p "$folder"
 shopt -s nullglob
 files=("$folder"/*.deb)
 install=(sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -q --no-install-recommends)
-if ((${#files[@]})) && "${install[@]}" --no-download "${files[@]}" && dpkg-query -W -- "$@" > /dev/null; then
+installed() {
+  local state
+  state="$(dpkg-query -W -f '${db:Status-Status}\n' -- "$@")" && ! grep -qvx installed <<<"$state"
+}
+if ((${#files[@]})) && "${install[@]}" "${files[@]}" && installed "$@"; then
   exit 0
 fi
 retry="$(dirname -- "${BASH_SOURCE[0]}")/retry-fetch.sh"

@@ -17,10 +17,11 @@ runs:
       run: |
         hash="$(printf '%s\n' $PACKAGES | sort | sha256sum | cut -c1-16)"
         echo "prefix=apt-$ImageOS-$(uname -m)-$hash-" >> "$GITHUB_OUTPUT"
+        echo "image=$ImageVersion" >> "$GITHUB_OUTPUT"
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/legion-apt
-        key: ${{ steps.key.outputs.prefix }}${{ env.ImageVersion }}
+        key: ${{ steps.key.outputs.prefix }}${{ steps.key.outputs.image }}
         restore-keys: ${{ steps.key.outputs.prefix }}
     - shell: bash
       env:
