@@ -182,10 +182,10 @@ export HOME=/home/me
 mkdir -p "$HOME"
 if [[ ! -e /opt/ready ]]; then
   sh /workspace/legion-control/scripts/retry-fetch.sh -- apt-get update -qq
-  sh /workspace/legion-control/scripts/retry-fetch.sh --quiet -- apt-get install -y -qq --no-install-recommends \
+  sh /workspace/legion-control/scripts/retry-fetch.sh --quiet -- apt-get install -y -qq --no-install-recommends ca-certificates curl
+  # Over 400 packages, which one connection at times takes minutes for.
+  LEGION_APT_CACHE=/opt/packages bash /workspace/legion-control/scripts/ci-apt.sh \
     build-essential \
-    ca-certificates \
-    curl \
     dpkg-dev \
     file \
     libayatana-appindicator3-dev \
