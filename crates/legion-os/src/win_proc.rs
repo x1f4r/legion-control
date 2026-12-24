@@ -48,8 +48,10 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 #[cfg(test)]
 use windows::Win32::System::JobObjects::IsProcessInJob;
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-    JobObjectBasicProcessIdList, OpenJobObjectW, QueryInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, OpenJobObjectW,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQueryEx,
@@ -1038,6 +1040,27 @@ fn create_named_job(job_name: &str) -> Option<OwnedHandle> {
         return None;
     }
     Some(owned)
+}
+
+/// Puts this process into a Job Object that its children may leave with
+/// `CREATE_BREAKAWAY_FROM_JOB`. One such object right around a process is enough: the child then
+/// stays in the outer ones that forbid it, and that is no error.
+pub(crate) fn enter_job_with_breakaway() -> windows::core::Result<()> {
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    // SAFETY: creates an unnamed Job Object, whose handle `OwnedHandle` closes, sets its limits from
+    // a structure of the size given, and assigns the pseudo handle of this process to it. The
+    // object lives on without a handle for as long as a process is in it.
+    unsafe {
+        let job = OwnedHandle(CreateJobObjectW(None, PCWSTR::null())?);
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).unwrap_or(0),
+        )?;
+        AssignProcessToJobObject(job.0, GetCurrentProcess())
+    }
 }
 
 /// Spawn a detached Windows process via `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`

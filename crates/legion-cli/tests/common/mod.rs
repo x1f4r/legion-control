@@ -73,6 +73,7 @@ impl Home {
     }
 
     fn new_from(dir: tempfile::TempDir) -> Home {
+        legion_os::detach::let_children_detach_for_test();
         let home = Home { dir };
         std::fs::create_dir_all(home.home().join("projects").join("app")).unwrap();
         std::fs::create_dir_all(home.home().join(".ssh")).unwrap();

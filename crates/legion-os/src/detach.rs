@@ -294,6 +294,23 @@ pub async fn spawn_detached_for_test(
     spawn_detached_impl(&resolved, &options, scope_override).await
 }
 
+/// Lets the programs a test starts detach processes the direct way, as they do from a terminal.
+///
+/// A CI runner for Windows keeps what it starts in a Job Object that forbids it, and then every
+/// detached process takes the detour over WMI, which costs seconds. Elsewhere this does nothing.
+#[doc(hidden)]
+pub fn let_children_detach_for_test() {
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if let Err(error) = crate::win_proc::enter_job_with_breakaway() {
+                eprintln!("detached processes will take the detour over WMI: {error}");
+            }
+        });
+    }
+}
+
 /// Return `true` while any process started under `handle` is still running—not just the root.
 ///
 /// Strictly read-only and non-blocking on async worker threads (designed to be cheap when listing

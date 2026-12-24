@@ -1311,6 +1311,10 @@ async fn test_detach_survives_parent_exit_appends_logs_and_kill_tree_stops_tree(
     let handle_json = wait_for_file(&handle_file).await;
     let handle: DetachHandle =
         serde_json::from_str(&handle_json).expect("failed to deserialize DetachHandle");
+    // `run` keeps the parent in a Job Object that forbids to leave it, as sshd does for a session,
+    // so on Windows this is the test of the route over WMI. The direct one names a Job Object.
+    #[cfg(windows)]
+    assert_eq!(handle.windows_job, None);
     assert!(
         procid::is_alive(&handle.process),
         "detached worker {} did not survive its parent exiting",
