@@ -1027,6 +1027,7 @@ pub fn refresh_blocking_with_budget(
     // Track ids already rewritten earlier in this pass (for example a file inside a renamed dir).
     let mut rewritten_old_ids: HashSet<String> = HashSet::new();
     let mut next_cursor: Option<String> = None;
+    let mut looked_up = false;
 
     for (id, rec) in local_entries {
         if rewritten_old_ids.contains(&id) {
@@ -1107,12 +1108,15 @@ pub fn refresh_blocking_with_budget(
             Err(_) => {}
         }
 
-        // Path is absent (or replaced by the wrong kind).
-        if Instant::now() >= pass_deadline {
+        // Path is absent (or replaced by the wrong kind). Even a pass that had no time left when it
+        // got here looks one up, or on a slow machine the same one would be next forever. That
+        // lookup knows the deadline too and stops at its first step.
+        if looked_up && Instant::now() >= pass_deadline {
             report.budget_hit = true;
             next_cursor = Some(id.clone());
             break;
         }
+        looked_up = true;
 
         let existing_stored = initial_sidecar.entries.get(&id).cloned();
 
@@ -2229,6 +2233,49 @@ mod tests {
             Some("missing"),
             "unmarked missing favourite must run ahead of already-marked entries"
         );
+    }
+
+    #[test]
+    fn a_pass_without_any_time_still_looks_up_one_missing_entry() {
+        let dir = make_disk_tempdir();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = Paths::under(dir.path()).with_home(&home);
+        let files: Vec<_> = (0..3).map(|i| home.join(format!("star-{i}.md"))).collect();
+        for file in &files {
+            std::fs::write(file, b"x").unwrap();
+            if birth_time(file).is_none() || !supports_stable_file_identity(file) {
+                return;
+            }
+            seed_favorite(&paths, "tower", file, FavoriteKind::File, None, false);
+        }
+        refresh_blocking(&paths, "tower");
+        for file in &files {
+            std::fs::remove_file(file).unwrap();
+        }
+        let none = RefreshBudget {
+            max_time_per_pass: Duration::ZERO,
+            ..RefreshBudget::default()
+        };
+        let marked = || {
+            let sidecar = load_sidecar(&paths);
+            sidecar
+                .entries
+                .values()
+                .filter(|entry| entry.gone.is_some())
+                .count()
+        };
+        for expected in 1..=3 {
+            assert!(refresh_blocking_with_budget(&paths, "tower", none).budget_hit);
+            assert_eq!(marked(), expected);
+        }
+        // And round and round once all of them are marked.
+        let mut cursors = HashSet::new();
+        for _ in 0..3 {
+            refresh_blocking_with_budget(&paths, "tower", none);
+            cursors.insert(load_sidecar(&paths).scan_cursor);
+        }
+        assert_eq!(cursors.len(), 3, "{cursors:?}");
     }
 
     #[test]
