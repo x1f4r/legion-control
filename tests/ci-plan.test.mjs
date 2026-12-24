@@ -184,7 +184,7 @@ test('main packs and updates the app for every change to it or to its node, and 
   const everything = appPlan(null, graph);
   assert.equal(everything.rust && everything.android, true);
   assert.deepEqual(JSON.parse(everything.macos), ['bundle', 'update']);
-  assert.deepEqual(JSON.parse(appPlan(['rust-toolchain.toml'], graph).macos), ['bundle+update'], 'one macOS runner for a pull request');
+  assert.deepEqual(JSON.parse(appPlan(['rust-toolchain.toml'], graph).macos), ['bundle+update'], 'one runner for each system in a pull request');
   assert.deepEqual(appPlan(['crates/legion-link/src/link.rs'], graph, { main: true }), everything);
   assert.deepEqual(appPlan(['apps/ui/app.js'], graph, { main: true }), everything);
   assert.deepEqual(appPlan(['crates/legion-doors/src/lib.rs'], graph, { main: true }), everything);
@@ -222,8 +222,11 @@ test('the jobs of the app are left out the same way, each with all of its parts'
   const app = (passed, ...changed) => appPlan(ALL, graph, { files: now(...changed), passed });
   const first = app(new Set());
   const keys = JSON.parse(first.keys);
-  assert.deepEqual(Object.keys(keys).sort(), ['android', 'ios', 'ipa', 'linux-bundle', 'linux-update', 'macos-bundle+update', 'rust', 'windows-bundle', 'windows-update']);
-  const passed = new Set(Object.values(keys));
+  assert.deepEqual(Object.keys(keys).sort(), ['android', 'ios', 'ipa', 'linux-bundle+update', 'macos-bundle+update', 'rust', 'windows-bundle+update']);
+  // What a job leaves behind is named after each of its parts.
+  const passed = new Set(Object.values(keys).flatMap(key => key.split('+')));
+  assert.deepEqual([...passed].map(name => /^passed-app-(.*)-[0-9a-f]{40}$/.exec(name)[1]).sort(), Object.keys(appJobs(graph)).sort());
+  for (const key of Object.values(keys)) assert.ok(key.length <= 512 && !key.includes(','), 'GitHub takes no other cache names');
   const again = (...changed) => Object.entries(app(passed, ...changed)).filter(([job, value]) => !['keys', 'distros', 'phone'].includes(job) && value !== false && value !== '[]')
     .map(([job, value]) => value === true ? job : `${job} ${JSON.parse(value).join(' ')}`);
   assert.deepEqual(again(), []);
@@ -232,9 +235,9 @@ test('the jobs of the app are left out the same way, each with all of its parts'
   const src = 'apps/legion-app/src-tauri';
   assert.deepEqual(again(`${src}/gen/apple/project.yml`), ['rust', 'ipa', 'ios iphone ipad']);
   assert.deepEqual(again(`${src}/gen/android/app/build.gradle.kts`), ['rust', 'android'], 'also where only the build for phones asks for it');
-  assert.deepEqual(again(`${src}/src/content.rs`), ['rust', 'android', 'linux bundle', 'ios iphone ipad', 'macos bundle+update', 'windows bundle']);
+  assert.deepEqual(again(`${src}/src/content.rs`), ['rust', 'android', 'linux bundle', 'ios iphone', 'macos app', 'windows app'], 'the package, its update and the second device passed already');
   // One that failed left nothing behind.
-  passed.delete(keys['linux-update']);
+  passed.delete([...passed].find(name => name.startsWith('passed-app-linux-update-')));
   assert.deepEqual(again(), ['linux update']);
 });
 
@@ -260,9 +263,9 @@ test('only a pull request asks what passed before, and only for itself', () => {
   const answer = ask => (command, args) => command === 'git' ? tree : ask(args[1]);
   const before = passedBefore('.', env, answer(query => {
     assert.match(query, /^repos\/owner\/name\/actions\/caches\?key=passed-&ref=refs\/pull\/7\/merge&/);
-    return 'passed-one-1\npassed-two-2\n';
+    return 'passed-one-1\npassed-two-2+passed-three-3\n';
   }));
-  assert.deepEqual(before, { files: [['Cargo.lock', '100644 blob abc'], ['a file', '100755 blob def']], passed: new Set(['passed-one-1', 'passed-two-2']) });
+  assert.deepEqual(before, { files: [['Cargo.lock', '100644 blob abc'], ['a file', '100755 blob def']], passed: new Set(['passed-one-1', 'passed-two-2', 'passed-three-3']) });
   const refused = passedBefore('.', env, answer(() => { throw new Error('HTTP 403'); }));
   assert.equal(refused.passed.size, 0, 'without an answer everything runs');
   assert.equal(refused.files.length, 2);
@@ -288,7 +291,7 @@ test('of every job it says why it runs or not', () => {
   assert.match(heard(options => appPlan(['docs/legion/files.md'], graph, options))['windows-bundle'], /^false nothing/);
   assert.ok(Object.values(heard(options => appPlan(null, graph, options))).every(each => each === 'true everything runs'));
   const all = appPlan(ALL, graph, { files: now(), passed: new Set() });
-  const passed = new Set([JSON.parse(all.keys).ios]);
+  const passed = new Set(JSON.parse(all.keys).ios.split('+'));
   const again = heard(options => appPlan(ALL, graph, { files: now(), passed, ...options }));
   for (const job of ['ios-iphone', 'ios-ipad']) assert.match(again[job], /^false passed on an earlier push/);
   assert.match(again.ipa, /^true/);

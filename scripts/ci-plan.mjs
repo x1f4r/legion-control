@@ -17,7 +17,8 @@
 //
 // A job that passed on an earlier push of the pull request is left out too, as long as every file
 // that concerns it still has the contents it passed with. Such a job leaves a cache behind that is
-// named after them (.github/actions/passed), and `keys` has the name each job is to use.
+// named after them (.github/actions/passed), and `keys` has the name each job is to use. A job that
+// does several things at once is named after each of them.
 //
 // The log says of every job why it runs or not, and so does the summary of the run, once.
 import { execFileSync } from 'node:child_process';
@@ -152,6 +153,9 @@ export function keyOf(job, concerns, files) {
   return `passed-${job}-${hash.digest('hex').slice(0, 40)}`;
 }
 
+/** One name for the records of all that a job did. passedBefore takes it apart again. */
+const joined = records => records.filter(Boolean).join('+') || undefined;
+
 /** Whether a job is to run and why, given the first file that asks for it, or true, and its key. */
 function verdict(cause, passed, otherwise = 'nothing that concerns it changed') {
   if (!cause) return [false, otherwise];
@@ -277,43 +281,46 @@ export function appJobs(graph, uses = jobUses()) {
 /**
  * The jobs of the app workflow to run: those a pull request or a push to main concerns, or all. A
  * preview is packed only by a job that has seen both the bundle and the update work. A pull request
- * asks for one macOS runner rather than two, since it often waits longer for those than they work.
+ * has one job for each system, which builds the app once for all of its parts.
  */
 export function appPlan(changed, graph, { main = false, preview = false, files, passed, uses, tell = () => {} } = {}) {
   const all = appJobs(graph, uses);
-  const causes = Object.fromEntries(Object.entries(all).map(([job, { from, when }]) => [job, changed ? changed.find(main ? from : when) : true]));
-  const jobs = Object.keys(all).filter(job => causes[job]);
-  const parts = group => jobs.filter(job => job.startsWith(`${group}-`)).map(job => job.slice(group.length + 1));
-  // The job that makes the release bundle also does what the one for the app alone does.
-  const phases = group => {
-    const own = parts(group).filter((part, _, all) => part !== 'app' || !all.includes('bundle'));
-    const together = preview || (group === 'macos' && changed && !main);
-    return together && own.length ? [own.join('+')] : own;
+  // Each part has a record of its own, so that a later push repeats only what its changes concern.
+  const records = Object.fromEntries(Object.entries(all).map(([part, { when }]) => [part, keyOf(`app-${part}`, when, files)]));
+  const needed = new Set();
+  for (const [part, { from, when }] of Object.entries(all)) {
+    const cause = changed ? changed.find(main ? from : when) : true;
+    const otherwise = changed && !main && changed.some(from) ? 'main runs it after the merge, or start this workflow by hand' : undefined;
+    const [runs, why] = verdict(cause, passed?.has(records[part]), otherwise);
+    if (runs) needed.add(part);
+    tell(part, runs, why);
+  }
+  const keys = {};
+  // The parts of a system in the jobs they are done by. `beside` are done with a part, by its job.
+  const phases = (group, beside = {}) => {
+    let own = [...needed].filter(part => part.startsWith(`${group}-`)).map(part => part.slice(group.length + 1));
+    // The job that makes the release bundle also does what the one for the app alone does.
+    if (own.includes('bundle')) own = own.filter(part => part !== 'app');
+    if (own.length && (preview || (changed && !main))) own = [own.join('+')];
+    for (const phase of own) {
+      const parts = phase.split('+').flatMap(part => [`${group}-${part}`, ...(beside[part] ?? []).filter(other => needed.has(other))]);
+      keys[`${group}-${phase}`] = joined(parts.map(part => records[part]));
+    }
+    return JSON.stringify(own);
   };
-  // Whether a job has not passed yet with what concerns any part of it.
-  const keys = {}, before = new Set();
-  const again = (name, ...parts) => {
-    keys[name] = keyOf(`app-${name}`, any(...parts.map(part => all[part].when)), files);
-    if (!passed?.has(keys[name])) return true;
-    parts.forEach(part => before.add(part));
-    return false;
-  };
-  const phasesAgain = group => JSON.stringify(phases(group).filter(phase => again(`${group}-${phase}`,
-    ...phase.split('+').map(part => `${group}-${part}`),
-    ...phase.includes('bundle') ? [{ linux: 'distros' }[group] ?? `${group}-app`] : [])));
-  const outputs = {
-    rust: jobs.includes('rust') && again('rust', 'rust'),
-    android: jobs.includes('android') && again('android', 'android', 'phone'), phone: jobs.includes('phone'),
-    ipa: jobs.includes('ipa') && again('ipa', 'ipa'),
-    linux: phasesAgain('linux'), ios: JSON.stringify(again('ios', 'ios-iphone', 'ios-ipad') ? parts('ios') : []), macos: phasesAgain('macos'), windows: phasesAgain('windows'),
-    distros: ['ubuntu:22.04', 'ubuntu:26.04', ...jobs.includes('distros') ? ['debian:12', 'debian:13', 'ubuntu:24.04'] : []].join(' '),
+  const devices = ['iphone', 'ipad'].filter(device => needed.has(`ios-${device}`));
+  const [android, phone, rust, ipa] = ['android', 'phone', 'rust', 'ipa'].map(part => needed.has(part));
+  keys.rust = records.rust;
+  keys.ipa = records.ipa;
+  keys.android = joined([records.android, ...phone ? [records.phone] : []]);
+  keys.ios = joined(devices.map(device => records[`ios-${device}`]));
+  return {
+    rust, android: android || phone, phone, ipa,
+    linux: phases('linux', { bundle: ['distros'] }), ios: JSON.stringify(devices),
+    macos: phases('macos', { bundle: ['macos-app'] }), windows: phases('windows', { bundle: ['windows-app'] }),
+    distros: ['ubuntu:22.04', 'ubuntu:26.04', ...needed.has('distros') ? ['debian:12', 'debian:13', 'ubuntu:24.04'] : []].join(' '),
     keys: JSON.stringify(keys),
   };
-  for (const [job, { from }] of Object.entries(all)) {
-    const otherwise = changed && !main && changed.some(from) ? 'main runs it after the merge, or start this workflow by hand' : undefined;
-    tell(job, ...verdict(causes[job], before.has(job), otherwise));
-  }
-  return outputs;
 }
 
 const isWorkflow = file => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file);
@@ -351,7 +358,7 @@ export function passedBefore(root = '.', env = process.env, run = execFileSync) 
   } catch (error) {
     console.error(`Could not ask which jobs passed before, so none is left out for that: ${error.message}`);
   }
-  return { files, passed: new Set(passed) };
+  return { files, passed: new Set(passed.flatMap(name => name.split('+'))) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
