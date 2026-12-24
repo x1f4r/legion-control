@@ -4437,7 +4437,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    // The clock only moves while every stream waits, so no stream parks in the middle of a read
+    // because the machine is busy, and the 60 waits for a batch to park take no time.
+    #[tokio::test(start_paused = true)]
     async fn parked_streams_trim_buffers_cap_lru_and_stay_cheap_at_scale() {
         // A shared read-only fixture keeps the same byte at every file offset.
         // Generate it once, outside the per-stream loops and RSS measurement.
