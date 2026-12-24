@@ -1439,6 +1439,7 @@ fn apply_path_change_blocking_with_timeout(
         )
     })?;
     let canonical = file.to_toml_string();
+    crate::fav_identity::announce_rewritten_ids_blocking(paths, &report.rewritten_ids, &file, node);
     #[cfg(test)]
     run_path_change_before_write_hook(&lock_path);
     write_backup_if_present(paths, Some(&bytes_before))?;
@@ -6425,6 +6426,58 @@ target = "unknown_peer"
             let expected_id = favorite_id("tower", &canon_to_resolved.to_string_lossy());
             assert!(after.entries.contains_key(&expected_id));
         }
+    }
+
+    /// A command that ends between the two writes must not leave a favourite without an identity.
+    #[test]
+    fn a_moved_favourite_has_its_identity_before_its_new_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(&home);
+        let (old, new) = (home.join("plan.md"), home.join("roadmap.md"));
+        std::fs::write(&old, "# Plan").unwrap();
+        let id_of = |path: &Path| favorite_id("tower", &path.to_string_lossy());
+        let mut record = sample_record("plan", "2026-01-10T10:00:00.000Z", "tower");
+        record.machine = "tower".to_owned();
+        record.path = old.to_string_lossy().into_owned();
+        let mut favorites = FavoritesFile::default();
+        favorites.entries.insert(id_of(&old), record.clone());
+        write_favorites_for_test(&paths, &favorites);
+        crate::fav_identity::record_entry_blocking(&paths, &id_of(&old), &record, &old);
+        std::fs::rename(&old, &new).unwrap();
+
+        let identities = {
+            let paths = paths.clone();
+            move || crate::fav_identity::load_sidecar(&paths).entries
+        };
+        let index = identities()[&id_of(&old)].index;
+        let ids = [id_of(&old), id_of(&new)];
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        PATH_CHANGE_BEFORE_WRITE_HOOK.with(|slot| {
+            let (seen, identities, ids) = (seen.clone(), identities.clone(), ids.clone());
+            *slot.borrow_mut() = Some(Box::new(move |_| {
+                let now = identities();
+                assert_eq!(ids.each_ref().map(|id| now[id].index), [index, index]);
+                seen.set(true);
+            }));
+        });
+        let report = apply_path_change_blocking(
+            &paths,
+            "tower",
+            PathChange::Moved {
+                from: old.to_string_lossy().into_owned(),
+                to: new.to_string_lossy().into_owned(),
+                is_dir: false,
+            },
+        )
+        .unwrap();
+        PATH_CHANGE_BEFORE_WRITE_HOOK.with(|slot| slot.borrow_mut().take());
+        assert!(seen.get());
+        assert_eq!(report.moved, 1);
+        let after = identities();
+        assert_eq!(after.keys().collect::<Vec<_>>(), [&ids[1]]);
+        assert_eq!(after[&ids[1]].index, index);
     }
 
     #[test]

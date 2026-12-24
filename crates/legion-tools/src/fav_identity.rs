@@ -376,6 +376,28 @@ pub fn apply_rewritten_ids_blocking(
     favorites: &FavoritesFile,
     node_name: &str,
 ) {
+    rewrite_ids_blocking(paths, rewritten, favorites, node_name, false);
+}
+
+/// Records the identities under their new ids before `favorites.toml` names those, and keeps the
+/// old ones. `legion fav.list` ends while a refresh may still be running: one that ended between the
+/// two files would leave a favourite nobody knows the identity of, to be lost at its next move.
+pub fn announce_rewritten_ids_blocking(
+    paths: &Paths,
+    rewritten: &[(String, String)],
+    favorites: &FavoritesFile,
+    node_name: &str,
+) {
+    rewrite_ids_blocking(paths, rewritten, favorites, node_name, true);
+}
+
+fn rewrite_ids_blocking(
+    paths: &Paths,
+    rewritten: &[(String, String)],
+    favorites: &FavoritesFile,
+    node_name: &str,
+    keep_old: bool,
+) {
     if rewritten.is_empty() {
         return;
     }
@@ -385,12 +407,9 @@ pub fn apply_rewritten_ids_blocking(
     let mut sidecar = load_sidecar(paths);
     let mut changed = false;
     for (old_id, new_id) in rewritten {
-        let prev = if old_id != new_id {
-            sidecar.entries.remove(old_id)
-        } else {
-            sidecar.entries.get(old_id).cloned()
-        };
-        if prev.is_some() && old_id != new_id {
+        let prev = sidecar.entries.get(old_id).cloned();
+        if !keep_old && prev.is_some() && old_id != new_id {
+            sidecar.entries.remove(old_id);
             changed = true;
         }
         if let Some(rec) = favorites.entries.get(new_id)
