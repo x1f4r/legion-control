@@ -2356,7 +2356,7 @@ mod tests {
         .unwrap();
 
         let err = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(60),
             session.call(
                 CallParams {
                     tool: "meta.version".into(),

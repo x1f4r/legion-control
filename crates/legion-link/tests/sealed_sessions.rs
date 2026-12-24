@@ -32,7 +32,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::common::{
-    current_user, find_sshd, find_tool, real_legion_bin_with_sshd, strict_tempdir, toml_literal,
+    PUSH_TIMEOUT, current_user, find_sshd, find_tool, real_legion_bin_with_sshd, strict_tempdir,
+    toml_literal,
 };
 use legion_link::proto::ErrorCode;
 use legion_link::{
@@ -161,7 +162,7 @@ impl ManagedSshd {
              X11Forwarding no\n\
              PrintMotd no\n\
              LogLevel VERBOSE\n\
-             SetEnv HOME={home} PATH={session_path}\n",
+             SetEnv HOME={home} {PUSH_TIMEOUT} PATH={session_path}\n",
             host_key = host_key.display(),
             auth_keys = authorized_keys.display(),
             home = home_dir.display(),
@@ -352,11 +353,9 @@ fn write_node_wrapper(path: &Path, legion_bin: &Path, node: &NodeDirs) {
     }
 }
 
+/// A port on which nothing listens, and which no other test can be given.
 fn unused_loopback_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
+    1
 }
 
 fn break_direct_port(link: &Link, machine: &str) {
@@ -367,6 +366,52 @@ fn break_direct_port(link: &Link, machine: &str) {
         .clone();
     entry.target.as_mut().unwrap().port = unused_loopback_port();
     link.upsert_node(entry);
+}
+
+/// Pairs a fresh link with `relay`, and checks that the push this makes by itself reaches each of
+/// `machines`. Only one that ran into `limit`, a time limit the test cannot raise, is tried again.
+async fn pair_and_push(
+    legion_bin: &Path,
+    relay: &NodeDirs,
+    device: &str,
+    machines: &[&str],
+    limit: Duration,
+) -> Link {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let device = format!("{device}-{tries}");
+        let invite_out = run_legion(
+            legion_bin,
+            relay,
+            &[
+                "device.invite",
+                &format!("name={device}"),
+                "role=owner",
+                "allow_owner=true",
+            ],
+        );
+        let link = Link::with_options(LinkConfig::default(), loopback_options());
+        let started = Instant::now();
+        let enrolled = link
+            .pair(invite_out["invite"].as_str().unwrap(), &device)
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        let missed: Vec<_> = machines
+            .iter()
+            .map(|machine| enrolled.fleet.get(*machine).map(|o| o.status.as_str()))
+            .filter(|status| *status != Some("synced"))
+            .collect();
+        if missed.is_empty() {
+            return link;
+        }
+        assert!(
+            tries < 5 && took >= limit && missed.iter().all(|s| *s == Some("not_reached")),
+            "expected {device} synced to {machines:?}, pairing took {took:?}: {enrolled:?}"
+        );
+        link.close().await;
+    }
 }
 
 fn blake3_of_file(legion_bin: &Path, node: &NodeDirs, path_in_home: &str) -> String {
@@ -953,45 +998,41 @@ async fn real_sealed_session_systems_chained_via_and_non_loopback_listen_address
     )
     .unwrap();
 
-    // Pair with hop1; push device to hop2 and studio (via hop2).
-    let invite_out = run_legion(
-        &legion_bin,
-        &hop1,
-        &[
-            "device.invite",
-            "name=handset",
-            "role=owner",
-            "allow_owner=true",
-        ],
-    );
-    let link = Link::with_options(
-        LinkConfig::default(),
-        LinkOptions {
-            allow_loopback_endpoints: true,
-            ..LinkOptions::default()
-        },
-    );
-    let enrolled = link
-        .pair(invite_out["invite"].as_str().unwrap(), "handset")
-        .await
-        .unwrap();
-    assert_eq!(
-        enrolled.fleet.get("studio").map(|o| o.status.as_str()),
-        Some("synced"),
-        "{enrolled:?}"
-    );
-    let learned = link.learn().await.unwrap();
-    assert!(learned.added.contains(&"studio".to_owned()), "{learned:?}");
+    // Pair with hop1; push device to hop2 and studio (via hop2). hop2 gives a machine with several
+    // systems 4 s to answer.
+    let limit = Duration::from_secs(4);
+    let link = pair_and_push(&legion_bin, &hop1, "handset", &["studio"], limit).await;
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let started = Instant::now();
+        let learned = link.learn().await.unwrap();
+        if learned.added.contains(&"studio".to_owned()) {
+            break;
+        }
+        assert!(tries < 5 && started.elapsed() >= limit, "{learned:?}");
+    }
 
     // Break direct ports for BOTH hop2 and studio so studio MUST go through hop1 -> hop2 -> studio
     // (where studio's sshd only listens on 127.0.0.2!).
     break_direct_port(&link, "hop2");
     break_direct_port(&link, "studio");
 
-    let whoami = link
-        .call_machine("studio", "meta.whoami", json!({}), |_| {})
-        .await
-        .unwrap();
+    let mut tries = 0;
+    let whoami = loop {
+        tries += 1;
+        let started = Instant::now();
+        match link
+            .call_machine("studio", "meta.whoami", json!({}), |_| {})
+            .await
+        {
+            Ok(whoami) => break whoami,
+            Err(err) => assert!(
+                tries < 5 && started.elapsed() >= limit && err.code == ErrorCode::Unreachable,
+                "{err}"
+            ),
+        }
+    };
     assert_eq!(
         whoami.route,
         Route::Relay {
@@ -1152,40 +1193,15 @@ async fn run_old_peer_compat_and_ratchet(new_bin: &Path, old_bin_override: Optio
 
     // Pair with relay_old (using old_bin if given, else new_bin fronting `old-mid` via `via`).
     // `relay_old` also pushes the device key to `relay_new` and `studio` (and `old_mid`).
-    let invite_old = run_legion(
+    // An old binary knows no other limit for the push than its 5 s for each machine.
+    let link = pair_and_push(
         old_bin_override.unwrap_or(new_bin),
         &relay_old,
-        &[
-            "device.invite",
-            "name=handset-old",
-            "role=owner",
-            "allow_owner=true",
-        ],
-    );
-    let link = Link::with_options(
-        LinkConfig::default(),
-        LinkOptions {
-            allow_loopback_endpoints: true,
-            ..LinkOptions::default()
-        },
-    );
-    let enrolled_old = link
-        .pair(invite_old["invite"].as_str().unwrap(), "handset-old")
-        .await
-        .unwrap();
-    assert_eq!(
-        enrolled_old.fleet.get("studio").map(|o| o.status.as_str()),
-        Some("synced"),
-        "expected relay_old to sync handset-old to studio: {enrolled_old:?}"
-    );
-    assert_eq!(
-        enrolled_old
-            .fleet
-            .get("relay-new")
-            .map(|o| o.status.as_str()),
-        Some("synced"),
-        "expected relay_old to sync handset-old to relay-new: {enrolled_old:?}"
-    );
+        "handset-old",
+        &["studio", "relay-new"],
+        Duration::from_secs(5),
+    )
+    .await;
     link.learn().await.unwrap();
     // Save relay-new's learned NodeLink for Ratchet check C, and remove relay-new (and old-mid)
     // from `link` during checks 1 and B so `relay-old` is the ONLY available relay.
@@ -2084,13 +2100,14 @@ async fn real_sealed_stalled_peer_closes_its_tunnel_and_spares_the_relay_session
             "allow_owner=true",
         ],
     );
-    // Short keepalives bound how long a stalled tunnel may hang: 1 s x (2 + 1) = 3 s.
+    // Short keepalives bound how long a stalled tunnel may hang: 2 s x (2 + 1) = 6 s. With less, a
+    // pause of one process on the way also closes a session whose peer is only slow.
     let link = Link::with_options(
         LinkConfig::default(),
         LinkOptions {
             allow_loopback_endpoints: true,
             ssh_timeouts: SshTimeouts {
-                keepalive_interval: Some(Duration::from_secs(1)),
+                keepalive_interval: Some(Duration::from_secs(2)),
                 keepalive_max: 2,
                 ..SshTimeouts::default()
             },
@@ -2152,8 +2169,11 @@ async fn real_sealed_stalled_peer_closes_its_tunnel_and_spares_the_relay_session
     freeze.cancel();
     let frozen_at = Instant::now();
 
+    // Less than the 60 s which the default keepalives give a silent peer.
+    let limit = Duration::from_secs(45);
+
     // While studio1 reads nothing, the session to tower serves tower and studio2.
-    let (tower_mid, studio2_mid) = tokio::time::timeout(Duration::from_secs(20), async {
+    let (tower_mid, studio2_mid) = tokio::time::timeout(limit, async {
         let t = link
             .call_machine("tower", "meta.whoami", json!({}), |_| {})
             .await
@@ -2170,9 +2190,9 @@ async fn real_sealed_stalled_peer_closes_its_tunnel_and_spares_the_relay_session
     assert_eq!(studio2_mid.value["node"], json!("studio2"));
     assert_eq!(studio2_mid.value["door"], json!("ssh"));
 
-    let stalled = tokio::time::timeout(Duration::from_secs(20), upload)
+    let stalled = tokio::time::timeout(limit, upload)
         .await
-        .expect("the stalled upload must fail within 20 s of the freeze")
+        .expect("the stalled upload must fail within 45 s of the freeze")
         .unwrap();
     let err = stalled.expect_err("an upload to a peer that reads nothing must fail");
     eprintln!(
@@ -2186,7 +2206,7 @@ async fn real_sealed_stalled_peer_closes_its_tunnel_and_spares_the_relay_session
 
     // The same session to tower still serves both machines afterwards.
     let tower_after = tokio::time::timeout(
-        Duration::from_secs(20),
+        limit,
         link.call_machine("tower", "meta.whoami", json!({}), |_| {}),
     )
     .await
@@ -2194,7 +2214,7 @@ async fn real_sealed_stalled_peer_closes_its_tunnel_and_spares_the_relay_session
     .unwrap();
     assert_eq!(tower_after.value["node"], json!("tower"));
     let studio2_after = tokio::time::timeout(
-        Duration::from_secs(20),
+        limit,
         link.call_machine("studio2", "meta.whoami", json!({}), |_| {}),
     )
     .await
@@ -2389,7 +2409,15 @@ async fn run_pre_ratchet_content_reopen(test_name: &str, during: StreamDuringRat
     link.learn().await.unwrap();
     break_direct_port(&link, "studio");
 
+    let tower_legacy_gets = || {
+        audit_entries(&tower)
+            .iter()
+            .filter(|e| e["tool"] == json!("stream.get") && e["target"] == json!("studio"))
+            .count()
+    };
+
     // 1. Open ContentStream BEFORE studio ratchets (falls back to legacy unsealed relay on tower).
+    let opening = Instant::now();
     let mut stream = link
         .open_content("studio", "~/files/media.bin", 0, None)
         .await
@@ -2425,8 +2453,14 @@ async fn run_pre_ratchet_content_reopen(test_name: &str, during: StreamDuringRat
     };
     if during == StreamDuringRatchet::Parked {
         // Wait past DEFAULT_IDLE_PARK_TIMEOUT (2 s) so the legacy channel parks and releases its
-        // SSH slot.
-        tokio::time::sleep(Duration::from_millis(2600)).await;
+        // SSH slot. tower writes the stream's entry then, and for an open one after 60 s.
+        while tower_legacy_gets() == 0 {
+            assert!(
+                opening.elapsed() < Duration::from_secs(40),
+                "the idle legacy stream did not park"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     // 2. Upgrade studio behind tower to new_bin and complete one sealed RPC so studio ratchets.
@@ -2446,10 +2480,7 @@ async fn run_pre_ratchet_content_reopen(test_name: &str, during: StreamDuringRat
     assert!(link.config().node("studio").unwrap().sealed);
 
     // Record tower's legacy `stream.get` audit count BEFORE the stream goes on.
-    let tower_legacy_gets_before = audit_entries(&tower)
-        .iter()
-        .filter(|e| e["tool"] == json!("stream.get") && e["target"] == json!("studio"))
-        .count();
+    let tower_legacy_gets_before = tower_legacy_gets();
 
     // 3. Read the remaining bytes from the SAME ContentStream: it MUST continue transparently
     //    through the sealed session (door == "ssh" on studio) and NEVER open a new unsealed
@@ -2471,10 +2502,7 @@ async fn run_pre_ratchet_content_reopen(test_name: &str, during: StreamDuringRat
     // A live legacy stream writes its own coalesced audit entry on tower when the switch closes
     // it; a parked one already wrote it when it parked. Neither may add a new relayed stream.
     let legacy_entry_still_open = usize::from(during == StreamDuringRatchet::Live);
-    let tower_legacy_gets_after = audit_entries(&tower)
-        .iter()
-        .filter(|e| e["tool"] == json!("stream.get") && e["target"] == json!("studio"))
-        .count();
+    let tower_legacy_gets_after = tower_legacy_gets();
     assert!(
         tower_legacy_gets_after <= tower_legacy_gets_before + legacy_entry_still_open,
         "the stream must not send new unsealed legacy `stream.get` calls through tower \

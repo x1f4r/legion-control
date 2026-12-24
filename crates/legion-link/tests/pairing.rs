@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
 use crate::common::{
-    current_user, find_sshd, find_tool, real_legion_bin_with_sshd, strict_tempdir, toml_literal,
+    PUSH_TIMEOUT, current_user, find_sshd, find_tool, real_legion_bin_with_sshd, strict_tempdir,
+    toml_literal,
 };
 use legion_link::proto::{ErrorCode, PROTOCOL};
 use legion_link::session::TransportHandle;
@@ -137,7 +138,7 @@ impl ThrowawaySshd {
                  X11Forwarding no\n\
                  PrintMotd no\n\
                  LogLevel VERBOSE\n\
-                 SetEnv HOME={home}\n",
+                 SetEnv HOME={home} {PUSH_TIMEOUT}\n",
                 host_key = host_key.display(),
                 auth_keys = authorized_keys.display(),
                 home = home_dir.display(),
@@ -563,12 +564,13 @@ async fn real_sshd_late_enrolment_confirmation_and_retry_recover_cleanly() {
         let inv = invite_a_text.clone();
         tokio::spawn(async move { link.pair(&inv, "late-phone").await })
     };
+    // The client may give up before the marker is there: the server has the request by then.
     late_handover
         .wait_received(
             1,
             "late-enrolment test: server received client enrolment request while config.lock held",
             &sshd,
-            Some(&first_task),
+            None::<&tokio::task::JoinHandle<()>>,
         )
         .await;
 

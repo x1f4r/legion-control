@@ -880,7 +880,7 @@ mod tests {
 
     use super::*;
     use crate::limit::ConcurrencyLimits;
-    use crate::tickets::{TicketConfig, TicketRequest};
+    use crate::tickets::TicketRequest;
 
     async fn collect_body(mut body: ContentBody) -> Result<Vec<u8>, std::io::Error> {
         let mut out = Vec::new();
@@ -1717,12 +1717,7 @@ mod tests {
         denied.store(false, Ordering::Release);
 
         // 3) Hard absolute TTL expiring mid-stream -> aborts stream.
-        let short_tickets = Arc::new(TicketTable::with_config(TicketConfig {
-            sliding_ttl: Duration::from_millis(200),
-            absolute_ttl: Duration::from_millis(80),
-            ..TicketConfig::default()
-        }));
-        let t3 = short_tickets
+        let t3 = tickets
             .issue(TicketRequest {
                 holder: "h-ttl".to_owned(),
                 principal: "p".to_owned(),
@@ -1731,26 +1726,21 @@ mod tests {
             })
             .unwrap();
         let resp = handle_request(
-            &short_tickets,
+            &tickets,
             &source,
             &Method::GET,
             &t3.id,
             &t3.file_name,
             None,
             &HeaderMap::new(),
-            ServeOptions {
-                corp: CorpPolicy::SameOrigin,
-                liveness_check_bytes: 1024 * 1024,
-                liveness_check_interval: Duration::from_millis(20),
-                ..ServeOptions::default()
-            },
+            opts,
             StreamHooks::default(),
         )
         .await;
         let mut body = resp.into_body();
         let first = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
         assert!(first.unwrap().is_ok());
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tickets.outlive_absolute_ttl(&t3.key_hash);
         let err = collect_body(body).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }

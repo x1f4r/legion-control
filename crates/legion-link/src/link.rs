@@ -10344,7 +10344,7 @@ mod tests {
             ..LinkConfig::default()
         };
         // Long enough for the call made within it, also on a busy machine.
-        let backoff = Duration::from_secs(1);
+        let backoff = Duration::from_secs(60);
         let opts = LinkOptions {
             unsynced_backoff: backoff,
             ..LinkOptions::default()
@@ -10474,6 +10474,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert("pi".to_owned(), Mode::AuthFailed);
+        let called = Instant::now();
         let r_unsynced = link
             .call_machine("pi", "sys.info", json!({}), |_| {})
             .await
@@ -10506,8 +10507,14 @@ mod tests {
         );
         assert_eq!(*opens.lock().unwrap().get("pi").unwrap_or(&0), 1);
 
-        // Once backoff expires and `pi` accepts the device key, direct route resumes.
-        tokio::time::sleep(backoff).await;
+        // Once backoff expires and `pi` accepts the device key, direct route resumes. Instead of
+        // waiting for the end of the backoff, move it to now.
+        {
+            let now = Instant::now();
+            let mut ends = link.inner.unsynced_until.lock().unwrap();
+            let end = ends.insert("pi".to_owned(), now).unwrap();
+            assert!((called + backoff..=now + backoff).contains(&end));
+        }
         modes.lock().unwrap().insert("pi".to_owned(), Mode::Ok);
         let r_recovered = link
             .call_machine("pi", "sys.info", json!({}), |_| {})

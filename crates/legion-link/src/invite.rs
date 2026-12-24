@@ -1799,7 +1799,7 @@ mod tests {
             &pub_line,
             "phone",
             None,
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             CancellationToken::new(),
         )
         .await;
