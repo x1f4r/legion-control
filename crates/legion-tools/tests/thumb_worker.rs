@@ -1741,6 +1741,8 @@ async fn external_sigkill_and_sigterm_do_not_poison_bad_cache() {
 
 #[cfg(unix)]
 async fn fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
+    use nix::sys::stat::Mode;
+
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -1822,12 +1824,9 @@ async fn fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
             let stage_jpg = swap_dir.join(format!(".stage_jpg_{iter}"));
             let stage_txt = swap_dir.join(format!(".stage_txt_{iter}"));
             if iter.is_multiple_of(2) {
-                let _ = std::process::Command::new("mkfifo")
-                    .arg(&stage_jpg)
-                    .status();
-                let _ = std::process::Command::new("mkfifo")
-                    .arg(&stage_txt)
-                    .status();
+                // Without starting a program, whose end sends a signal that can free a hanging open.
+                nix::unistd::mkfifo(&stage_jpg, Mode::S_IRWXU).unwrap();
+                nix::unistd::mkfifo(&stage_txt, Mode::S_IRWXU).unwrap();
             } else {
                 let _ = fs::write(&stage_jpg, &jpg_bytes);
                 let _ = fs::write(&stage_txt, "hello world\nsecond line\n");

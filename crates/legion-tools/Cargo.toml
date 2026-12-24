@@ -59,6 +59,10 @@ legion-core = { workspace = true, features = ["testing"] }
 legion-testkit = { workspace = true, features = ["media"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal"] }
 
+# A test makes its FIFOs itself instead of running mkfifo.
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
+
 [[test]]
 name = "tools"
 path = "tests/main.rs"
