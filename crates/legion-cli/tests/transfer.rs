@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{Home, PATIENCE, Run};
+use common::{Caller, Home, PATIENCE, Run};
 use legion_net::{RemoteOs, Subcommand, remote_command};
 use serde_json::{Value, json};
 
@@ -102,8 +102,20 @@ fn main() -> ExitCode {
             relayed_machine_refuses_transfer_with_relay_hint,
         ),
         (
-            "if_exists_modes_and_concurrent_rename_race",
-            if_exists_modes_and_concurrent_rename_race,
+            "if_exists_decides_what_a_file_does_to_the_one_already_there",
+            if_exists_decides_what_a_file_does_to_the_one_already_there,
+        ),
+        (
+            "if_exists_decides_what_a_tree_does_to_the_files_already_there",
+            if_exists_decides_what_a_tree_does_to_the_files_already_there,
+        ),
+        (
+            "a_rename_finishes_while_another_to_the_same_name_is_still_sending",
+            a_rename_finishes_while_another_to_the_same_name_is_still_sending,
+        ),
+        (
+            "two_renames_to_one_name_at_once_take_distinct_names",
+            two_renames_to_one_name_at_once_take_distinct_names,
         ),
         #[cfg(feature = "move-between-places")]
         (
@@ -116,8 +128,16 @@ fn main() -> ExitCode {
             move_between_places_is_refused_and_unadvertised,
         ),
         (
-            "background_transfer_outlives_caller_progress_owner_cancel_resume_and_paths",
-            background_transfer_outlives_caller_progress_owner_cancel_resume_and_paths,
+            "a_background_transfer_outlives_its_caller_and_its_progress_only_grows",
+            a_background_transfer_outlives_its_caller_and_its_progress_only_grows,
+        ),
+        (
+            "a_background_transfer_is_cancelled_only_by_its_owner_and_resumes",
+            a_background_transfer_is_cancelled_only_by_its_owner_and_resumes,
+        ),
+        (
+            "a_background_transfer_stays_inside_the_paths_of_its_role",
+            a_background_transfer_stays_inside_the_paths_of_its_role,
         ),
         (
             "favourites_two_node_convergence_auto_push_and_hostile_peer",
@@ -132,9 +152,34 @@ fn main() -> ExitCode {
             "older_v1_peer_copies_work_and_new_features_are_refused",
             older_v1_peer_copies_work_and_new_features_are_refused,
         ),
+        #[cfg(feature = "move-between-places")]
         (
-            "revoking_device_or_policy_stops_running_transfer_and_live_stream",
-            revoking_device_or_policy_stops_running_transfer_and_live_stream,
+            "a_background_move_needs_the_right_to_delete_the_source",
+            a_background_move_needs_the_right_to_delete_the_source,
+        ),
+        (
+            "removing_a_device_stops_its_background_transfer",
+            removing_a_device_stops_its_background_transfer,
+        ),
+        (
+            "downgrading_a_role_stops_its_background_transfer",
+            downgrading_a_role_stops_its_background_transfer,
+        ),
+        (
+            "revoking_a_role_stops_a_slow_put",
+            revoking_a_role_stops_a_slow_put,
+        ),
+        (
+            "revoking_a_role_stops_a_slow_get",
+            revoking_a_role_stops_a_slow_get,
+        ),
+        (
+            "revoking_a_role_stops_a_stalled_put",
+            revoking_a_role_stops_a_stalled_put,
+        ),
+        (
+            "a_policy_that_does_not_parse_stops_a_background_transfer",
+            a_policy_that_does_not_parse_stops_a_background_transfer,
         ),
         (
             "stale_partial_restart_reports_honest_per_attempt_progress",
@@ -160,8 +205,12 @@ fn main() -> ExitCode {
             move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop,
         ),
         (
-            "concurrent_same_machine_and_crossed_transfers_never_deadlock",
-            concurrent_same_machine_and_crossed_transfers_never_deadlock,
+            "many_transfers_within_one_machine_at_once_never_deadlock",
+            many_transfers_within_one_machine_at_once_never_deadlock,
+        ),
+        (
+            "transfers_that_cross_between_two_machines_never_deadlock",
+            transfers_that_cross_between_two_machines_never_deadlock,
         ),
     ];
     legion_testkit::main(tests, |test| test())
@@ -663,7 +712,7 @@ fn helper(args: &[String]) -> ExitCode {
                 let _ = std::io::copy(&mut (&mut input).take(limit), &mut child_in);
                 let _ = child_in.flush();
                 fs::write(ready_marker, b"paused").unwrap();
-                let wait_until = Instant::now() + Duration::from_secs(20);
+                let wait_until = Instant::now() + PATIENCE;
                 while !release_marker.exists() && Instant::now() < wait_until {
                     std::thread::sleep(Duration::from_millis(15));
                 }
@@ -1007,6 +1056,43 @@ fn transfer(home: &Home, args: Value, extra: &[&str]) -> Run {
     run_bounded(home, &line)
 }
 
+impl Caller {
+    /// `fs.transfer` with these arguments, as the owner.
+    fn transfer(&mut self, args: Value) -> Run {
+        self.call("fs.transfer", args)
+    }
+
+    /// The same, as another principal.
+    fn transfer_as(&mut self, principal: &str, args: Value) -> Run {
+        self.call_as(principal, "fs.transfer", args)
+    }
+
+    /// Waits until a background transfer `principal` may look at has moved its first bytes.
+    fn wait_until_moving(&mut self, principal: &str, job: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let status = ok(&self.call_as(principal, "job.status", json!({"id": job})));
+            if status["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the background transfer made no progress: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+/// Waits until `ready` holds, failing the test after [`PATIENCE`].
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !ready() {
+        assert!(Instant::now() < deadline, "gave up waiting until {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn ok(run: &Run) -> Value {
     assert_eq!(
         run.code, 0,
@@ -1025,17 +1111,18 @@ fn refused(run: &Run) -> Value {
     run.json()
 }
 
-/// Bytes that do not repeat in any short pattern, the same every run.
+/// Bytes that do not repeat in any short pattern, the same every run. Eight at a time, because an
+/// unoptimised test makes some tens of megabytes of them.
 fn data(len: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-    (0..len)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (state >> 33) as u8
-        })
-        .collect()
+    let mut state = seed;
+    let mut bytes = Vec::with_capacity(len + 8);
+    while bytes.len() < len {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bytes.extend_from_slice(&(mixed ^ (mixed >> 27)).to_le_bytes());
+    }
+    bytes.truncate(len);
+    bytes
 }
 
 /// Every file under `root`, by its relative path, with its bytes; directories with `None`.
@@ -1103,32 +1190,23 @@ fn files_go_every_way_and_land_inside_a_directory() {
         report
     );
 
+    let mut laptop_rpc = laptop.caller();
     // The same again is already there.
-    let again = ok(&transfer(
-        &laptop,
-        json!({"from": "~/report.bin", "to": "pi:~/projects"}),
-        &[],
-    ));
+    let again = ok(&laptop_rpc.transfer(json!({"from": "~/report.bin", "to": "pi:~/projects"})));
     assert_eq!(again["files_sent"], 0);
     assert_eq!(again["files_unchanged"], 1);
 
     // remote -> local, naming the destination itself, with parents made on the way
-    ok(&transfer(
-        &laptop,
-        json!({"from": "pi:~/projects/report.bin", "to": "~/back/again.bin"}),
-        &[],
-    ));
+    ok(&laptop_rpc.transfer(json!({"from": "pi:~/projects/report.bin", "to": "~/back/again.bin"})));
     assert_eq!(
         fs::read(laptop.home().join("back/again.bin")).unwrap(),
         report
     );
 
     // remote -> remote, relayed through this node; a path ending in / is a directory
-    let relayed = ok(&transfer(
-        &laptop,
-        json!({"from": "pi:~/projects/report.bin", "to": "tower:~/inbox/"}),
-        &[],
-    ));
+    let relayed =
+        ok(&laptop_rpc
+            .transfer(json!({"from": "pi:~/projects/report.bin", "to": "tower:~/inbox/"})));
     assert_eq!(relayed["to"], "tower:~/inbox/report.bin");
     assert_eq!(
         fs::read(tower.home().join("inbox/report.bin")).unwrap(),
@@ -1259,6 +1337,7 @@ fn delete_checksum_and_exclude_decide_what_changes() {
     let laptop = node("laptop");
     let pi = node("pi");
     fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    let mut laptop_rpc = laptop.caller();
     let src = laptop.home().join("site");
     fs::create_dir_all(src.join("old/sub")).unwrap();
     fs::create_dir_all(src.join("target/debug")).unwrap();
@@ -1282,17 +1361,12 @@ fn delete_checksum_and_exclude_decide_what_changes() {
 
     // Without delete, what the source dropped stays.
     fs::remove_dir_all(src.join("old")).unwrap();
-    let kept = ok(&transfer(
-        &laptop,
-        json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude}),
-        &[],
-    ));
+    let kept =
+        ok(&laptop_rpc.transfer(json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude})));
     assert_eq!(kept["deleted"], 0);
     assert!(dst.join("old/sub/stale.txt").exists());
-    let removed = ok(&transfer(
-        &laptop,
+    let removed = ok(&laptop_rpc.transfer(
         json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude, "delete": true}),
-        &[],
     ));
     assert_eq!(removed["deleted"], 3, "{removed}");
     assert!(!dst.join("old").exists());
@@ -1313,17 +1387,12 @@ fn delete_checksum_and_exclude_decide_what_changes() {
         .unwrap()
         .set_modified(time)
         .unwrap();
-    let by_time = ok(&transfer(
-        &laptop,
-        json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude}),
-        &[],
-    ));
+    let by_time =
+        ok(&laptop_rpc.transfer(json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude})));
     assert_eq!(by_time["files_sent"], 0, "{by_time}");
     assert_eq!(fs::read(dst.join("index.html")).unwrap(), b"<h1>one</h1>");
-    let by_hash = ok(&transfer(
-        &laptop,
+    let by_hash = ok(&laptop_rpc.transfer(
         json!({"from": "~/site", "to": "pi:~/site", "exclude": exclude, "checksum": true}),
-        &[],
     ));
     assert_eq!(by_hash["files_sent"], 1, "{by_hash}");
     assert_eq!(fs::read(dst.join("index.html")).unwrap(), b"<h1>two</h1>");
@@ -1573,12 +1642,12 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
     fs::write(laptop.home().join("a.txt"), data(2 * 1024 * 1024, 8)).unwrap();
     fs::create_dir_all(pi.home().join("secret")).unwrap();
     fs::write(pi.home().join("secret/key.txt"), b"k").unwrap();
+    let mut laptop_rpc = laptop.caller();
 
     // The destination confines agent:x to ~/projects.
-    let error = refused(&transfer(
-        &laptop,
+    let error = refused(&laptop_rpc.transfer_as(
+        "agent:x",
         json!({"from": "~/a.txt", "to": "pi:~/outside.txt"}),
-        &["--as", "agent:x"],
     ));
     assert_eq!(error["code"], "denied", "{error}");
     assert_eq!(error["machine"], "pi");
@@ -1587,10 +1656,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
         "{error}"
     );
     assert!(!pi.home().join("outside.txt").exists());
-    ok(&transfer(
-        &laptop,
+    ok(&laptop_rpc.transfer_as(
+        "agent:x",
         json!({"from": "~/a.txt", "to": "pi:~/projects/inside.txt"}),
-        &["--as", "agent:x"],
     ));
     let put = stream_lines(&pi)
         .into_iter()
@@ -1599,10 +1667,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
     assert_eq!(put["principal"], "agent:x");
 
     // A role without write may look but not put.
-    let error = refused(&transfer(
-        &laptop,
+    let error = refused(&laptop_rpc.transfer_as(
+        "reader",
         json!({"from": "~/a.txt", "to": "pi:~/projects/r.txt"}),
-        &["--as", "reader"],
     ));
     assert_eq!(error["code"], "denied");
     assert_eq!(error["machine"], "pi");
@@ -1610,10 +1677,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
         error["message"].as_str().unwrap().contains("fs.write"),
         "{error}"
     );
-    let error = refused(&transfer(
-        &laptop,
+    let error = refused(&laptop_rpc.transfer_as(
+        "reader",
         json!({"from": "~/projects", "to": "pi:~/projects/tree"}),
-        &["--as", "reader"],
     ));
     assert_eq!(
         (error["code"].as_str(), error["machine"].as_str()),
@@ -1622,10 +1688,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
     );
 
     // The source refuses too: agent:x may not read outside its paths on pi.
-    let error = refused(&transfer(
-        &laptop,
+    let error = refused(&laptop_rpc.transfer_as(
+        "agent:x",
         json!({"from": "pi:~/secret/key.txt", "to": "~/key.txt"}),
-        &["--as", "agent:x"],
     ));
     assert_eq!(
         (error["code"].as_str(), error["machine"].as_str()),
@@ -1633,11 +1698,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
         "{error}"
     );
     assert!(!laptop.home().join("key.txt").exists());
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "pi:~/secret", "to": "~/stolen"}),
-        &["--as", "agent:x"],
-    ));
+    let error = refused(
+        &laptop_rpc.transfer_as("agent:x", json!({"from": "pi:~/secret", "to": "~/stolen"})),
+    );
     assert_eq!(error["machine"], "pi", "{error}");
 
     // Legion's own configuration is admin's, whatever a role may write elsewhere.
@@ -1645,11 +1708,8 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
         "pi:{}",
         config_of(&pi).join("policy.toml").to_string_lossy()
     );
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "~/a.txt", "to": target}),
-        &["--as", "writer"],
-    ));
+    let error =
+        refused(&laptop_rpc.transfer_as("writer", json!({"from": "~/a.txt", "to": target})));
     assert_eq!(
         (error["code"].as_str(), error["machine"].as_str()),
         (Some("denied"), Some("pi")),
@@ -1670,10 +1730,9 @@ fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
         "policy.toml",
         "[principals.\"agent:x\"]\nrole = \"fetcher\"\n[roles.fetcher]\nallow = [\"effect:read\", \"fs.transfer\"]\n",
     );
-    let error = refused(&transfer(
-        &laptop,
+    let error = refused(&laptop_rpc.transfer_as(
+        "agent:x",
         json!({"from": "pi:~/projects/inside.txt", "to": "~/here.txt"}),
-        &["--as", "agent:x"],
     ));
     assert_eq!(
         (error["code"].as_str(), error["machine"].as_str()),
@@ -1785,45 +1844,27 @@ fn ends_are_parsed_and_unknown_machines_named() {
     let laptop = node("laptop");
     let pi = node("pi");
     fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    let mut laptop_rpc = laptop.caller();
     fs::write(laptop.home().join("a.txt"), b"a").unwrap();
 
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "~/a.txt", "to": "tower:~/a.txt"}),
-        &[],
-    ));
+    let error = refused(&laptop_rpc.transfer(json!({"from": "~/a.txt", "to": "tower:~/a.txt"})));
     assert_eq!(error["code"], "not_found");
     assert!(error["hint"].as_str().unwrap().contains("pi"), "{error}");
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "~/a.txt", "to": "x:a.txt"}),
-        &[],
-    ));
+    let error = refused(&laptop_rpc.transfer(json!({"from": "~/a.txt", "to": "x:a.txt"})));
     assert_eq!(error["code"], "invalid_args");
     assert!(error["hint"].as_str().unwrap().contains("drive"), "{error}");
     // This node's own name is a local path; a relative one is refused by the node that owns it.
-    ok(&transfer(
-        &laptop,
-        json!({"from": "laptop:~/a.txt", "to": "~/b.txt"}),
-        &[],
-    ));
+    ok(&laptop_rpc.transfer(json!({"from": "laptop:~/a.txt", "to": "~/b.txt"})));
     assert_eq!(fs::read(laptop.home().join("b.txt")).unwrap(), b"a");
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "~/a.txt", "to": "pi:relative/a.txt"}),
-        &[],
-    ));
+    let error =
+        refused(&laptop_rpc.transfer(json!({"from": "~/a.txt", "to": "pi:relative/a.txt"})));
     assert_eq!(
         (error["code"].as_str(), error["machine"].as_str()),
         (Some("invalid_args"), Some("pi")),
         "{error}"
     );
     // A drive path is local on every platform: on Windows it is a path, elsewhere a relative one.
-    let drive = refused(&transfer(
-        &laptop,
-        json!({"from": "C:/nowhere/a.txt", "to": "~/c.txt"}),
-        &[],
-    ));
+    let drive = refused(&laptop_rpc.transfer(json!({"from": "C:/nowhere/a.txt", "to": "~/c.txt"})));
     assert_eq!(drive["machine"], "laptop", "{drive}");
 
     let usage = run_bounded(&laptop, &["cp", "only-one"]);
@@ -2461,7 +2502,7 @@ fn the_destination_takes_only_what_was_planned_as_it_was_planned() {
         .map(|((name, behaviour, _), home)| (*name, home, "evil", vec![(*behaviour).to_owned()]))
         .collect();
     fleet(&laptop, &entries);
-    for ((name, behaviour, untouched), home) in machines.iter().zip(&homes) {
+    for ((name, _, _), home) in machines.iter().zip(&homes) {
         let export = home.home().join("export");
         fs::create_dir_all(&export).unwrap();
         fs::write(export.join("readme.txt"), b"read me").unwrap();
@@ -2470,12 +2511,23 @@ fn the_destination_takes_only_what_was_planned_as_it_was_planned() {
         let dest = laptop.home().join(name);
         fs::create_dir_all(&dest).unwrap();
         fs::write(dest.join("readme.txt"), b"OLD ME!").unwrap();
-
-        let error = refused(&transfer(
-            &laptop,
-            json!({"from": format!("{name}:~/export"), "to": format!("~/{name}"), "checksum": true}),
-            &[],
-        ));
+    }
+    // The machines have nothing to do with each other, so all of them send at once.
+    let calls = machines
+        .iter()
+        .map(|(name, _, _)| {
+            let args = json!({
+                "from": format!("{name}:~/export"),
+                "to": format!("~/{name}"),
+                "checksum": true,
+            });
+            ("fs.transfer", args)
+        })
+        .collect();
+    let runs = laptop.caller().call_all(calls);
+    for ((name, behaviour, untouched), run) in machines.iter().zip(&runs) {
+        let dest = laptop.home().join(name);
+        let error = refused(run);
         assert_eq!(
             (error["code"].as_str(), error["machine"].as_str()),
             (Some("failed"), Some(*name)),
@@ -2504,21 +2556,19 @@ fn call_tool(home: &Home, tool: &str, args: Value, extra: &[&str]) -> Run {
     run_bounded(home, &line)
 }
 
-fn if_exists_modes_and_concurrent_rename_race() {
+fn if_exists_decides_what_a_file_does_to_the_one_already_there() {
     let laptop = node("laptop");
     let pi = node("pi");
     fleet(&laptop, &[("pi", &pi, "node", vec![])]);
-
-    // --- Single file: fail, skip, replace, rename ---
+    let mut laptop_rpc = laptop.caller();
     fs::write(laptop.home().join("doc.txt"), b"new-content").unwrap();
     fs::write(pi.home().join("doc.txt"), b"existing-content").unwrap();
 
     // fail: refuses with `exists`, leaves destination untouched
-    let err = refused(&transfer(
-        &laptop,
-        json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "fail"}),
-        &[],
-    ));
+    let err = refused(
+        &laptop_rpc
+            .transfer(json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "fail"})),
+    );
     assert_eq!(err["code"], "exists", "{err}");
     assert_eq!(
         fs::read(pi.home().join("doc.txt")).unwrap(),
@@ -2526,11 +2576,8 @@ fn if_exists_modes_and_concurrent_rename_race() {
     );
 
     // skip: succeeds with files_skipped=1, leaves destination untouched
-    let skipped = ok(&transfer(
-        &laptop,
-        json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "skip"}),
-        &[],
-    ));
+    let skipped = ok(&laptop_rpc
+        .transfer(json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "skip"})));
     assert_eq!(skipped["files_sent"], 0, "{skipped}");
     assert_eq!(skipped["files_skipped"], 1, "{skipped}");
     assert_eq!(
@@ -2540,11 +2587,8 @@ fn if_exists_modes_and_concurrent_rename_race() {
 
     // rename: writes `doc (2).txt`, then `doc (3).txt` and preserves caller's `~/` form with `/`
     // on every OS (including Windows).
-    let ren1 = ok(&transfer(
-        &laptop,
-        json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "rename"}),
-        &[],
-    ));
+    let ren1 = ok(&laptop_rpc
+        .transfer(json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "rename"})));
     assert_eq!(ren1["files_sent"], 1, "{ren1}");
     assert_eq!(ren1["to"], "pi:~/doc (2).txt", "{ren1}");
     assert_eq!(
@@ -2556,11 +2600,8 @@ fn if_exists_modes_and_concurrent_rename_race() {
         b"existing-content"
     );
 
-    let ren2 = ok(&transfer(
-        &laptop,
-        json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "rename"}),
-        &[],
-    ));
+    let ren2 = ok(&laptop_rpc
+        .transfer(json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "rename"})));
     assert_eq!(ren2["to"], "pi:~/doc (3).txt", "{ren2}");
     assert_eq!(
         fs::read(pi.home().join("doc (3).txt")).unwrap(),
@@ -2568,15 +2609,17 @@ fn if_exists_modes_and_concurrent_rename_race() {
     );
 
     // replace (default): overwrites destination
-    let rep = ok(&transfer(
-        &laptop,
-        json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "replace"}),
-        &[],
-    ));
+    let rep = ok(&laptop_rpc
+        .transfer(json!({"from": "~/doc.txt", "to": "pi:~/doc.txt", "if_exists": "replace"})));
     assert_eq!(rep["files_sent"], 1, "{rep}");
     assert_eq!(fs::read(pi.home().join("doc.txt")).unwrap(), b"new-content");
+}
 
-    // --- Tree: fail, skip, rename, replace ---
+fn if_exists_decides_what_a_tree_does_to_the_files_already_there() {
+    let laptop = node("laptop");
+    let pi = node("pi");
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    let mut laptop_rpc = laptop.caller();
     let src_tree = laptop.home().join("src_tree");
     let dst_tree = pi.home().join("dst_tree");
     fs::create_dir_all(&src_tree).unwrap();
@@ -2585,167 +2628,111 @@ fn if_exists_modes_and_concurrent_rename_race() {
     fs::write(src_tree.join("b.txt"), b"src-b").unwrap();
     fs::write(dst_tree.join("a.txt"), b"dst-a").unwrap();
 
-    let err = refused(&transfer(
-        &laptop,
-        json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "fail"}),
-        &[],
-    ));
+    let err = refused(
+        &laptop_rpc
+            .transfer(json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "fail"})),
+    );
     assert_eq!(err["code"], "exists", "{err}");
     assert!(!dst_tree.join("b.txt").exists());
 
-    let skip_tree = ok(&transfer(
-        &laptop,
-        json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "skip"}),
-        &[],
-    ));
+    let skip_tree = ok(&laptop_rpc
+        .transfer(json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "skip"})));
     assert_eq!(skip_tree["files_sent"], 1, "{skip_tree}");
     assert_eq!(skip_tree["files_skipped"], 1, "{skip_tree}");
     assert_eq!(fs::read(dst_tree.join("a.txt")).unwrap(), b"dst-a");
     assert_eq!(fs::read(dst_tree.join("b.txt")).unwrap(), b"src-b");
 
-    let ren_tree = ok(&transfer(
-        &laptop,
-        json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "rename"}),
-        &[],
-    ));
+    let ren_tree = ok(&laptop_rpc
+        .transfer(json!({"from": "~/src_tree", "to": "pi:~/dst_tree", "if_exists": "rename"})));
     assert_eq!(ren_tree["files_sent"], 2, "{ren_tree}");
     assert_eq!(fs::read(dst_tree.join("a (2).txt")).unwrap(), b"src-a");
     assert_eq!(fs::read(dst_tree.join("b (2).txt")).unwrap(), b"src-b");
     assert_eq!(fs::read(dst_tree.join("a.txt")).unwrap(), b"dst-a");
+}
 
-    // --- Deterministic concurrent transfers to the same destination name under `rename` ---
-    // Hold the first `put` open mid-stream while the second `put` runs to completion, in BOTH
-    // orders (A held while B runs, then B held while A runs), plus an unthrottled race.
+/// Two transfers to one name under `rename`, one of which finishes while the other is still
+/// sending, with either of the two as the one that is held up.
+fn a_rename_finishes_while_another_to_the_same_name_is_still_sending() {
+    let payload_a = data(512 * 1024, 101);
+    let payload_b = data(512 * 1024, 202);
+    std::thread::scope(|scope| {
+        scope.spawn(|| rename_past_a_held_one(("a.bin", &payload_a), ("b.bin", &payload_b)));
+        scope.spawn(|| rename_past_a_held_one(("b.bin", &payload_b), ("a.bin", &payload_a)));
+    });
+}
+
+/// Holds the `put` of `held` open part way, sends `fast` to the same name, then lets `held` go on.
+fn rename_past_a_held_one(held: (&str, &[u8]), fast: (&str, &[u8])) {
+    let laptop = node("laptop");
+    let pi = node("pi");
+    let ready = laptop.home().join("hold_ready");
+    let release = laptop.home().join("hold_release");
+    fleet(
+        &laptop,
+        &[(
+            "pi",
+            &pi,
+            "hold-put",
+            vec![
+                ready.to_string_lossy().into_owned(),
+                release.to_string_lossy().into_owned(),
+                "131072".to_owned(),
+            ],
+        )],
+    );
+    for (name, bytes) in [held, fast] {
+        fs::write(laptop.home().join(name), bytes).unwrap();
+    }
+    fs::write(pi.home().join("target.bin"), b"initial").unwrap();
+    let send = |name: &str| {
+        ok(&transfer(
+            &laptop,
+            json!({"from": format!("~/{name}"), "to": "pi:~/target.bin", "if_exists": "rename"}),
+            &[],
+        ))
+    };
+
+    std::thread::scope(|scope| {
+        let held_sent = scope.spawn(|| send(held.0));
+        // The held `put` is open and paused at 128 KiB on `pi`.
+        wait_until("the held put pauses", || ready.exists());
+
+        // The second one runs to its end while the first `put` is still open.
+        let fast_sent = send(fast.0);
+        assert_eq!(fast_sent["to"], "pi:~/target (2).bin", "{fast_sent}");
+        assert_eq!(fs::read(pi.home().join("target (2).bin")).unwrap(), fast.1);
+
+        // Let go, the held one finishes without seeing the other's bytes and takes (3).
+        fs::write(&release, b"go").unwrap();
+        let held_sent = held_sent.join().unwrap();
+        assert_eq!(held_sent["to"], "pi:~/target (3).bin", "{held_sent}");
+        assert_eq!(fs::read(pi.home().join("target (3).bin")).unwrap(), held.1);
+        assert_eq!(fs::read(pi.home().join("target.bin")).unwrap(), b"initial");
+    });
+}
+
+fn two_renames_to_one_name_at_once_take_distinct_names() {
+    let laptop = node("laptop");
+    let pi = node("pi");
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
     let payload_a = data(512 * 1024, 101);
     let payload_b = data(512 * 1024, 202);
     fs::write(laptop.home().join("race_a.bin"), &payload_a).unwrap();
     fs::write(laptop.home().join("race_b.bin"), &payload_b).unwrap();
-
-    for (order_idx, (held_src, held_bytes, fast_src, fast_bytes)) in [
-        ("race_a.bin", &payload_a, "race_b.bin", &payload_b),
-        ("race_b.bin", &payload_b, "race_a.bin", &payload_a),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let target_name = format!("det_race_{order_idx}.bin");
-        let target_2 = format!("det_race_{order_idx} (2).bin");
-        let target_3 = format!("det_race_{order_idx} (3).bin");
-        fs::write(pi.home().join(&target_name), b"initial").unwrap();
-
-        let ready = laptop.home().join(format!("hold_ready_{order_idx}"));
-        let release = laptop.home().join(format!("hold_release_{order_idx}"));
-        fleet(
-            &laptop,
-            &[(
-                "pi",
-                &pi,
-                "hold-put",
-                vec![
-                    ready.to_string_lossy().into_owned(),
-                    release.to_string_lossy().into_owned(),
-                    "131072".to_owned(),
-                ],
-            )],
-        );
-
-        let lh = legion_home_of(&laptop);
-        let uh = laptop.home().to_path_buf();
-        let target_for_held = target_name.clone();
-        let held_handle = std::thread::spawn(move || {
-            let args = json!({
-                "from": format!("~/{held_src}"),
-                "to": format!("pi:~/{target_for_held}"),
-                "if_exists": "rename",
-            })
-            .to_string();
-            let out = Command::new(LEGION_BIN)
-                .args(["fs.transfer", "--args", &args])
-                .env("LEGION_HOME", &lh)
-                .env("HOME", &uh)
-                .env("USERPROFILE", &uh)
-                .env_remove("XDG_CONFIG_HOME")
-                .env_remove("XDG_STATE_HOME")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "held {held_src} failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice::<Value>(&out.stdout).unwrap()
-        });
-
-        // Wait until the held `put` is open and paused at 128 KiB on `pi`.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !ready.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "held put did not pause in time (order {order_idx})"
-            );
-            std::thread::sleep(Duration::from_millis(15));
-        }
-
-        // Run the second transfer to completion while the first `put` is still open!
-        let fast_res = ok(&transfer(
-            &laptop,
-            json!({
-                "from": format!("~/{fast_src}"),
-                "to": format!("pi:~/{target_name}"),
-                "if_exists": "rename",
-            }),
-            &[],
-        ));
-        assert_eq!(fast_res["to"], format!("pi:~/{target_2}"), "{fast_res}");
-        assert_eq!(fs::read(pi.home().join(&target_2)).unwrap(), *fast_bytes);
-
-        // Release the held transfer; it finishes without seeing fast_src's bytes and takes (3).
-        fs::write(&release, b"go").unwrap();
-        let held_res = held_handle.join().unwrap();
-        assert_eq!(held_res["to"], format!("pi:~/{target_3}"), "{held_res}");
-        assert_eq!(fs::read(pi.home().join(&target_3)).unwrap(), *held_bytes);
-        assert_eq!(fs::read(pi.home().join(&target_name)).unwrap(), b"initial");
-    }
-
-    // Also run an unthrottled concurrent race with the plain connector.
-    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
     fs::write(pi.home().join("race.bin"), b"initial").unwrap();
 
-    let legion_home = legion_home_of(&laptop);
-    let user_home = laptop.home().to_path_buf();
-    let run_one = |src_name: &'static str| {
-        let lh = legion_home.clone();
-        let uh = user_home.clone();
-        std::thread::spawn(move || {
-            let args = json!({
-                "from": format!("~/{src_name}"),
-                "to": "pi:~/race.bin",
-                "if_exists": "rename",
-            })
-            .to_string();
-            let out = Command::new(LEGION_BIN)
-                .args(["fs.transfer", "--args", &args])
-                .env("LEGION_HOME", &lh)
-                .env("HOME", &uh)
-                .env("USERPROFILE", &uh)
-                .env_remove("XDG_CONFIG_HOME")
-                .env_remove("XDG_STATE_HOME")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{src_name} failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice::<Value>(&out.stdout).unwrap()
-        })
+    let send = |name: &str| {
+        ok(&transfer(
+            &laptop,
+            json!({"from": format!("~/{name}"), "to": "pi:~/race.bin", "if_exists": "rename"}),
+            &[],
+        ))
     };
-    let t1 = run_one("race_a.bin");
-    let t2 = run_one("race_b.bin");
-    let r1 = t1.join().unwrap();
-    let r2 = t2.join().unwrap();
+    let (r1, r2) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| send("race_a.bin"));
+        let second = scope.spawn(|| send("race_b.bin"));
+        (first.join().unwrap(), second.join().unwrap())
+    });
     let to1 = r1["to"].as_str().unwrap();
     let to2 = r2["to"].as_str().unwrap();
     assert_ne!(
@@ -3150,57 +3137,48 @@ allow = ["*"]
     }
 }
 
-fn background_transfer_outlives_caller_progress_owner_cancel_resume_and_paths() {
+/// What `laptop` and `pi` allow in the background transfer tests.
+const BACKGROUND_POLICY: &str = r#"
+[principals.mover]
+role = "rw_no_exec"
+
+[principals.other]
+role = "rw_no_exec"
+
+[principals.confined]
+role = "confined"
+
+[roles.rw_no_exec]
+allow = ["effect:read", "effect:write"]
+
+[roles.confined]
+allow = ["effect:read", "effect:write"]
+paths = ["~/allowed"]
+"#;
+
+/// A laptop and a pi it reaches through the helper in `mode`, both with [`BACKGROUND_POLICY`].
+fn background_nodes(mode: &str) -> (Home, Home) {
     let laptop = node("laptop");
     let pi = node("pi");
-    fleet(&laptop, &[("pi", &pi, "slow", vec![])]);
+    fleet(&laptop, &[("pi", &pi, mode, vec![])]);
+    laptop.write_config("policy.toml", BACKGROUND_POLICY);
+    pi.write_config("policy.toml", BACKGROUND_POLICY);
+    (laptop, pi)
+}
 
-    laptop.write_config(
-        "policy.toml",
-        r#"
-[principals.mover]
-role = "rw_no_exec"
-
-[principals.other]
-role = "rw_no_exec"
-
-[principals.confined]
-role = "confined"
-
-[roles.rw_no_exec]
-allow = ["effect:read", "effect:write"]
-
-[roles.confined]
-allow = ["effect:read", "effect:write"]
-paths = ["~/allowed"]
-"#,
-    );
-    pi.write_config(
-        "policy.toml",
-        r#"
-[principals.mover]
-role = "rw_no_exec"
-
-[principals.other]
-role = "rw_no_exec"
-
-[principals.confined]
-role = "confined"
-
-[roles.rw_no_exec]
-allow = ["effect:read", "effect:write"]
-
-[roles.confined]
-allow = ["effect:read", "effect:write"]
-paths = ["~/allowed"]
-"#,
-    );
-
-    // 1. Start a background copy over an RPC session, close the calling session immediately,
-    //    and watch it finish via `job.list`, `job.status`, and `job.wait` with monotonic progress.
+fn a_background_transfer_outlives_its_caller_and_its_progress_only_grows() {
+    let (laptop, pi) = background_nodes("slow");
+    // Start a background copy over an RPC session, close the calling session immediately, and
+    // watch it finish through `job.list` and `job.wait` from another.
     let clip = data(2 * 1024 * 1024, 55);
     fs::write(laptop.home().join("Holiday.mp4"), &clip).unwrap();
 
+    // Up before the copy starts, so that the copy cannot be over before anyone looks.
+    let mut laptop_rpc = laptop.caller();
+    assert_eq!(
+        ok(&laptop_rpc.call("job.list", json!({})))["jobs"],
+        json!([])
+    );
     let mut rpc = laptop.session(&[]);
     rpc.send_json(&json!({
         "jsonrpc": "2.0",
@@ -3223,7 +3201,7 @@ paths = ["~/allowed"]
     assert_eq!(rpc.finish(), 0);
 
     // Check `job.list` shows `kind: "transfer"` and readable `title`.
-    let listed = ok(&call_tool(&laptop, "job.list", json!({}), &[]));
+    let listed = ok(&laptop_rpc.call("job.list", json!({})));
     let summary = listed["jobs"]
         .as_array()
         .unwrap()
@@ -3233,20 +3211,12 @@ paths = ["~/allowed"]
     assert_eq!(summary["kind"], "transfer", "{summary}");
     assert_eq!(summary["title"], "Copy Holiday.mp4 to pi", "{summary}");
 
-    // Watch `job.wait` via RPC to verify progress events are monotonic and final result matches foreground.
-    let mut watcher = laptop.session(&[]);
-    watcher.send_json(&json!({
-        "jsonrpc": "2.0",
-        "id": "w1",
-        "method": "call",
-        "params": {
-            "tool": "job.wait",
-            "args": { "id": &job_id, "timeout_s": 60 }
-        }
-    }));
-    let (wait_reply, events) = watcher.reply_to(&json!("w1"));
-    assert_eq!(watcher.finish(), 0);
-    let waited = &wait_reply["result"];
+    // Its progress is monotonic, and its result is the one a foreground transfer gives.
+    let (waited, events) = laptop_rpc.watch(
+        "job.wait",
+        json!({"id": &job_id, "timeout_s": PATIENCE.as_secs()}),
+    );
+    let waited = ok(&waited);
     assert_eq!(waited["state"], "succeeded", "{waited}");
     assert_eq!(waited["kind"], "transfer", "{waited}");
     assert_eq!(waited["title"], "Copy Holiday.mp4 to pi", "{waited}");
@@ -3259,102 +3229,69 @@ paths = ["~/allowed"]
     );
     assert_eq!(fs::read(pi.home().join("Holiday.mp4")).unwrap(), clip);
 
-    let mut prev_bytes = 0u64;
-    let mut prev_files = 0u64;
-    for ev in &events {
-        if ev["kind"] == "progress" {
-            let b = ev["data"]["bytes_done"].as_u64().unwrap();
-            let f = ev["data"]["files_done"].as_u64().unwrap();
-            assert!(
-                b >= prev_bytes,
-                "bytes_done went backwards: {b} < {prev_bytes}"
-            );
-            assert!(
-                f >= prev_files,
-                "files_done went backwards: {f} < {prev_files}"
-            );
-            prev_bytes = b;
-            prev_files = f;
-        }
+    let progress: Vec<(u64, u64)> = events
+        .iter()
+        .filter(|event| event["params"]["kind"] == "progress")
+        .map(|event| {
+            let done = &event["params"]["data"];
+            (
+                done["bytes_done"].as_u64().unwrap(),
+                done["files_done"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert!(!progress.is_empty(), "no progress was reported: {events:?}");
+    for pair in progress.windows(2) {
+        let (before, after) = (pair[0], pair[1]);
+        assert!(
+            after.0 >= before.0 && after.1 >= before.1,
+            "progress went backwards: {before:?}, then {after:?}"
+        );
     }
     assert!(
         waited["progress"]["bytes_done"].as_u64().unwrap() == clip.len() as u64,
         "{waited}"
     );
+}
 
-    // 2. Owner cancel WITHOUT `effect:exec`, non-owner refused, exec job cancel refused, resume after cancel!
-    let exec_started = ok(&call_tool(
-        &laptop,
-        "job.start",
-        json!({"argv": ["sleep", "30"]}),
-        &[],
-    ));
+/// Cancelling needs no `effect:exec` for one's own transfer, which later goes on where it stopped.
+fn a_background_transfer_is_cancelled_only_by_its_owner_and_resumes() {
+    let (laptop, pi) = background_nodes("slow");
+    let mut laptop_rpc = laptop.caller();
+    let exec_started = ok(&laptop_rpc.call("job.start", json!({"argv": ["sleep", "30"]})));
     let exec_id = exec_started["id"].as_str().unwrap().to_owned();
 
     let huge = data(12 * 1024 * 1024, 77);
     fs::write(laptop.home().join("huge.bin"), &huge).unwrap();
-    let mover_bg = ok(&transfer(
-        &laptop,
+    let mover_bg = ok(&laptop_rpc.transfer_as(
+        "mover",
         json!({"from": "~/huge.bin", "to": "pi:~/huge.bin", "background": true}),
-        &["--as", "mover"],
     ));
     let mover_job_id = mover_bg["job"]["id"].as_str().unwrap().to_owned();
 
-    // Wait until some bytes have moved into the partial file.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let st = ok(&call_tool(
-            &laptop,
-            "job.status",
-            json!({"id": &mover_job_id}),
-            &["--as", "mover"],
-        ));
-        if st["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "background transfer made no progress: {st}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    laptop_rpc.wait_until_moving("mover", &mover_job_id);
+    // What was sent may still be on its way: wait for the partial file itself to have some of it.
+    let part_path = pi.home().join("huge.bin.legion-part");
+    wait_until("bytes reach the partial file", || {
+        fs::metadata(&part_path).is_ok_and(|part| part.len() > 0)
+    });
 
     // Another principal without `effect:exec` CANNOT cancel `mover`'s transfer job!
-    let denied_other = refused(&call_tool(
-        &laptop,
-        "job.cancel",
-        json!({"id": &mover_job_id}),
-        &["--as", "other"],
-    ));
+    let denied_other =
+        refused(&laptop_rpc.call_as("other", "job.cancel", json!({"id": &mover_job_id})));
     assert_eq!(denied_other["code"], "denied", "{denied_other}");
 
     // `mover` CANNOT cancel an `exec` job!
-    let denied_exec = refused(&call_tool(
-        &laptop,
-        "job.cancel",
-        json!({"id": &exec_id}),
-        &["--as", "mover"],
-    ));
+    let denied_exec = refused(&laptop_rpc.call_as("mover", "job.cancel", json!({"id": &exec_id})));
     assert_eq!(denied_exec["code"], "denied", "{denied_exec}");
 
     // `mover` CAN cancel its OWN transfer job without `effect:exec`!
-    let cancelled = ok(&call_tool(
-        &laptop,
-        "job.cancel",
-        json!({"id": &mover_job_id}),
-        &["--as", "mover"],
-    ));
+    let cancelled = ok(&laptop_rpc.call_as("mover", "job.cancel", json!({"id": &mover_job_id})));
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
     // Clean up owner's sleep exec job.
-    let _ = ok(&call_tool(
-        &laptop,
-        "job.cancel",
-        json!({"id": &exec_id}),
-        &[],
-    ));
+    let _ = ok(&laptop_rpc.call("job.cancel", json!({"id": &exec_id})));
 
     // Partial file is kept on pi so restarting the same transfer resumes from > 0!
-    let part_path = pi.home().join("huge.bin.legion-part");
     assert!(
         part_path.exists(),
         "partial file should be kept after cancel"
@@ -3367,41 +3304,41 @@ paths = ["~/allowed"]
 
     // Use a fast node connector for the resume completion check.
     fleet(&laptop, &[("pi", &pi, "node", vec![])]);
-    let resumed = ok(&transfer(
-        &laptop,
+    let resumed = ok(&laptop_rpc.transfer_as(
+        "mover",
         json!({"from": "~/huge.bin", "to": "pi:~/huge.bin"}),
-        &["--as", "mover"],
     ));
     assert_eq!(resumed["resumed_from"], part_len, "{resumed}");
     assert_eq!(fs::read(pi.home().join("huge.bin")).unwrap(), huge);
+}
 
-    // 3. A role confined by `paths` cannot use a background transfer to read or write outside `paths`.
+/// A role confined by `paths` cannot use a background transfer to read or write outside them.
+fn a_background_transfer_stays_inside_the_paths_of_its_role() {
+    let (laptop, pi) = background_nodes("node");
+    let mut laptop_rpc = laptop.caller();
     fs::create_dir_all(laptop.home().join("allowed")).unwrap();
     fs::create_dir_all(pi.home().join("allowed")).unwrap();
     fs::write(laptop.home().join("allowed/ok.txt"), b"ok").unwrap();
     fs::write(laptop.home().join("outside.txt"), b"secret").unwrap();
 
     // Local read outside paths -> refused up front.
-    let bad_local = refused(&transfer(
-        &laptop,
+    let bad_local = refused(&laptop_rpc.transfer_as(
+        "confined",
         json!({"from": "~/outside.txt", "to": "pi:~/allowed/stolen.txt", "background": true}),
-        &["--as", "confined"],
     ));
     assert_eq!(bad_local["code"], "denied", "{bad_local}");
     assert!(!pi.home().join("allowed/stolen.txt").exists());
 
     // Remote write outside paths -> background job runs as `confined`, fails with `denied` on `pi`.
-    let bad_remote_start = ok(&transfer(
-        &laptop,
+    let bad_remote_start = ok(&laptop_rpc.transfer_as(
+        "confined",
         json!({"from": "~/allowed/ok.txt", "to": "pi:~/outside_dst.txt", "background": true}),
-        &["--as", "confined"],
     ));
     let bad_remote_id = bad_remote_start["job"]["id"].as_str().unwrap().to_owned();
-    let bad_remote_wait = ok(&call_tool(
-        &laptop,
+    let bad_remote_wait = ok(&laptop_rpc.call_as(
+        "confined",
         "job.wait",
         json!({"id": &bad_remote_id, "timeout_s": 30}),
-        &["--as", "confined"],
     ));
     assert_eq!(bad_remote_wait["state"], "failed", "{bad_remote_wait}");
     assert_eq!(
@@ -4014,14 +3951,12 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     let laptop = node("laptop");
     let old_pi = node("old_pi");
     fleet(&laptop, &[("old_pi", &old_pi, "legacy-v1", vec![])]);
+    let mut laptop_rpc = laptop.caller();
 
     // 1. Plain single-file copy in both directions keeps working against a v1 peer without caps.
     fs::write(laptop.home().join("plain.txt"), b"from-new").unwrap();
-    let pushed = ok(&transfer(
-        &laptop,
-        json!({"from": "~/plain.txt", "to": "old_pi:~/plain.txt"}),
-        &[],
-    ));
+    let pushed =
+        ok(&laptop_rpc.transfer(json!({"from": "~/plain.txt", "to": "old_pi:~/plain.txt"})));
     assert_eq!(pushed["files_sent"], 1, "{pushed}");
     assert_eq!(
         fs::read(old_pi.home().join("plain.txt")).unwrap(),
@@ -4029,11 +3964,8 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     );
 
     fs::write(old_pi.home().join("from_old.txt"), b"from-old").unwrap();
-    let pulled = ok(&transfer(
-        &laptop,
-        json!({"from": "old_pi:~/from_old.txt", "to": "~/from_old.txt"}),
-        &[],
-    ));
+    let pulled =
+        ok(&laptop_rpc.transfer(json!({"from": "old_pi:~/from_old.txt", "to": "~/from_old.txt"})));
     assert_eq!(pulled["files_sent"], 1, "{pulled}");
     assert_eq!(
         fs::read(laptop.home().join("from_old.txt")).unwrap(),
@@ -4044,11 +3976,8 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     let src_dir = laptop.home().join("plain_dir");
     fs::create_dir_all(&src_dir).unwrap();
     fs::write(src_dir.join("a.txt"), b"tree-a").unwrap();
-    let tree_ok = ok(&transfer(
-        &laptop,
-        json!({"from": "~/plain_dir", "to": "old_pi:~/plain_dir"}),
-        &[],
-    ));
+    let tree_ok =
+        ok(&laptop_rpc.transfer(json!({"from": "~/plain_dir", "to": "old_pi:~/plain_dir"})));
     assert_eq!(tree_ok["files_sent"], 1, "{tree_ok}");
     assert_eq!(
         fs::read(old_pi.home().join("plain_dir/a.txt")).unwrap(),
@@ -4058,10 +3987,8 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     // 2. Every `if_exists` mode other than `replace` is refused with `unsupported`, naming `old_pi`.
     fs::write(laptop.home().join("updated.txt"), b"new-body").unwrap();
     for mode in ["fail", "skip", "rename"] {
-        let err = refused(&transfer(
-            &laptop,
+        let err = refused(&laptop_rpc.transfer(
             json!({"from": "~/updated.txt", "to": "old_pi:~/plain.txt", "if_exists": mode}),
-            &[],
         ));
         assert_eq!(err["code"], "unsupported", "mode={mode}: {err}");
         assert_eq!(err["machine"], "old_pi", "mode={mode}: {err}");
@@ -4087,20 +4014,16 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     //    both source and destination untouched.
     #[cfg(feature = "move-between-places")]
     {
-        let err_push_move = refused(&transfer(
-            &laptop,
+        let err_push_move = refused(&laptop_rpc.transfer(
             json!({"from": "~/updated.txt", "to": "old_pi:~/moved_to_old.txt", "move": true}),
-            &[],
         ));
         assert_eq!(err_push_move["code"], "unsupported", "{err_push_move}");
         assert_eq!(err_push_move["machine"], "old_pi", "{err_push_move}");
         assert!(laptop.home().join("updated.txt").exists());
         assert!(!old_pi.home().join("moved_to_old.txt").exists());
 
-        let err_pull_move = refused(&transfer(
-            &laptop,
+        let err_pull_move = refused(&laptop_rpc.transfer(
             json!({"from": "old_pi:~/from_old.txt", "to": "~/moved_from_old.txt", "move": true}),
-            &[],
         ));
         assert_eq!(err_pull_move["code"], "unsupported", "{err_pull_move}");
         assert_eq!(err_pull_move["machine"], "old_pi", "{err_pull_move}");
@@ -4109,13 +4032,8 @@ fn older_v1_peer_copies_work_and_new_features_are_refused() {
     }
 }
 
-fn revoking_device_or_policy_stops_running_transfer_and_live_stream() {
-    let laptop = node("laptop");
-    let pi = node("pi");
-    fleet(&laptop, &[("pi", &pi, "slow", vec![])]);
-
-    let pairing_id = "abcdef0123456789abcdef0123456789";
-    let device_policy = r#"
+/// What `laptop` and `pi` allow until a test takes some of it away.
+const REVOCATION_POLICY: &str = r#"
 [principals.write_only]
 role = "write_only"
 
@@ -4138,28 +4056,39 @@ allow = ["effect:read", "effect:write"]
 [roles.ro]
 allow = ["effect:read"]
 "#;
-    laptop.write_config("policy.toml", device_policy);
-    pi.write_config("policy.toml", device_policy);
 
-    // 1. Background `move: true` requires `effect:destroy` up front (not merely `effect:write`).
-    #[cfg(feature = "move-between-places")]
-    {
-        fs::write(laptop.home().join("no_destroy.bin"), b"keep-me").unwrap();
-        let err_destroy = refused(&transfer(
-            &laptop,
-            json!({
-                "from": "~/no_destroy.bin",
-                "to": "pi:~/no_destroy.bin",
-                "move": true,
-                "background": true
-            }),
-            &["--as", "write_only"],
-        ));
-        assert_eq!(err_destroy["code"], "denied", "{err_destroy}");
-        assert!(laptop.home().join("no_destroy.bin").exists());
-    }
+/// A laptop and a pi it reaches through the helper in `mode`, both with [`REVOCATION_POLICY`].
+fn revocation_nodes(mode: &str, extra: Vec<String>) -> (Home, Home) {
+    let laptop = node("laptop");
+    let pi = node("pi");
+    fleet(&laptop, &[("pi", &pi, mode, extra)]);
+    laptop.write_config("policy.toml", REVOCATION_POLICY);
+    pi.write_config("policy.toml", REVOCATION_POLICY);
+    (laptop, pi)
+}
 
-    // 2. Removing a paired device via `device.remove` cancels its running background transfer job!
+#[cfg(feature = "move-between-places")]
+fn a_background_move_needs_the_right_to_delete_the_source() {
+    let (laptop, _pi) = revocation_nodes("node", vec![]);
+    let mut laptop_rpc = laptop.caller();
+    fs::write(laptop.home().join("no_destroy.bin"), b"keep-me").unwrap();
+    let err_destroy = refused(&laptop_rpc.transfer_as(
+        "write_only",
+        json!({
+            "from": "~/no_destroy.bin",
+            "to": "pi:~/no_destroy.bin",
+            "move": true,
+            "background": true
+        }),
+    ));
+    assert_eq!(err_destroy["code"], "denied", "{err_destroy}");
+    assert!(laptop.home().join("no_destroy.bin").exists());
+}
+
+/// `device.remove` cancels the background transfer a paired device has running.
+fn removing_a_device_stops_its_background_transfer() {
+    let (laptop, _pi) = revocation_nodes("slow", vec![]);
+    let pairing_id = "abcdef0123456789abcdef0123456789";
     let auth_keys_path = laptop.home().join(".ssh/authorized_keys");
     fs::create_dir_all(auth_keys_path.parent().unwrap()).unwrap();
     fs::write(&auth_keys_path, "").unwrap();
@@ -4193,7 +4122,8 @@ role_updated_on = "laptop"
         ),
     );
     // Reconcile `authorized_keys` from `devices.toml` so `legion gate` accepts the paired key.
-    ok(&call_tool(&laptop, "device.list", json!({}), &[]));
+    let mut laptop_rpc = laptop.caller();
+    ok(&laptop_rpc.call("device.list", json!({})));
     let big = data(12 * 1024 * 1024, 91);
     fs::write(laptop.home().join("phone_big.bin"), &big).unwrap();
 
@@ -4260,32 +4190,10 @@ role_updated_on = "laptop"
         .unwrap_or_else(|| panic!("gate start failed: {gate_reply}"))
         .to_owned();
 
-    // Wait until the transfer job is actively moving bytes.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let st = ok(&call_tool(
-            &laptop,
-            "job.status",
-            json!({"id": &phone_job_id}),
-            &[],
-        ));
-        if st["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "phone transfer made no progress: {st}"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    laptop_rpc.wait_until_moving("owner", &phone_job_id);
 
     // Owner removes `phone`: background transfer MUST be cancelled immediately and NOT left running!
-    let removed = ok(&call_tool(
-        &laptop,
-        "device.remove",
-        json!({"name": "phone"}),
-        &[],
-    ));
+    let removed = ok(&laptop_rpc.call("device.remove", json!({"name": "phone"})));
     assert_eq!(removed["removed"], true, "{removed}");
     assert!(
         removed["jobs_left_running"]
@@ -4295,121 +4203,70 @@ role_updated_on = "laptop"
             .all(|id| id != &phone_job_id),
         "transfer job should not be left running after device.remove: {removed}"
     );
-    let st_after_remove = ok(&call_tool(
-        &laptop,
-        "job.status",
-        json!({"id": &phone_job_id}),
-        &[],
-    ));
+    let st_after_remove = ok(&laptop_rpc.call("job.status", json!({"id": &phone_job_id})));
     assert_eq!(st_after_remove["state"], "cancelled", "{st_after_remove}");
+}
 
-    // 3. Downgrading a principal's role via `config.write policy.toml` cancels its running transfer!
-    let bg_rev = ok(&transfer(
-        &laptop,
+/// `config.write policy.toml` cancels the running transfer of a principal it takes the right from.
+fn downgrading_a_role_stops_its_background_transfer() {
+    let (laptop, _pi) = revocation_nodes("slow", vec![]);
+    let mut laptop_rpc = laptop.caller();
+    fs::write(laptop.home().join("big.bin"), data(12 * 1024 * 1024, 91)).unwrap();
+    let bg_rev = ok(&laptop_rpc.transfer_as(
+        "rev_bg",
         json!({
-            "from": "~/phone_big.bin",
+            "from": "~/big.bin",
             "to": "pi:~/rev_bg.bin",
             "background": true
         }),
-        &["--as", "rev_bg"],
     ));
     let rev_job_id = bg_rev["job"]["id"].as_str().unwrap().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let st = ok(&call_tool(
-            &laptop,
-            "job.status",
-            json!({"id": &rev_job_id}),
-            &[],
-        ));
-        if st["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "rev_bg transfer made no progress: {st}"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    let downgraded_policy = device_policy.replace(
+    laptop_rpc.wait_until_moving("owner", &rev_job_id);
+    let downgraded_policy = REVOCATION_POLICY.replace(
         "[principals.rev_bg]\nrole = \"mover\"",
         "[principals.rev_bg]\nrole = \"ro\"",
     );
-    ok(&call_tool(
-        &laptop,
+    ok(&laptop_rpc.call(
         "config.write",
         json!({"document": "policy.toml", "content": downgraded_policy}),
-        &[],
     ));
-    let st_after_policy = ok(&call_tool(
-        &laptop,
-        "job.wait",
-        json!({"id": &rev_job_id, "timeout_s": 15}),
-        &[],
-    ));
+    let st_after_policy =
+        ok(&laptop_rpc.call("job.wait", json!({"id": &rev_job_id, "timeout_s": 30})));
     assert_eq!(st_after_policy["state"], "cancelled", "{st_after_policy}");
+}
 
-    // 4. Mid-stream 2-second time-based live policy re-check on a VERY slow link (~4 KiB/s, far
-    //    below the 4 MiB byte threshold) stops `put` on `pi` within a few seconds!
-    let pi_slow = node("pi_slow");
-    let pi_stall = node("pi_stall");
-    let stall_marker = laptop.home().join("stall.marker");
-    pi_slow.write_config("policy.toml", device_policy);
-    pi_stall.write_config("policy.toml", device_policy);
-    fleet(
-        &laptop,
-        &[
-            ("pi", &pi, "slow", vec![]),
-            ("pi_slow", &pi_slow, "very-slow", vec![]),
-            (
-                "pi_stall",
-                &pi_stall,
-                "stall-put",
-                vec![
-                    stall_marker.to_string_lossy().into_owned(),
-                    (16 * 1024).to_string(),
-                ],
-            ),
-        ],
-    );
-
+/// The receiving end checks the policy again every 2 seconds, however little arrives: at about
+/// 4 KiB/s the check that comes every 4 MiB is a quarter of an hour away.
+fn revoking_a_role_stops_a_slow_put() {
+    let (laptop, pi) = revocation_nodes("very-slow", vec![]);
+    let mut laptop_rpc = laptop.caller();
     let slow_body = data(2 * 1024 * 1024, 92);
     fs::write(laptop.home().join("stream_rev.bin"), &slow_body).unwrap();
-    let bg_stream = ok(&transfer(
-        &laptop,
+    let bg_stream = ok(&laptop_rpc.transfer_as(
+        "stream_rev",
         json!({
             "from": "~/stream_rev.bin",
-            "to": "pi_slow:~/stream_rev.bin",
+            "to": "pi:~/stream_rev.bin",
             "background": true
         }),
-        &["--as", "stream_rev"],
     ));
     let stream_job_id = bg_stream["job"]["id"].as_str().unwrap().to_owned();
-    let part = pi_slow.home().join("stream_rev.bin.legion-part");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if fs::metadata(&part).map_or(0, |m| m.len()) >= 2 * 1024 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "stream_rev partial never grew");
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    // Revoke `stream_rev`'s write permission on `pi_slow` while the slow stream (~4 KiB/s) is
+    let part = pi.home().join("stream_rev.bin.legion-part");
+    wait_until("the partial file grows", || {
+        fs::metadata(&part).is_ok_and(|part| part.len() >= 2 * 1024)
+    });
+    // Revoke `stream_rev`'s write permission on `pi` while the slow stream (~4 KiB/s) is
     // mid-flight (nowhere near 4 MiB).
     let revoked_at = Instant::now();
-    pi_slow.write_config(
+    pi.write_config(
         "policy.toml",
-        &device_policy.replace(
+        &REVOCATION_POLICY.replace(
             "[principals.stream_rev]\nrole = \"mover\"",
             "[principals.stream_rev]\nrole = \"ro\"",
         ),
     );
-    let stream_done = ok(&call_tool(
-        &laptop,
-        "job.wait",
-        json!({"id": &stream_job_id, "timeout_s": 20}),
-        &[],
-    ));
+    let stream_done =
+        ok(&laptop_rpc.call("job.wait", json!({"id": &stream_job_id, "timeout_s": 20})));
     assert_eq!(stream_done["state"], "failed", "{stream_done}");
     assert_eq!(stream_done["error"]["code"], "denied", "{stream_done}");
     assert!(
@@ -4421,42 +4278,35 @@ role_updated_on = "laptop"
         fs::metadata(&part).map_or(0, |m| m.len()) < 512 * 1024,
         "slow-link revocation must fire on the 2s timer long before 4 MiB"
     );
-    assert!(!pi_slow.home().join("stream_rev.bin").exists());
+    assert!(!pi.home().join("stream_rev.bin").exists());
+}
 
-    // 4b. Mid-stream 2-second time-based live policy re-check on the SENDING (`get`) end at ~4 KiB/s!
-    pi_slow.write_config("policy.toml", device_policy);
-    fs::write(pi_slow.home().join("pull_rev.bin"), &slow_body).unwrap();
-    let bg_pull = ok(&transfer(
-        &laptop,
+/// The sending end does the same.
+fn revoking_a_role_stops_a_slow_get() {
+    let (laptop, pi) = revocation_nodes("very-slow", vec![]);
+    let mut laptop_rpc = laptop.caller();
+    let slow_body = data(2 * 1024 * 1024, 92);
+    fs::write(pi.home().join("pull_rev.bin"), &slow_body).unwrap();
+    let bg_pull = ok(&laptop_rpc.transfer_as(
+        "stream_rev",
         json!({
-            "from": "pi_slow:~/pull_rev.bin",
+            "from": "pi:~/pull_rev.bin",
             "to": "~/pull_rev.bin",
             "background": true
         }),
-        &["--as", "stream_rev"],
     ));
     let pull_job_id = bg_pull["job"]["id"].as_str().unwrap().to_owned();
     let pull_part = laptop.home().join("pull_rev.bin.legion-part");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if fs::metadata(&pull_part).map_or(0, |m| m.len()) >= 2 * 1024 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "pull_rev partial never grew");
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    wait_until("the partial file grows", || {
+        fs::metadata(&pull_part).is_ok_and(|part| part.len() >= 2 * 1024)
+    });
     let pull_revoked_at = Instant::now();
-    // Remove `stream_rev` from `pi_slow`'s policy so `get` on `pi_slow` is denied mid-stream!
-    pi_slow.write_config(
+    // Remove `stream_rev` from `pi`'s policy so `get` on `pi` is denied mid-stream!
+    pi.write_config(
         "policy.toml",
-        &device_policy.replace("[principals.stream_rev]\nrole = \"mover\"", ""),
+        &REVOCATION_POLICY.replace("[principals.stream_rev]\nrole = \"mover\"", ""),
     );
-    let pull_done = ok(&call_tool(
-        &laptop,
-        "job.wait",
-        json!({"id": &pull_job_id, "timeout_s": 20}),
-        &[],
-    ));
+    let pull_done = ok(&laptop_rpc.call("job.wait", json!({"id": &pull_job_id, "timeout_s": 20})));
     assert_eq!(pull_done["state"], "failed", "{pull_done}");
     assert!(
         pull_revoked_at.elapsed() < Duration::from_secs(18),
@@ -4468,40 +4318,42 @@ role_updated_on = "laptop"
         "slow-link get revocation must fire on the 2s timer long before 4 MiB"
     );
     assert!(!laptop.home().join("pull_rev.bin").exists());
+}
 
-    // 5. Completely stalled stream (0 B/s) ALSO stops within a few seconds after revocation!
-    let bg_stall = ok(&transfer(
-        &laptop,
+/// A stream on which nothing moves at all stops as well.
+fn revoking_a_role_stops_a_stalled_put() {
+    let scratch = tempfile::tempdir().unwrap();
+    let stall_marker = scratch.path().join("stall.marker");
+    let (laptop, pi) = revocation_nodes(
+        "stall-put",
+        vec![
+            stall_marker.to_string_lossy().into_owned(),
+            (16 * 1024).to_string(),
+        ],
+    );
+    let mut laptop_rpc = laptop.caller();
+    let slow_body = data(2 * 1024 * 1024, 92);
+    fs::write(laptop.home().join("stream_rev.bin"), &slow_body).unwrap();
+    let bg_stall = ok(&laptop_rpc.transfer_as(
+        "stream_rev",
         json!({
             "from": "~/stream_rev.bin",
-            "to": "pi_stall:~/stalled.bin",
+            "to": "pi:~/stalled.bin",
             "background": true
         }),
-        &["--as", "stream_rev"],
     ));
     let stall_job_id = bg_stall["job"]["id"].as_str().unwrap().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !stall_marker.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "stall-put never reached stall point"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    wait_until("the put stalls", || stall_marker.exists());
     let stall_revoked_at = Instant::now();
-    pi_stall.write_config(
+    pi.write_config(
         "policy.toml",
-        &device_policy.replace(
+        &REVOCATION_POLICY.replace(
             "[principals.stream_rev]\nrole = \"mover\"",
             "[principals.stream_rev]\nrole = \"ro\"",
         ),
     );
-    let stall_done = ok(&call_tool(
-        &laptop,
-        "job.wait",
-        json!({"id": &stall_job_id, "timeout_s": 20}),
-        &[],
-    ));
+    let stall_done =
+        ok(&laptop_rpc.call("job.wait", json!({"id": &stall_job_id, "timeout_s": 20})));
     assert_eq!(stall_done["state"], "failed", "{stall_done}");
     assert_eq!(stall_done["error"]["code"], "denied", "{stall_done}");
     assert!(
@@ -4509,55 +4361,34 @@ role_updated_on = "laptop"
         "stalled-stream revocation took too long: {:?}",
         stall_revoked_at.elapsed()
     );
-    assert!(!pi_stall.home().join("stalled.bin").exists());
+    assert!(!pi.home().join("stalled.bin").exists());
+}
 
-    // 6. Unparsable `policy.toml` fails closed and stops an active background transfer!
-    let bg_corrupt = ok(&transfer(
-        &laptop,
+/// A `policy.toml` that does not parse allows nothing, so what is running stops.
+fn a_policy_that_does_not_parse_stops_a_background_transfer() {
+    let (laptop, _pi) = revocation_nodes("slow", vec![]);
+    let mut laptop_rpc = laptop.caller();
+    fs::write(laptop.home().join("big.bin"), data(12 * 1024 * 1024, 91)).unwrap();
+    let bg_corrupt = ok(&laptop_rpc.transfer_as(
+        "stream_rev",
         json!({
-            "from": "~/phone_big.bin",
+            "from": "~/big.bin",
             "to": "pi:~/corrupt_policy.bin",
             "background": true
         }),
-        &["--as", "stream_rev"],
     ));
     let corrupt_job_id = bg_corrupt["job"]["id"].as_str().unwrap().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let st = ok(&call_tool(
-            &laptop,
-            "job.status",
-            json!({"id": &corrupt_job_id}),
-            &[],
-        ));
-        if st["progress"]["bytes_done"].as_u64().unwrap_or(0) > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "corrupt_policy job never started"
-        );
-        std::thread::sleep(Duration::from_millis(40));
-    }
+    laptop_rpc.wait_until_moving("owner", &corrupt_job_id);
     laptop.write_config("policy.toml", "not valid [ toml ===\n");
     // Restore valid policy ONLY after verifying the job stopped; inspect status via direct read
     // or wait for exit file because `job.wait` itself parses policy.toml.
     let job_dir = laptop.state().join("jobs").join(&corrupt_job_id);
-    let deadline = Instant::now() + Duration::from_secs(12);
-    while !job_dir.join("exit.json").exists() {
-        assert!(
-            Instant::now() < deadline,
-            "transfer job did not fail closed on unparsable policy.toml"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    laptop.write_config("policy.toml", device_policy);
-    let corrupt_done = ok(&call_tool(
-        &laptop,
-        "job.status",
-        json!({"id": &corrupt_job_id}),
-        &[],
-    ));
+    wait_until(
+        "the transfer fails closed on an unparsable policy.toml",
+        || job_dir.join("exit.json").exists(),
+    );
+    laptop.write_config("policy.toml", REVOCATION_POLICY);
+    let corrupt_done = ok(&laptop_rpc.call("job.status", json!({"id": &corrupt_job_id})));
     assert!(
         matches!(corrupt_done["state"].as_str(), Some("cancelled" | "failed")),
         "corrupt policy.toml must stop the transfer job: {corrupt_done}"
@@ -5566,7 +5397,46 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
     }
 }
 
-fn concurrent_same_machine_and_crossed_transfers_never_deadlock() {
+/// Makes these transfers at once through one node, which fails if they come to wait for each other.
+fn transfer_all_at_once(from: &Home, transfers: Vec<(String, String)>) {
+    let calls = transfers
+        .into_iter()
+        .map(|(from, to)| ("fs.transfer", json!({"from": from, "to": to})))
+        .collect();
+    let mut caller = from.caller();
+    for run in caller.call_all(calls) {
+        ok(&run);
+    }
+    assert_eq!(caller.finish(), 0);
+}
+
+/// Each transfer holds a stream open to read from `pi` while it needs another one to write there.
+/// 64 at once is far beyond any number of streams a machine was ever limited to.
+fn many_transfers_within_one_machine_at_once_never_deadlock() {
+    let laptop = node("laptop");
+    let pi = node("pi");
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    let src = pi.home().join("src");
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..64 {
+        fs::write(src.join(format!("f{i}.bin")), format!("payload-{i}")).unwrap();
+    }
+    transfer_all_at_once(
+        &laptop,
+        (0..64)
+            .map(|i| (format!("pi:~/src/f{i}.bin"), format!("pi:~/dst/f{i}.bin")))
+            .collect(),
+    );
+    for i in 0..64 {
+        assert_eq!(
+            fs::read_to_string(pi.home().join(format!("dst/f{i}.bin"))).unwrap(),
+            format!("payload-{i}")
+        );
+    }
+}
+
+/// Eight transfers each way between two machines, where each could hold what the other waits for.
+fn transfers_that_cross_between_two_machines_never_deadlock() {
     let laptop = node("laptop");
     let pi = node("pi");
     let nas = node("nas");
@@ -5574,178 +5444,39 @@ fn concurrent_same_machine_and_crossed_transfers_never_deadlock() {
         &laptop,
         &[("pi", &pi, "node", vec![]), ("nas", &nas, "node", vec![])],
     );
-
-    let run_rpc_batch = |requests: Vec<Value>| {
-        let mut child = Command::new(LEGION_BIN)
-            .arg("rpc")
-            .env("LEGION_HOME", legion_home_of(&laptop))
-            .env("HOME", laptop.home())
-            .env("USERPROFILE", laptop.home())
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_STATE_HOME")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+    let ways = [("pi", &pi, "nas", &nas), ("nas", &nas, "pi", &pi)];
+    let mut crossed = Vec::new();
+    for (source, home, target, _) in ways {
+        fs::create_dir_all(home.home().join("out")).unwrap();
+        for i in 0..8 {
+            let name = format!("{source}{i}.bin");
+            fs::write(
+                home.home().join("out").join(&name),
+                format!("{source}-to-{target}-{i}"),
+            )
             .unwrap();
-
-        let mut stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let mut reader = BufReader::new(stdout);
-
-        writeln!(
-            stdin,
-            "{}",
-            json!({
-                "jsonrpc": "2.0",
-                "id": "hello",
-                "method": "hello",
-                "params": {"client": "test", "version": "0", "protocol": 1}
-            })
-        )
-        .unwrap();
-        stdin.flush().unwrap();
-
-        let mut hello = String::new();
-        reader.read_line(&mut hello).unwrap();
-        let hello_val: Value = serde_json::from_str(&hello).unwrap();
-        assert_eq!(hello_val["id"], json!("hello"), "unexpected hello: {hello}");
-        assert_eq!(hello_val["result"]["protocol"], json!(1));
-
-        let expected = requests.len();
-        for mut req in requests {
-            req["jsonrpc"] = json!("2.0");
-            writeln!(stdin, "{req}").unwrap();
+            crossed.push((
+                format!("{source}:~/out/{name}"),
+                format!("{target}:~/in/{name}"),
+            ));
         }
-        stdin.flush().unwrap();
-        drop(stdin);
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut results = Vec::new();
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap() > 0 {
-                let val: Value = serde_json::from_str(&line).unwrap();
-                if val.get("result").is_some() || val.get("error").is_some() {
-                    results.push(val);
-                }
-                line.clear();
-            }
-            let _ = tx.send(results);
-        });
-
-        let results = rx.recv_timeout(PATIENCE).unwrap_or_else(|_| {
-            let _ = child.kill();
-            panic!("concurrent fs.transfer batch of {expected} deadlocked or timed out");
-        });
-        let status = child.wait().unwrap();
-        assert!(status.success(), "legion rpc exited with {status}");
-        assert_eq!(results.len(), expected, "missing replies: {results:?}");
-        for reply in &results {
-            assert!(
-                reply.get("result").is_some(),
-                "concurrent transfer failed: {reply}"
+    }
+    // One from each side in turn, so that both are under way from the start.
+    let (from_pi, from_nas) = crossed.split_at(8);
+    transfer_all_at_once(
+        &laptop,
+        from_pi
+            .iter()
+            .zip(from_nas)
+            .flat_map(|(a, b)| [a.clone(), b.clone()])
+            .collect(),
+    );
+    for (source, _, target, home) in ways {
+        for i in 0..8 {
+            assert_eq!(
+                fs::read_to_string(home.home().join(format!("in/{source}{i}.bin"))).unwrap(),
+                format!("{source}-to-{target}-{i}")
             );
         }
-    };
-
-    // 1. 16 concurrent same-machine remote transfers (`pi -> pi`) sharing one Fleet.
-    let src16 = pi.home().join("src16");
-    fs::create_dir_all(&src16).unwrap();
-    let mut batch16 = Vec::new();
-    for i in 0..16usize {
-        fs::write(src16.join(format!("f{i}.bin")), format!("payload-16-{i}")).unwrap();
-        batch16.push(json!({
-            "id": format!("same16-{i}"),
-            "method": "call",
-            "params": {
-                "tool": "fs.transfer",
-                "args": {
-                    "from": format!("pi:~/src16/f{i}.bin"),
-                    "to": format!("pi:~/dst16/f{i}.bin"),
-                }
-            }
-        }));
-    }
-    run_rpc_batch(batch16);
-    for i in 0..16usize {
-        assert_eq!(
-            fs::read_to_string(pi.home().join("dst16").join(format!("f{i}.bin"))).unwrap(),
-            format!("payload-16-{i}")
-        );
-    }
-
-    // 2. 64 concurrent same-machine remote transfers (`pi -> pi`) sharing one Fleet.
-    let src64 = pi.home().join("src64");
-    fs::create_dir_all(&src64).unwrap();
-    let mut batch64 = Vec::new();
-    for i in 0..64usize {
-        fs::write(src64.join(format!("f{i}.bin")), format!("payload-64-{i}")).unwrap();
-        batch64.push(json!({
-            "id": format!("same64-{i}"),
-            "method": "call",
-            "params": {
-                "tool": "fs.transfer",
-                "args": {
-                    "from": format!("pi:~/src64/f{i}.bin"),
-                    "to": format!("pi:~/dst64/f{i}.bin"),
-                }
-            }
-        }));
-    }
-    run_rpc_batch(batch64);
-    for i in 0..64usize {
-        assert_eq!(
-            fs::read_to_string(pi.home().join("dst64").join(format!("f{i}.bin"))).unwrap(),
-            format!("payload-64-{i}")
-        );
-    }
-
-    // 3. Crossed concurrent transfers between `pi` and `nas` (8 each way simultaneously).
-    let pi_cross = pi.home().join("cross-out");
-    let nas_cross = nas.home().join("cross-out");
-    fs::create_dir_all(&pi_cross).unwrap();
-    fs::create_dir_all(&nas_cross).unwrap();
-    let mut crossed = Vec::new();
-    for i in 0..8usize {
-        fs::write(pi_cross.join(format!("p{i}.bin")), format!("pi-to-nas-{i}")).unwrap();
-        fs::write(
-            nas_cross.join(format!("n{i}.bin")),
-            format!("nas-to-pi-{i}"),
-        )
-        .unwrap();
-        crossed.push(json!({
-            "id": format!("p2n-{i}"),
-            "method": "call",
-            "params": {
-                "tool": "fs.transfer",
-                "args": {
-                    "from": format!("pi:~/cross-out/p{i}.bin"),
-                    "to": format!("nas:~/cross-in/p{i}.bin"),
-                }
-            }
-        }));
-        crossed.push(json!({
-            "id": format!("n2p-{i}"),
-            "method": "call",
-            "params": {
-                "tool": "fs.transfer",
-                "args": {
-                    "from": format!("nas:~/cross-out/n{i}.bin"),
-                    "to": format!("pi:~/cross-in/n{i}.bin"),
-                }
-            }
-        }));
-    }
-    run_rpc_batch(crossed);
-    for i in 0..8usize {
-        assert_eq!(
-            fs::read_to_string(nas.home().join("cross-in").join(format!("p{i}.bin"))).unwrap(),
-            format!("pi-to-nas-{i}")
-        );
-        assert_eq!(
-            fs::read_to_string(pi.home().join("cross-in").join(format!("n{i}.bin"))).unwrap(),
-            format!("nas-to-pi-{i}")
-        );
     }
 }
