@@ -2,8 +2,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "support/audio_fixtures.rs"]
-mod audio_fixtures;
 #[path = "support/picture_fixtures.rs"]
 mod picture_fixtures;
 
@@ -13,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use legion_core::proto::{Effect, ErrorBody, ErrorCode};
 use legion_core::{Call, Door, Node, Paths};
+use legion_testkit::audio as audio_fixtures;
 use serde_json::{Value, json};
 
 struct Fixture {

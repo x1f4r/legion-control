@@ -54,7 +54,7 @@ nix.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-legion-testkit.workspace = true
+legion-testkit = { workspace = true, features = ["media"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal"] }
 
 # These re-execute their own binary as the child processes they need, so they cannot use the
@@ -81,6 +81,11 @@ harness = false
 
 [[test]]
 name = "thumb_worker"
+harness = false
+
+# Its allocator counts what the whole process holds, so each test needs a process of its own.
+[[test]]
+name = "thumb_mem"
 harness = false
 
 # Mirrors `[workspace.lints]` except `unsafe_code = "deny"` instead of `"forbid"` solely so the

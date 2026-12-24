@@ -7,6 +7,15 @@
 //! leaves behind (its environment, open handles, a static) reaches the next one, and a test that
 //! hangs is stopped and named. Several run at once, because these tests spend most of their time
 //! waiting for the programs they start.
+//!
+//! With the `media` feature it also builds the picture and audio files tests need. Writing one
+//! touches every pixel or byte, so this crate is optimised in every profile (see the root
+//! `Cargo.toml`), and the encoders of `image`, which are generic, are to be called from here only.
+
+#[cfg(feature = "media")]
+pub mod audio;
+#[cfg(feature = "media")]
+pub mod pictures;
 
 use std::env;
 use std::fs::{self, File};
@@ -25,6 +34,13 @@ const RUN_ONE: &str = "--testkit-run";
 /// How long one test may take before it counts as stuck. The slowest take about 30 seconds on a
 /// busy Windows runner.
 const LIMIT: Duration = Duration::from_secs(180);
+
+/// `reply` as the line it is sent in. With pictures in it that is many MiB, and serde_json, which is
+/// generic too, looks at every byte in code compiled where it is called.
+#[cfg(feature = "media")]
+pub fn reply_line(reply: &serde_json::Value) -> String {
+    serde_json::to_string(reply).unwrap_or_default()
+}
 
 /// Runs `tests` as the arguments `cargo test` passes ask for. `run` runs the body of one.
 pub fn main<T: Sync>(tests: &[(&'static str, T)], run: impl Fn(&T)) -> ExitCode {

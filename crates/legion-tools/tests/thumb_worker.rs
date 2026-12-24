@@ -7,8 +7,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[path = "support/audio_fixtures.rs"]
-mod audio_fixtures;
 #[path = "support/picture_fixtures.rs"]
 mod picture_fixtures;
 
@@ -25,13 +23,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use image::codecs::bmp::BmpEncoder;
-use image::codecs::gif::GifEncoder;
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
-use image::codecs::webp::WebPEncoder;
-use image::{ExtendedColorType, Frame, ImageBuffer, ImageEncoder, Luma, LumaA, Rgb, Rgba};
+use image::ExtendedColorType;
 use legion_core::{Call, Door, Node, Paths};
+use legion_testkit::audio::{self as af, encode_solid_jpeg};
+use picture_fixtures as pf;
 use serde_json::json;
 
 #[global_allocator]
@@ -83,8 +78,20 @@ fn main() -> ExitCode {
             "measured_baseline_and_honest_12mp_never_false_killed",
             || Box::pin(measured_baseline_and_honest_12mp_never_false_killed()),
         ),
-        ("honest_corpus_all_formats_extremes_sizes_and_fits", || {
-            Box::pin(honest_corpus_all_formats_extremes_sizes_and_fits())
+        (
+            "honest_corpus_all_formats_extremes_and_fits_at_96_and_128",
+            || Box::pin(honest_corpus_all_formats_extremes_and_fits_at_96_and_128()),
+        ),
+        (
+            "honest_corpus_all_formats_extremes_and_fits_at_256_and_384",
+            || Box::pin(honest_corpus_all_formats_extremes_and_fits_at_256_and_384()),
+        ),
+        (
+            "honest_corpus_all_formats_extremes_and_fits_at_512_and_1024",
+            || Box::pin(honest_corpus_all_formats_extremes_and_fits_at_512_and_1024()),
+        ),
+        ("honest_lossy_webp_sizes_and_fits", || {
+            Box::pin(honest_lossy_webp_sizes_and_fits())
         }),
         ("lying_headers_and_sibling_survival", || {
             Box::pin(lying_headers_and_sibling_survival())
@@ -129,10 +136,15 @@ fn main() -> ExitCode {
             "audio_tags_and_covers_through_real_worker_and_benchmarks",
             || Box::pin(audio_tags_and_covers_through_real_worker_and_benchmarks()),
         ),
-        (
-            "reply_budget_real_worker_node_memory_and_completion",
-            || Box::pin(reply_budget_real_worker_node_memory_and_completion()),
-        ),
+        ("reply_budget_real_worker_song_covers_at_1024", || {
+            Box::pin(reply_budget_real_worker_song_covers_at_1024())
+        }),
+        ("reply_budget_real_worker_transparent_pngs_at_512", || {
+            Box::pin(reply_budget_real_worker_transparent_pngs_at_512())
+        }),
+        ("reply_budget_real_worker_transparent_pngs_at_1024", || {
+            Box::pin(reply_budget_real_worker_transparent_pngs_at_1024())
+        }),
         (
             "in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap",
             || Box::pin(in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap()),
@@ -172,15 +184,6 @@ fn main() -> ExitCode {
             .expect("build tokio runtime");
         runtime.block_on(test());
     })
-}
-
-fn encode_solid_jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
-    let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_pixel(width, height, Rgb(rgb));
-    let mut out = Vec::new();
-    JpegEncoder::new_with_quality(&mut out, 85)
-        .encode(&img, width, height, ExtendedColorType::Rgb8)
-        .expect("encode jpeg");
-    out
 }
 
 fn minimal_progressive_444_jpeg_body(width: u16, height: u16) -> Vec<u8> {
@@ -356,84 +359,6 @@ async fn measured_baseline_and_honest_12mp_never_false_killed() {
     assert_eq!(res["results"][0]["ok"]["height"], json!(192));
 }
 
-fn crc32_ieee_test(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn adler32_test(bytes: &[u8]) -> u32 {
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in bytes {
-        s1 = (s1 + u32::from(b)) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    (s2 << 16) | s1
-}
-
-fn build_interlaced_png_test(width: u32, height: u32, color_type: u8) -> Vec<u8> {
-    let ch: usize = if color_type == 6 { 4 } else { 3 };
-    const PASSES: [(u32, u32, u32, u32); 7] = [
-        (0, 0, 8, 8),
-        (4, 0, 8, 8),
-        (0, 4, 4, 8),
-        (2, 0, 4, 4),
-        (0, 2, 2, 4),
-        (1, 0, 2, 2),
-        (0, 1, 1, 2),
-    ];
-    let mut raw = Vec::new();
-    for (x0, y0, dx, dy) in PASSES {
-        if x0 >= width || y0 >= height {
-            continue;
-        }
-        let pw = (width - x0).div_ceil(dx) as usize;
-        let ph = (height - y0).div_ceil(dy) as usize;
-        raw.resize(raw.len() + ph * (1 + pw * ch), 0u8);
-    }
-    let mut zlib = Vec::with_capacity(raw.len() + 64);
-    zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut pos = 0;
-    loop {
-        let rem = raw.len() - pos;
-        let len = rem.min(65535);
-        let fin = pos + len == raw.len();
-        zlib.push(u8::from(fin));
-        let len16 = len as u16;
-        zlib.extend_from_slice(&len16.to_le_bytes());
-        zlib.extend_from_slice(&(!len16).to_le_bytes());
-        zlib.extend_from_slice(&raw[pos..pos + len]);
-        pos += len;
-        if fin {
-            break;
-        }
-    }
-    zlib.extend_from_slice(&adler32_test(&raw).to_be_bytes());
-    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
-    let push = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let s = out.len();
-        out.extend_from_slice(tag);
-        out.extend_from_slice(data);
-        out.extend_from_slice(&crc32_ieee_test(&out[s..]).to_be_bytes());
-    };
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, color_type, 0, 0, 1]);
-    push(&mut out, b"IHDR", &ihdr);
-    push(&mut out, b"IDAT", &zlib);
-    push(&mut out, b"IEND", &[]);
-    out
-}
-
 /// Wraps a simple `VP8L` lossless WebP into a libvips-style `VP8X` container with the EXIF flag
 /// set and a trailing `EXIF` chunk placed after the pixel payload (past the 128 KiB header peek
 /// when the payload exceeds 128 KiB).
@@ -467,11 +392,11 @@ fn wrap_vp8l_with_vips_trailing_exif(vp8l_file: &[u8], width: u32, height: u32) 
     riff
 }
 
-async fn honest_corpus_all_formats_extremes_sizes_and_fits() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    fs::create_dir_all(&home).unwrap();
+/// A picture of the honest corpus: its name and where it is.
+type Honest = (String, std::path::PathBuf);
 
+/// Writes honest pictures of every format and extreme shape to `home`.
+fn honest_corpus(home: &std::path::Path) -> Vec<Honest> {
     let mut corpus: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut add = |name: &str, bytes: Vec<u8>| {
         let p = home.join(name);
@@ -491,12 +416,8 @@ async fn honest_corpus_all_formats_extremes_sizes_and_fits() {
         ("edge_512x512.png", 512, 512),
         ("edge_513x513.png", 513, 513),
     ] {
-        let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_pixel(w, h, Rgb([70, 130, 190]));
-        let mut buf = Vec::new();
-        PngEncoder::new(&mut buf)
-            .write_image(&img, w, h, ExtendedColorType::Rgb8)
-            .unwrap();
-        add(name, buf);
+        let pixels = pf::solid(w, h, &[70, 130, 190]);
+        add(name, pf::png(&pixels, w, h, ExtendedColorType::Rgb8));
     }
 
     // 2. Wide JPEG strip (20000x200) and progressive JPEG (2000x1500)
@@ -509,172 +430,108 @@ async fn honest_corpus_all_formats_extremes_sizes_and_fits() {
     add("prog_444_2000x1500.jpg", prog_jpg);
 
     // 3. PNG subtypes: RGBA8, Luma8, LumaA8, RGB16, RGBA16, interlaced RGB8 & RGBA8
-    {
-        let mut rgba =
-            ImageBuffer::<Rgba<u8>, Vec<u8>>::from_pixel(1280, 720, Rgba([40, 160, 220, 200]));
-        rgba.put_pixel(10, 10, Rgba([255, 0, 0, 128]));
-        let mut b = Vec::new();
-        PngEncoder::new(&mut b)
-            .write_image(&rgba, 1280, 720, ExtendedColorType::Rgba8)
-            .unwrap();
-        add("png_rgba8_1280x720.png", b);
-
-        let gray = ImageBuffer::<Luma<u8>, Vec<u8>>::from_pixel(1001, 601, Luma([140]));
-        let mut b = Vec::new();
-        PngEncoder::new(&mut b)
-            .write_image(&gray, 1001, 601, ExtendedColorType::L8)
-            .unwrap();
-        add("png_luma8_1001x601.png", b);
-
-        let graya = ImageBuffer::<LumaA<u8>, Vec<u8>>::from_pixel(1001, 601, LumaA([140, 180]));
-        let mut b = Vec::new();
-        PngEncoder::new(&mut b)
-            .write_image(&graya, 1001, 601, ExtendedColorType::La8)
-            .unwrap();
-        add("png_lumaa8_1001x601.png", b);
-
-        let rgb16 = vec![0x42u8; 1024 * 768 * 6];
-        let mut b = Vec::new();
-        PngEncoder::new(&mut b)
-            .write_image(&rgb16, 1024, 768, ExtendedColorType::Rgb16)
-            .unwrap();
-        add("png_rgb16_1024x768.png", b);
-
-        let rgba16 = vec![0x42u8; 1024 * 768 * 8];
-        let mut b = Vec::new();
-        PngEncoder::new(&mut b)
-            .write_image(&rgba16, 1024, 768, ExtendedColorType::Rgba16)
-            .unwrap();
-        add("png_rgba16_1024x768.png", b);
-
-        add(
-            "png_interlaced_rgb8.png",
-            build_interlaced_png_test(1000, 800, 2),
-        );
-        add(
-            "png_interlaced_rgba8.png",
-            build_interlaced_png_test(1000, 800, 6),
-        );
+    let mut rgba = pf::solid(1280, 720, &[40, 160, 220, 200]);
+    let at = (10 * 1280 + 10) * 4;
+    rgba[at..at + 4].copy_from_slice(&[255, 0, 0, 128]);
+    for (name, pixels, w, h, color) in [
+        (
+            "png_rgba8_1280x720.png",
+            rgba,
+            1280,
+            720,
+            ExtendedColorType::Rgba8,
+        ),
+        (
+            "png_luma8_1001x601.png",
+            pf::solid(1001, 601, &[140]),
+            1001,
+            601,
+            ExtendedColorType::L8,
+        ),
+        (
+            "png_lumaa8_1001x601.png",
+            pf::solid(1001, 601, &[140, 180]),
+            1001,
+            601,
+            ExtendedColorType::La8,
+        ),
+        (
+            "png_rgb16_1024x768.png",
+            pf::solid(1024, 768, &[0x42; 6]),
+            1024,
+            768,
+            ExtendedColorType::Rgb16,
+        ),
+        (
+            "png_rgba16_1024x768.png",
+            pf::solid(1024, 768, &[0x42; 8]),
+            1024,
+            768,
+            ExtendedColorType::Rgba16,
+        ),
+    ] {
+        add(name, pf::png(&pixels, w, h, color));
     }
+    add(
+        "png_interlaced_rgb8.png",
+        pf::interlaced_png(1000, 800, 8, 2),
+    );
+    add(
+        "png_interlaced_rgba8.png",
+        pf::interlaced_png(1000, 800, 8, 6),
+    );
 
     // 4. GIF (multi-frame 800x600)
-    {
-        let f1 = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_pixel(800, 600, Rgba([20, 180, 90, 255]));
-        let f2 = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_pixel(800, 600, Rgba([180, 40, 90, 255]));
-        let mut b = Vec::new();
-        {
-            let mut enc = GifEncoder::new(&mut b);
-            enc.encode_frame(Frame::new(f1)).unwrap();
-            enc.encode_frame(Frame::new(f2)).unwrap();
-        }
-        add("anim_800x600.gif", b);
-    }
+    add(
+        "anim_800x600.gif",
+        pf::gif(800, 600, &[[20, 180, 90, 255], [180, 40, 90, 255]]),
+    );
 
     // 5. WebP lossless RGB, lossless RGBA, and libvips-style VP8X + VP8L (>128 KiB) + trailing EXIF
-    {
-        let mut noisy = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(1280, 720);
-        let mut state = 0x1234_5678u32;
-        for px in noisy.pixels_mut() {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let r = (state >> 24) as u8;
-            let g = (state >> 16) as u8;
-            let b = (state >> 8) as u8;
-            *px = Rgb([r, g, b]);
-        }
-        let mut webp_rgb = Vec::new();
-        WebPEncoder::new_lossless(&mut webp_rgb)
-            .encode(&noisy, 1280, 720, ExtendedColorType::Rgb8)
-            .unwrap();
-        assert!(
-            webp_rgb.len() > 160 * 1024,
-            "noisy lossless WebP must exceed 128 KiB header peek to test trailing EXIF"
-        );
-        let vips_exif = wrap_vp8l_with_vips_trailing_exif(&webp_rgb, 1280, 720);
-        add("webp_lossless_rgb_1280x720.webp", webp_rgb);
-        add("webp_vips_trailing_exif_1280x720.webp", vips_exif);
-
-        let rgba =
-            ImageBuffer::<Rgba<u8>, Vec<u8>>::from_pixel(1280, 720, Rgba([30, 120, 210, 180]));
-        let mut webp_rgba = Vec::new();
-        WebPEncoder::new_lossless(&mut webp_rgba)
-            .encode(&rgba, 1280, 720, ExtendedColorType::Rgba8)
-            .unwrap();
-        add("webp_lossless_rgba_1280x720.webp", webp_rgba);
+    let mut noisy = Vec::with_capacity(1280 * 720 * 3);
+    let mut state = 0x1234_5678u32;
+    for _ in 0..1280 * 720 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        noisy.extend_from_slice(&state.to_be_bytes()[..3]);
     }
+    let webp_rgb = pf::webp(&noisy, 1280, 720, ExtendedColorType::Rgb8);
+    assert!(
+        webp_rgb.len() > 160 * 1024,
+        "noisy lossless WebP must exceed 128 KiB header peek to test trailing EXIF"
+    );
+    let vips_exif = wrap_vp8l_with_vips_trailing_exif(&webp_rgb, 1280, 720);
+    add("webp_lossless_rgb_1280x720.webp", webp_rgb);
+    add("webp_vips_trailing_exif_1280x720.webp", vips_exif);
+    let rgba = pf::solid(1280, 720, &[30, 120, 210, 180]);
+    add(
+        "webp_lossless_rgba_1280x720.webp",
+        pf::webp(&rgba, 1280, 720, ExtendedColorType::Rgba8),
+    );
 
     // 6. BMP 24-bit RGB and 32-bit RGBA
-    {
-        let rgb = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_pixel(1280, 720, Rgb([200, 100, 50]));
-        let mut b = Vec::new();
-        BmpEncoder::new(&mut b)
-            .encode(&rgb, 1280, 720, ExtendedColorType::Rgb8)
-            .unwrap();
-        add("bmp_24bit_1280x720.bmp", b);
+    let rgb = pf::solid(1280, 720, &[200, 100, 50]);
+    add(
+        "bmp_24bit_1280x720.bmp",
+        pf::bmp(&rgb, 1280, 720, ExtendedColorType::Rgb8),
+    );
+    let rgba = pf::solid(1280, 720, &[200, 100, 50, 200]);
+    add(
+        "bmp_32bit_1280x720.bmp",
+        pf::bmp(&rgba, 1280, 720, ExtendedColorType::Rgba8),
+    );
 
-        let rgba =
-            ImageBuffer::<Rgba<u8>, Vec<u8>>::from_pixel(1280, 720, Rgba([200, 100, 50, 200]));
-        let mut b = Vec::new();
-        BmpEncoder::new(&mut b)
-            .encode(&rgba, 1280, 720, ExtendedColorType::Rgba8)
-            .unwrap();
-        add("bmp_32bit_1280x720.bmp", b);
-    }
+    corpus
+}
 
-    // 7. When `magick` is installed, also test real lossy WebP, lossy WebP with alpha, and
-    // animated WebP (the exact subtypes that tripped the old factors).
-    let has_magick = std::process::Command::new("magick")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if has_magick {
-        for (name, args) in [
-            (
-                "webp_lossy_1920x1080.webp",
-                vec!["-size", "1920x1080", "plasma:fractal", "-quality", "80"],
-            ),
-            (
-                "webp_lossy_alpha_1920x1080.webp",
-                vec![
-                    "-size",
-                    "1920x1080",
-                    "plasma:fractal",
-                    "-alpha",
-                    "set",
-                    "-quality",
-                    "80",
-                ],
-            ),
-            (
-                "webp_animated_1280x720.webp",
-                vec![
-                    "-size",
-                    "1280x720",
-                    "plasma:fractal",
-                    "-size",
-                    "1280x720",
-                    "gradient:red-blue",
-                    "-quality",
-                    "75",
-                ],
-            ),
-        ] {
-            let p = home.join(name);
-            let st = std::process::Command::new("magick")
-                .args(&args)
-                .arg(&p)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if st.is_ok_and(|s| s.success()) && p.exists() {
-                corpus.push((name.to_owned(), p));
-            }
-        }
-    }
-
+/// Makes a thumbnail of every picture of `corpus` through the real worker, in each of `sizes` and
+/// both fits. The three tests below share out the sizes, so that they can run side by side.
+async fn honest_pictures_become_thumbnails(
+    dir: &std::path::Path,
+    corpus: &[Honest],
+    sizes: &[u32],
+) {
     let node = Node::new(
-        Paths::under(dir.path()).with_home(&home),
+        Paths::under(dir).with_home(dir.join("home")),
         legion_tools::registry(),
     );
     let paths: Vec<String> = corpus
@@ -682,9 +539,8 @@ async fn honest_corpus_all_formats_extremes_sizes_and_fits() {
         .map(|(_, p)| p.to_string_lossy().into_owned())
         .collect();
 
-    // Run EVERY honest corpus file across ALL sizes (including 1024) and BOTH fits through the real worker!
     let mut total_calls = 0usize;
-    for size in [96u32, 128, 256, 384, 512, 1024] {
+    for &size in sizes {
         for fit in ["contain", "cover"] {
             let res = node
                 .call(Call::new(
@@ -725,9 +581,91 @@ async fn honest_corpus_all_formats_extremes_sizes_and_fits() {
         }
     }
     eprintln!(
-        "thumb_worker honest corpus passed: {} images x 12 (size, fit) combinations = {total_calls} worker decodes (0 failures)",
+        "thumb_worker honest corpus passed: {} images at {sizes:?} in both fits = {total_calls} worker decodes (0 failures)",
         corpus.len()
     );
+}
+
+async fn honest_corpus_at(sizes: &[u32]) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let corpus = honest_corpus(&home);
+    honest_pictures_become_thumbnails(dir.path(), &corpus, sizes).await;
+}
+
+async fn honest_corpus_all_formats_extremes_and_fits_at_96_and_128() {
+    honest_corpus_at(&[96, 128]).await;
+}
+
+async fn honest_corpus_all_formats_extremes_and_fits_at_256_and_384() {
+    honest_corpus_at(&[256, 384]).await;
+}
+
+async fn honest_corpus_all_formats_extremes_and_fits_at_512_and_1024() {
+    honest_corpus_at(&[512, 1024]).await;
+}
+
+/// When `magick` is installed, also test real lossy WebP, lossy WebP with alpha, and animated WebP
+/// (the exact subtypes that tripped the old factors).
+async fn honest_lossy_webp_sizes_and_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let has_magick = std::process::Command::new("magick")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_magick {
+        eprintln!("magick is not installed: lossy WebP is not tested");
+        return;
+    }
+    let mut corpus = Vec::new();
+    for (name, args) in [
+        (
+            "webp_lossy_1920x1080.webp",
+            vec!["-size", "1920x1080", "plasma:fractal", "-quality", "80"],
+        ),
+        (
+            "webp_lossy_alpha_1920x1080.webp",
+            vec![
+                "-size",
+                "1920x1080",
+                "plasma:fractal",
+                "-alpha",
+                "set",
+                "-quality",
+                "80",
+            ],
+        ),
+        (
+            "webp_animated_1280x720.webp",
+            vec![
+                "-size",
+                "1280x720",
+                "plasma:fractal",
+                "-size",
+                "1280x720",
+                "gradient:red-blue",
+                "-quality",
+                "75",
+            ],
+        ),
+    ] {
+        let p = home.join(name);
+        let st = std::process::Command::new("magick")
+            .args(&args)
+            .arg(&p)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if st.is_ok_and(|s| s.success()) && p.exists() {
+            corpus.push((name.to_owned(), p));
+        }
+    }
+    honest_pictures_become_thumbnails(dir.path(), &corpus, &[96, 128, 256, 384, 512, 1024]).await;
 }
 
 async fn lying_headers_and_sibling_survival() {
@@ -1012,16 +950,7 @@ async fn worker_timeout_kills_slow_decode() {
     // Build a valid 7000x5000 8-bit RGB PNG (35 MP, estimated ~116 MiB <= 256 MiB cap). Even at
     // opt-level=3, inflating + filtering 105 MB of PNG scanlines takes >120 ms of solid CPU, so a
     // 50 ms test timeout deterministically triggers both timeout and `cpu_busy` accounting.
-    let width = 7000u32;
-    let height = 5000u32;
-    let mut raw = vec![0u8; (width * height * 3) as usize];
-    for (i, b) in raw.iter_mut().enumerate().step_by(97) {
-        *b = (i % 251) as u8;
-    }
-    let mut png_bytes = Vec::new();
-    PngEncoder::new(&mut png_bytes)
-        .write_image(&raw, width, height, ExtendedColorType::Rgb8)
-        .unwrap();
+    let png_bytes = pf::slow_png();
     let slow_png = home.join("slow_valid.png");
     fs::write(&slow_png, &png_bytes).unwrap();
 
@@ -1746,16 +1675,7 @@ async fn external_sigkill_and_sigterm_do_not_poison_bad_cache() {
 
     // Build a valid 7000x5000 PNG (~150-300 ms decode) so an external signal reliably hits the
     // running `__thumb-worker` child.
-    let width = 7000u32;
-    let height = 5000u32;
-    let mut raw = vec![0u8; (width * height * 3) as usize];
-    for (i, b) in raw.iter_mut().enumerate().step_by(97) {
-        *b = (i % 251) as u8;
-    }
-    let mut png_bytes = Vec::new();
-    PngEncoder::new(&mut png_bytes)
-        .write_image(&raw, width, height, ExtendedColorType::Rgb8)
-        .unwrap();
+    let png_bytes = pf::slow_png();
 
     let paths = Paths::under(dir.path()).with_home(&home);
     let cache_dir = paths.thumb_cache_dir();
@@ -2059,15 +1979,7 @@ fn build_gif_with_n_comments(n_comments: usize, frame_w: u16, frame_h: u16) -> V
 }
 
 fn build_real_valid_16x16_gif_with_n_comments(n_comments: usize) -> Vec<u8> {
-    let img = ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_pixel(
-        16,
-        16,
-        image::Rgba([20, 120, 220, 255]),
-    );
-    let mut base = Vec::new();
-    let mut enc = image::codecs::gif::GifEncoder::new(&mut base);
-    enc.encode_frame(image::Frame::new(img)).unwrap();
-    drop(enc);
+    let base = pf::gif(16, 16, &[[20, 120, 220, 255]]);
 
     // Insert `n_comments` comment extension blocks right before the first Image Descriptor (`0x2C`).
     let pos = base
@@ -2221,8 +2133,6 @@ async fn worker_cli_rejects_absurd_args_without_allocating() {
 }
 
 async fn audio_tags_and_covers_through_real_worker_and_benchmarks() {
-    use audio_fixtures as af;
-
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -2234,7 +2144,7 @@ async fn audio_tags_and_covers_through_real_worker_and_benchmarks() {
     // 1. Embedded parser-differential OOM JPEG inside an MP3: worker must tighten CappedAlloc down
     //    to the cover's probe cap and exit 107 (enforced_by = allocator_cap), while a valid sibling
     //    MP3 in the exact same call succeeds cleanly.
-    let small_cover = af::encode_solid_jpeg(160, 160, [210, 40, 40]);
+    let small_cover = encode_solid_jpeg(160, 160, [210, 40, 40]);
     let oom_mp3 = home.join("embedded_oom.mp3");
     let good_mp3 = home.join("good_sibling.mp3");
     fs::write(
@@ -2439,186 +2349,183 @@ async fn audio_tags_and_covers_through_real_worker_and_benchmarks() {
     );
 }
 
-async fn reply_budget_real_worker_node_memory_and_completion() {
-    use audio_fixtures as af;
+const LINK_LINE_LIMIT: usize = 16 * 1024 * 1024;
+const REPLY_B64_LIMIT: usize = 12 * 1024 * 1024;
 
-    const LINK_LINE_LIMIT: usize = 16 * 1024 * 1024;
-    const REPLY_B64_LIMIT: usize = 12 * 1024 * 1024;
+/// Drains a 32-path batch by asking again for the paths the reply budget left out, and checks that
+/// every reply line stays within the link's limit and that this process, the node, stays small.
+async fn drain_with_rss(
+    node: &Node,
+    all_paths: &[String],
+    size: u32,
+    fit: &str,
+    label: &str,
+) -> usize {
+    let mut remaining: Vec<String> = all_paths.to_vec();
+    let mut done = 0usize;
+    let mut calls = 0usize;
+    let mut max_line = 0usize;
+    let rss_before = legion_os::mem_limit::process_rss_bytes(std::process::id()).unwrap_or(0);
+    let mut max_rss = rss_before;
 
-    async fn drain_with_rss(
-        node: &Node,
-        all_paths: &[String],
-        size: u32,
-        fit: &str,
-        label: &str,
-    ) -> usize {
-        let mut remaining: Vec<String> = all_paths.to_vec();
-        let mut done = 0usize;
-        let mut calls = 0usize;
-        let mut max_line = 0usize;
-        let rss_before = legion_os::mem_limit::process_rss_bytes(std::process::id()).unwrap_or(0);
-        let mut max_rss = rss_before;
-
-        while !remaining.is_empty() {
-            calls += 1;
-            assert!(calls <= all_paths.len(), "{label}: must make progress");
-            let res = node
-                .call(Call::new(
-                    Door::Cli,
-                    "fs.thumb",
-                    json!({"paths": remaining, "size": size, "fit": fit}),
-                ))
-                .await
-                .unwrap();
-            let line = serde_json::to_string(&res).unwrap();
-            let rss_now = legion_os::mem_limit::process_rss_bytes(std::process::id()).unwrap_or(0);
-            max_rss = max_rss.max(rss_now);
-            max_line = max_line.max(line.len());
-            assert!(
-                line.len() < LINK_LINE_LIMIT,
-                "{label}: reply line {} bytes >= 16 MiB",
-                line.len()
-            );
-
-            let items = res["results"].as_array().unwrap();
-            assert_eq!(items.len(), remaining.len());
-            let mut b64_total = 0usize;
-            let mut next = Vec::new();
-            let mut saw_cutoff = false;
-            for (idx, item) in items.iter().enumerate() {
-                if let Some(ok) = item.get("ok") {
-                    assert!(!saw_cutoff, "{label}: ok after reply_budget cutoff");
-                    b64_total += ok["content"].as_str().unwrap().len();
-                    done += 1;
-                } else {
-                    assert_eq!(item["error"]["code"], json!("busy"), "{label}: {item}");
-                    assert_eq!(
-                        item["error"]["details"]["reason"],
-                        json!("reply_budget"),
-                        "{label}: {item}"
-                    );
-                    saw_cutoff = true;
-                    next.push(remaining[idx].clone());
-                }
-            }
-            assert!(b64_total <= REPLY_B64_LIMIT);
-            assert!(next.len() < remaining.len());
-            drop(line);
-            drop(res);
-            remaining = next;
-        }
-
-        assert_eq!(done, all_paths.len());
-        let rss_delta = max_rss.saturating_sub(rss_before);
-        eprintln!(
-            "WORKER_REPLY_BUDGET {label}: calls={calls}, max_line={:.2} MiB, parent_rss_peak={:.2} MiB (delta={:.2} MiB)",
-            max_line as f64 / (1024.0 * 1024.0),
-            max_rss as f64 / (1024.0 * 1024.0),
-            rss_delta as f64 / (1024.0 * 1024.0),
-        );
+    while !remaining.is_empty() {
+        calls += 1;
+        assert!(calls <= all_paths.len(), "{label}: must make progress");
+        let res = node
+            .call(Call::new(
+                Door::Cli,
+                "fs.thumb",
+                json!({"paths": remaining, "size": size, "fit": fit}),
+            ))
+            .await
+            .unwrap();
+        let line = legion_testkit::reply_line(&res);
+        let rss_now = legion_os::mem_limit::process_rss_bytes(std::process::id()).unwrap_or(0);
+        max_rss = max_rss.max(rss_now);
+        max_line = max_line.max(line.len());
         assert!(
-            rss_delta < 256 * 1024 * 1024,
-            "{label}: parent RSS grew by {:.1} MiB (expected << 622 MiB)",
-            rss_delta as f64 / (1024.0 * 1024.0)
+            line.len() < LINK_LINE_LIMIT,
+            "{label}: reply line {} bytes >= 16 MiB",
+            line.len()
         );
-        calls
+
+        let items = res["results"].as_array().unwrap();
+        assert_eq!(items.len(), remaining.len());
+        let mut b64_total = 0usize;
+        let mut next = Vec::new();
+        let mut saw_cutoff = false;
+        for (idx, item) in items.iter().enumerate() {
+            if let Some(ok) = item.get("ok") {
+                assert!(!saw_cutoff, "{label}: ok after reply_budget cutoff");
+                b64_total += ok["content"].as_str().unwrap().len();
+                done += 1;
+            } else {
+                assert_eq!(item["error"]["code"], json!("busy"), "{label}: {item}");
+                assert_eq!(
+                    item["error"]["details"]["reason"],
+                    json!("reply_budget"),
+                    "{label}: {item}"
+                );
+                saw_cutoff = true;
+                next.push(remaining[idx].clone());
+            }
+        }
+        assert!(b64_total <= REPLY_B64_LIMIT);
+        assert!(next.len() < remaining.len());
+        drop(line);
+        drop(res);
+        remaining = next;
     }
 
-    // 1. 32 songs with ~10 MiB noisy JPEG covers at size=1024 (real out-of-process workers).
-    {
-        let dir1 = tempfile::tempdir().unwrap();
-        let home1 = dir1.path().join("home");
-        fs::create_dir_all(&home1).unwrap();
-        let node1 = Node::new(
-            Paths::under(dir1.path()).with_home(&home1),
-            legion_tools::registry(),
-        );
-        let song_paths = {
-            let noisy_jpg = af::build_noisy_10mib_jpeg_cover();
-            let base_mp3 = af::build_mp3_with_raw_cover("Noisy cover", "image/jpeg", &noisy_jpg);
-            let mut paths = Vec::with_capacity(32);
-            for i in 0..32usize {
-                let p = home1.join(format!("song_{i:02}.mp3"));
-                fs::write(&p, &base_mp3).unwrap();
-                paths.push(p.to_string_lossy().into_owned());
-            }
-            paths
-        };
-        let song_calls = drain_with_rss(
-            &node1,
-            &song_paths,
-            1024,
-            "cover",
-            "32x 10 MiB noisy JPEG song covers @1024",
-        )
-        .await;
-        assert!(song_calls >= 2);
-    }
+    assert_eq!(done, all_paths.len());
+    let rss_delta = max_rss.saturating_sub(rss_before);
+    eprintln!(
+        "WORKER_REPLY_BUDGET {label}: calls={calls}, max_line={:.2} MiB, parent_rss_peak={:.2} MiB (delta={:.2} MiB)",
+        max_line as f64 / (1024.0 * 1024.0),
+        max_rss as f64 / (1024.0 * 1024.0),
+        rss_delta as f64 / (1024.0 * 1024.0),
+    );
+    assert!(
+        rss_delta < 256 * 1024 * 1024,
+        "{label}: parent RSS grew by {:.1} MiB (expected << 622 MiB)",
+        rss_delta as f64 / (1024.0 * 1024.0)
+    );
+    calls
+}
 
-    // 2. 32 transparent noise PNGs at size=512 (real out-of-process workers).
-    {
-        let dir2 = tempfile::tempdir().unwrap();
-        let home2 = dir2.path().join("home");
-        fs::create_dir_all(&home2).unwrap();
-        let node2 = Node::new(
-            Paths::under(dir2.path()).with_home(&home2),
-            legion_tools::registry(),
-        );
-        let png512_paths = {
-            let noise_png512 = af::build_transparent_noise_png(512, 512, 11);
-            let mut paths = Vec::with_capacity(32);
-            for i in 0..32usize {
-                let p = home2.join(format!("alpha512_{i:02}.png"));
-                fs::write(&p, &noise_png512).unwrap();
-                paths.push(p.to_string_lossy().into_owned());
-            }
-            paths
-        };
-        let png512_calls = drain_with_rss(
-            &node2,
-            &png512_paths,
-            512,
-            "contain",
-            "32x transparent noise PNGs @512",
-        )
-        .await;
-        assert!(png512_calls >= 3);
-    }
+/// 32 songs with ~10 MiB noisy JPEG covers at size=1024 (real out-of-process workers).
+async fn reply_budget_real_worker_song_covers_at_1024() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let song_paths = {
+        let noisy_jpg = af::build_noisy_10mib_jpeg_cover();
+        let base_mp3 = af::build_mp3_with_raw_cover("Noisy cover", "image/jpeg", &noisy_jpg);
+        let mut paths = Vec::with_capacity(32);
+        for i in 0..32usize {
+            let p = home.join(format!("song_{i:02}.mp3"));
+            fs::write(&p, &base_mp3).unwrap();
+            paths.push(p.to_string_lossy().into_owned());
+        }
+        paths
+    };
+    let song_calls = drain_with_rss(
+        &node,
+        &song_paths,
+        1024,
+        "cover",
+        "32x 10 MiB noisy JPEG song covers @1024",
+    )
+    .await;
+    assert!(song_calls >= 2);
+}
 
-    // 3. 32 transparent noise PNGs at size=1024 (real out-of-process workers; single worst-case
-    //    reply previously hit 179 MB / 622 MiB node peak).
-    {
-        let dir3 = tempfile::tempdir().unwrap();
-        let home3 = dir3.path().join("home");
-        fs::create_dir_all(&home3).unwrap();
-        let node3 = Node::new(
-            Paths::under(dir3.path()).with_home(&home3),
-            legion_tools::registry(),
-        );
-        let png1024_paths = {
-            let noise_png1024 = af::build_transparent_noise_png(1024, 1024, 22);
-            let mut paths = Vec::with_capacity(32);
-            for i in 0..32usize {
-                let p = home3.join(format!("alpha1024_{i:02}.png"));
-                fs::write(&p, &noise_png1024).unwrap();
-                paths.push(p.to_string_lossy().into_owned());
-            }
-            paths
-        };
-        let png1024_calls = drain_with_rss(
-            &node3,
-            &png1024_paths,
-            1024,
-            "contain",
-            "32x transparent noise PNGs @1024",
-        )
-        .await;
-        assert!(png1024_calls >= 16);
-    }
+/// 32 transparent noise PNGs at size=512 (real out-of-process workers).
+async fn reply_budget_real_worker_transparent_pngs_at_512() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let png512_paths = {
+        let noise_png512 = af::build_transparent_noise_png(512, 512, 11);
+        let mut paths = Vec::with_capacity(32);
+        for i in 0..32usize {
+            let p = home.join(format!("alpha512_{i:02}.png"));
+            fs::write(&p, &noise_png512).unwrap();
+            paths.push(p.to_string_lossy().into_owned());
+        }
+        paths
+    };
+    let png512_calls = drain_with_rss(
+        &node,
+        &png512_paths,
+        512,
+        "contain",
+        "32x transparent noise PNGs @512",
+    )
+    .await;
+    assert!(png512_calls >= 3);
+}
+
+/// 32 transparent noise PNGs at size=1024 (real out-of-process workers; single worst-case
+/// reply previously hit 179 MB / 622 MiB node peak).
+async fn reply_budget_real_worker_transparent_pngs_at_1024() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let png1024_paths = {
+        let noise_png1024 = af::build_transparent_noise_png(1024, 1024, 22);
+        let mut paths = Vec::with_capacity(32);
+        for i in 0..32usize {
+            let p = home.join(format!("alpha1024_{i:02}.png"));
+            fs::write(&p, &noise_png1024).unwrap();
+            paths.push(p.to_string_lossy().into_owned());
+        }
+        paths
+    };
+    let png1024_calls = drain_with_rss(
+        &node,
+        &png1024_paths,
+        1024,
+        "contain",
+        "32x transparent noise PNGs @1024",
+    )
+    .await;
+    assert!(png1024_calls >= 16);
 }
 
 async fn in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap() {
-    use audio_fixtures as af;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
 
@@ -2917,8 +2824,6 @@ async fn in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap
 }
 
 async fn failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_uncached() {
-    use audio_fixtures as af;
-
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -3020,7 +2925,7 @@ async fn failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_unc
     // 2b. Adding a valid `folder.jpg` beside the cached-bad FLAC immediately falls back to
     //     `folder.jpg`, and subsequent calls hit BOTH caches with ZERO worker spawns!
     let folder_jpg = home.join("folder.jpg");
-    fs::write(&folder_jpg, af::encode_solid_jpeg(160, 160, [20, 180, 60])).unwrap();
+    fs::write(&folder_jpg, encode_solid_jpeg(160, 160, [20, 180, 60])).unwrap();
     let res_fallback = node
         .call(Call::new(
             Door::Cli,
@@ -3069,7 +2974,7 @@ async fn failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_unc
     assert_eq!(count_cache(), before_other + 1);
 
     // 4. Replacing the FLAC with a valid embedded cover changes identity and immediately succeeds.
-    let valid_jpg = af::encode_solid_jpeg(160, 160, [40, 180, 90]);
+    let valid_jpg = encode_solid_jpeg(160, 160, [40, 180, 90]);
     fs::write(
         &bad_flac,
         af::build_flac(
@@ -3102,15 +3007,7 @@ async fn failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_unc
     let timeout_node = Node::new(timeout_paths, legion_tools::registry());
 
     // 7000x5000 valid RGB PNG (~2 MiB compressed, takes >120 ms to inflate).
-    let (w, h) = (7000u32, 5000u32);
-    let mut raw = vec![0u8; (w * h * 3) as usize];
-    for (i, b) in raw.iter_mut().enumerate().step_by(97) {
-        *b = (i % 251) as u8;
-    }
-    let mut slow_png = Vec::new();
-    PngEncoder::new(&mut slow_png)
-        .write_image(&raw, w, h, ExtendedColorType::Rgb8)
-        .unwrap();
+    let slow_png = pf::slow_png();
     let slow_flac = timeout_home.join("slow_cover.flac");
     fs::write(
         &slow_flac,
@@ -3153,8 +3050,6 @@ async fn failed_embedded_cover_caches_expiring_bad_entry_while_timeouts_stay_unc
 }
 
 async fn property_hostile_bounds_through_real_worker() {
-    use audio_fixtures as af;
-
     // Each worker enforces its own per-file decode timeout and memory cap; these generous limits
     // are strictly hang guards so noisy CI runners never flake on cumulative subprocess overhead.
     const CALL_HANG_GUARD: Duration = Duration::from_secs(120);
@@ -3379,7 +3274,7 @@ async fn property_hostile_bounds_through_real_worker() {
     // 2. Reach the real `--audio-cover` worker's CappedAlloc heap cap using an MP3 whose embedded
     //    cover carries `build_parser_diff_oom_jpeg()`, paired with a valid sibling track.
     let oom_mp3 = home.join("cover_hits_worker_cap.mp3");
-    let good_cover = af::encode_solid_jpeg(160, 160, [40, 180, 120]);
+    let good_cover = encode_solid_jpeg(160, 160, [40, 180, 120]);
     let good_mp3 = home.join("cover_sibling_ok.mp3");
     fs::write(
         &oom_mp3,
@@ -3601,8 +3496,6 @@ impl Drop for SimulateSandboxGuard {
 /// succeeds, hostile structures fail cleanly, and the source size limits hold.
 async fn container_pictures_through_real_worker() {
     use base64::Engine as _;
-    use picture_fixtures as pf;
-
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -4361,21 +4254,14 @@ async fn worker_sandbox_unavailable_and_dev_override() {
     fs::create_dir_all(&home).unwrap();
 
     let img_path = home.join("sample.png");
-    {
-        let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_pixel(128, 96, Rgb([40, 140, 220]));
-        let mut out = Vec::new();
-        PngEncoder::new(&mut out)
-            .write_image(&img, 128, 96, ExtendedColorType::Rgb8)
-            .unwrap();
-        fs::write(&img_path, out).unwrap();
-    }
+    fs::write(&img_path, af::encode_solid_png(128, 96, [40, 140, 220])).unwrap();
     let cover_path = home.join("cover.jpg");
     fs::write(&cover_path, encode_solid_jpeg(160, 160, [20, 180, 90])).unwrap();
     let mp3_path = home.join("track.mp3");
-    let small_cover = audio_fixtures::encode_solid_jpeg(128, 128, [220, 60, 40]);
+    let small_cover = encode_solid_jpeg(128, 128, [220, 60, 40]);
     fs::write(
         &mp3_path,
-        audio_fixtures::build_mp3_id3v23(&[("image/jpeg", 3, &small_cover)], true, false),
+        af::build_mp3_id3v23(&[("image/jpeg", 3, &small_cover)], true, false),
     )
     .unwrap();
 
@@ -4514,18 +4400,14 @@ fn run_dev_override_selftest() -> ExitCode {
         fs::create_dir_all(&home).unwrap();
 
         let img_path = home.join("dev.png");
-        let img = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_pixel(96, 96, Rgb([10, 200, 120]));
-        let mut png = Vec::new();
-        PngEncoder::new(&mut png)
-            .write_image(&img, 96, 96, ExtendedColorType::Rgb8)
-            .unwrap();
+        let png = af::encode_solid_png(96, 96, [10, 200, 120]);
         fs::write(&img_path, png).unwrap();
 
         let mp3_path = home.join("dev.mp3");
-        let cover = audio_fixtures::encode_solid_jpeg(96, 96, [80, 120, 240]);
+        let cover = encode_solid_jpeg(96, 96, [80, 120, 240]);
         fs::write(
             &mp3_path,
-            audio_fixtures::build_mp3_id3v23(&[("image/jpeg", 3, &cover)], true, false),
+            af::build_mp3_id3v23(&[("image/jpeg", 3, &cover)], true, false),
         )
         .unwrap();
 
@@ -4863,8 +4745,6 @@ fn leaks_decoder_internals(text: &str) -> bool {
 /// worker and through `fs.thumb`. A planar tiled TIFF, which made `tiff` assert in every build, is
 /// refused before it reaches the decoder.
 async fn decoder_panics_end_in_a_cached_clean_error() {
-    use picture_fixtures as pf;
-
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -4961,8 +4841,6 @@ async fn decoder_panics_end_in_a_cached_clean_error() {
 /// cap sized for something else, and valid files died at the allocator cap and were remembered
 /// as bad.
 async fn cap_is_lowered_only_before_the_last_decode() {
-    use picture_fixtures as pf;
-
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -5020,8 +4898,6 @@ async fn cap_is_lowered_only_before_the_last_decode() {
 /// for a tiny picture are refused from the worker's own IFD parse: under the 112 MiB cap the
 /// server gives a first attempt, each ends in an error frame, never at the allocator cap.
 async fn tiff_layout_bombs_end_before_the_decoder_allocates() {
-    use picture_fixtures as pf;
-
     let dir = tempfile::tempdir().unwrap();
     let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
     let cases = [

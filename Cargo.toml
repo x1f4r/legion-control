@@ -111,6 +111,8 @@ result_large_err = "allow"
 
 [profile.dev.package.legion-pixels]
 opt-level = 3
+[profile.dev.package.legion-testkit]
+opt-level = 3
 [profile.dev.package.image]
 opt-level = 3
 [profile.dev.package.zune-jpeg]

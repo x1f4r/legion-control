@@ -37,7 +37,7 @@ heif-enc -q 70 -t 64 alpha.png -o alpha-thumb.heic
 ```
 
 The encoders' licenses do not extend to their output. TIFF and camera raw fixtures are built in
-test code instead (`tests/support/picture_fixtures.rs`).
+test code instead (`crates/legion-testkit/src/pictures.rs`).
 
 ## Hostile files
 

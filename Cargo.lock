@@ -1298,6 +1298,11 @@ dependencies = [
 [[package]]
 name = "legion-testkit"
 version = "0.2.1"
+dependencies = [
+ "base64",
+ "image",
+ "serde_json",
+]
 
 [[package]]
 name = "legion-tools"

@@ -2,40 +2,35 @@
 //! allocation across every supported image format/subtype and verifies `fs.thumb`'s 256 MiB
 //! per-image cap, 50 MP baseline JPEG admission, embedded EXIF/MPF fallback, and hostile metadata
 //! handling.
+//!
+//! The allocator counts the whole process, so every test needs one to itself: `legion-testkit`
+//! gives it that, and lets several run at once.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[path = "support/audio_fixtures.rs"]
-mod audio_fixtures;
 #[path = "support/picture_fixtures.rs"]
 mod picture_fixtures;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::io::Cursor;
+use std::borrow::Cow;
+use std::future::Future;
+use std::pin::Pin;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use image::codecs::bmp::BmpEncoder;
-use image::codecs::gif::GifEncoder;
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
-use image::codecs::webp::WebPEncoder;
-use image::imageops::FilterType;
-use image::{
-    DynamicImage, ExtendedColorType, Frame, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat,
-    ImageReader, Limits, Rgb, Rgba,
-};
+use image::{ExtendedColorType, ImageFormat, Limits};
 use legion_core::{Call, Door, Node, Paths};
+use legion_testkit::audio::{self as af, encode_solid_jpeg};
+use picture_fixtures as pf;
 use serde_json::json;
 
 struct CountingAlloc;
 
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// Serialize tests in this binary because `CountingAlloc` tracks process-wide allocations.
-static MEASURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn reset_peak() {
     let live = LIVE_BYTES.load(Ordering::SeqCst);
@@ -88,6 +83,62 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
+
+/// A test's body.
+type Body = fn() -> Pin<Box<dyn Future<Output = ()>>>;
+
+fn main() -> ExitCode {
+    let run = |test: &Body| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        runtime.block_on(test());
+    };
+    if std::env::args().any(|arg| arg == "--ignored") {
+        let benchmark: Body = || Box::pin(benchmark_realistic_photo_timings_and_cold_32_batch());
+        run(&benchmark);
+        return ExitCode::SUCCESS;
+    }
+    // The slowest first, so that the end is not spent waiting for it alone.
+    let tests: &[(&'static str, Body)] = &[
+        (
+            "thumb_reply_budget_caps_32_noisy_covers_under_16mib_line",
+            || Box::pin(thumb_reply_budget_caps_32_noisy_covers_under_16mib_line()),
+        ),
+        (
+            "baseline_50mp_is_admitted_under_cap_and_over_cap_progressive_falls_back_or_rejects",
+            || {
+                Box::pin(baseline_50mp_is_admitted_under_cap_and_over_cap_progressive_falls_back_or_rejects())
+            },
+        ),
+        (
+            "thumb_reply_budget_caps_32_transparent_pngs_under_16mib_line",
+            || Box::pin(thumb_reply_budget_caps_32_transparent_pngs_under_16mib_line()),
+        ),
+        (
+            "format_bytes_per_pixel_stays_within_documented_factors",
+            || Box::pin(format_bytes_per_pixel_stays_within_documented_factors()),
+        ),
+        (
+            "property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_bounds",
+            || {
+                Box::pin(
+                    property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_bounds(),
+                )
+            },
+        ),
+        (
+            "audio_tags_at_the_16_mib_budget_hold_their_memory_bound",
+            || Box::pin(audio_tags_at_the_16_mib_budget_hold_their_memory_bound()),
+        ),
+        (
+            "container_picture_peaks_stay_within_their_estimates",
+            || Box::pin(container_picture_peaks_stay_within_their_estimates()),
+        ),
+    ];
+    legion_testkit::main(tests, run)
+}
 
 /// Builds a minimal valid 3-component JPEG (baseline SOF0 or progressive SOF2, 4:2:0 or 4:4:4) of
 /// `width x height` pixels with all-zero coefficients.
@@ -147,22 +198,13 @@ fn build_jpeg(width: u16, height: u16, progressive: bool, subsampling_420: bool)
 }
 
 fn encode_quadrant_jpeg(width: u32, height: u32, corner_rgb: [u8; 3]) -> Vec<u8> {
-    let mut img = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let color = if x < width / 4 && y < height / 4 {
-                Rgb(corner_rgb)
-            } else {
-                Rgb([20, 40, 230])
-            };
-            img.put_pixel(x, y, color);
-        }
+    let mut pixels = pf::solid(width, height, &[20, 40, 230]);
+    let row = width as usize * 3;
+    let corner = corner_rgb.repeat(width as usize / 4);
+    for line in pixels.chunks_exact_mut(row).take(height as usize / 4) {
+        line[..corner.len()].copy_from_slice(&corner);
     }
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, 92)
-        .encode(&img, width, height, ExtendedColorType::Rgb8)
-        .unwrap();
-    jpeg
+    pf::jpeg(&pixels, width, height, 92)
 }
 
 fn build_exif_app1(orientation: u16, thumb_offset: u32, thumb_len: u32, extra: &[u8]) -> Vec<u8> {
@@ -199,119 +241,20 @@ fn build_exif_app1(orientation: u16, thumb_offset: u32, thumb_len: u32, extra: &
     seg
 }
 
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in bytes {
-        s1 = (s1 + u32::from(b)) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    (s2 << 16) | s1
-}
-
-fn build_interlaced_png(width: u32, height: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
-    let channels: usize = if color_type == 6 { 4 } else { 3 };
-    let bpp = channels * usize::from(bit_depth / 8);
-    const PASSES: [(u32, u32, u32, u32); 7] = [
-        (0, 0, 8, 8),
-        (4, 0, 8, 8),
-        (0, 4, 4, 8),
-        (2, 0, 4, 4),
-        (0, 2, 2, 4),
-        (1, 0, 2, 2),
-        (0, 1, 1, 2),
-    ];
-
-    let mut raw = Vec::new();
-    for (x0, y0, dx, dy) in PASSES {
-        if x0 >= width || y0 >= height {
-            continue;
-        }
-        let pw = (width - x0).div_ceil(dx) as usize;
-        let ph = (height - y0).div_ceil(dy) as usize;
-        raw.resize(raw.len() + ph * (1 + pw * bpp), 0u8);
-    }
-
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
-    zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut pos = 0;
-    loop {
-        let remaining = raw.len() - pos;
-        let chunk_len = remaining.min(65535);
-        let is_final = pos + chunk_len == raw.len();
-        zlib.push(if is_final { 0x01 } else { 0x00 });
-        let len16 = chunk_len as u16;
-        zlib.extend_from_slice(&len16.to_le_bytes());
-        zlib.extend_from_slice(&(!len16).to_le_bytes());
-        zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if is_final {
-            break;
-        }
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut out = Vec::new();
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-    let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let start = out.len();
-        out.extend_from_slice(tag);
-        out.extend_from_slice(data);
-        out.extend_from_slice(&crc32_ieee(&out[start..]).to_be_bytes());
-    };
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 1]);
-    push_chunk(&mut out, b"IHDR", &ihdr);
-    push_chunk(&mut out, b"IDAT", &zlib);
-    push_chunk(&mut out, b"IEND", &[]);
-    out
-}
-
 fn measure_decode_bpp(label: &str, bytes: Vec<u8>, format: ImageFormat, pixels: u64) -> f64 {
     let input_len = bytes.len();
     reset_peak();
     let t0 = Instant::now();
 
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(65_535);
     limits.max_image_height = Some(65_535);
     limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().unwrap();
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let img = DynamicImage::from_decoder(decoder).unwrap();
-    let mut resized = if img.width() >= 512 && img.height() >= 512 {
-        img.thumbnail(256, 256)
-    } else {
-        img.resize(256, 256, FilterType::Triangle)
-    };
+    let decoder = legion_pixels::open(Cow::Owned(bytes), format, limits).unwrap();
+    let img = legion_pixels::decode(decoder).unwrap();
+    let resized = legion_pixels::resize(&img, 256, legion_pixels::Fit::Contain);
     drop(img);
-    resized.apply_orientation(orientation);
-    let rgb = resized.to_rgb8();
-    let mut out = Vec::new();
-    JpegEncoder::new_with_quality(&mut out, 82)
-        .encode(&rgb, rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
-        .unwrap();
-    drop(out);
-    drop(rgb);
+    drop(legion_pixels::encode(&resized).unwrap());
     drop(resized);
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -328,9 +271,7 @@ fn measure_decode_bpp(label: &str, bytes: Vec<u8>, format: ImageFormat, pixels: 
     decode_bpp
 }
 
-#[tokio::test]
 async fn baseline_50mp_is_admitted_under_cap_and_over_cap_progressive_falls_back_or_rejects() {
-    let _guard = MEASURE_LOCK.lock().await;
     // Memory/admission tests must not flake on wall-clock time on slow shared runners.
     struct TimeoutReset;
     impl Drop for TimeoutReset {
@@ -478,210 +419,201 @@ async fn baseline_50mp_is_admitted_under_cap_and_over_cap_progressive_falls_back
     );
 }
 
-#[tokio::test]
-async fn thumb_reply_budget_caps_32_noisy_covers_and_transparent_pngs_under_16mib_line() {
-    use audio_fixtures as af;
+const LINK_LINE_LIMIT: usize = 16 * 1024 * 1024;
+const REPLY_B64_LIMIT: usize = 12 * 1024 * 1024;
 
-    let _guard = MEASURE_LOCK.lock().await;
-    const LINK_LINE_LIMIT: usize = 16 * 1024 * 1024;
-    const REPLY_B64_LIMIT: usize = 12 * 1024 * 1024;
+/// Drains a 32-path batch by re-asking any `busy (reply_budget)` paths, asserting every
+/// reply line stays strictly < 16 MiB and total base64 stays <= 12 MiB, returning `(calls,
+/// max_line_bytes, max_b64_bytes, peak_heap_delta_bytes)`.
+async fn drain_batch(
+    node: &Node,
+    all_paths: &[String],
+    size: u32,
+    fit: &str,
+) -> (usize, usize, usize, usize) {
+    let mut remaining: Vec<String> = all_paths.to_vec();
+    let mut completed = std::collections::HashSet::new();
+    let mut calls = 0usize;
+    let mut max_line_bytes = 0usize;
+    let mut max_b64_bytes = 0usize;
+    let mut peak_heap_delta = 0usize;
 
-    // Helper: drains a 32-path batch by re-asking any `busy (reply_budget)` paths, asserting every
-    // reply line stays strictly < 16 MiB and total base64 stays <= 12 MiB, returning `(calls,
-    // max_line_bytes, max_b64_bytes, peak_heap_delta_bytes)`.
-    async fn drain_batch(
-        node: &Node,
-        all_paths: &[String],
-        size: u32,
-        fit: &str,
-    ) -> (usize, usize, usize, usize) {
-        let mut remaining: Vec<String> = all_paths.to_vec();
-        let mut completed = std::collections::HashSet::new();
-        let mut calls = 0usize;
-        let mut max_line_bytes = 0usize;
-        let mut max_b64_bytes = 0usize;
-        let mut peak_heap_delta = 0usize;
-
-        while !remaining.is_empty() {
-            calls += 1;
-            assert!(
-                calls <= all_paths.len(),
-                "reply budget must make progress on every call"
-            );
-            let live_before = LIVE_BYTES.load(Ordering::SeqCst);
-            reset_peak();
-            let res = node
-                .call(Call::new(
-                    Door::Cli,
-                    "fs.thumb",
-                    json!({"paths": remaining, "size": size, "fit": fit}),
-                ))
-                .await
-                .unwrap();
-            let serialized_line = serde_json::to_string(&res).unwrap();
-            let call_peak_delta = peak_total_bytes().saturating_sub(live_before);
-            peak_heap_delta = peak_heap_delta.max(call_peak_delta);
-            max_line_bytes = max_line_bytes.max(serialized_line.len());
-            assert!(
-                serialized_line.len() < LINK_LINE_LIMIT,
-                "serialized fs.thumb reply line ({} bytes) exceeded 16 MiB link limit",
-                serialized_line.len()
-            );
-
-            let items = res["results"].as_array().unwrap();
-            assert_eq!(items.len(), remaining.len());
-
-            let mut total_b64 = 0usize;
-            let mut saw_budget_cutoff = false;
-            let mut next_remaining = Vec::new();
-            for (idx, item) in items.iter().enumerate() {
-                assert_eq!(item["path"], json!(remaining[idx]));
-                if let Some(ok) = item.get("ok") {
-                    assert!(
-                        !saw_budget_cutoff,
-                        "no later path may succeed once reply_budget cutoff triggers at {idx}"
-                    );
-                    total_b64 += ok["content"].as_str().unwrap().len();
-                    assert!(completed.insert(remaining[idx].clone()));
-                } else {
-                    let err = &item["error"];
-                    assert_eq!(err["code"], json!("busy"), "unexpected error: {item}");
-                    assert_eq!(
-                        err["details"]["reason"],
-                        json!("reply_budget"),
-                        "expected reply_budget reason: {item}"
-                    );
-                    assert!(
-                        err["message"].as_str().unwrap().contains("again"),
-                        "reply_budget message must tell caller to ask again: {item}"
-                    );
-                    saw_budget_cutoff = true;
-                    next_remaining.push(remaining[idx].clone());
-                }
-            }
-            assert!(
-                total_b64 <= REPLY_B64_LIMIT,
-                "base64 payload ({total_b64} bytes) exceeded 12 MiB cap"
-            );
-            assert!(
-                next_remaining.len() < remaining.len(),
-                "every call must complete at least one thumbnail"
-            );
-            max_b64_bytes = max_b64_bytes.max(total_b64);
-            remaining = next_remaining;
-        }
-
-        assert_eq!(completed.len(), all_paths.len());
-        (calls, max_line_bytes, max_b64_bytes, peak_heap_delta)
-    }
-
-    // 1. 32 transparent noise PNGs at size=512 (previously 40.9 MiB reply line) and size=1024
-    //    (previously 179 MB reply line / 622 MiB node peak).
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let node = Node::new(
-            Paths::under(dir.path()).with_home(&home),
-            legion_tools::registry(),
-        );
-
-        let png512 = af::build_transparent_noise_png(512, 512, 1);
-        let mut paths512 = Vec::with_capacity(32);
-        for i in 0..32usize {
-            let p = home.join(format!("noise512_{i:02}.png"));
-            std::fs::write(&p, &png512).unwrap();
-            paths512.push(p.to_string_lossy().into_owned());
-        }
-        let (calls512, line512, b64_512, peak512) =
-            drain_batch(&node, &paths512, 512, "contain").await;
+    while !remaining.is_empty() {
+        calls += 1;
         assert!(
-            calls512 >= 3,
-            "32x 512px transparent noise PNGs must split across multiple calls (got {calls512})"
+            calls <= all_paths.len(),
+            "reply budget must make progress on every call"
         );
-        eprintln!(
-            "REPLY_BUDGET 32x 512px transparent noise PNGs: calls={calls512}, max_line={:.2} MiB, max_b64={:.2} MiB, in_proc_peak_heap={:.2} MiB",
-            line512 as f64 / (1024.0 * 1024.0),
-            b64_512 as f64 / (1024.0 * 1024.0),
-            peak512 as f64 / (1024.0 * 1024.0),
-        );
-
-        let png1024 = af::build_transparent_noise_png(1024, 1024, 2);
-        let mut paths1024 = Vec::with_capacity(32);
-        for i in 0..32usize {
-            let p = home.join(format!("noise1024_{i:02}.png"));
-            std::fs::write(&p, &png1024).unwrap();
-            paths1024.push(p.to_string_lossy().into_owned());
-        }
-        // Verify first call + re-ask on 1024px transparent noise PNGs (measuring full 32-path call
-        // peak heap delta including JSON line serialization).
-        let live_before_1024 = LIVE_BYTES.load(Ordering::SeqCst);
+        let live_before = LIVE_BYTES.load(Ordering::SeqCst);
         reset_peak();
-        let res1024 = node
+        let res = node
             .call(Call::new(
                 Door::Cli,
                 "fs.thumb",
-                json!({"paths": paths1024, "size": 1024, "fit": "contain"}),
+                json!({"paths": remaining, "size": size, "fit": fit}),
             ))
             .await
             .unwrap();
-        let line1024 = serde_json::to_string(&res1024).unwrap();
-        let peak1024 = peak_total_bytes().saturating_sub(live_before_1024);
-        assert!(line1024.len() < LINK_LINE_LIMIT);
-        let ok_count = res1024["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|it| it.get("ok").is_some())
-            .count();
-        assert!((1..=2).contains(&ok_count), "ok_count={ok_count}");
-        assert_eq!(res1024["results"][ok_count]["error"]["code"], json!("busy"));
-        assert_eq!(
-            res1024["results"][ok_count]["error"]["details"]["reason"],
-            json!("reply_budget")
+        let serialized_line = legion_testkit::reply_line(&res);
+        let call_peak_delta = peak_total_bytes().saturating_sub(live_before);
+        peak_heap_delta = peak_heap_delta.max(call_peak_delta);
+        max_line_bytes = max_line_bytes.max(serialized_line.len());
+        assert!(
+            serialized_line.len() < LINK_LINE_LIMIT,
+            "serialized fs.thumb reply line ({} bytes) exceeded 16 MiB link limit",
+            serialized_line.len()
         );
-        eprintln!(
-            "REPLY_BUDGET 32x 1024px transparent noise PNGs (call 1): ok={ok_count}/32, line={:.2} MiB, in_proc_peak_heap={:.2} MiB",
-            line1024.len() as f64 / (1024.0 * 1024.0),
-            peak1024 as f64 / (1024.0 * 1024.0),
+
+        let items = res["results"].as_array().unwrap();
+        assert_eq!(items.len(), remaining.len());
+
+        let mut total_b64 = 0usize;
+        let mut saw_budget_cutoff = false;
+        let mut next_remaining = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            assert_eq!(item["path"], json!(remaining[idx]));
+            if let Some(ok) = item.get("ok") {
+                assert!(
+                    !saw_budget_cutoff,
+                    "no later path may succeed once reply_budget cutoff triggers at {idx}"
+                );
+                total_b64 += ok["content"].as_str().unwrap().len();
+                assert!(completed.insert(remaining[idx].clone()));
+            } else {
+                let err = &item["error"];
+                assert_eq!(err["code"], json!("busy"), "unexpected error: {item}");
+                assert_eq!(
+                    err["details"]["reason"],
+                    json!("reply_budget"),
+                    "expected reply_budget reason: {item}"
+                );
+                assert!(
+                    err["message"].as_str().unwrap().contains("again"),
+                    "reply_budget message must tell caller to ask again: {item}"
+                );
+                saw_budget_cutoff = true;
+                next_remaining.push(remaining[idx].clone());
+            }
+        }
+        assert!(
+            total_b64 <= REPLY_B64_LIMIT,
+            "base64 payload ({total_b64} bytes) exceeded 12 MiB cap"
         );
+        assert!(
+            next_remaining.len() < remaining.len(),
+            "every call must complete at least one thumbnail"
+        );
+        max_b64_bytes = max_b64_bytes.max(total_b64);
+        remaining = next_remaining;
     }
 
-    // 2. 32 songs with noisy ~10 MiB JPEG covers at size=1024 (previously 31.8 MiB reply line).
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let node = Node::new(
-            Paths::under(dir.path()).with_home(&home),
-            legion_tools::registry(),
-        );
-        let noisy_jpg = af::build_noisy_10mib_jpeg_cover();
-        let base_mp3 = af::build_mp3_with_raw_cover("Noisy cover", "image/jpeg", &noisy_jpg);
-        let mut song_paths = Vec::with_capacity(32);
-        for i in 0..32usize {
-            let p = home.join(format!("noisy_song_{i:02}.mp3"));
-            std::fs::write(&p, &base_mp3).unwrap();
-            song_paths.push(p.to_string_lossy().into_owned());
-        }
-        let (calls_songs, line_songs, b64_songs, peak_songs) =
-            drain_batch(&node, &song_paths, 1024, "cover").await;
-        assert!(
-            calls_songs >= 2,
-            "32x 10 MiB noisy JPEG covers at 1024 must split across multiple calls (got {calls_songs})"
-        );
-        eprintln!(
-            "REPLY_BUDGET 32x 10 MiB noisy JPEG song covers at 1024: calls={calls_songs}, max_line={:.2} MiB, max_b64={:.2} MiB, in_proc_peak_heap={:.2} MiB",
-            line_songs as f64 / (1024.0 * 1024.0),
-            b64_songs as f64 / (1024.0 * 1024.0),
-            peak_songs as f64 / (1024.0 * 1024.0),
-        );
-    }
+    assert_eq!(completed.len(), all_paths.len());
+    (calls, max_line_bytes, max_b64_bytes, peak_heap_delta)
 }
 
-#[tokio::test]
+/// 32 transparent noise PNGs at size=512 (previously 40.9 MiB reply line) and size=1024
+/// (previously 179 MB reply line / 622 MiB node peak).
+async fn thumb_reply_budget_caps_32_transparent_pngs_under_16mib_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+
+    let png512 = af::build_transparent_noise_png(512, 512, 1);
+    let mut paths512 = Vec::with_capacity(32);
+    for i in 0..32usize {
+        let p = home.join(format!("noise512_{i:02}.png"));
+        std::fs::write(&p, &png512).unwrap();
+        paths512.push(p.to_string_lossy().into_owned());
+    }
+    let (calls512, line512, b64_512, peak512) = drain_batch(&node, &paths512, 512, "contain").await;
+    assert!(
+        calls512 >= 3,
+        "32x 512px transparent noise PNGs must split across multiple calls (got {calls512})"
+    );
+    eprintln!(
+        "REPLY_BUDGET 32x 512px transparent noise PNGs: calls={calls512}, max_line={:.2} MiB, max_b64={:.2} MiB, in_proc_peak_heap={:.2} MiB",
+        line512 as f64 / (1024.0 * 1024.0),
+        b64_512 as f64 / (1024.0 * 1024.0),
+        peak512 as f64 / (1024.0 * 1024.0),
+    );
+
+    let png1024 = af::build_transparent_noise_png(1024, 1024, 2);
+    let mut paths1024 = Vec::with_capacity(32);
+    for i in 0..32usize {
+        let p = home.join(format!("noise1024_{i:02}.png"));
+        std::fs::write(&p, &png1024).unwrap();
+        paths1024.push(p.to_string_lossy().into_owned());
+    }
+    // Verify first call + re-ask on 1024px transparent noise PNGs (measuring full 32-path call
+    // peak heap delta including JSON line serialization).
+    let live_before_1024 = LIVE_BYTES.load(Ordering::SeqCst);
+    reset_peak();
+    let res1024 = node
+        .call(Call::new(
+            Door::Cli,
+            "fs.thumb",
+            json!({"paths": paths1024, "size": 1024, "fit": "contain"}),
+        ))
+        .await
+        .unwrap();
+    let line1024 = legion_testkit::reply_line(&res1024);
+    let peak1024 = peak_total_bytes().saturating_sub(live_before_1024);
+    assert!(line1024.len() < LINK_LINE_LIMIT);
+    let ok_count = res1024["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it.get("ok").is_some())
+        .count();
+    assert!((1..=2).contains(&ok_count), "ok_count={ok_count}");
+    assert_eq!(res1024["results"][ok_count]["error"]["code"], json!("busy"));
+    assert_eq!(
+        res1024["results"][ok_count]["error"]["details"]["reason"],
+        json!("reply_budget")
+    );
+    eprintln!(
+        "REPLY_BUDGET 32x 1024px transparent noise PNGs (call 1): ok={ok_count}/32, line={:.2} MiB, in_proc_peak_heap={:.2} MiB",
+        line1024.len() as f64 / (1024.0 * 1024.0),
+        peak1024 as f64 / (1024.0 * 1024.0),
+    );
+}
+
+/// 32 songs with noisy ~10 MiB JPEG covers at size=1024 (previously 31.8 MiB reply line).
+async fn thumb_reply_budget_caps_32_noisy_covers_under_16mib_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let noisy_jpg = af::build_noisy_10mib_jpeg_cover();
+    let base_mp3 = af::build_mp3_with_raw_cover("Noisy cover", "image/jpeg", &noisy_jpg);
+    let mut song_paths = Vec::with_capacity(32);
+    for i in 0..32usize {
+        let p = home.join(format!("noisy_song_{i:02}.mp3"));
+        std::fs::write(&p, &base_mp3).unwrap();
+        song_paths.push(p.to_string_lossy().into_owned());
+    }
+    let (calls_songs, line_songs, b64_songs, peak_songs) =
+        drain_batch(&node, &song_paths, 1024, "cover").await;
+    assert!(
+        calls_songs >= 2,
+        "32x 10 MiB noisy JPEG covers at 1024 must split across multiple calls (got {calls_songs})"
+    );
+    eprintln!(
+        "REPLY_BUDGET 32x 10 MiB noisy JPEG song covers at 1024: calls={calls_songs}, max_line={:.2} MiB, max_b64={:.2} MiB, in_proc_peak_heap={:.2} MiB",
+        line_songs as f64 / (1024.0 * 1024.0),
+        b64_songs as f64 / (1024.0 * 1024.0),
+        peak_songs as f64 / (1024.0 * 1024.0),
+    );
+}
+
 async fn format_bytes_per_pixel_stays_within_documented_factors() {
-    let _guard = MEASURE_LOCK.lock().await;
     let w = 1000u32;
     let h = 1000u32;
     let px = u64::from(w) * u64::from(h);
@@ -719,83 +651,79 @@ async fn format_bytes_per_pixel_stays_within_documented_factors() {
         ) <= 9.5
     );
 
-    let rgb8 = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_pixel(w, h, Rgb([100, 150, 200]));
-    let mut png_rgb8 = Vec::new();
-    PngEncoder::new(&mut png_rgb8)
-        .write_image(&rgb8, w, h, ExtendedColorType::Rgb8)
-        .unwrap();
-    assert!(measure_decode_bpp("png_rgb8", png_rgb8, ImageFormat::Png, px) <= 3.5);
-
-    let rgba8 = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_pixel(w, h, Rgba([100, 150, 200, 255]));
-    let mut png_rgba8 = Vec::new();
-    PngEncoder::new(&mut png_rgba8)
-        .write_image(&rgba8, w, h, ExtendedColorType::Rgba8)
-        .unwrap();
-    assert!(measure_decode_bpp("png_rgba8", png_rgba8, ImageFormat::Png, px) <= 4.5);
-
-    let rgb16 = vec![0u8; (px as usize) * 6];
-    let mut png_rgb16 = Vec::new();
-    PngEncoder::new(&mut png_rgb16)
-        .write_image(&rgb16, w, h, ExtendedColorType::Rgb16)
-        .unwrap();
-    assert!(measure_decode_bpp("png_rgb16", png_rgb16, ImageFormat::Png, px) <= 6.5);
-
-    let rgba16 = vec![0u8; (px as usize) * 8];
-    let mut png_rgba16 = Vec::new();
-    PngEncoder::new(&mut png_rgba16)
-        .write_image(&rgba16, w, h, ExtendedColorType::Rgba16)
-        .unwrap();
-    assert!(measure_decode_bpp("png_rgba16", png_rgba16, ImageFormat::Png, px) <= 8.5);
-
-    assert!(
-        measure_decode_bpp(
+    let rgb8 = pf::solid(w, h, &[100, 150, 200]);
+    let rgba8 = pf::solid(w, h, &[100, 150, 200, 255]);
+    let rgb16 = pf::solid(w, h, &[0; 6]);
+    let rgba16 = pf::solid(w, h, &[0; 8]);
+    for (label, bytes, format, most) in [
+        (
+            "png_rgb8",
+            pf::png(&rgb8, w, h, ExtendedColorType::Rgb8),
+            ImageFormat::Png,
+            3.5,
+        ),
+        (
+            "png_rgba8",
+            pf::png(&rgba8, w, h, ExtendedColorType::Rgba8),
+            ImageFormat::Png,
+            4.5,
+        ),
+        (
+            "png_rgb16",
+            pf::png(&rgb16, w, h, ExtendedColorType::Rgb16),
+            ImageFormat::Png,
+            6.5,
+        ),
+        (
+            "png_rgba16",
+            pf::png(&rgba16, w, h, ExtendedColorType::Rgba16),
+            ImageFormat::Png,
+            8.5,
+        ),
+        (
             "png_interlaced_rgb8",
-            build_interlaced_png(w, h, 8, 2),
+            pf::interlaced_png(w, h, 8, 2),
             ImageFormat::Png,
-            px
-        ) <= 6.5
-    );
-    assert!(
-        measure_decode_bpp(
+            6.5,
+        ),
+        (
             "png_interlaced_rgba8",
-            build_interlaced_png(w, h, 8, 6),
+            pf::interlaced_png(w, h, 8, 6),
             ImageFormat::Png,
-            px
-        ) <= 8.5
-    );
-    assert!(
-        measure_decode_bpp(
+            8.5,
+        ),
+        (
             "png_interlaced_rgba16",
-            build_interlaced_png(w, h, 16, 6),
+            pf::interlaced_png(w, h, 16, 6),
             ImageFormat::Png,
-            px
-        ) <= 16.5
-    );
-
-    let mut gif_bytes = Vec::new();
-    {
-        let mut enc = GifEncoder::new(&mut gif_bytes);
-        enc.encode_frame(Frame::new(rgba8.clone())).unwrap();
+            16.5,
+        ),
+        (
+            "gif",
+            pf::gif(w, h, &[[100, 150, 200, 255]]),
+            ImageFormat::Gif,
+            5.5,
+        ),
+        (
+            "webp_lossless_rgb",
+            pf::webp(&rgb8, w, h, ExtendedColorType::Rgb8),
+            ImageFormat::WebP,
+            7.5,
+        ),
+        (
+            "bmp_rgb24",
+            pf::bmp(&rgb8, w, h, ExtendedColorType::Rgb8),
+            ImageFormat::Bmp,
+            4.6,
+        ),
+    ] {
+        let used = measure_decode_bpp(label, bytes, format, px);
+        assert!(used <= most, "{label}: {used:.2} B/px, more than {most}");
     }
-    assert!(measure_decode_bpp("gif", gif_bytes, ImageFormat::Gif, px) <= 5.5);
-
-    let mut webp_ll = Vec::new();
-    WebPEncoder::new_lossless(&mut webp_ll)
-        .encode(&rgb8, w, h, ExtendedColorType::Rgb8)
-        .unwrap();
-    assert!(measure_decode_bpp("webp_lossless_rgb", webp_ll, ImageFormat::WebP, px) <= 7.5);
-
-    let mut bmp_rgb = Vec::new();
-    BmpEncoder::new(&mut bmp_rgb)
-        .encode(&rgb8, w, h, ExtendedColorType::Rgb8)
-        .unwrap();
-    assert!(measure_decode_bpp("bmp_rgb24", bmp_rgb, ImageFormat::Bmp, px) <= 4.6);
 }
 
-#[tokio::test]
-#[ignore = "run explicitly in --release mode for realistic photo decode timings"]
+/// Run explicitly with `cargo test --release --test thumb_mem -- --ignored`, for realistic timings.
 async fn benchmark_realistic_photo_timings_and_cold_32_batch() {
-    let _guard = MEASURE_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -920,13 +848,21 @@ async fn benchmark_realistic_photo_timings_and_cold_32_batch() {
     );
 }
 
-#[tokio::test]
+/// Each file is already bounded by `fs.tags`'s own per-file decode timeout and memory cap; this
+/// generous limit exists strictly as a hang guard so noisy CI runners never flake.
+const CALL_HANG_GUARD: Duration = Duration::from_secs(60);
+
+fn xorshift(mut state: u64) -> impl FnMut() -> u64 {
+    move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    }
+}
+
 async fn property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_bounds() {
-    use audio_fixtures as af;
-
-    let _guard = MEASURE_LOCK.lock().await;
-
-    let cover = af::encode_solid_jpeg(96, 96, [200, 50, 50]);
+    let cover = encode_solid_jpeg(96, 96, [200, 50, 50]);
     let small_seeds: Vec<(&str, Vec<u8>)> = vec![
         (
             "mp3",
@@ -988,18 +924,7 @@ async fn property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_boun
         legion_tools::registry(),
     );
 
-    let mut rng = 0xA1B2_C3D4_E5F6_0708u64;
-    let mut next_u64 = || -> u64 {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        rng
-    };
-
-    // Each file is already bounded by `fs.tags`'s own per-file decode timeout and memory cap;
-    // these generous limits exist strictly as hang guards so noisy CI runners never flake.
-    const CALL_HANG_GUARD: Duration = Duration::from_secs(60);
-    const OVERALL_HANG_GUARD: Duration = Duration::from_secs(300);
+    let mut next_u64 = xorshift(0xA1B2_C3D4_E5F6_0708);
 
     let t0 = Instant::now();
     let live_start = LIVE_BYTES.load(Ordering::SeqCst);
@@ -1159,8 +1084,34 @@ async fn property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_boun
     }
     let small_and_cap_peak = peak_total_bytes().saturating_sub(live_start);
 
-    // 3. Dedicated 16 MiB budget cases measured individually under CountingAlloc (ensuring every
-    //    single worst-case 15.9 MiB & >16 MiB file stays strictly under the 48 MiB worker cap).
+    eprintln!(
+        "audio property fuzz: {cases} fixtures (small+cap) in {:.2} s, peak heap = {:.2} MiB",
+        t0.elapsed().as_secs_f64(),
+        small_and_cap_peak as f64 / (1024.0 * 1024.0)
+    );
+    assert!(
+        cases >= 2_400,
+        "expected >= 2,400 property fixtures, ran {cases}"
+    );
+    assert!(
+        small_and_cap_peak < 64 * 1024 * 1024,
+        "small+cap property batch exceeded 64 MiB heap delta: {} bytes",
+        small_and_cap_peak
+    );
+}
+
+/// The 16 MiB tag budget, each case measured on its own: every worst-case file of 15.9 MiB and
+/// above 16 MiB stays strictly under the 48 MiB worker cap.
+async fn audio_tags_at_the_16_mib_budget_hold_their_memory_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let node = Node::new(
+        Paths::under(dir.path()).with_home(&home),
+        legion_tools::registry(),
+    );
+    let mut next_u64 = xorshift(0xA1B2_C3D4_E5F6_0708);
+
     let measure_single_tags = |label: &'static str, path: std::path::PathBuf| {
         let node_ref = &node;
         async move {
@@ -1196,7 +1147,7 @@ async fn property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_boun
         }
     };
 
-    // 3a. 15.9 MiB line-wrapped base64 picture in Opus (strictly in budget).
+    // 1. 15.9 MiB line-wrapped base64 picture in Opus (strictly in budget).
     let opus_b64_path = home.join("budget_15_9mib_wrapped_b64.opus");
     {
         let data = af::build_opus_15_9mib_wrapped_base64_picture();
@@ -1205,9 +1156,8 @@ async fn property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_boun
     let (item_b64, _) =
         measure_single_tags("15.9 MiB wrapped base64 pic (Opus)", opus_b64_path).await;
     assert_eq!(item_b64["ok"]["cover"], json!(true));
-    cases += 1;
 
-    // 3b. 15.9 MiB invalid UTF-8 (0xFF) in Opus, MP3 ID3v2.4, and M4A (strictly in budget).
+    // 2. 15.9 MiB invalid UTF-8 (0xFF) in Opus, MP3 ID3v2.4, and M4A (strictly in budget).
     let invalid_utf8 = vec![0xFFu8; 15_900_000];
     let opus_inv_path = home.join("budget_15_9mib_invalid_utf8.opus");
     std::fs::write(
@@ -1232,10 +1182,9 @@ async fn property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_boun
             512,
             "{label}: {item}"
         );
-        cases += 1;
     }
 
-    // 3c. Near-16 MiB global-unsynced ID3v2.3 MP3 (in budget) & over-16 MiB seeds across formats.
+    // 3. Near-16 MiB global-unsynced ID3v2.3 MP3 (in budget) & over-16 MiB seeds across formats.
     let mp3_unsync_near = home.join("budget_15_8mib_unsync.mp3");
     {
         let data = af::build_mp3_global_unsync_sized(15_800_000);
@@ -1243,7 +1192,6 @@ async fn property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_boun
     }
     let (item_unsync, _) = measure_single_tags("15.8 MiB global-unsync MP3", mp3_unsync_near).await;
     assert_eq!(item_unsync["ok"]["title"], json!("Sized unsync song"));
-    cases += 1;
 
     let over_cases: Vec<(&'static str, std::path::PathBuf)> = vec![
         ("16.5 MiB global-unsync MP3 (over)", {
@@ -1272,10 +1220,9 @@ async fn property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_boun
             json!("tag_too_large"),
             "{label}: {item}"
         );
-        cases += 1;
     }
 
-    // 3d. Mutate headers of a 16 MiB MP3 in-place 16 times and run through `fs.tags`.
+    // 4. Mutate headers of a 16 MiB MP3 in-place 16 times and run through `fs.tags`.
     {
         let mut big_mp3 = af::build_mp3_global_unsync_sized(15_800_000);
         let orig_hdr: [u8; 64] = big_mp3[..64].try_into().unwrap();
@@ -1312,39 +1259,14 @@ async fn property_mutated_and_truncated_audio_fixtures_hold_memory_and_time_boun
                 peak as f64 / (1024.0 * 1024.0)
             );
             let _ = std::fs::remove_file(&pm);
-            cases += 1;
         }
     }
-
-    let elapsed = t0.elapsed();
-    eprintln!(
-        "audio property fuzz: {cases} fixtures (small+cap+16MiB) in {:.2} s, small+cap peak heap = {:.2} MiB",
-        elapsed.as_secs_f64(),
-        small_and_cap_peak as f64 / (1024.0 * 1024.0)
-    );
-    assert!(
-        cases >= 2_400,
-        "expected >= 2,400 property fixtures, ran {cases}"
-    );
-    assert!(
-        elapsed < OVERALL_HANG_GUARD,
-        "hang guard tripped: mutated audio property test ran for {elapsed:?} (limit {OVERALL_HANG_GUARD:?})"
-    );
-    assert!(
-        small_and_cap_peak < 64 * 1024 * 1024,
-        "small+cap property batch exceeded 64 MiB heap delta: {} bytes",
-        small_and_cap_peak
-    );
 }
 
 /// Measures the in-process peak heap of `fs.thumb` on TIFF, HEIC and camera raw files and checks it
 /// against the estimate each path admits with (the decode worker arms its heap cap from that
 /// estimate, so an estimate below the real peak would turn honest files into memory kills).
-#[tokio::test]
 async fn container_picture_peaks_stay_within_their_estimates() {
-    use picture_fixtures as pf;
-
-    let _guard = MEASURE_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
