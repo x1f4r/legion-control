@@ -56,7 +56,9 @@ runs:
           !target/debug/build/legion-*
         key: rust-crates-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.github/actions/rust/*') }}
         restore-keys: ${{ github.event_name == 'pull_request' && format('rust-crates-{0}-{1}-', runner.os, runner.arch) || '' }}
-    # An earlier push from a fork could have left anything there, so a fork builds from nothing.
+    # An earlier push of a fork's pull request could have left anything there, so it builds Legion
+    # from nothing. The same is true of the third-party crates above, but only for that pull request:
+    # who may run workflows from a fork at all is for the repository's settings.
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
       with:
