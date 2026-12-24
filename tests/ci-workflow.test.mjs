@@ -107,8 +107,8 @@ test('main builds from nothing and tests everything, and pull requests start fro
   const steps = (text, indent) => text.split(new RegExp(`^ {${indent}}- `, 'm'));
   const step = (text) => steps(rustAction, 4).find(each => each.includes(text)) ?? '';
   // Main must never start from an earlier run: it is what vouches for all that pull requests leave out.
-  assert.match(step('id: workspace'), /if: github\.event_name == 'pull_request'\n/);
-  assert.match(step('ci-snapshot.mjs restore'), /^if: github\.event_name == 'pull_request'\n/);
+  assert.match(step('path: target/debug/build/legion-*/'), /if: github\.event_name == 'pull_request'\n/);
+  assert.match(step('ci-snapshot.mjs restore'), /^id: snapshot\n +if: github\.event_name == 'pull_request'\n/);
   assert.match(step('id: deps'), /restore-keys: \$\{\{ github\.event_name == 'pull_request' && format\(/);
   const rust = job('rust');
   const restored = steps(rustAction, 4).filter(each => each.includes('target/passed/'));
@@ -131,10 +131,11 @@ test('main builds from nothing and tests everything, and pull requests start fro
   const save = steps(rust, 6).find(each => each.includes('ci-snapshot.mjs save'));
   const built = /if: \$\{\{ !cancelled\(\) && steps\.program\.outcome == 'success' && steps\.tests\.outputs\.built == 'true' && /;
   assert.match(save, built);
-  assert.match(save, /github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.restored\.outputs\.workspace-found == ''\)/);
+  assert.match(save, /&& \(github\.event_name == 'push' \|\| \(steps\.restored\.outputs\.workspace-stale == 'true' && github\.event\.pull_request\.head\.repo\.full_name == github\.repository\)\) \}\}\n/);
+  assert.match(steps(rust, 6).find(each => each.includes('ci-node.sh')), /steps\.restored\.outputs\.workspace-stale == 'true'/);
   // The third-party crates survive a failed test, but only a complete set may take their key.
   const deps = steps(rust, 6).find(each => each.includes('key: ${{ steps.restored.outputs.deps-key }}'));
-  assert.match(deps, built);
+  assert.match(deps, /if: \$\{\{ !cancelled\(\) && steps\.keep\.outputs\.crates == 'true' && steps\.restored\.outputs\.deps-exact != 'true' \}\}\n/);
   // The snapshot fits only a build with the same revision, and with the settings the action makes.
   const revision = /^ {2}LEGION_BUILD_REV: ([0-9a-f]{12})$/m.exec(checks)[1];
   const node = read('scripts/ci-node.sh');
@@ -148,8 +149,8 @@ test('main builds from nothing and tests everything, and pull requests start fro
     assert.doesNotMatch(read(file), /cargo build --locked --bin legion/, file);
   }
   const old = job('old-snapshots');
-  assert.match(old, /^ {4}if: \$\{\{ !cancelled\(\) && github\.event_name == 'push' \}\}$/m);
-  assert.match(old, /ref=refs\/heads\/main/);
+  // Main's and a pull request's own, and never those of another branch.
+  assert.match(old, /&ref=\$GITHUB_REF&/);
 });
 
 test('no cache of third-party crates carries our own', () => {

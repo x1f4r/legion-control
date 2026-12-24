@@ -212,12 +212,12 @@ jobs:
         with:
           packages: ffmpeg
       # The program as it ships, which the end-to-end scenario and the browser, app and e2e jobs use.
-      # What was built is kept by main for every pull request, and by a pull request that found
-      # nothing to start from for itself. Before the tests, whose own build of the program goes to
+      # What was built is kept by main for every pull request, and by a pull request for its own next
+      # push whenever it has changed the crates. Before the tests, whose own build of the program goes to
       # the same place, so that the scenario can run beside them.
       - name: Build legion as it ships
         id: program
-        if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && (steps.plan.outputs.e2e == 'true' || steps.restored.outputs.workspace-found == '')) }}
+        if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && (steps.plan.outputs.e2e == 'true' || steps.restored.outputs.workspace-stale == 'true')) }}
         shell: bash
         run: bash scripts/ci-node.sh
       # Two nodes over real ssh, on the systems where that takes a minute. Windows has jobs of its
@@ -311,8 +311,11 @@ jobs:
           path: target/passed/${{ env.LEGION_TEST_RECORD }}.json
           key: rust-passed-${{ env.LEGION_TEST_RECORD }}-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
       # What was compiled is as good after a failed test as before it.
+      - id: keep
+        if: ${{ !cancelled() && steps.program.outcome == 'success' && steps.tests.outputs.built == 'true' && (github.event_name == 'push' || (steps.restored.outputs.workspace-stale == 'true' && github.event.pull_request.head.repo.full_name == github.repository)) }}
+        run: node scripts/ci-snapshot.mjs save
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ !cancelled() && steps.program.outcome == 'success' && steps.tests.outputs.built == 'true' && steps.restored.outputs.deps-exact != 'true' && (github.event_name == 'push' || steps.restored.outputs.deps-found == '') }}
+        if: ${{ !cancelled() && steps.keep.outputs.crates == 'true' && steps.restored.outputs.deps-exact != 'true' }}
         with:
           path: |
             ~/.cargo/registry/index/
@@ -321,9 +324,6 @@ jobs:
             target/debug/build/*
             !target/debug/build/legion-*
           key: ${{ steps.restored.outputs.deps-key }}
-      - id: keep
-        if: ${{ !cancelled() && steps.program.outcome == 'success' && steps.tests.outputs.built == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && steps.restored.outputs.workspace-found == '')) }}
-        run: node scripts/ci-snapshot.mjs save
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ !cancelled() && steps.keep.outcome == 'success' }}
         with:
@@ -345,12 +345,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # Pull requests start from the newest snapshot only, and the older ones would push the other
-  # caches out of the repository's 10 GB.
+  # Every job starts from the newest ones only, and the older ones would push the other caches out
+  # of the repository's 10 GB. A fork may not delete any, so it keeps none either.
   old-snapshots:
     name: Drop old snapshots
     needs: rust
-    if: ${{ !cancelled() && github.event_name == 'push' }}
+    if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -361,10 +361,12 @@ jobs:
         run: |
           set -euo pipefail
           caches="repos/$GITHUB_REPOSITORY/actions/caches"
-          gh api "$caches?key=rust-snapshot-&ref=refs/heads/main&per_page=100" --jq '
-            .actions_caches | group_by(.key | sub("-[0-9a-f]+$"; ""))[]
-              | sort_by(.created_at) | .[:-1][].id' |
-            while read -r id; do gh api -X DELETE "$caches/$id"; done
+          for name in rust-snapshot- rust-crates-; do
+            gh api "$caches?key=$name&ref=$GITHUB_REF&per_page=100" --jq '
+              .actions_caches | group_by(.key | sub("-[0-9a-f]+$"; ""))[]
+                | sort_by(.created_at) | .[:-1][].id' |
+              while read -r id; do gh api -X DELETE "$caches/$id"; done
+          done
 
   # The builds nothing else in this workflow makes.
   rust-variants:

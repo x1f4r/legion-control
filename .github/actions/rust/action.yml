@@ -1,7 +1,7 @@
 name: Rust workspace
 description: >-
-  Installs the pinned toolchain and restores what main built: the third-party crates and, on pull
-  requests, the workspace itself as main last built it. A job that sets LEGION_TEST_RECORD gets the
+  Installs the pinned toolchain and restores what was built before: the third-party crates and, on
+  pull requests, the workspace itself as an earlier push or main last built it. A job that sets LEGION_TEST_RECORD gets the
   records of the tests that passed as well. Needs Node and a checkout.
 outputs:
   deps-key:
@@ -10,12 +10,9 @@ outputs:
   deps-exact:
     description: Whether they were there for exactly this lockfile
     value: ${{ steps.deps.outputs.cache-hit }}
-  deps-found:
-    description: The key they were restored from, if any
-    value: ${{ steps.deps.outputs.cache-matched-key }}
-  workspace-found:
-    description: The key the workspace was restored from, if any
-    value: ${{ steps.workspace.outputs.cache-matched-key }}
+  workspace-stale:
+    description: On a pull request, whether the workspace has changed since what was restored, or nothing was
+    value: ${{ steps.snapshot.outputs.stale }}
 runs:
   using: composite
   steps:
@@ -58,14 +55,14 @@ runs:
         key: rust-crates-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.github/actions/rust/*') }}
         restore-keys: ${{ github.event_name == 'pull_request' && format('rust-crates-{0}-{1}-', runner.os, runner.arch) || '' }}
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      id: workspace
       if: github.event_name == 'pull_request'
       with:
         path: target/debug/build/legion-*/
         key: rust-snapshot-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
         restore-keys: rust-snapshot-${{ runner.os }}-${{ runner.arch }}-
     # Cargo goes by file times, and a checkout makes every file look new.
-    - if: github.event_name == 'pull_request'
+    - id: snapshot
+      if: github.event_name == 'pull_request'
       shell: bash
       run: node scripts/ci-snapshot.mjs restore
     # What passed on main, and what passed on the earlier pushes of this pull request.
