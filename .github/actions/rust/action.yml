@@ -37,6 +37,14 @@ runs:
       run: |
         printf '%s\n' CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld.exe \
           'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Clink-arg=/DEBUG:NONE' >> "$GITHUB_ENV"
+    # Cargo unpacks the third-party crates into its registry and rustc reads them from there, so that
+    # goes on the other disk too. A junction leaves it where everything else expects it.
+    - if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        rm -rf ~/.cargo/registry
+        mkdir -p ~/.cargo "$RUNNER_TEMP/registry"
+        node -e "fs.symlinkSync(path.join(process.env.RUNNER_TEMP, 'registry'), path.join(os.homedir(), '.cargo', 'registry'), 'junction')"
     # The runners come with rustup, so the toolchain is installed through it rather than through an
     # action that would be one more thing to pin. rust-toolchain.toml names the release and its
     # components, so CI builds with the compiler a local checkout does.
