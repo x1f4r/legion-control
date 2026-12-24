@@ -1624,11 +1624,10 @@ async fn load_status_for_ctx(ctx: &Ctx, id: &str) -> Result<JobStatus, ErrorBody
     let dir = job_dir(ctx.paths().state_dir(), id);
     let dir_for_read = dir.clone();
     let id_for_read = id.to_owned();
-    let (record, boot, progress_file) = blocking("job.status", move || {
+    let (record, boot) = blocking("job.status", move || {
         let record = read_job_record(&dir_for_read, &id_for_read)?;
         let boot = procid::boot_id().ok();
-        let progress = read_progress_file(&dir_for_read);
-        Ok((record, boot, progress))
+        Ok((record, boot))
     })
     .await?;
     if !can_see_job(ctx, &record) {
@@ -1637,6 +1636,9 @@ async fn load_status_for_ctx(ctx: &Ctx, id: &str) -> Result<JobStatus, ErrorBody
 
     let now = jiff::Timestamp::now();
     let derived = derive_status_async(&dir, &record, boot.as_deref(), now).await;
+    // After the state: a job writes its last progress before it ends, so one that has ended never
+    // shows what was left to do a moment earlier.
+    let progress_file = read_progress_file(&dir);
     let title = progress_file
         .as_ref()
         .and_then(|pf| pf.title.clone())
