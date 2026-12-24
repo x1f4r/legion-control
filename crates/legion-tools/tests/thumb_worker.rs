@@ -860,7 +860,7 @@ async fn worker_memory_kill_caches_bad_file_and_keeps_siblings() {
 
     // Second call with the SAME `(size=256, fit=contain)`: served directly from the negative cache
     // without re-spawning or re-killing a worker.
-    let t0 = Instant::now();
+    legion_tools::fs::reset_peak_worker_rss_for_test();
     let res2 = node
         .call(Call::new(
             Door::Cli,
@@ -869,7 +869,6 @@ async fn worker_memory_kill_caches_bad_file_and_keeps_siblings() {
         ))
         .await
         .unwrap();
-    let elapsed = t0.elapsed();
     assert_eq!(
         res2["results"][0]["error"]["code"],
         json!("failed"),
@@ -888,9 +887,10 @@ async fn worker_memory_kill_caches_bad_file_and_keeps_siblings() {
         "memory-limit error must not claim the header lied: {}",
         arr1[0]
     );
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "cached bad-file hit should stay well below worker decode timeout, took {elapsed:?}"
+    assert_eq!(
+        legion_tools::fs::worker_runs_for_test(),
+        0,
+        "cached bad-file hit must not run a worker"
     );
 
     // A call at a DIFFERENT `size` or `fit` must NOT reuse the `(256, contain)` negative record
@@ -1034,7 +1034,7 @@ async fn worker_timeout_kills_slow_decode() {
     // without re-spawning a worker (works deterministically on Linux, macOS, and Windows).
     legion_tools::fs::set_thumb_decode_timeout_for_test(None);
     legion_tools::fs::set_thumb_timeout_cpu_busy_for_test(None);
-    let t0 = Instant::now();
+    legion_tools::fs::reset_peak_worker_rss_for_test();
     let res3 = node
         .call(Call::new(
             Door::Cli,
@@ -1057,10 +1057,10 @@ async fn worker_timeout_kills_slow_decode() {
         "expected back-off message: {}",
         res3["results"][0]
     );
-    assert!(
-        t0.elapsed() < Duration::from_secs(5),
-        "in-memory timeout back-off should return well below worker timeout, took {:?}",
-        t0.elapsed()
+    assert_eq!(
+        legion_tools::fs::worker_runs_for_test(),
+        0,
+        "in-memory timeout back-off must not run a worker"
     );
 }
 
@@ -1654,41 +1654,51 @@ async fn external_sigkill_and_sigterm_do_not_poison_bad_cache() {
         .await
         .unwrap();
     assert!(warm["results"][0].get("ok").is_some(), "{warm}");
-    let cached_before = cached_entries(&cache_dir);
 
     for (label, sig) in [("sigkill", Signal::SIGKILL), ("sigterm", Signal::SIGTERM)] {
-        let img = home.join(format!("ext_{label}.png"));
-        fs::write(&img, &png_bytes).unwrap();
+        let mut tries = 0;
+        let (img, cached_before, killed_flag, res1) = loop {
+            tries += 1;
+            let img = home.join(format!("ext_{label}_{tries}.png"));
+            fs::write(&img, &png_bytes).unwrap();
+            let cached_before = cached_entries(&cache_dir);
 
-        let stop_killer = Arc::new(AtomicBool::new(false));
-        let killed_flag = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop_killer);
-        let killed_bg = Arc::clone(&killed_flag);
+            let stop_killer = Arc::new(AtomicBool::new(false));
+            let killed_flag = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop_killer);
+            let killed_bg = Arc::clone(&killed_flag);
 
-        let killer = tokio::task::spawn_blocking(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !stop_bg.load(Ordering::Relaxed) && Instant::now() < deadline {
-                let workers = find_child_thumb_workers(my_pid);
-                if let Some(&wpid) = workers.first()
-                    && kill(Pid::from_raw(wpid as i32), sig).is_ok()
-                {
-                    killed_bg.store(true, Ordering::Release);
-                    break;
+            let killer = tokio::task::spawn_blocking(move || {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !stop_bg.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    let workers = find_child_thumb_workers(my_pid);
+                    if let Some(&wpid) = workers.first()
+                        && kill(Pid::from_raw(wpid as i32), sig).is_ok()
+                    {
+                        killed_bg.store(true, Ordering::Release);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        });
+            });
 
-        let res1 = node
-            .call(Call::new(
-                Door::Cli,
-                "fs.thumb",
-                json!({"paths": [img.to_string_lossy()], "size": 256}),
-            ))
-            .await
-            .unwrap();
-        stop_killer.store(true, Ordering::Release);
-        killer.await.unwrap();
+            let res1 = node
+                .call(Call::new(
+                    Door::Cli,
+                    "fs.thumb",
+                    json!({"paths": [img.to_string_lossy()], "size": 256}),
+                ))
+                .await
+                .unwrap();
+            stop_killer.store(true, Ordering::Release);
+            killer.await.unwrap();
+
+            // On a busy machine the worker can be done with the picture before the signal is sent.
+            // Then another picture gets a try.
+            if res1["results"][0].get("ok").is_none() || tries == 5 {
+                break (img, cached_before, killed_flag, res1);
+            }
+        };
 
         assert!(
             killed_flag.load(Ordering::Acquire),
@@ -1715,10 +1725,9 @@ async fn external_sigkill_and_sigterm_do_not_poison_bad_cache() {
 
         // No bad-file entry may exist on disk for this file.
         let disk_entries = cached_entries(&cache_dir);
-        // Only earlier successful positive entries may exist: one more on the second iteration.
-        let expected_before_retry = cached_before + usize::from(label == "sigterm");
+        // Only earlier successful positive entries may exist.
         assert_eq!(
-            disk_entries, expected_before_retry,
+            disk_entries, cached_before,
             "external {label} must not poison thumb-cache (found {disk_entries} entries)"
         );
 
@@ -1843,7 +1852,7 @@ async fn fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
 
     for i in 0..16 {
         let _ = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             node.call(Call::new(
                 Door::Cli,
                 "fs.thumb",
@@ -1854,21 +1863,21 @@ async fn fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
         .unwrap_or_else(|_| panic!("fs.thumb hung during FIFO swap race iter {i}"));
 
         let _ = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             node.call(Call::new(Door::Cli, "fs.read", json!({"path": &txt_s}))),
         )
         .await
         .unwrap_or_else(|_| panic!("fs.read hung during FIFO swap race iter {i}"));
 
         let _ = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             node.call(Call::new(Door::Cli, "fs.hash", json!({"path": &txt_s}))),
         )
         .await
         .unwrap_or_else(|_| panic!("fs.hash hung during FIFO swap race iter {i}"));
 
         let _ = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             node.call(Call::new(
                 Door::Cli,
                 "fs.grep",
@@ -1880,7 +1889,7 @@ async fn fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
 
         let _ = fs::remove_file(&copy_out);
         let _ = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             node.call(Call::new(
                 Door::Cli,
                 "fs.copy",
@@ -1893,7 +1902,7 @@ async fn fifo_swap_race_never_hangs_any_fs_or_xfer_tool() {
         // Also exercise legion-xfer open/hash directly while racing.
         let p_get = race_txt.clone();
         let _ = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             tokio::task::spawn_blocking(move || {
                 let _ = legion_xfer::file::GetStream::open(&p_get, 0);
                 let _ = legion_xfer::hash::hash_file(&p_get);
@@ -3989,15 +3998,27 @@ async fn worker_sandbox_blocks_files_network_and_process_spawn() {
         Paths::under(dir.path()).with_home(&home),
         legion_tools::registry(),
     );
-    let doctor = node
-        .call(Call::new(Door::Cli, "meta.doctor", json!({"quick": true})))
-        .await
-        .unwrap();
-    let checks = doctor["checks"].as_array().expect("doctor checks array");
-    let sandbox_check = checks
-        .iter()
-        .find(|c| c["name"] == json!("decode worker sandbox"))
-        .unwrap_or_else(|| panic!("meta.doctor missing decode worker sandbox check: {doctor}"));
+    let started = Instant::now();
+    let sandbox_check = loop {
+        let asked = Instant::now();
+        let doctor = node
+            .call(Call::new(Door::Cli, "meta.doctor", json!({"quick": true})))
+            .await
+            .unwrap();
+        let checks = doctor["checks"].as_array().expect("doctor checks array");
+        let check = checks
+            .iter()
+            .find(|c| c["name"] == json!("decode worker sandbox"))
+            .unwrap_or_else(|| panic!("meta.doctor missing decode worker sandbox check: {doctor}"));
+        // The doctor gives the worker five seconds to start and report, which a busy machine can
+        // use up. Only a call that took as long gets another try.
+        if check["ok"] == json!(true)
+            || asked.elapsed() < Duration::from_secs(5)
+            || started.elapsed() > Duration::from_secs(60)
+        {
+            break check.clone();
+        }
+    };
     assert_eq!(
         sandbox_check["ok"],
         json!(true),

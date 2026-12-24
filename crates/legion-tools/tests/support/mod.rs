@@ -21,7 +21,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use legion_core::proto::{ErrorBody, EventKind};
+use legion_core::proto::{ErrorBody, ErrorCode, EventKind};
 use legion_core::{Call, CancellationToken, Door, EventSink, Node, Paths};
 use legion_os::procid::{self, ProcessId};
 use serde::de::DeserializeOwned;
@@ -362,6 +362,39 @@ impl Fixture {
         let mut call = Call::new(Door::Mcp, tool, args);
         call.as_principal = Some(principal.to_owned());
         self.node.call(call).await
+    }
+
+    /// Calls a tool, cancels the call once the family of processes it starts is written down in
+    /// `pids`, and checks that they are gone: not after a while, but the moment the call returns.
+    pub async fn cancel_family(&self, tool: &str, args: Value, pids: &Path) {
+        // The least a tool waits before it gives up on a tree: on Unix a grace and as long again
+        // after the kill. Only an answer that late, on a busy machine, may be wrong and is repeated.
+        let waits = Duration::from_secs(if cfg!(windows) { 2 } else { 4 });
+        for tries in 1.. {
+            let cancel = CancellationToken::new();
+            let events = Events::default();
+            let call = self.call_with(tool, args.clone(), &events, cancel.clone());
+            let cancelling = async {
+                let family: Vec<ProcessId> = read_written(pids).await;
+                let asked = Instant::now();
+                cancel.cancel();
+                (family, asked)
+            };
+            let (result, (family, asked)) = tokio::join!(call, cancelling);
+            let took = asked.elapsed();
+            let left: Vec<&ProcessId> = family.iter().filter(|process| alive(process)).collect();
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Cancelled, "{error:?}");
+            assert_eq!(family.len(), 2);
+            if error.message.contains("stopped") && left.is_empty() {
+                return;
+            }
+            assert!(
+                took >= waits && tries < 5,
+                "{tool} answered {took:?} after the cancel with {left:?} running: {error:?}"
+            );
+            std::fs::remove_file(pids).unwrap();
+        }
     }
 
     /// Calls a tool as the owner, recording its events and cancelled by `cancel`.

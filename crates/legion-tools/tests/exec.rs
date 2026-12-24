@@ -341,32 +341,9 @@ async fn output_is_streamed_as_events() {
 async fn cancelling_the_call_stops_the_whole_tree() {
     let fixture = Fixture::new();
     let pids = fixture.dir.path().join("pids");
-    let cancel = CancellationToken::new();
-    let events = Events::default();
     // Both ignore the polite request, so only a tree that is really stopped is gone.
-    let call = fixture.call_with(
-        "exec.run",
-        helper("family", &[&pids.to_string_lossy(), "stubborn"]),
-        &events,
-        cancel.clone(),
-    );
-    let cancelling = async {
-        let family: Vec<ProcessId> = read_written(&pids).await;
-        cancel.cancel();
-        family
-    };
-    let (result, family) = tokio::join!(call, cancelling);
-    let error = result.unwrap_err();
-    assert_eq!(error.code, ErrorCode::Cancelled);
-    assert!(error.message.contains("stopped"), "{}", error.message);
-    assert_eq!(family.len(), 2);
-    // Not after a while: the moment the call has returned.
-    for process in family {
-        assert!(
-            !alive(&process),
-            "process {process} outlived the cancelled call"
-        );
-    }
+    let family = helper("family", &[&pids.to_string_lossy(), "stubborn"]);
+    fixture.cancel_family("exec.run", family, &pids).await;
 }
 
 async fn the_command_gets_the_environment_but_not_legions_own() {

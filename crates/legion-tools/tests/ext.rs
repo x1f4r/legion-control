@@ -604,24 +604,9 @@ async fn cancellation_stops_whole_process_tree() {
         .await
         .unwrap();
 
-    let cancel = CancellationToken::new();
-    let events = Events::default();
-    let call = fixture.call_with("tree.hang", json!({}), &events, cancel.clone());
-    let cancelling = async {
-        let family: Vec<ProcessId> = read_written(&pids_file).await;
-        cancel.cancel();
-        family
-    };
-    let (result, family) = tokio::join!(call, cancelling);
-    let err = result.unwrap_err();
-    assert_eq!(err.code, ErrorCode::Cancelled, "{err:?}");
-    assert_eq!(family.len(), 2);
-    for process in family {
-        assert!(
-            !alive(&process),
-            "process {process} outlived cancelled extension"
-        );
-    }
+    fixture
+        .cancel_family("tree.hang", json!({}), &pids_file)
+        .await;
 }
 
 async fn argument_validation_fails_before_command_starts() {

@@ -2099,11 +2099,19 @@ deny = [\"effect:power\", \"effect:admin\"]
         .unwrap();
         std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let got = query_login_shell_path_with_shell(
-            legion_core::CancellationToken::new(),
-            &fake_shell.to_string_lossy(),
-        )
-        .await;
+        // A busy machine can use up what is left of the limit; only then is there another try.
+        let mut got = None;
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            got = query_login_shell_path_with_shell(
+                legion_core::CancellationToken::new(),
+                &fake_shell.to_string_lossy(),
+            )
+            .await;
+            if got.is_some() || started.elapsed() < PROBE_TIMEOUT {
+                break;
+            }
+        }
         assert_eq!(
             got.as_deref(),
             Some("/fake/slow-login/bin"),

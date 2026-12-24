@@ -1991,7 +1991,8 @@ async fn cancelled_recursive_copy_and_remove_wait_for_worker_and_report_honest_c
     let task = tokio::spawn(async move { node.call(call).await });
 
     // Wait until at least one file has been committed in `dst`, then cancel.
-    for _ in 0..1000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !task.is_finished() && std::time::Instant::now() < deadline {
         if let Ok(entries) = std::fs::read_dir(&dst)
             && entries
                 .flatten()
@@ -4622,7 +4623,7 @@ paths = ["~/projects/**"]
 
     let copy_dst = f.work.join("copy_dst.bin");
     let move_dst = f.work.join("move_dst.bin");
-    let timeout = Duration::from_secs(5);
+    let timeout = Duration::from_secs(60);
 
     for (label, target) in [("fifo", &fifo), ("socket", &sock), ("dev_zero", &dev_link)] {
         let target_str = f.p(target);

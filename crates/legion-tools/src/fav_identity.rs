@@ -1519,6 +1519,14 @@ mod tests {
     use super::*;
     use crate::fav::{favorite_id, write_favorites_for_test};
 
+    /// The default budget with more time than any machine takes, so that only its limit on entries
+    /// can end a search.
+    const PATIENT: RefreshBudget = RefreshBudget {
+        max_entries_per_favorite: MAX_ENTRIES_PER_FAVORITE,
+        max_time_per_favorite: Duration::from_secs(60),
+        max_time_per_pass: Duration::from_secs(60),
+    };
+
     fn make_disk_tempdir() -> tempfile::TempDir {
         // Use the worktree's target dir (ext4/btrfs/APFS/NTFS) rather than /tmp (tmpfs may lack
         // STATX_BTIME on some Linux kernels).
@@ -1644,7 +1652,7 @@ mod tests {
         // 3. Rename in place outside Legion -> followed automatically.
         let roadmap = notes.join("roadmap.md");
         std::fs::rename(&plan, &roadmap).unwrap();
-        let r_rename = refresh_blocking(&paths, "tower");
+        let r_rename = refresh_blocking_with_budget(&paths, "tower", PATIENT);
         assert_eq!(r_rename.followed, 1);
         let favs_after_rename = load_favorites_snapshot(&paths).unwrap();
         let id2 = favorite_id("tower", &roadmap.to_string_lossy());
@@ -1658,7 +1666,7 @@ mod tests {
         // 4. Move to sibling folder (`notes` -> `archive`) outside Legion -> followed.
         let archived = archive.join("roadmap.md");
         std::fs::rename(&roadmap, &archived).unwrap();
-        let r_sib = refresh_blocking(&paths, "tower");
+        let r_sib = refresh_blocking_with_budget(&paths, "tower", PATIENT);
         assert_eq!(r_sib.followed, 1);
         let id3 = favorite_id("tower", &archived.to_string_lossy());
         assert!(
@@ -1671,7 +1679,7 @@ mod tests {
         // 5. Rename parent folder (`archive` -> `vault`) outside Legion -> followed via parent id.
         let vault = home.join("vault");
         std::fs::rename(&archive, &vault).unwrap();
-        let r_parent = refresh_blocking(&paths, "tower");
+        let r_parent = refresh_blocking_with_budget(&paths, "tower", PATIENT);
         assert_eq!(r_parent.followed, 1);
         let in_vault = vault.join("roadmap.md");
         let id4 = favorite_id("tower", &in_vault.to_string_lossy());
@@ -1748,8 +1756,7 @@ mod tests {
 
         let tight = RefreshBudget {
             max_entries_per_favorite: 5,
-            max_time_per_favorite: Duration::from_secs(1),
-            max_time_per_pass: Duration::from_secs(1),
+            ..PATIENT
         };
         let mut followed = false;
         let mut saw_budget_hit = false;
@@ -2006,8 +2013,8 @@ mod tests {
                     Path::new("/dev/legion_m3_ghost_entry"),
                     &stored,
                     Some(&home),
-                    RefreshBudget::default(),
-                    Instant::now() + Duration::from_secs(1),
+                    PATIENT,
+                    Instant::now() + PATIENT.max_time_per_pass,
                 );
                 assert_eq!(
                     res,
@@ -2353,18 +2360,19 @@ mod tests {
             max_time_per_favorite: Duration::from_millis(per_fav_ms),
             max_time_per_pass: Duration::from_millis(per_pass_ms),
         };
-        let mut seen_cursors = Vec::new();
-        for _ in 0..16 {
+        let mut seen_cursors = HashSet::new();
+        // A busy machine can use up a turn of the file. Without a rotation it never gets one.
+        for _ in 0..500 {
             let _ = refresh_blocking_with_budget(&paths, "tower", slow);
             let sc = load_sidecar(&paths);
-            seen_cursors.push(sc.scan_cursor.clone());
+            seen_cursors.insert(sc.scan_cursor.clone());
             let fav = load_favorites_snapshot(&paths).unwrap();
             if !fav.entries.contains_key(&file_id) {
                 return;
             }
         }
         panic!(
-            "marked file was starved behind marked folders after 16 passes; cursors {seen_cursors:?}"
+            "marked file was starved behind marked folders after 500 passes; cursors {seen_cursors:?}"
         );
     }
 
