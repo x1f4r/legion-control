@@ -517,9 +517,9 @@ filesTabTest(
     await page.goto(`${server.url}/?mock=large,inexact#/files/tower//home/me/Archive5000`, { waitUntil: 'domcontentloaded' });
     await page.locator('header.top h1', { hasText: 'Archive5000' }).waitFor();
     await page.getByText('Showing 120 of more than 5,000').waitFor();
-    await page.getByRole('button', { name: 'Show more' }).click();
-    // The list also loads pages by itself while its end is near the viewport, so a slow runner can
-    // pass 200 before this looks. Any count past the first 120 means more rows were appended.
+    // Not with the pointer, which would scroll there first. The list loads more by itself while its
+    // end is near the viewport, so the button would move on from under every click.
+    await page.getByRole('button', { name: 'Show more' }).dispatchEvent('click');
     await page.getByText(/Showing (?!120 )[\d,]+ of more than 5,000/).waitFor();
     await page.evaluate(() => {
       const m = document.querySelector('main.main');
