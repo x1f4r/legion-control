@@ -4968,25 +4968,21 @@ allow = [\"effect:read\"]
             .insert(format!("e{:031x}", 0u32), make_pad_tomb(0));
         one.to_toml_string().len() - "version = 1\n".len()
     };
-    let init_n = ((MAX_DEVICES_TOML_BYTES - 4500) / per_tomb) as u32;
-    for i in 0..init_n {
+    // Every one of them is as long as the first, so what fits is a division.
+    let room = MAX_DEVICES_TOML_BYTES - 150 - b_devs.to_toml_string().len();
+    for i in 0..u32::try_from(room / per_tomb).unwrap() {
         b_devs
             .removed
             .insert(format!("e{i:031x}"), make_pad_tomb(i));
     }
-    let mut idx = init_n;
-    loop {
-        let mut probe = b_devs.clone();
-        probe
-            .removed
-            .insert(format!("e{idx:031x}"), make_pad_tomb(idx));
-        if probe.to_toml_string().len() > MAX_DEVICES_TOML_BYTES - 150 {
-            break;
-        }
-        b_devs = probe;
-        idx += 1;
-    }
-    node_b.write_config("devices.toml", &b_devs.to_toml_string());
+    let filled = b_devs.to_toml_string();
+    assert!(
+        (MAX_DEVICES_TOML_BYTES - 150 - per_tomb..=MAX_DEVICES_TOML_BYTES - 150)
+            .contains(&filled.len()),
+        "{} bytes",
+        filled.len()
+    );
+    node_b.write_config("devices.toml", &filled);
 
     // 3. While offline from B, A removes `x` and pairs new live device `z`.
     let rem_x = node_a.run(&["device.remove", &format!("id={id_x}")]);
