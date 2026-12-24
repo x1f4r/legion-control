@@ -1,6 +1,6 @@
 [package]
 name = "legion-pixels"
-description = "Resizes decoded pictures and encodes them as thumbnails, optimised in every build profile."
+description = "Decodes pictures, resizes them and encodes them as thumbnails, optimised in every build profile."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

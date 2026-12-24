@@ -86,10 +86,11 @@
 //!     `ffmpeg` call reserves its tier from the shared in-flight byte pool, and big (>1080p) clips
 //!     run strictly one at a time.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
-use std::io::{Cursor, Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -98,7 +99,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat};
 use legion_core::media::{Category, classify_path};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_core::{
@@ -2518,16 +2519,14 @@ pub(crate) fn decode_and_render_image_checked(
         return Err(too_large_error(path, &profile));
     }
 
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), profile.format);
-    reader.limits(image_limits());
-
-    let decoder = reader.into_decoder().map_err(|err| {
-        ErrorBody::new(
-            ErrorCode::Failed,
-            format!("Cannot decode {}: {err}.", path.display()),
-        )
-        .with_hint("The image may be corrupted or exceed the thumbnail size and memory limits.")
-    })?;
+    let decoder =
+        legion_pixels::open(Cow::Owned(bytes), profile.format, image_limits()).map_err(|err| {
+            ErrorBody::new(
+                ErrorCode::Failed,
+                format!("Cannot decode {}: {err}.", path.display()),
+            )
+            .with_hint("The image may be corrupted or exceed the thumbnail size and memory limits.")
+        })?;
 
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || w > profile.width || h > profile.height {
@@ -2549,7 +2548,7 @@ pub(crate) fn decode_and_render_image_checked(
 /// checked the decoder's dimensions against the size it admitted.
 pub(crate) fn render_from_decoder(
     path: &Path,
-    mut decoder: impl ImageDecoder,
+    mut decoder: Box<dyn ImageDecoder + '_>,
     override_orientation: Option<Orientation>,
     target_size: u32,
     fit: ThumbFit,
@@ -2557,7 +2556,7 @@ pub(crate) fn render_from_decoder(
 ) -> Result<CachedThumb, ErrorBody> {
     let orientation = override_orientation
         .unwrap_or_else(|| decoder.orientation().unwrap_or(Orientation::NoTransforms));
-    let img = DynamicImage::from_decoder(decoder).map_err(|err| {
+    let img = legion_pixels::decode(decoder).map_err(|err| {
         ErrorBody::new(
             ErrorCode::Failed,
             format!("Cannot decode {}: {err}.", path.display()),

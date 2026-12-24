@@ -1,14 +1,20 @@
-//! Resizes decoded pictures and encodes them as thumbnails.
+//! Decodes pictures, resizes them and encodes them as thumbnails.
 //!
 //! These loops touch every pixel, so an unoptimised build spends seconds where an optimised one
 //! spends milliseconds. In a crate of their own they are optimised in every profile (see the root
-//! `Cargo.toml`), including the encoders of `image`, which are generic and therefore compiled here.
+//! `Cargo.toml`), including the decoders and encoders of `image`, which are generic and therefore
+//! compiled here. A caller that names one of them itself compiles it again, without optimisation.
 
+use std::borrow::Cow;
 use std::fmt;
+use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::{DynamicImage, ImageEncoder, imageops};
+use image::{
+    DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, ImageResult, Limits,
+    imageops,
+};
 
 const JPEG_QUALITY: u8 = 82;
 
@@ -52,6 +58,22 @@ impl fmt::Display for EncodeFailed {
 }
 
 impl std::error::Error for EncodeFailed {}
+
+/// Opens `bytes` as a picture in `format` and reads its header; no pixel is decoded yet.
+pub fn open(
+    bytes: Cow<'_, [u8]>,
+    format: ImageFormat,
+    limits: Limits,
+) -> ImageResult<Box<dyn ImageDecoder + '_>> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    Ok(Box::new(reader.into_decoder()?))
+}
+
+/// Decodes the pixels of the picture `decoder` was opened on.
+pub fn decode(decoder: Box<dyn ImageDecoder + '_>) -> ImageResult<DynamicImage> {
+    DynamicImage::from_decoder(decoder)
+}
 
 /// Resizes `img` for a square `target_size x target_size` thumbnail using strictly bounded integer
 /// paths whose scratch memory depends ONLY on `target_size` (never `source_width * target_size`).

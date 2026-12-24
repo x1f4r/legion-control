@@ -141,6 +141,12 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.color_quant]
 opt-level = 3
+[profile.dev.package.tiff]
+opt-level = 3
+[profile.dev.package.heic-rs]
+opt-level = 3
+[profile.dev.package.base64]
+opt-level = 3
 
 # Large device and favorites registries stress TOML parsing under real sync
 # deadlines. Keep debug assertions and overflow checks in the test profile.
