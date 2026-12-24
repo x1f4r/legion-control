@@ -18,7 +18,7 @@ use super::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ANCESTOR_HOPS: usize = 256;
 const MAX_SSHD_ANCESTOR_HOPS: usize = 4;
 

@@ -41,7 +41,7 @@ const SYSTEMD_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const SCOPE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[cfg(target_os = "linux")]
-const SCOPE_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+const SCOPE_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "linux")]
 const SCOPE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
