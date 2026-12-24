@@ -124,8 +124,8 @@ const CHECKS = '.github/workflows/checks.yml', APP = '.github/workflows/legion-a
 export function checksJobs(graph, uses = jobUses()) {
   const job = (name, ...tests) => any(shared, uses(CHECKS, name), ...tests);
   return {
-    // Reads the code and compiles it, for every system.
-    clippy: job('clippy', under('crates/')),
+    // Reads the code and compiles it, for every system. The rest of its job always runs.
+    clippy: job('lint', under('crates/')),
     // The script and UI unit tests on macOS and Windows. Linux always runs them.
     scripts: job('rust', file => !/^(crates|docs|\.github)\/|\.md$/.test(file)),
     // Transfers and streams with the feature that is still off by default.

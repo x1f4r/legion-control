@@ -60,10 +60,17 @@ jobs:
         env:
           LEGION_PRIVATE_TERMS: ${{ secrets.LEGION_PRIVATE_TERMS }}
 
+  # Clippy links nothing, so this one Linux runner lints the code of all three systems in about the
+  # time that Windows took to lint its own, and the tests have the other runners to themselves.
   lint:
     name: Scripts, lint and audit
+    needs: private-data
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: 0
+      CLIPPY: ${{ needs.private-data.outputs.clippy }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,6 +97,29 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: sh scripts/retry-fetch.sh -- rustup toolchain install
+      - name: Install Rust for the other systems
+        if: ${{ !cancelled() && env.CLIPPY == 'true' }}
+        run: |
+          set -euo pipefail
+          sh scripts/retry-fetch.sh -- rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc
+          sh scripts/ci-zstd.sh
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() && env.CLIPPY == 'true' }}
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/build/*
+            target/release/build/*
+            target/*/debug/build/*
+            target/*/release/build/*
+            !target/**/build/legion-*
+          key: rust-lint-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}
+          restore-keys: rust-lint-
+      - name: Clippy for every system
+        if: ${{ !cancelled() && env.CLIPPY == 'true' }}
+        run: bash scripts/check.sh clippy
       # The projects' own release builds, held to the checksums below. Compiling them took minutes.
       - name: Install cargo-audit and cargo-deny
         if: ${{ !cancelled() }}
@@ -122,44 +152,9 @@ jobs:
       - name: Audit UI test dependencies (npm audit)
         if: ${{ !cancelled() }}
         run: npm --prefix apps/ui/test audit --audit-level=low
-
-  # Clippy links nothing, so one Linux runner lints the code of all three systems in about the time
-  # that Windows took to lint its own, and the tests have the other runners to themselves.
-  clippy:
-    name: Clippy (every system)
-    needs: private-data
-    if: ${{ !cancelled() && needs.private-data.outputs.clippy == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      CARGO_INCREMENTAL: 0
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        run: |
-          set -euo pipefail
-          sh scripts/retry-fetch.sh -- rustup toolchain install
-          sh scripts/retry-fetch.sh -- rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc
-          sh scripts/ci-zstd.sh
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/debug/build/*
-            target/release/build/*
-            target/*/debug/build/*
-            target/*/release/build/*
-            !target/**/build/legion-*
-          key: rust-lint-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}
-          restore-keys: rust-lint-
-      - run: bash scripts/check.sh clippy
       - uses: ./.github/actions/passed
         with:
-          key: ${{ fromJSON(needs.private-data.outputs.keys).clippy }}
+          key: ${{ env.CLIPPY == 'true' && fromJSON(needs.private-data.outputs.keys).clippy || '' }}
 
   # Everything Rust on one system, built once. Main builds the workspace from scratch, runs every
   # test and leaves behind what it built and which programs passed. A pull request starts from that:

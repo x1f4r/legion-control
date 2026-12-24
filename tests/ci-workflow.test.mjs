@@ -84,7 +84,7 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
   const check = read('scripts/check.sh');
   assert.match(check, /cargo fmt --all --check/);
   // One runner lints what all three systems compile, for the targets that ship.
-  assert.match(job('clippy'), /- run: bash scripts\/check\.sh clippy$/m);
+  assert.match(job('lint'), /if: \$\{\{ !cancelled\(\) && env\.CLIPPY == 'true' \}\}\n +run: bash scripts\/check\.sh clippy$/m);
   const script = read('scripts/check-clippy.sh');
   const targets = what => new RegExp(`^  lint '${what}' ([\\w -]+)$`, 'm').exec(script)[1].split(' ');
   const tested = targets('--workspace --all-targets');
@@ -93,7 +93,7 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
   const shipped = targets('--release --package legion-cli');
   const released = [...read('.github/workflows/legion-release.yml').matchAll(/- target: (\S+)/g)].map(match => match[1]);
   assert.deepEqual(released.filter(target => !shipped.includes(target)).sort(), ['aarch64-apple-darwin', 'x86_64-unknown-linux-musl']);
-  const installed = /rustup target add (.+)\n/.exec(job('clippy'))[1].split(' ');
+  const installed = /rustup target add (.+)\n/.exec(job('lint'))[1].split(' ');
   assert.deepEqual([...new Set([...tested, ...shipped])].filter(target => !installed.includes(target)), []);
   assert.match(check, /beside=\(--clippy\)\n +if \[\[ "\$component" == all \]\]; then beside\+=\(--scripts\); fi\n +node scripts\/check-rust-tests\.mjs "\$\{beside\[@\]\}" --workspace/);
   assert.match(check, /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
