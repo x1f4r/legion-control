@@ -223,7 +223,8 @@ try {
     fi
   fi
   echo "--- CoreSimulator logs ---"
-  xcrun simctl spawn "$UDID" log show --last 3m --style compact --predicate "eventMessage CONTAINS \"Legion\" OR eventMessage CONTAINS \"${APP_BUNDLE}\"" 2>/dev/null | tail -n 100 || true
+  # Reading the log of a busy simulator can take most of a minute.
+  perl -e 'alarm 20; exec @ARGV' xcrun simctl spawn "$UDID" log show --last 3m --style compact --predicate "eventMessage CONTAINS \"Legion\" OR eventMessage CONTAINS \"${APP_BUNDLE}\"" 2>/dev/null | tail -n 100 || true
 }
 
 run_simulator_once() {

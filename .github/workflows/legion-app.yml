@@ -1226,9 +1226,7 @@ jobs:
         with:
           key: ${{ fromJSON(needs.plan.outputs.keys)[format('linux-{0}', matrix.phase)] }}
 
-  # Each device gets its own Mac. Booting CoreSimulator earlier starved
-  # rustup, cache restores and the two concurrent builds on these VMs.
-  # One job for both devices: they run the same app, and macOS runners are hard to come by.
+  # One job for whichever devices: they run the same app, and macOS runners are hard to come by.
   ios:
     name: iOS and iPadOS
     needs: plan
@@ -1329,7 +1327,7 @@ jobs:
         with:
           key: ${{ fromJSON(needs.plan.outputs.keys).ios }}
 
-  # Most pull requests make do with the same app for the simulator.
+  # Most changes make do with the same app for the simulator.
   ios-ipa:
     name: Unsigned iOS device IPA
     needs: plan

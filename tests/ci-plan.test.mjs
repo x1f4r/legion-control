@@ -36,7 +36,7 @@ test('a pull request runs what its files are part of', () => {
   assert.deepEqual(needed(['install/legion.sh']), ['scripts', 'e2e']);
   assert.deepEqual(needed([`${CHECKS}#ui-browser`]), ['browser']);
   assert.deepEqual(needed([`${CHECKS}#rust`]), ['scripts', 'e2e']);
-  assert.deepEqual(needed(['.github/actions/rust/action.yml']), ['scripts', 'features', 'e2e', 'browser'], 'the other two do without it');
+  assert.deepEqual(needed(['.github/actions/rust/action.yml']), ['scripts', 'features', 'e2e', 'browser'], 'the other one does without it');
   assert.deepEqual(needed(['scripts/legion-e2e.mjs']), ['scripts', 'e2e']);
   assert.deepEqual(needed([`${APP}#ios`]), []);
 });
@@ -185,9 +185,21 @@ test('main packs and updates the app for every change to it or to its node, and 
   assert.equal(everything.rust && everything.android, true);
   assert.deepEqual(JSON.parse(everything.macos), ['bundle+update'], 'one runner for each system');
   assert.deepEqual(appPlan(['rust-toolchain.toml'], graph).macos, everything.macos);
-  assert.deepEqual(appPlan(['crates/legion-link/src/link.rs'], graph, { main: true }), everything);
-  assert.deepEqual(appPlan(['apps/ui/app.js'], graph, { main: true }), everything);
-  assert.deepEqual(appPlan(['crates/legion-doors/src/lib.rs'], graph, { main: true }), everything);
+  assert.deepEqual([everything.ios, everything.ipa], ['["iphone","ipad"]', true]);
+  // One device, and not the one the pull request tried, if it tried any. The package for a device
+  // has the same program.
+  for (const files of [['crates/legion-link/src/link.rs'], ['apps/ui/app.js'], ['crates/legion-doors/src/lib.rs'], ['apps/ui/app.js', 'crates/legion-link/src/link.rs']]) {
+    const before = JSON.parse(appPlan(files, graph).ios);
+    const ios = JSON.stringify(before.length ? ['ipad'] : ['iphone']);
+    assert.deepEqual(appPlan(files, graph, { main: true }), { ...everything, ios, ipa: false }, files.join());
+  }
+  assert.deepEqual(['apps/ui/app.js', 'crates/legion-link/src/link.rs'].map(file => appPlan([file], graph).ios), ['[]', '["iphone"]']);
+  for (const file of ['rust-toolchain.toml', 'apps/legion-app/src-tauri/gen/apple/project.yml', `${APP}#ios`, 'scripts/ios-sim-check.sh']) {
+    assert.equal(appPlan([file], graph, { main: true }).ios, everything.ios, file);
+  }
+  for (const file of ['Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock', 'apps/legion-app/src-tauri/tauri.conf.json', `${APP}#ios-ipa`]) {
+    assert.equal(appPlan([file], graph, { main: true }).ipa, true, file);
+  }
   assert.equal(appPlan(['crates/legion-sync/src/engine.rs'], graph, { main: true }).macos, '[]', 'not part of the program yet');
   // The bundle as it ships and the throwaway ones of the update have nothing to share.
   const shipped = appPlan(null, graph, { shipped: true });
@@ -208,7 +220,7 @@ const now = (...changed) => HEAD.map(([file, blob]) => [file, changed.includes(f
 
 test('a job that passed on an earlier push runs again only when a file that concerns it changed since', () => {
   const passed = new Set(Object.values(JSON.parse(plan(ALL, graph, { files: now(), passed: new Set() }, { system: 'Linux' }).keys)));
-  assert.equal(passed.size, 5);
+  assert.equal(passed.size, 4);
   const again = (...changed) => Object.entries(plan(ALL, graph, { files: now(...changed), passed }, { system: 'Linux' })).filter(([, value]) => value === true).map(([job]) => job);
   assert.deepEqual(again(), ['scripts'], 'it runs beside the Rust tests and has no record');
   assert.deepEqual(again('docs/legion/files.md'), ['scripts']);
@@ -293,6 +305,9 @@ test('of every job it says why it runs or not', () => {
   assert.deepEqual(Object.keys(app), Object.keys(appJobs(graph)));
   assert.equal(app.android, 'true for crates/legion-link/src/link.rs');
   assert.match(app['windows-bundle'], /^false main runs it after the merge/);
+  assert.match(app['ios-ipad'], /^false main runs it after the merge/);
+  assert.match(app.ipa, /^false the weekly run does it/);
+  assert.match(heard(options => appPlan(['crates/legion-link/src/link.rs'], graph, { main: true, ...options }))['ios-iphone'], /^false the weekly run does it/);
   assert.match(heard(options => appPlan(['docs/legion/files.md'], graph, options))['windows-bundle'], /^false nothing/);
   assert.ok(Object.values(heard(options => appPlan(null, graph, options))).every(each => each === 'true everything runs'));
   const all = appPlan(ALL, graph, { files: now(), passed: new Set() });

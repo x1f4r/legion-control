@@ -306,9 +306,10 @@ signature with `apksigner`, and prints the path, size and certificate SHA-256. S
 
 ## What CI verifies (`.github/workflows/legion-app.yml`)
 
-A push to `main` that touches the app, its interface or the node runs all of this. A pull request
-runs what its files can break: `scripts/ci-plan.mjs` says which jobs those are, and
-`node scripts/ci-plan.mjs app` prints them for a merge commit.
+A push to `main` that touches the app, its interface or the node runs all of this, but for the parts
+of iOS named below. A pull request runs what its files can break: `scripts/ci-plan.mjs` says which
+jobs those are, and `node scripts/ci-plan.mjs app` prints them for a merge commit. Both pack without
+optimisation. Once a week, and when started by hand, everything runs and is packed as it ships.
 
 - **App tests (Linux):** `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
   and `cargo test --locked`, then launches the debug app under `xvfb-run` against a local node,
@@ -320,12 +321,13 @@ runs what its files can break: `scripts/ci-plan.mjs` says which jobs those are, 
   `legion-app: interface ready` and `legion-app: media check ok` (PNG + WebM decoded through the
   `legion-content` custom scheme) in `adb logcat`, captures dark and light screenshots, and uploads
   the APK and screenshots.
-- **iOS and iPadOS:** builds the `aarch64-sim` `.app`, boots a current iPhone simulator and a
-  current iPad simulator, launches Legion against a throwaway loopback SSH node on each, waits for
+- **iOS and iPadOS:** builds the `aarch64-sim` `.app`, boots a current iPhone simulator (in pull
+  requests), a current iPad simulator (on `main`, unless the pull request tried no iPhone) or both
+  (weekly and for the Apple project), launches Legion against a throwaway loopback SSH node, waits for
   `legion-app: interface ready` and content-address PNG + WebM decoding, verifies Foundation reports
-  `NSURLIsExcludedFromBackupKey == true` on the app data directory, captures dark and light
-  screenshots on both devices, builds the unsigned device `.ipa` (`Legion-ios-unsigned.ipa`), and
-  uploads the screenshots and unsigned `.ipa`.
+  `NSURLIsExcludedFromBackupKey == true` on the app data directory, and captures and uploads
+  screenshots. The unsigned device `.ipa` (`Legion-ios-unsigned.ipa`) is built weekly and when the
+  Apple project, the bundler or the app's dependencies change.
 - **macOS desktop:** runs `cargo test --locked` (including the Apple backup-exclusion attribute
   test), builds the ad-hoc signed Apple Silicon `.app` and `.dmg`, launches the app against a local
   node, waits for `legion-app: interface ready` and content-address PNG + WebM decoding, confirms

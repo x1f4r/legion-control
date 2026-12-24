@@ -1,6 +1,6 @@
 // Works out which of the costly CI jobs a pull request can affect, so that the others need not run.
-// Main runs every job of checks.yml, and those of legion-app.yml whose app or node changed at all.
-// A run started by hand runs everything.
+// Main runs every job of checks.yml, and nearly all of legion-app.yml whenever the app or its node
+// changed at all. The weekly run and one started by hand run everything.
 //
 //   node scripts/ci-plan.mjs >> "$GITHUB_OUTPUT"      the jobs of checks.yml
 //   node scripts/ci-plan.mjs app >> "$GITHUB_OUTPUT"  the jobs of legion-app.yml
@@ -218,7 +218,8 @@ export function listedPlan(name, workflow, jobs, { files, passed } = NOTHING, { 
 
 /**
  * For each job of the app workflow, whether a changed file concerns it: `from` is everything it is
- * made from and decides on main, `when` is what makes a pull request run it before the merge.
+ * made from, `when` is what makes a pull request run it before the merge, and `main` is what makes a
+ * push to main run it, which is `from` unless it says otherwise. The weekly run does everything.
  */
 export function appJobs(graph, uses = jobUses()) {
   const crates = (...names) => builtWith(graph, ...names);
@@ -242,9 +243,9 @@ export function appJobs(graph, uses = jobUses()) {
   const lock = paths(/^apps\/legion-app\/src-tauri\/Cargo\./);
   // The app has a lock file of its own. The other one is that of the node Linux tries it with.
   const settings = file => shared(file) && file !== 'Cargo.lock';
-  const job = (name, from, when) => {
+  const job = (name, from, when, main) => {
     const used = uses(APP, name);
-    return { from: any(shared, used, ui, node, from), when: any(settings, used, when) };
+    return { from: any(shared, used, ui, node, from), when: any(settings, used, when), ...main && { main: any(settings, used, main) } };
   };
   const tests = any(shared, uses(APP, 'rust-check'), own, node, ui);
   return {
@@ -259,10 +260,13 @@ export function appJobs(graph, uses = jobUses()) {
     android: job('android', any(app, android), any(app, android)),
     // The build for real phones besides the one the emulator runs.
     phone: job('android', any(app, android), any(android, lock)),
-    // The second device runs the same program and shows little more than how the project is set up.
-    'ios-iphone': job('ios', any(app, apple), any(app, apple)),
-    'ios-ipad': job('ios', any(app, apple), apple),
-    ipa: job('ios-ipa', any(app, apple), any(apple, bundler, lock)),
+    // Both devices run the same program, and a second one shows little more than how the project is
+    // set up. So unless that changes, a pull request tries it on an iPhone and main on an iPad, or on
+    // the iPhone if the pull request had no reason to.
+    'ios-iphone': job('ios', any(app, apple), any(app, apple), apple),
+    'ios-ipad': job('ios', any(app, apple), apple, any(app, apple)),
+    // The program of the simulator, for a device and packed.
+    ipa: job('ios-ipa', any(app, apple), any(apple, bundler, lock), any(apple, bundler, lock)),
     // The tests and the app itself. What only a release build does is alike on every system, and
     // Linux makes one for each change to the app.
     'macos-app': job('macos-desktop', any(app, mac), any(app, mac)),
@@ -285,9 +289,12 @@ export function appPlan(changed, graph, { main = false, shipped = false, preview
   // Each part has a record of its own, so that a later push repeats only what its changes concern.
   const records = Object.fromEntries(Object.entries(all).map(([part, { when }]) => [part, keyOf(`app-${part}`, when, files)]));
   const needed = new Set();
-  for (const [part, { from, when }] of Object.entries(all)) {
-    const cause = changed ? changed.find(main ? from : when) : true;
-    const otherwise = changed && !main && changed.some(from) ? 'main runs it after the merge, or start this workflow by hand' : undefined;
+  const untried = !changed?.some(all['ios-iphone'].when);
+  for (const [part, { from, when, main: own = from }] of Object.entries(all)) {
+    const merged = part === 'ios-iphone' && untried ? from : own;
+    const cause = changed ? changed.find(main ? merged : when) : true;
+    const otherwise = !changed?.some(from) ? undefined
+      : `${!main && changed.some(merged) ? 'main runs it after the merge' : 'the weekly run does it'}, or start this workflow by hand`;
     const [runs, why] = verdict(cause, passed?.has(records[part]), otherwise);
     if (runs) needed.add(part);
     tell(part, runs, why);
