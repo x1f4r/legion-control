@@ -73,7 +73,12 @@ jobs:
     name: Plan
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # To ask which jobs passed on earlier pushes.
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      keys: ${{ steps.plan.outputs.keys }}
       rust: ${{ steps.plan.outputs.rust }}
       android: ${{ steps.plan.outputs.android }}
       phone: ${{ steps.plan.outputs.phone }}
@@ -93,6 +98,7 @@ jobs:
           node-version: 24
       - id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
           PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.preview || '' }}
         # Without the commit main was at before the push, every job runs.
@@ -314,6 +320,9 @@ jobs:
           const r = JSON.parse(fs.readFileSync(`${process.argv[1]}/result.json`, "utf8"));
           if (r.ok || r.error?.details?.reason !== "no_handler" || r.cacheFiles !== 0) throw new Error(`expected no_handler: ${JSON.stringify(r)}`);
           ' "$OPEN_WORK"
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys).rust }}
 
   android:
     name: Android debug APK and emulator
@@ -581,6 +590,9 @@ jobs:
           name: legion-android-screenshots
           path: ci-shots/android/*.png
           if-no-files-found: error
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys).android }}
 
   # `bundle` packs the app and tries the packages, `update` has an installed app replace itself. A
   # preview, which people do install, is packed at the end of one job that did both.
@@ -1186,6 +1198,9 @@ jobs:
           name: legion-linux-preview
           path: ci-preview/linux/
           if-no-files-found: error
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('linux-{0}', matrix.phase)] }}
 
   # Each device gets its own Mac. Booting CoreSimulator earlier starved
   # rustup, cache restores and the two concurrent builds on these VMs.
@@ -1284,6 +1299,9 @@ jobs:
           name: legion-ios-screenshots
           path: ci-shots/ios/*.png
           if-no-files-found: error
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys).ios }}
 
   # Most pull requests make do with the same app for the simulator.
   ios-ipa:
@@ -1353,6 +1371,9 @@ jobs:
           name: legion-ios-unsigned-ipa
           path: ${{ steps.build_ipa.outputs.ipa_path }}
           if-no-files-found: error
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys).ipa }}
 
   # `app` runs the tests and tries the app, `bundle` does so with the release bundle too, and
   # `update` has an installed app replace itself. See linux-desktop for previews.
@@ -1899,6 +1920,9 @@ jobs:
           name: legion-macos-preview
           path: ci-preview/macos/
           if-no-files-found: error
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('macos-{0}', matrix.phase)] }}
 
   windows-desktop:
     name: Windows desktop${{ matrix.phase == 'update' && ' (self-update)' || contains(matrix.phase, 'bundle') && ' installer' || '' }}
@@ -2499,3 +2523,6 @@ jobs:
           name: legion-windows-preview
           path: ci-preview/windows/
           if-no-files-found: error
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.plan.outputs.keys)[format('windows-{0}', matrix.phase)] }}

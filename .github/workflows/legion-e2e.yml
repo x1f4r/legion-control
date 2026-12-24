@@ -79,9 +79,35 @@ env:
 # Every action is pinned to the commit of the release named beside it, as in checks.yml.
 jobs:
   # Both Windows shells exercise the same executable on separate VMs.
+  # Leaves out what passed on an earlier push of the pull request with the same files.
+  plan:
+    name: Plan
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      keys: ${{ steps.plan.outputs.keys }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-plan.mjs legion-e2e cmd powershell | tee -a "$GITHUB_OUTPUT"
+
   windows-cli:
     name: Build Windows CLI for both shells
-    if: github.event_name == 'pull_request'
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -405,18 +431,22 @@ jobs:
           path: ${{ runner.temp }}/legion-e2e/work/artifacts
           if-no-files-found: ignore
           retention-days: 14
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ env.PASSED_KEY }}
 
   # On PRs only these two runners consume the shared executable. The
   # default success gate also applies when the producer is rerun.
   windows-e2e:
-    name: Legion e2e (${{ matrix.name }})
-    needs: windows-cli
+    name: Legion e2e (Windows, ${{ matrix.shell == 'cmd' && 'cmd' || 'PowerShell' }})
+    needs: [plan, windows-cli]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: 'Windows, cmd', os: windows-latest, shell: cmd }
-          - { name: 'Windows, PowerShell', os: windows-latest, shell: powershell }
+        os: [windows-latest]
+        shell: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      PASSED_KEY: ${{ fromJSON(needs.plan.outputs.keys)[matrix.shell] }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps: *scenarios

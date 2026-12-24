@@ -29,11 +29,17 @@ jobs:
     name: Private data
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # To ask which jobs passed on earlier pushes.
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      clippy: ${{ steps.plan.outputs.clippy }}
       features: ${{ steps.plan.outputs.features }}
       alone: ${{ steps.plan.outputs.alone }}
       throughput: ${{ steps.plan.outputs.throughput }}
       browser: ${{ steps.plan.outputs.browser }}
+      keys: ${{ steps.plan.outputs.keys }}
     steps:
       # Two commits deep, so that the merge commit shows what a pull request changes.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,6 +50,8 @@ jobs:
         with:
           node-version: 24
       - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/ci-plan.mjs | tee -a "$GITHUB_OUTPUT"
       # The lint job runs this too, without the private terms. Here they come from a repository
       # secret, which a pull request from a fork does not get; the check then says it had none and
@@ -119,6 +127,8 @@ jobs:
   # that Windows took to lint its own, and the tests have the other runners to themselves.
   clippy:
     name: Clippy (every system)
+    needs: private-data
+    if: ${{ !cancelled() && needs.private-data.outputs.clippy == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -146,6 +156,9 @@ jobs:
           key: rust-lint-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}
           restore-keys: rust-lint-
       - run: bash scripts/check.sh clippy
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.private-data.outputs.keys).clippy }}
 
   # Everything Rust on one system, built once. Main builds the workspace from scratch, runs every
   # test and leaves behind what it built and which programs passed. A pull request starts from that:
@@ -159,6 +172,10 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # To ask which jobs passed on earlier pushes.
+    permissions:
+      contents: read
+      actions: read
     env:
       LEGION_TEST_RECORD: ${{ github.event_name == 'pull_request' && 'pull' || github.event_name == 'push' && 'main' || '' }}
       LEGION_REQUIRE_REAL_BINARY: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
@@ -178,6 +195,8 @@ jobs:
           node-version: 24
       - id: plan
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/ci-plan.mjs >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/rust
         id: restored
@@ -296,7 +315,7 @@ jobs:
         if: ${{ !cancelled() && steps.keep.outcome == 'success' }}
         with:
           path: target/debug/build/legion-*/
-          key: rust-workspace-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          key: rust-snapshot-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
       # Two nodes over real ssh, on the systems where that takes a minute. Windows has jobs of its
       # own in legion-e2e.yml, which also says what this is and tries all of them once a week. The
       # runner is thrown away after the job, so here, and only here, the far node really schedules a
@@ -305,6 +324,10 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' && github.event_name == 'pull_request' && steps.plan.outputs.e2e == 'true' && steps.program.outcome == 'success' }}
         id: e2e
         run: bash scripts/legion-e2e-unix.sh target/debug/legion --real-power
+      - uses: ./.github/actions/passed
+        if: ${{ !cancelled() && steps.e2e.outcome == 'success' }}
+        with:
+          key: ${{ fromJSON(steps.plan.outputs.keys).e2e }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && steps.e2e.outcome == 'failure' }}
         with:
@@ -329,7 +352,7 @@ jobs:
         run: |
           set -euo pipefail
           caches="repos/$GITHUB_REPOSITORY/actions/caches"
-          gh api "$caches?key=rust-workspace-&ref=refs/heads/main&per_page=100" --jq '
+          gh api "$caches?key=rust-snapshot-&ref=refs/heads/main&per_page=100" --jq '
             .actions_caches | group_by(.key | sub("-[0-9a-f]+$"; ""))[]
               | sort_by(.created_at) | .[:-1][].id' |
             while read -r id; do gh api -X DELETE "$caches/$id"; done
@@ -371,6 +394,9 @@ jobs:
         with:
           path: target/passed/${{ env.LEGION_TEST_RECORD }}.json
           key: rust-passed-${{ env.LEGION_TEST_RECORD }}-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.private-data.outputs.keys).variants }}
 
   # An idle runner for the real-disk benchmark. Its release build shares nothing with the others.
   rust-throughput:
@@ -404,6 +430,9 @@ jobs:
         env:
           LEGION_SYNC_BENCH_FLOOR: '200'
         run: cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk -- --ignored --nocapture
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.private-data.outputs.keys).throughput }}
 
   ui-browser:
     name: UI browser
@@ -427,3 +456,6 @@ jobs:
         env:
           LEGION_BIN: ${{ github.workspace }}/target/debug/legion
         run: node --test apps/ui/test/browser-ci.mjs
+      - uses: ./.github/actions/passed
+        with:
+          key: ${{ fromJSON(needs.private-data.outputs.keys).browser }}

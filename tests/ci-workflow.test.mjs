@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { builtFrom, crateGraph } from '../scripts/ci-plan.mjs';
+import { appPlan, builtFrom, crateGraph, listedPlan, plan } from '../scripts/ci-plan.mjs';
 
 // What CI does cannot run here, but what it is told to do can be read. These hold the workflow to
 // the rules its comments state, so a change that breaks one fails on the desk and not in the run.
@@ -171,7 +171,8 @@ test('a pull request tries two nodes over real ssh on every system', () => {
   const own = jobs(e2e);
   // Every step reads the profile, also those outside the job that builds.
   assert.match(e2e, /^env:\n(?: {2}#.*\n)* {2}E2E_PROFILE: \$\{\{ github\.event_name == 'pull_request' && 'debug' \|\| /m);
-  assert.match(own.get('windows-e2e').join('\n'), /shell: cmd \}[^]*shell: powershell \}/);
+  assert.match(own.get('plan').join('\n'), /ci-plan\.mjs legion-e2e cmd powershell /);
+  assert.match(own.get('windows-e2e').join('\n'), /os: \[windows-latest\]\n +shell: \$\{\{ fromJSON\(needs\.plan\.outputs\.jobs\) \}\}\n/);
   assert.match(own.get('e2e').join('\n'), /if: github\.event_name != 'pull_request'\n/);
   // Linux and macOS do it in the Rust job, after the tests and with the program as it ships.
   const rust = job('rust');
@@ -179,6 +180,34 @@ test('a pull request tries two nodes over real ssh on every system', () => {
   assert.match(scenario, /runner\.os != 'Windows' && github\.event_name == 'pull_request' && steps\.plan\.outputs\.e2e == 'true'/);
   assert.match(scenario, /run: bash scripts\/legion-e2e-unix\.sh target\/debug\/legion --real-power\n/);
   assert.ok(rust.indexOf('ci-node.sh') < rust.indexOf('legion-e2e-unix.sh'));
+});
+
+test('every job a plan can leave out says so when it passed, by the name the plan gives it', () => {
+  const graph = crateGraph(repository);
+  const files = [['Cargo.lock', '1']];
+  const before = { files, passed: new Set() };
+  const planned = {
+    checks: plan(null, graph, before),
+    'legion-app': appPlan(['.github/workflows/legion-app.yml'], graph, before),
+    ...Object.fromEntries([['legion-e2e', 'cmd', 'powershell'], ['legion-packages', 'amd64', 'arm64'], ['legion-pairing', 'amd64']]
+      .map(([name, ...own]) => [name, listedPlan(name, read(`.github/workflows/${name}.yml`), own, before)])),
+  };
+  const everywhere = new Set();
+  for (const [name, { keys }] of Object.entries(planned)) {
+    const names = Object.keys(JSON.parse(keys));
+    const text = read(`.github/workflows/${name}.yml`);
+    const used = [...text.matchAll(/fromJSON\((?:needs|steps)\.[\w-]+\.outputs\.keys\)(?:\.([\w-]+)|\[format\('([\w-]+)\{0\}', matrix\.phase\)\]|\[(matrix\.shell)\])/g)]
+      .flatMap(([, exact, prefix, shell]) => exact ?? names.filter(each => shell || each.startsWith(prefix)));
+    assert.deepEqual(used.sort(), names.sort(), name);
+    for (const key of Object.values(JSON.parse(keys))) assert.ok(!everywhere.has(key) && everywhere.add(key), `${key} names two jobs`);
+    for (const [id, lines] of jobs(text)) {
+      const own = lines.join('\n');
+      if (own.includes('scripts/ci-plan.mjs')) assert.match(own, /actions: read\n[^]*GH_TOKEN: \$\{\{ github\.token \}\}\n/, `${name}: ${id}`);
+      // Nothing may come after it that could still fail. The Rust job says it of a step of its own.
+      if (own.includes('./.github/actions/passed') && id !== 'rust') assert.match(own, /uses: \.\/\.github\/actions\/passed\n +with:\n +key: .*\n*$/, `${name}: ${id}`);
+    }
+  }
+  assert.match(job('rust'), /if: \$\{\{ !cancelled\(\) && steps\.e2e\.outcome == 'success' \}\}\n +with:\n +key: \$\{\{ fromJSON\(steps\.plan\.outputs\.keys\)\.e2e \}\}/);
 });
 
 test('no program that ships is linked the way the throwaway ones on Windows are', () => {
