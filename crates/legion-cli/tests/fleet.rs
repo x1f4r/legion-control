@@ -1605,24 +1605,30 @@ fn idle_session_death_reopens_transparently_when_unwritten() {
     );
 
     let mut rpc = laptop.session(&[]);
-    rpc.send_json(&rpc_request(
-        json!(1),
-        "call",
-        json!({"tool": "meta.version", "on": "pi"}),
-    ));
-    let (first, _) = rpc.reply_to(&json!(1));
-    assert_eq!(first["result"]["node"], json!("pi"), "{first}");
-
-    // Wait briefly for the first helper to terminate while idle so the session is dead before
-    // call 2 is written.
-    std::thread::sleep(Duration::from_millis(150));
-
-    rpc.send_json(&rpc_request(
-        json!(2),
-        "call",
-        json!({"tool": "meta.version", "on": "pi"}),
-    ));
-    let (second, _) = rpc.reply_to(&json!(2));
+    let mut ids = 1..;
+    let mut call = || {
+        let id = json!(ids.next().unwrap());
+        let params = json!({"tool": "meta.version", "on": "pi"});
+        rpc.send_json(&rpc_request(id.clone(), "call", params));
+        rpc.reply_to(&id).0
+    };
+    // The helper ends by itself after the first call. Until legion has seen that, a call is still
+    // written to the old session and rightly lost with it, so a busy machine gets more time.
+    let mut idle = Duration::from_millis(150);
+    let second = loop {
+        let first = call();
+        assert_eq!(first["result"]["node"], json!("pi"), "{first}");
+        std::thread::sleep(idle);
+        let second = call();
+        let lost = second["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("ended while the call was running"));
+        if !lost || idle > Duration::from_secs(5) {
+            break second;
+        }
+        idle *= 4;
+        fs::remove_file(&marker).unwrap();
+    };
     assert_eq!(second["result"]["node"], json!("pi"), "{second}");
     assert_eq!(rpc.finish(), 0);
 }
