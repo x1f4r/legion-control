@@ -29,11 +29,11 @@ test('the programs to run and those they start are read from the messages of a f
 test('a test program counts as another one when anything it is made of, starts or reads has changed', () => {
   const of = (pkg, name) => ({ pkg, name, executable: `/out/${name}`, starts: [`/out/${pkg}-bin`], inside: `crates/${pkg}/` });
   const tests = [of('legion-core', 'core'), of('legion-cli', 'cli'), of('legion-os', 'os')];
-  const marks = (files = {}, contents = {}) => [...fingerprints(tests, { 'docs/a.md': '1', ...files }, file => contents[file] ?? file).values()];
+  const marks = (files = {}, contents = {}, system = {}) => [...fingerprints(tests, { 'docs/a.md': '1', ...files }, file => contents[file] ?? file, system).values()];
   const usual = marks();
   assert.equal(new Set(usual).size, 3);
-  const other = (files, contents) => {
-    const now = marks(files, contents);
+  const other = (files, contents, system) => {
+    const now = marks(files, contents, system);
     return tests.filter((_, at) => now[at] !== usual[at]).map(each => each.name);
   };
   assert.deepEqual(other(), []);
@@ -42,7 +42,8 @@ test('a test program counts as another one when anything it is made of, starts o
   assert.deepEqual(other({}, { '/out/legion-cli-bin': 'rebuilt' }), ['cli'], 'the program its tests start');
   assert.deepEqual(other({ 'crates/legion-os/tests/fixtures/one.bin': '1' }), ['os'], 'a file of its own');
   assert.deepEqual(other({ 'examples/legion/fleet.toml': '1' }), ['cli'], 'a file it reads elsewhere');
-  for (const file of ['scripts/check-rust-tests.mjs', '.github/workflows/checks.yml', '.github/actions/rust/action.yml', 'crates/legion-os/.gitattributes']) {
+  assert.deepEqual(other({}, {}, { ImageOS: 'ubuntu24', ImageVersion: '20261201.1' }), ['core', 'cli', 'os'], 'another system');
+  for (const file of ['scripts/check-rust-tests.mjs', 'scripts/ci-apt.sh', '.github/workflows/checks.yml', '.github/actions/rust/action.yml', 'crates/legion-os/.gitattributes']) {
     assert.deepEqual(other({ [file]: '1' }), ['core', 'cli', 'os'], `${file} decides how they run`);
   }
 });

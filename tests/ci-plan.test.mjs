@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { appPlan, builtFrom, changedFiles, crateGraph, jobUses, listedPlan, passedBefore, plan, workflowJobs } from '../scripts/ci-plan.mjs';
+import { appJobs, appPlan, builtFrom, changedFiles, crateGraph, jobUses, listedPlan, passedBefore, plan, workflowJobs } from '../scripts/ci-plan.mjs';
 
 const repository = path.resolve(import.meta.dirname, '..');
 const graph = crateGraph(repository);
@@ -19,7 +19,7 @@ test('every job runs on main and when a change can reach all of them', () => {
   assert.equal(alone, Object.keys(graph).join(' '));
   assert.equal(keys, '{}', 'nobody asks main what passed');
   assert.equal(changedFiles('.', { GITHUB_EVENT_NAME: 'push' }), null);
-  for (const file of ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/clippy.toml', 'scripts/ci-plan.mjs']) {
+  for (const file of ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'clippy.toml', '.rustfmt.toml', 'crates/clippy.toml', 'scripts/ci-plan.mjs']) {
     assert.deepEqual(plan([file], graph), all, file);
   }
 });
@@ -162,6 +162,10 @@ test('the app is tried where a change can break it, and packed and updated where
   assert.deepEqual(app(`${src}/src/content.rs`), everywhere);
   assert.deepEqual(app(`${src}/gen/android/app/build.gradle.kts`), ['rust', 'android', 'phone']);
   assert.deepEqual(app(`${src}/gen/apple/project.yml`), ['rust', 'ipa', 'ios iphone+ipad']);
+  // The app's crates take their versions and features from the workspace.
+  assert.deepEqual(app('Cargo.toml'), ['rust', 'android', 'linux bundle+update', 'ios iphone+ipad', 'macos bundle+update', 'windows bundle+update'].toSpliced(2, 0, 'phone', 'ipa').concat('distros'));
+  assert.deepEqual(app(`${src}/tauri.windows.conf.json`), ['rust', 'windows bundle+update']);
+  assert.deepEqual(app(`${src}/tauri.macos.conf.json`), ['rust', 'macos bundle+update']);
   assert.deepEqual(app('scripts/legion-app-distro-test.sh'), ['linux bundle+update', 'distros']);
   // Another version of a crate can ask for more than the app's own code does.
   assert.deepEqual(app(`${src}/Cargo.lock`), ['rust', 'android', 'phone', 'ipa', ...everywhere.slice(2), 'distros']);
@@ -198,9 +202,9 @@ const ALL = HEAD.map(([file]) => file);
 const now = (...changed) => HEAD.map(([file, blob]) => [file, changed.includes(file) ? `${blob} changed` : blob]);
 
 test('a job that passed on an earlier push runs again only when a file that concerns it changed since', () => {
-  const passed = new Set(Object.values(JSON.parse(plan(ALL, graph, { files: now(), passed: new Set() }, 'Linux').keys)));
+  const passed = new Set(Object.values(JSON.parse(plan(ALL, graph, { files: now(), passed: new Set() }, { system: 'Linux' }).keys)));
   assert.equal(passed.size, 5);
-  const again = (...changed) => Object.entries(plan(ALL, graph, { files: now(...changed), passed }, 'Linux')).filter(([, value]) => value === true).map(([job]) => job);
+  const again = (...changed) => Object.entries(plan(ALL, graph, { files: now(...changed), passed }, { system: 'Linux' })).filter(([, value]) => value === true).map(([job]) => job);
   assert.deepEqual(again(), ['scripts'], 'it runs beside the Rust tests and has no record');
   assert.deepEqual(again('docs/legion/files.md'), ['scripts']);
   assert.deepEqual(again('apps/ui/app.js'), ['scripts', 'browser']);
@@ -208,10 +212,10 @@ test('a job that passed on an earlier push runs again only when a file that conc
   assert.deepEqual(again('crates/legion-net/src/lib.rs'), ['clippy', 'scripts', 'features', 'e2e', 'browser']);
   assert.deepEqual(again('install/legion.sh'), ['scripts', 'e2e']);
   assert.deepEqual(again('Cargo.lock'), ['clippy', 'scripts', 'features', 'throughput', 'e2e', 'browser']);
-  const crates = (...changed) => plan(ALL, graph, { files: now(...changed), passed }, 'Linux').alone;
+  const crates = (...changed) => plan(ALL, graph, { files: now(...changed), passed }, { system: 'Linux' }).alone;
   assert.equal(crates('apps/ui/app.js'), '');
   assert.match(crates('crates/legion-sync/tests/simulator.rs'), /legion-net/, 'all crates the pull request changes, not those of the last push');
-  assert.equal(plan(ALL, graph, { files: now(), passed }, 'macOS').e2e, true, 'what passed on Linux says nothing about macOS');
+  assert.equal(plan(ALL, graph, { files: now(), passed }, { system: 'macOS' }).e2e, true, 'what passed on Linux says nothing about macOS');
 });
 
 test('the jobs of the app are left out the same way, each with all of its parts', () => {
@@ -238,7 +242,7 @@ test('a workflow with a list of paths goes by that list', () => {
   const workflow = "on:\n  push:\n    paths:\n      - docs/**\n  pull_request:\n    paths:\n      - Cargo.lock\n      - scripts/**\n      - .github/workflows/**\n      - crates/**\n      # Not in the program.\n      - '!crates/*/tests/**'\n      - install/**\n  workflow_dispatch:\n";
   const uses = (file, job) => each => each === `${file}#${job}` || each === 'scripts/two.sh';
   const files = [...now(), ...['two.yml#windows', 'two.yml#linux', 'three.yml#windows'].map(each => [`.github/workflows/${each}`, '12']), ['scripts/two.sh', '13'], ['scripts/three.sh', '14']];
-  const jobs = (passed, ...changed) => listedPlan('two', workflow, { cmd: 'windows', powershell: 'windows' }, { files: files.map(([file, blob]) => [file, changed.includes(file) ? `${blob} changed` : blob]), passed: new Set(passed) }, uses);
+  const jobs = (passed, ...changed) => listedPlan('two', workflow, { cmd: 'windows', powershell: 'windows' }, { files: files.map(([file, blob]) => [file, changed.includes(file) ? `${blob} changed` : blob]), passed: new Set(passed) }, { uses });
   const { cmd, powershell } = JSON.parse(jobs([]).keys);
   assert.notEqual(cmd, powershell);
   assert.equal(jobs([]).jobs, '["cmd","powershell"]');
@@ -246,7 +250,7 @@ test('a workflow with a list of paths goes by that list', () => {
   const others = ['.github/workflows/two.yml#linux', '.github/workflows/three.yml#windows', 'scripts/three.sh'];
   assert.equal(jobs([cmd, powershell], 'apps/ui/app.js', 'docs/legion/files.md', 'crates/legion-sync/tests/simulator.rs', ...others).jobs, '[]');
   for (const file of ['Cargo.lock', 'crates/legion-net/src/lib.rs', 'install/legion.sh', '.github/workflows/two.yml#windows', 'scripts/two.sh']) assert.equal(jobs([cmd, powershell], file).jobs, '["cmd","powershell"]', file);
-  assert.deepEqual(listedPlan('two', workflow, { cmd: 'windows' }, undefined, uses), { jobs: '["cmd"]', keys: '{}' }, 'outside a pull request');
+  assert.deepEqual(listedPlan('two', workflow, { cmd: 'windows' }, undefined, { uses }), { jobs: '["cmd"]', keys: '{}' }, 'outside a pull request');
 });
 
 test('only a pull request asks what passed before, and only for itself', () => {
@@ -262,4 +266,30 @@ test('only a pull request asks what passed before, and only for itself', () => {
   const refused = passedBefore('.', env, answer(() => { throw new Error('HTTP 403'); }));
   assert.equal(refused.passed.size, 0, 'without an answer everything runs');
   assert.equal(refused.files.length, 2);
+});
+
+test('of every job it says why it runs or not', () => {
+  const heard = run => {
+    const said = {};
+    run({ tell: (job, runs, why) => (said[job] = `${runs} ${why}`) });
+    return said;
+  };
+  const before = { files: now(), passed: new Set() };
+  before.passed.add(JSON.parse(plan(ALL, graph, before).keys).clippy);
+  const checks = heard(options => plan(['crates/legion-sync/src/engine.rs'], graph, before, options));
+  assert.deepEqual(checks, {
+    'each crate alone': 'true for legion-sync', clippy: 'false passed on an earlier push with the same files', scripts: 'false nothing that concerns it changed', features: 'false nothing that concerns it changed',
+    throughput: 'true for crates/legion-sync/src/engine.rs', e2e: 'false nothing that concerns it changed', browser: 'false nothing that concerns it changed',
+  });
+  const app = heard(options => appPlan(['crates/legion-link/src/link.rs'], graph, options));
+  assert.deepEqual(Object.keys(app), Object.keys(appJobs(graph)));
+  assert.equal(app.android, 'true for crates/legion-link/src/link.rs');
+  assert.match(app['windows-bundle'], /^false main runs it after the merge/);
+  assert.match(heard(options => appPlan(['docs/legion/files.md'], graph, options))['windows-bundle'], /^false nothing/);
+  assert.ok(Object.values(heard(options => appPlan(null, graph, options))).every(each => each === 'true everything runs'));
+  const all = appPlan(ALL, graph, { files: now(), passed: new Set() });
+  const passed = new Set([JSON.parse(all.keys).ios]);
+  const again = heard(options => appPlan(ALL, graph, { files: now(), passed, ...options }));
+  for (const job of ['ios-iphone', 'ios-ipad']) assert.match(again[job], /^false passed on an earlier push/);
+  assert.match(again.ipa, /^true/);
 });

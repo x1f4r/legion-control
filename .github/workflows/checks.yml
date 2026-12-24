@@ -367,6 +367,10 @@ jobs:
             .actions_caches | map(select(.key | test("^(rust-)?passed-") | not))
               | group_by(.key | sub("-[0-9a-f]{40,}$"; ""))[] | sort_by(.created_at) | .[:-1][].id' |
             while read -r id; do gh api -X DELETE "$caches/$id"; done
+          # What is left. A cache that a job misses without reason did not fit in here.
+          gh api "$caches?sort=size_in_bytes&direction=desc&per_page=100" --jq '.actions_caches
+            | "\(map(.size_in_bytes) | add / 1e9 * 10 | round / 10) GB in the \(length) largest",
+              (.[:40][] | "\(.size_in_bytes / 1e6 | round) MB\t\(.ref)\t\(.last_accessed_at)\t\(.key)")'
 
   # The builds nothing else in this workflow makes.
   rust-variants:

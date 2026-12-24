@@ -16,6 +16,8 @@ on:
       - 'scripts/make-update-set.mjs'
       - '.github/actions/**'
       - 'rust-toolchain.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   pull_request:
     paths:
       - 'apps/**'
@@ -31,6 +33,8 @@ on:
       - 'scripts/make-update-set.mjs'
       - '.github/actions/**'
       - 'rust-toolchain.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   workflow_dispatch:
     inputs:
       job:

@@ -37,8 +37,10 @@ export const READS = {
 // How the tests are run and with which settings. Everything passed under the old one only.
 const HARNESS = [
   '.cargo/config', '.github/actions/', '.github/workflows/checks.yml', 'rust-toolchain.toml',
-  'scripts/check-rust-tests.mjs', 'scripts/check.sh', 'scripts/ci-sshd.sh', 'scripts/ci-snapshot.mjs',
+  'scripts/check-rust-tests.mjs', 'scripts/check.sh', 'scripts/ci-apt.sh', 'scripts/ci-sshd.sh', 'scripts/ci-snapshot.mjs',
 ];
+// The system they run on, by the names GitHub has for the image and its version.
+const SYSTEM = ['ImageOS', 'ImageVersion'];
 
 // The slowest programs, first in the queue so that none of them is left running alone at the end.
 const FIRST = ['thumb_worker', 'thumb_mem', 'sync', 'transfer', 'pairing', 'legion_tools', 'exec', 'power', 'stream_relay'];
@@ -76,9 +78,9 @@ export async function builtTests(lines, root) {
 
 /**
  * One value for everything that decides how a test program ends: its own bytes and those of the
- * programs it starts, the files it can read, and how it is run. `files` is what git tracks.
+ * programs it starts, the files it can read, how it is run and on what. `files` is what git tracks.
  */
-export function fingerprints(tests, files, contentOf = contentHash) {
+export function fingerprints(tests, files, contentOf = contentHash, env = process.env) {
   const known = new Map();
   const content = file => known.get(file) ?? known.set(file, contentOf(file)).get(file);
   const tracked = Object.entries(files);
@@ -88,7 +90,7 @@ export function fingerprints(tests, files, contentOf = contentHash) {
   return new Map(tests.map(test => {
     const reads = [test.inside, ...(READS[test.pkg] ?? [])];
     const read = tracked.filter(each => how(each) || reads.some(place => each[0].startsWith(place)));
-    const all = [[test.executable, ...test.starts].map(content), read, `${test.pkg}/${test.name}`];
+    const all = [[test.executable, ...test.starts].map(content), read, `${test.pkg}/${test.name}`, SYSTEM.map(name => env[name])];
     return [test, createHash('sha256').update(JSON.stringify(all)).digest('hex')];
   }));
 }

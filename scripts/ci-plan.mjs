@@ -18,14 +18,17 @@
 // A job that passed on an earlier push of the pull request is left out too, as long as every file
 // that concerns it still has the contents it passed with. Such a job leaves a cache behind that is
 // named after them (.github/actions/passed), and `keys` has the name each job is to use.
+//
+// The log says of every job why it runs or not, and so does the summary of the run, once.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-// A change to one of these can affect any job that builds something.
-const EVERYTHING = /^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.cargo\/config.*|crates\/[^/]+)$/;
+// A change to one of these can affect any job that builds something. Cargo, Clippy and rustfmt look
+// for their settings in every directory above a crate.
+const EVERYTHING = /^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.?(clippy|rustfmt)\.toml|\.cargo\/config.*|crates\/[^/]+)$/;
 // Nothing here is part of a crate that depends on the one it lies in.
 const OWN = /^crates\/[^/]+\/(tests|benches|examples)\/|\.md$/;
 
@@ -149,8 +152,18 @@ export function keyOf(job, concerns, files) {
   return `passed-${job}-${hash.digest('hex').slice(0, 40)}`;
 }
 
-/** What each job needs, given the files a pull request changes, or null for all of them. */
-export function plan(changed, graph, { files, passed } = NOTHING, system = process.env.RUNNER_OS, uses = jobUses()) {
+/** Whether a job is to run and why, given the first file that asks for it, or true, and its key. */
+function verdict(cause, passed, otherwise = 'nothing that concerns it changed') {
+  if (!cause) return [false, otherwise];
+  if (passed) return [false, 'passed on an earlier push with the same files'];
+  return [true, cause === true ? 'everything runs' : `for ${cause}`];
+}
+
+/**
+ * What each job needs, given the files a pull request changes, or null for all of them. `tell` hears
+ * of each whether it runs and why.
+ */
+export function plan(changed, graph, { files, passed } = NOTHING, { system = process.env.RUNNER_OS, uses = jobUses(), tell = () => {} } = {}) {
   const jobs = checksJobs(graph, uses);
   const needs = concerns => !changed || changed.some(concerns);
   // With the crates that use one, since the features they ask it for may no longer be enough.
@@ -163,10 +176,15 @@ export function plan(changed, graph, { files, passed } = NOTHING, system = proce
     e2e: keyOf(`e2e-${system}`, jobs.e2e, files),
     browser: keyOf('browser', jobs.browser, files),
   };
-  const again = (job, key = keys[job]) => needs(jobs[job]) && !passed.has(key);
+  const again = (job, key = keys[job]) => {
+    const [runs, why] = verdict(changed ? changed.find(jobs[job]) : true, passed.has(key));
+    tell(job, runs, why);
+    return runs;
+  };
+  tell('each crate alone', ...verdict(alone.join(' '), passed.has(keys.variants)));
   return {
     clippy: again('clippy'),
-    scripts: needs(jobs.scripts),
+    scripts: again('scripts'),
     features: again('features', keys.variants),
     // Crates to build without the rest of the workspace.
     alone: passed.has(keys.variants) ? '' : alone.join(' '),
@@ -182,7 +200,7 @@ export function plan(changed, graph, { files, passed } = NOTHING, system = proce
  * lists, the last pattern that matches a file deciding as it does for GitHub. Of the workflow and
  * the scripts among those, only what a job uses counts.
  */
-export function listedPlan(name, workflow, jobs, { files, passed } = NOTHING, uses = jobUses()) {
+export function listedPlan(name, workflow, jobs, { files, passed } = NOTHING, { uses = jobUses(), tell = () => {} } = {}) {
   const list = /^ {2}pull_request:\n {4}paths:\n((?: {6}.*\n)+)/m.exec(workflow)[1];
   const patterns = [...list.matchAll(/^ {6}- '?(!?)([^'\n]+)'?$/gm)].map(([, not, pattern]) => [pattern, not === '']);
   const listed = file => patterns.findLast(([pattern]) => path.matchesGlob(file, pattern))?.[1] ?? false;
@@ -190,7 +208,12 @@ export function listedPlan(name, workflow, jobs, { files, passed } = NOTHING, us
     const used = uses(`.github/workflows/${name}.yml`, job);
     return [called, keyOf(`${name}-${called}`, file => used(file) || (!file.startsWith('.github/') && helper(file) === null && listed(file)), files)];
   }));
-  return { jobs: JSON.stringify(Object.keys(jobs).filter(called => !passed.has(keys[called]))), keys: JSON.stringify(keys) };
+  const run = Object.keys(jobs).filter(called => {
+    const [runs, why] = verdict('a file that starts this workflow', passed.has(keys[called]));
+    tell(called, runs, why);
+    return runs;
+  });
+  return { jobs: JSON.stringify(run), keys: JSON.stringify(keys) };
 }
 
 /**
@@ -202,21 +225,23 @@ export function appJobs(graph, uses = jobUses()) {
   const paths = pattern => file => pattern.test(file) && !file.endsWith('.md');
   const node = crates('legion-cli');
   const app = any(crates('legion-link', 'legion-content', 'legion-update', 'legion-os'),
-    paths(/^apps\/legion-app\/src-tauri\/(?!gen\/|linux\/|Info\.ios|tauri\.(android|linux)|deny\.toml)/));
+    paths(/^apps\/legion-app\/src-tauri\/(?!gen\/|linux\/|Info\.ios|tauri\.(android|ios|linux|macos|windows)\.|deny\.toml)/));
   const own = file => file.startsWith('apps/legion-app/') && !/\.md$|\/deny\.toml$/.test(file);
   // The app carries neither the tests nor the design notes, see its build.rs.
   const ui = paths(/^apps\/ui\/(?!test\/|design\/)/);
   const linux = paths(/^apps\/legion-app\/src-tauri\/(linux\/|tauri\.linux)/);
-  const apple = paths(/^apps\/legion-app\/src-tauri\/(gen\/apple\/|Info\.ios)/);
+  const apple = paths(/^apps\/legion-app\/src-tauri\/(gen\/apple\/|Info\.ios|tauri\.ios)/);
   const android = paths(/^apps\/legion-app\/(src-tauri\/(gen\/android\/|tauri\.android)|[^/]+$)/);
+  const mac = paths(/^apps\/legion-app\/src-tauri\/tauri\.macos/);
+  const windows = paths(/^apps\/legion-app\/src-tauri\/tauri\.windows/);
   // What the bundler reads, and with the updater, how an installed app replaces itself.
   const bundler = paths(/^apps\/legion-app\/src-tauri\/(build\.rs|tauri\.conf|icons\/|capabilities\/)/);
   const updater = any(crates('legion-update'), paths(/^apps\/legion-app\/src-tauri\/(src\/updater\/|build\.rs|tauri\.conf)/));
   // A node hands the app its updates.
   const publisher = paths(/^crates\/legion-net\/src\/updates\b/);
   const lock = paths(/^apps\/legion-app\/src-tauri\/Cargo\./);
-  // The app has a lock file of its own, so the root manifests hardly change it. Linux tries them.
-  const settings = file => shared(file) && !/^Cargo\./.test(file);
+  // The app has a lock file of its own. The other one is that of the node Linux tries it with.
+  const settings = file => shared(file) && file !== 'Cargo.lock';
   const job = (name, from, when) => {
     const used = uses(APP, name);
     return { from: any(shared, used, ui, node, from), when: any(settings, used, when) };
@@ -240,12 +265,12 @@ export function appJobs(graph, uses = jobUses()) {
     ipa: job('ios-ipa', any(app, apple), any(apple, bundler, lock)),
     // The tests and the app itself. What only a release build does is alike on every system, and
     // Linux makes one for each change to the app.
-    'macos-app': job('macos-desktop', app, app),
-    'macos-bundle': job('macos-desktop', app, bundler),
-    'macos-update': job('macos-desktop', app, updater),
-    'windows-app': job('windows-desktop', app, app),
-    'windows-bundle': job('windows-desktop', app, bundler),
-    'windows-update': job('windows-desktop', app, updater),
+    'macos-app': job('macos-desktop', any(app, mac), any(app, mac)),
+    'macos-bundle': job('macos-desktop', any(app, mac), any(bundler, mac)),
+    'macos-update': job('macos-desktop', any(app, mac), any(updater, mac)),
+    'windows-app': job('windows-desktop', any(app, windows), any(app, windows)),
+    'windows-bundle': job('windows-desktop', any(app, windows), any(bundler, windows)),
+    'windows-update': job('windows-desktop', any(app, windows), any(updater, windows)),
   };
 }
 
@@ -254,9 +279,10 @@ export function appJobs(graph, uses = jobUses()) {
  * preview is packed only by a job that has seen both the bundle and the update work. A pull request
  * asks for one macOS runner rather than two, since it often waits longer for those than they work.
  */
-export function appPlan(changed, graph, { main = false, preview = false, files, passed, uses } = {}) {
+export function appPlan(changed, graph, { main = false, preview = false, files, passed, uses, tell = () => {} } = {}) {
   const all = appJobs(graph, uses);
-  const jobs = Object.keys(all).filter(job => !changed || changed.some(all[job][main ? 'from' : 'when']));
+  const causes = Object.fromEntries(Object.entries(all).map(([job, { from, when }]) => [job, changed ? changed.find(main ? from : when) : true]));
+  const jobs = Object.keys(all).filter(job => causes[job]);
   const parts = group => jobs.filter(job => job.startsWith(`${group}-`)).map(job => job.slice(group.length + 1));
   // The job that makes the release bundle also does what the one for the app alone does.
   const phases = group => {
@@ -265,15 +291,17 @@ export function appPlan(changed, graph, { main = false, preview = false, files, 
     return together && own.length ? [own.join('+')] : own;
   };
   // Whether a job has not passed yet with what concerns any part of it.
-  const keys = {};
+  const keys = {}, before = new Set();
   const again = (name, ...parts) => {
     keys[name] = keyOf(`app-${name}`, any(...parts.map(part => all[part].when)), files);
-    return !passed?.has(keys[name]);
+    if (!passed?.has(keys[name])) return true;
+    parts.forEach(part => before.add(part));
+    return false;
   };
   const phasesAgain = group => JSON.stringify(phases(group).filter(phase => again(`${group}-${phase}`,
     ...phase.split('+').map(part => `${group}-${part}`),
     ...phase.includes('bundle') ? [{ linux: 'distros' }[group] ?? `${group}-app`] : [])));
-  return {
+  const outputs = {
     rust: jobs.includes('rust') && again('rust', 'rust'),
     android: jobs.includes('android') && again('android', 'android', 'phone'), phone: jobs.includes('phone'),
     ipa: jobs.includes('ipa') && again('ipa', 'ipa'),
@@ -281,6 +309,11 @@ export function appPlan(changed, graph, { main = false, preview = false, files, 
     distros: ['ubuntu:22.04', 'ubuntu:26.04', ...jobs.includes('distros') ? ['debian:12', 'debian:13', 'ubuntu:24.04'] : []].join(' '),
     keys: JSON.stringify(keys),
   };
+  for (const [job, { from }] of Object.entries(all)) {
+    const otherwise = changed && !main && changed.some(from) ? 'main runs it after the merge, or start this workflow by hand' : undefined;
+    tell(job, ...verdict(causes[job], before.has(job), otherwise));
+  }
+  return outputs;
 }
 
 const isWorkflow = file => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file);
@@ -324,8 +357,13 @@ export function passedBefore(root = '.', env = process.env, run = execFileSync) 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [changed, graph, before] = [changedFiles(), crateGraph(), passedBefore()];
   const [workflow, ...jobs] = process.argv.slice(2);
-  const outputs = !workflow ? plan(changed, graph, before)
-    : workflow === 'app' ? appPlan(changed, graph, { main: process.env.GITHUB_EVENT_NAME === 'push', preview: process.env.PREVIEW === 'true', ...before })
-      : listedPlan(workflow, fs.readFileSync(`.github/workflows/${workflow}.yml`, 'utf8'), Object.fromEntries(jobs.map(job => job.split('='))), before);
+  const reasons = [];
+  const tell = (job, runs, why) => reasons.push(`- ${job} ${runs ? 'runs' : 'is left out'}: ${why.replaceAll(/[\r\n`<]/g, ' ')}`);
+  const outputs = !workflow ? plan(changed, graph, before, { tell })
+    : workflow === 'app' ? appPlan(changed, graph, { main: process.env.GITHUB_EVENT_NAME === 'push', preview: process.env.PREVIEW === 'true', ...before, tell })
+      : listedPlan(workflow, fs.readFileSync(`.github/workflows/${workflow}.yml`, 'utf8'), Object.fromEntries(jobs.map(job => job.split('='))), before, { tell });
   for (const [name, value] of Object.entries(outputs)) console.log(`${name}=${value}`);
+  console.error(reasons.join('\n'));
+  // The Rust job asks on every system, for what differs between them.
+  if (process.env.GITHUB_STEP_SUMMARY && process.env.GITHUB_JOB !== 'rust') fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${reasons.join('\n')}\n`);
 }
