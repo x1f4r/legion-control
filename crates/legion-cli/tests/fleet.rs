@@ -1622,7 +1622,7 @@ fn idle_session_death_reopens_transparently_when_unwritten() {
         let second = call();
         let lost = second["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("ended while the call was running"));
+            .is_some_and(|message| message.contains("the outcome of the call is unknown"));
         if !lost || idle > Duration::from_secs(5) {
             break second;
         }
