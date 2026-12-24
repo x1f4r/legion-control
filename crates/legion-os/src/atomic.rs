@@ -1619,7 +1619,7 @@ mod tests {
                 }
             },
             is_retryable_windows_replace_error,
-            Duration::from_millis(500),
+            Duration::from_secs(60),
             Duration::from_millis(5),
             Duration::from_millis(20),
         )

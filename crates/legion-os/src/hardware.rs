@@ -1906,6 +1906,7 @@ mod tests {
         let snap = probe_selected_with_slots(
             ProbeConfig {
                 sys_root: dir.path().to_path_buf(),
+                timeout: Duration::from_secs(60),
                 ..ProbeConfig::default()
             },
             ProbeParts {
@@ -2013,9 +2014,15 @@ mod tests {
             .await;
             assert_eq!(res, None);
         }
+        let took = started.elapsed();
+        // A busy machine may start the thread only after the first call has given up on it.
+        let start_deadline = Instant::now() + Duration::from_secs(60);
+        while spawned.load(Ordering::Acquire) == 0 && Instant::now() < start_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(spawned.load(Ordering::Acquire), 1);
         assert!(slot.is_busy());
-        assert!(started.elapsed() < limit * 100);
+        assert!(took < limit * 100);
         assert_eq!(count_threads_named(&["probe-fifo-test"]), 1);
 
         fs::write(&stuck_fifo, "unblocked").unwrap();

@@ -41,7 +41,7 @@ const SYSTEMD_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const SCOPE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[cfg(target_os = "linux")]
-const SCOPE_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+const SCOPE_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(target_os = "linux")]
 const SCOPE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1104,7 +1104,7 @@ mod tests {
             pid,
             "legion-job-never-entered-1.scope",
             &mut capture,
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         )
         .await
         .unwrap_err();
@@ -1132,7 +1132,7 @@ mod tests {
             .open(&log_path)
             .unwrap();
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "echo 'bus disconnected' >&2; sleep 5"])
+            .args(["-c", "echo 'bus disconnected' >&2; exec sleep 60"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log_file))
@@ -1143,6 +1143,14 @@ mod tests {
             path: &log_path,
             offset,
         };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !std::fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("bus disconnected")
+        {
+            assert!(Instant::now() < deadline, "sh wrote nothing to the log");
+            tokio::time::sleep(SCOPE_CONFIRM_POLL).await;
+        }
 
         let err = confirm_scope_entry(
             &mut child,

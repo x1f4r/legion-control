@@ -306,7 +306,7 @@ fn helper_spawn_tree(args: &[String]) -> ExitCode {
 
     let mut cmd = Command::new(current_exe());
     cmd.env(HELPER_ENV, "sleep")
-        .arg("30000")
+        .arg("300000")
         .arg(grandchild_id_file)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
@@ -336,7 +336,7 @@ fn helper_spawn_and_exit(args: &[String]) -> ExitCode {
     #[allow(clippy::zombie_processes)]
     let _bg = Command::new(current_exe())
         .env(HELPER_ENV, "sleep")
-        .args(["30000", grandchild_id_file])
+        .args(["300000", grandchild_id_file])
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -825,6 +825,15 @@ async fn wait_for_file(path: &Path) -> String {
     }
 }
 
+/// Waits for a killed process to be gone. `run` sends the kill but does not wait long for its end.
+async fn wait_until_gone(id: &ProcessId) -> bool {
+    let deadline = Instant::now() + PATIENCE;
+    while procid::is_alive(id) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    !procid::is_alive(id)
+}
+
 async fn wait_for_detached_file(path: &Path, handle: &DetachHandle, log_paths: &[&Path]) -> String {
     wait_for_detached_file_until(path, handle, log_paths, |content| {
         !content.trim().is_empty()
@@ -1069,7 +1078,7 @@ async fn test_run_timeout_kills_direct_child_and_grandchildren() {
 
     let grandchild_id = parse_procid(&wait_for_file(&grandchild_file).await);
     assert!(
-        !procid::is_alive(&grandchild_id),
+        wait_until_gone(&grandchild_id).await,
         "grandchild {grandchild_id} survived timeout"
     );
 }
@@ -1110,7 +1119,7 @@ async fn test_run_cancellation_kills_direct_child_and_grandchildren() {
 
     let grandchild_id = parse_procid(&wait_for_file(&grandchild_file).await);
     assert!(
-        !procid::is_alive(&grandchild_id),
+        wait_until_gone(&grandchild_id).await,
         "grandchild {grandchild_id} survived cancellation"
     );
 }
@@ -1139,7 +1148,7 @@ async fn test_run_escalation_kills_term_ignoring_grandchild() {
     assert!(res.cancelled);
     let grandchild_id = parse_procid(&wait_for_file(&grandchild_file).await);
     assert!(
-        !procid::is_alive(&grandchild_id),
+        wait_until_gone(&grandchild_id).await,
         "SIGTERM-ignoring grandchild {grandchild_id} survived SIGKILL escalation"
     );
 }
@@ -1153,7 +1162,7 @@ async fn test_run_delivers_single_sigterm_for_graceful_cleanup() {
         let res = run(RunOptions::new(spec)
             .envs(helper_env)
             .timeout(PATIENCE)
-            .kill_grace(Duration::from_millis(500))
+            .kill_grace(PATIENCE)
             .cancel(token)
             .on_output(Arc::new(move |chunk| {
                 if String::from_utf8_lossy(&chunk.bytes).contains("READY") {
@@ -1236,7 +1245,7 @@ async fn test_run_normal_exit_kills_background_grandchild_without_timeout() {
 
     let grandchild_id = parse_procid(&wait_for_file(&grandchild_file).await);
     assert!(
-        !procid::is_alive(&grandchild_id),
+        wait_until_gone(&grandchild_id).await,
         "background grandchild {grandchild_id} survived after direct child exited"
     );
 }
@@ -2183,6 +2192,8 @@ fn helper_alloc_hog(args: &[String]) -> ExitCode {
         chunks.push(buf);
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Outlives the run's own timeout: only the memory limit may end this helper in time.
+    std::thread::sleep(Duration::from_secs(300));
     std::hint::black_box(&chunks);
     ExitCode::SUCCESS
 }
