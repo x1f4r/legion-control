@@ -172,7 +172,7 @@ jobs:
       contents: read
       actions: read
     env:
-      LEGION_TEST_RECORD: ${{ github.event_name == 'pull_request' && 'pull' || github.event_name == 'push' && 'main' || '' }}
+      LEGION_TEST_RECORD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'pull' || github.event_name == 'push' && 'main' || '' }}
       LEGION_REQUIRE_REAL_BINARY: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
       LEGION_REQUIRE_FFMPEG: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
       # The sealed-session interop test runs this build against a legion from before sealed
@@ -374,7 +374,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      LEGION_TEST_RECORD: ${{ github.event_name == 'pull_request' && 'pull' || github.event_name == 'push' && 'main' || '' }}
+      LEGION_TEST_RECORD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'pull' || github.event_name == 'push' && 'main' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

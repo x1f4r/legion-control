@@ -108,11 +108,13 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
 });
 
 test('main builds from nothing and tests everything, and pull requests start from what it left', () => {
-  const event = "${{ github.event_name == 'pull_request' && 'pull' || github.event_name == 'push' && 'main' || '' }}";
+  // Not for a fork, whose earlier push could have left behind anything.
+  const own = "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository";
+  const event = `\${{ ${own} && 'pull' || github.event_name == 'push' && 'main' || '' }}`;
   const steps = (text, indent) => text.split(new RegExp(`^ {${indent}}- `, 'm'));
   const step = (text) => steps(rustAction, 4).find(each => each.includes(text)) ?? '';
   // Main must never start from an earlier run: it is what vouches for all that pull requests leave out.
-  assert.match(step('path: target/debug/build/legion-*/'), /if: github\.event_name == 'pull_request'\n/);
+  assert.ok(step('path: target/debug/build/legion-*/').includes(`if: ${own}\n`));
   assert.match(step('ci-snapshot.mjs restore'), /^id: snapshot\n +if: github\.event_name == 'pull_request'\n/);
   assert.match(step('id: deps'), /restore-keys: \$\{\{ github\.event_name == 'pull_request' && format\(/);
   const rust = job('rust');

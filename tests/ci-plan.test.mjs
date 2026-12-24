@@ -273,9 +273,16 @@ test('a workflow with a list of paths goes by that list', () => {
   assert.deepEqual(listedPlan('two', workflow, { cmd: 'windows' }, undefined, { uses }), { jobs: '["cmd"]', keys: '{}' }, 'outside a pull request');
 });
 
-test('only a pull request asks what passed before, and only for itself', () => {
+test('only a pull request asks what passed before, and only for itself', (t) => {
   assert.deepEqual(passedBefore('.', { GITHUB_EVENT_NAME: 'push' }, () => assert.fail('asked')), { files: null, passed: new Set() });
-  const env = { GITHUB_EVENT_NAME: 'pull_request', GITHUB_REPOSITORY: 'owner/name', GITHUB_REF: 'refs/pull/7/merge' };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-ci-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const from = (repo) => {
+    const file = path.join(dir, 'event.json');
+    fs.writeFileSync(file, JSON.stringify({ pull_request: { head: { repo } } }));
+    return { GITHUB_EVENT_NAME: 'pull_request', GITHUB_REPOSITORY: 'owner/name', GITHUB_REF: 'refs/pull/7/merge', GITHUB_EVENT_PATH: file };
+  };
+  const env = from({ full_name: 'owner/name' });
   const tree = ['100644 blob abc\tCargo.lock', '100755 blob def\ta file', ''].join('\0');
   const answer = ask => (command, args) => command === 'git' ? tree : ask(args[1]);
   const before = passedBefore('.', env, answer(query => {
@@ -286,6 +293,10 @@ test('only a pull request asks what passed before, and only for itself', () => {
   const refused = passedBefore('.', env, answer(() => { throw new Error('HTTP 403'); }));
   assert.equal(refused.passed.size, 0, 'without an answer everything runs');
   assert.equal(refused.files.length, 2);
+  for (const repo of [{ full_name: 'fork/name' }, null]) {
+    const fork = passedBefore('.', from(repo), answer(() => assert.fail('a fork could have written the answer itself')));
+    assert.deepEqual([fork.passed.size, fork.files.length], [0, 2]);
+  }
 });
 
 test('of every job it says why it runs or not', () => {

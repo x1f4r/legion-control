@@ -348,13 +348,16 @@ export function changedFiles(root = '.', env = process.env) {
 
 /**
  * Which jobs passed on earlier pushes of this pull request, and the files to know them by. GitHub
- * keeps the caches of one pull request from any other. Without an answer every job runs.
+ * keeps the caches of one pull request from any other. Without an answer every job runs, and so it
+ * does for a fork, whose earlier push could have changed the workflow to say of any job that it passed.
  */
 export function passedBefore(root = '.', env = process.env, run = execFileSync) {
   if (env.GITHUB_EVENT_NAME !== 'pull_request') return NOTHING;
   const files = run('git', ['ls-tree', '-r', '-z', 'HEAD'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 26 })
     .split('\0').filter(Boolean).map(line => line.split('\t')).flatMap(([blob, file]) => !isWorkflow(file) ? [[file, blob]]
       : [...workflowJobs(fs.readFileSync(path.join(root, file), 'utf8'))].map(([job, text]) => [`${file}#${job}`, createHash('sha256').update(text).digest('hex')]));
+  const { pull_request: { head } } = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+  if (head.repo?.full_name !== env.GITHUB_REPOSITORY) return { files, passed: new Set() };
   let passed = [];
   try {
     const query = `repos/${env.GITHUB_REPOSITORY}/actions/caches?key=passed-&ref=${env.GITHUB_REF}&sort=created_at&direction=desc&per_page=100`;

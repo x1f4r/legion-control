@@ -56,8 +56,9 @@ runs:
           !target/debug/build/legion-*
         key: rust-crates-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.github/actions/rust/*') }}
         restore-keys: ${{ github.event_name == 'pull_request' && format('rust-crates-{0}-{1}-', runner.os, runner.arch) || '' }}
+    # An earlier push from a fork could have left anything there, so a fork builds from nothing.
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: github.event_name == 'pull_request'
+      if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
       with:
         path: target/debug/build/legion-*/
         key: rust-snapshot-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
