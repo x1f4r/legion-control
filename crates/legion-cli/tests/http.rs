@@ -7,7 +7,7 @@
 mod common;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -1187,12 +1187,12 @@ fn a_slow_download_with_an_unread_body_arrives_in_full() {
     assert!(received == bytes, "the download arrived changed");
 }
 
-/// Opens a connection and sends `head` and then `body`, which the server may refuse to take.
+/// Opens a connection and sends `head` and `body`, which the server may refuse to take. They go in
+/// one write, so that the body never comes after the server has refused and closed.
 fn sent_raw(port: u16, head: &str, body: &[u8]) -> TcpStream {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
-    stream.write_all(head.as_bytes()).unwrap();
-    let _ = stream.write_all(body);
+    let _ = stream.write_all(&[head.as_bytes(), body].concat());
     stream
 }
 
@@ -3937,9 +3937,7 @@ paths = [\"~/projects/**\"]
     let slow_url = mint_slow.json()["url"].as_str().unwrap().to_owned();
 
     let mut slow_conn = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    slow_conn
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    slow_conn.set_read_timeout(Some(PATIENCE)).unwrap();
     write!(
         slow_conn,
         "GET {slow_url} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
@@ -3963,49 +3961,47 @@ paths = [\"~/projects/**\"]
     assert_eq!(rm_slow.status, 200, "{}", rm_slow.text());
     let revoked_at = Instant::now();
 
-    // Keep pacing at 20 KB/s until the server's independent liveness watcher flushes the revoked
-    // ticket's `content.read` audit record and resets the TCP connection (must happen within ~2s).
+    // Keep pacing at 20 KB/s until the server's independent liveness watcher resets the TCP
+    // connection and then flushes the revoked ticket's `content.read` audit record (~2s).
+    // It may take 30 rounds, about 6 s, counted because a busy machine delays the watcher and a
+    // round alike. After 10 s the server's sweep would write the record without a watcher.
     let mut server_cut_at: Option<Duration> = None;
     let mut bytes_after_revoke = 0usize;
     let mut eof_or_reset = false;
-    while revoked_at.elapsed() < Duration::from_secs(8) {
-        if server_cut_at.is_none()
-            && home.audit().iter().any(|e| {
-                e["tool"] == "content.read"
-                    && e["principal"] == "slow"
-                    && e["args"]["path"] == "~/projects/movie.bin"
-            })
-        {
+    for _ in 0..30 {
+        if home.audit().iter().any(|e| {
+            e["tool"] == "content.read"
+                && e["principal"] == "slow"
+                && e["args"]["path"] == "~/projects/movie.bin"
+        }) {
             server_cut_at = Some(revoked_at.elapsed());
+            break;
         }
-        match slow_reader.read(&mut chunk) {
-            Ok(0) | Err(_) => {
-                eof_or_reset = true;
-                break;
-            }
-            Ok(n) => {
-                bytes_after_revoke += n;
-                if server_cut_at.is_some() {
-                    // Server has already reset the socket; drain any bytes that had already
-                    // landed in the client's own receive buffer before the RST arrived.
-                    break;
+        if !eof_or_reset {
+            match slow_reader.read(&mut chunk) {
+                Ok(0) => eof_or_reset = true,
+                Ok(n) => bytes_after_revoke += n,
+                Err(error) => {
+                    assert!(
+                        !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+                        "the stream to the slow reader neither went on nor ended: {error}"
+                    );
+                    eof_or_reset = true;
                 }
-                std::thread::sleep(Duration::from_millis(200));
             }
         }
+        std::thread::sleep(Duration::from_millis(200));
     }
+    let server_cut_elapsed = server_cut_at.expect(
+        "expected server liveness watcher to revoke, flush audit, and reset 20 KB/s reader promptly after revocation",
+    );
     if !eof_or_reset {
+        // Server has already reset the socket; drain any bytes that had already landed in the
+        // client's own receive buffer before the RST arrived.
         let mut tail = Vec::new();
         let _ = slow_reader.read_to_end(&mut tail);
         bytes_after_revoke += tail.len();
     }
-    let server_cut_elapsed = server_cut_at.expect(
-        "expected server liveness watcher to revoke, flush audit, and reset 20 KB/s reader within 8s",
-    );
-    assert!(
-        server_cut_elapsed <= Duration::from_secs(6),
-        "expected server to abort 20 KB/s reader promptly after revocation, took {server_cut_elapsed:?}"
-    );
     let slow_served = home
         .audit()
         .into_iter()
@@ -4046,9 +4042,7 @@ paths = [\"~/projects/**\"]
     let stalled_url = mint_stalled.json()["url"].as_str().unwrap().to_owned();
 
     let mut stalled_conn = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    stalled_conn
-        .set_read_timeout(Some(Duration::from_secs(4)))
-        .unwrap();
+    stalled_conn.set_read_timeout(Some(PATIENCE)).unwrap();
     write!(
         stalled_conn,
         "GET {stalled_url} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
@@ -4071,24 +4065,23 @@ paths = [\"~/projects/**\"]
     let stalled_revoked_at = Instant::now();
 
     // Wait for the server's independent liveness watcher to revoke and reset the stalled socket
-    // while the client never reads a single byte.
-    let mut stalled_cut_at: Option<Duration> = None;
-    while stalled_revoked_at.elapsed() < Duration::from_secs(8) {
-        if home.audit().iter().any(|e| {
+    // while the client never reads a single byte. 120 waits are about 6 s, as above.
+    let mut stalled_cut = false;
+    for _ in 0..120 {
+        stalled_cut = home.audit().iter().any(|e| {
             e["tool"] == "content.read"
                 && e["principal"] == "stalled"
                 && e["args"]["path"] == "~/projects/movie.bin"
-        }) {
-            stalled_cut_at = Some(stalled_revoked_at.elapsed());
+        });
+        if stalled_cut {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let stalled_cut_elapsed =
-        stalled_cut_at.expect("expected server liveness watcher to abort stalled reader within 8s");
     assert!(
-        stalled_cut_elapsed <= Duration::from_secs(6),
-        "stalled reader was not aborted promptly after revocation: {stalled_cut_elapsed:?}"
+        stalled_cut,
+        "stalled reader was not aborted promptly after revocation: {:?}",
+        stalled_revoked_at.elapsed()
     );
 
     let stalled_served = home

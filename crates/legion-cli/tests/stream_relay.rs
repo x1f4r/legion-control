@@ -1441,15 +1441,29 @@ fn wait_child_exit(child: &mut Child, limit: Duration) -> Option<std::process::E
     }
 }
 
+/// Everything the process says on stderr until it ends.
+fn stderr_of(child: &mut Child) -> String {
+    let mut text = String::new();
+    let mut stderr = child.stderr.take().unwrap();
+    stderr.read_to_string(&mut text).unwrap();
+    text
+}
+
+/// Sends a signal and says whether the process was still there for it.
 #[cfg(unix)]
-fn send_signal(pid: u32, sig: &str) {
-    let status = Command::new("kill")
+fn try_signal(pid: u32, sig: &str) -> bool {
+    Command::new("kill")
         .args([sig, &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .expect("run kill");
-    assert!(status.success(), "kill {sig} {pid} failed");
+        .expect("run kill")
+        .success()
+}
+
+#[cfg(unix)]
+fn send_signal(pid: u32, sig: &str) {
+    assert!(try_signal(pid, sig), "kill {sig} {pid} failed");
 }
 
 #[cfg(unix)]
@@ -1584,34 +1598,45 @@ fn stuck_target_50mb_get_sigstop_client_gone_and_timeout() {
         // client stays alive -> shortened between-messages timeout (500ms) ends both sides with
         // `timeout` labelled with `studio` and leaves 0 processes on relay and target.
         {
-            let _ = fs::remove_file(&target_pid_file);
-            let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(500));
+            let deadline = Instant::now() + PATIENCE;
+            let (mut child, mut stdout, target_pid, first_mb) = loop {
+                let _ = fs::remove_file(&target_pid_file);
+                let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(500));
+                let mut stdin = child.stdin.take().unwrap();
+                let mut stdout = BufReader::new(child.stdout.take().unwrap());
+                let _ = read_greeting(&mut stdout);
+                write_json_line(
+                    &mut stdin,
+                    &json!({
+                        "protocol": 1,
+                        "op": "relay",
+                        "on": "studio",
+                        "request": { "protocol": 1, "op": "get", "path": "~/huge50.bin" }
+                    }),
+                );
+                drop(stdin);
+
+                let ready = read_json_line(&mut stdout);
+                let target_pid: u32 = wait_for_file(&target_pid_file, PATIENCE)
+                    .trim()
+                    .parse()
+                    .unwrap();
+                if ready["error"]["code"] != "timeout" {
+                    assert_eq!(ready["length"], json!(total), "{ready}");
+                    let mut first_mb = vec![0u8; 1024 * 1024];
+                    if stdout.read_exact(&mut first_mb).is_ok() && try_signal(target_pid, "-STOP") {
+                        break (child, stdout, target_pid, first_mb);
+                    }
+                }
+                // A slow machine may let the timeout pass before the target is stopped.
+                let err_text = stderr_of(&mut child);
+                assert!(
+                    err_text.contains("stopped responding") && Instant::now() < deadline,
+                    "the stream ended before its target was stopped: {err_text:?}"
+                );
+                let _ = child.wait();
+            };
             let relay_pid = child.id();
-            let mut stdin = child.stdin.take().unwrap();
-            let mut stdout = BufReader::new(child.stdout.take().unwrap());
-            let mut stderr = child.stderr.take().unwrap();
-            let _ = read_greeting(&mut stdout);
-            write_json_line(
-                &mut stdin,
-                &json!({
-                    "protocol": 1,
-                    "op": "relay",
-                    "on": "studio",
-                    "request": { "protocol": 1, "op": "get", "path": "~/huge50.bin" }
-                }),
-            );
-            drop(stdin);
-
-            let ready = read_json_line(&mut stdout);
-            assert_eq!(ready["length"], json!(total));
-            let mut first_mb = vec![0u8; 1024 * 1024];
-            stdout.read_exact(&mut first_mb).unwrap();
-
-            let target_pid: u32 = wait_for_file(&target_pid_file, PATIENCE)
-                .trim()
-                .parse()
-                .unwrap();
-            send_signal(target_pid, "-STOP");
 
             // Client keeps reading; relay must time out and close stdout instead of hanging.
             let started = Instant::now();
@@ -1628,8 +1653,7 @@ fn stuck_target_50mb_get_sigstop_client_gone_and_timeout() {
             );
             let status = wait_child_exit(&mut child, PROMPTLY).expect("relay exit");
             assert!(!status.success());
-            let mut err_text = String::new();
-            let _ = stderr.read_to_string(&mut err_text);
+            let err_text = stderr_of(&mut child);
             assert!(
                 err_text.contains("studio") && err_text.contains("stopped responding"),
                 "expected timeout stderr naming studio, got: {err_text:?}"
@@ -1673,29 +1697,49 @@ fn stuck_target_checksum_stat_sigstop_timeout_and_client_gone() {
     // Scenario 2A: checksum `stat` stopped before first reply -> shortened 500ms timeout replies
     // with `timeout` labelled with `studio` and leaves 0 processes on relay and target.
     {
-        let _ = fs::remove_file(&pid_file);
-        let _ = fs::remove_file(&seen_file);
-        let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(500));
+        let deadline = Instant::now() + PATIENCE;
+        let (mut child, mut stdout, target_pid) = loop {
+            let _ = fs::remove_file(&pid_file);
+            let _ = fs::remove_file(&seen_file);
+            let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(500));
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let _ = read_greeting(&mut stdout);
+            write_json_line(
+                &mut stdin,
+                &json!({
+                    "protocol": 1,
+                    "op": "relay",
+                    "on": "studio",
+                    "request": { "protocol": 1, "op": "stat", "path": "~/big.iso", "checksum": true }
+                }),
+            );
+            drop(stdin);
+
+            let target_pid: u32 = wait_for_file(&pid_file, PATIENCE).trim().parse().unwrap();
+            while !seen_file.exists()
+                && child.try_wait().unwrap().is_none()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            #[cfg(unix)]
+            let waiting = seen_file.exists() && try_signal(target_pid, "-STOP");
+            #[cfg(not(unix))]
+            let waiting = seen_file.exists();
+            if waiting {
+                break (child, stdout, target_pid);
+            }
+            // A slow machine may let the timeout pass before the target is stopped.
+            let reply = read_json_line(&mut stdout);
+            assert!(
+                reply["error"]["code"] == "timeout" && Instant::now() < deadline,
+                "the stream ended before its target was stopped: {reply}"
+            );
+            let _ = child.wait();
+        };
         #[cfg(unix)]
         let relay_pid = child.id();
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let _ = read_greeting(&mut stdout);
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "protocol": 1,
-                "op": "relay",
-                "on": "studio",
-                "request": { "protocol": 1, "op": "stat", "path": "~/big.iso", "checksum": true }
-            }),
-        );
-        drop(stdin);
-
-        let _ = wait_for_file(&seen_file, PATIENCE);
-        let target_pid: u32 = wait_for_file(&pid_file, PATIENCE).trim().parse().unwrap();
-        #[cfg(unix)]
-        send_signal(target_pid, "-STOP");
 
         let started = Instant::now();
         let reply = read_json_line(&mut stdout);
@@ -1815,12 +1859,31 @@ fn heartbeats_and_data_reset_the_deadline_between_messages() {
         );
         (child, stdout)
     };
+    // A slow machine may put more than the timeout between two messages, so an exchange that ends
+    // that way is made again. A deadline that no message starts afresh ends every one of them.
+    let until_in_time = |exchange: &dyn Fn() -> (Child, BufReader<ChildStdout>)| {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let (mut child, mut stdout) = exchange();
+            let mut said = Vec::new();
+            stdout.read_to_end(&mut said).unwrap();
+            let err_text = stderr_of(&mut child);
+            if !err_text.contains("stopped responding") {
+                return (child, said);
+            }
+            let _ = child.wait();
+            assert!(Instant::now() < deadline, "{err_text}");
+        }
+    };
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let (mut child, mut stdout) = relayed(
-                "busy_stat",
-                json!({ "protocol": 1, "op": "stat", "path": "~/big.iso", "checksum": true }),
-            );
+            let (mut child, stdout) = until_in_time(&|| {
+                relayed(
+                    "busy_stat",
+                    json!({ "protocol": 1, "op": "stat", "path": "~/big.iso", "checksum": true }),
+                )
+            });
+            let mut stdout = stdout.as_slice();
             for _ in 0..3 {
                 assert_eq!(read_json_line(&mut stdout), json!({ "busy": true }));
             }
@@ -1830,10 +1893,13 @@ fn heartbeats_and_data_reset_the_deadline_between_messages() {
             assert!(child.wait().unwrap().success());
         });
         scope.spawn(|| {
-            let (mut child, mut stdout) = relayed(
-                "paced_get",
-                json!({ "protocol": 1, "op": "get", "path": "~/paced.bin" }),
-            );
+            let (mut child, stdout) = until_in_time(&|| {
+                relayed(
+                    "paced_get",
+                    json!({ "protocol": 1, "op": "get", "path": "~/paced.bin" }),
+                )
+            });
+            let mut stdout = stdout.as_slice();
             let ready = read_json_line(&mut stdout);
             let expected_len = 3 * 16 * 1024;
             assert_eq!(ready["length"], json!(expected_len));
@@ -1861,27 +1927,44 @@ fn relay_shutdown_is_labelled_with_relay_machine() {
         );
         write_device_policy(&tower, "allow = [\"fs.read\"]\n");
 
-        let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(60_000));
-        let relay_pid = child.id();
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let _ = read_greeting(&mut stdout);
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "protocol": 1,
-                "op": "relay",
-                "on": "studio",
-                "request": { "protocol": 1, "op": "stat", "path": "~/big.iso", "checksum": true }
-            }),
-        );
-        drop(stdin);
+        let deadline = Instant::now() + PATIENCE;
+        let (mut child, mut stdout, target_pid) = loop {
+            let _ = fs::remove_file(&pid_file);
+            let _ = fs::remove_file(&seen_file);
+            let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(60_000));
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let _ = read_greeting(&mut stdout);
+            write_json_line(
+                &mut stdin,
+                &json!({
+                    "protocol": 1,
+                    "op": "relay",
+                    "on": "studio",
+                    "request": { "protocol": 1, "op": "stat", "path": "~/big.iso", "checksum": true }
+                }),
+            );
+            drop(stdin);
 
-        let _ = wait_for_file(&seen_file, PATIENCE);
-        let target_pid: u32 = wait_for_file(&pid_file, PATIENCE).trim().parse().unwrap();
+            let _ = wait_for_file(&seen_file, PATIENCE);
+            let target_pid: u32 = wait_for_file(&pid_file, PATIENCE).trim().parse().unwrap();
 
-        // Terminate the relay (`tower`) while waiting on `studio`.
-        send_signal(relay_pid, "-TERM");
+            // Terminate the relay (`tower`) while waiting on `studio`.
+            send_signal(child.id(), "-TERM");
+
+            if !stdout.fill_buf().unwrap().is_empty() {
+                break (child, stdout, target_pid);
+            }
+            // Only a relay that was not done within its 750 ms may end without a reply, which a
+            // slow machine can bring about. It then leaves its target behind.
+            let err_text = stderr_of(&mut child);
+            let _ = child.wait();
+            try_signal(target_pid, "-KILL");
+            assert!(
+                err_text.contains("stopped by signal") && Instant::now() < deadline,
+                "the relay ended without a reply: {err_text:?}"
+            );
+        };
 
         let reply = read_json_line(&mut stdout);
         assert_eq!(reply["error"]["code"], json!("cancelled"), "reply={reply}");

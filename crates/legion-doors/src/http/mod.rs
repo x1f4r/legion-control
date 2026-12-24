@@ -1305,6 +1305,13 @@ mod tests {
 
     #[tokio::test]
     async fn slow_content_reader_is_dropped_by_write_idle_timeout_while_api_stays_responsive() {
+        stalled_readers_hold_their_slots(false).await;
+        stalled_readers_hold_their_slots(true).await;
+    }
+
+    /// Stalls as many readers of one ticket as there may be, on a server that drops them soon or on
+    /// one that keeps them, where one more is refused however slowly the machine gets to it.
+    async fn stalled_readers_hold_their_slots(until_dropped: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1345,7 +1352,7 @@ mod tests {
                     max_global: 8,
                     retry_after_secs: 3,
                 },
-                write_idle_timeout: Duration::from_secs(1),
+                write_idle_timeout: Duration::from_secs(if until_dropped { 1 } else { 60 }),
                 min_rate_window: Duration::from_secs(60),
                 min_rate_bytes: 40 * 1024,
                 ..ContentStreamLimits::default()
@@ -1390,7 +1397,7 @@ mod tests {
         }
 
         // 3. A 3rd concurrent request gets 429 Too Many Requests + Retry-After + Connection: close.
-        {
+        if !until_dropped {
             let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             let get = format!(
                 "GET {content_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
@@ -1426,24 +1433,26 @@ mod tests {
         // 5. After write_idle_timeout, the server drops the stalled connections and frees their
         //    permits so a fresh range read succeeds even while the stalled sockets remain open.
         //    The minimum rate alone would drop them only after min_rate_window.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let get = format!(
-                "GET {content_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-15\r\nConnection: close\r\n\r\n"
-            );
-            conn.write_all(get.as_bytes()).await.unwrap();
-            let mut reply = Vec::new();
-            conn.read_to_end(&mut reply).await.unwrap();
-            let reply = String::from_utf8_lossy(&reply);
-            if reply.starts_with("HTTP/1.1 206 ") {
-                break;
+        if until_dropped {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let get = format!(
+                    "GET {content_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-15\r\nConnection: close\r\n\r\n"
+                );
+                conn.write_all(get.as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                conn.read_to_end(&mut reply).await.unwrap();
+                let reply = String::from_utf8_lossy(&reply);
+                if reply.starts_with("HTTP/1.1 206 ") {
+                    break;
+                }
+                assert!(
+                    reply.starts_with("HTTP/1.1 429 ") && tokio::time::Instant::now() < deadline,
+                    "expected stalled streams to time out and free slots: {reply}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            assert!(
-                reply.starts_with("HTTP/1.1 429 ") && tokio::time::Instant::now() < deadline,
-                "expected stalled streams to time out and free slots: {reply}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         drop(stalled);

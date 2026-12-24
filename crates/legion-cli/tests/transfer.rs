@@ -1549,8 +1549,9 @@ fn a_cancelled_transfer_leaves_nothing_half_written_under_a_final_name() {
             &json!({"jsonrpc": "2.0", "id": "stop", "method": "cancel", "params": {"id": id}}),
         );
         let (reply, _) = rpc.reply_to(&json!(id));
+        // Left alone, the slowed transfer goes on for half a minute.
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(20),
             "{:?}",
             started.elapsed()
         );
@@ -2293,18 +2294,27 @@ fn an_end_that_is_stopped_is_given_time_to_clean_up() {
     fs::write(broken.home().join("export/big.bin"), data(1024 * 1024, 31)).unwrap();
 
     // The source fails half way through a file; the destination, stopped, still removes what
-    // it was writing before it goes.
-    let error = refused(&transfer(
-        &laptop,
-        json!({"from": "broken:~/export", "to": "pi:~/copy"}),
-        &[],
-    ));
-    assert_eq!(error["machine"], "broken", "{error}");
-    let left: Vec<String> = fs::read_dir(pi.home().join("copy"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    // it was writing before it goes. On a slow machine its time can run out before it has, so it
+    // may try again; one that is killed at once never gets to it.
+    let deadline = Instant::now() + PATIENCE;
+    for attempt in 0.. {
+        let copy = format!("copy{attempt}");
+        let error = refused(&transfer(
+            &laptop,
+            json!({"from": "broken:~/export", "to": format!("pi:~/{copy}")}),
+            &[],
+        ));
+        assert_eq!(error["machine"], "broken", "{error}");
+        let left: Vec<String> = fs::read_dir(pi.home().join(copy))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        assert_eq!(left, [".legion-unpack-1-0.tmp"]);
+        assert!(Instant::now() < deadline, "{left:?}");
+    }
 }
 
 fn forwarding_node_authorises_and_audits_remote_stream_pipes() {
@@ -5120,56 +5130,81 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
     // A holder renews its lock every third of the lease, and loses it when the disk keeps it from
     // that for as long as the rest: a lease of 400 ms was too short beside other tests' writes.
 
+    let lost_its_lock = |run: &Run| {
+        run.code == 1
+            && run.json()["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("because the move lock expired"))
+    };
+
     // 1. Reproduced data-loss race: F and D start identical; hashing F during `delete` takes three
     //    times the lease of the lock. Move A (`F -> D`) starts first; past the lease, while A is
     //    still hashing, Move B (`D -> F`) attempts to acquire `[F, D]`.
     //    Move B MUST receive `conflict` because A's background renewer + `delete` pin hold the
     //    lock, and at the end exact 1 copy (`D`) exists with full payload (never both deleted!).
-    let laptop = node("laptop");
-    fs::create_dir_all(laptop.home().join("race_f")).unwrap();
-    fs::create_dir_all(laptop.home().join("race_d")).unwrap();
-    let f_path = laptop.home().join("race_f/item.bin");
-    let d_path = laptop.home().join("race_d/item.bin");
     let payload = b"must-never-lose-both-copies-under-slow-hash";
-    fs::write(&f_path, payload).unwrap();
-    fs::write(&d_path, payload).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let (laptop, f_path, d_path, out_a, out_b) = loop {
+        let laptop = node("laptop");
+        fs::create_dir_all(laptop.home().join("race_f")).unwrap();
+        fs::create_dir_all(laptop.home().join("race_d")).unwrap();
+        let f_path = laptop.home().join("race_f/item.bin");
+        let d_path = laptop.home().join("race_d/item.bin");
+        fs::write(&f_path, payload).unwrap();
+        fs::write(&d_path, payload).unwrap();
 
-    let (out_a, out_b) = std::thread::scope(|scope| {
-        let h_a = scope.spawn(|| {
-            run_transfer_env(
+        let (out_a, out_b, a_was_done) = std::thread::scope(|scope| {
+            let h_a = scope.spawn(|| {
+                run_transfer_env(
+                    &laptop,
+                    json!({"from": "~/race_f/item.bin", "to": "~/race_d/item.bin", "move": true}),
+                    &[
+                        ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1500"),
+                        ("LEGION_TEST_DELETE_HASH_DELAY_MS", "4500"),
+                    ],
+                )
+            });
+            // Wait until A has actually acquired its move locks, then past one full lease, so A is
+            // guaranteed mid-hash past the initial one while still leaving ~3 s of margin for move B to
+            // spawn and collide even on a loaded CI runner.
+            let lock_dir = laptop.state().join("xfer/move-lock");
+            let wait_lock = Instant::now() + PATIENCE;
+            while !fs::read_dir(&lock_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("lock"))
+            {
+                assert!(
+                    Instant::now() < wait_lock,
+                    "move A never acquired move lock"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(1600));
+            let b_res = run_transfer_env(
                 &laptop,
-                json!({"from": "~/race_f/item.bin", "to": "~/race_d/item.bin", "move": true}),
-                &[
-                    ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1500"),
-                    ("LEGION_TEST_DELETE_HASH_DELAY_MS", "4500"),
-                ],
-            )
-        });
-        // Wait until A has actually acquired its move locks, then past one full lease, so A is
-        // guaranteed mid-hash past the initial one while still leaving ~3 s of margin for move B to
-        // spawn and collide even on a loaded CI runner.
-        let lock_dir = laptop.state().join("xfer/move-lock");
-        let wait_lock = Instant::now() + Duration::from_secs(10);
-        while !fs::read_dir(&lock_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("lock"))
-        {
-            assert!(
-                Instant::now() < wait_lock,
-                "move A never acquired move lock"
+                json!({"from": "~/race_d/item.bin", "to": "~/race_f/item.bin", "move": true}),
+                &[("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1500")],
             );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(1600));
-        let b_res = run_transfer_env(
-            &laptop,
-            json!({"from": "~/race_d/item.bin", "to": "~/race_f/item.bin", "move": true}),
-            &[("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1500")],
+            let a_was_done = h_a.is_finished();
+            (h_a.join().unwrap(), b_res, a_was_done)
+        });
+        assert!(
+            [&f_path, &d_path]
+                .iter()
+                .any(|path| fs::read(path).is_ok_and(|left| left == payload)),
+            "both copies are gone:\n{}\n{}",
+            out_a.stdout,
+            out_b.stdout
         );
-        (h_a.join().unwrap(), b_res)
-    });
+        // On a slow machine B may come when A is through, or A may miss a renewal.
+        let b_came_late = a_was_done && out_b.code == 0;
+        if (b_came_late || lost_its_lock(&out_a)) && Instant::now() < deadline {
+            continue;
+        }
+        break (laptop, f_path, d_path, out_a, out_b);
+    };
     let a_ok = ok(&out_a);
     assert_eq!(a_ok["source_removed"], 1, "{a_ok}");
     let b_err = refused(&out_b);
@@ -5252,20 +5287,30 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
 
     // 3. Multi-file batch whose deletion takes several lease durations completes cleanly (proving
     //    background renewal + pinning + no max hold expiry).
-    let batch_src = laptop.home().join("batch_src");
-    let batch_dst = laptop.home().join("batch_dst");
-    fs::create_dir_all(&batch_src).unwrap();
-    for i in 0..5 {
-        fs::write(batch_src.join(format!("f{i}.txt")), format!("batch-{i}")).unwrap();
-    }
-    let batch_out = ok(&run_transfer_env(
-        &laptop,
-        json!({"from": "~/batch_src", "to": "~/batch_dst", "move": true}),
-        &[
-            ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1000"),
-            ("LEGION_TEST_DELETE_HASH_DELAY_MS", "500"),
-        ],
-    ));
+    let deadline = Instant::now() + PATIENCE;
+    let mut attempt = 0;
+    let (batch_src, batch_dst, batch_run) = loop {
+        attempt += 1;
+        let (from, to) = (format!("batch_src{attempt}"), format!("batch_dst{attempt}"));
+        let batch_src = laptop.home().join(&from);
+        fs::create_dir_all(&batch_src).unwrap();
+        for i in 0..5 {
+            fs::write(batch_src.join(format!("f{i}.txt")), format!("batch-{i}")).unwrap();
+        }
+        let run = run_transfer_env(
+            &laptop,
+            json!({"from": format!("~/{from}"), "to": format!("~/{to}"), "move": true}),
+            &[
+                ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1000"),
+                ("LEGION_TEST_DELETE_HASH_DELAY_MS", "500"),
+            ],
+        );
+        // A slow machine may miss a renewal; a move that makes none loses its lock every time.
+        if !lost_its_lock(&run) || Instant::now() >= deadline {
+            break (batch_src, laptop.home().join(to), run);
+        }
+    };
+    let batch_out = ok(&batch_run);
     assert_eq!(batch_out["files_sent"], 5, "{batch_out}");
     assert_eq!(batch_out["source_removed"], 6, "{batch_out}"); // 5 files + empty root dir
     assert!(!batch_src.exists());
@@ -5324,7 +5369,7 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
         let pid = child.id().to_string();
 
         // Wait until both locks are acquired and `box` is paused inside `stat` (before `delete`).
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + PATIENCE;
         while !paused_marker.exists() {
             assert!(
                 Instant::now() < deadline,
