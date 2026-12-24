@@ -168,597 +168,581 @@ async function maybeShot(page, name) {
   await page.screenshot({ path: path.join(SHOTS_DIR, `${name}.png`) });
 }
 
-browserTest(
-  'real legion serve v2 UI end-to-end on phone (390x844) and desktop (1100x720)',
-  { timeout: 150_000 },
-  async (_t, tracker) => {
+/**
+ * One scene against its own `legion serve` with the two-node fleet. `open` makes a page whose
+ * errors fail the test at the end. The scenes share nothing, so they run side by side.
+ */
+function servedTest(name, run) {
+  browserTest(name, { timeout: 150_000 }, async (_t, tracker) => {
     assert.ok(fs.existsSync(LEGION_BIN), `Release binary not found at ${LEGION_BIN}`);
     const root = makeWorkRoot();
     const fleet = setupFleet(root);
     const server = await startServer(fleet.towerHome, fleet.towerUser);
     tracker.setServerStderr(server.getStderr);
     const browser = await launchBrowser();
-
     const consoleErrors = [];
     const pageErrors = [];
+    const open = async (label, viewport = { width: 390, height: 844 }) => {
+      const ctx = await browser.newContext({ viewport, colorScheme: 'dark' });
+      return tracker.attach(await ctx.newPage(), { label, collectConsole: consoleErrors, collectPage: pageErrors });
+    };
 
     try {
-      // ── Phone viewport (390x844) ───────────────────────────────────────────────────────────────
-      tracker.setStep('phone viewport real serve login and navigation');
-      const phoneCtx = await browser.newContext({
-        viewport: { width: 390, height: 844 },
-        colorScheme: 'dark',
-      });
-      const page = tracker.attach(await phoneCtx.newPage(), {
-        label: 'real-phone',
-        collectConsole: consoleErrors,
-        collectPage: pageErrors,
-      });
+      await run({ fleet, server, tracker, open });
+      assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('\n')}`);
+      assert.deepEqual(consoleErrors, [], `Console/CSP errors: ${consoleErrors.join('\n')}`);
+    } finally {
+      await browser.close();
+      await server.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
-    await page.goto(server.url, { waitUntil: 'domcontentloaded' });
-    await page.getByRole('heading', { name: /Connect this browser to tower/ }).waitFor();
-    assert.equal(await page.locator('.wordmark').count(), 0, 'No wordmark in header');
-    await maybeShot(page, 'real-phone-dark-start');
-    await setTheme(page, 'light');
-    await maybeShot(page, 'real-phone-light-start');
-    await setTheme(page, 'dark');
+servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1100x720)', async ({ fleet, server, tracker, open }) => {
+  // ── Phone viewport (390x844) ───────────────────────────────────────────────────────────────
+  tracker.setStep('phone viewport real serve login and navigation');
+  const page = await open('real-phone');
+  await page.goto(server.url, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('heading', { name: /Connect this browser to tower/ }).waitFor();
+  assert.equal(await page.locator('.wordmark').count(), 0, 'No wordmark in header');
+  await maybeShot(page, 'real-phone-dark-start');
+  await setTheme(page, 'light');
+  await maybeShot(page, 'real-phone-light-start');
+  await setTheme(page, 'dark');
 
-    // Enter token and connect.
-    await page.getByText('What a token allows').waitFor();
-    await page.getByLabel('Token', { exact: true }).fill(fleet.token);
-    await page.getByRole('button', { name: 'Connect' }).click();
+  // Enter token and connect.
+  await page.getByText('What a token allows').waitFor();
+  await page.getByLabel('Token', { exact: true }).fill(fleet.token);
+  await page.getByRole('button', { name: 'Connect' }).click();
 
-    // Machines appear with labelled Processor / Memory / Storage, no wordmark/role chip/refresh button.
-    await page.getByText('2 are on').waitFor({ timeout: 15_000 });
-    assert.equal(await page.locator('.wordmark').count(), 0);
-    assert.equal(await page.locator('header.top .chip').count(), 0);
-    assert.equal(await page.locator('button[aria-label="Refresh"]').count(), 0);
-    await page.locator('header.top a[aria-label="Settings"]').waitFor();
-    assert.equal(await page.locator('nav.nav a').count(), 4, 'Root bottom bar has 4 places');
+  // Machines appear with labelled Processor / Memory / Storage, no wordmark/role chip/refresh button.
+  await page.getByText('2 are on').waitFor({ timeout: 15_000 });
+  assert.equal(await page.locator('.wordmark').count(), 0);
+  assert.equal(await page.locator('header.top .chip').count(), 0);
+  assert.equal(await page.locator('button[aria-label="Refresh"]').count(), 0);
+  await page.locator('header.top a[aria-label="Settings"]').waitFor();
+  assert.equal(await page.locator('nav.nav a').count(), 4, 'Root bottom bar has 4 places');
 
-    const towerCard = page.locator('a.machine', { hasText: 'tower' });
-    await towerCard.waitFor();
-    await towerCard.getByText('Processor').waitFor();
-    await towerCard.getByText('Memory').waitFor();
-    await towerCard.getByText('Storage').waitFor();
+  const towerCard = page.locator('a.machine', { hasText: 'tower' });
+  await towerCard.waitFor();
+  await towerCard.getByText('Processor').waitFor();
+  await towerCard.getByText('Memory').waitFor();
+  await towerCard.getByText('Storage').waitFor();
 
-    const piCard = page.locator('a.machine', { hasText: 'pi' });
-    await piCard.waitFor();
-    await piCard.getByText(/Busy · agents/).waitFor({ timeout: 5_000 });
-    const piCardText = await piCard.innerText();
-    assert.ok(!piCardText.includes('[object Object]'), `raw object in pi card: ${piCardText}`);
-    assert.ok(!piCardText.includes('1239887'), `raw probe detail leaked into card: ${piCardText}`);
-    await maybeShot(page, 'real-phone-dark-machines');
-    await setTheme(page, 'light');
-    await maybeShot(page, 'real-phone-light-machines');
-    await setTheme(page, 'dark');
+  const piCard = page.locator('a.machine', { hasText: 'pi' });
+  await piCard.waitFor();
+  await piCard.getByText(/Busy · agents/).waitFor({ timeout: 5_000 });
+  const piCardText = await piCard.innerText();
+  assert.ok(!piCardText.includes('[object Object]'), `raw object in pi card: ${piCardText}`);
+  assert.ok(!piCardText.includes('1239887'), `raw probe detail leaked into card: ${piCardText}`);
+  await maybeShot(page, 'real-phone-dark-machines');
+  await setTheme(page, 'light');
+  await maybeShot(page, 'real-phone-light-machines');
+  await setTheme(page, 'dark');
 
-    // Pull-to-refresh gesture on Machines list works without error.
-    await dispatchSwipe(page, 'main.main', { startX: 195, startY: 160, endX: 195, endY: 280 });
-    await page.getByText('2 are on').waitFor({ timeout: 10_000 });
+  // Pull-to-refresh gesture on Machines list works without error.
+  await dispatchSwipe(page, 'main.main', { startX: 195, startY: 160, endX: 195, endY: 280 });
+  await page.getByText('2 are on').waitFor({ timeout: 10_000 });
 
-    // Horizontal swipe across root places: Machines -> Files -> Activity -> Actions -> Activity -> Files -> Machines.
-    await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 365 });
-    await page.locator('header.top h1', { hasText: 'Files' }).waitFor();
-    await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 365 });
-    await page.locator('header.top h1', { hasText: 'Activity' }).waitFor();
-    await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 365 });
-    await page.locator('header.top h1', { hasText: 'Actions' }).waitFor();
-    await dispatchSwipe(page, 'main.main', { startX: 100, startY: 360, endX: 300, endY: 365 });
-    await page.locator('header.top h1', { hasText: 'Activity' }).waitFor();
-    await dispatchSwipe(page, 'main.main', { startX: 100, startY: 360, endX: 300, endY: 365 });
-    await page.locator('header.top h1', { hasText: 'Files' }).waitFor();
-    await dispatchSwipe(page, 'main.main', { startX: 100, startY: 360, endX: 300, endY: 365 });
-    await page.locator('header.top h1', { hasText: 'Machines' }).waitFor();
+  // Horizontal swipe across root places: Machines -> Files -> Activity -> Actions -> Activity -> Files -> Machines.
+  await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 365 });
+  await page.locator('header.top h1', { hasText: 'Files' }).waitFor();
+  await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 365 });
+  await page.locator('header.top h1', { hasText: 'Activity' }).waitFor();
+  await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 365 });
+  await page.locator('header.top h1', { hasText: 'Actions' }).waitFor();
+  await dispatchSwipe(page, 'main.main', { startX: 100, startY: 360, endX: 300, endY: 365 });
+  await page.locator('header.top h1', { hasText: 'Activity' }).waitFor();
+  await dispatchSwipe(page, 'main.main', { startX: 100, startY: 360, endX: 300, endY: 365 });
+  await page.locator('header.top h1', { hasText: 'Files' }).waitFor();
+  await dispatchSwipe(page, 'main.main', { startX: 100, startY: 360, endX: 300, endY: 365 });
+  await page.locator('header.top h1', { hasText: 'Machines' }).waitFor();
 
-    // Open busy machine (pi) -> bottom nav becomes 4 machine parts (Overview, Files, Power, More).
-    await piCard.click();
-    assert.equal(await page.locator('nav.nav.parts a').count(), 4);
-    await page.getByText('agents: busy: 1239887 worker').waitFor({ timeout: 5_000 });
-    await assertNoToolNames(page, 'real phone pi overview');
-    await page.locator('nav.nav.parts a', { hasText: 'Power' }).click();
-    await page.getByText('Loading power state…').waitFor({ state: 'hidden' });
-    await page.getByText('agents: busy: 1239887 worker').waitFor({ timeout: 5_000 });
-    await assertNoToolNames(page, 'real phone pi power');
+  // Open busy machine (pi) -> bottom nav becomes 4 machine parts (Overview, Files, Power, More).
+  await piCard.click();
+  assert.equal(await page.locator('nav.nav.parts a').count(), 4);
+  await page.getByText('agents: busy: 1239887 worker').waitFor({ timeout: 5_000 });
+  await assertNoToolNames(page, 'real phone pi overview');
+  await page.locator('nav.nav.parts a', { hasText: 'Power' }).click();
+  await page.getByText('Loading power state…').waitFor({ state: 'hidden' });
+  await page.getByText('agents: busy: 1239887 worker').waitFor({ timeout: 5_000 });
+  await assertNoToolNames(page, 'real phone pi power');
 
-    // Dry-run refusal on busy pi in plain mode: neutral notice, plain sentence, collapsed "More", no commands.
-    await page.getByRole('button', { name: 'Sleep', exact: true }).click();
-    const piDialog = page.getByRole('dialog');
-    await piDialog.waitFor();
-    await piDialog.getByRole('button', { name: 'Try it (dry run)' }).click();
-    await piDialog.locator('.notice.neutral', { hasText: 'It would refuse right now:' }).waitFor({ timeout: 10_000 });
-    assert.equal(await piDialog.locator('.notice.bad').count(), 0, 'Dry-run refusal must use neutral notice, not red error');
-    assert.equal(await piDialog.locator('pre.out').count(), 0, 'Plain dry-run refusal must not show raw commands');
-    const moreDetails = piDialog.locator('details.more');
-    await moreDetails.waitFor();
-    assert.equal(await moreDetails.getAttribute('open'), null, 'Dry-run refusal details should start collapsed');
-    await assertNoToolNames(page, 'real phone pi dry-run refusal sheet');
-    await maybeShot(page, 'real-phone-dark-power-refusal-plain');
-    await piDialog.getByRole('button', { name: 'Cancel' }).click();
-    await piDialog.waitFor({ state: 'hidden' });
+  // Dry-run refusal on busy pi in plain mode: neutral notice, plain sentence, collapsed "More", no commands.
+  await page.getByRole('button', { name: 'Sleep', exact: true }).click();
+  const piDialog = page.getByRole('dialog');
+  await piDialog.waitFor();
+  await piDialog.getByRole('button', { name: 'Try it (dry run)' }).click();
+  await piDialog.locator('.notice.neutral', { hasText: 'It would refuse right now:' }).waitFor({ timeout: 10_000 });
+  assert.equal(await piDialog.locator('.notice.bad').count(), 0, 'Dry-run refusal must use neutral notice, not red error');
+  assert.equal(await piDialog.locator('pre.out').count(), 0, 'Plain dry-run refusal must not show raw commands');
+  const moreDetails = piDialog.locator('details.more');
+  await moreDetails.waitFor();
+  assert.equal(await moreDetails.getAttribute('open'), null, 'Dry-run refusal details should start collapsed');
+  await assertNoToolNames(page, 'real phone pi dry-run refusal sheet');
+  await maybeShot(page, 'real-phone-dark-power-refusal-plain');
+  await piDialog.getByRole('button', { name: 'Cancel' }).click();
+  await piDialog.waitFor({ state: 'hidden' });
 
-    // Back to Machines and open tower.
-    await page.locator('header.top button[aria-label="Back"]').click();
-    await page.locator('a.machine', { hasText: 'tower' }).click();
-    await page.locator('.ov-rows').waitFor();
-    assert.equal(
-      await page.locator('.older-note').count(),
-      0,
-      'Current real node must not show an older-Legion note on Machine Overview',
-    );
-    await assertNoToolNames(page, 'real phone tower overview');
-    await maybeShot(page, 'real-phone-dark-machine-overview');
-    await setTheme(page, 'light');
-    await maybeShot(page, 'real-phone-light-machine-overview');
-    await setTheme(page, 'dark');
+  // Back to Machines and open tower.
+  await page.locator('header.top button[aria-label="Back"]').click();
+  await page.locator('a.machine', { hasText: 'tower' }).click();
+  await page.locator('.ov-rows').waitFor();
+  assert.equal(
+    await page.locator('.older-note').count(),
+    0,
+    'Current real node must not show an older-Legion note on Machine Overview',
+  );
+  await assertNoToolNames(page, 'real phone tower overview');
+  await maybeShot(page, 'real-phone-dark-machine-overview');
+  await setTheme(page, 'light');
+  await maybeShot(page, 'real-phone-light-machine-overview');
+  await setTheme(page, 'dark');
 
-    // Horizontal swipe across machine parts: Overview -> Files; opens same Files browser at tower.
-    await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 362 });
-    await page.locator('nav.nav.parts a[aria-current="page"]', { hasText: 'Files' }).waitFor();
-    await page.locator('.list a.row', { hasText: 'docs' }).waitFor();
-    assert.equal(
-      await page.locator('.older-note').count(),
-      0,
-      'Current real node must not show an older-Legion note at Files root',
-    );
-    await page.locator('.list a.row', { hasText: 'docs' }).click();
-    await page.locator('.list a.row', { hasText: 'hello.txt' }).click();
-    await page.locator('.viewer pre.viewer-text').getByText('Hello from Legion real server preview.').waitFor();
-    await assertNoToolNames(page, 'real phone tower files');
-    await maybeShot(page, 'real-phone-dark-machine-files');
-    await page.locator('.viewer-top button[aria-label="Close"]').click();
-    await page.locator('.viewer').waitFor({ state: 'hidden' });
+  // Horizontal swipe across machine parts: Overview -> Files; opens same Files browser at tower.
+  await dispatchSwipe(page, 'main.main', { startX: 300, startY: 360, endX: 100, endY: 362 });
+  await page.locator('nav.nav.parts a[aria-current="page"]', { hasText: 'Files' }).waitFor();
+  await page.locator('.list a.row', { hasText: 'docs' }).waitFor();
+  assert.equal(
+    await page.locator('.older-note').count(),
+    0,
+    'Current real node must not show an older-Legion note at Files root',
+  );
+  await page.locator('.list a.row', { hasText: 'docs' }).click();
+  await page.locator('.list a.row', { hasText: 'hello.txt' }).click();
+  await page.locator('.viewer pre.viewer-text').getByText('Hello from Legion real server preview.').waitFor();
+  await assertNoToolNames(page, 'real phone tower files');
+  await maybeShot(page, 'real-phone-dark-machine-files');
+  await page.locator('.viewer-top button[aria-label="Close"]').click();
+  await page.locator('.viewer').waitFor({ state: 'hidden' });
 
-    // Real node omits move capability on fs.transfer: Send to another machine offers only Copy.
-    await page.locator('.list a.row', { hasText: 'hello.txt' }).click();
-    await page.locator('.viewer').waitFor();
-    await page.locator('.viewer-bar button', { hasText: 'Send to' }).click();
-    const realSendSheet = page.locator('.sheet');
-    await realSendSheet.waitFor();
-    await tracker.waitForFn(
-      page,
-      () => document.activeElement?.classList?.contains('sheet'),
-      null,
-      'real Send to sheet focus',
-    );
-    await realSendSheet.getByRole('button', { name: 'Copy to pi' }).waitFor();
-    assert.equal(
-      await realSendSheet.getByRole('button', { name: 'Move', exact: true }).count(),
-      0,
-      'Real node without move capability must offer only Copy when sending to another machine',
-    );
-    await page.keyboard.press('Escape');
-    await realSendSheet.waitFor({ state: 'hidden' });
-    await page.locator('.viewer-top button[aria-label="Close"]').click();
-    await page.locator('.viewer').waitFor({ state: 'hidden' });
-    await page.goto(`${server.url}/#/machines/tower/power`, { waitUntil: 'domcontentloaded' });
-    await page.getByText('Loading power state…').waitFor({ state: 'hidden' });
-    await page.getByRole('button', { name: 'Sleep', exact: true }).waitFor();
-    await page.getByRole('button', { name: 'Restart', exact: true }).waitFor();
-    await page.getByRole('button', { name: 'Shut down', exact: true }).waitFor();
-    await assertNoToolNames(page, 'real phone tower power');
-    await maybeShot(page, 'real-phone-dark-machine-power');
+  // Real node omits move capability on fs.transfer: Send to another machine offers only Copy.
+  await page.locator('.list a.row', { hasText: 'hello.txt' }).click();
+  await page.locator('.viewer').waitFor();
+  await page.locator('.viewer-bar button', { hasText: 'Send to' }).click();
+  const realSendSheet = page.locator('.sheet');
+  await realSendSheet.waitFor();
+  await tracker.waitForFn(
+    page,
+    () => document.activeElement?.classList?.contains('sheet'),
+    null,
+    'real Send to sheet focus',
+  );
+  await realSendSheet.getByRole('button', { name: 'Copy to pi' }).waitFor();
+  assert.equal(
+    await realSendSheet.getByRole('button', { name: 'Move', exact: true }).count(),
+    0,
+    'Real node without move capability must offer only Copy when sending to another machine',
+  );
+  await page.keyboard.press('Escape');
+  await realSendSheet.waitFor({ state: 'hidden' });
+  await page.locator('.viewer-top button[aria-label="Close"]').click();
+  await page.locator('.viewer').waitFor({ state: 'hidden' });
+  await page.goto(`${server.url}/#/machines/tower/power`, { waitUntil: 'domcontentloaded' });
+  await page.getByText('Loading power state…').waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: 'Sleep', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Restart', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Shut down', exact: true }).waitFor();
+  await assertNoToolNames(page, 'real phone tower power');
+  await maybeShot(page, 'real-phone-dark-machine-power');
 
-    await page.getByRole('button', { name: 'Sleep', exact: true }).click();
-    const towerPlainDialog = page.getByRole('dialog');
-    await towerPlainDialog.waitFor();
-    await towerPlainDialog.getByRole('button', { name: 'Try it (dry run)' }).click();
-    await towerPlainDialog
-      .locator('.notice.neutral', { hasText: /tower would go to sleep\.|It would refuse right now:/ })
-      .waitFor({ timeout: 10_000 });
-    assert.equal(await towerPlainDialog.locator('.notice.bad').count(), 0, 'Plain dry run must not use red error style');
-    assert.equal(await towerPlainDialog.locator('pre.out').count(), 0, 'Plain dry run must not show raw commands');
-    assert.ok(!(await towerPlainDialog.innerText()).includes('Dry run commands'));
-    await assertNoToolNames(page, 'real phone tower plain dry-run sheet');
-    await maybeShot(page, 'real-phone-dark-power-sheet-plain');
-    await towerPlainDialog.getByRole('button', { name: 'Cancel' }).click();
-    await towerPlainDialog.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: 'Sleep', exact: true }).click();
+  const towerPlainDialog = page.getByRole('dialog');
+  await towerPlainDialog.waitFor();
+  await towerPlainDialog.getByRole('button', { name: 'Try it (dry run)' }).click();
+  await towerPlainDialog
+    .locator('.notice.neutral', { hasText: /tower would go to sleep\.|It would refuse right now:/ })
+    .waitFor({ timeout: 10_000 });
+  assert.equal(await towerPlainDialog.locator('.notice.bad').count(), 0, 'Plain dry run must not use red error style');
+  assert.equal(await towerPlainDialog.locator('pre.out').count(), 0, 'Plain dry run must not show raw commands');
+  assert.ok(!(await towerPlainDialog.innerText()).includes('Dry run commands'));
+  await assertNoToolNames(page, 'real phone tower plain dry-run sheet');
+  await maybeShot(page, 'real-phone-dark-power-sheet-plain');
+  await towerPlainDialog.getByRole('button', { name: 'Cancel' }).click();
+  await towerPlainDialog.waitFor({ state: 'hidden' });
 
-    // More -> Command (docked at bottom with "Keep running after I leave" + "Name it").
-    await page.locator('nav.nav.parts a', { hasText: 'More' }).click();
-    await assertNoToolNames(page, 'real phone tower more');
-    await page.locator('a.row', { hasText: 'Command' }).click();
-    await page.locator('.dock input[aria-label="Command"]').waitFor();
-    await page.locator('.dock input[aria-label="Command"]').fill('echo hello-stream-one; sleep 0.15; echo hello-stream-two');
-    await page.locator('.dock button[type="submit"]').click();
-    await page.locator('pre.out').getByText('Finished').waitFor({ timeout: 10_000 });
-    const runOut = await page.locator('pre.out').innerText();
-    assert.match(runOut, /\nhello-stream-one\n/);
-    assert.match(runOut, /\nhello-stream-two/);
-    assert.match(runOut, /Finished/);
-    await maybeShot(page, 'real-phone-dark-machine-command');
+  // More -> Command (docked at bottom with "Keep running after I leave" + "Name it").
+  await page.locator('nav.nav.parts a', { hasText: 'More' }).click();
+  await assertNoToolNames(page, 'real phone tower more');
+  await page.locator('a.row', { hasText: 'Command' }).click();
+  await page.locator('.dock input[aria-label="Command"]').waitFor();
+  await page.locator('.dock input[aria-label="Command"]').fill('echo hello-stream-one; sleep 0.15; echo hello-stream-two');
+  await page.locator('.dock button[type="submit"]').click();
+  await page.locator('pre.out').getByText('Finished').waitFor({ timeout: 10_000 });
+  const runOut = await page.locator('pre.out').innerText();
+  assert.match(runOut, /\nhello-stream-one\n/);
+  assert.match(runOut, /\nhello-stream-two/);
+  assert.match(runOut, /Finished/);
+  await maybeShot(page, 'real-phone-dark-machine-command');
 
-    // Start a named background job using "Keep running after I leave" + "Name it".
-    await page.getByLabel(/Keep running after I leave/i).check();
-    await page.getByLabel('Name for background task').fill('Stream check');
-    await page.locator('.dock input[aria-label="Command"]').fill('echo job-live-line; sleep 30');
-    await page.locator('.dock button[type="submit"]').click();
-    await page.getByRole('button', { name: 'Follow output' }).click();
-    await page.getByText('Stream check').first().waitFor({ timeout: 10_000 });
-    // In plain mode, "Show what it printed" starts collapsed and expands on click.
-    const outputDisclosure = page.locator('details.more', { hasText: 'Show what it printed' });
-    await outputDisclosure.waitFor();
-    assert.equal(await outputDisclosure.getAttribute('open'), null);
-    await outputDisclosure.locator('summary').click();
-    await page.locator('pre.out').getByText('job-live-line').waitFor({ timeout: 10_000 });
-    await maybeShot(page, 'real-phone-dark-activity-detail');
-    await page.getByRole('button', { name: 'Stop', exact: true }).click();
-    await page.locator('.state', { hasText: 'Stopped' }).first().waitFor({ timeout: 10_000 });
+  // Start a named background job using "Keep running after I leave" + "Name it".
+  await page.getByLabel(/Keep running after I leave/i).check();
+  await page.getByLabel('Name for background task').fill('Stream check');
+  await page.locator('.dock input[aria-label="Command"]').fill('echo job-live-line; sleep 30');
+  await page.locator('.dock button[type="submit"]').click();
+  await page.getByRole('button', { name: 'Follow output' }).click();
+  await page.getByText('Stream check').first().waitFor({ timeout: 10_000 });
+  // In plain mode, "Show what it printed" starts collapsed and expands on click.
+  const outputDisclosure = page.locator('details.more', { hasText: 'Show what it printed' });
+  await outputDisclosure.waitFor();
+  assert.equal(await outputDisclosure.getAttribute('open'), null);
+  await outputDisclosure.locator('summary').click();
+  await page.locator('pre.out').getByText('job-live-line').waitFor({ timeout: 10_000 });
+  await maybeShot(page, 'real-phone-dark-activity-detail');
+  await page.getByRole('button', { name: 'Stop', exact: true }).click();
+  await page.locator('.state', { hasText: 'Stopped' }).first().waitFor({ timeout: 10_000 });
 
-    // Start an unnamed background job to verify raw commands/exit codes stay hidden in plain Activity.
-    await page.goto(`${server.url}/#/machines/tower/command`, { waitUntil: 'domcontentloaded' });
-    await page.getByLabel(/Keep running after I leave/i).check();
-    await page.getByLabel('Name for background task').fill('');
-    await page.locator('.dock input[aria-label="Command"]').fill('echo secret-shell-cmd-token');
-    await page.locator('.dock button[type="submit"]').click();
-    await page.locator('.notice', { hasText: 'Started Command' }).waitFor({ timeout: 10_000 });
+  // Start an unnamed background job to verify raw commands/exit codes stay hidden in plain Activity.
+  await page.goto(`${server.url}/#/machines/tower/command`, { waitUntil: 'domcontentloaded' });
+  await page.getByLabel(/Keep running after I leave/i).check();
+  await page.getByLabel('Name for background task').fill('');
+  await page.locator('.dock input[aria-label="Command"]').fill('echo secret-shell-cmd-token');
+  await page.locator('.dock button[type="submit"]').click();
+  await page.locator('.notice', { hasText: 'Started Command' }).waitFor({ timeout: 10_000 });
 
-    // Activity screen in plain mode: shows "Stream check" and "Command", NO raw shell command, NO exit 0.
-    await page.goto(`${server.url}/#/activity`, { waitUntil: 'domcontentloaded' });
-    await page.getByText('Stream check').first().waitFor({ timeout: 10_000 });
-    await page.getByText('Command').first().waitFor({ timeout: 10_000 });
-    const plainActivityText = await page.locator('main.main').innerText();
-    assert.ok(!plainActivityText.includes('secret-shell-cmd-token'), `Raw command leaked in plain Activity: ${plainActivityText}`);
-    assert.ok(!plainActivityText.includes('job-live-line'), `Raw command leaked in plain Activity: ${plainActivityText}`);
-    assert.ok(!/\bexit \d+\b/i.test(plainActivityText), `Exit code leaked in plain Activity: ${plainActivityText}`);
-    await assertNoToolNames(page, 'real phone plain activity');
-    await maybeShot(page, 'real-phone-dark-activity-plain');
+  // Activity screen in plain mode: shows "Stream check" and "Command", NO raw shell command, NO exit 0.
+  await page.goto(`${server.url}/#/activity`, { waitUntil: 'domcontentloaded' });
+  await page.getByText('Stream check').first().waitFor({ timeout: 10_000 });
+  await page.getByText('Command').first().waitFor({ timeout: 10_000 });
+  const plainActivityText = await page.locator('main.main').innerText();
+  assert.ok(!plainActivityText.includes('secret-shell-cmd-token'), `Raw command leaked in plain Activity: ${plainActivityText}`);
+  assert.ok(!plainActivityText.includes('job-live-line'), `Raw command leaked in plain Activity: ${plainActivityText}`);
+  assert.ok(!/\bexit \d+\b/i.test(plainActivityText), `Exit code leaked in plain Activity: ${plainActivityText}`);
+  await assertNoToolNames(page, 'real phone plain activity');
+  await maybeShot(page, 'real-phone-dark-activity-plain');
 
-    // Actions screen: tiles + bottom-docked search, NO All tools while Technical details is off.
-    await page.locator('nav.nav a', { hasText: 'Actions' }).click();
-    await page.locator('.dock input[aria-label="Find something to do"]').waitFor();
-    await page.locator('.tile[href="#/actions/restart"]').waitFor();
-    assert.equal(await page.locator('a.row', { hasText: 'All tools' }).count(), 0);
-    await assertNoToolNames(page, 'real phone plain actions');
-    await maybeShot(page, 'real-phone-dark-actions');
+  // Actions screen: tiles + bottom-docked search, NO All tools while Technical details is off.
+  await page.locator('nav.nav a', { hasText: 'Actions' }).click();
+  await page.locator('.dock input[aria-label="Find something to do"]').waitFor();
+  await page.locator('.tile[href="#/actions/restart"]').waitFor();
+  assert.equal(await page.locator('a.row', { hasText: 'All tools' }).count(), 0);
+  await assertNoToolNames(page, 'real phone plain actions');
+  await maybeShot(page, 'real-phone-dark-actions');
 
-    // Settings via top-right gear: turn Technical details on, inspect Appearance live, check This browser.
-    await page.locator('header.top a[aria-label="Settings"]').click();
-    await page.locator('header.top h1', { hasText: 'Settings' }).waitFor();
-    await maybeShot(page, 'real-phone-dark-settings');
+  // Settings via top-right gear: turn Technical details on, inspect Appearance live, check This browser.
+  await page.locator('header.top a[aria-label="Settings"]').click();
+  await page.locator('header.top h1', { hasText: 'Settings' }).waitFor();
+  await maybeShot(page, 'real-phone-dark-settings');
 
-    // Left-edge swipe back from Settings works on non-Android browsers.
-    await dispatchSwipe(page, 'main.main', { startX: 12, startY: 360, endX: 180, endY: 362 });
-    await page.locator('header.top h1', { hasText: 'Machines' }).waitFor();
+  // Left-edge swipe back from Settings works on non-Android browsers.
+  await dispatchSwipe(page, 'main.main', { startX: 12, startY: 360, endX: 180, endY: 362 });
+  await page.locator('header.top h1', { hasText: 'Machines' }).waitFor();
 
-    // Open Settings -> Appearance and verify live theme/accent/text changes without reload.
-    await page.locator('header.top a[aria-label="Settings"]').click();
-    await page.locator('a.row', { hasText: 'Appearance' }).click();
-    await page.getByRole('button', { name: 'Blue' }).click();
-    assert.equal(await page.evaluate(() => document.documentElement.dataset.accent), 'blue');
-    await page.getByRole('button', { name: 'Large' }).click();
-    assert.equal(await page.evaluate(() => document.documentElement.dataset.text), 'large');
-    await maybeShot(page, 'real-phone-dark-appearance');
-    await page.getByRole('button', { name: 'Green' }).click();
-    await page.getByRole('button', { name: 'Medium' }).click();
+  // Open Settings -> Appearance and verify live theme/accent/text changes without reload.
+  await page.locator('header.top a[aria-label="Settings"]').click();
+  await page.locator('a.row', { hasText: 'Appearance' }).click();
+  await page.getByRole('button', { name: 'Blue' }).click();
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.accent), 'blue');
+  await page.getByRole('button', { name: 'Large' }).click();
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.text), 'large');
+  await maybeShot(page, 'real-phone-dark-appearance');
+  await page.getByRole('button', { name: 'Green' }).click();
+  await page.getByRole('button', { name: 'Medium' }).click();
 
-    // Back to Settings index, enable Technical details.
-    await page.locator('header.top button[aria-label="Back"]').click();
-    await page.getByLabel(/Technical details/i).check();
+  // Back to Settings index, enable Technical details.
+  await page.locator('header.top button[aria-label="Back"]').click();
+  await page.getByLabel(/Technical details/i).check();
 
-    // Activity in technical mode NOW shows raw command and exit 0.
-    await page.goto(`${server.url}/#/activity`, { waitUntil: 'domcontentloaded' });
-    await page.getByText('echo secret-shell-cmd-token').first().waitFor({ timeout: 10_000 });
-    await page.locator('.state', { hasText: 'exit 0' }).first().waitFor({ timeout: 10_000 });
-    await maybeShot(page, 'real-phone-dark-activity-tech');
+  // Activity in technical mode NOW shows raw command and exit 0.
+  await page.goto(`${server.url}/#/activity`, { waitUntil: 'domcontentloaded' });
+  await page.getByText('echo secret-shell-cmd-token').first().waitFor({ timeout: 10_000 });
+  await page.locator('.state', { hasText: 'exit 0' }).first().waitFor({ timeout: 10_000 });
+  await maybeShot(page, 'real-phone-dark-activity-tech');
 
-    // Actions in technical mode shows All tools -> fan-out meta.version & power.restart dry-run + sheet.
-    await page.locator('nav.nav a', { hasText: 'Actions' }).click();
-    await page.locator('a.row', { hasText: 'All tools' }).click();
-    await page.getByLabel('Search tools').fill('token.add');
-    await page.locator('a.row.off', { hasText: 'token.add' }).waitFor();
-    await page.getByLabel('Search tools').fill('meta.version');
-    await page.locator('a.row', { hasText: 'meta.version' }).first().click();
-    await page.locator('#tool-target-on').selectOption('all');
-    await page.getByRole('button', { name: 'Run', exact: true }).click();
-    await page.locator('.label', { hasText: /^pi$/i }).waitFor({ timeout: 10_000 });
-    await page.locator('.label', { hasText: /^tower$/i }).waitFor();
+  // Actions in technical mode shows All tools -> fan-out meta.version & power.restart dry-run + sheet.
+  await page.locator('nav.nav a', { hasText: 'Actions' }).click();
+  await page.locator('a.row', { hasText: 'All tools' }).click();
+  await page.getByLabel('Search tools').fill('token.add');
+  await page.locator('a.row.off', { hasText: 'token.add' }).waitFor();
+  await page.getByLabel('Search tools').fill('meta.version');
+  await page.locator('a.row', { hasText: 'meta.version' }).first().click();
+  await page.locator('#tool-target-on').selectOption('all');
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await page.locator('.label', { hasText: /^pi$/i }).waitFor({ timeout: 10_000 });
+  await page.locator('.label', { hasText: /^tower$/i }).waitFor();
 
-    await page.goto(`${server.url}/#/actions/all/power.restart`, { waitUntil: 'domcontentloaded' });
-    await page.getByRole('button', { name: 'Try it (dry run)' }).click();
-    await page.locator('dl.kv').getByText('restart').first().waitFor({ timeout: 10_000 });
-    await page.getByRole('button', { name: 'Restart tower', exact: true }).click();
-    const dialog = page.getByRole('dialog');
-    await dialog.waitFor();
-    await dialog.getByRole('heading', { name: 'Restart tower now?' }).waitFor();
-    await maybeShot(page, 'real-phone-dark-power-sheet');
-    await dialog.getByRole('button', { name: 'Cancel' }).click();
-    await dialog.waitFor({ state: 'hidden' });
+  await page.goto(`${server.url}/#/actions/all/power.restart`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: 'Try it (dry run)' }).click();
+  await page.locator('dl.kv').getByText('restart').first().waitFor({ timeout: 10_000 });
+  await page.getByRole('button', { name: 'Restart tower', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.waitFor();
+  await dialog.getByRole('heading', { name: 'Restart tower now?' }).waitFor();
+  await maybeShot(page, 'real-phone-dark-power-sheet');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await dialog.waitFor({ state: 'hidden' });
 
-    const powerStatus = JSON.parse(
-      runLegion(['power.status', '--json'], fleet.towerHome, fleet.towerUser),
-    );
-    assert.equal(powerStatus.pending, undefined);
+  const powerStatus = JSON.parse(
+    runLegion(['power.status', '--json'], fleet.towerHome, fleet.towerUser),
+  );
+  assert.equal(powerStatus.pending, undefined);
 
-    // Settings -> This browser: Forget this browser opens calm confirmation sheet.
-    await page.goto(`${server.url}/#/settings/device`, { waitUntil: 'domcontentloaded' });
-    const forgetBtn = page.getByRole('button', { name: 'Forget this browser' });
-    await forgetBtn.waitFor();
-    assert.ok(!(await forgetBtn.getAttribute('class')).includes('danger'));
-    await forgetBtn.click();
-    const forgetDialog = page.getByRole('dialog');
-    await forgetDialog.waitFor();
-    await forgetDialog.getByRole('button', { name: 'Cancel' }).click();
-    await forgetDialog.waitFor({ state: 'hidden' });
+  // Settings -> This browser: Forget this browser opens calm confirmation sheet.
+  await page.goto(`${server.url}/#/settings/device`, { waitUntil: 'domcontentloaded' });
+  const forgetBtn = page.getByRole('button', { name: 'Forget this browser' });
+  await forgetBtn.waitFor();
+  assert.ok(!(await forgetBtn.getAttribute('class')).includes('danger'));
+  await forgetBtn.click();
+  const forgetDialog = page.getByRole('dialog');
+  await forgetDialog.waitFor();
+  await forgetDialog.getByRole('button', { name: 'Cancel' }).click();
+  await forgetDialog.waitFor({ state: 'hidden' });
 
-    await phoneCtx.close();
+  await page.context().close();
 
-    // ── Wide desktop viewport (1100x720) ───────────────────────────────────────────────────────
-    tracker.setStep('wide desktop real serve login and navigation');
-    const wideCtx = await browser.newContext({
-      viewport: { width: 1100, height: 720 },
-      colorScheme: 'dark',
-    });
-    const wide = tracker.attach(await wideCtx.newPage(), {
-      label: 'real-wide',
-      collectConsole: consoleErrors,
-      collectPage: pageErrors,
-    });
+  // ── Wide desktop viewport (1100x720) ───────────────────────────────────────────────────────
+  tracker.setStep('wide desktop real serve login and navigation');
+  const wide = await open('real-wide', { width: 1100, height: 720 });
 
-    // One-time #token= URL fragment login removes the token from the address bar immediately.
-    await wide.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
-      waitUntil: 'domcontentloaded',
-    });
-    await wide.locator('.split-left .split-label-fact', { hasText: /^2$/ }).waitFor({ timeout: 15_000 });
-    assert.ok(!wide.url().includes(fleet.token), `token leaked in URL: ${wide.url()}`);
+  // One-time #token= URL fragment login removes the token from the address bar immediately.
+  await wide.goto(`${server.url}/#token=${encodeURIComponent(fleet.token)}`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await wide.locator('.split-left .split-label-fact', { hasText: /^2$/ }).waitFor({ timeout: 15_000 });
+  assert.ok(!wide.url().includes(fleet.token), `token leaked in URL: ${wide.url()}`);
 
-    // Rail has 3 root places + Settings at the foot.
-    await wide.locator('nav.nav a.last', { hasText: 'Settings' }).waitFor();
-    await wide.locator('.split h2.pane-title', { hasText: 'tower' }).waitFor();
-    await maybeShot(wide, 'real-wide-dark-machines');
-    await setTheme(wide, 'light');
-    await maybeShot(wide, 'real-wide-light-machines');
-    await setTheme(wide, 'dark');
+  // Rail has 3 root places + Settings at the foot.
+  await wide.locator('nav.nav a.last', { hasText: 'Settings' }).waitFor();
+  await wide.locator('.split h2.pane-title', { hasText: 'tower' }).waitFor();
+  await maybeShot(wide, 'real-wide-dark-machines');
+  await setTheme(wide, 'light');
+  await maybeShot(wide, 'real-wide-light-machines');
+  await setTheme(wide, 'dark');
 
-    await wide.locator('nav.nav a', { hasText: 'Activity' }).click();
-    await wide.getByText('Stream check').first().waitFor({ timeout: 10_000 });
-    await maybeShot(wide, 'real-wide-dark-activity');
+  await wide.locator('nav.nav a', { hasText: 'Activity' }).click();
+  await wide.getByText('Stream check').first().waitFor({ timeout: 10_000 });
+  await maybeShot(wide, 'real-wide-dark-activity');
 
-    await wide.locator('nav.nav a', { hasText: 'Actions' }).click();
-    await wide.locator('.tile[href="#/actions/restart"]').waitFor();
-    await maybeShot(wide, 'real-wide-dark-actions');
+  await wide.locator('nav.nav a', { hasText: 'Actions' }).click();
+  await wide.locator('.tile[href="#/actions/restart"]').waitFor();
+  await maybeShot(wide, 'real-wide-dark-actions');
 
-    await wide.locator('nav.nav a.last', { hasText: 'Settings' }).click();
-    await wide.getByText('Forget this browser').waitFor();
-    const paneWidth = await wide.locator('.settings-pane').evaluate((el) => el.getBoundingClientRect().width);
-    assert.ok(paneWidth <= 561, `Expected wide Settings reading column <= 560px, got ${paneWidth}`);
-    await maybeShot(wide, 'real-wide-dark-settings');
+  await wide.locator('nav.nav a.last', { hasText: 'Settings' }).click();
+  await wide.getByText('Forget this browser').waitFor();
+  const paneWidth = await wide.locator('.settings-pane').evaluate((el) => el.getBoundingClientRect().width);
+  assert.ok(paneWidth <= 561, `Expected wide Settings reading column <= 560px, got ${paneWidth}`);
+  await maybeShot(wide, 'real-wide-dark-settings');
+});
 
-    await wideCtx.close();
+// Mock mode checks (v2 full suite: off vs last-on, plain vs tech, QR invite, limited, multi)
+const mockViewports = SHOTS_DIR
+  ? [
+      ['phone', { width: 390, height: 844 }],
+      ['wide', { width: 1100, height: 720 }],
+    ]
+  : [['phone', { width: 390, height: 844 }]];
 
-    // ── Mock mode checks (v2 full suite: off vs last-on, plain vs tech, QR invite, limited, multi)
-    const mockViewports = SHOTS_DIR
-      ? [
-          ['phone', { width: 390, height: 844 }],
-          ['wide', { width: 1100, height: 720 }],
-        ]
-      : [['phone', { width: 390, height: 844 }]];
+for (const [label, viewport] of mockViewports) {
+  servedTest(`mock mode checks (${label})`, async ({ server, tracker, open }) => {
+    const p = await open(`mock-${label}`, viewport);
 
-    for (const [label, viewport] of mockViewports) {
-      tracker.setStep(`mock mode checks (${label})`);
-      const ctx = await browser.newContext({ viewport, colorScheme: 'dark' });
-      const p = tracker.attach(await ctx.newPage(), {
-        label: `mock-${label}`,
-        collectConsole: consoleErrors,
-        collectPage: pageErrors,
-      });
-
-      // Default mock: 3 on, 2 off (laptop with "Last on 14 days ago" + Wake, nas with "Off" & no Wake).
-      await p.goto(`${server.url}/?mock`, { waitUntil: 'domcontentloaded' });
-      if (label === 'wide') {
-        await p.locator('.split-left .split-label-text', { hasText: /^On$/i }).waitFor();
-        await p.locator('.split-left .split-label-fact', { hasText: /^3$/ }).waitFor();
-        await p.locator('.split-left .label-row', { hasText: 'Off' }).locator('.label-fact', { hasText: /^2$/ }).waitFor();
-      } else {
-        await p.getByText('3 are on, 2 are off').waitFor();
-      }
-      await p.locator('a.machine', { hasText: 'tower' }).getByText('Busy · 2 things running').waitFor();
-      await p.locator('a.machine', { hasText: 'studio' }).getByText('Busy · agents').waitFor();
-      await p.locator('a.machine', { hasText: 'pi' }).getByText('Idle').waitFor();
-      const laptopRow = p.locator('.machine.off', { hasText: 'laptop' });
-      await laptopRow.getByText(/Last on 14 days ago/).waitFor();
-      await laptopRow.getByRole('button', { name: 'Wake' }).waitFor();
-      const nasRow = p.locator('.machine.off', { hasText: 'nas' });
-      await nasRow.getByText('Off').waitFor();
-      assert.equal(await nasRow.getByRole('button', { name: 'Wake' }).count(), 0);
+    // Default mock: 3 on, 2 off (laptop with "Last on 14 days ago" + Wake, nas with "Off" & no Wake).
+    await p.goto(`${server.url}/?mock`, { waitUntil: 'domcontentloaded' });
+    if (label === 'wide') {
+      await p.locator('.split-left .split-label-text', { hasText: /^On$/i }).waitFor();
+      await p.locator('.split-left .split-label-fact', { hasText: /^3$/ }).waitFor();
+      await p.locator('.split-left .label-row', { hasText: 'Off' }).locator('.label-fact', { hasText: /^2$/ }).waitFor();
+    } else {
+      await p.getByText('3 are on, 2 are off').waitFor();
+    }
+    await p.locator('a.machine', { hasText: 'tower' }).getByText('Busy · 2 things running').waitFor();
+    await p.locator('a.machine', { hasText: 'studio' }).getByText('Busy · agents').waitFor();
+    await p.locator('a.machine', { hasText: 'pi' }).getByText('Idle').waitFor();
+    const laptopRow = p.locator('.machine.off', { hasText: 'laptop' });
+    await laptopRow.getByText(/Last on 14 days ago/).waitFor();
+    await laptopRow.getByRole('button', { name: 'Wake' }).waitFor();
+    const nasRow = p.locator('.machine.off', { hasText: 'nas' });
+    await nasRow.getByText('Off').waitFor();
+    assert.equal(await nasRow.getByRole('button', { name: 'Wake' }).count(), 0);
+    await setTheme(p, 'dark');
+    await assertNoToolNames(p, `mock ${label} machines`);
+    await maybeShot(p, `mock-${label}-dark-machines`);
+    if (SHOTS_DIR) {
+      await setTheme(p, 'light');
+      await maybeShot(p, `mock-${label}-light-machines`);
       await setTheme(p, 'dark');
-      await assertNoToolNames(p, `mock ${label} machines`);
-      await maybeShot(p, `mock-${label}-dark-machines`);
-      if (SHOTS_DIR) {
-        await setTheme(p, 'light');
-        await maybeShot(p, `mock-${label}-light-machines`);
-        await setTheme(p, 'dark');
-      }
-
-      // Offline Wake button opens the shared wake sheet directly in the waking state.
-      await laptopRow.getByRole('button', { name: 'Wake' }).click();
-      const wakeDialog = p.getByRole('dialog');
-      await wakeDialog.waitFor();
-      await wakeDialog.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
-      await wakeDialog.getByText('The wake signal has already been sent.').waitFor();
-      await assertNoToolNames(p, `mock ${label} wake sheet`);
-      await wakeDialog.getByRole('button', { name: 'Stop waiting', exact: true }).click();
-      await wakeDialog.waitFor({ state: 'hidden' });
-      await p.locator('.machine.off', { hasText: 'laptop' }).getByText('Wake sent · waiting for it to answer').waitFor();
-      assert.equal(
-        await p.locator('.machine.off', { hasText: 'laptop' }).getByRole('button', { name: 'Wake' }).count(),
-        0,
-        'Wake button should hide while waiting for machine to answer',
-      );
-      await maybeShot(p, `mock-${label}-dark-wake-sent`);
-
-      // Mock idle machine (pi) Power dry run in plain mode: one plain sentence, no commands.
-      await p.goto(`${server.url}/?mock#/machines/pi/power`, { waitUntil: 'domcontentloaded' });
-      await p.getByRole('button', { name: 'Sleep', exact: true }).click();
-      const piSleepDialog = p.getByRole('dialog');
-      await piSleepDialog.waitFor();
-      await piSleepDialog.getByRole('button', { name: 'Try it (dry run)' }).click();
-      await piSleepDialog.locator('.notice.neutral', { hasText: 'pi would go to sleep.' }).waitFor();
-      assert.equal(await piSleepDialog.locator('pre.out').count(), 0, 'Plain dry run must not show commands');
-      assert.ok(!(await piSleepDialog.innerText()).includes('Dry run commands'));
-      await assertNoToolNames(p, `mock ${label} pi plain dry-run sheet`);
-      await maybeShot(p, `mock-${label}-dark-power-sheet-plain`);
-      await piSleepDialog.getByRole('button', { name: 'Cancel' }).click();
-      await piSleepDialog.waitFor({ state: 'hidden' });
-
-      // Activity plain vs technical + row swipe to reveal Stop on running item.
-      await p.goto(`${server.url}/?mock#/activity`, { waitUntil: 'domcontentloaded' });
-      await p.getByText('Photo backup').first().waitFor();
-      await p.getByText('Tests for website').first().waitFor();
-      await p.getByText('Restart').first().waitFor();
-      const mockPlainAct = await p.locator('main.main').innerText();
-      assert.ok(!mockPlainAct.includes('rsync -av'), `Raw command leaked: ${mockPlainAct}`);
-      assert.ok(!mockPlainAct.includes('npm test'), `Raw command leaked: ${mockPlainAct}`);
-      assert.ok(!/\bexit \d+\b/i.test(mockPlainAct), `Exit code leaked: ${mockPlainAct}`);
-      await assertNoToolNames(p, `mock ${label} activity plain`);
-      await maybeShot(p, `mock-${label}-dark-activity-plain`);
-      if (SHOTS_DIR) {
-        await setTheme(p, 'light');
-        await maybeShot(p, `mock-${label}-light-activity-plain`);
-        await setTheme(p, 'dark');
-      }
-
-      // Swipe left on a running Activity row reveals Stop button.
-      if (label === 'phone') {
-        await dispatchSwipe(p, '.swipe-row', { startX: 310, startY: 200, endX: 160, endY: 202 });
-        await p.locator('.swipe-action', { hasText: 'Stop' }).waitFor();
-      }
-
-      // Mock Actions + Which machine?
-      await p.goto(`${server.url}/?mock#/actions`, { waitUntil: 'domcontentloaded' });
-      await p.locator('.tile', { hasText: 'Sleep' }).waitFor();
-      await assertNoToolNames(p, `mock ${label} actions plain`);
-      await maybeShot(p, `mock-${label}-dark-actions`);
-      if (SHOTS_DIR) {
-        await setTheme(p, 'light');
-        await maybeShot(p, `mock-${label}-light-actions`);
-        await setTheme(p, 'dark');
-      }
-
-      // Mock Connections (single machine): quiet second-machine hint above "Make a connection".
-      await p.goto(`${server.url}/?mock#/settings/connections`, { waitUntil: 'domcontentloaded' });
-      await p.getByText('Pair with a second machine so this device still works when tower is off.').waitFor();
-      await assertNoToolNames(p, `mock ${label} connections single`);
-      await maybeShot(p, `mock-${label}-dark-connections-single`);
-
-      // Mock Connections (multi) + Let another device in (plain wording + square SVG QR code).
-      await p.goto(`${server.url}/?mock=multi#/settings/connections`, { waitUntil: 'domcontentloaded' });
-      await p.getByText('Paired machines').waitFor();
-      await p.getByText('Devices that may come in').waitFor();
-      await p.getByText('My phone').waitFor();
-      assert.equal(await p.getByText(/Pair with a second machine so this device still works/).count(), 0);
-      await maybeShot(p, `mock-${label}-dark-connections`);
-
-      await p.locator('a.row', { hasText: 'Let another device in' }).click();
-      await p.getByText('Use the identity').waitFor();
-      const inviteFormText = await p.locator('main.main').innerText();
-      assert.ok(!inviteFormText.includes('policy.toml'), `Jargon leaked in plain invite screen: ${inviteFormText}`);
-      await p.getByRole('button', { name: 'Make invite' }).click();
-      const qrSvg = p.locator('.qr-box svg path');
-      await qrSvg.waitFor();
-      const qrD = await qrSvg.getAttribute('d');
-      assert.ok(qrD && qrD.length > 200, 'Expected non-trivial SVG QR path');
-      const qrBoxWidth = await p.locator('.qr-box').evaluate((el) => el.getBoundingClientRect().width);
-      assert.ok(qrBoxWidth <= 320, `Expected square QR box <= 320px wide, got ${qrBoxWidth}`);
-      await p
-        .getByText(
-          'Works once, for the next 15 minutes. The device will be able to: do everything except change permissions.',
-        )
-        .waitFor();
-      assert.ok(!(await p.locator('main.main').innerText()).includes('for phone (operator)'));
-      await assertNoToolNames(p, `mock ${label} invite qr`);
-      await maybeShot(p, `mock-${label}-dark-invite-qr`);
-      if (SHOTS_DIR) {
-        await setTheme(p, 'light');
-        await maybeShot(p, `mock-${label}-light-invite-qr`);
-        await setTheme(p, 'dark');
-      }
-
-      // Mock Technical details mode.
-      await p.goto(`${server.url}/?mock=tech#/activity`, { waitUntil: 'domcontentloaded' });
-      await p.getByText('rsync -av /home/me/photos/ nas:/volume1/photos/').first().waitFor();
-      await p.locator('.state', { hasText: 'exit 1' }).first().waitFor();
-      await maybeShot(p, `mock-${label}-dark-activity-tech`);
-
-      // Empty Activity state.
-      await p.goto(`${server.url}/?mock=empty#/activity`, { waitUntil: 'domcontentloaded' });
-      await p
-        .getByText('Nothing has run yet. Things you start here or on a machine appear in this list.')
-        .waitFor();
-      await assertNoToolNames(p, `mock ${label} activity empty`);
-      await maybeShot(p, `mock-${label}-dark-activity-empty`);
-
-      // Mock limited role: groups with zero allowed actions (Power, Run) are hidden; remaining groups show cleanly.
-      await p.goto(`${server.url}/?mock=limited#/actions`, { waitUntil: 'domcontentloaded' });
-      await p.locator('.tile', { hasText: 'Browse' }).waitFor();
-      assert.equal(await p.locator('.label', { hasText: /^Power$/i }).count(), 0, 'Power group should be hidden when none allowed');
-      assert.equal(await p.locator('.label', { hasText: /^Run$/i }).count(), 0, 'Run group should be hidden when none allowed');
-      await assertNoToolNames(p, `mock ${label} actions limited`);
-      await maybeShot(p, `mock-${label}-dark-actions-limited`);
-
-      // Mock role with zero actions allowed anywhere: one calm sentence.
-      await p.goto(`${server.url}/?mock=none#/actions`, { waitUntil: 'domcontentloaded' });
-      await p.getByText('This device is not allowed to run actions here.').waitFor();
-      await assertNoToolNames(p, `mock ${label} actions empty`);
-      await maybeShot(p, `mock-${label}-dark-actions-empty`);
-
-      // Mock pairing start screen.
-      await p.goto(`${server.url}/?mock=pair`, { waitUntil: 'domcontentloaded' });
-      await p.getByRole('heading', { name: 'Pair this device' }).waitFor();
-      await tracker.waitForFn(
-        p,
-        () => {
-          const el = document.querySelector('label.field input');
-          return el && el.value === 'My phone';
-        },
-        null,
-        'pair screen prefilled device name My phone',
-      );
-      await maybeShot(p, `mock-${label}-dark-start-pair`);
-
-      if (SHOTS_DIR) {
-        await p.goto(`${server.url}/?mock#/machines/tower`, { waitUntil: 'domcontentloaded' });
-        await p.locator('.ov-rows').waitFor();
-        await setTheme(p, 'dark');
-        await maybeShot(p, `mock-${label}-dark-overview`);
-        await setTheme(p, 'light');
-        await maybeShot(p, `mock-${label}-light-overview`);
-        await setTheme(p, 'dark');
-
-        await p.goto(`${server.url}/?mock#/machines/tower/command`, { waitUntil: 'domcontentloaded' });
-        await p.locator('input[aria-label="Command"]').fill('df -h /');
-        await p.locator('form.prompt button[type="submit"]').click();
-        await p.locator('pre.out').getByText('/dev/nvme0n1p5').waitFor();
-        await maybeShot(p, `mock-${label}-dark-command`);
-        await setTheme(p, 'light');
-        await maybeShot(p, `mock-${label}-light-command`);
-        await setTheme(p, 'dark');
-
-        await p.goto(`${server.url}/?mock#/settings`, { waitUntil: 'domcontentloaded' });
-        await p.getByText('Technical details').waitFor();
-        await maybeShot(p, `mock-${label}-dark-settings`);
-        await setTheme(p, 'light');
-        await maybeShot(p, `mock-${label}-light-settings`);
-        await setTheme(p, 'dark');
-
-        await p.goto(`${server.url}/?mock#/settings/appearance`, { waitUntil: 'domcontentloaded' });
-        await p.getByText('Accent').waitFor();
-        await maybeShot(p, `mock-${label}-dark-appearance`);
-        await setTheme(p, 'light');
-        await maybeShot(p, `mock-${label}-light-appearance`);
-      }
-
-      await ctx.close();
     }
 
-    assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('\n')}`);
-    assert.deepEqual(consoleErrors, [], `Console/CSP errors: ${consoleErrors.join('\n')}`);
-  } finally {
-    await browser.close();
-    await server.stop();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
+    // Offline Wake button opens the shared wake sheet directly in the waking state.
+    await laptopRow.getByRole('button', { name: 'Wake' }).click();
+    const wakeDialog = p.getByRole('dialog');
+    await wakeDialog.waitFor();
+    await wakeDialog.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
+    await wakeDialog.getByText('The wake signal has already been sent.').waitFor();
+    await assertNoToolNames(p, `mock ${label} wake sheet`);
+    await wakeDialog.getByRole('button', { name: 'Stop waiting', exact: true }).click();
+    await wakeDialog.waitFor({ state: 'hidden' });
+    await p.locator('.machine.off', { hasText: 'laptop' }).getByText('Wake sent · waiting for it to answer').waitFor();
+    assert.equal(
+      await p.locator('.machine.off', { hasText: 'laptop' }).getByRole('button', { name: 'Wake' }).count(),
+      0,
+      'Wake button should hide while waiting for machine to answer',
+    );
+    await maybeShot(p, `mock-${label}-dark-wake-sent`);
+
+    // Mock idle machine (pi) Power dry run in plain mode: one plain sentence, no commands.
+    await p.goto(`${server.url}/?mock#/machines/pi/power`, { waitUntil: 'domcontentloaded' });
+    await p.getByRole('button', { name: 'Sleep', exact: true }).click();
+    const piSleepDialog = p.getByRole('dialog');
+    await piSleepDialog.waitFor();
+    await piSleepDialog.getByRole('button', { name: 'Try it (dry run)' }).click();
+    await piSleepDialog.locator('.notice.neutral', { hasText: 'pi would go to sleep.' }).waitFor();
+    assert.equal(await piSleepDialog.locator('pre.out').count(), 0, 'Plain dry run must not show commands');
+    assert.ok(!(await piSleepDialog.innerText()).includes('Dry run commands'));
+    await assertNoToolNames(p, `mock ${label} pi plain dry-run sheet`);
+    await maybeShot(p, `mock-${label}-dark-power-sheet-plain`);
+    await piSleepDialog.getByRole('button', { name: 'Cancel' }).click();
+    await piSleepDialog.waitFor({ state: 'hidden' });
+
+    // Activity plain vs technical + row swipe to reveal Stop on running item.
+    await p.goto(`${server.url}/?mock#/activity`, { waitUntil: 'domcontentloaded' });
+    await p.getByText('Photo backup').first().waitFor();
+    await p.getByText('Tests for website').first().waitFor();
+    await p.getByText('Restart').first().waitFor();
+    const mockPlainAct = await p.locator('main.main').innerText();
+    assert.ok(!mockPlainAct.includes('rsync -av'), `Raw command leaked: ${mockPlainAct}`);
+    assert.ok(!mockPlainAct.includes('npm test'), `Raw command leaked: ${mockPlainAct}`);
+    assert.ok(!/\bexit \d+\b/i.test(mockPlainAct), `Exit code leaked: ${mockPlainAct}`);
+    await assertNoToolNames(p, `mock ${label} activity plain`);
+    await maybeShot(p, `mock-${label}-dark-activity-plain`);
+    if (SHOTS_DIR) {
+      await setTheme(p, 'light');
+      await maybeShot(p, `mock-${label}-light-activity-plain`);
+      await setTheme(p, 'dark');
+    }
+
+    // Swipe left on a running Activity row reveals Stop button.
+    if (label === 'phone') {
+      await dispatchSwipe(p, '.swipe-row', { startX: 310, startY: 200, endX: 160, endY: 202 });
+      await p.locator('.swipe-action', { hasText: 'Stop' }).waitFor();
+    }
+
+    // Mock Actions + Which machine?
+    await p.goto(`${server.url}/?mock#/actions`, { waitUntil: 'domcontentloaded' });
+    await p.locator('.tile', { hasText: 'Sleep' }).waitFor();
+    await assertNoToolNames(p, `mock ${label} actions plain`);
+    await maybeShot(p, `mock-${label}-dark-actions`);
+    if (SHOTS_DIR) {
+      await setTheme(p, 'light');
+      await maybeShot(p, `mock-${label}-light-actions`);
+      await setTheme(p, 'dark');
+    }
+
+    // Mock Connections (single machine): quiet second-machine hint above "Make a connection".
+    await p.goto(`${server.url}/?mock#/settings/connections`, { waitUntil: 'domcontentloaded' });
+    await p.getByText('Pair with a second machine so this device still works when tower is off.').waitFor();
+    await assertNoToolNames(p, `mock ${label} connections single`);
+    await maybeShot(p, `mock-${label}-dark-connections-single`);
+
+    // Mock Connections (multi) + Let another device in (plain wording + square SVG QR code).
+    await p.goto(`${server.url}/?mock=multi#/settings/connections`, { waitUntil: 'domcontentloaded' });
+    await p.getByText('Paired machines').waitFor();
+    await p.getByText('Devices that may come in').waitFor();
+    await p.getByText('My phone').waitFor();
+    assert.equal(await p.getByText(/Pair with a second machine so this device still works/).count(), 0);
+    await maybeShot(p, `mock-${label}-dark-connections`);
+
+    await p.locator('a.row', { hasText: 'Let another device in' }).click();
+    await p.getByText('Use the identity').waitFor();
+    const inviteFormText = await p.locator('main.main').innerText();
+    assert.ok(!inviteFormText.includes('policy.toml'), `Jargon leaked in plain invite screen: ${inviteFormText}`);
+    await p.getByRole('button', { name: 'Make invite' }).click();
+    const qrSvg = p.locator('.qr-box svg path');
+    await qrSvg.waitFor();
+    const qrD = await qrSvg.getAttribute('d');
+    assert.ok(qrD && qrD.length > 200, 'Expected non-trivial SVG QR path');
+    const qrBoxWidth = await p.locator('.qr-box').evaluate((el) => el.getBoundingClientRect().width);
+    assert.ok(qrBoxWidth <= 320, `Expected square QR box <= 320px wide, got ${qrBoxWidth}`);
+    await p
+      .getByText(
+        'Works once, for the next 15 minutes. The device will be able to: do everything except change permissions.',
+      )
+      .waitFor();
+    assert.ok(!(await p.locator('main.main').innerText()).includes('for phone (operator)'));
+    await assertNoToolNames(p, `mock ${label} invite qr`);
+    await maybeShot(p, `mock-${label}-dark-invite-qr`);
+    if (SHOTS_DIR) {
+      await setTheme(p, 'light');
+      await maybeShot(p, `mock-${label}-light-invite-qr`);
+      await setTheme(p, 'dark');
+    }
+
+    // Mock Technical details mode.
+    await p.goto(`${server.url}/?mock=tech#/activity`, { waitUntil: 'domcontentloaded' });
+    await p.getByText('rsync -av /home/me/photos/ nas:/volume1/photos/').first().waitFor();
+    await p.locator('.state', { hasText: 'exit 1' }).first().waitFor();
+    await maybeShot(p, `mock-${label}-dark-activity-tech`);
+
+    // Empty Activity state.
+    await p.goto(`${server.url}/?mock=empty#/activity`, { waitUntil: 'domcontentloaded' });
+    await p
+      .getByText('Nothing has run yet. Things you start here or on a machine appear in this list.')
+      .waitFor();
+    await assertNoToolNames(p, `mock ${label} activity empty`);
+    await maybeShot(p, `mock-${label}-dark-activity-empty`);
+
+    // Mock limited role: groups with zero allowed actions (Power, Run) are hidden; remaining groups show cleanly.
+    await p.goto(`${server.url}/?mock=limited#/actions`, { waitUntil: 'domcontentloaded' });
+    await p.locator('.tile', { hasText: 'Browse' }).waitFor();
+    assert.equal(await p.locator('.label', { hasText: /^Power$/i }).count(), 0, 'Power group should be hidden when none allowed');
+    assert.equal(await p.locator('.label', { hasText: /^Run$/i }).count(), 0, 'Run group should be hidden when none allowed');
+    await assertNoToolNames(p, `mock ${label} actions limited`);
+    await maybeShot(p, `mock-${label}-dark-actions-limited`);
+
+    // Mock role with zero actions allowed anywhere: one calm sentence.
+    await p.goto(`${server.url}/?mock=none#/actions`, { waitUntil: 'domcontentloaded' });
+    await p.getByText('This device is not allowed to run actions here.').waitFor();
+    await assertNoToolNames(p, `mock ${label} actions empty`);
+    await maybeShot(p, `mock-${label}-dark-actions-empty`);
+
+    // Mock pairing start screen.
+    await p.goto(`${server.url}/?mock=pair`, { waitUntil: 'domcontentloaded' });
+    await p.getByRole('heading', { name: 'Pair this device' }).waitFor();
+    await tracker.waitForFn(
+      p,
+      () => {
+        const el = document.querySelector('label.field input');
+        return el && el.value === 'My phone';
+      },
+      null,
+      'pair screen prefilled device name My phone',
+    );
+    await maybeShot(p, `mock-${label}-dark-start-pair`);
+
+    if (SHOTS_DIR) {
+      await p.goto(`${server.url}/?mock#/machines/tower`, { waitUntil: 'domcontentloaded' });
+      await p.locator('.ov-rows').waitFor();
+      await setTheme(p, 'dark');
+      await maybeShot(p, `mock-${label}-dark-overview`);
+      await setTheme(p, 'light');
+      await maybeShot(p, `mock-${label}-light-overview`);
+      await setTheme(p, 'dark');
+
+      await p.goto(`${server.url}/?mock#/machines/tower/command`, { waitUntil: 'domcontentloaded' });
+      await p.locator('input[aria-label="Command"]').fill('df -h /');
+      await p.locator('form.prompt button[type="submit"]').click();
+      await p.locator('pre.out').getByText('/dev/nvme0n1p5').waitFor();
+      await maybeShot(p, `mock-${label}-dark-command`);
+      await setTheme(p, 'light');
+      await maybeShot(p, `mock-${label}-light-command`);
+      await setTheme(p, 'dark');
+
+      await p.goto(`${server.url}/?mock#/settings`, { waitUntil: 'domcontentloaded' });
+      await p.getByText('Technical details').waitFor();
+      await maybeShot(p, `mock-${label}-dark-settings`);
+      await setTheme(p, 'light');
+      await maybeShot(p, `mock-${label}-light-settings`);
+      await setTheme(p, 'dark');
+
+      await p.goto(`${server.url}/?mock#/settings/appearance`, { waitUntil: 'domcontentloaded' });
+      await p.getByText('Accent').waitFor();
+      await maybeShot(p, `mock-${label}-dark-appearance`);
+      await setTheme(p, 'light');
+      await maybeShot(p, `mock-${label}-light-appearance`);
+    }
+  });
+}
 
 browserTest(
   'fast start with an offline dual-boot machine paints immediately and keeps known-off machines calm on reload',
@@ -903,324 +887,306 @@ browserTest(
   },
 );
 
-browserTest(
-  'fleet connections routes, identity-change acceptance, pairing sync notice, and role invite delivery',
-  { timeout: 120_000 },
-  async (_t, tracker) => {
-    assert.ok(fs.existsSync(LEGION_BIN), `Release binary not found at ${LEGION_BIN}`);
-    const root = makeWorkRoot();
-    const fleet = setupFleet(root);
-    const server = await startServer(fleet.towerHome, fleet.towerUser);
-    tracker.setServerStderr(server.getStderr);
-    const browser = await launchBrowser();
+// Every page below starts from its own `?mock=` address.
+function fleetConnectionsTest(name, run) {
+  servedTest(`fleet connections: ${name}`, async ({ server, open }) => {
+    await run({ p: await open('fleet-connections'), server });
+  });
+}
 
-    const consoleErrors = [];
-    const pageErrors = [];
+fleetConnectionsTest('paired machines, a changed identity, and Review', async ({ p, server }) => {
+  // 1. Pairing from StartView shows plain fleet sync summary on Machines ONLY (not repeated on Connections).
+  await p.goto(`${server.url}/?mock=pair`, { waitUntil: 'domcontentloaded' });
+  await p.getByRole('button', { name: 'Paste invite' }).click();
+  await p.locator('textarea').fill('legion-invite-1.mock.test');
+  await p.getByRole('button', { name: 'Pair device' }).click();
+  await p.getByText('Paired with tower and shared with pi.').waitFor({ timeout: 5000 });
+  await p.getByText('studio did not answer and will get this device at the next sync.').waitFor();
+  await assertNoToolNames(p, 'post-pair sync summary plain');
 
-    try {
-      const ctx = await browser.newContext({
-        viewport: { width: 390, height: 844 },
-        colorScheme: 'dark',
-      });
-      const p = tracker.attach(await ctx.newPage(), {
-        label: 'fleet-connections',
-        collectConsole: consoleErrors,
-        collectPage: pageErrors,
-      });
+  await p.locator('header.top a[aria-label="Settings"]').click();
+  await p.locator('a.row', { hasText: 'Connections' }).click();
+  await p.getByText('Paired machines').waitFor();
+  assert.equal(
+    await p.getByText('Paired with tower and shared with pi.').count(),
+    0,
+    'Pairing sync notice must appear only on the screen the user landed on, not repeated on Connections',
+  );
 
-    // 1. Pairing from StartView shows plain fleet sync summary on Machines ONLY (not repeated on Connections).
-    await p.goto(`${server.url}/?mock=pair`, { waitUntil: 'domcontentloaded' });
-    await p.getByRole('button', { name: 'Paste invite' }).click();
-    await p.locator('textarea').fill('legion-invite-1.mock.test');
-    await p.getByRole('button', { name: 'Pair device' }).click();
-    await p.getByText('Paired with tower and shared with pi.').waitFor({ timeout: 5000 });
-    await p.getByText('studio did not answer and will get this device at the next sync.').waitFor();
-    await assertNoToolNames(p, 'post-pair sync summary plain');
+  // 2. Settings -> Connections shows direct, relay, unsynced (plain hint), and Review-only
+  //    identity-changed link (NEVER an inline Accept button on Connections list!).
+  await p.goto(`${server.url}/?mock=fleet,enrol#/settings/connections`, { waitUntil: 'domcontentloaded' });
+  await p.getByText('Paired machines').waitFor();
+  await p.locator('a.row[href="#/settings/connections/node/pi"]').getByText('directly').waitFor();
+  await p.locator('a.row[href="#/settings/connections/node/studio"]').getByText('not yet: tower has not passed this device on to it').waitFor();
+  await p.locator('a.row[href="#/settings/connections/node/studio"]').getByText('Ask the owner to sync the machines').waitFor();
+  await p.getByText('Reached through another machine').waitFor();
+  await p.locator('.row', { hasText: 'nas' }).getByText('through tower').waitFor();
+  await p.getByText('Identity changed for mini').waitFor();
+  assert.equal(
+    await p.getByRole('button', { name: 'Accept new identity' }).count(),
+    0,
+    'Connections list must never show an inline Accept button',
+  );
+  // "Devices that may come in" in plain mode shows plain access wording, NEVER `device:...`.
+  const connectionsText = await p.locator('main.main').innerText();
+  assert.ok(
+    !connectionsText.includes('device:my-phone'),
+    `Raw device principal leaked in plain Connections: ${connectionsText}`,
+  );
+  await assertNoToolNames(p, 'fleet connections plain');
 
-    await p.locator('header.top a[aria-label="Settings"]').click();
-    await p.locator('a.row', { hasText: 'Connections' }).click();
-    await p.getByText('Paired machines').waitFor();
-    assert.equal(
-      await p.getByText('Paired with tower and shared with pi.').count(),
-      0,
-      'Pairing sync notice must appear only on the screen the user landed on, not repeated on Connections',
-    );
+  // Open a learned machine's connection page (`pi`) in plain mode and assert zero tool names.
+  await p.locator('a.row[href="#/settings/connections/node/pi"]').click();
+  await p.getByText('Learned from').waitFor();
+  await p.getByText('tower').first().waitFor();
+  await assertNoToolNames(p, 'learned machine connection page plain');
+  await p.locator('header.top button[aria-label="Back"]').click();
+  await p.getByText('Identity changed for mini').waitFor();
 
-    // 2. Settings -> Connections shows direct, relay, unsynced (plain hint), and Review-only
-    //    identity-changed link (NEVER an inline Accept button on Connections list!).
-    await p.goto(`${server.url}/?mock=fleet,enrol#/settings/connections`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('Paired machines').waitFor();
-    await p.locator('a.row[href="#/settings/connections/node/pi"]').getByText('directly').waitFor();
-    await p.locator('a.row[href="#/settings/connections/node/studio"]').getByText('not yet: tower has not passed this device on to it').waitFor();
-    await p.locator('a.row[href="#/settings/connections/node/studio"]').getByText('Ask the owner to sync the machines').waitFor();
-    await p.getByText('Reached through another machine').waitFor();
-    await p.locator('.row', { hasText: 'nas' }).getByText('through tower').waitFor();
-    await p.getByText('Identity changed for mini').waitFor();
-    assert.equal(
-      await p.getByRole('button', { name: 'Accept new identity' }).count(),
-      0,
-      'Connections list must never show an inline Accept button',
-    );
-    // "Devices that may come in" in plain mode shows plain access wording, NEVER `device:...`.
-    const connectionsText = await p.locator('main.main').innerText();
-    assert.ok(
-      !connectionsText.includes('device:my-phone'),
-      `Raw device principal leaked in plain Connections: ${connectionsText}`,
-    );
-    await assertNoToolNames(p, 'fleet connections plain');
+  // Open identity-changed machine (`mini`) via Review: verify old & new fingerprints AND changed
+  // address/port are displayed BEFORE Accept new identity, then accept cleanly.
+  await p.getByRole('link', { name: 'Review' }).first().click();
+  await p.getByText('Previous fingerprint').waitFor();
+  await p.getByText('SHA256:oldMiniKey1111111111111111111111111111111').waitFor();
+  await p.getByText('Reported fingerprint').waitFor();
+  await p.getByText('SHA256:newMiniKey2222222222222222222222222222222').waitFor();
+  await p.getByText('mini.example.net').waitFor();
+  await p.getByText('mini-new.example.net').waitFor();
+  await p.getByText('2222', { exact: true }).waitFor();
+  await assertNoToolNames(p, 'identity-changed connection page plain');
 
-    // Open a learned machine's connection page (`pi`) in plain mode and assert zero tool names.
-    await p.locator('a.row[href="#/settings/connections/node/pi"]').click();
-    await p.getByText('Learned from').waitFor();
-    await p.getByText('tower').first().waitFor();
-    await assertNoToolNames(p, 'learned machine connection page plain');
-    await p.locator('header.top button[aria-label="Back"]').click();
-    await p.getByText('Identity changed for mini').waitFor();
+  await p.getByRole('button', { name: 'Accept new identity' }).click();
+  await p.getByText('Identity changed for mini').waitFor({ state: 'hidden' });
+  await p.getByText('directly').waitFor();
+});
 
-    // Open identity-changed machine (`mini`) via Review: verify old & new fingerprints AND changed
-    // address/port are displayed BEFORE Accept new identity, then accept cleanly.
-    await p.getByRole('link', { name: 'Review' }).first().click();
-    await p.getByText('Previous fingerprint').waitFor();
-    await p.getByText('SHA256:oldMiniKey1111111111111111111111111111111').waitFor();
-    await p.getByText('Reported fingerprint').waitFor();
-    await p.getByText('SHA256:newMiniKey2222222222222222222222222222222').waitFor();
-    await p.getByText('mini.example.net').waitFor();
-    await p.getByText('mini-new.example.net').waitFor();
-    await p.getByText('2222', { exact: true }).waitFor();
-    await assertNoToolNames(p, 'identity-changed connection page plain');
+fleetConnectionsTest('identity reports that offer no Accept, a reserved name, and the sync hint', async ({ p, server }) => {
+  // Paired machine with an identity-change report is informational only (no Accept button).
+  await p.goto(`${server.url}/?mock=fleet,pairedchg#/settings/connections/node/tower`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await p.getByText('Identity changed for tower').waitFor();
+  assert.equal(
+    await p.getByRole('button', { name: 'Accept new identity' }).count(),
+    0,
+    'Directly paired machine must never offer Accept new identity',
+  );
+  await p.getByRole('button', { name: 'Dismiss' }).waitFor();
+  await assertNoToolNames(p, 'paired identity-changed page plain');
 
-    await p.getByRole('button', { name: 'Accept new identity' }).click();
-    await p.getByText('Identity changed for mini').waitFor({ state: 'hidden' });
-    await p.getByText('directly').waitFor();
+  // Conflicting reports on a learned machine block Accept new identity.
+  await p.goto(`${server.url}/?mock=fleet,conflict#/settings/connections/node/mini`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await p.getByText('Conflicting reports').waitFor();
+  assert.equal(
+    await p.getByRole('button', { name: 'Accept new identity' }).count(),
+    0,
+    'Conflicting reports must block Accept new identity',
+  );
+  await assertNoToolNames(p, 'conflicting identity-changed page plain');
 
-    // Paired machine with an identity-change report is informational only (no Accept button).
-    await p.goto(`${server.url}/?mock=fleet,pairedchg#/settings/connections/node/tower`, {
-      waitUntil: 'domcontentloaded',
-    });
-    await p.getByText('Identity changed for tower').waitFor();
-    assert.equal(
-      await p.getByRole('button', { name: 'Accept new identity' }).count(),
-      0,
-      'Directly paired machine must never offer Accept new identity',
-    );
-    await p.getByRole('button', { name: 'Dismiss' }).waitFor();
-    await assertNoToolNames(p, 'paired identity-changed page plain');
+  // A paired machine stored under `local` (the name kept for this computer) is flagged on the
+  // list and offers one Forget connection, inside its notice.
+  await p.goto(`${server.url}/?mock=reservedlocal#/settings/connections`, { waitUntil: 'domcontentloaded' });
+  await p.getByText('A paired machine uses the name local').waitFor();
+  await p.locator('a.row', { hasText: 'Uses the name kept for this computer' }).getByText('Review').waitFor();
+  await p.locator('.notice', { hasText: 'A paired machine uses the name local' }).getByRole('link', { name: 'Review' }).click();
+  const reservedNotice = p.locator('.notice', { hasText: 'This machine uses the name kept for this computer' });
+  await reservedNotice.waitFor();
+  assert.equal(await p.getByRole('button', { name: 'Forget connection' }).count(), 1);
+  await reservedNotice.getByRole('button', { name: 'Forget connection' }).click();
+  await p.locator('.sheet').getByRole('button', { name: 'Forget connection' }).click();
+  await p.getByText('A paired machine uses the name local').waitFor({ state: 'hidden' });
+  await assertNoToolNames(p, 'reserved-name connection plain');
 
-    // Conflicting reports on a learned machine block Accept new identity.
-    await p.goto(`${server.url}/?mock=fleet,conflict#/settings/connections/node/mini`, {
-      waitUntil: 'domcontentloaded',
-    });
-    await p.getByText('Conflicting reports').waitFor();
-    assert.equal(
-      await p.getByRole('button', { name: 'Accept new identity' }).count(),
-      0,
-      'Conflicting reports must block Accept new identity',
-    );
-    await assertNoToolNames(p, 'conflicting identity-changed page plain');
+  // 3. Technical mode shows the exact fleet.sync hint for unsynced machines.
+  await p.goto(`${server.url}/?mock=fleet,tech#/settings/connections`, { waitUntil: 'domcontentloaded' });
+  await p.locator('a.row', { hasText: 'studio' }).getByText('legion fleet.sync').waitFor();
+});
 
-    // A paired machine stored under `local` (the name kept for this computer) is flagged on the
-    // list and offers one Forget connection, inside its notice.
-    await p.goto(`${server.url}/?mock=reservedlocal#/settings/connections`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('A paired machine uses the name local').waitFor();
-    await p.locator('a.row', { hasText: 'Uses the name kept for this computer' }).getByText('Review').waitFor();
-    await p.locator('.notice', { hasText: 'A paired machine uses the name local' }).getByRole('link', { name: 'Review' }).click();
-    const reservedNotice = p.locator('.notice', { hasText: 'This machine uses the name kept for this computer' });
-    await reservedNotice.waitFor();
-    assert.equal(await p.getByRole('button', { name: 'Forget connection' }).count(), 1);
-    await reservedNotice.getByRole('button', { name: 'Forget connection' }).click();
-    await p.locator('.sheet').getByRole('button', { name: 'Forget connection' }).click();
-    await p.getByText('A paired machine uses the name local').waitFor({ state: 'hidden' });
-    await assertNoToolNames(p, 'reserved-name connection plain');
+fleetConnectionsTest('inviting a device, its role, and where it was delivered', async ({ p, server }) => {
+  // 4. "Let another device in" — primary `device.roles` path: offers node-supplied role
+  //    descriptions, owner-strength switch, and reports fleet delivery.
+  await p.goto(`${server.url}/?mock=fleet,enrol#/settings/connections/invite`, { waitUntil: 'domcontentloaded' });
+  const roleSelect = p.locator('label.field select').last();
+  await roleSelect.waitFor();
+  await p.getByText('Name for this device').waitFor();
+  await p.getByText('Look only (read status and files, change nothing).').waitFor();
+  await assertNoToolNames(p, 'fleet invite plain observer via device.roles');
 
-    // 3. Technical mode shows the exact fleet.sync hint for unsynced machines.
-    await p.goto(`${server.url}/?mock=fleet,tech#/settings/connections`, { waitUntil: 'domcontentloaded' });
-    await p.locator('a.row', { hasText: 'studio' }).getByText('legion fleet.sync').waitFor();
+  // Selecting owner reveals the Allow full owner access switch and disables Make invite until ticked.
+  await p.locator('label.field input[type="text"]').fill('tablet');
+  await roleSelect.selectOption('owner');
+  await p.getByText('Allow full owner access').waitFor();
+  const makeBtn = p.getByRole('button', { name: 'Make invite' });
+  assert.equal(await makeBtn.isDisabled(), true, 'Owner invite must stay disabled until Allow full owner access is ticked');
+  await p.locator('label.row-switch input[type="checkbox"]').check();
+  assert.equal(await makeBtn.isDisabled(), false);
 
-    // 4. "Let another device in" — primary `device.roles` path: offers node-supplied role
-    //    descriptions, owner-strength switch, and reports fleet delivery.
-    await p.goto(`${server.url}/?mock=fleet,enrol#/settings/connections/invite`, { waitUntil: 'domcontentloaded' });
-    const roleSelect = p.locator('label.field select').last();
-    await roleSelect.waitFor();
-    await p.getByText('Name for this device').waitFor();
-    await p.getByText('Look only (read status and files, change nothing).').waitFor();
-    await assertNoToolNames(p, 'fleet invite plain observer via device.roles');
+  // Switch back to operator and create invite; auto-enrol completes and shows fleet delivery.
+  await roleSelect.selectOption('operator');
+  await p
+    .getByText('Operate (read, change files, and run commands — as strong as this account).')
+    .waitFor();
+  await makeBtn.click();
+  await p.getByText('tablet is paired.').waitFor({ timeout: 5000 });
+  await p.getByText('Received by pi and tower. laptop, nas and studio will get it at the next sync.').waitFor();
+  await assertNoToolNames(p, 'fleet invite paired delivery plain');
 
-    // Selecting owner reveals the Allow full owner access switch and disables Make invite until ticked.
-    await p.locator('label.field input[type="text"]').fill('tablet');
-    await roleSelect.selectOption('owner');
-    await p.getByText('Allow full owner access').waitFor();
-    const makeBtn = p.getByRole('button', { name: 'Make invite' });
-    assert.equal(await makeBtn.isDisabled(), true, 'Owner invite must stay disabled until Allow full owner access is ticked');
-    await p.locator('label.row-switch input[type="checkbox"]').check();
-    assert.equal(await makeBtn.isDisabled(), false);
+  // 5. Fallback policy.toml path (`noroles`): still loads roles and plain descriptions from live policy.
+  await p.goto(`${server.url}/?mock=fleet,noroles#/settings/connections/invite`, {
+    waitUntil: 'domcontentloaded',
+  });
+  const fallbackSelect = p.locator('label.field select').last();
+  await fallbackSelect.waitFor();
+  await p.getByText('Look only (read status and files, change nothing).').waitFor();
+  await assertNoToolNames(p, 'fleet invite fallback policy.toml plain');
 
-    // Switch back to operator and create invite; auto-enrol completes and shows fleet delivery.
-    await roleSelect.selectOption('operator');
-    await p
-      .getByText('Operate (read, change files, and run commands — as strong as this account).')
-      .waitFor();
-    await makeBtn.click();
-    await p.getByText('tablet is paired.').waitFor({ timeout: 5000 });
-    await p.getByText('Received by pi and tower. laptop, nas and studio will get it at the next sync.').waitFor();
-    await assertNoToolNames(p, 'fleet invite paired delivery plain');
+  // 6. Refusal path (`noroles,denyread`): says plainly this device may not see the roles.
+  await p.goto(`${server.url}/?mock=fleet,noroles,denyread#/settings/connections/invite`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await p.getByText('This device may not see the roles on tower; ask the owner.').waitFor();
+  await assertNoToolNames(p, 'fleet invite policy refused plain');
 
-    // 5. Fallback policy.toml path (`noroles`): still loads roles and plain descriptions from live policy.
-    await p.goto(`${server.url}/?mock=fleet,noroles#/settings/connections/invite`, {
-      waitUntil: 'domcontentloaded',
-    });
-    const fallbackSelect = p.locator('label.field select').last();
-    await fallbackSelect.waitFor();
-    await p.getByText('Look only (read status and files, change nothing).').waitFor();
-    await assertNoToolNames(p, 'fleet invite fallback policy.toml plain');
+  // 6b. Switching to a target whose tool catalogue cannot be read (`mini`) says so instead of
+  //     falling back to another machine's catalogue.
+  const machineSelect = p.locator('label.field:has-text("Machine") select');
+  await machineSelect.selectOption('mini');
+  await p.getByText('Could not read what mini supports right now.').waitFor();
+  assert.equal(
+    await p.getByRole('button', { name: 'Make invite' }).count(),
+    0,
+    'Invite form must not fall back to another machine catalogue when target catalogue fails',
+  );
+  await assertNoToolNames(p, 'fleet invite target catalogue error plain');
+});
 
-    // 6. Refusal path (`noroles,denyread`): says plainly this device may not see the roles.
-    await p.goto(`${server.url}/?mock=fleet,noroles,denyread#/settings/connections/invite`, {
-      waitUntil: 'domcontentloaded',
-    });
-    await p.getByText('This device may not see the roles on tower; ask the owner.').waitFor();
-    await assertNoToolNames(p, 'fleet invite policy refused plain');
+fleetConnectionsTest('an unreachable node, disagreement, a refused route, and a run on all machines', async ({ p, server }) => {
+  // 7. Unreachable selected node (`aoff`): keeps selected node (`tower`) shown as unreachable
+  //    with its last known role marked "as of <when>", never adopting answering peer (`pi`).
+  await p.goto(`${server.url}/?mock=fleet,aoff#/settings/device`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await p.getByText('tower is unreachable right now.').waitFor();
+  await p.getByText(/as of /i).first().waitFor();
+  await p.getByText('tower (unreachable)').waitFor();
+  await assertNoToolNames(p, 'offline selected node device page plain');
 
-    // 6b. Switching to a target whose tool catalogue cannot be read (`mini`) says so instead of
-    //     falling back to another machine's catalogue.
-    const machineSelect = p.locator('label.field:has-text("Machine") select');
-    await machineSelect.selectOption('mini');
-    await p.getByText('Could not read what mini supports right now.').waitFor();
-    assert.equal(
-      await p.getByRole('button', { name: 'Make invite' }).count(),
-      0,
-      'Invite form must not fall back to another machine catalogue when target catalogue fails',
-    );
-    await assertNoToolNames(p, 'fleet invite target catalogue error plain');
+  // 8. Real introducer disagreement (`disagree`): plain wording in Connections, with per-reporter
+  //    host/port/fingerprint detail in technical mode.
+  await p.goto(`${server.url}/?mock=fleet,disagree#/settings/connections`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await p.getByText('tower and pi describe studio differently; not connecting to it directly').waitFor();
+  await assertNoToolNames(p, 'fleet connections disagreement plain');
+  await p.goto(`${server.url}/?mock=fleet,disagree,tech#/settings/connections`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await p.getByText('tower and pi describe studio differently; not connecting to it directly').waitFor();
+  await p.getByText(/SHA256:studioTowerKey1111/).waitFor();
+  await p.getByText(/SHA256:studioPiKey2222/).waitFor();
 
-    // 7. Unreachable selected node (`aoff`): keeps selected node (`tower`) shown as unreachable
-    //    with its last known role marked "as of <when>", never adopting answering peer (`pi`).
-    await p.goto(`${server.url}/?mock=fleet,aoff#/settings/device`, {
-      waitUntil: 'domcontentloaded',
-    });
-    await p.getByText('tower is unreachable right now.').waitFor();
-    await p.getByText(/as of /i).first().waitFor();
-    await p.getByText('tower (unreachable)').waitFor();
-    await assertNoToolNames(p, 'offline selected node device page plain');
+  // 8b. Relayed machine (`nas`) with a learn rejection (`reject`): plain mode shows only one
+  //     short line ("Through tower") and hides the rejection reason; Technical details reveals
+  //     the learn rejection reason on that machine's row.
+  await p.goto(`${server.url}/?mock=fleet,reject#/settings/connections`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await p.locator('.row', { hasText: 'nas' }).getByText('Through tower').waitFor();
+  const plainRejectText = await p.locator('main.main').innerText();
+  assert.ok(
+    !plainRejectText.includes('name_mismatch') && !plainRejectText.includes('someones-nas'),
+    `Learn rejection reason must stay hidden when Technical details is off:\n${plainRejectText}`,
+  );
+  await p.goto(`${server.url}/?mock=fleet,reject,tech#/settings/connections`, {
+    waitUntil: 'domcontentloaded',
+  });
+  await p.getByText(/Direct route skipped \(name_mismatch\): nas calls itself someones-nas\./).waitFor();
 
-    // 8. Real introducer disagreement (`disagree`): plain wording in Connections, with per-reporter
-    //    host/port/fingerprint detail in technical mode.
-    await p.goto(`${server.url}/?mock=fleet,disagree#/settings/connections`, {
-      waitUntil: 'domcontentloaded',
-    });
-    await p.getByText('tower and pi describe studio differently; not connecting to it directly').waitFor();
-    await assertNoToolNames(p, 'fleet connections disagreement plain');
-    await p.goto(`${server.url}/?mock=fleet,disagree,tech#/settings/connections`, {
-      waitUntil: 'domcontentloaded',
-    });
-    await p.getByText('tower and pi describe studio differently; not connecting to it directly').waitFor();
-    await p.getByText(/SHA256:studioTowerKey1111/).waitFor();
-    await p.getByText(/SHA256:studioPiKey2222/).waitFor();
+  // 9. Effectful tool run from Tools with target "all" expands to the explicit list of machine
+  //    names shown in the confirmation sheet and sends that exact array (never literal "all").
+  await p.goto(`${server.url}/?mock=fleet,tech#/actions/all/power.restart`, {
+    waitUntil: 'domcontentloaded',
+  });
+  const onSelect = p.locator('#tool-target-on');
+  await onSelect.waitFor();
+  await onSelect.selectOption('all');
+  await p.getByRole('button', { name: 'Restart tower, pi, studio' }).click();
+  await p.locator('.sheet').getByText('Restart tower, pi, studio now?').waitFor();
+  await p.locator('.sheet .btn.danger').click();
+  await p.locator('.sheet').waitFor({ state: 'hidden' });
+  const lastCall = await p.evaluate(() => window.__LEGION_MOCK_LAST_CALL__);
+  assert.equal(lastCall.tool, 'power.restart');
+  assert.deepEqual(lastCall.on, ['tower', 'pi', 'studio']);
+});
 
-    // 8b. Relayed machine (`nas`) with a learn rejection (`reject`): plain mode shows only one
-    //     short line ("Through tower") and hides the rejection reason; Technical details reveals
-    //     the learn rejection reason on that machine's row.
-    await p.goto(`${server.url}/?mock=fleet,reject#/settings/connections`, {
-      waitUntil: 'domcontentloaded',
-    });
-    await p.locator('.row', { hasText: 'nas' }).getByText('Through tower').waitFor();
-    const plainRejectText = await p.locator('main.main').innerText();
-    assert.ok(
-      !plainRejectText.includes('name_mismatch') && !plainRejectText.includes('someones-nas'),
-      `Learn rejection reason must stay hidden when Technical details is off:\n${plainRejectText}`,
-    );
-    await p.goto(`${server.url}/?mock=fleet,reject,tech#/settings/connections`, {
-      waitUntil: 'domcontentloaded',
-    });
-    await p.getByText(/Direct route skipped \(name_mismatch\): nas calls itself someones-nas\./).waitFor();
+fleetConnectionsTest('update states in About and the notice after an update', async ({ p, server }) => {
+  // 10. Settings -> About -> Updates in browser door explains the browser stays as new as the server.
+  await p.goto(`${server.url}/?mock=basic#/settings/about`, { waitUntil: 'domcontentloaded' });
+  await p.getByText('Updates', { exact: true }).waitFor();
+  await p.getByText('Always up to date').waitFor();
+  await p.getByText(/browser interface is always as new as tower/i).waitFor();
 
-    // 9. Effectful tool run from Tools with target "all" expands to the explicit list of machine
-    //    names shown in the confirmation sheet and sends that exact array (never literal "all").
-    await p.goto(`${server.url}/?mock=fleet,tech#/actions/all/power.restart`, {
-      waitUntil: 'domcontentloaded',
-    });
-    const onSelect = p.locator('#tool-target-on');
-    await onSelect.waitFor();
-    await onSelect.selectOption('all');
-    await p.getByRole('button', { name: 'Restart tower, pi, studio' }).click();
-    await p.locator('.sheet').getByText('Restart tower, pi, studio now?').waitFor();
-    await p.locator('.sheet .btn.danger').click();
-    await p.locator('.sheet').waitFor({ state: 'hidden' });
-    const lastCall = await p.evaluate(() => window.__LEGION_MOCK_LAST_CALL__);
-    assert.equal(lastCall.tool, 'power.restart');
-    assert.deepEqual(lastCall.on, ['tower', 'pi', 'studio']);
+  // 11. Native app mode (`update`): plain mode hides channel/sequence/key, shows Update now & notes;
+  //     Technical details reveals channel, sequence, key fingerprint, and source machine.
+  await p.goto(`${server.url}/?mock=multi,update#/settings/about`, { waitUntil: 'domcontentloaded' });
+  await p.getByText('Version 0.2.0 is ready').waitFor();
+  await p.getByRole('button', { name: 'Update now' }).waitFor();
+  await p.getByText('Update automatically').waitFor();
+  await p.getByText('Automatic fleet updates and faster status refresh.').waitFor();
+  const plainAboutText = await p.locator('main.main').innerText();
+  assert.ok(!plainAboutText.includes('SHA256:MockPreviewKey'), 'Key fingerprint must be hidden when Technical details is off');
+  await assertNoToolNames(p, 'about updates plain');
 
-    // 10. Settings -> About -> Updates in browser door explains the browser stays as new as the server.
-    await p.goto(`${server.url}/?mock=basic#/settings/about`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('Updates', { exact: true }).waitFor();
-    await p.getByText('Always up to date').waitFor();
-    await p.getByText(/browser interface is always as new as tower/i).waitFor();
+  await p.goto(`${server.url}/?mock=multi,update,tech#/settings/about`, { waitUntil: 'domcontentloaded' });
+  await p.getByText('Update details').waitFor();
+  await p.getByText('preview + stable').waitFor();
+  await p.getByText(/SHA256:MockPreviewKey/).waitFor();
 
-    // 11. Native app mode (`update`): plain mode hides channel/sequence/key, shows Update now & notes;
-    //     Technical details reveals channel, sequence, key fingerprint, and source machine.
-    await p.goto(`${server.url}/?mock=multi,update#/settings/about`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('Version 0.2.0 is ready').waitFor();
-    await p.getByRole('button', { name: 'Update now' }).waitFor();
-    await p.getByText('Update automatically').waitFor();
-    await p.getByText('Automatic fleet updates and faster status refresh.').waitFor();
-    const plainAboutText = await p.locator('main.main').innerText();
-    assert.ok(!plainAboutText.includes('SHA256:MockPreviewKey'), 'Key fingerprint must be hidden when Technical details is off');
-    await assertNoToolNames(p, 'about updates plain');
+  // 12. Linux .deb mode (`update-deb`): never offers Update now, shows exact apt-get command
+  //     and verified private copy SHA-256.
+  await p.goto(`${server.url}/?mock=multi,update-deb#/settings/about`, { waitUntil: 'domcontentloaded' });
+  await p.getByText('Version 0.2.0 is available').waitFor();
+  await p.getByText(/sudo apt-get install /).waitFor();
+  await p.getByText(/SHA-256: a{64}/).waitFor();
+  assert.equal(await p.getByRole('button', { name: 'Update now' }).count(), 0);
 
-    await p.goto(`${server.url}/?mock=multi,update,tech#/settings/about`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('Update details').waitFor();
-    await p.getByText('preview + stable').waitFor();
-    await p.getByText(/SHA256:MockPreviewKey/).waitFor();
+  // 12b. Failed update (`update-failed`): plain mode hides raw error detail and offers Try again;
+  //      Technical details exposes raw error detail.
+  await p.goto(`${server.url}/?mock=multi,update-failed#/settings/about`, { waitUntil: 'domcontentloaded' });
+  await p.getByText('Version 0.2.0 did not finish installing.').waitFor();
+  await p.getByRole('button', { name: 'Try again' }).waitFor();
+  assert.ok(
+    !(await p.locator('main.main').innerText()).includes('INSTALL_FAILED_VERIFICATION_FAILURE'),
+    'Raw installer error must stay hidden outside Technical details',
+  );
+  await p.goto(`${server.url}/?mock=multi,update-failed,tech#/settings/about`, { waitUntil: 'domcontentloaded' });
+  await p.getByText('INSTALL_FAILED_VERIFICATION_FAILURE').waitFor();
 
-    // 12. Linux .deb mode (`update-deb`): never offers Update now, shows exact apt-get command
-    //     and verified private copy SHA-256.
-    await p.goto(`${server.url}/?mock=multi,update-deb#/settings/about`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('Version 0.2.0 is available').waitFor();
-    await p.getByText(/sudo apt-get install /).waitFor();
-    await p.getByText(/SHA-256: a{64}/).waitFor();
-    assert.equal(await p.getByRole('button', { name: 'Update now' }).count(), 0);
+  // 12c. Metered pause (`update-metered`) and sequence-0 build (`update-seq0`).
+  await p.goto(`${server.url}/?mock=multi,update-metered#/settings/about`, { waitUntil: 'domcontentloaded' });
+  await p.getByText(/metered connection/i).waitFor();
+  await p.getByRole('button', { name: 'Update now' }).waitFor();
 
-    // 12b. Failed update (`update-failed`): plain mode hides raw error detail and offers Try again;
-    //      Technical details exposes raw error detail.
-    await p.goto(`${server.url}/?mock=multi,update-failed#/settings/about`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('Version 0.2.0 did not finish installing.').waitFor();
-    await p.getByRole('button', { name: 'Try again' }).waitFor();
-    assert.ok(
-      !(await p.locator('main.main').innerText()).includes('INSTALL_FAILED_VERIFICATION_FAILURE'),
-      'Raw installer error must stay hidden outside Technical details',
-    );
-    await p.goto(`${server.url}/?mock=multi,update-failed,tech#/settings/about`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('INSTALL_FAILED_VERIFICATION_FAILURE').waitFor();
+  await p.goto(`${server.url}/?mock=multi,update-seq0,tech#/settings/about`, { waitUntil: 'domcontentloaded' });
+  await p.getByText('Updates disabled in this build').waitFor();
+  await p.getByText('0 (updates disabled)').waitFor();
 
-    // 12c. Metered pause (`update-metered`) and sequence-0 build (`update-seq0`).
-    await p.goto(`${server.url}/?mock=multi,update-metered#/settings/about`, { waitUntil: 'domcontentloaded' });
-    await p.getByText(/metered connection/i).waitFor();
-    await p.getByRole('button', { name: 'Update now' }).waitFor();
-
-    await p.goto(`${server.url}/?mock=multi,update-seq0,tech#/settings/about`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('Updates disabled in this build').waitFor();
-    await p.getByText('0 (updates disabled)').waitFor();
-
-    // 13. Quiet unbordered one-time "Updated to 0.2.0 · What is new" notice on first screen, sheet, and dismiss.
-    await p.goto(`${server.url}/?mock=multi,updated#/machines`, { waitUntil: 'domcontentloaded' });
-    const updateRow = p.locator('.update-note');
-    await updateRow.waitFor();
-    assert.equal(await updateRow.locator('.btn').count(), 0, 'Post-update row must not contain bordered buttons');
-    assert.equal(await p.locator('nav.nav a').count(), 4, 'Root bottom bar has 4 tabs alongside update notice');
-    await maybeShot(p, 'mock-phone-dark-updated');
-    await updateRow.locator('.update-note-link').click();
-    await p.locator('.sheet').getByText('What is new in 0.2.0').waitFor();
-    await p.locator('.sheet').getByText('Automatic fleet updates and faster status refresh.').waitFor();
-    await p.locator('.sheet').getByRole('button', { name: 'Done' }).click();
-    await p.locator('.update-note').waitFor({ state: 'hidden' });
-
-    await ctx.close();
-    assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('\n')}`);
-    assert.deepEqual(consoleErrors, [], `Console/CSP errors: ${consoleErrors.join('\n')}`);
-  } finally {
-    await browser.close();
-    await server.stop();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+  // 13. Quiet unbordered one-time "Updated to 0.2.0 · What is new" notice on first screen, sheet, and dismiss.
+  await p.goto(`${server.url}/?mock=multi,updated#/machines`, { waitUntil: 'domcontentloaded' });
+  const updateRow = p.locator('.update-note');
+  await updateRow.waitFor();
+  assert.equal(await updateRow.locator('.btn').count(), 0, 'Post-update row must not contain bordered buttons');
+  assert.equal(await p.locator('nav.nav a').count(), 4, 'Root bottom bar has 4 tabs alongside update notice');
+  await maybeShot(p, 'mock-phone-dark-updated');
+  await updateRow.locator('.update-note-link').click();
+  await p.locator('.sheet').getByText('What is new in 0.2.0').waitFor();
+  await p.locator('.sheet').getByText('Automatic fleet updates and faster status refresh.').waitFor();
+  await p.locator('.sheet').getByRole('button', { name: 'Done' }).click();
+  await p.locator('.update-note').waitFor({ state: 'hidden' });
 });
 
 browserTest(
@@ -1988,10 +1954,9 @@ function buildLongWebm(sampleBuf, repeatCount = 20, voidBytesPerGap = 1024 * 102
   return Buffer.concat([ebmlHeader, segHeader, seekHead, seekPad, info, tracks, ...bodyParts, cues]);
 }
 
-browserTest(
-  'Files viewer recovers expired and door-restarted video playback, reports honest errors, and switches cleanly to a picture',
-  { timeout: 180_000 },
-  async (_t, tracker) => {
+/** One way a video in the viewer loses its address, against its own `legion serve`. */
+function videoRecoveryTest(name, envExtra, run) {
+  browserTest(`Files viewer video: ${name}`, { timeout: 180_000 }, async (_t, tracker) => {
     assert.ok(fs.existsSync(LEGION_BIN), `Release binary not found at ${LEGION_BIN}`);
     const sampleWebm = fs.readFileSync(path.join(TEST_DIR, 'fixtures', 'sample.webm'));
     const samplePng = fs.readFileSync(path.join(REPO_ROOT, 'apps', 'ui', 'icons', 'icon-512.png'));
@@ -2006,13 +1971,14 @@ browserTest(
     fs.writeFileSync(path.join(mediaDir, 'icon.png'), samplePng);
     fs.writeFileSync(path.join(mediaDir, 'broken.webm'), Buffer.alloc(4096, 0x5a));
 
-    let server = await startServer(fleet.towerHome, fleet.towerUser, {
-      envExtra: {
-        LEGION_CONTENT_TICKET_SLIDING_MS: '2500',
-        LEGION_CONTENT_TICKET_ABSOLUTE_MS: '5000',
-      },
-    });
+    let server = await startServer(fleet.towerHome, fleet.towerUser, { envExtra });
     tracker.setServerStderr(() => server?.getStderr?.());
+    // The page keeps its address, so the door comes back on the same port.
+    async function restartDoor() {
+      const listen = `127.0.0.1:${new URL(server.url).port}`;
+      await server.stop();
+      server = await startServer(fleet.towerHome, fleet.towerUser, { listen });
+    }
     const browser = await launchBrowser({ autoplay: true });
 
     try {
@@ -2131,192 +2097,196 @@ browserTest(
         await page.locator('.viewer video.viewer-video').evaluate((el) => el.pause());
       }
 
-      // ── Part A: Pause video, let short-lived ticket expire, press play -> silent recovery ─────
-      const expState = await openPlayAndPause(paddedHash, 'Part A (expired ticket)');
-      // Poll HEAD until the 5.0s absolute ticket lifetime expires (404) instead of a fixed sleep.
-      await tracker.waitForCondition(
-        'Part A initial ticket to expire (HEAD 404)',
-        async () => {
-          const status = await page.evaluate(async (url) => {
-            const res = await fetch(url, { method: 'HEAD' });
-            return res.status;
-          }, expState.src);
-          return status === 404;
-        },
-        { timeoutMs: 15_000, intervalMs: 250, page },
-      );
-      await playAndAssertSilentRecovery(expState, 'expired ticket');
-
-      // Close the viewer and restart server with normal 15-minute TTL on a fixed port for Part B.
-      tracker.setStep('restart server on fixed port for Part B');
-      await page.locator('.viewer-top button[aria-label="Close"]').click();
-      await page.locator('.viewer').waitFor({ state: 'hidden' });
-      const fixedPort = Number(new URL(server.url).port);
-      await server.stop();
-      server = await startServer(fleet.towerHome, fleet.towerUser, {
-        listen: `127.0.0.1:${fixedPort}`,
-      });
-
-      // ── Part B: Restart the door during a pause, press play -> silent recovery ────────────────
-      const restartState = await openPlayAndPause(paddedHash, 'Part B (door restart)');
-      tracker.setStep('Part B: restart door while paused');
-      await server.stop();
-      server = await startServer(fleet.towerHome, fleet.towerUser, {
-        listen: `127.0.0.1:${fixedPort}`,
-      });
-      await playAndAssertSilentRecovery(restartState, 'door restart');
-
-      // ── Part C1: Corrupt video reachable with HTTP 200 -> 1 recovery, no loop, honest decode msg
-      tracker.setStep('Part C1: corrupt video single-shot recovery and honest decode message');
-      const postsBeforeBroken = contentPosts.length;
-      const brokenHash = `${server.url}/${viewerHashFor('broken.webm')}`;
-      await page.goto(brokenHash, { waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(
-        page.locator('.viewer .said', { hasText: "This browser can't play this kind of video" }),
-        'corrupt video honest decode error message',
-      );
-      await waitForLayoutSettled(page, 4);
-      assert.equal(
-        contentPosts.length - postsBeforeBroken,
-        2,
-        'corrupt video must mint initial address plus at most one fresh recovery address (never loop)',
-      );
-
-      // ── Part C2: Deleted file -> honest "No longer at this path" card (never codec or unreachable) ─
-      const vanishedPath = path.join(mediaDir, 'vanished.webm');
-      fs.writeFileSync(vanishedPath, paddedWebm);
-      const vanishedHash = `${server.url}/${viewerHashFor('vanished.webm')}`;
-      await openPlayAndPause(vanishedHash, 'Part C2 (vanished.webm)', { audit: false });
-
-      // Remove the file and restart the door so both the old ticket and fresh mint fail with not_found.
-      tracker.setStep('Part C2: delete vanished.webm and restart door');
-      fs.unlinkSync(vanishedPath);
-      await server.stop();
-      server = await startServer(fleet.towerHome, fleet.towerUser, {
-        listen: `127.0.0.1:${fixedPort}`,
-      });
-
-      const postsBeforeVanished = contentPosts.length;
-      await page.locator('.viewer video.viewer-video').evaluate((el) => {
-        el.playbackRate = 8;
-        el.play().catch(() => {});
-      });
-      await tracker.waitForLocator(
-        page.locator('.viewer .said', { hasText: 'No longer at this path' }),
-        'Part C2 not_found error message',
-        { timeout: 20_000 },
-      );
-      assert.equal(
-        await page.locator('.viewer .said', { hasText: "can't play this kind of video" }).count(),
-        0,
-        'missing file must not blame video codec',
-      );
-      assert.equal(
-        await page.locator('.viewer .said', { hasText: "Couldn't reach this file" }).count(),
-        0,
-        'missing file must not claim unreachable',
-      );
-      await page.locator('.viewer .said .btn.primary', { hasText: 'Find it' }).waitFor();
-      await page.locator('.viewer .said .btn', { hasText: 'Open folder' }).waitFor();
-      await page.locator('.viewer .said .btn', { hasText: 'Back' }).waitFor();
-      assert.equal(
-        contentPosts.length - postsBeforeVanished,
-        1,
-        'missing file recovery must attempt at most one fresh address',
-      );
-
-      // Restore file on disk and reload -> video loads cleanly.
-      tracker.setStep('Part C2: restore vanished.webm and reload');
-      fs.writeFileSync(vanishedPath, paddedWebm);
-      await page.reload({ waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(page.locator('.viewer video.viewer-video[src]'), 'restored vanished.webm video[src]');
-      await tracker.waitForFn(
+      await run({
         page,
-        () => {
-          const v = document.querySelector('.viewer video.viewer-video');
-          return Boolean(v && v.readyState >= 1 && v.videoWidth === 64 && v.error === null);
-        },
-        null,
-        'restored vanished.webm metadata',
-      );
-
-      // ── Part D: Switch mounted viewer from video to picture via hash change ──────────────────
-      tracker.setStep('Part D: switch mounted viewer from video to picture');
-      const videoHash = `${server.url}/${viewerHashFor('sample.webm')}`;
-      const picHash = viewerHashFor('icon.png');
-      await page.goto(videoHash, { waitUntil: 'domcontentloaded' });
-      await tracker.waitForLocator(page.locator('.viewer video.viewer-video[src]'), 'Part D sample.webm video[src]');
-      await tracker.waitForFn(
-        page,
-        () => {
-          const v = document.querySelector('.viewer video.viewer-video');
-          return Boolean(v && v.readyState >= 1 && v.videoWidth === 64);
-        },
-        null,
-        'Part D sample.webm metadata',
-      );
-
-      // Watch every <img> src rendered inside .viewer during the hash switch.
-      await page.evaluate(() => {
-        window.__seenImgSrcs = [];
-        const record = (node) => {
-          if (node && node.nodeType === 1) {
-            if (node.tagName === 'IMG' && node.getAttribute('src')) {
-              window.__seenImgSrcs.push(node.getAttribute('src'));
-            }
-            if (node.querySelectorAll) {
-              for (const img of node.querySelectorAll('img')) {
-                if (img.getAttribute('src')) window.__seenImgSrcs.push(img.getAttribute('src'));
-              }
-            }
-          }
-        };
-        const viewer = document.querySelector('.viewer');
-        const obs = new MutationObserver((mutations) => {
-          for (const m of mutations) {
-            if (m.type === 'attributes' && m.target.tagName === 'IMG') {
-              record(m.target);
-            }
-            for (const n of m.addedNodes) record(n);
-          }
-        });
-        if (viewer) obs.observe(viewer, { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] });
-        window.__imgObs = obs;
+        tracker,
+        url: server.url,
+        mediaDir,
+        paddedWebm,
+        contentPosts,
+        viewerHashFor,
+        paddedHash,
+        restartDoor,
+        openPlayAndPause,
+        playAndAssertSilentRecovery,
       });
-
-      await page.evaluate((nextHash) => {
-        window.location.hash = nextHash;
-      }, picHash);
-
-      await tracker.waitForFn(
-        page,
-        () => {
-          const img = document.querySelector('.viewer img.viewer-img');
-          return Boolean(img && img.complete && img.naturalWidth === 512 && img.naturalHeight === 512);
-        },
-        null,
-        'Part D icon.png decoded after switch from video',
-      );
-      const seenImgSrcs = await page.evaluate(() => {
-        window.__imgObs?.disconnect();
-        return window.__seenImgSrcs || [];
-      });
-      assert.equal(await page.locator('.viewer .said').count(), 0, 'switching from video to picture must show no error');
-      assert.ok(
-        seenImgSrcs.every((s) => !s.endsWith('/sample.webm')),
-        `<img> must never receive the previous video address even for one frame: ${JSON.stringify(seenImgSrcs)}`,
-      );
-
       assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('\n')}`);
-
       await ctx.close();
     } finally {
       await browser.close();
       await server.stop();
       fs.rmSync(root, { recursive: true, force: true });
     }
-  },
-);
+  });
+}
+
+videoRecoveryTest('a pause past the ticket recovers silently', {
+  LEGION_CONTENT_TICKET_SLIDING_MS: '2500',
+  LEGION_CONTENT_TICKET_ABSOLUTE_MS: '5000',
+}, async ({ page, tracker, paddedHash, openPlayAndPause, playAndAssertSilentRecovery }) => {
+  const expState = await openPlayAndPause(paddedHash, 'expired ticket');
+  // Poll HEAD until the 5.0s absolute ticket lifetime expires (404) instead of a fixed sleep.
+  await tracker.waitForCondition(
+    'initial ticket to expire (HEAD 404)',
+    async () => {
+      const status = await page.evaluate(async (url) => {
+        const res = await fetch(url, { method: 'HEAD' });
+        return res.status;
+      }, expState.src);
+      return status === 404;
+    },
+    { timeoutMs: 15_000, intervalMs: 50, page },
+  );
+  await playAndAssertSilentRecovery(expState, 'expired ticket');
+});
+
+videoRecoveryTest('a door restart during a pause recovers silently', {}, async ({ tracker, paddedHash, restartDoor, openPlayAndPause, playAndAssertSilentRecovery }) => {
+  const restartState = await openPlayAndPause(paddedHash, 'door restart');
+  tracker.setStep('restart door while paused');
+  await restartDoor();
+  await playAndAssertSilentRecovery(restartState, 'door restart');
+});
+
+videoRecoveryTest('a corrupt file gets one more address and an honest message', {}, async ({ page, tracker, url, contentPosts, viewerHashFor }) => {
+  tracker.setStep('corrupt video single-shot recovery and honest decode message');
+  const postsBeforeBroken = contentPosts.length;
+  const brokenHash = `${url}/${viewerHashFor('broken.webm')}`;
+  await page.goto(brokenHash, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(
+    page.locator('.viewer .said', { hasText: "This browser can't play this kind of video" }),
+    'corrupt video honest decode error message',
+  );
+  await waitForLayoutSettled(page, 4);
+  assert.equal(
+    contentPosts.length - postsBeforeBroken,
+    2,
+    'corrupt video must mint initial address plus at most one fresh recovery address (never loop)',
+  );
+});
+
+videoRecoveryTest('a deleted file says that it is gone, not that it cannot play', {}, async ({ page, tracker, url, mediaDir, paddedWebm, contentPosts, viewerHashFor, restartDoor, openPlayAndPause }) => {
+  const vanishedPath = path.join(mediaDir, 'vanished.webm');
+  fs.writeFileSync(vanishedPath, paddedWebm);
+  const vanishedHash = `${url}/${viewerHashFor('vanished.webm')}`;
+  await openPlayAndPause(vanishedHash, 'vanished.webm', { audit: false });
+
+  // Remove the file and restart the door so both the old ticket and fresh mint fail with not_found.
+  tracker.setStep('delete vanished.webm and restart door');
+  fs.unlinkSync(vanishedPath);
+  await restartDoor();
+
+  const postsBeforeVanished = contentPosts.length;
+  await page.locator('.viewer video.viewer-video').evaluate((el) => {
+    el.playbackRate = 8;
+    el.play().catch(() => {});
+  });
+  await tracker.waitForLocator(
+    page.locator('.viewer .said', { hasText: 'No longer at this path' }),
+    'not_found error message',
+    { timeout: 20_000 },
+  );
+  assert.equal(
+    await page.locator('.viewer .said', { hasText: "can't play this kind of video" }).count(),
+    0,
+    'missing file must not blame video codec',
+  );
+  assert.equal(
+    await page.locator('.viewer .said', { hasText: "Couldn't reach this file" }).count(),
+    0,
+    'missing file must not claim unreachable',
+  );
+  await page.locator('.viewer .said .btn.primary', { hasText: 'Find it' }).waitFor();
+  await page.locator('.viewer .said .btn', { hasText: 'Open folder' }).waitFor();
+  await page.locator('.viewer .said .btn', { hasText: 'Back' }).waitFor();
+  assert.equal(
+    contentPosts.length - postsBeforeVanished,
+    1,
+    'missing file recovery must attempt at most one fresh address',
+  );
+
+  // Restore file on disk and reload -> video loads cleanly.
+  tracker.setStep('restore vanished.webm and reload');
+  fs.writeFileSync(vanishedPath, paddedWebm);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('.viewer video.viewer-video[src]'), 'restored vanished.webm video[src]');
+  await tracker.waitForFn(
+    page,
+    () => {
+      const v = document.querySelector('.viewer video.viewer-video');
+      return Boolean(v && v.readyState >= 1 && v.videoWidth === 64 && v.error === null);
+    },
+    null,
+    'restored vanished.webm metadata',
+  );
+});
+
+videoRecoveryTest('switching to a picture never gives it the video address', {}, async ({ page, tracker, url, viewerHashFor }) => {
+  tracker.setStep('switch mounted viewer from video to picture');
+  const videoHash = `${url}/${viewerHashFor('sample.webm')}`;
+  const picHash = viewerHashFor('icon.png');
+  await page.goto(videoHash, { waitUntil: 'domcontentloaded' });
+  await tracker.waitForLocator(page.locator('.viewer video.viewer-video[src]'), 'sample.webm video[src]');
+  await tracker.waitForFn(
+    page,
+    () => {
+      const v = document.querySelector('.viewer video.viewer-video');
+      return Boolean(v && v.readyState >= 1 && v.videoWidth === 64);
+    },
+    null,
+    'sample.webm metadata',
+  );
+
+  // Watch every <img> src rendered inside .viewer during the hash switch.
+  await page.evaluate(() => {
+    window.__seenImgSrcs = [];
+    const record = (node) => {
+      if (node && node.nodeType === 1) {
+        if (node.tagName === 'IMG' && node.getAttribute('src')) {
+          window.__seenImgSrcs.push(node.getAttribute('src'));
+        }
+        if (node.querySelectorAll) {
+          for (const img of node.querySelectorAll('img')) {
+            if (img.getAttribute('src')) window.__seenImgSrcs.push(img.getAttribute('src'));
+          }
+        }
+      }
+    };
+    const viewer = document.querySelector('.viewer');
+    const obs = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === 'attributes' && m.target.tagName === 'IMG') {
+          record(m.target);
+        }
+        for (const n of m.addedNodes) record(n);
+      }
+    });
+    if (viewer) obs.observe(viewer, { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] });
+    window.__imgObs = obs;
+  });
+
+  await page.evaluate((nextHash) => {
+    window.location.hash = nextHash;
+  }, picHash);
+
+  await tracker.waitForFn(
+    page,
+    () => {
+      const img = document.querySelector('.viewer img.viewer-img');
+      return Boolean(img && img.complete && img.naturalWidth === 512 && img.naturalHeight === 512);
+    },
+    null,
+    'icon.png decoded after switch from video',
+  );
+  const seenImgSrcs = await page.evaluate(() => {
+    window.__imgObs?.disconnect();
+    return window.__seenImgSrcs || [];
+  });
+  assert.equal(await page.locator('.viewer .said').count(), 0, 'switching from video to picture must show no error');
+  assert.ok(
+    seenImgSrcs.every((s) => !s.endsWith('/sample.webm')),
+    `<img> must never receive the previous video address even for one frame: ${JSON.stringify(seenImgSrcs)}`,
+  );
+});
 
 const PNG_CRC_TABLE = (() => {
   const table = new Uint32Array(256);
