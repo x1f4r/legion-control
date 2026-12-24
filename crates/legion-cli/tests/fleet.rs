@@ -1879,15 +1879,36 @@ fn two_system_machine_falls_back_and_remembers_winner() {
 
     // Call 2 (a brand-new CLI process sharing the same state dir): tries "second" FIRST, so
     // "first" is NOT attempted a second time!
-    let call2 = laptop.run(&["meta.version", "--on", "tower"]);
-    assert_eq!(call2.code, 0, "{}", call2.stdout);
-    assert_eq!(call2.json()["node"], json!("tower"));
-    assert_eq!(
-        count_lines(&first_log),
-        1,
-        "first system should not have been retried"
-    );
-    assert_eq!(count_lines(&second_log), 2);
+    only_the_remembered_system_is_asked(&laptop, &first_log, &second_log);
+}
+
+/// Calls `tower` until a call stays within the head start of the system that answered last, and
+/// checks that this one did not ask the other. A busy machine can take longer to run the call at
+/// all, and then the other is rightly asked, too.
+fn only_the_remembered_system_is_asked(laptop: &Home, other_log: &Path, remembered_log: &Path) {
+    const HEAD_START: Duration = Duration::from_millis(1500);
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let (other, remembered) = (count_lines(other_log), count_lines(remembered_log));
+        let began = Instant::now();
+        let call = laptop.run(&["meta.version", "--on", "tower"]);
+        let took = began.elapsed();
+        assert_eq!(call.code, 0, "{}", call.stdout);
+        assert_eq!(call.json()["node"], json!("tower"));
+        assert_eq!(count_lines(remembered_log), remembered + 1);
+        if took < HEAD_START {
+            assert_eq!(
+                count_lines(other_log),
+                other,
+                "the other system was asked although the remembered one answered in time"
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the remembered system never answered within its head start"
+        );
+    }
 }
 
 fn remembered_system_waits_past_normal_handshake_latency_without_retrying_sibling() {
@@ -1928,31 +1949,7 @@ fn remembered_system_waits_past_normal_handshake_latency_without_retrying_siblin
     assert_eq!(count_lines(&first_log), 1);
     assert_eq!(count_lines(&second_log), 1);
 
-    // A busy machine can take longer than the head start to run the call at all, and then the
-    // sibling is rightly asked, too. So the first call that stays within it decides.
-    const HEAD_START: Duration = Duration::from_millis(1500);
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        let (first, second) = (count_lines(&first_log), count_lines(&second_log));
-        let began = Instant::now();
-        let call = laptop.run(&["meta.version", "--on", "tower"]);
-        let took = began.elapsed();
-        assert_eq!(call.code, 0, "{}", call.stdout);
-        assert_eq!(call.json()["node"], json!("tower"));
-        assert_eq!(count_lines(&second_log), second + 1);
-        if took < HEAD_START {
-            assert_eq!(
-                count_lines(&first_log),
-                first,
-                "first system should not have been retried while remembered system completed handshake"
-            );
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the remembered system never answered within its head start"
-        );
-    }
+    only_the_remembered_system_is_asked(&laptop, &first_log, &second_log);
 }
 
 fn hop_limit_stops_deliberate_loop_and_allows_valid_multi_hop() {

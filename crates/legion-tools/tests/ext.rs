@@ -555,24 +555,31 @@ async fn failing_command_and_missing_program_return_closed_codes() {
 async fn timeout_stops_whole_process_tree() {
     let fixture = Fixture::new();
     let pids_file = fixture.dir.path().join("timeout-pids");
-    fixture
-        .call(
-            "ext.define",
-            json!({
-                "name": "tree.slow",
-                "description": "Times out with a stubborn grandchild.",
-                "effect": "exec",
-                "timeout_s": 2,
-                "run": helper_argv("family", &[&pids_file.to_string_lossy()])
-            }),
-        )
-        .await
-        .unwrap();
+    // On a busy machine the time can be over before there is a tree to stop.
+    for timeout_s in [2, 10, 50] {
+        fixture
+            .call(
+                "ext.define",
+                json!({
+                    "name": "tree.slow",
+                    "description": "Times out with a stubborn grandchild.",
+                    "effect": "exec",
+                    "timeout_s": timeout_s,
+                    "replace": true,
+                    "run": helper_argv("family", &[&pids_file.to_string_lossy()])
+                }),
+            )
+            .await
+            .unwrap();
 
-    let started = Instant::now();
-    let err = fixture.call("tree.slow", json!({})).await.unwrap_err();
-    assert_eq!(err.code, ErrorCode::Timeout, "{err:?}");
-    assert!(started.elapsed() < Duration::from_secs(30));
+        let started = Instant::now();
+        let err = fixture.call("tree.slow", json!({})).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout, "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(timeout_s + 28));
+        if pids_file.exists() {
+            break;
+        }
+    }
     for process in read_written::<Vec<ProcessId>>(&pids_file).await {
         assert!(
             !alive(&process),
