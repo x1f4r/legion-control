@@ -1257,8 +1257,10 @@ jobs:
         run: |
           set -euo pipefail
           # Beside Xcode, which has a target directory of its own: the node, and then the first boot
-          # of the simulator. That takes two minutes, most of them waiting, and Xcode leaves the
-          # processors half idle by then. The smoke test judges the boot, and repeats it if need be.
+          # of the simulator. That keeps the machine busy for some five minutes, and Xcode waits for
+          # the simulator if it starts first. Even so, all of it took 11 minutes from nothing, and 16
+          # when the simulator started once Xcode was done. The smoke test judges the boot, and
+          # repeats it if need be.
           (
             set -euo pipefail
             xcrun simctl list devices available --json > "$RUNNER_TEMP/sim-devices.json" &
