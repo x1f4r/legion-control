@@ -30,7 +30,9 @@ use std::time::Duration;
 
 use legion_core::config::{BootTarget, NodeFile};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
-use legion_core::{BoxFuture, Ctx, NoArgs, Registry, Tool, ToolError, input_schema, parse_args};
+use legion_core::{
+    BoxFuture, Ctx, LazySpec, NoArgs, Registry, Tool, ToolError, input_schema, parse_args,
+};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -159,7 +161,7 @@ pub fn register_with(registry: &mut Registry, actuator: Arc<dyn Actuator>) {
 /// A tool whose handler is given a value it was registered with, such as the [`Actuator`] the
 /// power tools act through or the fleet handle the fleet-level ones reach other machines with.
 pub struct PowerTool<S, A, O, F> {
-    spec: ToolSpec,
+    spec: LazySpec,
     state: S,
     handler: F,
     types: PhantomData<fn(A) -> O>,
@@ -175,12 +177,7 @@ where
     /// A tool named `name` whose schema comes from `A`, calling `handler` with `state`.
     pub fn new(name: &str, effect: Effect, description: &str, state: S, handler: F) -> Self {
         PowerTool {
-            spec: ToolSpec {
-                name: name.to_owned(),
-                description: description.to_owned(),
-                effect,
-                input_schema: input_schema::<A>(),
-            },
+            spec: LazySpec::new(name, effect, description, input_schema::<A>),
             state,
             handler,
             types: PhantomData,
@@ -196,24 +193,32 @@ where
     F: for<'a> Fn(&'a S, &'a Ctx, A) -> BoxFuture<'a, Result<O, ToolError>> + Send + Sync + 'static,
 {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        self.spec.get()
+    }
+
+    fn name(&self) -> &str {
+        self.spec.name()
+    }
+
+    fn effect(&self) -> Effect {
+        self.spec.effect()
     }
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
-            let args = parse_args::<A>(&self.spec.name, args)?;
+            let args = parse_args::<A>(self.spec.name(), args)?;
             let out = (self.handler)(&self.state, ctx, args).await?;
             match serde_json::to_value(&out) {
                 Ok(value @ Value::Object(_)) => Ok(value),
                 Ok(_) => Err(ErrorBody::new(
                     ErrorCode::Internal,
-                    format!("{} did not return a JSON object.", self.spec.name),
+                    format!("{} did not return a JSON object.", self.spec.name()),
                 )),
                 Err(error) => Err(ErrorBody::new(
                     ErrorCode::Internal,
                     format!(
                         "{} returned a result that cannot be written as JSON: {error}.",
-                        self.spec.name
+                        self.spec.name()
                     ),
                 )),
             }

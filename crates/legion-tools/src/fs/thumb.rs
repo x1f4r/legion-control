@@ -102,8 +102,8 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use legion_core::media::{Category, classify_path};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_core::{
-    Access, BoxFuture, CancellationToken, Ctx, Grant, Registry, Tool, ToolError, input_schema,
-    parse_args,
+    Access, BoxFuture, CancellationToken, Ctx, Grant, LazySpec, Registry, Tool, ToolError,
+    input_schema, parse_args,
 };
 use legion_os::OsError;
 use legion_os::file_id::{self, FileId};
@@ -353,17 +353,25 @@ fn video_pool() -> Arc<FairPool> {
 /// without building an intermediate Rust struct and cloning every base64 thumbnail into a second
 /// [`serde_json::Value`] tree.
 struct ThumbTool {
-    spec: ToolSpec,
+    spec: LazySpec,
 }
 
 impl Tool for ThumbTool {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        self.spec.get()
+    }
+
+    fn name(&self) -> &str {
+        self.spec.name()
+    }
+
+    fn effect(&self) -> Effect {
+        self.spec.effect()
     }
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
-            let parsed = parse_args::<ThumbArgs>(&self.spec.name, args)?;
+            let parsed = parse_args::<ThumbArgs>(self.spec.name(), args)?;
             thumb(ctx, parsed).await
         })
     }
@@ -371,12 +379,12 @@ impl Tool for ThumbTool {
 
 pub(super) fn register(registry: &mut Registry) {
     registry.add(ThumbTool {
-        spec: ToolSpec {
-            name: "fs.thumb".to_owned(),
-            description: "Generate thumbnails for 1 to 32 image, audio or video paths on this node (size 96 to 1024; JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files through their embedded JPEG preview; 64 MiB source cap for pictures read whole, 1 GiB for camera raw, 256 MiB estimated decode memory per image with EXIF/MPF preview fallback for larger JPEGs, audio embedded cover or folder cover fallback with 16 MiB tag cap, out-of-process OS-sandboxed memory-bounded workers, in-flight budget capped at min(512 MiB, effective RAM/8)), returning per-path base64 JPEG (or PNG when transparent) thumbnails or per-path errors in input order, cached in a 256 MiB LRU store in the state directory. Total base64 content in one reply is capped at 12 MiB; once adding the next path would exceed that budget, that path and every later path return retryable busy (details.reason = \"reply_budget\") so the caller can ask for them again.".to_owned(),
-            effect: Effect::Read,
-            input_schema: input_schema::<ThumbArgs>(),
-        },
+        spec: LazySpec::new(
+            "fs.thumb",
+            Effect::Read,
+            "Generate thumbnails for 1 to 32 image, audio or video paths on this node (size 96 to 1024; JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files through their embedded JPEG preview; 64 MiB source cap for pictures read whole, 1 GiB for camera raw, 256 MiB estimated decode memory per image with EXIF/MPF preview fallback for larger JPEGs, audio embedded cover or folder cover fallback with 16 MiB tag cap, out-of-process OS-sandboxed memory-bounded workers, in-flight budget capped at min(512 MiB, effective RAM/8)), returning per-path base64 JPEG (or PNG when transparent) thumbnails or per-path errors in input order, cached in a 256 MiB LRU store in the state directory. Total base64 content in one reply is capped at 12 MiB; once adding the next path would exceed that budget, that path and every later path return retryable busy (details.reason = \"reply_budget\") so the caller can ask for them again.",
+            input_schema::<ThumbArgs>,
+        ),
     });
 }
 

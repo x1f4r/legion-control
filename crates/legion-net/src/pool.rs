@@ -2715,7 +2715,7 @@ impl Router for Fleet {
             };
             // A built-in tool is authorised by this node's own spec wherever it runs; any other
             // tool that runs elsewhere, by the effect the target reports for it.
-            let built_in = node.registry().get(tool).map(|tool| tool.spec().effect);
+            let built_in = node.registry().get(tool).map(|tool| tool.effect());
             let mut effects = Vec::with_capacity(machines.len());
             for machine in machines {
                 let effect = if machine == here {

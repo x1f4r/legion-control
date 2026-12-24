@@ -31,7 +31,7 @@ pub use route::{
     ContentError, ContentRequest, Local, MachineEffects, OpenedContent, RouteOutcome, Router,
     open_local_content,
 };
-pub use tool::{BoxFuture, Handler, NoArgs, Tool, ToolError, input_schema, parse_args};
+pub use tool::{BoxFuture, Handler, LazySpec, NoArgs, Tool, ToolError, input_schema, parse_args};
 
 /// The wire types, so a tool family needs only this crate.
 pub use legion_proto as proto;
