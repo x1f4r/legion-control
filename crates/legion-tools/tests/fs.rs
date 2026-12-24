@@ -4088,14 +4088,7 @@ paths = ["~/projects/**"]
 #[tokio::test]
 async fn thumb_extracts_video_posters_when_ffmpeg_is_installed() {
     // Only run the positive ffmpeg extraction check when `ffmpeg` is present on PATH.
-    let has_ffmpeg = std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_ffmpeg {
+    if !legion_testkit::has_ffmpeg() {
         return;
     }
 
@@ -4234,14 +4227,7 @@ async fn thumb_blocks_ffmpeg_manifest_playlist_symlink_and_http_attacks() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let has_ffmpeg = std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_ffmpeg {
+    if !legion_testkit::has_ffmpeg() {
         return;
     }
 

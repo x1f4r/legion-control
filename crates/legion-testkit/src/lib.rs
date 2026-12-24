@@ -42,6 +42,29 @@ pub fn reply_line(reply: &serde_json::Value) -> String {
     serde_json::to_string(reply).unwrap_or_default()
 }
 
+/// Whether there is an `ffmpeg` for the tests that need one, which check nothing without it. CI sets
+/// `LEGION_REQUIRE_FFMPEG` where it installs one, so that they cannot pass that way there.
+///
+/// # Panics
+///
+/// When there is none although `LEGION_REQUIRE_FFMPEG` is set.
+#[must_use]
+pub fn has_ffmpeg() -> bool {
+    let found = Command::new("ffmpeg")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let required = env::var_os("LEGION_REQUIRE_FFMPEG").is_some_and(|value| !value.is_empty());
+    assert!(
+        found || !required,
+        "LEGION_REQUIRE_FFMPEG is set, but ffmpeg does not run"
+    );
+    found
+}
+
 /// Runs `tests` as the arguments `cargo test` passes ask for. `run` runs the body of one.
 pub fn main<T: Sync>(tests: &[(&'static str, T)], run: impl Fn(&T)) -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();

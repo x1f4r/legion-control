@@ -1100,13 +1100,7 @@ async fn mpeg_ts_sniffing_in_find_and_thumb() {
 
     // Synthetic 188-byte MPEG-TS stream (or real MPEG-TS if ffmpeg is installed).
     let ts_video = home.join("recording.ts");
-    let has_ffmpeg = std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let has_ffmpeg = legion_testkit::has_ffmpeg();
     if has_ffmpeg {
         let status = std::process::Command::new("ffmpeg")
             .args([
@@ -1320,14 +1314,7 @@ fn build_mov_with_dref(secret_name: &str) -> Vec<u8> {
 }
 
 async fn ffmpeg_blocks_dref_and_pixel_bomb() {
-    let has_ffmpeg = std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_ffmpeg {
+    if !legion_testkit::has_ffmpeg() {
         return;
     }
 
@@ -1430,16 +1417,6 @@ async fn ffmpeg_blocks_dref_and_pixel_bomb() {
     );
 }
 
-fn ffmpeg_available() -> bool {
-    std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 fn ffmpeg_has_encoder(name: &str) -> bool {
     std::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
@@ -1451,7 +1428,7 @@ fn ffmpeg_has_encoder(name: &str) -> bool {
 }
 
 async fn video_suite_1080p_4k_hevc10_8k_longgop_and_portrait_rotation() {
-    if !ffmpeg_available() {
+    if !legion_testkit::has_ffmpeg() {
         return;
     }
 

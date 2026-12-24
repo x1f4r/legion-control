@@ -161,6 +161,7 @@ jobs:
     env:
       LEGION_TEST_SINCE_SNAPSHOT: ${{ github.event_name == 'pull_request' && '1' || '' }}
       LEGION_REQUIRE_REAL_BINARY: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+      LEGION_REQUIRE_FFMPEG: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
       # The sealed-session interop test runs this build against a legion from before sealed
       # sessions, as relay and as target, to prove an older peer never hangs either side. The
       # base is pinned to the last main commit without sealed sessions: main itself has them now,
@@ -186,6 +187,14 @@ jobs:
       - name: Ensure sshd is installed (Linux)
         if: runner.os == 'Linux'
         run: sh scripts/ci-sshd.sh
+      # Without it the tests that keep hostile videos and playlists from reaching other files or the
+      # network have nothing to try them on. One system is enough for the arguments ffmpeg is given;
+      # the sandbox around it differs, and has a test of its own on each.
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt
+        with:
+          packages: ffmpeg
       - id: tests
         shell: bash
         run: bash scripts/check.sh rust-tests
