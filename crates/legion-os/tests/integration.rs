@@ -57,6 +57,9 @@ fn main() -> ExitCode {
         ("run_live_streaming_and_head_tail_truncation", || {
             Box::pin(test_run_live_streaming_and_head_tail_truncation())
         }),
+        ("run_keeps_the_output_of_a_program_that_has_ended", || {
+            Box::pin(test_run_keeps_the_output_of_a_program_that_has_ended())
+        }),
         ("run_missing_program_returns_typed_error", || {
             Box::pin(test_run_missing_program_returns_typed_error())
         }),
@@ -1002,6 +1005,26 @@ async fn test_run_live_streaming_and_head_tail_truncation() {
 
     assert_eq!(streamed_out.lock().unwrap().len(), 4000);
     assert_eq!(streamed_err.lock().unwrap().len(), 2000);
+}
+
+/// Whoever takes the output may be slow, and so may a busy machine be with handing it on. What the
+/// program had written before it ended arrives all the same.
+async fn test_run_keeps_the_output_of_a_program_that_has_ended() {
+    let (spec, helper_env) = helper_spec("flood", &["40000", "20000"]);
+    let res = run(RunOptions::new(spec)
+        .envs(helper_env)
+        .on_output(Arc::new(|_| {
+            std::thread::sleep(Duration::from_millis(250));
+        }))
+        .timeout(PATIENCE))
+    .await
+    .unwrap();
+
+    assert!(res.success());
+    assert_eq!(res.stdout.total_bytes, 40_000);
+    assert!(res.stdout.text.ends_with(":TAIL_OUT"));
+    assert_eq!(res.stderr.total_bytes, 20_000);
+    assert!(res.stderr.text.ends_with(":TAIL_ERR"));
 }
 
 async fn test_run_missing_program_returns_typed_error() {
