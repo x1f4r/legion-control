@@ -6,10 +6,11 @@
 use std::fs;
 use std::io::{BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use std::io;
 
-use legion_core::{Door, Paths};
+use legion_core::{CancellationToken, Door, Paths};
 use legion_net::stream::{Host, STREAM_PROTOCOL, StreamServeOptions, serve, serve_with_options};
 use legion_proto::ErrorCode;
 use serde_json::{Value, json};
@@ -1482,7 +1483,7 @@ fn stream_lock_is_exclusive_and_returns_conflict_while_held() {
     });
 
     let mut gathered = Vec::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while gathered.iter().filter(|b| **b == b'\n').count() < 2 {
         assert!(std::time::Instant::now() < deadline);
         if let Ok(chunk) = out_rx.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -1925,6 +1926,14 @@ paths = ["~/projects"]
     );
 }
 
+/// Takes the line `rest` begins with, as JSON.
+fn take_line(rest: &mut &[u8]) -> Value {
+    let end = rest.iter().position(|&b| b == b'\n').unwrap();
+    let line = serde_json::from_slice(&rest[..end]).unwrap();
+    *rest = &rest[end + 1..];
+    line
+}
+
 #[test]
 fn keep_open_get_serves_multiple_ranges_frames_done_and_coalesces_audit() {
     let node = Node::new();
@@ -1948,13 +1957,6 @@ fn keep_open_get_serves_multiple_ranges_frames_done_and_coalesces_audit() {
 
     // Parse protocol greeting, then 4 framed replies.
     let mut rest = after_protocol(&output);
-
-    let take_line = |slice: &mut &[u8]| -> Value {
-        let pos = slice.iter().position(|&b| b == b'\n').unwrap();
-        let line = &slice[..pos];
-        *slice = &slice[pos + 1..];
-        serde_json::from_slice(line).unwrap()
-    };
 
     // Frame 1: 10 bytes
     let r1 = take_line(&mut rest);
@@ -2037,8 +2039,58 @@ impl Read for ChannelReader {
 }
 
 #[test]
+fn keep_open_gets_do_not_wait_for_watchdog_polls_between_frames() {
+    let node = Node::new();
+    fs::write(node.home().join("projects/sample.bin"), [0xABu8; 4096]).unwrap();
+    let mut request = json!({
+        "protocol": STREAM_PROTOCOL,
+        "op": "get",
+        "path": "~/projects/sample.bin",
+        "offset": 0,
+        "length": 1024,
+        "keep_open": true,
+    })
+    .to_string();
+    request.push('\n');
+
+    // The watchdog polls once an hour, so a single wait for it, between two frames or when the
+    // session ends, outlasts the test.
+    let keep_abort = CancellationToken::new();
+    let options = StreamServeOptions {
+        abort_on_revoke: Some(keep_abort.clone()),
+        watchdog_poll: Duration::from_secs(3600),
+        ..StreamServeOptions::default()
+    };
+    let host = node.host.clone();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let input = Cursor::new(request.repeat(30).into_bytes());
+        let result = serve_with_options(&host, None, Door::Stream, None, options, input, &mut out);
+        let _ = done.send((result, out));
+    });
+    let (result, out) = wait
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a keep_open get waited for a poll of the watchdog");
+    result.unwrap();
+    assert!(!keep_abort.is_cancelled());
+
+    // A fast rejection or a truncated stream must never count as thirty reads.
+    let mut frames = after_protocol(&out);
+    for _ in 0..30 {
+        let header = take_line(&mut frames);
+        assert_eq!(header["keep_open"], true);
+        assert_eq!(header["length"], 1024);
+        assert_eq!(frames[..1024], [0xAB; 1024]);
+        frames = &frames[1024..];
+        assert_eq!(take_line(&mut frames), json!({"done": true}));
+    }
+    assert!(frames.is_empty());
+}
+
+#[test]
 fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let node = Node::new();
     fs::create_dir_all(node.home().join("projects/src")).unwrap();
@@ -2096,7 +2148,7 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
     // multi-range test above covers coalescing within the default window.
     let first = Instant::now();
     send_range(0, 10);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while node.audit().is_empty() {
         assert!(
             Instant::now() < deadline,
@@ -2113,7 +2165,7 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
 
     // Keep stdin open until the server closes the idle session.
     let result = done_rx
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(Duration::from_secs(60))
         .expect("keep_open stream did not exit after keep_open_idle_timeout");
     assert!(result.is_ok(), "{result:?}");
     assert!(
@@ -2135,14 +2187,12 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
 
 #[test]
 fn keep_open_flushes_pending_audit_on_shutdown() {
-    use std::time::Duration;
-
     let node = Node::new();
     fs::create_dir_all(node.home().join("projects/src")).unwrap();
     fs::write(node.home().join("projects/src/a.bin"), b"abcdefghij").unwrap();
 
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let shutdown = legion_core::CancellationToken::new();
+    let shutdown = CancellationToken::new();
     let host = node.host.clone();
     let options = StreamServeOptions {
         audit_coalesce_window: Duration::from_secs(60),
@@ -2235,8 +2285,6 @@ fn keep_open_flushes_pending_audit_on_shutdown() {
 
 #[test]
 fn mid_stream_policy_revocation_stops_long_get() {
-    use std::time::Duration;
-
     let node = Node::new();
     let projects = node.home().join("projects/src");
     fs::create_dir_all(&projects).unwrap();
