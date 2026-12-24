@@ -14,7 +14,9 @@ import {
 
 // Deterministic fake measurer: proportional widths per grapheme so tests don't need a browser.
 function makeFakeMeasure(baseWidth = 7) {
+  const known = new Map();
   return (text) => {
+    if (known.has(text)) return known.get(text);
     let w = 0;
     for (const g of toGraphemes(text)) {
       if (g === ' ') w += baseWidth * 0.45;
@@ -24,6 +26,7 @@ function makeFakeMeasure(baseWidth = 7) {
       else if (g.length > 2) w += baseWidth * 1.5; // wide emoji / ZWJ cluster
       else w += baseWidth;
     }
+    known.set(text, w);
     return w;
   };
 }
@@ -52,6 +55,18 @@ function dimPrefixText(res) {
   }
   return out;
 }
+
+test('toGraphemes splits printable ASCII as the segmenter does, and leaves what joins to it', () => {
+  const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  const segments = (text) => Array.from(segmenter.segment(text), (each) => each.segment);
+  const printable = Array.from({ length: 0x7f - 0x20 }, (_, i) => String.fromCharCode(0x20 + i));
+  // Every pair of them, each once.
+  const pairs = printable.map((a) => printable.map((b) => a + b).join('')).join('');
+  assert.deepEqual(toGraphemes(pairs), segments(pairs));
+  for (const text of ['a\r\nb', 'e\u0301.pdf', '1\ufe0f\u20e3.txt', 'a\u200db', '\u{1F1E9}\u{1F1EA}.png']) {
+    assert.deepEqual(toGraphemes(text), segments(text), JSON.stringify(text));
+  }
+});
 
 test('toGraphemes preserves emoji ZWJ clusters, combining marks, and RTL text', () => {
   const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}';
