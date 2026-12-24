@@ -645,6 +645,8 @@ async fn honest_lossy_webp_sizes_and_fits() {
         corpus.push((name.to_owned(), path));
     }
     honest_pictures_become_thumbnails(dir.path(), &corpus, SMALL).await;
+    #[cfg(target_os = "linux")]
+    honest_pictures_become_thumbnails(dir.path(), &corpus, MIDDLE).await;
     honest_pictures_become_thumbnails(dir.path(), &corpus, LARGE).await;
 }
 
