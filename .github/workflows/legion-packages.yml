@@ -100,7 +100,9 @@ jobs:
           sh scripts/retry-fetch.sh -- rustup toolchain install
           sh scripts/retry-fetch.sh -- rustup target add x86_64-unknown-linux-musl
           sh scripts/ci-zstd.sh
+      # Nobody else would use what the weekly run leaves, and all runs share 10 GB.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'schedule'
         with:
           path: |
             ~/.cargo/registry/index/
@@ -212,7 +214,9 @@ jobs:
           sh scripts/retry-fetch.sh -- rustup toolchain install
           sh scripts/retry-fetch.sh -- rustup target add aarch64-unknown-linux-musl
           sh scripts/ci-zstd.sh
+      # Nobody else would use what the weekly run leaves, and all runs share 10 GB.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'schedule'
         with:
           path: |
             ~/.cargo/registry/index/

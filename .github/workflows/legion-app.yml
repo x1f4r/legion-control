@@ -139,8 +139,8 @@ jobs:
       - name: Install sshd
         run: sh scripts/ci-sshd.sh
       # What the app is built from besides our own crates. Main saves these and pull requests read
-      # them, so both have to build in the same way: `debug` in every job, `shipped` for the bundles
-      # of main, and `fast` for those of a pull request and for the updates tried in either.
+      # them, so both have to build in the same way: `debug` in every job and `fast` for the bundles
+      # and updates tried in either. `shipped` is for what the weekly run and one by hand pack.
       - &app_registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -1186,9 +1186,10 @@ jobs:
           chmod +x "$WORK/run-appimage-test.sh"
           WORK="$WORK" DIAG="$DIAG" APP_DATA="$APP_DATA" SEQ1="$SEQ1" SEQ2="$SEQ2" \
             dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" "$WORK/run-appimage-test.sh"
-      # Also when the app then failed its tests, so the next run need not compile them again.
+      # Also when the app then failed its tests, so the next run need not compile them again. GitHub
+      # drops what nobody used for a week, so those of a weekly run would only take space from the others.
       - &release_keep
-        if: ${{ !cancelled() && (steps.build.outcome == 'success' || steps.update.outputs.built == 'true') && steps.release_deps.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name != 'schedule' && (steps.build.outcome == 'success' || steps.update.outputs.built == 'true') && steps.release_deps.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *release_path
@@ -1345,6 +1346,7 @@ jobs:
           sh scripts/ci-zstd.sh
       - *app_registry
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'schedule'
         with:
           path: *mobile_deps
           key: app-ipa-${{ env.SHIPPED == 'true' && 'shipped' || 'fast' }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock', 'scripts/ci-throwaway.sh') }}
