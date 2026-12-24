@@ -139,11 +139,11 @@ test('main builds from nothing and tests everything, and pull requests start fro
   // The snapshot fits only a build with the same revision, and with the settings the action makes.
   const revision = /^ {2}LEGION_BUILD_REV: ([0-9a-f]{12})$/m.exec(checks)[1];
   const node = read('scripts/ci-node.sh');
-  assert.ok(node.includes(`\nLEGION_BUILD_REV=${revision} cargo build --locked --bin legion\n`));
+  assert.ok(node.includes(`\nLEGION_BUILD_REV=${revision} cargo \${LEGION_CARGO_CONFIG:+--config "$LEGION_CARGO_CONFIG"} build --locked --bin legion\n`));
   // The tests' own program only records what it should do to the machine, so no other job may get it.
   assert.doesNotMatch(node, /cargo test/);
   assert.ok(rust.indexOf('ci-node.sh') > rust.indexOf('check.sh rust-tests') && rust.indexOf('ci-node.sh') < rust.indexOf('actions/cache/save@'));
-  assert.match(rustAction, /CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 SOURCE_DATE_EPOCH=\d+ /);
+  assert.match(rustAction, /CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 LEGION_CARGO_CONFIG=\.github\/actions\/rust\/throwaway\.toml /);
   // Whoever only needs the program builds it that way too, rather than most of the workspace again.
   for (const file of workflows.filter(each => /\/(checks|legion-app|legion-e2e)\.yml$/.test(each))) {
     assert.doesNotMatch(read(file), /cargo build --locked --bin legion/, file);
@@ -210,13 +210,19 @@ test('every job a plan can leave out says so when it passed, by the name the pla
   assert.match(job('rust'), /if: \$\{\{ !cancelled\(\) && steps\.e2e\.outcome == 'success' \}\}\n +with:\n +key: \$\{\{ fromJSON\(steps\.plan\.outputs\.keys\)\.e2e \}\}/);
 });
 
-test('no program that ships is linked the way the throwaway ones on Windows are', () => {
-  assert.match(rustAction, /if: runner\.os == 'Windows'\n[^]*?CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld\.exe/);
-  const uses = /uses: \.\/\.github\/actions\/rust$/m;
-  for (const name of ['legion-release', 'legion-packages']) assert.doesNotMatch(read(`.github/workflows/${name}.yml`), uses, name);
-  const windows = jobs(read('.github/workflows/legion-app.yml')).get('windows-desktop').join('\n');
-  assert.match(windows, /runs-on: windows-latest/);
-  assert.doesNotMatch(windows, uses);
+test('no program that people install is built the way the throwaway ones are', () => {
+  const settings = read('.github/actions/rust/throwaway.toml');
+  assert.match(settings, /^\[env\]\nSOURCE_DATE_EPOCH = "\d+"$/m);
+  assert.match(settings, /^\[target\.x86_64-pc-windows-msvc\]\nlinker = "rust-lld\.exe"$/m);
+  // The app workflow uses the action too, and packs previews for people. So nothing reaches a whole
+  // job, and the settings only the two scripts that build what CI itself runs.
+  assert.doesNotMatch(rustAction, /RUSTFLAGS|_LINKER|SOURCE_DATE_EPOCH/);
+  const tracked = spawnSync('git', ['grep', '-lE', 'throwaway\\.toml|LEGION_CARGO_CONFIG'], { cwd: repository, encoding: 'utf8' }).stdout.trim().split('\n');
+  assert.deepEqual(tracked.filter(file => !file.startsWith('tests/')).sort(),
+    ['.github/actions/rust/action.yml', 'scripts/check-rust-tests.mjs', 'scripts/ci-node.sh']);
+  assert.match(read('scripts/ci-node.sh'), /target\/debug\/legion[^]*--bin legion\n/);
+  assert.doesNotMatch(read('scripts/ci-node.sh'), /--release/);
+  assert.doesNotMatch(read('scripts/check-rust-tests.mjs'), /'build'/);
 });
 
 test('the e2e scenario runs for every crate the program is built from', () => {

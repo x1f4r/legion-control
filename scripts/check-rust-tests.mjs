@@ -133,6 +133,8 @@ function start(command, args, options) {
 }
 
 const grouped = process.env.GITHUB_ACTIONS === 'true';
+// How CI has Cargo build, see .github/actions/rust.
+const HOW = process.env.LEGION_CARGO_CONFIG ? ['--config', process.env.LEGION_CARGO_CONFIG] : [];
 
 /** Runs one program and prints its output in one piece when it is over. */
 async function run({ label, command, args = [], cwd, env, idle = false }) {
@@ -168,7 +170,7 @@ async function main(args) {
     && run({ label: 'scripts', command: 'bash', args: ['scripts/check.sh', 'scripts'], cwd: root });
   const began = Date.now();
   const { child, done } = start('cargo',
-    ['test', ...selection, '--locked', '--no-run', '--message-format=json-render-diagnostics'],
+    [...HOW, 'test', ...selection, '--locked', '--no-run', '--message-format=json-render-diagnostics'],
     { stdio: ['ignore', 'pipe', 'inherit'] });
   let tests;
   try {
@@ -203,12 +205,12 @@ async function main(args) {
     label: `${test.pkg}/${test.name}`, command: test.executable, cwd: test.directory,
     env: { CARGO_MANIFEST_DIR: test.directory }, mark: marks.get(test),
   }));
-  queue.push({ label: 'doc tests', command: 'cargo', args: ['test', ...selection, '--locked', '--doc'], cwd: root });
+  queue.push({ label: 'doc tests', command: 'cargo', args: [...HOW, 'test', ...selection, '--locked', '--doc'], cwd: root });
   const results = [];
   const testing = Date.now();
   const lint = clippy && run({
     label: 'clippy', command: 'cargo', cwd: root, idle: true,
-    args: ['clippy', ...selection, '--all-targets', '--locked', '--', '-D', 'warnings'],
+    args: [...HOW, 'clippy', ...selection, '--all-targets', '--locked', '--', '-D', 'warnings'],
   });
   await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, async () => {
     while (queue.length) {

@@ -20,11 +20,10 @@ runs:
   using: composite
   steps:
     # Every job has to build the same way, or none could use what another built. The runners never
-    # reuse incremental state, and debug symbols of throwaway programs serve nobody. With the time of
-    # the build in it, no program would come out the same twice, and a test program that passed is
-    # known by its content.
+    # reuse incremental state, and debug symbols of throwaway programs serve nobody. The rest is for
+    # the scripts that build such programs, since a job may also build one that people install.
     - shell: bash
-      run: printf '%s\n' CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 SOURCE_DATE_EPOCH=1767225600 >> "$GITHUB_ENV"
+      run: printf '%s\n' CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 LEGION_CARGO_CONFIG=.github/actions/rust/throwaway.toml >> "$GITHUB_ENV"
     # The tests write a great many small files, and the system disk of these machines is slow. A
     # directory of its own, since the app trusts no legion it finds below the temporary one.
     - if: runner.os == 'Windows'
@@ -32,15 +31,6 @@ runs:
       run: |
         mkdir -p "$RUNNER_TEMP/tmp"
         printf '%s\n' "TEMP=$RUNNER_TEMP\\tmp" "TMP=$RUNNER_TEMP\\tmp" >> "$GITHUB_ENV"
-    # Some fifty test programs are linked here, each with most of the workspace in it. The linker that
-    # comes with Rust does that faster than Microsoft's, and the debug file rustc asks for whatever
-    # the profile says is as large again as the program. /Brepro keeps the time of linking out of it.
-    # What we ship is built without this action.
-    - if: runner.os == 'Windows'
-      shell: bash
-      run: |
-        printf '%s\n' CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld.exe \
-          'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Clink-arg=/DEBUG:NONE -Clink-arg=/Brepro' >> "$GITHUB_ENV"
     # Cargo unpacks the third-party crates into its registry and rustc reads them from there, so that
     # goes on the other disk too. A junction leaves it where everything else expects it.
     - if: runner.os == 'Windows'
@@ -65,7 +55,7 @@ runs:
           ~/.cargo/git/db/
           target/debug/build/*
           !target/debug/build/legion-*
-        key: rust-crates-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.github/actions/rust/action.yml') }}
+        key: rust-crates-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.github/actions/rust/*') }}
         restore-keys: ${{ github.event_name == 'pull_request' && format('rust-crates-{0}-{1}-', runner.os, runner.arch) || '' }}
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: workspace
