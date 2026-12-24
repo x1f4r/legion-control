@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use legion_xfer::{EntryKind, Hash};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -60,6 +61,10 @@ pub struct RedbIndexStore {
     db: Database,
     schema_version: u32,
     path_label: String,
+    /// The stored `folder_meta` entry, decoded on first read. Only [`IndexStore::apply_batch`]
+    /// writes that entry, through `&mut self`, and it empties this first, so a value found here
+    /// always matches the table.
+    folder_meta: Mutex<Option<Arc<FolderMeta>>>,
 }
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -415,6 +420,7 @@ impl RedbIndexStore {
                 db,
                 schema_version,
                 path_label: path_label.clone(),
+                folder_meta: Mutex::new(None),
             })
         })
     }
@@ -593,19 +599,28 @@ impl IndexStore for RedbIndexStore {
     }
 
     fn load_meta(&self) -> Result<Option<FolderMeta>> {
+        Ok(self.load_shared_meta()?.map(|m| FolderMeta::clone(&m)))
+    }
+
+    fn load_shared_meta(&self) -> Result<Option<Arc<FolderMeta>>> {
         catch_redb(&self.path_label, || {
-            let txn = self
-                .db
-                .begin_read()
-                .map_err(|e| storage_err("begin read", e))?;
-            let table = txn.open_table(META_TABLE).map_err(table_err)?;
-            let Some(guard) = table
-                .get(META_KEY_FOLDER)
-                .map_err(|e| storage_err("read folder_meta", e))?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(decode_json("folder_meta", guard.value())?))
+            let mut decoded = self
+                .folder_meta
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if decoded.is_none() {
+                let txn = self
+                    .db
+                    .begin_read()
+                    .map_err(|e| storage_err("begin read", e))?;
+                let table = txn.open_table(META_TABLE).map_err(table_err)?;
+                *decoded = table
+                    .get(META_KEY_FOLDER)
+                    .map_err(|e| storage_err("read folder_meta", e))?
+                    .map(|g| decode_json("folder_meta", g.value()).map(Arc::new))
+                    .transpose()?;
+            }
+            Ok(decoded.clone())
         })
     }
 
@@ -1014,17 +1029,10 @@ impl RedbIndexStore {
             .db
             .begin_read()
             .map_err(|e| storage_err("begin read", e))?;
-        let meta_table = txn.open_table(META_TABLE).map_err(table_err)?;
-        let (incarnation, snapshot_seq, head_fingerprint) = match meta_table
-            .get(META_KEY_FOLDER)
-            .map_err(|e| storage_err("read folder_meta", e))?
-        {
-            Some(g) => {
-                let m = decode_json::<FolderMeta>("folder_meta", g.value())?;
+        let (incarnation, snapshot_seq, head_fingerprint) =
+            self.load_shared_meta()?.map_or((0, 0, None), |m| {
                 (m.incarnation, m.local_seq, m.head_fingerprint)
-            }
-            None => (0, 0, None),
-        };
+            });
 
         let effective_since = if since_incarnation == incarnation {
             since_seq
@@ -1125,6 +1133,12 @@ impl RedbIndexStore {
     fn apply_batch_inner(&mut self, batch: StoreBatch) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
+        }
+        if batch.folder_meta.is_some() {
+            *self
+                .folder_meta
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner) = None;
         }
         let txn = self
             .db
@@ -1390,5 +1404,65 @@ impl RedbIndexStore {
         txn.commit()
             .map_err(|e| storage_err("commit redb batch", e))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::model::FolderConfig;
+
+    fn write_meta(store: &mut RedbIndexStore, meta: &FolderMeta) {
+        store
+            .apply_batch(StoreBatch {
+                folder_meta: Some(meta.clone()),
+                ..StoreBatch::default()
+            })
+            .unwrap();
+    }
+
+    fn page_head(store: &RedbIndexStore) -> (u64, u64) {
+        let page = store
+            .records_since("pi", 0, 0, PageLimit::from(10))
+            .unwrap();
+        (page.incarnation, page.snapshot_seq)
+    }
+
+    #[test]
+    fn folder_meta_is_decoded_once_and_again_after_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.redb");
+        let mut store = RedbIndexStore::open(&path).unwrap();
+        assert_eq!(store.load_meta().unwrap(), None);
+        assert_eq!(page_head(&store), (0, 0));
+
+        let config = FolderConfig::new("folder", "tower", ["tower".into(), "pi".into()]);
+        let mut meta = FolderMeta::new(&config, 7, "token".to_string());
+        write_meta(&mut store, &meta);
+        let first = store.load_shared_meta().unwrap().unwrap();
+        assert_eq!(*first, meta);
+        assert_eq!(page_head(&store), (7, 0));
+
+        // A batch that leaves the entry alone keeps the decoded value.
+        store
+            .apply_batch(StoreBatch {
+                add_staged_tmps: vec!["a.tmp".to_string()],
+                ..StoreBatch::default()
+            })
+            .unwrap();
+        let second = store.load_shared_meta().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        meta.incarnation = 8;
+        meta.local_seq = 3;
+        write_meta(&mut store, &meta);
+        assert_eq!(store.load_meta().unwrap().as_ref(), Some(&meta));
+        assert_eq!(page_head(&store), (8, 3));
+        assert_eq!(first.incarnation, 7);
+
+        drop(store);
+        let reopened = RedbIndexStore::open(&path).unwrap();
+        assert_eq!(reopened.load_meta().unwrap(), Some(meta));
     }
 }

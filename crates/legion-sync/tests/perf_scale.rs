@@ -2,14 +2,16 @@
 //! - Synthetic 5k / 100k / 500k scan & reconcile benchmarks on `MemoryIndexStore` and `RedbIndexStore`.
 //! - Real-disk apply throughput benchmark (10,000 small files in files/sec and large files in MB/s)
 //!   with group-committed pages on `RealFs` + `RedbIndexStore`.
+//! - Real-disk serving benchmark: a peer pulls files added after the folder joined.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use legion_sync::reconcile::LocalIndexView;
 use legion_sync::{
@@ -685,4 +687,129 @@ fn apply_throughput_10k_small_and_large_files_real_disk() {
         large_secs,
         total_mb / large_secs
     );
+}
+
+/// Serves a real engine to `caller` and adds up the time spent inside each serving call.
+struct TimedServePeer<'a> {
+    engine: &'a SyncEngine<RealFs, RedbIndexStore>,
+    caller: &'a str,
+    member_id: String,
+    records: Cell<Duration>,
+    fetches: Cell<Duration>,
+    fetch_count: Cell<usize>,
+}
+
+impl<'a> TimedServePeer<'a> {
+    fn new(engine: &'a SyncEngine<RealFs, RedbIndexStore>, caller: &'a str) -> Self {
+        Self {
+            engine,
+            caller,
+            member_id: engine.meta().unwrap().local_member,
+            records: Cell::default(),
+            fetches: Cell::default(),
+            fetch_count: Cell::default(),
+        }
+    }
+}
+
+impl Peer for TimedServePeer<'_> {
+    fn member_id(&self) -> &str {
+        &self.member_id
+    }
+
+    fn handshake(
+        &self,
+        caller: &legion_sync::HandshakeHello,
+    ) -> legion_sync::Result<PeerHandshake> {
+        self.engine.serve_handshake(self.caller, caller)
+    }
+
+    fn records_since(
+        &self,
+        since_incarnation: u64,
+        since_seq: u64,
+        limit: legion_sync::PageLimit,
+        _cancel: Option<&AtomicBool>,
+    ) -> legion_sync::Result<RecordsPage> {
+        let t = Instant::now();
+        let page =
+            self.engine
+                .serve_records_since(self.caller, since_incarnation, since_seq, limit);
+        self.records.set(self.records.get() + t.elapsed());
+        page
+    }
+
+    fn fetch_file(
+        &self,
+        path: &str,
+        expected_hash: Hash,
+        options: &FetchOptions,
+    ) -> legion_sync::Result<Box<dyn Read + Send>> {
+        let t = Instant::now();
+        let reader =
+            self.engine
+                .serve_fetch_file_range(self.caller, path, expected_hash, options.offset);
+        self.fetches.set(self.fetches.get() + t.elapsed());
+        self.fetch_count.set(self.fetch_count.get() + 1);
+        reader
+    }
+}
+
+/// Adds `count` files to a folder that has already joined, so the source's folder metadata lists
+/// every one of them as recently created, then lets a peer pull them all.
+fn measure_serving_added_files(count: usize) {
+    let now = Timestamp::new(1_795_608_000, 0);
+    let tmp = bench_real_disk_root();
+    let open = |member: &str| {
+        SyncEngine::open_folder(
+            FolderConfig::new("bench-serve", member, ["src".into(), "dst".into()]),
+            tmp.path().join(member),
+            FileInstanceTokenStore::new(tmp.path().join(format!("{member}-state"))),
+        )
+        .unwrap()
+    };
+    let mut src = open("src");
+    let mut dst = open("dst");
+    src.scan(now).unwrap();
+    dst.pull_from_peer(&TimedServePeer::new(&src, "dst"), now)
+        .unwrap();
+
+    for i in 0..count {
+        let dir = tmp.path().join(format!("src/d{:03}", i / 250));
+        if i % 250 == 0 {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        std::fs::write(dir.join(format!("f{i:05}.txt")), format!("added file {i}")).unwrap();
+    }
+    src.scan(now).unwrap();
+    let listed = src
+        .meta()
+        .unwrap()
+        .deletion_window
+        .map_or(0, |w| w.recent_created_hashes.len());
+    assert_eq!(listed, count);
+
+    let peer = TimedServePeer::new(&src, "dst");
+    let t = Instant::now();
+    let report = dst.pull_from_peer(&peer, now).unwrap();
+    let pull = t.elapsed();
+    assert_eq!(report.applied, count + count.div_ceil(250));
+    assert_eq!(peer.fetch_count.get(), count);
+
+    let per_file = |d: Duration| d.as_secs_f64() * 1e6 / count as f64;
+    println!(
+        "[serve {count} added files] pull={:.2}s | per file: fetch={:.1}us records={:.1}us rest={:.1}us",
+        pull.as_secs_f64(),
+        per_file(peer.fetches.get()),
+        per_file(peer.records.get()),
+        per_file(pull - peer.fetches.get() - peer.records.get()),
+    );
+}
+
+#[test]
+#[ignore = "real-disk serving benchmark; run in --release with --ignored --nocapture"]
+fn serving_added_files_real_disk() {
+    for count in [1_000, 10_000, 50_000] {
+        measure_serving_added_files(count);
+    }
 }
