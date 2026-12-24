@@ -523,6 +523,12 @@ jobs:
           adb shell "run-as com.x1f4r.legion.debug tee media-check.json >/dev/null" < "$MEDIA_WORK/media-check.json"
           adb logcat -c
           adb shell cmd uimode night yes
+          # The emulator counts as booted some seconds before it has a network.
+          for i in $(seq 1 60); do
+            if adb shell ip route get 10.0.2.2 >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          echo "Android has a network after ${i}s"
           adb shell am start -W -n com.x1f4r.legion.debug/com.x1f4r.legion.MainActivity
           FOUND=0
           MEDIA_OK=0
