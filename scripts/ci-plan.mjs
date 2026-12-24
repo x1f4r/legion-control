@@ -4,11 +4,16 @@
 //
 //   node scripts/ci-plan.mjs >> "$GITHUB_OUTPUT"      the jobs of checks.yml
 //   node scripts/ci-plan.mjs app >> "$GITHUB_OUTPUT"  the jobs of legion-app.yml
-//   node scripts/ci-plan.mjs legion-e2e cmd powershell >> "$GITHUB_OUTPUT"
-//                                                     these jobs of a workflow with a list of paths
+//   node scripts/ci-plan.mjs legion-packages amd64=build-amd64 >> "$GITHUB_OUTPUT"
+//                                                     a job of a workflow with a list of paths, and
+//                                                     what to call it
 //
 // It reads the merge commit GitHub makes for a pull request, so the checkout has to be two commits
 // deep. Each line it prints is a job's name with true or false, or with what it concerns.
+//
+// A workflow counts by its jobs: `.github/workflows/checks.yml#browser` stands for all that settles
+// how that job runs. Which scripts and actions a job uses is read from there and from those, so
+// there is no list to keep, and a change to the Windows job leaves the Mac alone.
 //
 // A job that passed on an earlier push of the pull request is left out too, as long as every file
 // that concerns it still has the contents it passed with. Such a job leaves a cache behind that is
@@ -20,7 +25,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 // A change to one of these can affect any job that builds something.
-const EVERYTHING = /^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.cargo\/config.*|\.github\/actions\/.*|crates\/[^/]+|scripts\/(ci-|retry-|check-rust-tests).*)$/;
+const EVERYTHING = /^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.cargo\/config.*|crates\/[^/]+)$/;
 // Nothing here is part of a crate that depends on the one it lies in.
 const OWN = /^crates\/[^/]+\/(tests|benches|examples)\/|\.md$/;
 
@@ -55,22 +60,77 @@ const builtWith = (graph, ...crates) => {
   return file => inputs.has(/^crates\/([^/]+)\//.exec(file)?.[1]) && !OWN.test(file);
 };
 
+/**
+ * The jobs of a workflow, each with the text that settles how it runs: what the workflow sets for
+ * all of them, its own lines, the steps it takes from another by an anchor, and the jobs it waits
+ * for. When the workflow runs, and what comments say, is not part of that.
+ */
+export function workflowJobs(workflow) {
+  const text = workflow.replace(/^ {0,6}#.*\n/gm, '');
+  const start = text.search(/^jobs:\n/m);
+  const settings = text.slice(0, start).replace(/^on:\n(?: .*\n|\n)*/m, '');
+  const jobs = new Map(text.slice(start).split(/^ {2}(?=[\w-]+:\n)/m).slice(1).map(job => [/^[\w-]+/.exec(job)[0], job]));
+  const lines = text.split('\n');
+  const indent = line => line.trim() ? line.search(/\S/) : Infinity;
+  const anchored = name => {
+    const first = lines.findIndex(line => new RegExp(`&${name}(?![\\w-])`).test(line));
+    if (first < 0) return '';
+    const end = lines.findIndex((line, at) => at > first && indent(line) <= indent(lines[first]));
+    return lines.slice(first, end < 0 ? undefined : end).join('\n');
+  };
+  const complete = job => {
+    const parts = new Set([settings, job]);
+    for (const part of parts) {
+      for (const [, name] of part.matchAll(/(?:- |: )\*([\w-]+)$/gm)) parts.add(anchored(name));
+      for (const [, names] of part.matchAll(/^ {4}needs: \[?([^\]\n]+)/gm)) names.split(/, */).forEach(name => parts.add(jobs.get(name)));
+    }
+    return [...parts].join('\n');
+  };
+  return new Map([...jobs].map(([name, job]) => [name, complete(job)]));
+}
+
+/** What a script or action is called by those that use it, or null for any other file. */
+const helper = file => /^\.github\/actions\/[^/]+/.exec(file)?.[0] ?? (file.startsWith('scripts/') ? path.basename(file) : null);
+
+/**
+ * Tells for a job of a workflow whether a file settles how it runs: the job itself, a script or an
+ * action it names, or one that those name.
+ */
+export function jobUses(root = '.', read = file => fs.readFileSync(path.join(root, file), 'utf8'),
+  helpers = fs.globSync(['scripts/**/*.*', '.github/actions/*/*'], { cwd: root }).map(file => file.replaceAll('\\', '/'))) {
+  const code = text => text.replace(/^\s*(#|\/\/|\/?\*).*$/gm, '');
+  const calls = (text, name) => new RegExp(`(?<![\\w-])${name.replaceAll('.', '\\.')}(?![\\w-])`).test(text);
+  const texts = new Map(helpers.map(file => [file, code(read(file))]));
+  return (workflow, job) => {
+    let named = code(workflowJobs(read(workflow)).get(job));
+    const left = new Set(helpers);
+    for (let found = true; found;) {
+      found = [...left].filter(file => calls(named, helper(file)));
+      for (const file of found) named += `\n${texts.get(file)}`, left.delete(file);
+      found = found.length > 0;
+    }
+    return file => file === `${workflow}#${job}` || (helper(file) !== null && calls(named, helper(file)));
+  };
+}
+
+const CHECKS = '.github/workflows/checks.yml', APP = '.github/workflows/legion-app.yml';
+
 /** For each job of checks.yml, or part of one, whether a changed file concerns it. */
-export function checksJobs(graph) {
-  const here = under('.github/workflows/checks.yml');
+export function checksJobs(graph, uses = jobUses()) {
+  const job = (name, ...tests) => any(shared, uses(CHECKS, name), ...tests);
   return {
     // Reads the code and compiles it, for every system.
-    clippy: any(shared, here, under('crates/', 'scripts/check-clippy.sh', 'scripts/check.sh', 'scripts/no-cc.sh')),
+    clippy: job('clippy', under('crates/')),
     // The script and UI unit tests on macOS and Windows. Linux always runs them.
-    scripts: any(shared, file => !/^(crates|docs|\.github)\/|\.md$/.test(file)),
+    scripts: job('rust', file => !/^(crates|docs|\.github)\/|\.md$/.test(file)),
     // Transfers and streams with the feature that is still off by default.
-    features: any(shared, here, under('crates/legion-net/', 'crates/legion-cli/'), builtWith(graph, 'legion-net', 'legion-cli')),
+    features: job('rust-variants', under('crates/legion-net/', 'crates/legion-cli/'), builtWith(graph, 'legion-net', 'legion-cli')),
     // The real-disk benchmark of the sync engine.
-    throughput: any(shared, here, under('crates/legion-sync/tests/perf_scale.rs'), builtWith(graph, 'legion-sync')),
+    throughput: job('rust-throughput', under('crates/legion-sync/tests/perf_scale.rs'), builtWith(graph, 'legion-sync')),
     // Two nodes over real ssh, on Linux and macOS. legion-e2e.yml does the same on Windows.
-    e2e: any(shared, here, under('install/', 'scripts/legion-e2e'), builtWith(graph, 'legion-cli')),
+    e2e: job('rust', under('install/'), builtWith(graph, 'legion-cli')),
     // The UI in a real browser against a real node.
-    browser: any(shared, here, under('apps/ui/', 'crates/legion-tools/tests/fixtures/'), builtWith(graph, 'legion-cli')),
+    browser: job('ui-browser', under('apps/ui/', 'crates/legion-tools/tests/fixtures/'), builtWith(graph, 'legion-cli')),
   };
 }
 
@@ -89,11 +149,11 @@ export function keyOf(job, concerns, files) {
 }
 
 /** What each job needs, given the files a pull request changes, or null for all of them. */
-export function plan(changed, graph, { files, passed } = NOTHING, system = process.env.RUNNER_OS) {
-  const jobs = checksJobs(graph);
+export function plan(changed, graph, { files, passed } = NOTHING, system = process.env.RUNNER_OS, uses = jobUses()) {
+  const jobs = checksJobs(graph, uses);
   const needs = concerns => !changed || changed.some(concerns);
   // With the crates that use one, since the features they ask it for may no longer be enough.
-  const alone = Object.keys(graph).filter(name => needs(any(shared, under(`crates/${name}/`), builtWith(graph, name))));
+  const alone = Object.keys(graph).filter(name => needs(any(shared, uses(CHECKS, 'rust-variants'), under(`crates/${name}/`), builtWith(graph, name))));
   const keys = {
     clippy: keyOf('clippy', jobs.clippy, files),
     // Each crate on its own is compiled by the job that tries the features, so all of them count.
@@ -118,33 +178,36 @@ export function plan(changed, graph, { files, passed } = NOTHING, system = proce
 
 /**
  * Those of the `jobs` of a workflow that have not passed yet with the files its pull_request trigger
- * lists, the last pattern that matches a file deciding as it does for GitHub.
+ * lists, the last pattern that matches a file deciding as it does for GitHub. Of the workflow and
+ * the scripts among those, only what a job uses counts.
  */
-export function listedPlan(name, workflow, jobs, { files, passed } = NOTHING) {
+export function listedPlan(name, workflow, jobs, { files, passed } = NOTHING, uses = jobUses()) {
   const list = /^ {2}pull_request:\n {4}paths:\n((?: {6}.*\n)+)/m.exec(workflow)[1];
   const patterns = [...list.matchAll(/^ {6}- '?(!?)([^'\n]+)'?$/gm)].map(([, not, pattern]) => [pattern, not === '']);
-  const concerns = file => patterns.findLast(([pattern]) => path.matchesGlob(file, pattern))?.[1] ?? false;
-  const keys = Object.fromEntries(jobs.map(job => [job, keyOf(`${name}-${job}`, concerns, files)]));
-  return { jobs: JSON.stringify(jobs.filter(job => !passed.has(keys[job]))), keys: JSON.stringify(keys) };
+  const listed = file => patterns.findLast(([pattern]) => path.matchesGlob(file, pattern))?.[1] ?? false;
+  const keys = Object.fromEntries(Object.entries(jobs).map(([called, job]) => {
+    const used = uses(`.github/workflows/${name}.yml`, job);
+    return [called, keyOf(`${name}-${called}`, file => used(file) || (!file.startsWith('.github/') && helper(file) === null && listed(file)), files)];
+  }));
+  return { jobs: JSON.stringify(Object.keys(jobs).filter(called => !passed.has(keys[called]))), keys: JSON.stringify(keys) };
 }
 
 /**
  * For each job of the app workflow, whether a changed file concerns it: `from` is everything it is
  * made from and decides on main, `when` is what makes a pull request run it before the merge.
  */
-export function appJobs(graph) {
+export function appJobs(graph, uses = jobUses()) {
   const crates = (...names) => builtWith(graph, ...names);
   const paths = pattern => file => pattern.test(file) && !file.endsWith('.md');
-  const common = any(shared, paths(/^(\.github\/(workflows\/legion-app\.yml|actions\/)|scripts\/(make-update-set|check-binary-paths)\.mjs)/));
   const node = crates('legion-cli');
   const app = any(crates('legion-link', 'legion-content', 'legion-update', 'legion-os'),
     paths(/^apps\/legion-app\/src-tauri\/(?!gen\/|linux\/|Info\.ios|tauri\.(android|linux)|deny\.toml)/));
   const own = file => file.startsWith('apps/legion-app/') && !/\.md$|\/deny\.toml$/.test(file);
   // The app carries neither the tests nor the design notes, see its build.rs.
   const ui = paths(/^apps\/ui\/(?!test\/|design\/)/);
-  const linux = paths(/^(apps\/legion-app\/src-tauri\/(linux\/|tauri\.linux)|scripts\/(build-linux-app-bundles|legion-app-distro-test))/);
-  const apple = paths(/^(apps\/legion-app\/src-tauri\/(gen\/apple\/|Info\.ios)|scripts\/ios-sim-)/);
-  const android = paths(/^(apps\/legion-app\/(src-tauri\/(gen\/android\/|tauri\.android)|[^/]+$)|scripts\/retry-gradle)/);
+  const linux = paths(/^apps\/legion-app\/src-tauri\/(linux\/|tauri\.linux)/);
+  const apple = paths(/^apps\/legion-app\/src-tauri\/(gen\/apple\/|Info\.ios)/);
+  const android = paths(/^apps\/legion-app\/(src-tauri\/(gen\/android\/|tauri\.android)|[^/]+$)/);
   // What the bundler reads, and with the updater, how an installed app replaces itself.
   const bundler = paths(/^apps\/legion-app\/src-tauri\/(build\.rs|tauri\.conf|icons\/|capabilities\/)/);
   const updater = any(crates('legion-update'), paths(/^apps\/legion-app\/src-tauri\/(src\/updater\/|build\.rs|tauri\.conf)/));
@@ -152,32 +215,36 @@ export function appJobs(graph) {
   const publisher = paths(/^crates\/legion-net\/src\/updates\b/);
   const lock = paths(/^apps\/legion-app\/src-tauri\/Cargo\./);
   // The app has a lock file of its own, so the root manifests hardly change it. Linux tries them.
-  const settings = file => common(file) && !/^Cargo\./.test(file);
-  const job = (from, when) => ({ from: any(common, ui, node, from), when: any(settings, when) });
+  const settings = file => shared(file) && !/^Cargo\./.test(file);
+  const job = (name, from, when) => {
+    const used = uses(APP, name);
+    return { from: any(shared, used, ui, node, from), when: any(settings, used, when) };
+  };
+  const tests = any(shared, uses(APP, 'rust-check'), own, node, ui);
   return {
     // The tests compare the lists and settings of every system, so they concern all of the app's
     // files. The job also starts the app on Linux, with the interface in a system web view
     // (Chromium has a job in checks.yml), and has it play what the node serves.
-    rust: { from: any(common, own, node, ui), when: any(common, own, node, ui) },
-    'linux-bundle': job(any(app, linux), any(app, linux)),
-    'linux-update': job(any(app, linux), any(updater, publisher, linux)),
+    rust: { from: tests, when: tests },
+    'linux-bundle': job('linux-desktop', any(app, linux), any(app, linux)),
+    'linux-update': job('linux-desktop', any(app, linux), any(updater, publisher, linux)),
     // The packages on every system they are for, rather than on the oldest and the newest.
-    distros: job(any(app, linux), any(bundler, linux, lock)),
-    android: job(any(app, android), any(app, android)),
+    distros: job('linux-desktop', any(app, linux), any(bundler, linux, lock)),
+    android: job('android', any(app, android), any(app, android)),
     // The build for real phones besides the one the emulator runs.
-    phone: job(any(app, android), any(android, lock)),
+    phone: job('android', any(app, android), any(android, lock)),
     // The second device runs the same program and shows little more than how the project is set up.
-    'ios-iphone': job(any(app, apple), any(app, apple)),
-    'ios-ipad': job(any(app, apple), apple),
-    ipa: job(any(app, apple), any(apple, bundler, lock)),
+    'ios-iphone': job('ios', any(app, apple), any(app, apple)),
+    'ios-ipad': job('ios', any(app, apple), apple),
+    ipa: job('ios-ipa', any(app, apple), any(apple, bundler, lock)),
     // The tests and the app itself. What only a release build does is alike on every system, and
     // Linux makes one for each change to the app.
-    'macos-app': job(app, app),
-    'macos-bundle': job(app, bundler),
-    'macos-update': job(app, updater),
-    'windows-app': job(app, app),
-    'windows-bundle': job(app, bundler),
-    'windows-update': job(app, updater),
+    'macos-app': job('macos-desktop', app, app),
+    'macos-bundle': job('macos-desktop', app, bundler),
+    'macos-update': job('macos-desktop', app, updater),
+    'windows-app': job('windows-desktop', app, app),
+    'windows-bundle': job('windows-desktop', app, bundler),
+    'windows-update': job('windows-desktop', app, updater),
   };
 }
 
@@ -186,8 +253,8 @@ export function appJobs(graph) {
  * preview is packed only by a job that has seen both the bundle and the update work. A pull request
  * asks for one macOS runner rather than two, since it often waits longer for those than they work.
  */
-export function appPlan(changed, graph, { main = false, preview = false, files, passed } = {}) {
-  const all = appJobs(graph);
+export function appPlan(changed, graph, { main = false, preview = false, files, passed, uses } = {}) {
+  const all = appJobs(graph, uses);
   const jobs = Object.keys(all).filter(job => !changed || changed.some(all[job][main ? 'from' : 'when']));
   const parts = group => jobs.filter(job => job.startsWith(`${group}-`)).map(job => job.slice(group.length + 1));
   // The job that makes the release bundle also does what the one for the app alone does.
@@ -215,12 +282,23 @@ export function appPlan(changed, graph, { main = false, preview = false, files, 
   };
 }
 
-/** The files a pull request changes, or a push when it is given the commit before, or null. */
+const isWorkflow = file => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file);
+
+/**
+ * The files a pull request changes, or a push when it is given the commit before, or null. A changed
+ * workflow is there by those of its jobs that run in another way now.
+ */
 export function changedFiles(root = '.', env = process.env) {
   const pullRequest = env.GITHUB_EVENT_NAME === 'pull_request';
   if (!pullRequest && !env.BEFORE) return null;
-  return execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', pullRequest ? 'HEAD^1' : env.BEFORE, 'HEAD'], { cwd: root, encoding: 'utf8' })
-    .split('\0').filter(Boolean);
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 26 });
+  const before = pullRequest ? 'HEAD^1' : env.BEFORE;
+  const jobs = (commit, file) => git('ls-tree', '--name-only', commit, '--', file) ? workflowJobs(git('show', `${commit}:${file}`)) : new Map();
+  return git('diff', '--name-only', '--no-renames', '-z', before, 'HEAD').split('\0').filter(Boolean).flatMap(file => {
+    if (!isWorkflow(file)) return [file];
+    const [then, now] = [jobs(before, file), jobs('HEAD', file)];
+    return [...new Set([...then.keys(), ...now.keys()])].filter(job => then.get(job) !== now.get(job)).map(job => `${file}#${job}`);
+  });
 }
 
 /**
@@ -230,7 +308,8 @@ export function changedFiles(root = '.', env = process.env) {
 export function passedBefore(root = '.', env = process.env, run = execFileSync) {
   if (env.GITHUB_EVENT_NAME !== 'pull_request') return NOTHING;
   const files = run('git', ['ls-tree', '-r', '-z', 'HEAD'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 26 })
-    .split('\0').filter(Boolean).map(line => line.split('\t')).map(([blob, file]) => [file, blob]);
+    .split('\0').filter(Boolean).map(line => line.split('\t')).flatMap(([blob, file]) => !isWorkflow(file) ? [[file, blob]]
+      : [...workflowJobs(fs.readFileSync(path.join(root, file), 'utf8'))].map(([job, text]) => [`${file}#${job}`, createHash('sha256').update(text).digest('hex')]));
   let passed = [];
   try {
     const query = `repos/${env.GITHUB_REPOSITORY}/actions/caches?key=passed-&ref=${env.GITHUB_REF}&sort=created_at&direction=desc&per_page=100`;
@@ -246,6 +325,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [workflow, ...jobs] = process.argv.slice(2);
   const outputs = !workflow ? plan(changed, graph, before)
     : workflow === 'app' ? appPlan(changed, graph, { main: process.env.GITHUB_EVENT_NAME === 'push', preview: process.env.PREVIEW === 'true', ...before })
-      : listedPlan(workflow, fs.readFileSync(`.github/workflows/${workflow}.yml`, 'utf8'), jobs, before);
+      : listedPlan(workflow, fs.readFileSync(`.github/workflows/${workflow}.yml`, 'utf8'), Object.fromEntries(jobs.map(job => job.split('='))), before);
   for (const [name, value] of Object.entries(outputs)) console.log(`${name}=${value}`);
 }

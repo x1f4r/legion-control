@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { appPlan, builtFrom, changedFiles, crateGraph, listedPlan, passedBefore, plan } from '../scripts/ci-plan.mjs';
+import { appPlan, builtFrom, changedFiles, crateGraph, jobUses, listedPlan, passedBefore, plan, workflowJobs } from '../scripts/ci-plan.mjs';
 
-const graph = crateGraph(path.resolve(import.meta.dirname, '..'));
+const repository = path.resolve(import.meta.dirname, '..');
+const graph = crateGraph(repository);
+const CHECKS = '.github/workflows/checks.yml', APP = '.github/workflows/legion-app.yml';
 const needed = files => Object.entries(plan(files, graph)).filter(([, value]) => value === true).map(([job]) => job);
 
 test('every job runs on main and when a change can reach all of them', () => {
@@ -13,7 +18,7 @@ test('every job runs on main and when a change can reach all of them', () => {
   assert.equal(alone, Object.keys(graph).join(' '));
   assert.equal(keys, '{}', 'nobody asks main what passed');
   assert.equal(changedFiles('.', { GITHUB_EVENT_NAME: 'push' }), null);
-  for (const file of ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/clippy.toml', 'scripts/ci-plan.mjs', 'scripts/check-rust-tests.mjs', '.github/actions/rust/action.yml']) {
+  for (const file of ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/clippy.toml', 'scripts/ci-plan.mjs']) {
     assert.deepEqual(plan([file], graph), all, file);
   }
 });
@@ -28,6 +33,108 @@ test('a pull request runs what its files are part of', () => {
   assert.deepEqual(needed(['apps/ui/app.js']), ['scripts', 'browser']);
   assert.deepEqual(needed(['crates/legion-tools/tests/fixtures/pictures/one.heic']), ['clippy', 'browser'], 'its pictures come from there');
   assert.deepEqual(needed(['install/legion.sh']), ['scripts', 'e2e']);
+  assert.deepEqual(needed([`${CHECKS}#ui-browser`]), ['browser']);
+  assert.deepEqual(needed([`${CHECKS}#rust`]), ['scripts', 'e2e']);
+  assert.deepEqual(needed(['.github/actions/rust/action.yml']), ['scripts', 'features', 'e2e', 'browser'], 'the other two do without it');
+  assert.deepEqual(needed(['scripts/legion-e2e.mjs']), ['scripts', 'e2e']);
+  assert.deepEqual(needed([`${APP}#ios`]), []);
+});
+
+test('a job of a workflow is all that settles how it runs', () => {
+  const workflow = `name: Two
+on:
+  push:
+    paths: [docs/**]
+env:
+  LEVEL: 1
+jobs:
+  first:
+    steps:
+      - &checkout
+        uses: actions/checkout
+        with:
+          depth: 2
+      - run: echo "*glob"
+  # Waits for the first.
+  second:
+    needs: first
+    steps:
+      # The same.
+      - *checkout
+      - run: |
+          # kept, since it may be a script of its own
+          sh scripts/two.sh
+  third:
+    steps:
+      - *checkout
+`;
+  const jobs = workflowJobs(workflow);
+  assert.deepEqual([...jobs.keys()], ['first', 'second', 'third']);
+  const changes = (from, to) => {
+    assert.ok(workflow.includes(from), from);
+    const now = workflowJobs(workflow.replace(from, to));
+    return [...jobs.keys()].filter(job => jobs.get(job) !== now.get(job));
+  };
+  assert.deepEqual(changes('LEVEL: 1', 'LEVEL: 2'), ['first', 'second', 'third']);
+  assert.deepEqual(changes('depth: 2', 'depth: 3'), ['first', 'second', 'third'], 'a step others take by its anchor');
+  assert.deepEqual(changes('"*glob"', '"other"'), ['first', 'second'], 'a job another one waits for');
+  assert.deepEqual(changes('two.sh', 'three.sh'), ['second']);
+  assert.deepEqual(changes('# kept', '# gone'), ['second']);
+  for (const [from, to] of [['# The same.', '# Another.'], ['# Waits', '# Still waits'], ['docs/**', 'crates/**']]) assert.deepEqual(changes(from, to), [], from);
+});
+
+test('a job uses the scripts and actions it names, and what those name', () => {
+  const files = {
+    'ci.yml': 'jobs:\n  one:\n    steps:\n      - uses: ./.github/actions/tool\n      - run: sh ../../scripts/build.sh gone.sh\n  two:\n    steps:\n      - run: sh scripts/rebuild.sh\n',
+    '.github/actions/tool/action.yml': 'runs:\n  # Not notes.sh.\n  - run: node scripts/tool.mjs\n',
+    '.github/actions/tool/data.toml': '',
+    'scripts/build.sh': '#!/bin/sh\n# See notes.sh.\n. "$dir/lib/common.sh"\n',
+    'scripts/lib/common.sh': 'sh build.sh\n', 'scripts/tool.mjs': "// Like notes.sh.\nimport './part.mjs';\n", 'scripts/part.mjs': '', 'scripts/notes.sh': '', 'scripts/rebuild.sh': '',
+  };
+  const uses = jobUses('.', file => files[file], Object.keys(files).slice(1));
+  const used = job => [...Object.keys(files), 'scripts/gone.sh', 'ci.yml#one', 'ci.yml#two', 'crates/build.sh'].filter(uses('ci.yml', job));
+  assert.deepEqual(used('one'), ['.github/actions/tool/action.yml', '.github/actions/tool/data.toml', 'scripts/build.sh', 'scripts/lib/common.sh', 'scripts/tool.mjs', 'scripts/part.mjs', 'scripts/gone.sh', 'ci.yml#one'],
+    'also one that is there no longer');
+  assert.deepEqual(used('two'), ['scripts/rebuild.sh', 'ci.yml#two']);
+});
+
+test('GitHub starts a workflow for every script that only its jobs use', () => {
+  // checks.yml runs for every change, and so tries the scripts it has in common with the others.
+  const uses = jobUses(repository);
+  const helpers = fs.globSync(['scripts/**/*.*', '.github/actions/*/*'], { cwd: repository }).map(file => file.replaceAll('\\', '/'));
+  const used = (file, text) => helpers.filter(each => [...workflowJobs(text).keys()].some(job => uses(file, job)(each)));
+  const tried = used(CHECKS, fs.readFileSync(path.join(repository, CHECKS), 'utf8'));
+  assert.ok(tried.includes('scripts/ci-plan.mjs'));
+  for (const name of ['legion-app', 'legion-e2e', 'legion-packages', 'legion-pairing']) {
+    const file = `.github/workflows/${name}.yml`;
+    const text = fs.readFileSync(path.join(repository, file), 'utf8');
+    const lists = [...text.matchAll(/^ {4}paths:\n((?: {6}.*\n)+)/gm)].map(([, list]) => [...list.matchAll(/^ {6}- '?([^'\n]+)'?$/gm)].map(match => match[1]));
+    assert.ok(lists.length > 0, name);
+    const own = used(file, text).filter(each => !tried.includes(each));
+    for (const list of lists) assert.deepEqual(own.filter(each => !list.some(pattern => path.matchesGlob(each, pattern))), [], name);
+  }
+});
+
+test('a changed workflow is there by the jobs that changed', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-plan-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8' }).trim();
+  const write = (name, text) => (fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true }), fs.writeFileSync(path.join(dir, name), text));
+  const two = (one, other) => `on: push\njobs:\n  one:\n    run: ${one}\n  other:\n    run: ${other}\n`;
+  git('init', '-q');
+  write('.github/workflows/two.yml', two(1, 1));
+  write('.github/workflows/old.yml', two(1, 1));
+  write('a file', '1');
+  git('add', '.'); git('commit', '-qm', 'before');
+  const BEFORE = git('rev-parse', 'HEAD');
+  write('.github/workflows/two.yml', two(1, 2));
+  write('.github/workflows/new.yml', 'on: push\njobs:\n  only:\n    run: 1\n');
+  write('a file', '2');
+  fs.rmSync(path.join(dir, '.github/workflows/old.yml'));
+  git('add', '-A'); git('commit', '-qm', 'after');
+  const expected = ['.github/workflows/new.yml#only', '.github/workflows/old.yml#one', '.github/workflows/old.yml#other', '.github/workflows/two.yml#other', 'a file'];
+  assert.deepEqual(changedFiles(dir, { GITHUB_EVENT_NAME: 'push', BEFORE }), expected);
+  assert.deepEqual(changedFiles(dir, { GITHUB_EVENT_NAME: 'pull_request' }), expected);
 });
 
 test('a crate is built alone when it or one below it changes', () => {
@@ -60,14 +167,18 @@ test('the app is tried where a change can break it, and packed and updated where
     assert.deepEqual(app(file), ['rust', 'android', 'linux bundle+update', 'ios iphone', 'macos app+update', 'windows app+update'], file);
   }
   const all = ['rust', 'android', 'phone', 'ipa', 'linux bundle+update', 'ios iphone+ipad', 'macos bundle+update', 'windows bundle+update', 'distros'];
-  assert.deepEqual(app('.github/workflows/legion-app.yml'), all);
+  assert.deepEqual(app(`${APP}#plan`, ...[...workflowJobs(fs.readFileSync(path.join(repository, APP), 'utf8')).keys()].map(job => `${APP}#${job}`)), all);
+  assert.deepEqual(app('scripts/ci-plan.mjs'), all, 'it may leave out what it should not');
+  assert.deepEqual(app(`${APP}#windows-desktop`), ['windows bundle+update']);
+  assert.deepEqual(app('scripts/ios-sim-check.sh'), ['ios iphone+ipad']);
+  assert.deepEqual(app('scripts/check-rust-tests.mjs'), []);
 });
 
 test('main packs and updates the app for every change to it or to its node, and a run started by hand does everything', () => {
   const everything = appPlan(null, graph);
   assert.equal(everything.rust && everything.android, true);
   assert.deepEqual(JSON.parse(everything.macos), ['bundle', 'update']);
-  assert.deepEqual(JSON.parse(appPlan(['.github/workflows/legion-app.yml'], graph).macos), ['bundle+update'], 'one macOS runner for a pull request');
+  assert.deepEqual(JSON.parse(appPlan(['rust-toolchain.toml'], graph).macos), ['bundle+update'], 'one macOS runner for a pull request');
   assert.deepEqual(appPlan(['crates/legion-link/src/link.rs'], graph, { main: true }), everything);
   assert.deepEqual(appPlan(['apps/ui/app.js'], graph, { main: true }), everything);
   assert.deepEqual(appPlan(['crates/legion-doors/src/lib.rs'], graph, { main: true }), everything);
@@ -122,15 +233,18 @@ test('the jobs of the app are left out the same way, each with all of its parts'
 });
 
 test('a workflow with a list of paths goes by that list', () => {
-  const workflow = "on:\n  push:\n    paths:\n      - docs/**\n  pull_request:\n    paths:\n      - Cargo.lock\n      - crates/**\n      # Not in the program.\n      - '!crates/*/tests/**'\n      - install/**\n  workflow_dispatch:\n";
-  const jobs = (passed, ...changed) => listedPlan('two', workflow, ['cmd', 'powershell'], { files: now(...changed), passed: new Set(passed) });
+  const workflow = "on:\n  push:\n    paths:\n      - docs/**\n  pull_request:\n    paths:\n      - Cargo.lock\n      - scripts/**\n      - .github/workflows/**\n      - crates/**\n      # Not in the program.\n      - '!crates/*/tests/**'\n      - install/**\n  workflow_dispatch:\n";
+  const uses = (file, job) => each => each === `${file}#${job}` || each === 'scripts/two.sh';
+  const files = [...now(), ...['two.yml#windows', 'two.yml#linux', 'three.yml#windows'].map(each => [`.github/workflows/${each}`, '12']), ['scripts/two.sh', '13'], ['scripts/three.sh', '14']];
+  const jobs = (passed, ...changed) => listedPlan('two', workflow, { cmd: 'windows', powershell: 'windows' }, { files: files.map(([file, blob]) => [file, changed.includes(file) ? `${blob} changed` : blob]), passed: new Set(passed) }, uses);
   const { cmd, powershell } = JSON.parse(jobs([]).keys);
   assert.notEqual(cmd, powershell);
   assert.equal(jobs([]).jobs, '["cmd","powershell"]');
   assert.equal(jobs([cmd]).jobs, '["powershell"]');
-  assert.equal(jobs([cmd, powershell], 'apps/ui/app.js', 'docs/legion/files.md', 'crates/legion-sync/tests/simulator.rs').jobs, '[]');
-  for (const file of ['Cargo.lock', 'crates/legion-net/src/lib.rs', 'install/legion.sh']) assert.equal(jobs([cmd, powershell], file).jobs, '["cmd","powershell"]', file);
-  assert.deepEqual(listedPlan('two', workflow, ['cmd']), { jobs: '["cmd"]', keys: '{}' }, 'outside a pull request');
+  const others = ['.github/workflows/two.yml#linux', '.github/workflows/three.yml#windows', 'scripts/three.sh'];
+  assert.equal(jobs([cmd, powershell], 'apps/ui/app.js', 'docs/legion/files.md', 'crates/legion-sync/tests/simulator.rs', ...others).jobs, '[]');
+  for (const file of ['Cargo.lock', 'crates/legion-net/src/lib.rs', 'install/legion.sh', '.github/workflows/two.yml#windows', 'scripts/two.sh']) assert.equal(jobs([cmd, powershell], file).jobs, '["cmd","powershell"]', file);
+  assert.deepEqual(listedPlan('two', workflow, { cmd: 'windows' }, undefined, uses), { jobs: '["cmd"]', keys: '{}' }, 'outside a pull request');
 });
 
 test('only a pull request asks what passed before, and only for itself', () => {

@@ -102,7 +102,7 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/ci-plan.mjs legion-e2e cmd powershell | tee -a "$GITHUB_OUTPUT"
+        run: node scripts/ci-plan.mjs legion-e2e cmd=windows-e2e powershell=windows-e2e | tee -a "$GITHUB_OUTPUT"
 
   windows-cli:
     name: Build Windows CLI for both shells

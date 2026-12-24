@@ -60,7 +60,7 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/ci-plan.mjs legion-pairing amd64 | tee -a "$GITHUB_OUTPUT"
+        run: node scripts/ci-plan.mjs legion-pairing amd64=build-amd64 | tee -a "$GITHUB_OUTPUT"
 
   build-amd64:
     name: Build and verify Linux amd64 pairing on Ubuntu and Debian

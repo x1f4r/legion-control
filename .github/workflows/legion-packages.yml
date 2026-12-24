@@ -59,7 +59,7 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/ci-plan.mjs legion-packages amd64 arm64 | tee -a "$GITHUB_OUTPUT"
+        run: node scripts/ci-plan.mjs legion-packages amd64=build-amd64 arm64=verify-arm64 | tee -a "$GITHUB_OUTPUT"
 
   build-amd64:
     name: Build Linux amd64 static binary and .deb

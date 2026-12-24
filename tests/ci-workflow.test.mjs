@@ -189,7 +189,7 @@ test('a pull request tries two nodes over real ssh on every system', () => {
   const own = jobs(e2e);
   // Every step reads the profile, also those outside the job that builds.
   assert.match(e2e, /^env:\n(?: {2}#.*\n)* {2}E2E_PROFILE: \$\{\{ github\.event_name == 'pull_request' && 'debug' \|\| /m);
-  assert.match(own.get('plan').join('\n'), /ci-plan\.mjs legion-e2e cmd powershell /);
+  assert.match(own.get('plan').join('\n'), /ci-plan\.mjs legion-e2e cmd=windows-e2e powershell=windows-e2e /);
   assert.match(own.get('windows-e2e').join('\n'), /os: \[windows-latest\]\n +shell: \$\{\{ fromJSON\(needs\.plan\.outputs\.jobs\) \}\}\n/);
   assert.match(own.get('e2e').join('\n'), /if: github\.event_name != 'pull_request'\n/);
   // Linux and macOS do it in the Rust job, beside the tests and with the program as it ships.
@@ -210,9 +210,12 @@ test('every job a plan can leave out says so when it passed, by the name the pla
   const before = { files, passed: new Set() };
   const planned = {
     checks: plan(null, graph, before),
-    'legion-app': appPlan(['.github/workflows/legion-app.yml'], graph, before),
-    ...Object.fromEntries([['legion-e2e', 'cmd', 'powershell'], ['legion-packages', 'amd64', 'arm64'], ['legion-pairing', 'amd64']]
-      .map(([name, ...own]) => [name, listedPlan(name, read(`.github/workflows/${name}.yml`), own, before)])),
+    'legion-app': appPlan(['rust-toolchain.toml'], graph, before),
+    ...Object.fromEntries(['legion-e2e', 'legion-packages', 'legion-pairing'].map(name => {
+      const workflow = read(`.github/workflows/${name}.yml`);
+      const own = new RegExp(`ci-plan\\.mjs ${name} (.*) \\|`).exec(workflow)[1].split(' ').map(each => each.split('='));
+      return [name, listedPlan(name, workflow, Object.fromEntries(own), before)];
+    })),
   };
   const everywhere = new Set();
   for (const [name, { keys }] of Object.entries(planned)) {
