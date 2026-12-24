@@ -5,7 +5,7 @@
 #
 # Without arguments, the workspace and its tests are linted for the systems the tests run on, and
 # then the program alone as a release builds it: without debug assertions, and that also for the
-# processors no test runs on.
+# processors no test runs on. Last what the phone apps take from here, for phones.
 #
 # Clippy reads the code of the target it is given and links nothing, so Windows and macOS code
 # needs neither their machines nor their SDKs: scripts/no-cc.sh answers for their C compilers.
@@ -42,5 +42,6 @@ else
     release+=" --config profile.dev.package.$(basename "$crate").debug-assertions=false"
   done
   lint "$release" aarch64-unknown-linux-musl x86_64-apple-darwin x86_64-pc-windows-msvc
+  lint '--package legion-link --package legion-content --package legion-update --lib --features legion-link/ssh' aarch64-apple-ios aarch64-linux-android
 fi
 exit "$status"
