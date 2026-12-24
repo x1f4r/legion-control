@@ -643,9 +643,9 @@ jobs:
             --os linux \
             --sequence "$LEGION_PREVIEW_SEQUENCE"
       - name: Use parallel release code generation for what nobody installs
-        if: env.SHIPPED != 'true' || matrix.phase == 'update'
+        if: env.SHIPPED != 'true'
         shell: bash
-        run: bash scripts/ci-throwaway.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}
+        run: bash scripts/ci-throwaway.sh
       # Its packages take a minute, and the build waits for what is left of it.
       - name: Start the build container
         run: nohup bash scripts/build-linux-app-bundles.sh --prepare > "$RUNNER_TEMP/build-container.log" 2>&1 &
@@ -667,7 +667,7 @@ jobs:
           path: &release_path |
             apps/legion-app/src-tauri/target/release/build/*
             !apps/legion-app/src-tauri/target/release/build/legion-*
-          key: app-${{ env.SHIPPED == 'true' && contains(matrix.phase, 'bundle') && 'shipped' || 'fast' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock', '.github/actions/rust/action.yml', 'scripts/ci-throwaway.sh') }}
+          key: app-${{ env.SHIPPED == 'true' && 'shipped' || 'fast' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock', '.github/actions/rust/action.yml', 'scripts/ci-throwaway.sh') }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('app-fast-{0}-{1}-', runner.os, runner.arch) || '' }}
       - name: Install verified Tauri CLI
         shell: bash
@@ -1442,9 +1442,9 @@ jobs:
         shell: bash
         run: bash scripts/ci-tauri.sh
       - name: Use parallel release code generation for what nobody installs
-        if: env.SHIPPED != 'true' || matrix.phase == 'update'
+        if: env.SHIPPED != 'true'
         shell: bash
-        run: bash scripts/ci-throwaway.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}
+        run: bash scripts/ci-throwaway.sh
       - &debug_build_step
         name: Compile the app and its tests
         if: matrix.phase != 'update'
@@ -1993,9 +1993,9 @@ jobs:
         shell: bash
         run: bash scripts/ci-tauri.sh
       - name: Use parallel release code generation for what nobody installs
-        if: env.SHIPPED != 'true' || matrix.phase == 'update'
+        if: env.SHIPPED != 'true'
         shell: bash
-        run: bash scripts/ci-throwaway.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}
+        run: bash scripts/ci-throwaway.sh
       - *debug_build_step
       - *debug_keep_step
       - name: Run unit tests on Windows (including rollback file-lock protection)

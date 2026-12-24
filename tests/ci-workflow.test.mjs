@@ -745,39 +745,37 @@ test('the node, UI and native app packages advertise the same release version', 
 });
 
 test('only builds that nobody installs use the fast profile', (t) => {
-  const steps = new Map([["env.SHIPPED != 'true'", 0], ["env.SHIPPED != 'true' || matrix.phase == 'update'", 0]]);
+  let steps = 0;
   for (const file of workflows) {
     const text = read(file);
     for (const [id, lines] of jobs(text)) {
       for (const step of lines.join('\n').split(/^      - /m)) {
         if (!step.includes('bash scripts/ci-throwaway.sh')) continue;
         const when = /\n {8}if: (.*)\n/.exec(step)?.[1];
-        assert.ok(steps.has(when), `${file}: ${id}`);
-        steps.set(when, steps.get(when) + 1);
-        // For a run that packs for people the script itself refuses, unless it is told what the build is for.
-        if (when.endsWith("'update'")) assert.ok(step.includes("ci-throwaway.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}"), id);
+        // For a run that packs for people the script itself refuses too.
+        assert.equal(when, "env.SHIPPED != 'true'", `${file}: ${id}`);
+        steps += 1;
         assert.match(text, /\n {2}SHIPPED: \$\{\{ github\.event_name == 'schedule' \|\| github\.event_name == 'workflow_dispatch' \}\}\n/, file);
         assert.match(text, /\n {2}schedule:\n {4}- cron: /, `${file} builds what ships once a week`);
       }
     }
   }
-  assert.deepEqual([...steps.values()], [3, 3]);
+  assert.equal(steps, 6);
   // Dependencies built that way are kept apart from those of a bundle that ships.
-  assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-${{ env.SHIPPED == 'true' && contains(matrix.phase, 'bundle') && 'shipped' || 'fast' }}-"));
+  assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-${{ env.SHIPPED == 'true' && 'shipped' || 'fast' }}-"));
   assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-ipa-${{ env.SHIPPED == 'true' && 'shipped' || 'fast' }}-"));
-  const run = (event, ref, ...args) => {
+  const run = (event, ref) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-ci-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const env = path.join(dir, 'env');
-    const { status } = spawnSync('bash', ['scripts/ci-throwaway.sh', ...args], { cwd: repository, env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_REF_TYPE: ref, GITHUB_ENV: env } });
+    const { status } = spawnSync('bash', ['scripts/ci-throwaway.sh'], { cwd: repository, env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_REF_TYPE: ref, GITHUB_ENV: env } });
     return [status, fs.existsSync(env)];
   };
   assert.deepEqual(run('pull_request', 'branch'), [0, true]);
-  assert.deepEqual(run('push', 'branch', ''), [0, true]);
-  assert.deepEqual(run('workflow_dispatch', 'branch', '--update-test'), [0, true]);
+  assert.deepEqual(run('push', 'branch'), [0, true]);
   assert.deepEqual(run('push', 'tag'), [1, false]);
   assert.deepEqual(run('schedule', 'branch'), [1, false]);
-  assert.deepEqual(run('workflow_dispatch', 'branch', ''), [1, false]);
+  assert.deepEqual(run('workflow_dispatch', 'branch'), [1, false]);
 });
 
 test('a package that is not built as it ships says so in its name', () => {
