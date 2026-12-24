@@ -704,7 +704,7 @@ test('only builds that nobody installs use the fast profile', (t) => {
     for (const [id, lines] of jobs(read(file))) {
       for (const step of lines.join('\n').split(/^      - /m)) {
         if (!step.includes('bash scripts/ci-pr-profile.sh')) continue;
-        const update = file.endsWith('/legion-app.yml') ? " || matrix.phase == 'update'" : '';
+        const update = file.endsWith('/legion-app.yml') && id !== 'ios-ipa' ? " || matrix.phase == 'update'" : '';
         assert.ok(step.includes(`\n        if: github.event_name == 'pull_request'${update}\n`), `${file}: ${id}`);
         // Outside a pull request the script itself refuses, unless it is told what the build is for.
         if (update) assert.ok(step.includes("ci-pr-profile.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}"), id);
@@ -713,6 +713,7 @@ test('only builds that nobody installs use the fast profile', (t) => {
   }
   // Dependencies built that way are kept apart from those of a bundle that ships.
   assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-${{ github.event_name != 'pull_request' && contains(matrix.phase, 'bundle') && 'shipped' || 'fast' }}-"));
+  assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-ipa-${{ github.event_name == 'pull_request' && 'fast' || 'shipped' }}-"));
   const run = (event, ...args) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-ci-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

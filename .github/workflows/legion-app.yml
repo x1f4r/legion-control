@@ -1328,10 +1328,13 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *mobile_deps
-          key: app-ipa-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
+          key: app-ipa-${{ github.event_name == 'pull_request' && 'fast' || 'shipped' }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock', 'scripts/ci-pr-profile.sh') }}
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
+      - name: Use parallel release code generation for pull requests
+        if: github.event_name == 'pull_request'
+        run: bash scripts/ci-pr-profile.sh
       - id: build_ipa
         name: Build unsigned iOS device IPA
         working-directory: apps/legion-app
