@@ -3041,10 +3041,11 @@ async fn find_large_directory_cuts_off_within_budget() {
     let big = f.work.join("huge");
     std::fs::create_dir_all(&big).unwrap();
 
-    // 200,000 files on Unix; use a smaller count on Windows CI where Defender scans each newly
-    // created file on NTFS so the fixture setup itself stays fast.
+    // Some twenty times what a fast machine reads within the 1 ms budget below. Making the files is
+    // all the time this test takes; use a smaller count on Windows CI where Defender scans each
+    // newly created file on NTFS.
     #[cfg(not(windows))]
-    const TOTAL_FILES: usize = 200_000;
+    const TOTAL_FILES: usize = 50_000;
     #[cfg(windows)]
     const TOTAL_FILES: usize = 10_000;
 
