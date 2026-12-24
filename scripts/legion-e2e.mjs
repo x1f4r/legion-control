@@ -161,10 +161,14 @@ const POWER_CODE = [
  * Whether step l4 waits until the cancelled restart and shutdown would have happened. By then l2
  * and l3 have already seen the only thing that could act gone: the runner process on Unix, and
  * Windows' own scheduled shutdown. So a pull request that touches none of that code skips the wait
- * of about two minutes. `changed` is null when the changed files are unknown, and then it waits.
+ * of about two minutes. So does the one that tries cmd: Windows holds the shutdown whatever shell
+ * asked for it, and the one that tries PowerShell waits. `changed` is null when the changed files
+ * are unknown, and then it waits.
  */
 export function waitsOutPower(env, changed) {
-  if (env.GITHUB_EVENT_NAME !== 'pull_request' || !changed?.length) return true;
+  if (env.GITHUB_EVENT_NAME !== 'pull_request') return true;
+  if (env.E2E_SHELL === 'cmd') return false;
+  if (!changed?.length) return true;
   return changed.some(file => POWER_CODE.some(prefix => file.startsWith(prefix)));
 }
 
@@ -2017,7 +2021,7 @@ step('l4 far still answers on the same boot, after the time they were due when p
     const version = ok('meta.version', {}, { on: 'far' });
     check(version.node === 'far', 'far does not answer as far', version);
     for (const line of realPower.said) console.log(`    ${line}`);
-    if (!wait) return `on boot ${status.boot_id} with nothing pending; the due time was not waited out, because no power code changed`;
+    if (!wait) return `on boot ${status.boot_id} with nothing pending; the due time was not waited out, because no power code changed or the run with PowerShell does it`;
     return `still up on boot ${status.boot_id}, ${Math.round((Date.now() - realPower.lastDue) / 1000)} s past the last due time`;
   } finally {
     abortPowerOutright();

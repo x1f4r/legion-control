@@ -63,6 +63,10 @@ test('the cancelled power actions are waited out unless a pull request leaves th
   }
   // Unknown changes and every other kind of run wait.
   for (const changed of [null, undefined, []]) assert.equal(waitsOutPower(pr, changed), true);
+  // Of the two shells of Windows, one waits.
+  assert.equal(waitsOutPower({ ...pr, E2E_SHELL: 'powershell' }, ['Cargo.lock']), true);
+  assert.equal(waitsOutPower({ ...pr, E2E_SHELL: 'cmd' }, ['Cargo.lock']), false);
+  assert.equal(waitsOutPower({ GITHUB_EVENT_NAME: 'push', E2E_SHELL: 'cmd' }, ['Cargo.lock']), true);
   for (const event of ['workflow_dispatch', 'schedule', undefined]) {
     assert.equal(waitsOutPower({ GITHUB_EVENT_NAME: event }, ['apps/ui/app.js']), true, String(event));
   }
