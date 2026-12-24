@@ -8,4 +8,5 @@
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 # The revision never changes here, or every commit would relink the program. Nobody installs this.
-LEGION_BUILD_REV=c1c1c1c1c1c1 cargo ${LEGION_CARGO_CONFIG:+--config "$LEGION_CARGO_CONFIG"} build --locked --bin legion
+# What main left was not built incrementally, whatever the step around this asks for its own builds.
+LEGION_BUILD_REV=c1c1c1c1c1c1 CARGO_INCREMENTAL=0 cargo ${LEGION_CARGO_CONFIG:+--config "$LEGION_CARGO_CONFIG"} build --locked --bin legion

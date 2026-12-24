@@ -165,7 +165,7 @@ DOCKER_ENVS=(
 )
 # Only scripts/ci-pr-profile.sh sets these overrides, for builds that nobody installs.
 if [[ -n ${LEGION_DISPOSABLE_BUILD:-} ]]; then
-  DOCKER_ENVS+=(-e LEGION_DISPOSABLE_BUILD -e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e CARGO_PROFILE_RELEASE_OPT_LEVEL)
+  DOCKER_ENVS+=(-e LEGION_DISPOSABLE_BUILD -e CARGO_INCREMENTAL -e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e CARGO_PROFILE_RELEASE_OPT_LEVEL)
 fi
 if [[ -n "$PREVIEW_KEY" ]]; then
   [[ -f "$PREVIEW_KEY" ]] || die "Preview public key file does not exist: ${PREVIEW_KEY}"
@@ -226,6 +226,9 @@ quick_appimage_tool() {
 }
 if [[ -n "${LEGION_DISPOSABLE_BUILD:-}" ]]; then
   (set -e; quick_appimage_tool)
+  # For each of the 200 libraries in the image, dpkg is asked for its package, whose licence is then
+  # added, and strip is run on what Debian has stripped. That took longer than compiling, too.
+  export DISABLE_COPYRIGHT_FILES_DEPLOYMENT=1 NO_STRIP=1
 fi
 CONTAINER_EOF
 )"

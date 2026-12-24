@@ -139,7 +139,7 @@ test('main builds from nothing and tests everything, and pull requests start fro
   // The snapshot fits only a build with the same revision, and with the settings the action makes.
   const revision = /^ {2}LEGION_BUILD_REV: ([0-9a-f]{12})$/m.exec(checks)[1];
   const node = read('scripts/ci-node.sh');
-  assert.ok(node.includes(`\nLEGION_BUILD_REV=${revision} cargo \${LEGION_CARGO_CONFIG:+--config "$LEGION_CARGO_CONFIG"} build --locked --bin legion\n`));
+  assert.ok(node.includes(`\nLEGION_BUILD_REV=${revision} CARGO_INCREMENTAL=0 cargo \${LEGION_CARGO_CONFIG:+--config "$LEGION_CARGO_CONFIG"} build --locked --bin legion\n`));
   // The tests' own program only records what it should do to the machine, so no other job may get it.
   assert.doesNotMatch(node, /cargo test/);
   assert.ok(rust.indexOf('ci-node.sh') < rust.indexOf('actions/cache/save@'));
