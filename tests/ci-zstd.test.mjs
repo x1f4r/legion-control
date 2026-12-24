@@ -14,10 +14,12 @@ test('a copy far behind its original adds nothing to a cache, and tar reads it b
   if (spawnSync('zstd', ['--version']).status !== 0) return t.skip('needs zstd');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-zstd-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // The job this runs in may have prepared its own already.
+  const before = process.env.PATH.split(path.delimiter).filter(each => path.basename(each) !== 'zstd').join(path.delimiter);
   const added = path.join(dir, 'path');
   const prepare = (PATH) => execFileSync('sh', [script], { env: { ...process.env, PATH, RUNNER_TEMP: dir, GITHUB_PATH: added } });
-  prepare(process.env.PATH);
-  const PATH = `${fs.readFileSync(added, 'utf8').trim()}${path.delimiter}${process.env.PATH}`;
+  prepare(before);
+  const PATH = `${fs.readFileSync(added, 'utf8').trim()}${path.delimiter}${before}`;
   prepare(PATH);
   assert.equal(fs.readFileSync(added, 'utf8').trim().split('\n').length, 1, 'a second call finds nothing left to do');
 
@@ -29,7 +31,7 @@ test('a copy far behind its original adds nothing to a cache, and tar reads it b
     execFileSync('tar', ['--posix', '-cf', 'cache.tzst', '--use-compress-program', program, 'lib.rlib', 'lib.rmeta'], { cwd: dir, env: { ...process.env, ...env } });
     return fs.statSync(path.join(dir, 'cache.tzst')).size / (1 << 20);
   };
-  assert.ok(packed('zstd -T0', {}) > 17.9, 'zstd alone does not look that far');
+  assert.ok(packed('zstd -T0', { PATH: before }) > 17.9, 'zstd alone does not look that far');
   for (const program of ['zstdmt', 'zstd -T0']) assert.ok(packed(program, { PATH }) < 17.1, program);
   fs.mkdirSync(path.join(dir, 'out'));
   execFileSync('tar', ['-xf', 'cache.tzst', '-C', 'out', '--use-compress-program', 'unzstd'], { cwd: dir });
