@@ -84,7 +84,7 @@ case "$*" in *--no-run*) cat "${root}/messages" ;; clippy*) echo linted; exit "\
     fs.rmSync(path.join(root, 'calls'), { force: true });
     const result = spawnSync(process.execPath, [path.join(repository, 'scripts/check-rust-tests.mjs'), ...args], {
       cwd: root, encoding: 'utf8',
-      env: { ...process.env, GITHUB_ACTIONS: '', LEGION_TEST_SINCE_SNAPSHOT: '', PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, ...env },
+      env: { ...process.env, GITHUB_ACTIONS: '', GITHUB_OUTPUT: '', LEGION_TEST_SINCE_SNAPSHOT: '', PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, ...env },
     });
     return { ...result, calls: fs.readFileSync(path.join(root, 'calls'), 'utf8').trim().split('\n') };
   };
@@ -102,8 +102,11 @@ test('every program runs in its package directory, and a failure is reported aft
     'test --workspace --locked --no-run --message-format=json-render-diagnostics',
   ]);
 
-  const red = run([program('a', 'broken', 'echo what went wrong; exit 3'), passing, finished], ['-p', 'a'], { LEGION_TEST_JOBS: '1' });
+  const output = path.join(os.tmpdir(), `legion-output-${process.pid}`);
+  t.after(() => fs.rmSync(output, { force: true }));
+  const red = run([program('a', 'broken', 'echo what went wrong; exit 3'), passing, finished], ['-p', 'a'], { LEGION_TEST_JOBS: '1', GITHUB_OUTPUT: output });
   assert.equal(red.status, 1);
+  assert.equal(fs.readFileSync(output, 'utf8'), 'built=true\n', 'a failed test does not hide that everything was built');
   assert.match(red.stdout, /FAILED a\/broken .*exit code 3\nwhat went wrong/);
   assert.match(red.stdout, /ok a\/passing/);
   assert.match(red.stderr, /Failed: a\/broken$/m);

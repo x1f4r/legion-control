@@ -77,7 +77,7 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
   assert.match(job('lint'), /bash scripts\/check\.sh scripts/);
   const rust = job('rust');
   assert.match(rust, /'\["ubuntu-latest", "macos-latest", "windows-latest"\]'/);
-  assert.match(rust, /- run: bash scripts\/check\.sh rust-tests\n/);
+  assert.match(rust, /run: bash scripts\/check\.sh rust-tests\n/);
   // Only a pull request that touches nothing they read leaves the scripts out on macOS and Windows.
   assert.match(rust, /if: \$\{\{ runner\.os != 'Linux' && steps\.plan\.outputs\.scripts == 'true' \}\}\n +shell: bash\n +run: bash scripts\/check\.sh scripts/);
   const check = read('scripts/check.sh');
@@ -106,8 +106,12 @@ test('main builds from nothing and tests everything, and pull requests start fro
   // A snapshot is only worth something after every step before it has passed.
   assert.ok(rust.indexOf('ci-snapshot.mjs save') > rust.indexOf('check.sh rust-tests'));
   const save = steps(rust, 6).find(each => each.includes('ci-snapshot.mjs save'));
-  assert.match(save, /^id: keep\n +if: \*keeps\n/);
-  assert.match(rust, /if: &keeps \$\{\{ github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.restored\.outputs\.workspace-found == ''\) \}\}\n/);
+  assert.doesNotMatch(save, /always\(\)|cancelled\(\)|failure\(\)/);
+  assert.match(save, /github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.restored\.outputs\.workspace-found == ''\)/);
+  // The third-party crates survive a failed test, but only a complete set may take their key.
+  const deps = steps(rust, 6).find(each => each.includes('key: ${{ steps.restored.outputs.deps-key }}'));
+  assert.match(deps, /if: \$\{\{ !cancelled\(\) && steps\.program\.outcome == 'success' && /);
+  assert.match(steps(rust, 6).find(each => each.includes('id: program')), /steps\.tests\.outputs\.built == 'true'/);
   // The snapshot fits only a build with the same revision, and with the settings the action makes.
   const revision = /^ {2}LEGION_BUILD_REV: ([0-9a-f]{12})$/m.exec(checks)[1];
   const node = read('scripts/ci-node.sh');
@@ -123,6 +127,19 @@ test('main builds from nothing and tests everything, and pull requests start fro
   const old = job('old-snapshots');
   assert.match(old, /^ {4}if: github\.event_name == 'push'$/m);
   assert.match(old, /ref=refs\/heads\/main/);
+});
+
+test('no cache of third-party crates carries our own', () => {
+  // The cache action packs a directory it is given whole and passes over what a `!` leaves out
+  // below it. Our crates would come back as new as the lockfile, and Cargo would test old code.
+  for (const file of [...workflows, ...actions]) {
+    const lines = read(file).split('\n').map(line => line.trim());
+    assert.deepEqual(lines.filter(line => /target\/.*\bbuild\/(\*\*)?$/.test(line) && !/legion-|\s/.test(line)), [], file);
+    const kept = lines.filter(line => /^[^!\s]*target\/\S*\/build\/\*$/.test(line));
+    const left = lines.filter(line => /^!\S*target\/\S*\/build\/legion-\*$/.test(line));
+    // One `**` may stand for several, as it does for the systems of the mobile apps.
+    if (!left.some(line => line.includes('**'))) assert.equal(left.length, kept.length, file);
+  }
 });
 
 test('the e2e scenario runs for every crate the program is built from', () => {

@@ -61,10 +61,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/release/build/
-            !target/release/build/legion-*/**
-            target/*-unknown-linux-musl/release/build/
-            !target/*-unknown-linux-musl/release/build/legion-*/**
+            target/release/build/*
+            !target/release/build/legion-*
+            target/*-unknown-linux-musl/release/build/*
+            !target/*-unknown-linux-musl/release/build/legion-*
           key: cargo-pkg-amd64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Install musl-tools
         shell: bash
@@ -151,10 +151,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/release/build/
-            !target/release/build/legion-*/**
-            target/*-unknown-linux-musl/release/build/
-            !target/*-unknown-linux-musl/release/build/legion-*/**
+            target/release/build/*
+            !target/release/build/legion-*
+            target/*-unknown-linux-musl/release/build/*
+            !target/*-unknown-linux-musl/release/build/legion-*
           key: cargo-pkg-arm64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Install musl-tools
         shell: bash

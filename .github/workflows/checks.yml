@@ -171,10 +171,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/debug/build/
-            target/*/debug/build/
-            !target/debug/build/legion-*/**
-            !target/*/debug/build/legion-*/**
+            target/debug/build/*
+            target/*/debug/build/*
+            !target/debug/build/legion-*
+            !target/*/debug/build/legion-*
           key: rust-lint-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.cargo/config.toml') }}
           restore-keys: rust-lint-
       - run: bash scripts/check.sh clippy
@@ -227,8 +227,9 @@ jobs:
             sh scripts/retry-fetch.sh -- sudo apt-get install -y -q --no-install-recommends openssh-server
             sudo rm -f /usr/sbin/policy-rc.d
           fi
-      - run: bash scripts/check.sh rust-tests
+      - id: tests
         shell: bash
+        run: bash scripts/check.sh rust-tests
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: older
         if: runner.os == 'Linux'
@@ -323,24 +324,29 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $tmpLocal -Recurse -Force -ErrorAction SilentlyContinue
           }
-      # Kept by main for every pull request. One that found nothing to start from keeps its own.
-      # The browser, app and e2e jobs use the program too, but as it ships.
+      # What follows is kept by main for every pull request, and by a pull request that found
+      # nothing to start from for itself. The browser, app and e2e jobs use the program too, but
+      # as it ships.
       - name: Build legion for the other jobs
-        if: &keeps ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && steps.restored.outputs.workspace-found == '') }}
+        id: program
+        if: ${{ !cancelled() && steps.tests.outputs.built == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && steps.restored.outputs.workspace-found == '')) }}
         shell: bash
         run: bash scripts/ci-node.sh
+      # The third-party crates are as good after a failed test as before it.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ steps.restored.outputs.deps-exact != 'true' && (github.event_name == 'push' || steps.restored.outputs.deps-found == '') }}
+        if: ${{ !cancelled() && steps.program.outcome == 'success' && steps.restored.outputs.deps-exact != 'true' && (github.event_name == 'push' || steps.restored.outputs.deps-found == '') }}
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
+            target/debug/build/*
+            !target/debug/build/legion-*
           key: ${{ steps.restored.outputs.deps-key }}
+      # The workspace vouches for the tests that a pull request leaves out, so every step before
+      # this one has to have passed.
       - id: keep
-        if: *keeps
+        if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && steps.restored.outputs.workspace-found == '') }}
         run: node scripts/ci-snapshot.mjs save
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.keep.outcome == 'success'
@@ -419,8 +425,8 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            target/release/build/
-            !target/release/build/legion-*/**
+            target/release/build/*
+            !target/release/build/legion-*
           key: sync-bench-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Measure 1,000-file apply throughput
         run: cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk -- --ignored --nocapture
@@ -465,8 +471,8 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
+            target/debug/build/*
+            !target/debug/build/legion-*
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Run macOS pipe and stream_relay tests
         env:
@@ -506,8 +512,8 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
+            target/debug/build/*
+            !target/debug/build/legion-*
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Run macOS fleet tests
         env:
@@ -551,8 +557,8 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
+            target/debug/build/*
+            !target/debug/build/legion-*
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Ensure ffmpeg for benchmark (Linux)
         if: ${{ inputs.bench_thumb }}
@@ -636,8 +642,8 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
+            target/debug/build/*
+            !target/debug/build/legion-*
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Ensure ffmpeg for benchmark (macOS)
         if: ${{ inputs.bench_thumb }}
@@ -721,8 +727,8 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/debug/build/
-            !target/debug/build/legion-*/**
+            target/debug/build/*
+            !target/debug/build/legion-*
           key: cargo-targeted-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Ensure ffmpeg for benchmark (Windows)
         if: ${{ inputs.bench_thumb }}

@@ -143,8 +143,8 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: &debug_deps
           path: |
-            apps/legion-app/src-tauri/target/debug/build/
-            !apps/legion-app/src-tauri/target/debug/build/legion-*/**
+            apps/legion-app/src-tauri/target/debug/build/*
+            !apps/legion-app/src-tauri/target/debug/build/legion-*
           key: app-debug-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('app-debug-{0}-{1}-', runner.os, runner.arch) || '' }}
       - name: Build legion
@@ -227,9 +227,9 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: &mobile_deps |
-            apps/legion-app/src-tauri/target/*/*/build/
-            apps/legion-app/src-tauri/target/debug/build/
-            !apps/legion-app/src-tauri/target/**/build/legion-*/**
+            apps/legion-app/src-tauri/target/*/*/build/*
+            apps/legion-app/src-tauri/target/debug/build/*
+            !apps/legion-app/src-tauri/target/**/build/legion-*
           key: app-android-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('app-android-{0}-', runner.os) || '' }}
       - name: Install verified Tauri CLI
@@ -447,8 +447,8 @@ jobs:
         if: matrix.phase != 'app'
         with:
           path: |
-            apps/legion-app/src-tauri/target/release/build/
-            !apps/legion-app/src-tauri/target/release/build/legion-*/**
+            apps/legion-app/src-tauri/target/release/build/*
+            !apps/legion-app/src-tauri/target/release/build/legion-*
           key: app-${{ github.event_name != 'pull_request' && matrix.phase == 'bundle' && 'shipped' || 'fast' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('app-fast-{0}-{1}-', runner.os, runner.arch) || '' }}
       - name: Install verified Tauri CLI

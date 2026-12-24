@@ -43,8 +43,8 @@ runs:
           ~/.cargo/registry/index/
           ~/.cargo/registry/cache/
           ~/.cargo/git/db/
-          target/debug/build/
-          !target/debug/build/legion-*/**
+          target/debug/build/*
+          !target/debug/build/legion-*
         key: rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
         restore-keys: ${{ github.event_name == 'pull_request' && format('rust-deps-{0}-{1}-', runner.os, runner.arch) || '' }}
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

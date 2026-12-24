@@ -11,6 +11,7 @@
 // is left out when it is the very one that already passed there: Cargo did not have to rebuild it,
 // and nothing it reads while it runs has changed. Main itself always runs every one.
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -118,6 +119,8 @@ async function main(args) {
   const problem = await done;
   if (problem) throw new Error(`The test build failed: ${problem}`);
   console.log(`Built ${built.tests.length} test programs in ${((Date.now() - began) / 1000).toFixed(1)} s`);
+  // CI keeps the third-party crates once they are all compiled, whatever the tests say then.
+  if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'built=true\n');
 
   let chosen = built.tests;
   const snapshot = process.env.LEGION_TEST_SINCE_SNAPSHOT === '1' ? readSnapshot(root) : null;
