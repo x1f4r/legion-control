@@ -273,13 +273,13 @@ fn bare(root: &Path, name: &str) -> PathBuf {
     bare
 }
 
-/// A clone of `bare` at `dir`.
-fn checkout(bare: &Path, dir: &Path) {
+/// A clone at `dir` of `remote`, which [`bare`] or [`repo`] made.
+fn checkout(remote: &Path, dir: &Path) {
     copy_of("clone", dir);
     let config = dir.join(".git").join("config");
     let text = std::fs::read_to_string(&config).unwrap();
     // Git takes forward slashes everywhere, and reads a backslash in this file as an escape.
-    let remote = bare.to_str().unwrap().replace('\\', "/");
+    let remote = remote.to_str().unwrap().replace('\\', "/");
     std::fs::write(&config, text.replace(REMOTE, &remote)).unwrap();
 }
 
@@ -693,11 +693,11 @@ async fn pull_fast_forwards_and_refuses_to_merge() {
     let fixture = tower();
     let root = fixture.dir.path().join("remotes");
     std::fs::create_dir_all(&root).unwrap();
-    let remote = bare(&root, "app");
+    // Commits are made in the remote itself: a push would start eight more programs for each.
     let upstream = root.join("upstream");
-    checkout(&remote, &upstream);
+    repo(&upstream);
     let here = fixture.home().join("app");
-    checkout(&remote, &here);
+    checkout(&upstream, &here);
     fixture.write_config("projects.toml", "[projects.app.on]\ntower = \"~/app\"\n");
 
     let unchanged = fixture
@@ -710,7 +710,6 @@ async fn pull_fast_forwards_and_refuses_to_merge() {
 
     let before = git(&here, &["rev-parse", "HEAD"]);
     let pushed = commit(&upstream, "new.txt", "one\ntwo\n");
-    git(&upstream, &["push", "--quiet", "origin", "main"]);
     let pulled = fixture
         .call("proj.pull", json!({"project": "app"}))
         .await
@@ -730,7 +729,6 @@ async fn pull_fast_forwards_and_refuses_to_merge() {
     // Diverged: a local commit and a different one upstream.
     let local = commit(&here, "local.txt", "mine\n");
     commit(&upstream, "theirs.txt", "theirs\n");
-    git(&upstream, &["push", "--quiet", "origin", "main"]);
     let refused = fixture
         .call("proj.pull", json!({"project": "app"}))
         .await
