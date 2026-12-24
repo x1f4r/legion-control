@@ -274,8 +274,9 @@ fn the_line_that_ends_a_listing_stays_short_however_much_could_not_be_read() {
     if reads_anything {
         return;
     }
-    let names: Vec<_> = (0..3000)
-        .map(|at| root.join(format!("an-unreadable-directory-with-a-long-name-{at:05}")))
+    // Names near the longest a file system takes: every directory costs the disk its removal.
+    let names: Vec<_> = (0..1000)
+        .map(|at| root.join(format!("an-unreadable-directory-{at:0>220}")))
         .collect();
     for dir in &names {
         fs::create_dir(dir).unwrap();
@@ -290,10 +291,10 @@ fn the_line_that_ends_a_listing_stays_short_however_much_could_not_be_read() {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let done = ran.ok().lines().pop().unwrap();
-    assert_eq!(done["skipped_total"], 3000);
+    assert_eq!(done["skipped_total"], 1000);
     let kept = done["skipped"].as_array().unwrap().len();
-    assert!(kept > 0 && kept < 3000, "{kept}");
-    assert!(done.to_string().len() < 512 * 1024);
+    assert!(kept > 0 && kept < 1000, "{kept}");
+    assert!(done.to_string().len() < 257 * 1024);
 }
 
 #[test]
