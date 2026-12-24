@@ -1,4 +1,4 @@
-// Lets a CI job build on what an earlier job on main compiled and tested.
+// Lets a CI job build on what an earlier job on main compiled.
 //
 // Cargo decides what to rebuild by file times, and a checkout stamps every file with the time it
 // was cloned, so a restored target directory looks out of date throughout. `save` writes down the
@@ -99,7 +99,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log('Wrote down the content of every tracked file.');
   } else if (action === 'restore') {
     const changed = restore();
-    if (!changed) console.log('No snapshot: everything is built and tested.');
+    if (!changed) console.log('No snapshot: everything is built.');
     else console.log(`${changed.length} files changed since the snapshot of ${readSnapshot().from}:\n${changed.slice(0, 50).join('\n')}`);
   } else {
     console.error('Usage: node scripts/ci-snapshot.mjs save|restore');

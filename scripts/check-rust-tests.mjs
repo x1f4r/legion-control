@@ -2,22 +2,25 @@
 // package's directory, with its own harness. Cargo itself runs them one after another, although
 // most of them spend their time waiting for the programs they start.
 //
-//   node scripts/check-rust-tests.mjs [--clippy] [cargo test arguments, --workspace unless given]
+//   node scripts/check-rust-tests.mjs [--scripts] [--clippy] [cargo test arguments, --workspace unless given]
+//
+// With --scripts, scripts/check.sh checks the scripts and the UI meanwhile, from the start: a build
+// leaves processors idle whenever everything waits for one crate.
 //
 // With --clippy, Clippy goes over the same selection meanwhile. It runs at the lowest priority, so
 // it gets the processor time the waiting tests leave and takes none from them.
 //
-// With LEGION_TEST_SINCE_SNAPSHOT=1 and a snapshot from main (scripts/ci-snapshot.mjs), a program
-// is left out when it is the very one that already passed there: Cargo did not have to rebuild it,
-// and neither what it reads while it runs nor how it is run has changed. Main itself always runs
-// every one.
+// With LEGION_TEST_RECORD=<name> the programs that pass are written down in target/passed/, whatever
+// becomes of the others, by the content of everything that could change the outcome. As `pull`, a
+// program with an entry there, from main or from an earlier push, is left out. Main runs every one.
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { changedSince, readSnapshot } from './ci-snapshot.mjs';
+import { trackedFiles } from './ci-snapshot.mjs';
 
 // What a package's tests read outside its own directory while they run. What they compile in needs
 // no entry: Cargo tracks that. tests/check-rust-tests.test.mjs holds this list to the sources.
@@ -33,8 +36,8 @@ export const READS = {
 
 // How the tests are run and with which settings. Everything passed under the old one only.
 const HARNESS = [
-  '.cargo/config', '.github/actions/rust/', '.github/workflows/checks.yml', 'rust-toolchain.toml',
-  'scripts/check-rust-tests.mjs', 'scripts/check.sh', 'scripts/ci-snapshot.mjs',
+  '.cargo/config', '.github/actions/', '.github/workflows/checks.yml', 'rust-toolchain.toml',
+  'scripts/check-rust-tests.mjs', 'scripts/check.sh', 'scripts/ci-sshd.sh', 'scripts/ci-snapshot.mjs',
 ];
 
 // The slowest programs, first in the queue so that none of them is left running alone at the end.
@@ -42,36 +45,78 @@ const FIRST = ['thumb_worker', 'thumb_mem', 'sync', 'transfer', 'pairing', 'legi
 
 const REPORT_AFTER_MS = 60_000;
 
-/** The test programs and changed binaries named by Cargo's build messages, one JSON per line. */
+/** Where the records are, and how many entries one keeps. */
+const RECORDS = 'target/passed';
+const ENTRIES = 3000;
+
+/** The test programs named by Cargo's build messages, one JSON per line, each with the programs its tests start. */
 export async function builtTests(lines, root) {
   const tests = [];
-  const rebuilt = new Set();
+  const programs = {};
   let success = false;
   for await (const line of lines) {
     if (!line.startsWith('{')) continue;
-    const { reason, profile, target, executable, manifest_path, fresh, success: ok } = JSON.parse(line);
+    const { reason, profile, target, executable, manifest_path, success: ok } = JSON.parse(line);
     if (reason === 'build-finished') success = ok;
     if (reason !== 'compiler-artifact' || !executable) continue;
     const directory = path.dirname(manifest_path);
     const pkg = path.basename(directory);
     if (profile.test) {
-      tests.push({ pkg, name: target.name, kind: target.kind[0], executable, directory, fresh });
-    } else if (!fresh) rebuilt.add(pkg);
+      tests.push({ pkg, name: target.name, kind: target.kind[0], executable, directory });
+    } else (programs[pkg] ??= []).push(executable);
   }
   if (!success) throw new Error('The test build did not finish');
   if (!tests.length) throw new Error('No tests found');
-  for (const test of tests) test.inside = `${path.relative(root, test.directory).split(path.sep).join('/')}/`;
-  return { tests, rebuilt };
+  for (const test of tests) {
+    test.inside = `${path.relative(root, test.directory).split(path.sep).join('/')}/`;
+    test.starts = (programs[test.pkg] ?? []).sort();
+  }
+  return tests;
 }
 
-/** The tests something changed for since the snapshot the build started from. */
-export function affected({ tests, rebuilt }, changed) {
-  if (changed.some(file => HARNESS.some(each => file.startsWith(each)))) return tests;
-  return tests.filter(test => {
-    if (!test.fresh || rebuilt.has(test.pkg)) return true;
+/**
+ * One value for everything that decides how a test program ends: its own bytes and those of the
+ * programs it starts, the files it can read, and how it is run. `files` is what git tracks.
+ */
+export function fingerprints(tests, files, contentOf = contentHash) {
+  const known = new Map();
+  const content = file => known.get(file) ?? known.set(file, contentOf(file)).get(file);
+  const tracked = Object.entries(files);
+  const how = ([file]) => HARNESS.some(each => file.startsWith(each))
+    // How git writes files out can make other bytes of the same content.
+    || path.posix.basename(file) === '.gitattributes';
+  return new Map(tests.map(test => {
     const reads = [test.inside, ...(READS[test.pkg] ?? [])];
-    return changed.some(file => reads.some(each => file.startsWith(each)));
-  });
+    const read = tracked.filter(each => how(each) || reads.some(place => each[0].startsWith(place)));
+    const all = [[test.executable, ...test.starts].map(content), read, `${test.pkg}/${test.name}`];
+    return [test, createHash('sha256').update(JSON.stringify(all)).digest('hex')];
+  }));
+}
+
+function contentHash(file) {
+  const hash = createHash('sha256');
+  const from = fs.openSync(file);
+  const part = Buffer.allocUnsafe(1 << 22);
+  try {
+    for (let n; (n = fs.readSync(from, part)) > 0;) hash.update(part.subarray(0, n));
+  } finally {
+    fs.closeSync(from);
+  }
+  return hash.digest('hex');
+}
+
+/** What passed, as `{ fingerprint: run }`, the latest last. */
+function readRecord(root, name) {
+  const file = path.join(root, RECORDS, `${name}.json`);
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+}
+
+function writeRecord(root, name, record) {
+  const file = path.join(root, RECORDS, `${name}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // In one step, since a newer push can end this one at any time.
+  fs.writeFileSync(`${file}.new`, JSON.stringify(Object.fromEntries(Object.entries(record).slice(-ENTRIES))));
+  fs.renameSync(`${file}.new`, file);
 }
 
 export function longestFirst(tests) {
@@ -114,32 +159,49 @@ async function run({ label, command, args = [], cwd, env, idle = false }) {
 async function main(args) {
   const root = process.cwd();
   const clippy = args.includes('--clippy');
-  let selection = args.filter(arg => arg !== '--clippy');
+  let selection = args.filter(arg => arg !== '--clippy' && arg !== '--scripts');
   if (!selection.some(arg => arg === '--workspace' || arg === '-p')) selection = ['--workspace', ...selection];
   const jobs = Number(process.env.LEGION_TEST_JOBS || os.availableParallelism() + 1);
   if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error('LEGION_TEST_JOBS must be a positive number');
 
+  const scripts = args.includes('--scripts')
+    && run({ label: 'scripts', command: 'bash', args: ['scripts/check.sh', 'scripts'], cwd: root });
   const began = Date.now();
   const { child, done } = start('cargo',
     ['test', ...selection, '--locked', '--no-run', '--message-format=json-render-diagnostics'],
     { stdio: ['ignore', 'pipe', 'inherit'] });
-  const built = await builtTests(createInterface({ input: child.stdout }), root);
-  const problem = await done;
-  if (problem) throw new Error(`The test build failed: ${problem}`);
-  console.log(`Built ${built.tests.length} test programs in ${((Date.now() - began) / 1000).toFixed(1)} s`);
+  let tests;
+  try {
+    tests = await builtTests(createInterface({ input: child.stdout }), root);
+    const problem = await done;
+    if (problem) throw new Error(`The test build failed: ${problem}`);
+  } catch (error) {
+    await scripts;
+    throw error;
+  }
+  console.log(`Built ${tests.length} test programs in ${((Date.now() - began) / 1000).toFixed(1)} s`);
   // CI keeps the third-party crates once they are all compiled, whatever the tests say then.
   if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'built=true\n');
 
-  let chosen = built.tests;
-  const snapshot = process.env.LEGION_TEST_SINCE_SNAPSHOT === '1' ? readSnapshot(root) : null;
-  if (snapshot) {
-    chosen = affected(built, changedSince(snapshot, root));
-    const left = built.tests.filter(test => !chosen.includes(test)).map(({ pkg, name }) => `${pkg}/${name}`);
-    if (left.length) console.log(`Unchanged since they passed in the run of ${snapshot.from}, not run again (${left.length}): ${left.join(', ')}`);
+  const recording = process.env.LEGION_TEST_RECORD;
+  const marks = recording ? fingerprints(tests, trackedFiles(root)) : new Map();
+  // On main it holds at most what an earlier step of the same job wrote.
+  const passed = recording ? readRecord(root, recording) : {};
+  const before = recording === 'pull' ? { ...readRecord(root, 'main'), ...passed } : {};
+  const chosen = tests.filter(test => !Object.hasOwn(before, marks.get(test) ?? ''));
+  const left = tests.filter(test => !chosen.includes(test));
+  if (left.length) {
+    console.log(`Passed before, the same program with the same files, and not run again (${left.length}):`);
+    for (const [run, those] of Map.groupBy(left, test => before[marks.get(test)])) {
+      console.log(`  in ${run}: ${those.map(({ pkg, name }) => `${pkg}/${name}`).join(', ')}`);
+    }
   }
+  const { GITHUB_REF: ref = 'here', GITHUB_RUN_NUMBER: number = '' } = process.env;
+  const here = `${ref.replace(/^refs\/(heads\/)?/, '')}${number && ` run ${number}`}`;
 
-  const queue = longestFirst(chosen).map(({ pkg, name, executable, directory }) => ({
-    label: `${pkg}/${name}`, command: executable, cwd: directory, env: { CARGO_MANIFEST_DIR: directory },
+  const queue = longestFirst(chosen).map(test => ({
+    label: `${test.pkg}/${test.name}`, command: test.executable, cwd: test.directory,
+    env: { CARGO_MANIFEST_DIR: test.directory }, mark: marks.get(test),
   }));
   queue.push({ label: 'doc tests', command: 'cargo', args: ['test', ...selection, '--locked', '--doc'], cwd: root });
   const results = [];
@@ -149,9 +211,17 @@ async function main(args) {
     args: ['clippy', ...selection, '--all-targets', '--locked', '--', '-D', 'warnings'],
   });
   await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, async () => {
-    while (queue.length) results.push(await run(queue.shift()));
+    while (queue.length) {
+      const { mark, ...program } = queue.shift();
+      const result = await run(program);
+      results.push(result);
+      if (!mark || result.problem) continue;
+      passed[mark] = here;
+      writeRecord(root, recording, passed);
+    }
   }));
   if (lint) results.push(await lint);
+  if (scripts) results.push(await scripts);
 
   const slowest = [...results].sort((a, b) => b.seconds - a.seconds).slice(0, 8);
   console.log(`\nRan ${results.length} programs in ${((Date.now() - testing) / 1000).toFixed(1)} s. Slowest:`);

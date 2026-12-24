@@ -1,7 +1,8 @@
 name: Rust workspace
 description: >-
   Installs the pinned toolchain and restores what main built: the third-party crates and, on pull
-  requests, the workspace itself as main last built and tested it. Needs Node and a checkout.
+  requests, the workspace itself as main last built it. A job that sets LEGION_TEST_RECORD gets the
+  records of the tests that passed as well. Needs Node and a checkout.
 outputs:
   deps-key:
     description: The key the third-party crates belong under
@@ -19,9 +20,11 @@ runs:
   using: composite
   steps:
     # Every job has to build the same way, or none could use what another built. The runners never
-    # reuse incremental state, and debug symbols of throwaway programs serve nobody.
+    # reuse incremental state, and debug symbols of throwaway programs serve nobody. With the time of
+    # the build in it, no program would come out the same twice, and a test program that passed is
+    # known by its content.
     - shell: bash
-      run: printf '%s\n' CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 >> "$GITHUB_ENV"
+      run: printf '%s\n' CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 SOURCE_DATE_EPOCH=1767225600 >> "$GITHUB_ENV"
     # The tests write a great many small files, and the system disk of these machines is slow. A
     # directory of its own, since the app trusts no legion it finds below the temporary one.
     - if: runner.os == 'Windows'
@@ -31,12 +34,13 @@ runs:
         printf '%s\n' "TEMP=$RUNNER_TEMP\\tmp" "TMP=$RUNNER_TEMP\\tmp" >> "$GITHUB_ENV"
     # Some fifty test programs are linked here, each with most of the workspace in it. The linker that
     # comes with Rust does that faster than Microsoft's, and the debug file rustc asks for whatever
-    # the profile says is as large again as the program. What we ship is built without this action.
+    # the profile says is as large again as the program. /Brepro keeps the time of linking out of it.
+    # What we ship is built without this action.
     - if: runner.os == 'Windows'
       shell: bash
       run: |
         printf '%s\n' CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld.exe \
-          'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Clink-arg=/DEBUG:NONE' >> "$GITHUB_ENV"
+          'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Clink-arg=/DEBUG:NONE -Clink-arg=/Brepro' >> "$GITHUB_ENV"
     # Cargo unpacks the third-party crates into its registry and rustc reads them from there, so that
     # goes on the other disk too. A junction leaves it where everything else expects it.
     - if: runner.os == 'Windows'
@@ -74,3 +78,16 @@ runs:
     - if: github.event_name == 'pull_request'
       shell: bash
       run: node scripts/ci-snapshot.mjs restore
+    # What passed on main, and what passed on the earlier pushes of this pull request.
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: env.LEGION_TEST_RECORD == 'pull'
+      with:
+        path: target/passed/main.json
+        key: rust-passed-main-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: rust-passed-main-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: env.LEGION_TEST_RECORD == 'pull'
+      with:
+        path: target/passed/pull.json
+        key: rust-passed-pull-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: rust-passed-pull-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-

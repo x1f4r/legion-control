@@ -8,7 +8,7 @@ cd "$ROOT"
 component="${1:-all}"
 case "$component" in all|scripts|rust|rust-tests|clippy) ;; *) echo "Usage: $0 [all|scripts|rust|rust-tests|clippy]" >&2; exit 2 ;; esac
 
-if [[ "$component" == all || "$component" == scripts ]]; then
+if [[ "$component" == scripts ]]; then
   # Parse every JavaScript file in the checkout.
   node scripts/check-syntax.mjs
   # Refuse invisible, zero-width, bidirectional, or stray byte order mark characters.
@@ -27,13 +27,15 @@ if [[ "$component" == clippy ]]; then
   bash scripts/check-clippy.sh
 fi
 if [[ "$component" == rust-tests ]]; then
-  node scripts/check-rust-tests.mjs --workspace
+  node scripts/check-rust-tests.mjs ${2:+"$2"} --workspace
   node scripts/legion-tools-doc.mjs --bin target/debug/legion --check
 fi
 if [[ "$component" == all || "$component" == rust ]]; then
   cargo fmt --all --check
-  # Builds and runs every test, and Clippy beside them. A failure hides nothing that comes after
-  # it. The build is held to the committed Cargo.lock, so no dependency is resolved anew.
-  node scripts/check-rust-tests.mjs --clippy --workspace
+  # Builds and runs every test, with the scripts and Clippy beside them. A failure hides nothing that
+  # comes after it. The build is held to the committed Cargo.lock, so no dependency is resolved anew.
+  beside=(--clippy)
+  if [[ "$component" == all ]]; then beside+=(--scripts); fi
+  node scripts/check-rust-tests.mjs "${beside[@]}" --workspace
   node scripts/legion-tools-doc.mjs --bin target/debug/legion --check
 fi

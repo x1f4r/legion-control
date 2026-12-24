@@ -25,12 +25,11 @@ function scratch(t) {
   // Without NODE_TEST_CONTEXT, which this test's own runner sets: a node --test that inherits it
   // reports to that runner instead of through its exit status, and then passes whatever failed.
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'NODE_TEST_CONTEXT'));
-  const run = (component, env = {}) => {
+  const run = (...args) => {
     fs.rmSync(calls, { force: true });
-    const args = component === undefined ? [path.join(root, 'scripts', 'check.sh')] : [path.join(root, 'scripts', 'check.sh'), component];
-    const result = spawnSync('bash', args, {
+    const result = spawnSync('bash', [path.join(root, 'scripts', 'check.sh'), ...args], {
       encoding: 'utf8',
-      env: { ...inherited, PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, LEGION_TEST_CALLS: calls, LEGION_TEST_NODE: process.execPath, ...env },
+      env: { ...inherited, PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, LEGION_TEST_CALLS: calls, LEGION_TEST_NODE: process.execPath },
     });
     return { ...result, calls: fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split('\n') : [] };
   };
@@ -56,14 +55,21 @@ test('the scripts leg checks syntax, invisible characters, media table sync, scr
     'node scripts/check-private-data.mjs',
   ]);
 
-  // One failing test stops the scripts leg and prevents later legs from running under `all`.
+  // One failing test fails the scripts leg.
   write('tests/planted.test.mjs', FAILING);
   const red = run('scripts');
   assert.notEqual(red.status, 0, red.stdout);
   assert.match(red.stdout, /planted in tests/);
-  const all = run('all');
-  assert.notEqual(all.status, 0, all.stdout);
-  assert.equal(all.calls.some((call) => call.startsWith('cargo ')), false, 'nothing after the failing leg runs');
+});
+
+// That a failure in either fails the whole run is up to check-rust-tests.mjs and its own tests.
+test('both legs together run side by side', { skip: process.platform === 'win32' }, (t) => {
+  const { run } = scratch(t);
+  assert.deepEqual(run('all').calls, [
+    'cargo fmt --all --check',
+    'node scripts/check-rust-tests.mjs --clippy --scripts --workspace',
+    'node scripts/legion-tools-doc.mjs --bin target/debug/legion --check',
+  ]);
 });
 
 test('the rust leg runs fmt, every test with Clippy beside them, and the generated tool reference check', { skip: process.platform === 'win32' }, (t) => {
@@ -83,6 +89,7 @@ test('CI lints for every system at once, and runs only the tests on each', { ski
     'node scripts/check-rust-tests.mjs --workspace',
     'node scripts/legion-tools-doc.mjs --bin target/debug/legion --check',
   ]);
+  assert.equal(run('rust-tests', '--scripts').calls[0], 'node scripts/check-rust-tests.mjs --scripts --workspace');
   assert.equal(run('clippy').calls[0], 'cargo fmt --all --check');
 });
 

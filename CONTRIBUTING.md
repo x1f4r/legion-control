@@ -20,8 +20,9 @@ clippy`, which works anywhere), together with:
 - Linux `.deb` and Arch `PKGBUILD` container verification (`.github/workflows/legion-packages.yml`).
 
 A pull request starts from what the last run on main built, compiles what it changed, and leaves out
-the test programs that came out the same as on main (`scripts/check-rust-tests.mjs`) and the jobs it
-cannot affect (`scripts/ci-plan.mjs`). Main builds from nothing and runs everything.
+the test programs that have passed before, on main or on an earlier push, and came out byte for byte
+the same (`scripts/check-rust-tests.mjs`), and the jobs it cannot affect (`scripts/ci-plan.mjs`). Main
+builds from nothing and runs everything.
 
 When you add or change a built-in tool or its schema, regenerate the tool reference before
 committing:

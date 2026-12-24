@@ -4,40 +4,46 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { READS, affected, builtTests, longestFirst } from '../scripts/check-rust-tests.mjs';
+import { READS, builtTests, fingerprints, longestFirst } from '../scripts/check-rust-tests.mjs';
 
 const repository = path.resolve(import.meta.dirname, '..');
 const posix = { skip: process.platform === 'win32' };
 
-const artifact = (pkg, name, { kind = 'test', test: profile = true, fresh = false, executable = `/out/${name}` } = {}) => JSON.stringify({
+const artifact = (pkg, name, { kind = 'test', test: profile = true, executable = `/out/${name}` } = {}) => JSON.stringify({
   reason: 'compiler-artifact', manifest_path: `/repo/crates/${pkg}/Cargo.toml`, target: { name, kind: [kind] },
-  profile: { test: profile }, executable, fresh,
+  profile: { test: profile }, executable,
 });
 const finished = '{"reason":"build-finished","success":true}';
 
-test('the programs to run and the rebuilt binaries are read from the messages of a finished build', async () => {
-  const built = await builtTests([
+test('the programs to run and those they start are read from the messages of a finished build', async () => {
+  const tests = await builtTests([
     'warning: not a message', artifact('a', 'lib', { kind: 'lib' }), artifact('a', 'tool', { test: false }),
-    artifact('b', 'other', { test: false, fresh: true }), artifact('b', 'plain', { executable: null }), finished,
+    artifact('b', 'other', { test: false }), artifact('b', 'plain', { executable: null }), finished,
   ], '/repo');
-  assert.deepEqual(built.tests.map(({ pkg, name, inside, fresh }) => [pkg, name, inside, fresh]), [['a', 'lib', 'crates/a/', false]]);
-  assert.deepEqual([...built.rebuilt], ['a']);
+  assert.deepEqual(tests.map(({ pkg, name, inside, starts }) => [pkg, name, inside, starts]), [['a', 'lib', 'crates/a/', ['/out/tool']]]);
 
   await assert.rejects(builtTests([artifact('a', 'cut off')], '/repo'), /did not finish/);
   await assert.rejects(builtTests([finished], '/repo'), /No tests found/);
 });
 
-test('a program that already passed is left out only when nothing it is made of or reads has changed', () => {
-  const of = (pkg, name, fresh = true) => ({ pkg, name, fresh, inside: `crates/${pkg}/` });
-  const chosen = (tests, changed, rebuilt = []) => affected({ tests, rebuilt: new Set(rebuilt) }, changed).map(each => each.name);
+test('a test program counts as another one when anything it is made of, starts or reads has changed', () => {
+  const of = (pkg, name) => ({ pkg, name, executable: `/out/${name}`, starts: [`/out/${pkg}-bin`], inside: `crates/${pkg}/` });
   const tests = [of('legion-core', 'core'), of('legion-cli', 'cli'), of('legion-os', 'os')];
-  assert.deepEqual(chosen(tests, ['docs/legion/files.md']), []);
-  assert.deepEqual(chosen([of('legion-os', 'os', false)], []), ['os'], 'rebuilt');
-  assert.deepEqual(chosen(tests, ['crates/legion-os/tests/fixtures/one.bin']), ['os'], 'a file of its own');
-  assert.deepEqual(chosen(tests, ['examples/legion/fleet.toml']), ['cli'], 'a file it reads elsewhere');
-  assert.deepEqual(chosen(tests, [], ['legion-cli']), ['cli'], 'the program its tests start');
-  for (const file of ['scripts/check-rust-tests.mjs', '.github/workflows/checks.yml', '.github/actions/rust/action.yml']) {
-    assert.deepEqual(chosen(tests, [file]), ['core', 'cli', 'os'], `${file} decides how they run`);
+  const marks = (files = {}, contents = {}) => [...fingerprints(tests, { 'docs/a.md': '1', ...files }, file => contents[file] ?? file).values()];
+  const usual = marks();
+  assert.equal(new Set(usual).size, 3);
+  const other = (files, contents) => {
+    const now = marks(files, contents);
+    return tests.filter((_, at) => now[at] !== usual[at]).map(each => each.name);
+  };
+  assert.deepEqual(other(), []);
+  assert.deepEqual(other({ 'docs/a.md': '2', 'docs/legion/files.md': '1' }), []);
+  assert.deepEqual(other({}, { '/out/os': 'rebuilt' }), ['os'], 'its own bytes');
+  assert.deepEqual(other({}, { '/out/legion-cli-bin': 'rebuilt' }), ['cli'], 'the program its tests start');
+  assert.deepEqual(other({ 'crates/legion-os/tests/fixtures/one.bin': '1' }), ['os'], 'a file of its own');
+  assert.deepEqual(other({ 'examples/legion/fleet.toml': '1' }), ['cli'], 'a file it reads elsewhere');
+  for (const file of ['scripts/check-rust-tests.mjs', '.github/workflows/checks.yml', '.github/actions/rust/action.yml', 'crates/legion-os/.gitattributes']) {
+    assert.deepEqual(other({ [file]: '1' }), ['core', 'cli', 'os'], `${file} decides how they run`);
   }
 });
 
@@ -93,8 +99,8 @@ function scratch(t) {
     fs.writeFileSync(path.join(root, file), text, { mode: 0o755 });
     return path.join(root, file);
   };
-  const program = (pkg, name, body, fresh) => JSON.stringify({
-    ...JSON.parse(artifact(pkg, name, { executable: write(`out/${name}`, `#!/bin/sh\n${body}\n`), fresh })),
+  const program = (pkg, name, body) => JSON.stringify({
+    ...JSON.parse(artifact(pkg, name, { executable: write(`out/${name}`, `#!/bin/sh\n${body}\n`) })),
     manifest_path: path.join(root, 'crates', pkg, 'Cargo.toml'),
   });
   fs.mkdirSync(path.join(root, 'crates/a'), { recursive: true });
@@ -107,15 +113,15 @@ case "$*" in *--no-run*) cat "${root}/messages" ;; clippy*) echo linted; exit "\
     fs.rmSync(path.join(root, 'calls'), { force: true });
     const result = spawnSync(process.execPath, [path.join(repository, 'scripts/check-rust-tests.mjs'), ...args], {
       cwd: root, encoding: 'utf8',
-      env: { ...process.env, GITHUB_ACTIONS: '', GITHUB_OUTPUT: '', LEGION_TEST_SINCE_SNAPSHOT: '', PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, ...env },
+      env: { ...process.env, GITHUB_ACTIONS: '', GITHUB_OUTPUT: '', GITHUB_REF: 'refs/heads/main', GITHUB_RUN_NUMBER: '7', LEGION_TEST_RECORD: '', PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, ...env },
     });
     return { ...result, calls: fs.readFileSync(path.join(root, 'calls'), 'utf8').trim().split('\n') };
   };
-  return { program, run };
+  return { root, write, program, run };
 }
 
 test('every program runs in its package directory, and a failure is reported after all have run', posix, (t) => {
-  const { program, run } = scratch(t);
+  const { write, program, run } = scratch(t);
   const passing = program('a', 'passing', 'test "$PWD" = "$CARGO_MANIFEST_DIR"');
   const green = run([passing, finished], ['--clippy']);
   assert.equal(green.status, 0, green.stdout + green.stderr);
@@ -139,8 +145,49 @@ test('every program runs in its package directory, and a failure is reported aft
   assert.equal(lint.status, 1);
   assert.match(lint.stderr, /Failed: clippy$/m);
 
+  write('scripts/check.sh', 'echo "checked the $1"; exit "${SCRIPTS:-0}"');
+  const scripts = run([passing, finished], ['--scripts']);
+  assert.equal(scripts.status, 0, scripts.stdout + scripts.stderr);
+  assert.match(scripts.stdout, /ok scripts/);
+  const bad = run([passing, finished], ['--scripts'], { SCRIPTS: '1' });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stdout, /FAILED scripts .*exit code 1\nchecked the scripts/);
+  assert.match(bad.stdout, /ok a\/passing/);
+  assert.match(run([passing], ['--scripts'], { SCRIPTS: '1' }).stdout, /FAILED scripts/, 'also beside a build that fails');
+
   const partial = run([passing], []);
   assert.notEqual(partial.status, 0);
   assert.match(partial.stderr, /did not finish/);
   assert.doesNotMatch(partial.stdout, /passing/);
+});
+
+test('a pull request leaves out what passed on main or on an earlier push, and main nothing', posix, (t) => {
+  const { root, program, run } = scratch(t);
+  const git = (...args) => spawnSync('git', args, { cwd: root });
+  git('init', '-q');
+  const messages = (a, b, c) => [program('a', 'one', a), program('a', 'two', b), program('a', 'three', c), finished];
+  const ran = ({ stdout }) => [...stdout.matchAll(/^(?:ok|FAILED) a\/(\w+)/gm)].map(match => match[1]).sort();
+
+  const main = { LEGION_TEST_RECORD: 'main' };
+  assert.deepEqual(ran(run(messages('exit 0', 'exit 0', 'exit 1'), [], main)), ['one', 'three', 'two']);
+  const again = run(messages('exit 0', 'exit 0', 'exit 1'), [], main);
+  assert.deepEqual(ran(again), ['one', 'three', 'two'], 'main tests everything every time');
+  assert.equal(again.status, 1);
+
+  // One program changed, one passed on main, and one did not. A failure keeps nobody else's result back.
+  const pull = { LEGION_TEST_RECORD: 'pull', GITHUB_REF: 'refs/pull/3/merge', GITHUB_RUN_NUMBER: '8' };
+  const first = run(messages('exit 0', 'exit 0 # changed', 'exit 1'), [], pull);
+  assert.deepEqual(ran(first), ['three', 'two']);
+  assert.match(first.stdout, /not run again \(1\):\n {2}in main run 7: a\/one$/m);
+  assert.equal(first.status, 1, 'what failed is not forgotten');
+
+  const second = run(messages('exit 0', 'exit 0 # changed', 'exit 0 # fixed'), [], pull);
+  assert.deepEqual(ran(second), ['three']);
+  assert.match(second.stdout, /in pull\/3\/merge run 8: a\/two$/m);
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+
+  fs.writeFileSync(path.join(root, 'crates/a/fixture'), 'read while it runs');
+  git('add', 'crates');
+  assert.deepEqual(ran(run(messages('exit 0', 'exit 0 # changed', 'exit 0 # fixed'), [], pull)), ['one', 'three', 'two']);
+  assert.deepEqual(ran(run(messages('exit 0', 'exit 0', 'exit 0'), [])), ['one', 'three', 'two'], 'without a record everything runs');
 });

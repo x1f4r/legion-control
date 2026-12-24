@@ -79,9 +79,8 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
   assert.match(job('lint'), /bash scripts\/check\.sh scripts/);
   const rust = job('rust');
   assert.match(rust, /os: \[ubuntu-latest, macos-latest, windows-latest\]\n/);
-  assert.match(rust, /run: bash scripts\/check\.sh rust-tests\n/);
   // Only a pull request that touches nothing they read leaves the scripts out on macOS and Windows.
-  assert.match(rust, /if: \$\{\{ runner\.os != 'Linux' && steps\.plan\.outputs\.scripts == 'true' \}\}\n +shell: bash\n +run: bash scripts\/check\.sh scripts/);
+  assert.ok(rust.includes("run: bash scripts/check.sh rust-tests ${{ runner.os != 'Linux' && steps.plan.outputs.scripts == 'true' && '--scripts' || '' }}\n"));
   const check = read('scripts/check.sh');
   assert.match(check, /cargo fmt --all --check/);
   // One runner lints what all three systems compile, for the targets that ship.
@@ -96,7 +95,7 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
   assert.deepEqual(released.filter(target => !shipped.includes(target)).sort(), ['aarch64-apple-darwin', 'x86_64-unknown-linux-musl']);
   const installed = /rustup target add (.+)\n/.exec(job('clippy'))[1].split(' ');
   assert.deepEqual([...new Set([...tested, ...shipped])].filter(target => !installed.includes(target)), []);
-  assert.match(check, /node scripts\/check-rust-tests\.mjs --clippy --workspace/);
+  assert.match(check, /beside=\(--clippy\)\n +if \[\[ "\$component" == all \]\]; then beside\+=\(--scripts\); fi\n +node scripts\/check-rust-tests\.mjs "\$\{beside\[@\]\}" --workspace/);
   assert.match(check, /node scripts\/legion-tools-doc\.mjs --bin target\/debug\/legion --check/);
 
   assert.match(job('ui-browser'), /node --test apps\/ui\/test\/browser-ci\.mjs/);
@@ -104,18 +103,34 @@ test('scripts, formatting, lints and Rust tests run on every system, and UI brow
 });
 
 test('main builds from nothing and tests everything, and pull requests start from what it left', () => {
+  const event = "${{ github.event_name == 'pull_request' && 'pull' || github.event_name == 'push' && 'main' || '' }}";
   const steps = (text, indent) => text.split(new RegExp(`^ {${indent}}- `, 'm'));
   const step = (text) => steps(rustAction, 4).find(each => each.includes(text)) ?? '';
-  // Main must never read a snapshot: it is what vouches for the tests a pull request leaves out.
+  // Main must never start from an earlier run: it is what vouches for all that pull requests leave out.
   assert.match(step('id: workspace'), /if: github\.event_name == 'pull_request'\n/);
   assert.match(step('ci-snapshot.mjs restore'), /^if: github\.event_name == 'pull_request'\n/);
   assert.match(step('id: deps'), /restore-keys: \$\{\{ github\.event_name == 'pull_request' && format\(/);
   const rust = job('rust');
-  assert.ok(rust.includes("LEGION_TEST_SINCE_SNAPSHOT: ${{ github.event_name == 'pull_request' && '1' || '' }}"));
-  // A snapshot is only worth something after every step before it has passed.
-  assert.ok(rust.indexOf('ci-snapshot.mjs save') > rust.indexOf('check.sh rust-tests'));
+  const restored = steps(rustAction, 4).filter(each => each.includes('target/passed/'));
+  assert.deepEqual(restored.map(each => /path: target\/passed\/(\w+)\.json\n/.exec(each)[1]), ['main', 'pull']);
+  for (const each of restored) assert.match(each, /if: env\.LEGION_TEST_RECORD == 'pull'\n/);
+  // Each job that writes a record keeps it whatever happens, under a name the action looks for.
+  for (const [id, lines] of all) {
+    const text = lines.join('\n');
+    if (!text.includes('LEGION_TEST_RECORD')) continue;
+    assert.ok(text.includes(`LEGION_TEST_RECORD: ${event}\n`), id);
+    const record = steps(text, 6).find(each => each.includes('path: target/passed/'));
+    assert.match(record, /if: \$\{\{ always\(\) && env\.LEGION_TEST_RECORD != '' \}\}\n/, id);
+    const [, key] = /key: (.+)$/m.exec(record);
+    for (const name of ['main', 'pull']) {
+      assert.ok(restored.some(each => each.includes(`key: ${key.replace('${{ env.LEGION_TEST_RECORD }}', name)}\n`)), `${id}: ${name}`);
+    }
+  }
+  assert.ok(rust.includes(`LEGION_TEST_RECORD: ${event}\n`));
+  // The snapshot of a build that broke off would leave more to compile for everyone after it.
+  assert.ok(rust.indexOf('ci-snapshot.mjs save') > rust.indexOf('ci-node.sh'));
   const save = steps(rust, 6).find(each => each.includes('ci-snapshot.mjs save'));
-  assert.doesNotMatch(save, /always\(\)|cancelled\(\)|failure\(\)/);
+  assert.match(save, /!cancelled\(\) && steps\.program\.outcome == 'success' && /);
   assert.match(save, /github\.event_name == 'push' \|\| \(github\.event_name == 'pull_request' && steps\.restored\.outputs\.workspace-found == ''\)/);
   // The third-party crates survive a failed test, but only a complete set may take their key.
   const deps = steps(rust, 6).find(each => each.includes('key: ${{ steps.restored.outputs.deps-key }}'));
@@ -128,13 +143,13 @@ test('main builds from nothing and tests everything, and pull requests start fro
   // The tests' own program only records what it should do to the machine, so no other job may get it.
   assert.doesNotMatch(node, /cargo test/);
   assert.ok(rust.indexOf('ci-node.sh') > rust.indexOf('check.sh rust-tests') && rust.indexOf('ci-node.sh') < rust.indexOf('actions/cache/save@'));
-  assert.match(rustAction, /CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0/);
+  assert.match(rustAction, /CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 SOURCE_DATE_EPOCH=\d+ /);
   // Whoever only needs the program builds it that way too, rather than most of the workspace again.
   for (const file of workflows.filter(each => /\/(checks|legion-app|legion-e2e)\.yml$/.test(each))) {
     assert.doesNotMatch(read(file), /cargo build --locked --bin legion/, file);
   }
   const old = job('old-snapshots');
-  assert.match(old, /^ {4}if: github\.event_name == 'push'$/m);
+  assert.match(old, /^ {4}if: \$\{\{ !cancelled\(\) && github\.event_name == 'push' \}\}$/m);
   assert.match(old, /ref=refs\/heads\/main/);
 });
 
