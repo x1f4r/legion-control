@@ -6,6 +6,11 @@
 # Usage:
 #   scripts/build-linux-app-bundles.sh [--sequence <YYYYMMDDHHMM>] [--build-log <path>] [--preview-key <pubkey.pem>]
 #                                      [--version <x.y.z>] [--bundles <deb,appimage>]
+#   scripts/build-linux-app-bundles.sh --prepare
+#
+# --prepare only starts the container named by LEGION_APP_U22_CONTAINER and installs the build
+# packages in it. It needs no Rust toolchain yet, so it can run beside other preparations: a build
+# that comes before it is done waits for it.
 #
 # Optional environment variables:
 #   LEGION_BUILD_SEQUENCE   Positive update sequence (overridden by --sequence).
@@ -13,8 +18,8 @@
 #   LEGION_APP_U22_CACHE    Host cache directory for the container's tauri-cli binary
 #                           (default: ${XDG_CACHE_HOME:-$HOME/.cache}/legion-app-u22).
 #   LEGION_APP_U22_CONTAINER  Name of a container to build in, started when it is missing and left
-#                           running. Several builds with the same preview key can share one, which
-#                           installs the build packages once. Remove it with docker rm --force.
+#                           running. Several builds can share one, which installs the build packages
+#                           once. They take turns. Remove it with docker rm --force.
 #
 # Preview update keys are only forwarded when explicitly passed via --preview-key so
 # ordinary release-keyed builds can never inherit LEGION_PREVIEW_UPDATE_KEY from the shell.
@@ -30,6 +35,7 @@ BUILD_LOG=""
 PREVIEW_KEY=""
 VERSION=""
 BUNDLES="deb,appimage"
+PREPARE=""
 
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
@@ -70,9 +76,14 @@ while [[ "$#" -gt 0 ]]; do
       BUNDLES="$2"
       shift 2
       ;;
+    --prepare)
+      PREPARE=1
+      shift
+      ;;
     -h|--help)
       cat <<'EOF'
 Usage: scripts/build-linux-app-bundles.sh [--sequence <YYYYMMDDHHMM>] [--build-log <path>] [--preview-key <pubkey.pem>] [--version <x.y.z>] [--bundles <deb,appimage>]
+       scripts/build-linux-app-bundles.sh --prepare
 EOF
       exit 0
       ;;
@@ -81,6 +92,9 @@ EOF
       ;;
   esac
 done
+
+CONTAINER="${LEGION_APP_U22_CONTAINER:-}"
+[[ -z "$PREPARE" || -n "$CONTAINER" ]] || die "--prepare needs the container's name in LEGION_APP_U22_CONTAINER."
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
@@ -98,14 +112,20 @@ RUST_CHANNEL="$(awk -F'"' '/^channel[[:space:]]*=/ { print $2; exit }' "${REPO_R
 [[ -n "$RUST_CHANNEL" ]] || die "Could not read toolchain channel from rust-toolchain.toml."
 
 RUSTUP_HOME_HOST="${RUSTUP_HOME:-$HOME/.rustup}"
-TOOLCHAIN_DIR="${RUSTUP_HOME_HOST}/toolchains/${RUST_CHANNEL}-x86_64-unknown-linux-gnu"
-[[ -x "${TOOLCHAIN_DIR}/bin/rustc" ]] || die "Expected Rust toolchain at ${TOOLCHAIN_DIR}; run 'rustup toolchain install' first."
+TOOLCHAINS_DIR="${RUSTUP_HOME_HOST}/toolchains"
+TOOLCHAIN="${RUST_CHANNEL}-x86_64-unknown-linux-gnu"
+[[ -n "$PREPARE" || -x "${TOOLCHAINS_DIR}/${TOOLCHAIN}/bin/rustc" ]] || die "Expected Rust toolchain at ${TOOLCHAINS_DIR}/${TOOLCHAIN}; run 'rustup toolchain install' first."
 
 CARGO_HOME_HOST="${CARGO_HOME:-$HOME/.cargo}"
-mkdir -p "${CARGO_HOME_HOST}/registry"
+# Docker would create what is missing as root.
+mkdir -p "${TOOLCHAINS_DIR}" "${CARGO_HOME_HOST}/registry" "${CARGO_HOME_HOST}/git"
 
 U22_CACHE="${LEGION_APP_U22_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/legion-app-u22}"
 mkdir -p "${U22_CACHE}/tauri-cli" "${U22_CACHE}/cargo-home"
+if [[ -n "$CONTAINER" ]]; then
+  exec {LOCK}> "${U22_CACHE}/${CONTAINER}.lock"
+  flock "$LOCK"
+fi
 
 BUILD_REV="${LEGION_BUILD_REV:-}"
 if [[ -z "$BUILD_REV" ]] && command -v git >/dev/null 2>&1 \
@@ -124,21 +144,20 @@ fi
 HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 
-rm -rf "${REPO_ROOT}/apps/legion-app/src-tauri/target/release/bundle"
+[[ -n "$PREPARE" ]] || rm -rf "${REPO_ROOT}/apps/legion-app/src-tauri/target/release/bundle"
 
 DOCKER_MOUNTS=(
   -v "${REPO_ROOT}:/workspace/legion-control"
-  -v "${TOOLCHAIN_DIR}:/opt/rust:ro"
+  -v "${TOOLCHAINS_DIR}:/opt/toolchains:ro"
   -v "${CARGO_HOME_HOST}/registry:/opt/host-registry"
+  -v "${CARGO_HOME_HOST}/git:/opt/host-git"
   -v "${U22_CACHE}:/u22-cache"
 )
-if [[ -d "${CARGO_HOME_HOST}/git" ]]; then
-  DOCKER_MOUNTS+=(-v "${CARGO_HOME_HOST}/git:/opt/host-git")
-fi
 
 DOCKER_ENVS=(
   -e "HOST_UID=${HOST_UID}"
   -e "HOST_GID=${HOST_GID}"
+  -e "TOOLCHAIN=${TOOLCHAIN}"
   -e "LEGION_BUILD_REV=${BUILD_REV}"
   -e "LEGION_BUILD_SEQUENCE=${SEQUENCE}"
   -e "TAURI_CFG=${TAURI_CFG}"
@@ -146,34 +165,22 @@ DOCKER_ENVS=(
 )
 # Only scripts/ci-pr-profile.sh sets these overrides, for builds that nobody installs.
 if [[ -n ${LEGION_DISPOSABLE_BUILD:-} ]]; then
-  DOCKER_ENVS+=(-e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e CARGO_PROFILE_RELEASE_OPT_LEVEL)
+  DOCKER_ENVS+=(-e LEGION_DISPOSABLE_BUILD -e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e CARGO_PROFILE_RELEASE_OPT_LEVEL)
 fi
 if [[ -n "$PREVIEW_KEY" ]]; then
   [[ -f "$PREVIEW_KEY" ]] || die "Preview public key file does not exist: ${PREVIEW_KEY}"
-  PREVIEW_KEY_ABS="$(cd -- "$(dirname -- "$PREVIEW_KEY")" && pwd -P)/$(basename -- "$PREVIEW_KEY")"
-  PREVIEW_KEY_SHA="$(sha256sum "$PREVIEW_KEY_ABS" | awk '{ print $1 }')"
-  PREVIEW_KEY_CONTAINER="/opt/preview-keys/${PREVIEW_KEY_SHA}.pub.pem"
-  DOCKER_MOUNTS+=(-v "${PREVIEW_KEY_ABS}:${PREVIEW_KEY_CONTAINER}:ro")
-  DOCKER_ENVS+=(-e "LEGION_PREVIEW_UPDATE_KEY=${PREVIEW_KEY_CONTAINER}")
+  # A container that already runs takes no more mounts, but it has the cache.
+  PREVIEW_KEY_FILE="preview-keys/$(sha256sum "$PREVIEW_KEY" | awk '{ print $1 }').pub.pem"
+  install -Dm644 "$PREVIEW_KEY" "${U22_CACHE}/${PREVIEW_KEY_FILE}"
+  DOCKER_ENVS+=(-e "LEGION_PREVIEW_UPDATE_KEY=/u22-cache/${PREVIEW_KEY_FILE}")
 fi
 
-CONTAINER_SCRIPT="$(cat <<'CONTAINER_EOF'
+CONTAINER_SETUP="$(cat <<'CONTAINER_EOF'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-mkdir -p /home/me
-cleanup_ownership() {
-  chown -R "${HOST_UID}:${HOST_GID}" \
-    /workspace/legion-control/apps/legion-app/src-tauri/target \
-    /workspace/legion-control/apps/legion-app/dist \
-    /opt/host-registry \
-    /u22-cache 2>/dev/null || true
-  if [[ -d /opt/host-git ]]; then
-    chown -R "${HOST_UID}:${HOST_GID}" /opt/host-git 2>/dev/null || true
-  fi
-}
-trap cleanup_ownership EXIT
-
-if ! dpkg -s libwebkit2gtk-4.1-dev >/dev/null 2>&1; then
+export HOME=/home/me
+mkdir -p "$HOME"
+if [[ ! -e /opt/ready ]]; then
   sh /workspace/legion-control/scripts/retry-fetch.sh -- apt-get update -qq
   sh /workspace/legion-control/scripts/retry-fetch.sh --quiet -- apt-get install -y -qq --no-install-recommends \
     build-essential \
@@ -191,9 +198,49 @@ if ! dpkg -s libwebkit2gtk-4.1-dev >/dev/null 2>&1; then
     pkg-config \
     squashfs-tools \
     xdg-utils
+  ln -s "/opt/toolchains/${TOOLCHAIN}" /opt/rust
+  touch /opt/ready
 fi
 
-export HOME=/home/me
+# The AppImage tool compresses so hard that packing takes longer than compiling the app. That makes
+# a download smaller, which does not matter for an image nobody downloads. Tauri uses the tool it
+# finds in its cache, and this puts the one it would fetch there, told to be quick. The tool in turn
+# would fetch the start of every image by itself, without trying twice.
+quick_appimage_tool() {
+  local tools="$HOME/.cache/tauri" tool=/opt/appimage-tool
+  local plugin="$tools/linuxdeploy-plugin-appimage.AppImage"
+  [[ ! -e "$plugin" ]] || return 0
+  rm -rf "$tool"
+  mkdir -p "$tools" "$tool"
+  cd "$tool"
+  curl --fail --silent --show-error --location --retry 4 --proto '=https' \
+    --output tool.AppImage https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage \
+    --output runtime https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+  chmod +x tool.AppImage
+  ./tool.AppImage --appimage-extract >/dev/null
+  local pack=squashfs-root/appimagetool-prefix/usr/bin/mksquashfs
+  mv "$pack" "$pack-real"
+  printf '#!/bin/sh\nexec "$0-real" "$@" -Xcompression-level 1\n' > "$pack"
+  printf '#!/bin/sh\nLDAI_RUNTIME_FILE=%s/runtime exec %s/squashfs-root/AppRun "$@"\n' "$tool" "$tool" > "$plugin"
+  chmod +x "$pack" "$plugin"
+}
+if [[ -n "${LEGION_DISPOSABLE_BUILD:-}" ]]; then
+  (set -e; quick_appimage_tool)
+fi
+CONTAINER_EOF
+)"
+CONTAINER_SCRIPT="${CONTAINER_SETUP}
+$(cat <<'CONTAINER_EOF'
+cleanup_ownership() {
+  chown -R "${HOST_UID}:${HOST_GID}" \
+    /workspace/legion-control/apps/legion-app/src-tauri/target \
+    /workspace/legion-control/apps/legion-app/dist \
+    /opt/host-registry \
+    /opt/host-git \
+    /u22-cache 2>/dev/null || true
+}
+trap cleanup_ownership EXIT
+
 export CARGO_HOME=/u22-cache/cargo-home
 mkdir -p "${CARGO_HOME}"
 # Reuse the host's registry cache without exposing host ~/.cargo/bin binaries
@@ -202,7 +249,7 @@ if [[ ! -L "${CARGO_HOME}/registry" ]]; then
   rm -rf "${CARGO_HOME}/registry"
   ln -s /opt/host-registry "${CARGO_HOME}/registry"
 fi
-if [[ -d /opt/host-git && ! -L "${CARGO_HOME}/git" ]]; then
+if [[ ! -L "${CARGO_HOME}/git" ]]; then
   rm -rf "${CARGO_HOME}/git"
   ln -s /opt/host-git "${CARGO_HOME}/git"
 fi
@@ -235,16 +282,18 @@ fi
 CONTAINER_EOF
 )"
 
-if [[ -n "${LEGION_APP_U22_CONTAINER:-}" ]]; then
-  "${DOCKER_CMD[@]}" container inspect "$LEGION_APP_U22_CONTAINER" >/dev/null 2>&1 ||
-    "${DOCKER_CMD[@]}" run --detach --rm --init --name "$LEGION_APP_U22_CONTAINER" \
+if [[ -n "$CONTAINER" ]]; then
+  "${DOCKER_CMD[@]}" container inspect "$CONTAINER" >/dev/null 2>&1 ||
+    "${DOCKER_CMD[@]}" run --detach --rm --init --name "$CONTAINER" \
       "${DOCKER_MOUNTS[@]}" ubuntu:22.04 sleep infinity >/dev/null
-  RUN=(exec "${DOCKER_ENVS[@]}" "$LEGION_APP_U22_CONTAINER")
+  RUN=(exec "${DOCKER_ENVS[@]}" "$CONTAINER")
 else
   RUN=(run --rm "${DOCKER_MOUNTS[@]}" "${DOCKER_ENVS[@]}" ubuntu:22.04)
 fi
 
-if [[ -n "$BUILD_LOG" ]]; then
+if [[ -n "$PREPARE" ]]; then
+  "${DOCKER_CMD[@]}" "${RUN[@]}" bash -c "$CONTAINER_SETUP"
+elif [[ -n "$BUILD_LOG" ]]; then
   mkdir -p "$(dirname -- "$BUILD_LOG")"
   "${DOCKER_CMD[@]}" "${RUN[@]}" bash -c "$CONTAINER_SCRIPT" 2>&1 | tee "$BUILD_LOG"
 else
