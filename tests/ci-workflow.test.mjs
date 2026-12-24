@@ -78,7 +78,7 @@ test('a newer push cancels the older run of a pull request, and a push to main i
 test('scripts, formatting, lints and Rust tests run on every system, and UI browser tests on Linux', () => {
   assert.match(job('lint'), /bash scripts\/check\.sh scripts/);
   const rust = job('rust');
-  assert.match(rust, /'\["ubuntu-latest", "macos-latest", "windows-latest"\]'/);
+  assert.match(rust, /os: \[ubuntu-latest, macos-latest, windows-latest\]\n/);
   assert.match(rust, /run: bash scripts\/check\.sh rust-tests\n/);
   // Only a pull request that touches nothing they read leaves the scripts out on macOS and Windows.
   assert.match(rust, /if: \$\{\{ runner\.os != 'Linux' && steps\.plan\.outputs\.scripts == 'true' \}\}\n +shell: bash\n +run: bash scripts\/check\.sh scripts/);
@@ -188,7 +188,7 @@ test('the jobs a pull request may leave out are the ones the plan names, and the
   }
   assert.match(job('rust-variants'), /check-rust-tests\.mjs --clippy -p legion-net -p legion-cli --features move-between-places/);
   assert.match(job('rust-variants'), /for crate in \$CRATES; do cargo check -p "\$crate" --all-targets --locked; done/);
-  assert.match(job('rust-throughput'), /os: \[ubuntu-latest, windows-latest\]/);
+  assert.match(job('rust-throughput'), /github\.event_name == 'pull_request' && '\["ubuntu-latest"\]' \|\| '\["ubuntu-latest", "windows-latest"\]'/);
   assert.match(job('rust-throughput'), /cargo test --locked --release -p legion-sync --test perf_scale apply_throughput_1k_small_files_real_disk/);
   assert.doesNotMatch(job('rust') + job('rust-throughput'), /ci-pr-profile|CARGO_PROFILE_RELEASE/);
 });
