@@ -749,6 +749,35 @@ export async function closeHttpServer(server, timeoutMs = 5_000) {
   });
 }
 
+/**
+ * Follows the node calls of `page`; attach before the first navigation. `settled()` resolves when
+ * none is under way: the node writes a call's audit line before it answers, so the log is complete
+ * unless the page gave a call up.
+ */
+export function followNodeCalls(page) {
+  const open = new Set();
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/v1/call') open.add(request);
+  });
+  for (const event of ['requestfinished', 'requestfailed']) page.on(event, (request) => open.delete(request));
+  return {
+    async settled(timeoutMs = DEFAULT_WAIT_MS) {
+      const deadline = Date.now() + timeoutMs;
+      // An answer can lead to another call, so the page has to be quiet several times in a row.
+      for (let quiet = 0; quiet < 3; ) {
+        await page.evaluate(() => new Promise((resolve) => {
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = resolve;
+          port2.postMessage(null);
+        }));
+        quiet = open.size === 0 ? quiet + 1 : 0;
+        if (Date.now() > deadline) throw new Error(`${open.size} node calls still open after ${timeoutMs}ms`);
+        if (!quiet) await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    },
+  };
+}
+
 const staticFiles = new Map();
 
 /** What is at `full`, read once per run: a page load asks for more than sixty modules. */

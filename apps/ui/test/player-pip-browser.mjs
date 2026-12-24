@@ -9,6 +9,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import {
   browserTest,
+  followNodeCalls,
   launchBrowser,
   LEGION_BIN,
   startLegionServer,
@@ -75,8 +76,8 @@ function setupTwoNodeAuditFleet(root) {
     fs.mkdirSync(dir, { recursive: true });
   }
 
-  // 6 MiB payload transferred over a throttled stdio pipe so the transfer stays visibly in-flight
-  // for ~2.5 s, long enough to hide the page mid-transfer and watch progress finish while hidden.
+  // 6 MiB payload over a stdio pipe that stops after 1 MiB until the test lets the rest through, so
+  // the transfer is in-flight for exactly as long as the test needs it to be.
   const payload = Buffer.alloc(6 * 1024 * 1024, 0x41);
   fs.writeFileSync(path.join(docsDir, 'transfer-sample.bin'), payload);
 
@@ -104,13 +105,15 @@ function setupTwoNodeAuditFleet(root) {
   );
   fs.writeFileSync(path.join(piHome, 'config', 'policy.toml'), policy);
 
-  // Throttled stdio bridge for pi: supports both `rpc` (full speed) and `stream` (throttled ~20 ms
-  // per chunk) so fs.transfer stays visibly in-flight while the browser hides the tab mid-transfer.
-  const throttledHelperPath = path.join(root, 'throttled-pi-helper.mjs');
+  // Stdio bridge for pi: `rpc` passes everything, `stream` holds an fs.transfer back mid-way until
+  // the gate file exists.
+  const transferGate = path.join(root, 'transfer-gate');
+  const gatedHelperPath = path.join(root, 'gated-pi-helper.mjs');
   fs.writeFileSync(
-    throttledHelperPath,
+    gatedHelperPath,
     [
       "import { spawn } from 'node:child_process';",
+      "import { existsSync } from 'node:fs';",
       "import { Transform } from 'node:stream';",
       "const [, , bin, legionHome, userHome, subcommand = 'rpc'] = process.argv;",
       'const env = { ...process.env, LEGION_HOME: legionHome, HOME: userHome, USERPROFILE: userHome };',
@@ -121,16 +124,18 @@ function setupTwoNodeAuditFleet(root) {
       "  child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signal); process.exit(code ?? 1); });",
       '} else {',
       "  const child = spawn(bin, ['stream'], { env, stdio: ['pipe', 'pipe', 'inherit'] });",
-      '  const throttle = new Transform({',
+      '  let passed = 0;',
+      '  const gate = new Transform({',
       '    transform(chunk, _enc, cb) {',
-      '      if (chunk.length >= 16384) {',
-      '        setTimeout(() => cb(null, chunk), 25);',
-      '      } else {',
-      '        cb(null, chunk);',
-      '      }',
+      '      passed += chunk.length;',
+      '      const pass = () => {',
+      `        if (passed < 1048576 || existsSync(${JSON.stringify(transferGate)})) cb(null, chunk);`,
+      '        else setTimeout(pass, 10);',
+      '      };',
+      '      pass();',
       '    },',
       '  });',
-      '  process.stdin.pipe(throttle).pipe(child.stdin);',
+      '  process.stdin.pipe(gate).pipe(child.stdin);',
       '  child.stdout.pipe(process.stdout);',
       "  child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signal); process.exit(code ?? 1); });",
       '}',
@@ -138,7 +143,7 @@ function setupTwoNodeAuditFleet(root) {
     ].join('\n'),
   );
 
-  const helperCmd = [process.execPath, throttledHelperPath, LEGION_BIN, piHome, piUser, 'rpc'];
+  const helperCmd = [process.execPath, gatedHelperPath, LEGION_BIN, piHome, piUser, 'rpc'];
   fs.writeFileSync(
     path.join(towerHome, 'config', 'fleet.toml'),
     `[machines.tower]\nssh = "tower.example"\n\n[machines.pi]\ncommand = ${JSON.stringify(helperCmd)}\n`,
@@ -162,6 +167,7 @@ function setupTwoNodeAuditFleet(root) {
     piUser,
     auditPath: path.join(towerHome, 'state', 'audit.jsonl'),
     token: tokenOut.token,
+    letTransferFinish: () => fs.writeFileSync(transferGate, ''),
   };
 }
 
@@ -477,6 +483,8 @@ browserTest(
         collectConsole: consoleErrors,
         collectPage: pageErrors,
       });
+      const calls = followNodeCalls(page);
+      await page.clock.install();
 
       // 1. Connect to real legion serve and open Machine Overview (5 s live sys.info poller).
       tracker.setStep('connect and open Machine Overview');
@@ -488,23 +496,27 @@ browserTest(
       await tracker.waitForLocator(page.locator('.ov-rows'), 'tower Overview visible');
 
       // Wait for at least one periodic 5 s Overview poll while visible to prove polling is active.
+      await calls.settled();
       const countAfterMount = readAuditEntries(fleet.auditPath).length;
+      await page.clock.runFor(5_000);
       await tracker.waitForCondition(
         'live Overview sys.info poll while visible',
         () => {
           const added = readAuditEntries(fleet.auditPath).slice(countAfterMount);
           return added.some((e) => e.tool === 'sys.info');
         },
-        { timeoutMs: 10_000, intervalMs: 200, page },
+        { timeoutMs: 10_000, intervalMs: 20, page },
       );
 
       // 2. Hide the page and confirm ZERO calls hit state/audit.jsonl for longer than the 5 s poll.
       tracker.setStep('hide tab and verify zero node calls in state/audit.jsonl');
+      // Hiding drops the calls under way, but the node still finishes them and writes their lines.
+      await calls.settled();
       await page.evaluate(() => window.__setTestVisibility('hidden'));
-      // Allow any already-dispatched in-flight request to finish writing its audit line.
-      await sleep(500);
+      await calls.settled();
       const countWhileHiddenStart = readAuditEntries(fleet.auditPath).length;
-      await sleep(6_500);
+      await page.clock.runFor(6_500);
+      await calls.settled();
       const addedWhileHidden = readAuditEntries(fleet.auditPath).slice(countWhileHiddenStart);
       assert.equal(
         addedWhileHidden.length,
@@ -522,10 +534,11 @@ browserTest(
           const added = readAuditEntries(fleet.auditPath).slice(countWhileHiddenStart);
           return added.some((e) => e.tool === 'sys.info');
         },
-        { timeoutMs: 10_000, intervalMs: 100, page },
+        { timeoutMs: 10_000, intervalMs: 20, page },
       );
-      // Wait past any focus-duplication window (1.5 s) but well under the next 5 s overview tick.
-      await sleep(1_500);
+      // Go past any focus-duplication window (1.5 s) but well under the next 5 s overview tick.
+      await page.clock.runFor(1_500);
+      await calls.settled();
       const addedOnReturn = readAuditEntries(fleet.auditPath).slice(countWhileHiddenStart);
       const returnedFleetList = addedOnReturn.filter((e) => e.tool === 'fleet.list');
       const returnedFleetPing = addedOnReturn.filter((e) => e.tool === 'fleet.ping');
@@ -580,23 +593,38 @@ browserTest(
         `Transfer failed immediately before hiding tab: ${JSON.stringify(initialRowText)}`,
       );
 
-      // Hide the page immediately while the throttled transfer is running.
+      // Hide the page while the transfer is held mid-way.
+      await calls.settled();
       await page.evaluate(() => window.__setTestVisibility('hidden'));
+      await calls.settled();
       const countTransferHiddenStart = readAuditEntries(fleet.auditPath).length;
 
       // While hidden, Activity must continue polling until the transfer reports Finished.
       let lastRowText = initialRowText;
       try {
         await tracker.waitForCondition(
+          'Activity polls the running transfer while tab is hidden',
+          async () => {
+            await page.clock.runFor(1_000);
+            await calls.settled();
+            return readAuditEntries(fleet.auditPath)
+              .slice(countTransferHiddenStart)
+              .some((e) => e.tool === 'job.list' || e.tool === 'job.status');
+          },
+          { intervalMs: 20, page },
+        );
+        fleet.letTransferFinish();
+        await tracker.waitForCondition(
           'active transfer completes and updates UI while tab is hidden',
           async () => {
+            await page.clock.runFor(1_000);
             lastRowText = await transferRow.innerText();
             if (/\b(?:Stopped|Failed)\b/.test(lastRowText)) {
               throw new Error(`Transfer job failed while hidden: ${JSON.stringify(lastRowText)}`);
             }
             return /\bFinished\b/.test(lastRowText);
           },
-          { timeoutMs: 20_000, intervalMs: 200, page },
+          { timeoutMs: 20_000, intervalMs: 20, page },
         );
       } catch (err) {
         const recentAudit = readAuditEntries(fleet.auditPath).slice(countTransferHiddenStart);
@@ -620,9 +648,10 @@ browserTest(
       );
 
       // Once the transfer has finished while hidden, polling must stop completely (0 new calls).
-      await sleep(500);
+      await calls.settled();
       const countAfterTransferDone = readAuditEntries(fleet.auditPath).length;
-      await sleep(2_200);
+      await page.clock.runFor(10_000);
+      await calls.settled();
       const addedAfterDoneWhileHidden = readAuditEntries(fleet.auditPath).slice(countAfterTransferDone);
       assert.equal(
         addedAfterDoneWhileHidden.length,
@@ -739,6 +768,7 @@ browserTest(
       await tracker.waitForLocator(transferRow, 'transfer row in Activity after the job registered');
       // The title may be fitted with an ellipsis; log what is shown so CI runs keep the evidence.
       console.log(`Activity transfer row shows: ${JSON.stringify(await transferRow.innerText())}`);
+      fleet.letTransferFinish();
       await tracker.waitForCondition(
         'transfer row reports Finished',
         async () => /\bFinished\b/.test(await transferRow.innerText()),
@@ -854,6 +884,7 @@ browserTest(
         .locator('main.main .list a.row[href^="#/machines/tower/activity/"][aria-label*="transfer-sample.bin"]')
         .first();
       await tracker.waitForLocator(transferRow, "transfer row in tower's Activity tab after the job registered");
+      fleet.letTransferFinish();
       await tracker.waitForCondition(
         'transfer row reports Finished',
         async () => /\bFinished\b/.test(await transferRow.innerText()),
@@ -1569,17 +1600,16 @@ browserTest(
         'desktop virtualized gallery first row',
       );
       // Scroll to load all 500 entries and reach the final song row.
-      for (let i = 0; i < 6; i += 1) {
-        const done = await desk.evaluate(() => {
+      await tracker.waitForCondition(
+        'desktop list scrolled past its last page',
+        () => desk.evaluate(() => {
           const scroller = document.querySelector('.split-right .split-body');
           if (scroller) scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
           return !document.querySelector('.folder-pager') &&
             Boolean(document.querySelector('.split-right .list.vlist a.row[aria-label="z_500_final_album_song.wav"]'));
-        });
-        if (done) break;
-        await waitForLayoutSettled(desk, 2);
-        await sleep(150);
-      }
+        }),
+        { intervalMs: 50, page: desk },
+      );
       await tracker.waitForLocator(
         desk.locator('.split-right .list.vlist a.row[aria-label="z_500_final_album_song.wav"]'),
         'desktop last row z_500_final_album_song.wav',
