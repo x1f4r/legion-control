@@ -58,6 +58,8 @@ toml = "1.2.2"
 toml_edit = { version = "0.25.20", default-features = false, features = ["parse", "display"] }
 unicode-normalization = "0.1.26"
 windows = { version = "0.101.0", default-features = false }
+# The same API without the types that make `windows` slow to compile; it is in the tree anyway.
+windows-sys = "0.61.2"
 zeroize = "1.9.2"
 legion-os = { path = "crates/legion-os" }
 nix = { version = "0.32.0", default-features = false, features = ["signal"] }
