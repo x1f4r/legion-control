@@ -229,7 +229,8 @@ process.exit(0);
   return { dir, binDir, dataDir, shotsDir, runnerTemp, simApp, legionBin, fixtureScript, resumeScript, callLog, staleMarker };
 }
 
-function runCheckScript(envSetup, { readyTimeout = 3, pairTimeout = 3, mediaTimeout = 2, pollInterval = 0.1 } = {}) {
+// `runner` is what GitHub calls the machine; these tests run on such a one themselves.
+function runCheckScript(envSetup, { readyTimeout = 3, pairTimeout = 3, mediaTimeout = 2, pollInterval = 0.1, runner = 'self-hosted' } = {}) {
   return spawnSync(
     'bash',
     [
@@ -270,6 +271,7 @@ function runCheckScript(envSetup, { readyTimeout = 3, pairTimeout = 3, mediaTime
       env: {
         ...process.env,
         PATH: `${envSetup.binDir}${path.delimiter}${process.env.PATH || ''}`,
+        RUNNER_ENVIRONMENT: runner,
       },
     },
   );
@@ -277,7 +279,7 @@ function runCheckScript(envSetup, { readyTimeout = 3, pairTimeout = 3, mediaTime
 
 test('ios-sim-check.sh has valid bash syntax and is wired into legion-app.yml', () => {
   execFileSync('bash', ['-n', SCRIPT], { encoding: 'utf8' });
-  const workflow = fs.readFileSync(WORKFLOW, 'utf8');
+  const workflow = fs.readFileSync(WORKFLOW, 'utf8').replaceAll('\r\n', '\n');
   assert.match(workflow, /bash scripts\/ios-sim-check\.sh/);
   assert.match(workflow, /'scripts\/ios-sim-\*'/);
   // Every device of the plan is chosen beside the build and then checked, whatever the script reads.
@@ -442,6 +444,18 @@ const fastPass = {
   readyDelayMs: 0,
   steps: [{ report: { ok: true, image_width: 16, video_width: 64, ipc_isolation_ok: true } }],
 };
+
+test('a disposable runner does not wait for the simulator to shut down', async (t) => {
+  if (process.platform === 'win32') return;
+  const env = makeFakeSimEnv(t, { attempts: [fastPass] });
+  const result = runCheckScript(env, { runner: 'github-hosted' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  // It is still told to, for the sake of the device that comes next.
+  const calls = () => fs.readFileSync(env.callLog, 'utf8');
+  for (let i = 0; i < 100 && !/simctl shutdown/.test(calls()); i += 1) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.match(calls(), /simctl shutdown .*\n$/);
+  assert.doesNotMatch(calls(), /simctl terminate/);
+});
 
 test('ios-sim-check.sh still shuts down and retries a failed boot', (t) => {
   if (process.platform === 'win32') return;

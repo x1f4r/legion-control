@@ -31,10 +31,15 @@ export function changedFiles(before, after) {
     .filter(file => before[file] !== after[file]).sort();
 }
 
-/** What a snapshot holds and which run made it, or null when there is none. */
+/**
+ * What a snapshot holds and which run made it, or null when there is none. One that another version
+ * of this script wrote holds no file it can answer for, so all of them count as changed.
+ */
 export function readSnapshot(root = '.') {
   const file = path.join(root, MANIFEST);
-  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  if (!fs.existsSync(file)) return null;
+  const { from, files } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  return from && files ? { from, files } : { from: 'an older kind', files: {} };
 }
 
 /** What changed since a snapshot. */

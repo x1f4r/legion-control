@@ -44,4 +44,11 @@ test('a checkout keeps today\'s date only on what changed since the snapshot', (
   git('add', '.gitattributes');
   assert.ok(restore(root).includes('kept/one.rs'), 'the same content can be written out in another way now');
   assert.equal(YEAR(at('kept/one.rs')), now);
+
+  save(root);
+  assert.deepEqual(restore(root), []);
+  assert.equal(YEAR(at('kept/one.rs')), 2001);
+  fs.writeFileSync(at(MANIFEST), JSON.stringify({ 'kept/one.rs': 'how it was written down before' }));
+  assert.ok(restore(root).includes('kept/one.rs'), 'a snapshot of another kind says nothing about any file');
+  assert.equal(YEAR(at('kept/one.rs')), now);
 });
