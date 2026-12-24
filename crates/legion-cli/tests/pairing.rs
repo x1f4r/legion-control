@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::Home;
+use common::{Home, PUSH_TIMEOUT};
 use legion_tools::device::keys::{InvitePayload, ed25519_public_key_from_seed};
 use legion_tools::testing::sshd::{
     TestSshd, generate_ed25519_keypair, key_fingerprint, write_known_hosts,
@@ -2204,13 +2204,13 @@ fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() 
 
     let home_a_str = node_a.home().to_string_lossy().into_owned();
     let home_b_str = node_b.home().to_string_lossy().into_owned();
-    let Some(sshd_a) =
-        TestSshd::start(auth_a.clone(), &[("HOME", &home_a_str)]).expect("sshd_a failed to start")
+    let Some(sshd_a) = TestSshd::start(auth_a.clone(), &[("HOME", &home_a_str), PUSH_TIMEOUT])
+        .expect("sshd_a failed to start")
     else {
         return;
     };
-    let Some(sshd_b) =
-        TestSshd::start(auth_b.clone(), &[("HOME", &home_b_str)]).expect("sshd_b failed to start")
+    let Some(sshd_b) = TestSshd::start(auth_b.clone(), &[("HOME", &home_b_str), PUSH_TIMEOUT])
+        .expect("sshd_b failed to start")
     else {
         return;
     };
@@ -2956,8 +2956,8 @@ fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() 
     let node_c = Home::new_strict();
     let auth_c = node_c.home().join("authorized_keys_c");
     let home_c_str = node_c.home().to_string_lossy().into_owned();
-    let Some(sshd_c) =
-        TestSshd::start(auth_c.clone(), &[("HOME", &home_c_str)]).expect("sshd_c failed to start")
+    let Some(sshd_c) = TestSshd::start(auth_c.clone(), &[("HOME", &home_c_str), PUSH_TIMEOUT])
+        .expect("sshd_c failed to start")
     else {
         return;
     };
@@ -3709,6 +3709,7 @@ role = \"ops\"
             .env("SSH_ORIGINAL_COMMAND", "legion rpc")
             .env("HOME", home.home())
             .env("USERPROFILE", home.home())
+            .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .stdin(Stdio::piped())
@@ -3746,6 +3747,7 @@ role = \"ops\"
         ])
         .env("HOME", home.home())
         .env("USERPROFILE", home.home())
+        .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
         .stdin(Stdio::piped())
@@ -4219,6 +4221,7 @@ allow = [\"effect:read\"]
             ])
             .env("HOME", home.home())
             .env("USERPROFILE", home.home())
+            .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .stdin(Stdio::piped())
@@ -4609,6 +4612,7 @@ fn f3_cli_invite_enrol_push_audit_omits_triggering_device_while_paired_device_in
         ])
         .env("HOME", node_a.home())
         .env("USERPROFILE", node_a.home())
+        .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
         .stdin(Stdio::piped())
@@ -4752,6 +4756,7 @@ fn f3_cli_invite_enrol_push_audit_omits_triggering_device_while_paired_device_in
         .env("SSH_ORIGINAL_COMMAND", "legion rpc")
         .env("HOME", node_a.home())
         .env("USERPROFILE", node_a.home())
+        .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
         .stdin(Stdio::piped())
@@ -4899,6 +4904,7 @@ allow = [\"effect:read\"]
             ])
             .env("HOME", home.home())
             .env("USERPROFILE", home.home())
+            .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .stdin(Stdio::piped())
@@ -5155,6 +5161,7 @@ allow = [\"effect:read\"]
             ])
             .env("HOME", home.home())
             .env("USERPROFILE", home.home())
+            .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .stdin(Stdio::piped())

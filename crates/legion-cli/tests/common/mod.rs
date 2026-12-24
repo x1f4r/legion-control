@@ -14,6 +14,11 @@ use serde_json::Value;
 /// How long a test waits for a line before calling the binary stuck.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
+/// Gives the push a change to the devices or favourites makes by itself longer than the product's
+/// 5 s for each machine. A push that reaches its machine takes no longer for it, and one on a
+/// loaded machine is not cut off while the processes at the other end are still starting.
+pub const PUSH_TIMEOUT: (&str, &str) = ("LEGION_TEST_PUSH_TIMEOUT_S", "60");
+
 pub struct Home {
     dir: tempfile::TempDir,
 }
@@ -114,6 +119,7 @@ impl Home {
             .env("LEGION_HOME", self.dir.path().join("legion"))
             .env("HOME", self.home())
             .env("USERPROFILE", self.home())
+            .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .current_dir(self.dir.path());

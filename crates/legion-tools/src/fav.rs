@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use toml_edit::{DocumentMut, Item, Table, value};
 
-use crate::device::registry::{FleetPushOutcome, fleet_peer_names};
+use crate::device::registry::{FleetPushOutcome, fleet_peer_names, push_timeout_s};
 
 /// Schema version of `favorites.toml`.
 pub const FAVORITES_VERSION: u32 = 1;
@@ -2713,7 +2713,7 @@ async fn execute_favorites_push(
     let args = json!({
         "direction": "push",
         "documents": [FavoritesFile::FILE],
-        "timeout_s": FAV_PUSH_TIMEOUT_S,
+        "timeout_s": push_timeout_s(FAV_PUSH_TIMEOUT_S),
     });
     let mut call = Call::new(door, "fleet.sync", args);
     call.pinned = Some(OWNER.to_owned());
