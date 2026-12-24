@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { builtFrom, crateGraph } from '../scripts/ci-plan.mjs';
@@ -288,9 +290,9 @@ test('legion-app.yml covers every platform with timeouts, credential-free checko
   );
   assert.match(appJobs.get('ios').join('\n'), /rm -rf src-tauri\/gen\/apple\/build/);
   const ipa = appJobs.get('ios-ipa').join('\n');
-  const iosGate = appJobs.get('ios').find(line => line.startsWith('    if: ')).slice(8);
-  // A pull request builds the same app for the simulator, and main for a device as well.
-  assert.equal(ipa.match(/^    if: .+$/m)?.[0], `    if: \${{ github.event_name != 'pull_request' && ${iosGate} }}`);
+  // Most pull requests build the app only for the simulator. The plan says which need the device too.
+  const iosGate = appJobs.get('ios').find(line => line.startsWith('    if: '));
+  assert.equal(ipa.match(/^    if: .+$/m)?.[0], iosGate.replace("needs.plan.outputs.ios != '[]'", "needs.plan.outputs.ipa == 'true'"));
   assert.match(ipa, /rm -rf src-tauri\/gen\/apple\/build/);
   assert.match(ipa, /cargo tauri ios build --target aarch64 --no-sign --ci/);
   assert.match(ipa, /check-binary-paths\.mjs/);
@@ -466,7 +468,7 @@ test('legion-app.yml preview desktop builds are workflow_dispatch-only, use vars
   ];
   for (const [jobId, osName, artifactName] of desktopExpectations) {
     const body = appJobs.get(jobId).join('\n');
-    const previewGateRe = /if: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.preview && matrix\.phase == 'bundle' \}\}/g;
+    const previewGateRe = /if: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.preview && contains\(matrix\.phase, 'bundle'\) \}\}/g;
     const gateCount = (body.match(previewGateRe) ?? []).length;
     assert.equal(
       gateCount,
@@ -558,7 +560,7 @@ test('legion-app.yml:android restores and saves slim Gradle wrapper/dependency c
 
   // Stops the Gradle daemon and saves both caches before booting the emulator.
   const stopIdx = androidBody.indexOf('./gradlew --stop');
-  const saveIdx = androidBody.indexOf('uses: actions/cache/save@');
+  const saveIdx = androidBody.indexOf('- name: Save Gradle wrapper cache');
   const emuIdx = androidBody.indexOf('reactivecircus/android-emulator-runner@');
   assert.ok(stopIdx !== -1, 'android job must stop the Gradle daemon before caching');
   assert.ok(saveIdx > stopIdx, 'android job must save Gradle caches after stopping the daemon');
@@ -594,18 +596,41 @@ test('the node, UI and native app packages advertise the same release version', 
   }
 });
 
-test('only builds that nobody installs use the fast profile', () => {
+test('only builds that nobody installs use the fast profile', (t) => {
   for (const file of workflows) {
     for (const [id, lines] of jobs(read(file))) {
       for (const step of lines.join('\n').split(/^      - /m)) {
         if (!step.includes('bash scripts/ci-pr-profile.sh')) continue;
         const update = file.endsWith('/legion-app.yml') ? " || matrix.phase == 'update'" : '';
         assert.ok(step.includes(`\n        if: github.event_name == 'pull_request'${update}\n`), `${file}: ${id}`);
+        // Outside a pull request the script itself refuses, unless it is told what the build is for.
+        if (update) assert.ok(step.includes("ci-pr-profile.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}"), id);
       }
     }
   }
   // Dependencies built that way are kept apart from those of a bundle that ships.
-  assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-${{ github.event_name != 'pull_request' && matrix.phase == 'bundle' && 'shipped' || 'fast' }}-"));
+  assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-${{ github.event_name != 'pull_request' && contains(matrix.phase, 'bundle') && 'shipped' || 'fast' }}-"));
+  const run = (event, ...args) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legion-ci-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const env = path.join(dir, 'env');
+    const { status } = spawnSync('bash', ['scripts/ci-pr-profile.sh', ...args], { cwd: repository, env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_ENV: env } });
+    return [status, fs.existsSync(env)];
+  };
+  assert.deepEqual(run('pull_request'), [0, true]);
+  assert.deepEqual(run('push', '--update-test'), [0, true]);
+  assert.deepEqual(run('push'), [1, false]);
+  assert.deepEqual(run('workflow_dispatch', ''), [1, false]);
+});
+
+test('what the app jobs compiled is kept before anything can fail on it', () => {
+  const app = jobs(read('.github/workflows/legion-app.yml'));
+  const tests = app.get('rust-check').join('\n');
+  const keep = tests.indexOf('uses: actions/cache/save@');
+  assert.ok(tests.indexOf('--locked --no-run') < keep && keep < tests.indexOf('- name: Unit tests'));
+  for (const platform of ['macos', 'windows']) {
+    assert.match(app.get(`${platform}-desktop`).join('\n'), /debug_keep_step\n(?:(?! {6}- ).*\n)*? {6}- name: Run unit tests/, platform);
+  }
 });
 
 test('each desktop job tries the app, its bundle and its update as the plan says', () => {
@@ -617,12 +642,18 @@ test('each desktop job tries the app, its bundle and its update as the plan says
     const desktop = app.get(`${platform}-desktop`).join('\n');
     assert.match(desktop, /fail-fast: false/);
     assert.ok(desktop.includes(`phase: \${{ fromJSON(needs.plan.outputs.${platform}) }}`));
-    assert.match(desktop, platform === 'linux' ? /- id: build\n +if: matrix.phase != 'update'/ : /- id: build\n +if: matrix.phase == 'bundle'/);
-    assert.match(desktop, /- name: Verify .* self-update from local node .*\n +if: matrix.phase == 'update'/);
+    assert.match(desktop, platform === 'linux' ? /- id: build\n +if: matrix.phase != 'update'/ : /- id: build\n +if: contains\(matrix.phase, 'bundle'\)/);
+    assert.match(desktop, /- id: update\n +name: Verify .* self-update from local node .*\n +if: contains\(matrix.phase, 'update'\)/);
+    // A preview is packed last, by a job that has done the rest.
+    assert.ok(desktop.lastIndexOf('build-desktop-preview.mjs') > desktop.indexOf('- id: update'));
   }
   for (const platform of ['macos', 'windows']) {
     const desktop = app.get(`${platform}-desktop`).join('\n');
     assert.match(desktop, /- name: Run unit tests .*\n +if: matrix.phase != 'update'/);
     assert.match(desktop, /- name: Launch the debug app, verify content media decoding and IPC isolation\n +if: matrix.phase != 'update'/);
   }
+  // On Linux that is with the app's tests, which run for every change to the app, its interface or a node.
+  const tests = app.get('rust-check').join('\n');
+  assert.match(tests, /- name: Launch the debug app under Xvfb, verify content media decoding and IPC isolation\n/);
+  assert.match(tests, /- name: Open a file on this computer in place from the debug app under Xvfb\n/);
 });

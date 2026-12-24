@@ -1,12 +1,12 @@
 // Works out which of the costly CI jobs a pull request can affect, so that the others need not run.
-// Main runs every job of checks.yml, and those of legion-app.yml whose app changed at all. A run
-// started by hand runs everything.
+// Main runs every job of checks.yml, and those of legion-app.yml whose app or node changed at all.
+// A run started by hand runs everything.
 //
 //   node scripts/ci-plan.mjs >> "$GITHUB_OUTPUT"      the jobs of checks.yml
 //   node scripts/ci-plan.mjs app >> "$GITHUB_OUTPUT"  the jobs of legion-app.yml
 //
 // It reads the merge commit GitHub makes for a pull request, so the checkout has to be two commits
-// deep. Each line it prints is a job's name with true or false, or with the crates it concerns.
+// deep. Each line it prints is a job's name with true or false, or with what it concerns.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -84,26 +84,36 @@ export function appJobs(graph) {
   const shared = any(file => EVERYTHING.test(file), paths(/^(\.github\/(workflows\/legion-app\.yml|actions\/)|scripts\/(make-update-set|check-binary-paths)\.mjs)/));
   const node = crates('legion-cli');
   const app = any(crates('legion-link', 'legion-content', 'legion-update', 'legion-os'),
-    paths(/^apps\/legion-app\/src-tauri\/(?!gen\/|linux\/|Info\.ios|tauri\.(android|linux))/));
-  const ui = paths(/^apps\/ui\/(?!test\/)/);
+    paths(/^apps\/legion-app\/src-tauri\/(?!gen\/|linux\/|Info\.ios|tauri\.(android|linux)|deny\.toml)/));
+  // The app carries neither the tests nor the design notes, see its build.rs.
+  const ui = paths(/^apps\/ui\/(?!test\/|design\/)/);
   const linux = paths(/^(apps\/legion-app\/src-tauri\/(linux\/|tauri\.linux)|scripts\/(build-linux-app-bundles|legion-app-distro-test))/);
   const apple = paths(/^(apps\/legion-app\/src-tauri\/(gen\/apple\/|Info\.ios)|scripts\/ios-sim-)/);
   const android = paths(/^(apps\/legion-app\/(src-tauri\/(gen\/android\/|tauri\.android)|[^/]+$)|scripts\/retry-gradle)/);
   // What the bundler reads, and with the updater, how an installed app replaces itself.
   const bundler = paths(/^apps\/legion-app\/src-tauri\/(build\.rs|tauri\.conf|icons\/|capabilities\/)/);
   const updater = any(crates('legion-update'), paths(/^apps\/legion-app\/src-tauri\/(src\/updater\/|build\.rs|tauri\.conf)/));
+  // A node hands the app its updates.
+  const publisher = paths(/^crates\/legion-net\/src\/updates\b/);
+  const lock = paths(/^apps\/legion-app\/src-tauri\/Cargo\./);
   // The app has a lock file of its own, so the root manifests hardly change it. Linux tries them.
   const settings = file => shared(file) && !/^Cargo\./.test(file);
-  const job = (from, when) => ({ from: any(shared, ui, from), when: any(settings, when) });
+  const job = (from, when) => ({ from: any(shared, ui, node, from), when: any(settings, when) });
   return {
+    // Also starts the app on Linux, with the interface in a system web view (Chromium has a job in
+    // checks.yml), and has it play what the node serves.
     rust: { from: any(shared, app, node, ui), when: any(shared, app, node, ui) },
-    // The interface in a system web view is tried on Linux. Chromium has a job in checks.yml.
-    'linux-bundle': job(any(app, linux), any(app, linux, ui)),
-    'linux-update': job(any(app, linux), any(updater, linux)),
+    'linux-bundle': job(any(app, linux), any(app, linux)),
+    'linux-update': job(any(app, linux), any(updater, publisher, linux)),
+    // The packages on every system they are for, rather than on the oldest and the newest.
+    distros: job(any(app, linux), any(bundler, linux, lock)),
     android: job(any(app, android), any(app, android)),
+    // The build for real phones besides the one the emulator runs.
+    phone: job(any(app, android), any(android, lock)),
     // iPhone and iPad run one program, so the second shows little more than how the project is set up.
     'ios-iphone': job(any(app, apple), any(app, apple)),
     'ios-ipad': job(any(app, apple), apple),
+    ipa: job(any(app, apple), any(apple, bundler, lock)),
     // The tests and the app itself. What only a release build does is alike on every system, and
     // Linux makes one for each change to the app.
     'macos-app': job(app, app),
@@ -115,16 +125,23 @@ export function appJobs(graph) {
   };
 }
 
-/** The jobs of the app workflow to run: those a pull request or a push to main concerns, or all. */
-export function appPlan(changed, graph, main = false) {
+/**
+ * The jobs of the app workflow to run: those a pull request or a push to main concerns, or all. A
+ * preview is packed only by a job that has seen both the bundle and the update work.
+ */
+export function appPlan(changed, graph, { main = false, preview = false } = {}) {
   const all = appJobs(graph);
   const jobs = Object.keys(all).filter(job => !changed || changed.some(all[job][main ? 'from' : 'when']));
   const parts = group => jobs.filter(job => job.startsWith(`${group}-`)).map(job => job.slice(group.length + 1));
   // The job that makes the release bundle also does what the one for the app alone does.
-  const phases = group => JSON.stringify(parts(group).filter((part, _, all) => part !== 'app' || !all.includes('bundle')));
+  const phases = group => {
+    const all = parts(group).filter((part, _, all) => part !== 'app' || !all.includes('bundle'));
+    return JSON.stringify(preview ? [all.join('+')] : all);
+  };
   return {
-    rust: jobs.includes('rust'), android: jobs.includes('android'),
-    linux: phases('linux'), ios: phases('ios'), macos: phases('macos'), windows: phases('windows'),
+    rust: jobs.includes('rust'), android: jobs.includes('android'), phone: jobs.includes('phone'), ipa: jobs.includes('ipa'),
+    linux: phases('linux'), ios: JSON.stringify(parts('ios')), macos: phases('macos'), windows: phases('windows'),
+    distros: ['ubuntu:22.04', 'ubuntu:26.04', ...jobs.includes('distros') ? ['debian:12', 'debian:13', 'ubuntu:24.04'] : []].join(' '),
   };
 }
 
@@ -138,6 +155,6 @@ export function changedFiles(root = '.', env = process.env) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [changed, graph] = [changedFiles(), crateGraph()];
-  const outputs = process.argv[2] === 'app' ? appPlan(changed, graph, process.env.GITHUB_EVENT_NAME === 'push') : plan(changed, graph);
+  const outputs = process.argv[2] === 'app' ? appPlan(changed, graph, { main: process.env.GITHUB_EVENT_NAME === 'push', preview: process.env.PREVIEW === 'true' }) : plan(changed, graph);
   for (const [name, value] of Object.entries(outputs)) console.log(`${name}=${value}`);
 }

@@ -78,6 +78,9 @@ jobs:
     outputs:
       rust: ${{ steps.plan.outputs.rust }}
       android: ${{ steps.plan.outputs.android }}
+      phone: ${{ steps.plan.outputs.phone }}
+      distros: ${{ steps.plan.outputs.distros }}
+      ipa: ${{ steps.plan.outputs.ipa }}
       linux: ${{ steps.plan.outputs.linux }}
       ios: ${{ steps.plan.outputs.ios }}
       macos: ${{ steps.plan.outputs.macos }}
@@ -93,13 +96,14 @@ jobs:
       - id: plan
         env:
           BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
+          PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.preview || '' }}
         # Without the commit main was at before the push, every job runs.
         run: |
           [ -z "$BEFORE" ] || git fetch --quiet --no-tags --depth=1 origin "$BEFORE" || BEFORE=''
           node scripts/ci-plan.mjs app | tee -a "$GITHUB_OUTPUT"
 
   rust-check:
-    name: Rust check (Linux)
+    name: App tests (Linux)
     needs: plan
     if: needs.plan.outputs.rust == 'true' && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'rust-check')
     runs-on: ubuntu-latest
@@ -108,7 +112,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The tests drive the program itself as well, in the build the Rust checks test.
+      # The tests and the app itself talk to a node of this build.
       - &rust_workspace
         uses: ./.github/actions/rust
       - &linux_packages
@@ -140,24 +144,186 @@ jobs:
             ~/.cargo/git/db/
           key: app-registry-${{ runner.os }}-${{ hashFiles('apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: app-registry-${{ runner.os }}-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: debug_deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: &debug_deps
-          path: |
+          path: &debug_path |
             apps/legion-app/src-tauri/target/debug/build/*
             !apps/legion-app/src-tauri/target/debug/build/legion-*
           key: app-debug-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('app-debug-{0}-{1}-', runner.os, runner.arch) || '' }}
       - name: Build legion
         run: bash scripts/ci-node.sh
-      - name: Format, clippy and unit tests
-        env:
-          LEGION_BIN: ${{ github.workspace }}/target/debug/legion
-          LEGION_REQUIRE_REAL_BINARY: '1'
+      - name: Format and clippy
         run: |
           set -euo pipefail
           cargo fmt --manifest-path apps/legion-app/src-tauri/Cargo.toml -- --check
           cargo clippy --manifest-path apps/legion-app/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
-          cargo test --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
+      - name: Compile the app and its tests
+        run: &debug_build |
+          cargo test --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked --no-run
+          cargo build --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
+      # Before anything is tried, so a failure does not cost the next run the same compilation.
+      - if: steps.debug_deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &debug_keep
+          path: *debug_path
+          key: ${{ steps.debug_deps.outputs.cache-primary-key }}
+      - name: Unit tests
+        env:
+          LEGION_BIN: ${{ github.workspace }}/target/debug/legion
+          LEGION_REQUIRE_REAL_BINARY: '1'
+        run: cargo test --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
+      - name: Set up a node with media
+        run: &linux_media |
+          set -euo pipefail
+          MEDIA_WORK="$RUNNER_TEMP/linux-media"
+          rm -rf "$MEDIA_WORK"
+          mkdir -p "$MEDIA_WORK/bin"
+          cp "$GITHUB_WORKSPACE/target/debug/legion" "$MEDIA_WORK/bin/legion"
+          chmod 755 "$MEDIA_WORK/bin/legion"
+          node scripts/ci-media-fixture.mjs local \
+            --work "$MEDIA_WORK" \
+            --legion "$MEDIA_WORK/bin/legion" \
+            --out "$MEDIA_WORK/result.json" >/dev/null
+          echo "MEDIA_WORK=$MEDIA_WORK" >> "$GITHUB_ENV"
+      - name: Launch the debug app under Xvfb, verify content media decoding and IPC isolation
+        run: |
+          set -euo pipefail
+          READY_FILE="$RUNNER_TEMP/legion-linux-ready.txt"
+          rm -f "$READY_FILE" "$MEDIA_WORK/result.json"
+          APP_PID=""
+          cleanup_smoke() {
+            if [ -n "$APP_PID" ]; then
+              kill -TERM -- "-$APP_PID" 2>/dev/null || kill "$APP_PID" 2>/dev/null || true
+              sleep 1
+              kill -KILL -- "-$APP_PID" 2>/dev/null || kill -9 "$APP_PID" 2>/dev/null || true
+              wait "$APP_PID" 2>/dev/null || true
+              APP_PID=""
+            fi
+          }
+          trap cleanup_smoke EXIT
+          PATH="$MEDIA_WORK/bin:$PATH" \
+          LEGION_HOME="$MEDIA_WORK/node" \
+          LEGION_APP_READY_FILE="$READY_FILE" \
+          LEGION_APP_MEDIA_CHECK_FILE="$MEDIA_WORK/media-check.json" \
+          WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+          WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+          setsid dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
+            apps/legion-app/src-tauri/target/debug/legion-app \
+            >"$RUNNER_TEMP/legion-linux.log" 2>&1 &
+          APP_PID=$!
+          FOUND=0
+          MEDIA_OK=0
+          for i in $(seq 1 60); do
+            if [ "$FOUND" -eq 0 ] && [ -f "$READY_FILE" ] && grep -q "legion-app: interface ready" "$READY_FILE"; then
+              echo "Linux desktop debug ready after ${i}s: $(cat "$READY_FILE")"
+              FOUND=1
+            fi
+            if [ "$MEDIA_OK" -eq 0 ] && [ -f "$MEDIA_WORK/result.json" ]; then
+              cat "$MEDIA_WORK/result.json"
+              node -e 'const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); if (!r.ok || r.image_width <= 0 || r.video_width <= 0 || r.ipc_isolation_ok !== true) process.exit(1);' "$MEDIA_WORK/result.json"
+              MEDIA_OK=1
+            fi
+            if [ "$FOUND" -eq 1 ] && [ "$MEDIA_OK" -eq 1 ]; then
+              break
+            fi
+            sleep 1
+          done
+          cleanup_smoke
+          cat "$RUNNER_TEMP/legion-linux.log" || true
+          [ "$FOUND" -eq 1 ] && [ "$MEDIA_OK" -eq 1 ]
+      - name: Open a file on this computer in place from the debug app under Xvfb
+        run: |
+          set -euo pipefail
+          OPEN_WORK="$RUNNER_TEMP/linux-open"
+          rm -rf "$OPEN_WORK"
+          mkdir -p "$OPEN_WORK/fake" "$OPEN_WORK/files" "$OPEN_WORK/appdir/usr/bin" \
+            "$OPEN_WORK/appdir/usr/lib" "$OPEN_WORK/appdir/usr/share"
+          TARGET="$OPEN_WORK/files/Notes, draft 1.txt"
+          printf 'hello\n' > "$TARGET"
+          # The fake launcher records what it was asked to open and the environment it got, then
+          # exits with the code in exit-code. The fake xdg-mime knows the type but no app for it.
+          cat > "$OPEN_WORK/fake/xdg-open" <<EOF
+          #!/bin/sh
+          printf '%s\n' "\$@" > '$OPEN_WORK/argv'
+          env > '$OPEN_WORK/env'
+          exit "\$(cat '$OPEN_WORK/exit-code')"
+          EOF
+          cat > "$OPEN_WORK/fake/xdg-mime" <<'EOF'
+          #!/bin/sh
+          case "$1 $2" in
+            "query filetype") echo text/plain ;;
+            "query default") ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 755 "$OPEN_WORK/fake/xdg-open" "$OPEN_WORK/fake/xdg-mime"
+
+          APP_PID=""
+          stop_app() {
+            if [ -n "$APP_PID" ]; then
+              kill -TERM -- "-$APP_PID" 2>/dev/null || kill "$APP_PID" 2>/dev/null || true
+              sleep 1
+              kill -KILL -- "-$APP_PID" 2>/dev/null || kill -9 "$APP_PID" 2>/dev/null || true
+              wait "$APP_PID" 2>/dev/null || true
+              APP_PID=""
+            fi
+          }
+          trap stop_app EXIT
+          # Runs the debug app with the variables an AppImage sets, so the launcher's environment
+          # shows whether they leak.
+          run_open_check() {
+            rm -f "$OPEN_WORK/result.json" "$OPEN_WORK/argv" "$OPEN_WORK/env"
+            APPDIR="$OPEN_WORK/appdir" \
+            LD_LIBRARY_PATH="$OPEN_WORK/appdir/usr/lib" \
+            XDG_DATA_DIRS="$OPEN_WORK/appdir/usr/share:/usr/local/share:/usr/share" \
+            PATH="$OPEN_WORK/appdir/usr/bin:$OPEN_WORK/fake:$MEDIA_WORK/bin:$PATH" \
+            LEGION_HOME="$MEDIA_WORK/node" \
+            LEGION_APP_OPEN_CHECK="$TARGET" \
+            LEGION_APP_OPEN_CHECK_FILE="$OPEN_WORK/result.json" \
+            WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+            WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+            setsid dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
+              apps/legion-app/src-tauri/target/debug/legion-app \
+              >"$OPEN_WORK/app.log" 2>&1 &
+            APP_PID=$!
+            for i in $(seq 1 60); do
+              if [ -f "$OPEN_WORK/result.json" ]; then
+                echo "Open check finished after ${i}s"
+                break
+              fi
+              sleep 1
+            done
+            stop_app
+            cat "$OPEN_WORK/app.log" || true
+            cat "$OPEN_WORK/result.json"
+          }
+
+          # 1) The launcher succeeds: the file opens where it is, with no copy, and the launcher
+          # gets the original path and none of the AppImage variables.
+          echo 0 > "$OPEN_WORK/exit-code"
+          run_open_check
+          node -e '
+          const fs = require("node:fs");
+          const [work, target] = process.argv.slice(1);
+          const r = JSON.parse(fs.readFileSync(`${work}/result.json`, "utf8"));
+          if (!r.ok || r.result?.inPlace !== true || r.cacheFiles !== 0) throw new Error(`not opened in place: ${JSON.stringify(r)}`);
+          const argv = fs.readFileSync(`${work}/argv`, "utf8");
+          if (argv !== `${target}\n`) throw new Error(`launcher got ${JSON.stringify(argv)}`);
+          const env = fs.readFileSync(`${work}/env`, "utf8").split("\n");
+          const leaked = env.filter((line) => line.includes(`${work}/appdir`) || /^(APPDIR|APPIMAGE|LD_LIBRARY_PATH|LD_PRELOAD|LEGION_APP_OPEN_CHECK\w*)=/.test(line));
+          if (leaked.length) throw new Error(`launcher inherited ${JSON.stringify(leaked)}`);
+          ' "$OPEN_WORK" "$TARGET"
+
+          # 2) The launcher fails and no app handles the type: the error says so.
+          echo 4 > "$OPEN_WORK/exit-code"
+          run_open_check
+          node -e '
+          const fs = require("node:fs");
+          const r = JSON.parse(fs.readFileSync(`${process.argv[1]}/result.json`, "utf8"));
+          if (r.ok || r.error?.details?.reason !== "no_handler" || r.cacheFiles !== 0) throw new Error(`expected no_handler: ${JSON.stringify(r)}`);
+          ' "$OPEN_WORK"
 
   android:
     name: Android debug APK and emulator
@@ -214,6 +380,13 @@ jobs:
             "ndk;30.0.16248370"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
           echo "NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+      # The emulator action installs these itself, but only once the app is built.
+      - name: Fetch the emulator in the meantime
+        run: |
+          nohup sh -c '
+            sh scripts/retry-fetch.sh -- sdkmanager --install emulator "system-images;android-35;google_apis;x86_64"
+            touch "$RUNNER_TEMP/emulator-fetched"
+          ' > "$RUNNER_TEMP/emulator.log" 2>&1 &
       # The emulator pairs with a node of this build and plays its media.
       - *rust_workspace
       - name: Install Android targets
@@ -224,12 +397,16 @@ jobs:
             armv7-linux-androideabi \
             i686-linux-android
       - *app_registry
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # With the Kotlin files wry and tauri write into the project while they build. Cargo takes them
+      # for new when they are missing from the checkout, and compiles both and all above them twice.
+      - id: android_deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: &mobile_deps |
+          path: &android_deps |
             apps/legion-app/src-tauri/target/*/*/build/*
             apps/legion-app/src-tauri/target/debug/build/*
             !apps/legion-app/src-tauri/target/**/build/legion-*
+            apps/legion-app/src-tauri/gen/android/app/src/main/java/com/x1f4r/legion/generated/
           key: app-android-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('app-android-{0}-', runner.os) || '' }}
       - name: Install verified Tauri CLI
@@ -239,14 +416,17 @@ jobs:
         name: Build Android debug APK
         working-directory: apps/legion-app
         env:
-          # A pull request builds what the emulator runs. Main adds the APK for real phones.
-          TARGETS: ${{ github.event_name == 'pull_request' && '--target x86_64' || '--target aarch64 --target x86_64' }}
+          EXACT: ${{ steps.android_deps.outputs.cache-hit }}
+          # The emulator runs one of them. The other is what phones have.
+          TARGETS: --target x86_64 ${{ needs.plan.outputs.phone == 'true' && '--target aarch64' || '' }}
         run: |
           set -euo pipefail
           bash ../../scripts/ci-node.sh &
           node_pid=$!
           trap 'kill "$node_pid" 2>/dev/null || true' ERR
           rm -rf src-tauri/gen/android/app/build/outputs/apk
+          # Another version of tauri may no longer write all of these.
+          [ "$EXACT" = true ] || rm -rf src-tauri/gen/android/app/src/main/java/com/x1f4r/legion/generated
           export LEGION_BUILD_SEQUENCE="$(date -u +%Y%m%d%H%M)"
           bash "$GITHUB_WORKSPACE/scripts/retry-gradle.sh" \
             --log "$RUNNER_TEMP/android-build.log" \
@@ -262,6 +442,11 @@ jobs:
           wait "$node_pid"
           trap - ERR
           echo "apk_path=$APK_REL" >> "$GITHUB_OUTPUT"
+      - if: steps.android_deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *android_deps
+          key: ${{ steps.android_deps.outputs.cache-primary-key }}
       - id: android-kotlin-tests
         name: Run Android Kotlin unit tests
         working-directory: apps/legion-app/src-tauri/gen/android
@@ -380,6 +565,10 @@ jobs:
           ls -lh ci-shots/android/
           EOF
           chmod +x "$RUNNER_TEMP/verify-android.sh"
+      - name: Wait for the emulator
+        run: |
+          for _ in $(seq 1 300); do [ ! -e "$RUNNER_TEMP/emulator-fetched" ] || break; sleep 1; done
+          tail -n 3 "$RUNNER_TEMP/emulator.log"
       - name: Boot Android emulator, verify ready marker and capture screenshots
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
@@ -403,10 +592,10 @@ jobs:
           path: ci-shots/android/*.png
           if-no-files-found: error
 
-  # PRs verify self-update and ordinary packaging independently. Manual previews
-  # still run sequentially after both checks, with the original release profile.
+  # `bundle` packs the app and tries the packages, `update` has an installed app replace itself. A
+  # preview, which people do install, is packed at the end of one job that did both.
   linux-desktop:
-    name: Linux desktop${{ matrix.phase == 'update' && ' (self-update)' || matrix.phase == 'bundle' && ' bundles' || '' }}
+    name: Linux desktop${{ matrix.phase == 'update' && ' (self-update)' || contains(matrix.phase, 'bundle') && ' bundles' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -415,12 +604,14 @@ jobs:
     if: needs.plan.outputs.linux != '[]' && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'linux-desktop')
     runs-on: ubuntu-latest
     timeout-minutes: 70
+    env:
+      LEGION_APP_U22_CONTAINER: legion-app-build
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Validate Linux preview build inputs
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && matrix.phase == 'bundle' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && contains(matrix.phase, 'bundle') }}
         env:
           LEGION_PREVIEW_UPDATE_PUBKEY: ${{ vars.LEGION_PREVIEW_UPDATE_PUBKEY }}
           LEGION_PREVIEW_SEQUENCE: ${{ inputs.sequence }}
@@ -429,35 +620,36 @@ jobs:
             --check-only \
             --os linux \
             --sequence "$LEGION_PREVIEW_SEQUENCE"
+      - name: Use parallel release code generation for what nobody installs
+        if: github.event_name == 'pull_request' || matrix.phase == 'update'
+        shell: bash
+        run: bash scripts/ci-pr-profile.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}
+      # Its packages take a minute, and the build waits for what is left of it.
+      - name: Start the build container
+        run: nohup bash scripts/build-linux-app-bundles.sh --prepare > "$RUNNER_TEMP/build-container.log" 2>&1 &
       - *rust_workspace
       # Only the preview's static node needs these.
       - name: Install musl
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && matrix.phase == 'bundle' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && contains(matrix.phase, 'bundle') }}
         run: |
           sh scripts/retry-fetch.sh -- rustup target add x86_64-unknown-linux-musl
           bash scripts/ci-apt.sh musl-tools
       - *linux_packages
       - *app_registry
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.phase != 'update'
-        with: *debug_deps
       # Built in the container of scripts/build-linux-app-bundles.sh, for its older glibc.
-      - &app_release
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - &release_deps
+        id: release_deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.phase != 'app'
         with:
-          path: |
+          path: &release_path |
             apps/legion-app/src-tauri/target/release/build/*
             !apps/legion-app/src-tauri/target/release/build/legion-*
-          key: app-${{ github.event_name != 'pull_request' && matrix.phase == 'bundle' && 'shipped' || 'fast' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
+          key: app-${{ github.event_name != 'pull_request' && contains(matrix.phase, 'bundle') && 'shipped' || 'fast' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('app-fast-{0}-{1}-', runner.os, runner.arch) || '' }}
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
-      - name: Use parallel release code generation for what nobody installs
-        if: github.event_name == 'pull_request' || matrix.phase == 'update'
-        shell: bash
-        run: bash scripts/ci-pr-profile.sh
       - id: build
         if: matrix.phase != 'update'
         name: Build deb and AppImage bundles (ubuntu:22.04 glibc baseline)
@@ -501,26 +693,22 @@ jobs:
             --build-log "$RUNNER_TEMP/linux-build.log"
           echo "deb_path=apps/legion-app/${DEB_FILE#./}" >> "$GITHUB_OUTPUT"
           echo "appimage_path=apps/legion-app/${IMG_FILE#./}" >> "$GITHUB_OUTPUT"
-      - name: Build media node and debug app while verifying deb and AppImage on Debian and Ubuntu
+      - name: Build legion while trying deb and AppImage on Debian and Ubuntu
         if: matrix.phase != 'update'
+        env:
+          SYSTEMS: ${{ needs.plan.outputs.distros }}
         run: |
           set -euo pipefail
           DEB="${{ steps.build.outputs.deb_path }}"
           IMG="${{ steps.build.outputs.appimage_path }}"
-          (
-            bash scripts/ci-node.sh
-            cargo build --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
-          ) &
-          debug_pid=$!
-          # A pull request tries the oldest and the newest system, main all of them. Each container
-          # has its own package database and read-only mounts.
+          bash scripts/ci-node.sh &
+          node_pid=$!
+          # Each container has its own package database and read-only mounts.
           # xargs waits for every child and fails if any verification failed.
           status=0
-          systems=(ubuntu:22.04 ubuntu:26.04)
-          [ "$GITHUB_EVENT_NAME" = pull_request ] || systems+=(debian:12 debian:13 ubuntu:24.04)
-          printf '%s\n' "${systems[@]}" |
+          printf '%s\n' $SYSTEMS |
             xargs -P 3 -I '{}' bash -c 'bash scripts/legion-app-distro-test.sh "$@" || exit 1' _ '{}' "$DEB" "$IMG" || status=1
-          wait "$debug_pid" || status=1
+          wait "$node_pid" || status=1
           exit "$status"
       - name: Verify deb package metadata does not collide with node package
         if: matrix.phase != 'update'
@@ -537,23 +725,15 @@ jobs:
           dpkg-deb -x "$DEB" "$UNPACKED"
           grep -qx 'Name=Legion' "$UNPACKED/usr/share/applications/legion-app.desktop"
           grep -qx 'Categories=Utility;' "$UNPACKED/usr/share/applications/legion-app.desktop"
-      - name: Launch Linux release and debug apps under Xvfb, verify ready marker and content media decoding
+      - name: Set up a node with media
+        if: matrix.phase != 'update'
+        run: *linux_media
+      - name: Launch the Linux release app under Xvfb, verify the ready marker
         if: matrix.phase != 'update'
         run: |
           set -euo pipefail
-          MEDIA_WORK="$RUNNER_TEMP/linux-media"
-          rm -rf "$MEDIA_WORK"
-          mkdir -p "$MEDIA_WORK/bin"
-          cp "$GITHUB_WORKSPACE/target/debug/legion" "$MEDIA_WORK/bin/legion"
-          chmod 755 "$MEDIA_WORK/bin/legion"
-          node scripts/ci-media-fixture.mjs local \
-            --work "$MEDIA_WORK" \
-            --legion "$MEDIA_WORK/bin/legion" \
-            --out "$MEDIA_WORK/result.json" >/dev/null
-
-          # 1) Release binary: verify zero debug switches/hooks are embedded, then paint ready via
-          # the fixed stdout log line and prove LEGION_APP_READY_FILE and LEGION_APP_MEDIA_CHECK_FILE
-          # are both ignored.
+          # Verify zero debug switches/hooks are embedded, then paint ready via the fixed stdout log
+          # line and prove LEGION_APP_READY_FILE and LEGION_APP_MEDIA_CHECK_FILE are both ignored.
           node scripts/check-binary-paths.mjs \
             apps/legion-app/src-tauri/target/release/legion-app \
             --no-defaults \
@@ -570,17 +750,15 @@ jobs:
           READY_FILE="$RUNNER_TEMP/legion-linux-ready.txt"
           REL_LOG="$RUNNER_TEMP/legion-linux-release.log"
           rm -f "$READY_FILE" "$REL_LOG" "$MEDIA_WORK/result.json"
-          REL_PID=""
           APP_PID=""
           cleanup_smoke() {
-            for pid in "$REL_PID" "$APP_PID"; do
-              if [ -n "$pid" ]; then
-                kill -TERM -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
-                sleep 1
-                kill -KILL -- "-$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null || true
-                wait "$pid" 2>/dev/null || true
-              fi
-            done
+            if [ -n "$APP_PID" ]; then
+              kill -TERM -- "-$APP_PID" 2>/dev/null || kill "$APP_PID" 2>/dev/null || true
+              sleep 1
+              kill -KILL -- "-$APP_PID" 2>/dev/null || kill -9 "$APP_PID" 2>/dev/null || true
+              wait "$APP_PID" 2>/dev/null || true
+              APP_PID=""
+            fi
           }
           trap cleanup_smoke EXIT
           PATH="$MEDIA_WORK/bin:$PATH" \
@@ -593,7 +771,7 @@ jobs:
           setsid dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
             apps/legion-app/src-tauri/target/release/legion-app \
             >"$REL_LOG" 2>&1 &
-          REL_PID=$!
+          APP_PID=$!
           REL_READY=0
           for i in $(seq 1 45); do
             if [ -f "$REL_LOG" ] && grep -q "legion-app: interface ready" "$REL_LOG"; then
@@ -605,7 +783,6 @@ jobs:
             sleep 1
           done
           cleanup_smoke
-          REL_PID=""
           cat "$REL_LOG" || true
           [ "$REL_READY" -eq 1 ]
           if [ -e "$READY_FILE" ]; then
@@ -616,133 +793,6 @@ jobs:
             echo "ERROR: Release build unexpectedly honored LEGION_APP_MEDIA_CHECK_FILE"
             exit 1
           fi
-
-          # 2) Debug binary: verify content media decoding + HTML/SVG IPC isolation.
-          rm -f "$READY_FILE" "$MEDIA_WORK/result.json"
-          PATH="$MEDIA_WORK/bin:$PATH" \
-          LEGION_HOME="$MEDIA_WORK/node" \
-          LEGION_APP_READY_FILE="$READY_FILE" \
-          LEGION_APP_MEDIA_CHECK_FILE="$MEDIA_WORK/media-check.json" \
-          WEBKIT_DISABLE_DMABUF_RENDERER=1 \
-          WEBKIT_DISABLE_COMPOSITING_MODE=1 \
-          setsid dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
-            apps/legion-app/src-tauri/target/debug/legion-app \
-            >"$RUNNER_TEMP/legion-linux.log" 2>&1 &
-          APP_PID=$!
-          FOUND=0
-          MEDIA_OK=0
-          for i in $(seq 1 60); do
-            if [ "$FOUND" -eq 0 ] && [ -f "$READY_FILE" ] && grep -q "legion-app: interface ready" "$READY_FILE"; then
-              echo "Linux desktop debug ready after ${i}s: $(cat "$READY_FILE")"
-              FOUND=1
-            fi
-            if [ "$MEDIA_OK" -eq 0 ] && [ -f "$MEDIA_WORK/result.json" ]; then
-              cat "$MEDIA_WORK/result.json"
-              node -e 'const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); if (!r.ok || r.image_width <= 0 || r.video_width <= 0 || r.ipc_isolation_ok !== true) process.exit(1);' "$MEDIA_WORK/result.json"
-              MEDIA_OK=1
-            fi
-            if [ "$FOUND" -eq 1 ] && [ "$MEDIA_OK" -eq 1 ]; then
-              break
-            fi
-            sleep 1
-          done
-          cleanup_smoke
-          APP_PID=""
-          cat "$RUNNER_TEMP/legion-linux.log" || true
-          [ "$FOUND" -eq 1 ] && [ "$MEDIA_OK" -eq 1 ]
-      - name: Open a file on this computer in place from the Linux debug app under Xvfb
-        if: matrix.phase != 'update'
-        run: |
-          set -euo pipefail
-          MEDIA_WORK="$RUNNER_TEMP/linux-media"
-          OPEN_WORK="$RUNNER_TEMP/linux-open"
-          rm -rf "$OPEN_WORK"
-          mkdir -p "$OPEN_WORK/fake" "$OPEN_WORK/files" "$OPEN_WORK/appdir/usr/bin" \
-            "$OPEN_WORK/appdir/usr/lib" "$OPEN_WORK/appdir/usr/share"
-          TARGET="$OPEN_WORK/files/Notes, draft 1.txt"
-          printf 'hello\n' > "$TARGET"
-          # The fake launcher records what it was asked to open and the environment it got, then
-          # exits with the code in exit-code. The fake xdg-mime knows the type but no app for it.
-          cat > "$OPEN_WORK/fake/xdg-open" <<EOF
-          #!/bin/sh
-          printf '%s\n' "\$@" > '$OPEN_WORK/argv'
-          env > '$OPEN_WORK/env'
-          exit "\$(cat '$OPEN_WORK/exit-code')"
-          EOF
-          cat > "$OPEN_WORK/fake/xdg-mime" <<'EOF'
-          #!/bin/sh
-          case "$1 $2" in
-            "query filetype") echo text/plain ;;
-            "query default") ;;
-            *) exit 1 ;;
-          esac
-          EOF
-          chmod 755 "$OPEN_WORK/fake/xdg-open" "$OPEN_WORK/fake/xdg-mime"
-
-          APP_PID=""
-          stop_app() {
-            if [ -n "$APP_PID" ]; then
-              kill -TERM -- "-$APP_PID" 2>/dev/null || kill "$APP_PID" 2>/dev/null || true
-              sleep 1
-              kill -KILL -- "-$APP_PID" 2>/dev/null || kill -9 "$APP_PID" 2>/dev/null || true
-              wait "$APP_PID" 2>/dev/null || true
-              APP_PID=""
-            fi
-          }
-          trap stop_app EXIT
-          # Runs the debug app with the variables an AppImage sets, so the launcher's environment
-          # shows whether they leak.
-          run_open_check() {
-            rm -f "$OPEN_WORK/result.json" "$OPEN_WORK/argv" "$OPEN_WORK/env"
-            APPDIR="$OPEN_WORK/appdir" \
-            LD_LIBRARY_PATH="$OPEN_WORK/appdir/usr/lib" \
-            XDG_DATA_DIRS="$OPEN_WORK/appdir/usr/share:/usr/local/share:/usr/share" \
-            PATH="$OPEN_WORK/appdir/usr/bin:$OPEN_WORK/fake:$MEDIA_WORK/bin:$PATH" \
-            LEGION_HOME="$MEDIA_WORK/node" \
-            LEGION_APP_OPEN_CHECK="$TARGET" \
-            LEGION_APP_OPEN_CHECK_FILE="$OPEN_WORK/result.json" \
-            WEBKIT_DISABLE_DMABUF_RENDERER=1 \
-            WEBKIT_DISABLE_COMPOSITING_MODE=1 \
-            setsid dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
-              apps/legion-app/src-tauri/target/debug/legion-app \
-              >"$OPEN_WORK/app.log" 2>&1 &
-            APP_PID=$!
-            for i in $(seq 1 60); do
-              if [ -f "$OPEN_WORK/result.json" ]; then
-                echo "Open check finished after ${i}s"
-                break
-              fi
-              sleep 1
-            done
-            stop_app
-            cat "$OPEN_WORK/app.log" || true
-            cat "$OPEN_WORK/result.json"
-          }
-
-          # 1) The launcher succeeds: the file opens where it is, with no copy, and the launcher
-          # gets the original path and none of the AppImage variables.
-          echo 0 > "$OPEN_WORK/exit-code"
-          run_open_check
-          node -e '
-          const fs = require("node:fs");
-          const [work, target] = process.argv.slice(1);
-          const r = JSON.parse(fs.readFileSync(`${work}/result.json`, "utf8"));
-          if (!r.ok || r.result?.inPlace !== true || r.cacheFiles !== 0) throw new Error(`not opened in place: ${JSON.stringify(r)}`);
-          const argv = fs.readFileSync(`${work}/argv`, "utf8");
-          if (argv !== `${target}\n`) throw new Error(`launcher got ${JSON.stringify(argv)}`);
-          const env = fs.readFileSync(`${work}/env`, "utf8").split("\n");
-          const leaked = env.filter((line) => line.includes(`${work}/appdir`) || /^(APPDIR|APPIMAGE|LD_LIBRARY_PATH|LD_PRELOAD|LEGION_APP_OPEN_CHECK\w*)=/.test(line));
-          if (leaked.length) throw new Error(`launcher inherited ${JSON.stringify(leaked)}`);
-          ' "$OPEN_WORK" "$TARGET"
-
-          # 2) The launcher fails and no app handles the type: the error says so.
-          echo 4 > "$OPEN_WORK/exit-code"
-          run_open_check
-          node -e '
-          const fs = require("node:fs");
-          const r = JSON.parse(fs.readFileSync(`${process.argv[1]}/result.json`, "utf8"));
-          if (r.ok || r.error?.details?.reason !== "no_handler" || r.cacheFiles !== 0) throw new Error(`expected no_handler: ${JSON.stringify(r)}`);
-          ' "$OPEN_WORK"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.phase != 'update'
         with:
@@ -751,8 +801,9 @@ jobs:
             ${{ steps.build.outputs.deb_path }}
             ${{ steps.build.outputs.appimage_path }}
           if-no-files-found: error
-      - name: Verify Linux AppImage self-update from local node (preview key)
-        if: matrix.phase == 'update'
+      - id: update
+        name: Verify Linux AppImage self-update from local node (preview key)
+        if: contains(matrix.phase, 'update')
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
@@ -814,12 +865,13 @@ jobs:
 
           # Both are built like the released one, in one container.
           build_image() {
-            LEGION_BUILD_REV="seq-$2" LEGION_APP_U22_CONTAINER=legion-app-update \
+            LEGION_BUILD_REV="seq-$2" \
               bash scripts/build-linux-app-bundles.sh --bundles appimage --version "$1" --sequence "$2" \
               --preview-key "$WORK/preview.pub.pem"
             find apps/legion-app/src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1 > "$WORK/image"
           }
           build_image 0.1.0 "$SEQ1"
+          echo built=true >> "$GITHUB_OUTPUT"
           IMG1="$(cat "$WORK/image")"
           test -f "$IMG1"
           cp "$IMG1" "$WORK/Legion-seq1.AppImage"
@@ -828,7 +880,7 @@ jobs:
 
           build_image 0.1.1 "$SEQ2"
           IMG2="$(cat "$WORK/image")"
-          docker rm --force legion-app-update >/dev/null
+          docker rm --force "$LEGION_APP_U22_CONTAINER" >/dev/null
           test -f "$IMG2"
           cp "$IMG2" "$WORK/Legion-linux-x86_64.AppImage"
           chmod 755 "$WORK/Legion-linux-x86_64.AppImage"
@@ -1110,15 +1162,22 @@ jobs:
           chmod +x "$WORK/run-appimage-test.sh"
           WORK="$WORK" DIAG="$DIAG" APP_DATA="$APP_DATA" SEQ1="$SEQ1" SEQ2="$SEQ2" \
             dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" "$WORK/run-appimage-test.sh"
+      # Also when the app then failed its tests, so the next run need not compile them again.
+      - &release_keep
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || steps.update.outputs.built == 'true') && steps.release_deps.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *release_path
+          key: ${{ steps.release_deps.outputs.cache-primary-key }}
       - name: Upload Linux self-update diagnostics on failure
-        if: failure() && matrix.phase == 'update'
+        if: failure() && contains(matrix.phase, 'update')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: legion-linux-self-update-diag
           path: ci-diag/linux-self-update/
           if-no-files-found: ignore
       - name: Build Linux preview bundles and node binary
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && matrix.phase == 'bundle' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && contains(matrix.phase, 'bundle') }}
         env:
           LEGION_PREVIEW_UPDATE_PUBKEY: ${{ vars.LEGION_PREVIEW_UPDATE_PUBKEY }}
           LEGION_PREVIEW_SEQUENCE: ${{ inputs.sequence }}
@@ -1131,7 +1190,7 @@ jobs:
             --out ci-preview/linux \
             --node-target-dir "$RUNNER_TEMP/linux-preview-node-target"
       - name: Upload Linux preview artifact
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && matrix.phase == 'bundle' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && contains(matrix.phase, 'bundle') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: legion-linux-preview
@@ -1164,7 +1223,10 @@ jobs:
       - id: ios_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: *mobile_deps
+          path: &mobile_deps |
+            apps/legion-app/src-tauri/target/*/*/build/*
+            apps/legion-app/src-tauri/target/debug/build/*
+            !apps/legion-app/src-tauri/target/**/build/legion-*
           key: app-ios-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'apps/legion-app/src-tauri/Cargo.toml', 'apps/legion-app/src-tauri/Cargo.lock') }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('app-ios-{0}-', runner.os) || '' }}
       - name: Install verified Tauri CLI
@@ -1260,11 +1322,11 @@ jobs:
           path: ci-shots/ios/*.png
           if-no-files-found: error
 
-  # A pull request builds the same app for the simulator.
+  # Most pull requests make do with the same app for the simulator.
   ios-ipa:
     name: Unsigned iOS device IPA
     needs: plan
-    if: ${{ github.event_name != 'pull_request' && needs.plan.outputs.ios != '[]' && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'ios') }}
+    if: needs.plan.outputs.ipa == 'true' && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'ios')
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -1330,9 +1392,9 @@ jobs:
           if-no-files-found: error
 
   # `app` runs the tests and tries the app, `bundle` does so with the release bundle too, and
-  # `update` has an installed app replace itself.
+  # `update` has an installed app replace itself. See linux-desktop for previews.
   macos-desktop:
-    name: macOS desktop${{ matrix.phase == 'update' && ' (self-update)' || matrix.phase == 'bundle' && ' bundle' || '' }}
+    name: macOS desktop${{ matrix.phase == 'update' && ' (self-update)' || contains(matrix.phase, 'bundle') && ' bundle' || '' }}
     needs: plan
     if: needs.plan.outputs.macos != '[]' && (github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'macos-desktop')
     strategy:
@@ -1346,7 +1408,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate macOS preview build inputs
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && matrix.phase == 'bundle' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && contains(matrix.phase, 'bundle') }}
         env:
           LEGION_PREVIEW_UPDATE_PUBKEY: ${{ vars.LEGION_PREVIEW_UPDATE_PUBKEY }}
           LEGION_PREVIEW_SEQUENCE: ${{ inputs.sequence }}
@@ -1357,22 +1419,33 @@ jobs:
             --sequence "$LEGION_PREVIEW_SEQUENCE"
       - *rust_workspace
       - *app_registry
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - &debug_deps_step
+        id: debug_deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.phase != 'update'
         with: *debug_deps
-      - *app_release
+      - *release_deps
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
       - name: Use parallel release code generation for what nobody installs
         if: github.event_name == 'pull_request' || matrix.phase == 'update'
         shell: bash
-        run: bash scripts/ci-pr-profile.sh
+        run: bash scripts/ci-pr-profile.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}
+      - &debug_build_step
+        name: Compile the app and its tests
+        if: matrix.phase != 'update'
+        shell: bash
+        run: *debug_build
+      - &debug_keep_step
+        if: matrix.phase != 'update' && steps.debug_deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *debug_keep
       - name: Run unit tests on macOS (including Apple backup exclusion)
         if: matrix.phase != 'update'
         run: cargo test --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
       - id: build
-        if: matrix.phase == 'bundle'
+        if: contains(matrix.phase, 'bundle')
         name: Build Apple Silicon app and dmg (ad-hoc signed)
         working-directory: apps/legion-app
         run: |
@@ -1425,7 +1498,7 @@ jobs:
             --out "$MEDIA_WORK/result.json" >/dev/null
           echo "MEDIA_WORK=$MEDIA_WORK" >> "$GITHUB_ENV"
       - name: Launch the release app, verify its window and ready marker
-        if: matrix.phase == 'bundle'
+        if: contains(matrix.phase, 'bundle')
         run: |
           set -euo pipefail
           APP_PATH="${{ steps.build.outputs.app_path }}"
@@ -1516,7 +1589,6 @@ jobs:
         if: matrix.phase != 'update'
         run: |
           set -euo pipefail
-          cargo build --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
           rm -f "$MEDIA_WORK/result.json"
           PATH="$MEDIA_WORK/bin:$PATH" \
           LEGION_HOME="$MEDIA_WORK/node" \
@@ -1546,19 +1618,20 @@ jobs:
             exit 1
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.phase == 'bundle'
+        if: contains(matrix.phase, 'bundle')
         with:
           name: legion-macos-dmg
           path: ${{ steps.build.outputs.dmg_path }}
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.phase == 'bundle'
+        if: contains(matrix.phase, 'bundle')
         with:
           name: legion-macos-screenshots
           path: ci-shots/macos/*.png
           if-no-files-found: ignore
-      - name: Verify macOS self-update from local node (preview key)
-        if: matrix.phase == 'update'
+      - id: update
+        name: Verify macOS self-update from local node (preview key)
+        if: contains(matrix.phase, 'update')
         run: |
           set -euo pipefail
           WORK="$HOME/.cache/legion-ci-update-test"
@@ -1659,6 +1732,7 @@ jobs:
             LEGION_BUILD_REV="seq-$SEQ1" \
               cargo tauri build --bundles app --config "$CFG1"
           )
+          echo built=true >> "$GITHUB_OUTPUT"
           APP1="$(find apps/legion-app/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
           cp -R "$APP1" "$WORK/Legion-seq1.app"
           codesign --force --deep --sign - "$WORK/Legion-seq1.app"
@@ -1834,15 +1908,16 @@ jobs:
           [ "$MAX_STAGED" -le 1 ] || fail "Phase 2 staged $MAX_STAGED bundles simultaneously (expected <= 1)"
 
           verify_updated "Phase 2" 120
+      - *release_keep
       - name: Upload macOS self-update diagnostics on failure
-        if: failure() && matrix.phase == 'update'
+        if: failure() && contains(matrix.phase, 'update')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: legion-macos-self-update-diag
           path: ci-diag/macos-self-update/
           if-no-files-found: ignore
       - name: Build macOS preview bundle and node binary
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && matrix.phase == 'bundle' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && contains(matrix.phase, 'bundle') }}
         env:
           LEGION_PREVIEW_UPDATE_PUBKEY: ${{ vars.LEGION_PREVIEW_UPDATE_PUBKEY }}
           LEGION_PREVIEW_SEQUENCE: ${{ inputs.sequence }}
@@ -1855,7 +1930,7 @@ jobs:
             --out ci-preview/macos \
             --node-target-dir "$RUNNER_TEMP/macos-preview-node-target"
       - name: Upload macOS preview artifact
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && matrix.phase == 'bundle' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && contains(matrix.phase, 'bundle') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: legion-macos-preview
@@ -1863,7 +1938,7 @@ jobs:
           if-no-files-found: error
 
   windows-desktop:
-    name: Windows desktop${{ matrix.phase == 'update' && ' (self-update)' || matrix.phase == 'bundle' && ' installer' || '' }}
+    name: Windows desktop${{ matrix.phase == 'update' && ' (self-update)' || contains(matrix.phase, 'bundle') && ' installer' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1877,7 +1952,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate Windows preview build inputs
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && matrix.phase == 'bundle' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && contains(matrix.phase, 'bundle') }}
         shell: pwsh
         env:
           LEGION_PREVIEW_UPDATE_PUBKEY: ${{ vars.LEGION_PREVIEW_UPDATE_PUBKEY }}
@@ -1891,17 +1966,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - *rust_workspace
       - *app_registry
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.phase != 'update'
-        with: *debug_deps
-      - *app_release
+      - *debug_deps_step
+      - *release_deps
       - name: Install verified Tauri CLI
         shell: bash
         run: bash scripts/ci-tauri.sh
       - name: Use parallel release code generation for what nobody installs
         if: github.event_name == 'pull_request' || matrix.phase == 'update'
         shell: bash
-        run: bash scripts/ci-pr-profile.sh
+        run: bash scripts/ci-pr-profile.sh ${{ matrix.phase == 'update' && '--update-test' || '' }}
+      - *debug_build_step
+      - *debug_keep_step
       - name: Run unit tests on Windows (including rollback file-lock protection)
         if: matrix.phase != 'update'
         shell: pwsh
@@ -1910,7 +1985,7 @@ jobs:
           cargo test --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - id: build
-        if: matrix.phase == 'bundle'
+        if: contains(matrix.phase, 'bundle')
         name: Build NSIS installer
         working-directory: apps/legion-app
         shell: pwsh
@@ -1979,7 +2054,7 @@ jobs:
           "LEGION_APP_MEDIA_CHECK_FILE=$(Join-Path $mediaWork 'media-check.json')" |
             Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Silently install NSIS package, launch the release app, verify ready marker
-        if: matrix.phase == 'bundle'
+        if: contains(matrix.phase, 'bundle')
         shell: pwsh
         env:
           LEGION_CONTENT_LOG: '1'
@@ -2076,8 +2151,6 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $mediaOut = $env:MEDIA_OUT
-          cargo build --manifest-path apps/legion-app/src-tauri/Cargo.toml --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -LiteralPath $env:LEGION_APP_READY_FILE, $mediaOut -Force -ErrorAction SilentlyContinue
           $dbgProc = Start-Process -FilePath 'apps\legion-app\src-tauri\target\debug\legion-app.exe' -PassThru
           $mediaOk = $false
@@ -2104,19 +2177,20 @@ jobs:
             throw 'Timed out waiting for Windows debug content media check'
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.phase == 'bundle'
+        if: contains(matrix.phase, 'bundle')
         with:
           name: legion-windows-nsis
           path: ${{ steps.build.outputs.nsis_path }}
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.phase == 'bundle'
+        if: contains(matrix.phase, 'bundle')
         with:
           name: legion-windows-screenshots
           path: ci-shots/windows/*.png
           if-no-files-found: ignore
-      - name: Verify Windows self-update from local node (preview key)
-        if: matrix.phase == 'update'
+      - id: update
+        name: Verify Windows self-update from local node (preview key)
+        if: contains(matrix.phase, 'update')
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2203,6 +2277,7 @@ jobs:
               cargo tauri build --bundles nsis --config $cfg1
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } finally { Pop-Location }
+            'built=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             $nsis1 = Get-ChildItem -Path 'apps\legion-app\src-tauri\target\release\bundle\nsis' -Filter '*.exe' | Select-Object -First 1
             if (-not $nsis1) { throw 'NSIS seq1 installer not found.' }
             $installer1 = Join-Path $work 'Legion-seq1-setup.exe'
@@ -2430,15 +2505,16 @@ jobs:
             Remove-Item -LiteralPath 'apps\legion-app\src-tauri\target\release\bundle' -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item Env:LEGION_PREVIEW_UPDATE_KEY -ErrorAction SilentlyContinue
           }
+      - *release_keep
       - name: Upload Windows self-update diagnostics on failure
-        if: failure() && matrix.phase == 'update'
+        if: failure() && contains(matrix.phase, 'update')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: legion-windows-self-update-diag
           path: ci-diag/windows-self-update/
           if-no-files-found: ignore
       - name: Build Windows preview installer and node binary
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && matrix.phase == 'bundle' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && contains(matrix.phase, 'bundle') }}
         shell: pwsh
         env:
           LEGION_PREVIEW_UPDATE_PUBKEY: ${{ vars.LEGION_PREVIEW_UPDATE_PUBKEY }}
@@ -2454,7 +2530,7 @@ jobs:
             --node-target-dir (Join-Path $env:RUNNER_TEMP 'windows-preview-node-target')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload Windows preview artifact
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && matrix.phase == 'bundle' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.preview && contains(matrix.phase, 'bundle') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: legion-windows-preview
