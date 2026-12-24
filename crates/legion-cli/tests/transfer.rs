@@ -5117,9 +5117,12 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
         }
     };
 
-    // 1. Reproduced data-loss race: F and D start identical; hashing F during `delete` takes
-    //    ~900 ms while the lock lease is 300 ms. Move A (`F -> D`) starts first; at ~450 ms (past
-    //    the lease while A is still hashing!), Move B (`D -> F`) attempts to acquire `[F, D]`.
+    // A holder renews its lock every third of the lease, and loses it when the disk keeps it from
+    // that for as long as the rest: a lease of 400 ms was too short beside other tests' writes.
+
+    // 1. Reproduced data-loss race: F and D start identical; hashing F during `delete` takes three
+    //    times the lease of the lock. Move A (`F -> D`) starts first; past the lease, while A is
+    //    still hashing, Move B (`D -> F`) attempts to acquire `[F, D]`.
     //    Move B MUST receive `conflict` because A's background renewer + `delete` pin hold the
     //    lock, and at the end exact 1 copy (`D`) exists with full payload (never both deleted!).
     let laptop = node("laptop");
@@ -5137,14 +5140,14 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
                 &laptop,
                 json!({"from": "~/race_f/item.bin", "to": "~/race_d/item.bin", "move": true}),
                 &[
-                    ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "400"),
-                    ("LEGION_TEST_DELETE_HASH_DELAY_MS", "2500"),
+                    ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1500"),
+                    ("LEGION_TEST_DELETE_HASH_DELAY_MS", "4500"),
                 ],
             )
         });
-        // Wait until A has actually acquired its move locks, then wait past one full lease (550 ms)
-        // so A is guaranteed mid-hash past the initial 400 ms lease while still leaving ~2 s of
-        // margin for move B to spawn and collide even on a loaded CI runner.
+        // Wait until A has actually acquired its move locks, then past one full lease, so A is
+        // guaranteed mid-hash past the initial one while still leaving ~3 s of margin for move B to
+        // spawn and collide even on a loaded CI runner.
         let lock_dir = laptop.state().join("xfer/move-lock");
         let wait_lock = Instant::now() + Duration::from_secs(10);
         while !fs::read_dir(&lock_dir)
@@ -5159,11 +5162,11 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(550));
+        std::thread::sleep(Duration::from_millis(1600));
         let b_res = run_transfer_env(
             &laptop,
             json!({"from": "~/race_d/item.bin", "to": "~/race_f/item.bin", "move": true}),
-            &[("LEGION_TEST_MOVE_LOCK_LEASE_MS", "400")],
+            &[("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1500")],
         );
         (h_a.join().unwrap(), b_res)
     });
@@ -5259,8 +5262,8 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
         &laptop,
         json!({"from": "~/batch_src", "to": "~/batch_dst", "move": true}),
         &[
-            ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "300"),
-            ("LEGION_TEST_DELETE_HASH_DELAY_MS", "250"),
+            ("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1000"),
+            ("LEGION_TEST_DELETE_HASH_DELAY_MS", "500"),
         ],
     ));
     assert_eq!(batch_out["files_sent"], 5, "{batch_out}");
@@ -5313,7 +5316,7 @@ fn move_lock_long_hash_pinning_renewal_lost_lock_and_sigstop() {
             .env("USERPROFILE", laptop.home())
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
-            .env("LEGION_TEST_MOVE_LOCK_LEASE_MS", "250")
+            .env("LEGION_TEST_MOVE_LOCK_LEASE_MS", "1000")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
