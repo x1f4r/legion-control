@@ -376,6 +376,28 @@ pub fn apply_rewritten_ids_blocking(
     favorites: &FavoritesFile,
     node_name: &str,
 ) {
+    rewrite_ids_blocking(paths, rewritten, favorites, node_name, false);
+}
+
+/// Records the identities under their new ids before `favorites.toml` names those, and keeps the
+/// old ones. `legion fav.list` ends while a refresh may still be running: one that ended between the
+/// two files would leave a favourite nobody knows the identity of, to be lost at its next move.
+pub fn announce_rewritten_ids_blocking(
+    paths: &Paths,
+    rewritten: &[(String, String)],
+    favorites: &FavoritesFile,
+    node_name: &str,
+) {
+    rewrite_ids_blocking(paths, rewritten, favorites, node_name, true);
+}
+
+fn rewrite_ids_blocking(
+    paths: &Paths,
+    rewritten: &[(String, String)],
+    favorites: &FavoritesFile,
+    node_name: &str,
+    keep_old: bool,
+) {
     if rewritten.is_empty() {
         return;
     }
@@ -385,12 +407,9 @@ pub fn apply_rewritten_ids_blocking(
     let mut sidecar = load_sidecar(paths);
     let mut changed = false;
     for (old_id, new_id) in rewritten {
-        let prev = if old_id != new_id {
-            sidecar.entries.remove(old_id)
-        } else {
-            sidecar.entries.get(old_id).cloned()
-        };
-        if prev.is_some() && old_id != new_id {
+        let prev = sidecar.entries.get(old_id).cloned();
+        if !keep_old && prev.is_some() && old_id != new_id {
+            sidecar.entries.remove(old_id);
             changed = true;
         }
         if let Some(rec) = favorites.entries.get(new_id)
@@ -1008,6 +1027,7 @@ pub fn refresh_blocking_with_budget(
     // Track ids already rewritten earlier in this pass (for example a file inside a renamed dir).
     let mut rewritten_old_ids: HashSet<String> = HashSet::new();
     let mut next_cursor: Option<String> = None;
+    let mut looked_up = false;
 
     for (id, rec) in local_entries {
         if rewritten_old_ids.contains(&id) {
@@ -1088,12 +1108,15 @@ pub fn refresh_blocking_with_budget(
             Err(_) => {}
         }
 
-        // Path is absent (or replaced by the wrong kind).
-        if Instant::now() >= pass_deadline {
+        // Path is absent (or replaced by the wrong kind). Even a pass that had no time left when it
+        // got here looks one up, or on a slow machine the same one would be next forever. That
+        // lookup knows the deadline too and stops at its first step.
+        if looked_up && Instant::now() >= pass_deadline {
             report.budget_hit = true;
             next_cursor = Some(id.clone());
             break;
         }
+        looked_up = true;
 
         let existing_stored = initial_sidecar.entries.get(&id).cloned();
 
@@ -1496,6 +1519,14 @@ mod tests {
     use super::*;
     use crate::fav::{favorite_id, write_favorites_for_test};
 
+    /// The default budget with more time than any machine takes, so that only its limit on entries
+    /// can end a search.
+    const PATIENT: RefreshBudget = RefreshBudget {
+        max_entries_per_favorite: MAX_ENTRIES_PER_FAVORITE,
+        max_time_per_favorite: Duration::from_secs(60),
+        max_time_per_pass: Duration::from_secs(60),
+    };
+
     fn make_disk_tempdir() -> tempfile::TempDir {
         // Use the worktree's target dir (ext4/btrfs/APFS/NTFS) rather than /tmp (tmpfs may lack
         // STATX_BTIME on some Linux kernels).
@@ -1621,7 +1652,7 @@ mod tests {
         // 3. Rename in place outside Legion -> followed automatically.
         let roadmap = notes.join("roadmap.md");
         std::fs::rename(&plan, &roadmap).unwrap();
-        let r_rename = refresh_blocking(&paths, "tower");
+        let r_rename = refresh_blocking_with_budget(&paths, "tower", PATIENT);
         assert_eq!(r_rename.followed, 1);
         let favs_after_rename = load_favorites_snapshot(&paths).unwrap();
         let id2 = favorite_id("tower", &roadmap.to_string_lossy());
@@ -1635,7 +1666,7 @@ mod tests {
         // 4. Move to sibling folder (`notes` -> `archive`) outside Legion -> followed.
         let archived = archive.join("roadmap.md");
         std::fs::rename(&roadmap, &archived).unwrap();
-        let r_sib = refresh_blocking(&paths, "tower");
+        let r_sib = refresh_blocking_with_budget(&paths, "tower", PATIENT);
         assert_eq!(r_sib.followed, 1);
         let id3 = favorite_id("tower", &archived.to_string_lossy());
         assert!(
@@ -1648,7 +1679,7 @@ mod tests {
         // 5. Rename parent folder (`archive` -> `vault`) outside Legion -> followed via parent id.
         let vault = home.join("vault");
         std::fs::rename(&archive, &vault).unwrap();
-        let r_parent = refresh_blocking(&paths, "tower");
+        let r_parent = refresh_blocking_with_budget(&paths, "tower", PATIENT);
         assert_eq!(r_parent.followed, 1);
         let in_vault = vault.join("roadmap.md");
         let id4 = favorite_id("tower", &in_vault.to_string_lossy());
@@ -1725,8 +1756,7 @@ mod tests {
 
         let tight = RefreshBudget {
             max_entries_per_favorite: 5,
-            max_time_per_favorite: Duration::from_secs(1),
-            max_time_per_pass: Duration::from_secs(1),
+            ..PATIENT
         };
         let mut followed = false;
         let mut saw_budget_hit = false;
@@ -1983,8 +2013,8 @@ mod tests {
                     Path::new("/dev/legion_m3_ghost_entry"),
                     &stored,
                     Some(&home),
-                    RefreshBudget::default(),
-                    Instant::now() + Duration::from_secs(1),
+                    PATIENT,
+                    Instant::now() + PATIENT.max_time_per_pass,
                 );
                 assert_eq!(
                     res,
@@ -2213,6 +2243,49 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_without_any_time_still_looks_up_one_missing_entry() {
+        let dir = make_disk_tempdir();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = Paths::under(dir.path()).with_home(&home);
+        let files: Vec<_> = (0..3).map(|i| home.join(format!("star-{i}.md"))).collect();
+        for file in &files {
+            std::fs::write(file, b"x").unwrap();
+            if birth_time(file).is_none() || !supports_stable_file_identity(file) {
+                return;
+            }
+            seed_favorite(&paths, "tower", file, FavoriteKind::File, None, false);
+        }
+        refresh_blocking(&paths, "tower");
+        for file in &files {
+            std::fs::remove_file(file).unwrap();
+        }
+        let none = RefreshBudget {
+            max_time_per_pass: Duration::ZERO,
+            ..RefreshBudget::default()
+        };
+        let marked = || {
+            let sidecar = load_sidecar(&paths);
+            sidecar
+                .entries
+                .values()
+                .filter(|entry| entry.gone.is_some())
+                .count()
+        };
+        for expected in 1..=3 {
+            assert!(refresh_blocking_with_budget(&paths, "tower", none).budget_hit);
+            assert_eq!(marked(), expected);
+        }
+        // And round and round once all of them are marked.
+        let mut cursors = HashSet::new();
+        for _ in 0..3 {
+            refresh_blocking_with_budget(&paths, "tower", none);
+            cursors.insert(load_sidecar(&paths).scan_cursor);
+        }
+        assert_eq!(cursors.len(), 3, "{cursors:?}");
+    }
+
+    #[test]
     fn marked_dirs_do_not_starve_marked_files() {
         let dir = make_disk_tempdir();
         let home = dir.path().join("home");
@@ -2287,18 +2360,19 @@ mod tests {
             max_time_per_favorite: Duration::from_millis(per_fav_ms),
             max_time_per_pass: Duration::from_millis(per_pass_ms),
         };
-        let mut seen_cursors = Vec::new();
-        for _ in 0..16 {
+        let mut seen_cursors = HashSet::new();
+        // A busy machine can use up a turn of the file. Without a rotation it never gets one.
+        for _ in 0..500 {
             let _ = refresh_blocking_with_budget(&paths, "tower", slow);
             let sc = load_sidecar(&paths);
-            seen_cursors.push(sc.scan_cursor.clone());
+            seen_cursors.insert(sc.scan_cursor.clone());
             let fav = load_favorites_snapshot(&paths).unwrap();
             if !fav.entries.contains_key(&file_id) {
                 return;
             }
         }
         panic!(
-            "marked file was starved behind marked folders after 16 passes; cursors {seen_cursors:?}"
+            "marked file was starved behind marked folders after 500 passes; cursors {seen_cursors:?}"
         );
     }
 
@@ -2396,7 +2470,7 @@ mod tests {
 
         let mut done_rx = spawn_background_refresh(&node, Door::Cli, None, None, true)
             .expect("fresh state dir must spawn background refresh");
-        let first = tokio::time::timeout(Duration::from_secs(2), done_rx.wait_for(|&done| done))
+        let first = tokio::time::timeout(Duration::from_secs(60), done_rx.wait_for(|&done| done))
             .await
             .expect("watch receiver must wake when background pass completes")
             .expect("background pass must send `true` rather than dropping sender silently");
@@ -2414,42 +2488,55 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_background_refresh_respects_persisted_disk_debounce() {
-        let dir = make_disk_tempdir();
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let paths = Paths::under(dir.path()).with_home(&home);
-        std::fs::create_dir_all(paths.config_dir()).unwrap();
-        std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
-        let node = Node::new(paths.clone(), legion_core::Registry::new());
-
-        // Simulate a fresh process whose state dir just completed a pass (no in-memory timestamp).
-        let mut sc = IdentitySidecar {
-            last_pass_unix_ms: Some(now_unix_ms()),
-            ..Default::default()
+        // A fresh process whose state directory says when the last pass ended.
+        let started = |last_pass_unix_ms: i64| {
+            let dir = make_disk_tempdir();
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let paths = Paths::under(dir.path()).with_home(&home);
+            std::fs::create_dir_all(paths.config_dir()).unwrap();
+            std::fs::write(paths.config_file("node.toml"), "name = \"tower\"\n").unwrap();
+            let sidecar = IdentitySidecar {
+                last_pass_unix_ms: Some(last_pass_unix_ms),
+                ..Default::default()
+            };
+            save_sidecar(&paths, &sidecar).unwrap();
+            (Node::new(paths, legion_core::Registry::new()), dir)
         };
-        save_sidecar(&paths, &sc).unwrap();
+        let spawned =
+            |node: &Node, forced| spawn_background_refresh(node, Door::Cli, None, None, forced);
 
-        // Both routine startup pass and forced post-merge pass respect the disk debounce stamp.
+        // Just after a pass, neither the routine nor the forced one starts another. Only a forced
+        // one that was asked in time tells, and a busy machine may need a few tries for that.
+        let in_time = (0..200).any(|_| {
+            let ended = now_unix_ms();
+            let (node, _dir) = started(ended);
+            let forced = spawned(&node, true);
+            if now_unix_ms() - ended >= NEWLY_MISSING_DEBOUNCE.as_millis() as i64 {
+                return false;
+            }
+            assert!(
+                forced.is_none(),
+                "post-merge pass within NEWLY_MISSING_DEBOUNCE must be debounced by persisted stamp"
+            );
+            true
+        });
+        assert!(in_time, "a pass was never asked for within 250 ms");
+        let (node, _dir) = started(now_unix_ms());
         assert!(
-            spawn_background_refresh(&node, Door::Cli, None, None, false).is_none(),
+            spawned(&node, false).is_none(),
             "startup pass must be debounced by persisted last_pass_unix_ms"
-        );
-        assert!(
-            spawn_background_refresh(&node, Door::Cli, None, None, true).is_none(),
-            "post-merge pass within NEWLY_MISSING_DEBOUNCE must be debounced by persisted stamp"
         );
 
         // Once older than NEWLY_MISSING_DEBOUNCE (250 ms) but younger than REFRESH_DEBOUNCE (60 s),
         // routine pass stays debounced while forced post-merge pass is allowed to spawn.
-        sc.last_pass_unix_ms = Some(now_unix_ms() - 1_000);
-        save_sidecar(&paths, &sc).unwrap();
+        let (node, _dir) = started(now_unix_ms() - 1_000);
         assert!(
-            spawn_background_refresh(&node, Door::Cli, None, None, false).is_none(),
+            spawned(&node, false).is_none(),
             "routine pass within 60 s must stay debounced"
         );
-        let mut done_rx = spawn_background_refresh(&node, Door::Cli, None, None, true)
-            .expect("post-merge pass past 250 ms must spawn");
-        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.wait_for(|&done| done)).await;
+        let mut done_rx = spawned(&node, true).expect("post-merge pass past 250 ms must spawn");
+        let _ = tokio::time::timeout(Duration::from_secs(60), done_rx.wait_for(|&done| done)).await;
     }
 
     #[test]

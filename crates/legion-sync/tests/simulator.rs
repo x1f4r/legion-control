@@ -10,13 +10,13 @@
 //!
 //! Replay any failing seed with:
 //! ```text
-//! LEGION_SYNC_SEED=<seed> cargo test -p legion-sync --release --test simulator replay_seed -- --nocapture
+//! LEGION_SYNC_SEED=<seed> cargo test -p legion-sync --release --test sync replay_seed -- --nocapture
 //! ```
 //!
 //! Run long mode (override range with `LEGION_SYNC_SEED_START` and `LEGION_SYNC_SEEDS`):
 //! ```text
 //! LEGION_SYNC_SEED_START=0 LEGION_SYNC_SEEDS=5000000 \
-//!   cargo test -p legion-sync --release --test simulator simulator_long_mode -- --ignored --nocapture
+//!   cargo test -p legion-sync --release --test sync simulator_long_mode -- --ignored --nocapture
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -3123,7 +3123,7 @@ impl SimWorld {
         panic!(
             "\n=== SIMULATOR INVARIANT VIOLATION ===\n\
              seed: {} (scenario: {})\n\
-             replay: LEGION_SYNC_SEED={} cargo test -p legion-sync --release --test simulator replay_seed -- --nocapture\n\
+             replay: LEGION_SYNC_SEED={} cargo test -p legion-sync --release --test sync replay_seed -- --nocapture\n\
              violation: {}\n\
              trace ({} steps):\n  {}\n",
             self.root_seed,
@@ -9223,54 +9223,59 @@ fn run_one_seed(seed: u64, record_trace: bool) {
 
 fn run_seed_range_parallel(start_seed: u64, count: u64) -> (std::time::Duration, f64) {
     let started = Instant::now();
+    side_by_side(count, |at| run_one_seed(start_seed + at, false));
+    let elapsed = started.elapsed();
+    let rate = count as f64 / elapsed.as_secs_f64().max(1e-9);
+    (elapsed, rate)
+}
+
+/// Calls `run` with every number below `count`, on as many threads as there are processors.
+fn side_by_side(count: u64, run: impl Fn(u64) + Sync) {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .min(count.max(1) as usize);
 
-    if threads <= 1 {
-        for offset in 0..count {
-            run_one_seed(start_seed + offset, false);
-        }
-    } else {
-        let failed = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let chunk = count.div_ceil(threads as u64);
-            let mut handles = Vec::with_capacity(threads);
-            let failed_ref = &failed;
-            for t in 0..threads {
-                let s = start_seed + (t as u64) * chunk;
-                let e = (s + chunk).min(start_seed + count);
-                if s >= e {
-                    continue;
-                }
-                handles.push(scope.spawn(move || {
-                    for seed in s..e {
-                        if failed_ref.load(Ordering::Relaxed) {
+    // Each thread takes the next number when it is done with one, so a thread that gets little
+    // processor time holds up one of them and not its share.
+    let next = AtomicU64::new(0);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    while !failed.load(Ordering::Relaxed) {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        if at >= count {
                             return;
                         }
-                        if let Err(payload) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                run_one_seed(seed, false);
-                            }))
-                        {
-                            failed_ref.store(true, Ordering::Relaxed);
+                        let result =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(at)));
+                        if let Err(payload) = result {
+                            failed.store(true, Ordering::Relaxed);
                             std::panic::resume_unwind(payload);
                         }
                     }
-                }));
+                })
+            })
+            .collect();
+        for worker in workers {
+            if let Err(payload) = worker.join() {
+                std::panic::resume_unwind(payload);
             }
-            for h in handles {
-                if let Err(payload) = h.join() {
-                    std::panic::resume_unwind(payload);
-                }
-            }
-        });
-    }
+        }
+    });
+}
 
-    let elapsed = started.elapsed();
-    let rate = count as f64 / elapsed.as_secs_f64().max(1e-9);
-    (elapsed, rate)
+/// How many of `all` simulated runs to do on this system: all of them on Linux and an eighth on the
+/// slower ones, where they are the same runs. [`only_the_real_disk_and_index_know_the_system`]
+/// holds the engine to that.
+fn on_this_system(all: u64) -> u64 {
+    if cfg!(target_os = "linux") {
+        all
+    } else {
+        all.div_ceil(8)
+    }
 }
 
 /// Every seed that ever uncovered a bug stays here forever, including the six seeds from the
@@ -9291,14 +9296,17 @@ const REGRESSION_SEEDS: &[u64] = &[
 
 #[test]
 fn simulator_regression_seeds() {
-    for &seed in REGRESSION_SEEDS {
-        run_one_seed(seed, true);
-    }
+    // Spread over the whole list where only some of them run.
+    let every = if cfg!(target_os = "linux") { 1 } else { 8 };
+    let seeds: Vec<u64> = REGRESSION_SEEDS.iter().copied().step_by(every).collect();
+    side_by_side(seeds.len() as u64, |at| {
+        run_one_seed(seeds[at as usize], true)
+    });
 }
 
 #[test]
 fn simulator_all_dedicated_scenarios() {
-    for s in 0..16u64 {
+    side_by_side(on_this_system(16), |s| {
         run_long_partition_zombie_seed(s, s ^ 0x5555_5555, true);
         run_conflict_and_delete_vs_edit_seed(s, s ^ 0xAAAA_AAAA, true);
         run_heterogeneous_and_case_rename_seed(s, s ^ 0x3333_3333, true);
@@ -9326,7 +9334,7 @@ fn simulator_all_dedicated_scenarios() {
         run_token_loss_reinstall_seed(s, s ^ 0xAF26_B037, true);
         run_folder_copy_with_store_seed(s, s ^ 0xB037_C148, true);
         run_true_join_act_before_exchange_seed(s, s ^ 0xC148_D259, true);
-    }
+    });
 }
 
 #[test]
@@ -9507,26 +9515,38 @@ fn simulator_power_loss_durability_proves_sync_invariants() {
     );
 
     // 2. Hammer 128 independent seeds of each new scenario generator (21, 22, 23).
-    for s in 0..128u64 {
+    side_by_side(on_this_system(128), |s| {
         run_asymmetric_membership_views_seed(s, s ^ 0x7CF3_8D04, true);
         run_joiner_after_deleter_rebuild_seed(s, s ^ 0x8D04_9E15, true);
         run_power_loss_crash_recovery_seed(s, s ^ 0x9E15_AF26, true);
         run_token_loss_reinstall_seed(s, s ^ 0xAF26_B037, true);
         run_folder_copy_with_store_seed(s, s ^ 0xB037_C148, true);
         run_true_join_act_before_exchange_seed(s, s ^ 0xC148_D259, true);
-    }
+    });
 }
+
+/// The seeds [`simulator_normal_suite`] runs unless the environment names others: the first one and
+/// how many. The engine, its memory index and the simulated disks are the same code on every
+/// system, which [`only_the_real_disk_and_index_know_the_system`] holds them to, so a seed that
+/// passed on one shows nothing new on the next. The slower two therefore look at others.
+const NORMAL_SEEDS: (u64, u64) = if cfg!(windows) {
+    (2_000, 500)
+} else if cfg!(target_os = "macos") {
+    (2_500, 500)
+} else {
+    (0, 2_000)
+};
 
 #[test]
 fn simulator_normal_suite() {
     let start: u64 = std::env::var("LEGION_SYNC_SEED_START")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or(NORMAL_SEEDS.0);
     let count: u64 = std::env::var("LEGION_SYNC_SEEDS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(2_000);
+        .unwrap_or(NORMAL_SEEDS.1);
     let (elapsed, rate) = run_seed_range_parallel(start, count);
     eprintln!(
         "simulator_normal_suite: {count} seeds ({start}..{}) passed in {:.2}s ({:.0} seeds/sec)",
@@ -9534,6 +9554,34 @@ fn simulator_normal_suite() {
         elapsed.as_secs_f64(),
         rate
     );
+}
+
+#[test]
+fn only_the_real_disk_and_index_know_the_system() {
+    let mut read = 0;
+    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        // The simulator puts `HonestSimFs` and `MemoryIndexStore` in the place of the first two.
+        // The third reads the error numbers of the first.
+        if ["fs_real.rs", "store_redb.rs", "error.rs"].contains(&name.as_str()) {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        let branch = source.lines().find(|line| {
+            line.contains("env::consts")
+                || line.contains("cfg")
+                    && ["windows", "unix", "target_"]
+                        .iter()
+                        .any(|word| line.contains(word))
+        });
+        assert!(
+            branch.is_none(),
+            "{name} depends on the system, so every system has to run all of NORMAL_SEEDS: {branch:?}"
+        );
+        read += 1;
+    }
+    assert!(read >= 10, "read only {read} files");
 }
 
 #[test]

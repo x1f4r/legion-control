@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::FleetFile;
-use crate::pool::Fleet;
+use crate::pool::{Fleet, time_to_answer};
 use crate::session::CallError;
 
 /// How long a machine gets to answer when asked whether it is awake.
@@ -36,6 +36,11 @@ const LAST_LOOK: Duration = Duration::from_secs(5);
 const LONGEST_WAKE_WAIT_S: u32 = 300;
 /// How long `power.switch` waits when not told, and the longest it will.
 const SWITCH_WAIT_S: (u32, u32) = (180, 900);
+
+/// How long one question to a machine may take, which is `limit` unless a test gives it longer.
+fn look_time(limit: Duration) -> Duration {
+    time_to_answer("LEGION_TEST_LOOK_TIMEOUT_S", limit)
+}
 
 /// What the fleet power tools hold: the fleet to reach machines through, and the actuator wake
 /// packets leave this machine through.
@@ -241,7 +246,7 @@ async fn power_wake(hands: &Hands, ctx: &Ctx, args: WakeArgs) -> Result<WakeResu
     let Some(entry) = file.machine(&machine) else {
         return Err(unknown_machine(&machine, &file, &here));
     };
-    if answers(hands, ctx, &machine, PING_TIMEOUT).await {
+    if answers(hands, ctx, &machine, look_time(PING_TIMEOUT)).await {
         return Ok(awake_already(None));
     }
 
@@ -284,7 +289,7 @@ async fn power_wake(hands: &Hands, ctx: &Ctx, args: WakeArgs) -> Result<WakeResu
                 ctx.config(),
                 &here,
                 helper,
-                PING_TIMEOUT,
+                look_time(PING_TIMEOUT),
                 ctx.cancel_token().child_token(),
             )
             .await;
@@ -335,9 +340,9 @@ async fn power_wake(hands: &Hands, ctx: &Ctx, args: WakeArgs) -> Result<WakeResu
             let left = deadline.saturating_duration_since(Instant::now());
             // However short the wait, the machine is asked once more when it is up.
             let timeout = if left.is_zero() {
-                LAST_LOOK
+                look_time(LAST_LOOK)
             } else {
-                left.min(PING_TIMEOUT)
+                left.min(look_time(PING_TIMEOUT))
             };
             awake = answers(hands, ctx, &machine, timeout).await;
             if left.is_zero() {
@@ -501,7 +506,7 @@ async fn power_switch(
     // A machine reached through a relay has no session of its own here.
     let relayed = entry.via.is_some();
 
-    let before = look(hands, ctx, &machine, relayed, LOOK_TIMEOUT)
+    let before = look(hands, ctx, &machine, relayed, look_time(LOOK_TIMEOUT))
         .await
         .map_err(|error| match error.code {
             ErrorCode::Unreachable => ErrorBody::new(
@@ -586,9 +591,9 @@ async fn power_switch(
         // However short the wait, the machine is looked at once more when it is up.
         let at_deadline = left.is_zero();
         let timeout = if at_deadline {
-            LAST_LOOK
+            look_time(LAST_LOOK)
         } else {
-            left.min(LOOK_TIMEOUT)
+            left.min(look_time(LOOK_TIMEOUT))
         };
         match look(hands, ctx, &machine, relayed, timeout).await {
             Ok(seen) if seen.boot_id.is_some() && seen.boot_id.as_deref() != Some(&boot_before) => {

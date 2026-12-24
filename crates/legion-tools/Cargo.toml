@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [features]
 # Tools that exist only so the command line and the rpc session can be tested end to end: one that
@@ -31,6 +32,7 @@ image.workspace = true
 jiff.workspace = true
 legion-core.workspace = true
 legion-os.workspace = true
+legion-pixels.workspace = true
 legion-proto.workspace = true
 legion-update.workspace = true
 legion-xfer.workspace = true
@@ -53,7 +55,17 @@ nix.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+legion-core = { workspace = true, features = ["testing"] }
+legion-testkit = { workspace = true, features = ["media"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal"] }
+
+# A test makes its FIFOs itself instead of running mkfifo.
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
+
+[[test]]
+name = "tools"
+path = "tests/main.rs"
 
 # These re-execute their own binary as the child processes they need, so they cannot use the
 # standard harness, which writes to stdout before any test code runs.
@@ -79,6 +91,11 @@ harness = false
 
 [[test]]
 name = "thumb_worker"
+harness = false
+
+# Its allocator counts what the whole process holds, so each test needs a process of its own.
+[[test]]
+name = "thumb_mem"
 harness = false
 
 # Mirrors `[workspace.lints]` except `unsafe_code = "deny"` instead of `"forbid"` solely so the

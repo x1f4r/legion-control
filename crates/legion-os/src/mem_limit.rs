@@ -248,49 +248,57 @@ mod imp {
     use std::mem::size_of;
     use std::time::Duration;
 
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows::Win32::System::JobObjects::{
         JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         QueryInformationJobObject,
     };
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    pub(super) fn process_rss_bytes(pid: u32) -> Option<u64> {
-        let mut sys = System::new().ok()?;
-        let spid = Pid::from_u32(pid);
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[spid]),
-            true,
-            ProcessRefreshKind::nothing().with_memory(),
-        );
-        sys.process(spid).map(|p| p.memory())
-    }
-
-    pub(super) fn process_cpu_time(pid: u32) -> Option<Duration> {
-        // SAFETY: opens the PID with read-only limited query access and closes the handle before returning.
+    /// Asks `ask` about the process `pid`, opened with read-only limited query access.
+    fn with_process<T>(pid: u32, ask: impl FnOnce(HANDLE) -> Option<T>) -> Option<T> {
+        // SAFETY: plain integer arguments; the handle is owned here and closed below.
         #[allow(unsafe_code)]
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-        let mut creation = FILETIME::default();
-        let mut exit = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        // SAFETY: `handle` is valid and all four `FILETIME` pointers refer to initialized locals.
-        #[allow(unsafe_code)]
-        let ok = unsafe {
-            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok()
-        };
+        let answer = ask(handle);
         // SAFETY: `handle` is owned by this function.
         #[allow(unsafe_code)]
         unsafe {
             let _ = CloseHandle(handle);
         }
-        if !ok {
-            return None;
-        }
+        answer
+    }
+
+    // This runs every few milliseconds for each child with a memory limit. `sysinfo` would take a
+    // snapshot of all processes for it, which with a few children keeps a machine busy.
+    pub(super) fn process_rss_bytes(pid: u32) -> Option<u64> {
+        let mut memory = PROCESS_MEMORY_COUNTERS::default();
+        let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(0);
+        with_process(pid, |handle| {
+            // SAFETY: `handle` is valid and `memory` is an initialized local of the size given.
+            #[allow(unsafe_code)]
+            let ok = unsafe { K32GetProcessMemoryInfo(handle, &mut memory, size) }.as_bool();
+            ok.then_some(())
+        })?;
+        // Nothing is left of a process that has ended, though its PID stays open to its parent.
+        Some(memory.WorkingSetSize as u64).filter(|&bytes| bytes > 0)
+    }
+
+    pub(super) fn process_cpu_time(pid: u32) -> Option<Duration> {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        with_process(pid, |handle| {
+            // SAFETY: `handle` is valid and all four `FILETIME` pointers refer to initialized locals.
+            #[allow(unsafe_code)]
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+                .ok()
+        })?;
         let k = (u64::from(kernel.dwHighDateTime) << 32) | u64::from(kernel.dwLowDateTime);
         let u = (u64::from(user.dwHighDateTime) << 32) | u64::from(user.dwLowDateTime);
         let ticks_100ns = k.saturating_add(u);
@@ -375,5 +383,11 @@ mod tests {
         let rss = process_rss_bytes(pid);
         assert!(rss.is_some_and(|b| b > 0), "expected positive RSS: {rss:?}");
         assert!(effective_memory_bytes() > 0);
+    }
+
+    #[test]
+    fn a_process_that_does_not_exist_has_no_memory() {
+        // Windows hands out multiples of four, and no system goes up this far.
+        assert_eq!(process_rss_bytes(u32::MAX - 2), None);
     }
 }

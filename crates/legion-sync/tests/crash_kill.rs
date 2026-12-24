@@ -3,15 +3,13 @@
 //! account for every version a person wrote.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use safety_common::*;
+use crate::safety_common::*;
 
 const MEMBERS: &[&str] = &["tower", "pi"];
 
@@ -183,7 +181,12 @@ fn kill_at_random_moments() {
         setup(tmp.path(), 1);
         let st = Instant::now();
         let out = Command::new(&exe)
-            .args(["kill_child_entry", "--ignored", "--exact", "--nocapture"])
+            .args([
+                "crash_kill::kill_child_entry",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ])
             .env("REVIEW_ROOT", tmp.path())
             .output()
             .unwrap();
@@ -206,7 +209,12 @@ fn kill_at_random_moments() {
             let delay =
                 Duration::from_micros((it * 104_729 + k * 7_727) % (est.as_micros() as u64).max(1));
             let mut child = Command::new(&exe)
-                .args(["kill_child_entry", "--ignored", "--exact", "--nocapture"])
+                .args([
+                    "crash_kill::kill_child_entry",
+                    "--ignored",
+                    "--exact",
+                    "--nocapture",
+                ])
                 .env("REVIEW_ROOT", &root)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

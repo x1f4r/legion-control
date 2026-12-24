@@ -3355,6 +3355,21 @@ pub fn verify_gate_device(
 /// Per-machine timeout when automatically pushing `devices.toml` changes to the fleet.
 pub const DEVICE_PUSH_TIMEOUT_S: f64 = 5.0;
 
+/// The per-machine timeout of an automatic push, which is `limit`.
+///
+/// Reaching a machine starts at least one process there, and a loaded test machine can need
+/// longer for that than anyone would wait for a push. So a build with the `testing` feature lets a
+/// test that checks what a push does give it more time.
+pub(crate) fn push_timeout_s(limit: f64) -> f64 {
+    #[cfg(feature = "testing")]
+    if let Ok(raw) = std::env::var("LEGION_TEST_PUSH_TIMEOUT_S")
+        && let Ok(seconds) = raw.trim().parse::<f64>()
+    {
+        return seconds;
+    }
+    limit
+}
+
 /// One change introduced by merging an incoming [`DevicesFile`] into this node's local registry,
 /// passed to the caller's authorization check before anything is written.
 #[derive(Clone, Copy, Debug)]
@@ -3911,7 +3926,7 @@ pub async fn push_devices_to_fleet(
     let args = json!({
         "direction": "push",
         "documents": [DevicesFile::FILE],
-        "timeout_s": DEVICE_PUSH_TIMEOUT_S,
+        "timeout_s": push_timeout_s(DEVICE_PUSH_TIMEOUT_S),
         "device_registry_push": trigger,
     });
     let mut call = Call::new(door, "fleet.sync", args);
@@ -5289,6 +5304,7 @@ role = \"observer\"
         );
         let captured = seen_args.lock().unwrap().clone().unwrap();
         assert_eq!(captured["device_registry_push"], json!(trigger));
+        assert_eq!(captured["timeout_s"], json!(5.0));
         assert_eq!(failed.len(), 2, "{failed:?}");
         for peer in ["pi", "nas"] {
             let entry = failed.get(peer).expect("peer must be present");

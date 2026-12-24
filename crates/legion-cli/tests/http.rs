@@ -7,9 +7,8 @@
 mod common;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc;
@@ -40,10 +39,6 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(HELPER_FLAG) {
         return helper(&args[1..]);
     }
-    let filter = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
     let tests: &[Test] = &[
         ("health_needs_no_token", health_needs_no_token),
         (
@@ -112,6 +107,10 @@ fn main() -> ExitCode {
             only_a_dropped_stream_cancels_its_call,
         ),
         (
+            "a_quiet_event_stream_says_something_every_few_seconds",
+            a_quiet_event_stream_says_something_every_few_seconds,
+        ),
+        (
             "an_mcp_session_belongs_to_its_token",
             an_mcp_session_belongs_to_its_token,
         ),
@@ -157,35 +156,7 @@ fn main() -> ExitCode {
             content_first_use_audit_survives_sigkill,
         ),
     ];
-    let mut failed = Vec::new();
-    let mut ran = 0;
-    for (name, test) in tests {
-        if filter.is_some_and(|wanted| !name.contains(wanted)) {
-            continue;
-        }
-        ran += 1;
-        let started = Instant::now();
-        let outcome = catch_unwind(AssertUnwindSafe(test));
-        let verdict = if outcome.is_ok() { "ok" } else { "FAILED" };
-        println!(
-            "test {name} ... {verdict} ({:.2}s)",
-            started.elapsed().as_secs_f64()
-        );
-        if outcome.is_err() {
-            failed.push(*name);
-        }
-    }
-    println!(
-        "\ntest result: {} passed, {} failed",
-        ran - failed.len(),
-        failed.len()
-    );
-    if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        println!("failures: {}", failed.join(", "));
-        ExitCode::FAILURE
-    }
+    legion_testkit::main(tests, |test| test())
 }
 
 /// `--http-helper rpc <legion_home> <user_home>`: `legion rpc` for another node, which the
@@ -650,42 +621,52 @@ fn every_other_path_needs_a_good_token() {
     fixture.home.write_config("tokens.toml", &tokens);
     let server = Server::start(&fixture.home);
     let wrong = format!("{}x", fixture.phone);
-    let mut messages = Vec::new();
-    for (method, path) in [
-        ("GET", "/v1/tools"),
-        ("POST", "/v1/call"),
-        ("POST", "/mcp"),
-        ("GET", "/nothing/here"),
-    ] {
-        for (token, header) in [
-            (None, None),
-            (Some(wrong.as_str()), None),
-            (Some(expired), None),
-            (None, Some(format!("Basic {}", fixture.phone))),
-            (None, Some(fixture.phone.clone())),
-        ] {
-            let mut headers = auth(token);
-            if let Some(header) = header {
-                headers.push(("Authorization", header));
-            }
-            let started = Instant::now();
-            let reply = http(server.port, method, path, &headers, b"{}");
-            assert_eq!(reply.status, 401, "{method} {path} {headers:?}");
-            assert!(started.elapsed() >= Duration::from_millis(150));
-            assert!(
-                reply
-                    .header("www-authenticate")
-                    .is_some_and(|challenge| challenge.starts_with("Bearer")),
-                "{:?}",
-                reply.headers
-            );
-            let body = reply.json();
-            assert_eq!(body["code"], json!("denied"));
-            if token.is_some() {
+    let headers = [
+        auth(None),
+        auth(Some(&wrong)),
+        auth(Some(expired)),
+        vec![("Authorization", format!("Basic {}", fixture.phone))],
+        vec![("Authorization", fixture.phone.clone())],
+    ];
+    // A refusal is held back for a while, so the five kinds of bad tokens are tried side by side.
+    let mut messages: Vec<Value> = std::thread::scope(|scope| {
+        let refused = |headers: &[(&'static str, String)]| -> Vec<Value> {
+            let mut messages = Vec::new();
+            for (method, path) in [
+                ("GET", "/v1/tools"),
+                ("POST", "/v1/call"),
+                ("POST", "/mcp"),
+                ("GET", "/nothing/here"),
+            ] {
+                let started = Instant::now();
+                let reply = http(server.port, method, path, headers, b"{}");
+                assert_eq!(reply.status, 401, "{method} {path} {headers:?}");
+                assert!(started.elapsed() >= Duration::from_millis(150));
+                assert!(
+                    reply
+                        .header("www-authenticate")
+                        .is_some_and(|challenge| challenge.starts_with("Bearer")),
+                    "{:?}",
+                    reply.headers
+                );
+                let body = reply.json();
+                assert_eq!(body["code"], json!("denied"));
                 messages.push(body["message"].clone());
             }
-        }
-    }
+            messages
+        };
+        let runs: Vec<_> = headers
+            .iter()
+            .map(|headers| scope.spawn(move || refused(headers)))
+            .collect();
+        // Only the second and the third carry a bearer token that is wrong or expired.
+        runs.into_iter()
+            .map(|run| run.join().unwrap())
+            .skip(1)
+            .take(2)
+            .flatten()
+            .collect()
+    });
     // A wrong token and an expired one are refused in the same words.
     messages.dedup();
     assert_eq!(messages, [json!("The bearer token is invalid or expired.")]);
@@ -1206,12 +1187,12 @@ fn a_slow_download_with_an_unread_body_arrives_in_full() {
     assert!(received == bytes, "the download arrived changed");
 }
 
-/// Opens a connection and sends `head` and then `body`, which the server may refuse to take.
+/// Opens a connection and sends `head` and `body`, which the server may refuse to take. They go in
+/// one write, so that the body never comes after the server has refused and closed.
 fn sent_raw(port: u16, head: &str, body: &[u8]) -> TcpStream {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
-    stream.write_all(head.as_bytes()).unwrap();
-    let _ = stream.write_all(body);
+    let _ = stream.write_all(&[head.as_bytes(), body].concat());
     stream
 }
 
@@ -2301,9 +2282,13 @@ fn only_a_dropped_stream_cancels_its_call() {
     drop(reader);
     let line = audited(&fixture.home, |line| line["tool"] == json!("test.sleep"));
     assert_eq!(line["outcome"], json!("cancelled"));
+}
 
-    // The JSON API's stream says something every few seconds while its call is quiet, so a
-    // client that vanished is noticed.
+/// The JSON API's stream says something every few seconds while its call is quiet, so a client that
+/// vanished is noticed.
+fn a_quiet_event_stream_says_something_every_few_seconds() {
+    let fixture = Fixture::new();
+    let server = Server::start(&fixture.home);
     let marker = fixture.home.home().join("quiet-started");
     let argv = [
         std::env::current_exe()
@@ -3952,9 +3937,7 @@ paths = [\"~/projects/**\"]
     let slow_url = mint_slow.json()["url"].as_str().unwrap().to_owned();
 
     let mut slow_conn = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    slow_conn
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    slow_conn.set_read_timeout(Some(PATIENCE)).unwrap();
     write!(
         slow_conn,
         "GET {slow_url} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
@@ -3978,49 +3961,47 @@ paths = [\"~/projects/**\"]
     assert_eq!(rm_slow.status, 200, "{}", rm_slow.text());
     let revoked_at = Instant::now();
 
-    // Keep pacing at 20 KB/s until the server's independent liveness watcher flushes the revoked
-    // ticket's `content.read` audit record and resets the TCP connection (must happen within ~2s).
+    // Keep pacing at 20 KB/s until the server's independent liveness watcher resets the TCP
+    // connection and then flushes the revoked ticket's `content.read` audit record (~2s).
+    // It may take 30 rounds, about 6 s, counted because a busy machine delays the watcher and a
+    // round alike. After 10 s the server's sweep would write the record without a watcher.
     let mut server_cut_at: Option<Duration> = None;
     let mut bytes_after_revoke = 0usize;
     let mut eof_or_reset = false;
-    while revoked_at.elapsed() < Duration::from_secs(8) {
-        if server_cut_at.is_none()
-            && home.audit().iter().any(|e| {
-                e["tool"] == "content.read"
-                    && e["principal"] == "slow"
-                    && e["args"]["path"] == "~/projects/movie.bin"
-            })
-        {
+    for _ in 0..30 {
+        if home.audit().iter().any(|e| {
+            e["tool"] == "content.read"
+                && e["principal"] == "slow"
+                && e["args"]["path"] == "~/projects/movie.bin"
+        }) {
             server_cut_at = Some(revoked_at.elapsed());
+            break;
         }
-        match slow_reader.read(&mut chunk) {
-            Ok(0) | Err(_) => {
-                eof_or_reset = true;
-                break;
-            }
-            Ok(n) => {
-                bytes_after_revoke += n;
-                if server_cut_at.is_some() {
-                    // Server has already reset the socket; drain any bytes that had already
-                    // landed in the client's own receive buffer before the RST arrived.
-                    break;
+        if !eof_or_reset {
+            match slow_reader.read(&mut chunk) {
+                Ok(0) => eof_or_reset = true,
+                Ok(n) => bytes_after_revoke += n,
+                Err(error) => {
+                    assert!(
+                        !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+                        "the stream to the slow reader neither went on nor ended: {error}"
+                    );
+                    eof_or_reset = true;
                 }
-                std::thread::sleep(Duration::from_millis(200));
             }
         }
+        std::thread::sleep(Duration::from_millis(200));
     }
+    let server_cut_elapsed = server_cut_at.expect(
+        "expected server liveness watcher to revoke, flush audit, and reset 20 KB/s reader promptly after revocation",
+    );
     if !eof_or_reset {
+        // Server has already reset the socket; drain any bytes that had already landed in the
+        // client's own receive buffer before the RST arrived.
         let mut tail = Vec::new();
         let _ = slow_reader.read_to_end(&mut tail);
         bytes_after_revoke += tail.len();
     }
-    let server_cut_elapsed = server_cut_at.expect(
-        "expected server liveness watcher to revoke, flush audit, and reset 20 KB/s reader within 8s",
-    );
-    assert!(
-        server_cut_elapsed <= Duration::from_secs(6),
-        "expected server to abort 20 KB/s reader promptly after revocation, took {server_cut_elapsed:?}"
-    );
     let slow_served = home
         .audit()
         .into_iter()
@@ -4061,9 +4042,7 @@ paths = [\"~/projects/**\"]
     let stalled_url = mint_stalled.json()["url"].as_str().unwrap().to_owned();
 
     let mut stalled_conn = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    stalled_conn
-        .set_read_timeout(Some(Duration::from_secs(4)))
-        .unwrap();
+    stalled_conn.set_read_timeout(Some(PATIENCE)).unwrap();
     write!(
         stalled_conn,
         "GET {stalled_url} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
@@ -4086,24 +4065,23 @@ paths = [\"~/projects/**\"]
     let stalled_revoked_at = Instant::now();
 
     // Wait for the server's independent liveness watcher to revoke and reset the stalled socket
-    // while the client never reads a single byte.
-    let mut stalled_cut_at: Option<Duration> = None;
-    while stalled_revoked_at.elapsed() < Duration::from_secs(8) {
-        if home.audit().iter().any(|e| {
+    // while the client never reads a single byte. 120 waits are about 6 s, as above.
+    let mut stalled_cut = false;
+    for _ in 0..120 {
+        stalled_cut = home.audit().iter().any(|e| {
             e["tool"] == "content.read"
                 && e["principal"] == "stalled"
                 && e["args"]["path"] == "~/projects/movie.bin"
-        }) {
-            stalled_cut_at = Some(stalled_revoked_at.elapsed());
+        });
+        if stalled_cut {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let stalled_cut_elapsed =
-        stalled_cut_at.expect("expected server liveness watcher to abort stalled reader within 8s");
     assert!(
-        stalled_cut_elapsed <= Duration::from_secs(6),
-        "stalled reader was not aborted promptly after revocation: {stalled_cut_elapsed:?}"
+        stalled_cut,
+        "stalled reader was not aborted promptly after revocation: {:?}",
+        stalled_revoked_at.elapsed()
     );
 
     let stalled_served = home

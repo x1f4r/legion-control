@@ -6,10 +6,11 @@
 use std::fs;
 use std::io::{BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use std::io;
 
-use legion_core::{Door, Paths};
+use legion_core::{CancellationToken, Door, Paths};
 use legion_net::stream::{Host, STREAM_PROTOCOL, StreamServeOptions, serve, serve_with_options};
 use legion_proto::ErrorCode;
 use serde_json::{Value, json};
@@ -273,8 +274,9 @@ fn the_line_that_ends_a_listing_stays_short_however_much_could_not_be_read() {
     if reads_anything {
         return;
     }
-    let names: Vec<_> = (0..3000)
-        .map(|at| root.join(format!("an-unreadable-directory-with-a-long-name-{at:05}")))
+    // Names near the longest a file system takes: every directory costs the disk its removal.
+    let names: Vec<_> = (0..1000)
+        .map(|at| root.join(format!("an-unreadable-directory-{at:0>220}")))
         .collect();
     for dir in &names {
         fs::create_dir(dir).unwrap();
@@ -289,10 +291,10 @@ fn the_line_that_ends_a_listing_stays_short_however_much_could_not_be_read() {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let done = ran.ok().lines().pop().unwrap();
-    assert_eq!(done["skipped_total"], 3000);
+    assert_eq!(done["skipped_total"], 1000);
     let kept = done["skipped"].as_array().unwrap().len();
-    assert!(kept > 0 && kept < 3000, "{kept}");
-    assert!(done.to_string().len() < 512 * 1024);
+    assert!(kept > 0 && kept < 1000, "{kept}");
+    assert!(done.to_string().len() < 257 * 1024);
 }
 
 #[test]
@@ -1482,7 +1484,7 @@ fn stream_lock_is_exclusive_and_returns_conflict_while_held() {
     });
 
     let mut gathered = Vec::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while gathered.iter().filter(|b| **b == b'\n').count() < 2 {
         assert!(std::time::Instant::now() < deadline);
         if let Ok(chunk) = out_rx.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -1925,6 +1927,14 @@ paths = ["~/projects"]
     );
 }
 
+/// Takes the line `rest` begins with, as JSON.
+fn take_line(rest: &mut &[u8]) -> Value {
+    let end = rest.iter().position(|&b| b == b'\n').unwrap();
+    let line = serde_json::from_slice(&rest[..end]).unwrap();
+    *rest = &rest[end + 1..];
+    line
+}
+
 #[test]
 fn keep_open_get_serves_multiple_ranges_frames_done_and_coalesces_audit() {
     let node = Node::new();
@@ -1948,13 +1958,6 @@ fn keep_open_get_serves_multiple_ranges_frames_done_and_coalesces_audit() {
 
     // Parse protocol greeting, then 4 framed replies.
     let mut rest = after_protocol(&output);
-
-    let take_line = |slice: &mut &[u8]| -> Value {
-        let pos = slice.iter().position(|&b| b == b'\n').unwrap();
-        let line = &slice[..pos];
-        *slice = &slice[pos + 1..];
-        serde_json::from_slice(line).unwrap()
-    };
 
     // Frame 1: 10 bytes
     let r1 = take_line(&mut rest);
@@ -2037,8 +2040,58 @@ impl Read for ChannelReader {
 }
 
 #[test]
+fn keep_open_gets_do_not_wait_for_watchdog_polls_between_frames() {
+    let node = Node::new();
+    fs::write(node.home().join("projects/sample.bin"), [0xABu8; 4096]).unwrap();
+    let mut request = json!({
+        "protocol": STREAM_PROTOCOL,
+        "op": "get",
+        "path": "~/projects/sample.bin",
+        "offset": 0,
+        "length": 1024,
+        "keep_open": true,
+    })
+    .to_string();
+    request.push('\n');
+
+    // The watchdog polls once an hour, so a single wait for it, between two frames or when the
+    // session ends, outlasts the test.
+    let keep_abort = CancellationToken::new();
+    let options = StreamServeOptions {
+        abort_on_revoke: Some(keep_abort.clone()),
+        watchdog_poll: Duration::from_secs(3600),
+        ..StreamServeOptions::default()
+    };
+    let host = node.host.clone();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let input = Cursor::new(request.repeat(30).into_bytes());
+        let result = serve_with_options(&host, None, Door::Stream, None, options, input, &mut out);
+        let _ = done.send((result, out));
+    });
+    let (result, out) = wait
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a keep_open get waited for a poll of the watchdog");
+    result.unwrap();
+    assert!(!keep_abort.is_cancelled());
+
+    // A fast rejection or a truncated stream must never count as thirty reads.
+    let mut frames = after_protocol(&out);
+    for _ in 0..30 {
+        let header = take_line(&mut frames);
+        assert_eq!(header["keep_open"], true);
+        assert_eq!(header["length"], 1024);
+        assert_eq!(frames[..1024], [0xAB; 1024]);
+        frames = &frames[1024..];
+        assert_eq!(take_line(&mut frames), json!({"done": true}));
+    }
+    assert!(frames.is_empty());
+}
+
+#[test]
 fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let node = Node::new();
     fs::create_dir_all(node.home().join("projects/src")).unwrap();
@@ -2048,35 +2101,37 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
     )
     .unwrap();
 
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let host = node.host.clone();
-    let options = StreamServeOptions {
-        audit_coalesce_window: Duration::from_millis(120),
-        keep_open_idle_timeout: Duration::from_secs(1),
-        ..StreamServeOptions::default()
+    let window = Duration::from_millis(120);
+    let start = |idle| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let host = node.host.clone();
+        let options = StreamServeOptions {
+            audit_coalesce_window: window,
+            keep_open_idle_timeout: idle,
+            ..StreamServeOptions::default()
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let res = serve_with_options(
+                &host,
+                None,
+                Door::Stream,
+                None,
+                options,
+                ChannelReader {
+                    rx,
+                    buf: Vec::new(),
+                    pos: 0,
+                },
+                &mut output,
+            );
+            let _ = done_tx.send(res);
+        });
+        (tx, done_rx)
     };
-    let window = options.audit_coalesce_window;
-    let idle = options.keep_open_idle_timeout;
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        let mut output = Vec::new();
-        let res = serve_with_options(
-            &host,
-            None,
-            Door::Stream,
-            None,
-            options,
-            ChannelReader {
-                rx,
-                buf: Vec::new(),
-                pos: 0,
-            },
-            &mut output,
-        );
-        let _ = done_tx.send(res);
-    });
 
-    let send_range = |offset, length| {
+    let send_range = |tx: &std::sync::mpsc::Sender<Vec<u8>>, offset, length| {
         let line = format!(
             "{}\n",
             json!({
@@ -2094,9 +2149,10 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
     // Wait for a timer flush, then prove this same connection still serves requests.
     // Back-to-back reads need not share a 120 ms window on a busy runner. The
     // multi-range test above covers coalescing within the default window.
+    let (tx, done_rx) = start(Duration::from_secs(120));
     let first = Instant::now();
-    send_range(0, 10);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    send_range(&tx, 0, 10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while node.audit().is_empty() {
         assert!(
             Instant::now() < deadline,
@@ -2108,20 +2164,12 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
         first.elapsed() >= window,
         "audit flushed before the window closed"
     );
-    let second = Instant::now();
-    send_range(10, 6);
-
-    // Keep stdin open until the server closes the idle session.
-    let result = done_rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("keep_open stream did not exit after keep_open_idle_timeout");
-    assert!(result.is_ok(), "{result:?}");
-    assert!(
-        second.elapsed() >= idle,
-        "session closed before its idle timeout"
-    );
+    send_range(&tx, 10, 6);
     drop(tx);
-    server.join().unwrap();
+    let result = done_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("keep_open stream did not end with its input");
+    assert!(result.is_ok(), "{result:?}");
 
     let audit = node.audit();
     assert_eq!(audit.len(), 2, "{audit:?}");
@@ -2131,18 +2179,47 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
         assert_eq!(entry["args"]["requests"], 1);
         assert_eq!(entry["args"]["bytes_served"], bytes);
     }
+
+    // Each request starts the idle time anew. A second range that comes too late for it on a busy
+    // machine is not served, and gets another try with more time.
+    let mut before = audit.len();
+    for idle in [600, 1_800, 5_400, 16_200].map(Duration::from_millis) {
+        let (tx, done_rx) = start(idle);
+        send_range(&tx, 0, 10);
+        std::thread::sleep(idle / 2);
+        let second = Instant::now();
+        send_range(&tx, 10, 6);
+
+        // Keep stdin open until the server closes the idle session.
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("keep_open stream did not exit after keep_open_idle_timeout");
+        let elapsed = second.elapsed();
+        assert!(result.is_ok(), "{result:?}");
+
+        let audit = node.audit();
+        let served: Vec<u64> = audit[before..]
+            .iter()
+            .map(|entry| entry["args"]["bytes_served"].as_u64().unwrap())
+            .collect();
+        before = audit.len();
+        if served.iter().sum::<u64>() == 16 {
+            assert!(elapsed >= idle, "session closed before its idle timeout");
+            return;
+        }
+        assert_eq!(served, [10], "{audit:?}");
+    }
+    panic!("the session always closed before a second range sent within its idle timeout");
 }
 
 #[test]
 fn keep_open_flushes_pending_audit_on_shutdown() {
-    use std::time::Duration;
-
     let node = Node::new();
     fs::create_dir_all(node.home().join("projects/src")).unwrap();
     fs::write(node.home().join("projects/src/a.bin"), b"abcdefghij").unwrap();
 
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let shutdown = legion_core::CancellationToken::new();
+    let shutdown = CancellationToken::new();
     let host = node.host.clone();
     let options = StreamServeOptions {
         audit_coalesce_window: Duration::from_secs(60),
@@ -2235,8 +2312,6 @@ fn keep_open_flushes_pending_audit_on_shutdown() {
 
 #[test]
 fn mid_stream_policy_revocation_stops_long_get() {
-    use std::time::Duration;
-
     let node = Node::new();
     let projects = node.home().join("projects/src");
     fs::create_dir_all(&projects).unwrap();

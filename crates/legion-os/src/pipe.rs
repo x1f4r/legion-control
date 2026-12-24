@@ -181,14 +181,14 @@ mod tests {
         (fds[0], fds[1])
     }
 
-    /// Waits briefly for `fd_peer_closed` to turn `true`.
+    /// Waits for `fd_peer_closed` to turn `true`.
     ///
     /// Even with `O_CLOEXEC` / `SOCK_CLOEXEC`, a sibling test thread inside `cargo test` that
     /// calls `fork()` (e.g. `Command::pre_exec`) temporarily holds an inherited copy of the closed
     /// peer descriptor until its child completes `execve()`, delaying final kernel release by a
     /// millisecond or two under parallel load.
     fn wait_for_peer_closed(fd: libc::c_int) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !fd_peer_closed(fd) {
             if Instant::now() >= deadline {
                 return false;

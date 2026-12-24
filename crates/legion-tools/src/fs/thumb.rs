@@ -86,10 +86,11 @@
 //!     `ffmpeg` call reserves its tier from the shared in-flight byte pool, and big (>1080p) clips
 //!     run strictly one at a time.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
-use std::io::{Cursor, Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -97,16 +98,13 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
-use image::imageops;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat};
 use legion_core::media::{Category, classify_path};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_core::{
-    Access, BoxFuture, CancellationToken, Ctx, Grant, Registry, Tool, ToolError, input_schema,
-    parse_args,
+    Access, BoxFuture, CancellationToken, Ctx, Grant, LazySpec, Registry, Tool, ToolError,
+    input_schema, parse_args,
 };
 use legion_os::OsError;
 use legion_os::file_id::{self, FileId};
@@ -139,9 +137,9 @@ use super::thumb_probe::{
 use super::thumb_worker::{
     AudioCoverWorkerOutcome, PictureWorkerOutcome, WorkerOutcome, compute_worker_limits,
     decode_timeout_error, dev_unsandboxed_reply_details, effective_decode_timeout,
-    heap_cap_from_estimate, is_sandbox_unavailable_error, minimal_system_env,
-    run_audio_cover_worker, run_picture_worker, run_thumb_worker, worker_baseline_rss_bytes,
-    worker_enabled,
+    effective_wait_timeout, heap_cap_from_estimate, is_sandbox_unavailable_error,
+    minimal_system_env, run_audio_cover_worker, run_picture_worker, run_thumb_worker,
+    worker_baseline_rss_bytes, worker_enabled,
 };
 use super::{
     cancelled_error, check_fs_path, check_regular_file, map_io_error, open_regular_file, platform,
@@ -169,7 +167,6 @@ const MAX_IN_FLIGHT_VIDEOS: usize = 2;
 pub(super) const IMAGE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const IMAGE_DECODE_TIMEOUT: Duration = Duration::from_secs(10);
 const VIDEO_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
-const JPEG_QUALITY: u8 = 82;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);
 const FFMPEG_KILL_GRACE: Duration = Duration::from_secs(1);
 #[cfg_attr(windows, allow(dead_code))]
@@ -357,17 +354,25 @@ fn video_pool() -> Arc<FairPool> {
 /// without building an intermediate Rust struct and cloning every base64 thumbnail into a second
 /// [`serde_json::Value`] tree.
 struct ThumbTool {
-    spec: ToolSpec,
+    spec: LazySpec,
 }
 
 impl Tool for ThumbTool {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        self.spec.get()
+    }
+
+    fn name(&self) -> &str {
+        self.spec.name()
+    }
+
+    fn effect(&self) -> Effect {
+        self.spec.effect()
     }
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
-            let parsed = parse_args::<ThumbArgs>(&self.spec.name, args)?;
+            let parsed = parse_args::<ThumbArgs>(self.spec.name(), args)?;
             thumb(ctx, parsed).await
         })
     }
@@ -375,12 +380,12 @@ impl Tool for ThumbTool {
 
 pub(super) fn register(registry: &mut Registry) {
     registry.add(ThumbTool {
-        spec: ToolSpec {
-            name: "fs.thumb".to_owned(),
-            description: "Generate thumbnails for 1 to 32 image, audio or video paths on this node (size 96 to 1024; JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files through their embedded JPEG preview; 64 MiB source cap for pictures read whole, 1 GiB for camera raw, 256 MiB estimated decode memory per image with EXIF/MPF preview fallback for larger JPEGs, audio embedded cover or folder cover fallback with 16 MiB tag cap, out-of-process OS-sandboxed memory-bounded workers, in-flight budget capped at min(512 MiB, effective RAM/8)), returning per-path base64 JPEG (or PNG when transparent) thumbnails or per-path errors in input order, cached in a 256 MiB LRU store in the state directory. Total base64 content in one reply is capped at 12 MiB; once adding the next path would exceed that budget, that path and every later path return retryable busy (details.reason = \"reply_budget\") so the caller can ask for them again.".to_owned(),
-            effect: Effect::Read,
-            input_schema: input_schema::<ThumbArgs>(),
-        },
+        spec: LazySpec::new(
+            "fs.thumb",
+            Effect::Read,
+            "Generate thumbnails for 1 to 32 image, audio or video paths on this node (size 96 to 1024; JPEG, PNG, GIF, WebP, BMP, TIFF and HEIC/HEIF pictures, and camera raw files through their embedded JPEG preview; 64 MiB source cap for pictures read whole, 1 GiB for camera raw, 256 MiB estimated decode memory per image with EXIF/MPF preview fallback for larger JPEGs, audio embedded cover or folder cover fallback with 16 MiB tag cap, out-of-process OS-sandboxed memory-bounded workers, in-flight budget capped at min(512 MiB, effective RAM/8)), returning per-path base64 JPEG (or PNG when transparent) thumbnails or per-path errors in input order, cached in a 256 MiB LRU store in the state directory. Total base64 content in one reply is capped at 12 MiB; once adding the next path would exceed that budget, that path and every later path return retryable busy (details.reason = \"reply_budget\") so the caller can ask for them again.",
+            input_schema::<ThumbArgs>,
+        ),
     });
 }
 
@@ -393,6 +398,15 @@ pub(crate) enum ThumbFit {
     Contain,
     /// Scale and center-crop so the thumbnail fills `size x size`.
     Cover,
+}
+
+impl From<ThumbFit> for legion_pixels::Fit {
+    fn from(fit: ThumbFit) -> Self {
+        match fit {
+            ThumbFit::Contain => Self::Contain,
+            ThumbFit::Cover => Self::Cover,
+        }
+    }
 }
 
 /// Arguments of `fs.thumb`.
@@ -1058,7 +1072,12 @@ async fn thumb_audio(
                 compute_worker_limits(requested_heap_cap, budget, baseline);
 
             let permit = match image_pool()
-                .acquire(principal, rss_limit_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+                .acquire(
+                    principal,
+                    rss_limit_bytes,
+                    effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+                    &cancel,
+                )
                 .await
             {
                 Ok(permit) => permit,
@@ -1251,7 +1270,12 @@ async fn thumb_audio(
     let (_, reserve_bytes, _) =
         compute_worker_limits(AUDIO_COVER_INITIAL_HEAP_CAP_BYTES, budget, baseline);
     let permit = match image_pool()
-        .acquire(principal, reserve_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+        .acquire(
+            principal,
+            reserve_bytes,
+            effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+            &cancel,
+        )
         .await
     {
         Ok(permit) => permit,
@@ -1538,7 +1562,12 @@ async fn thumb_image(
     // Reserve the worker's exact resident budget from the fair image pool BEFORE reading the full
     // file or launching a decode worker so the sum of live workers' limits never exceeds budget.
     let permit = match image_pool()
-        .acquire(principal, reserve_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+        .acquire(
+            principal,
+            reserve_bytes,
+            effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+            &cancel,
+        )
         .await
     {
         Ok(permit) => permit,
@@ -1850,7 +1879,12 @@ async fn thumb_container_picture(
                 worker_baseline_rss_bytes(),
             );
             let permit = match image_pool()
-                .acquire(principal, rss_limit_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+                .acquire(
+                    principal,
+                    rss_limit_bytes,
+                    effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+                    &cancel,
+                )
                 .await
             {
                 Ok(permit) => permit,
@@ -1939,7 +1973,12 @@ async fn thumb_container_picture(
         worker_baseline_rss_bytes(),
     );
     let permit = match image_pool()
-        .acquire(principal, reserve_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+        .acquire(
+            principal,
+            reserve_bytes,
+            effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+            &cancel,
+        )
         .await
     {
         Ok(permit) => permit,
@@ -2134,7 +2173,12 @@ async fn thumb_video(
     let outcome = loop {
         let (rss_limit, budget_reserve, video_slots) = video_tier_limits(tier);
         let video_permit = match video_pool()
-            .acquire(principal, video_slots, VIDEO_WAIT_TIMEOUT, &cancel)
+            .acquire(
+                principal,
+                video_slots,
+                effective_wait_timeout(VIDEO_WAIT_TIMEOUT),
+                &cancel,
+            )
             .await
         {
             Ok(permit) => permit,
@@ -2155,7 +2199,12 @@ async fn thumb_video(
             }
         };
         let mem_permit = match image_pool()
-            .acquire(principal, budget_reserve, VIDEO_WAIT_TIMEOUT, &cancel)
+            .acquire(
+                principal,
+                budget_reserve,
+                effective_wait_timeout(VIDEO_WAIT_TIMEOUT),
+                &cancel,
+            )
             .await
         {
             Ok(permit) => permit,
@@ -2505,16 +2554,14 @@ pub(crate) fn decode_and_render_image_checked(
         return Err(too_large_error(path, &profile));
     }
 
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), profile.format);
-    reader.limits(image_limits());
-
-    let decoder = reader.into_decoder().map_err(|err| {
-        ErrorBody::new(
-            ErrorCode::Failed,
-            format!("Cannot decode {}: {err}.", path.display()),
-        )
-        .with_hint("The image may be corrupted or exceed the thumbnail size and memory limits.")
-    })?;
+    let decoder =
+        legion_pixels::open(Cow::Owned(bytes), profile.format, image_limits()).map_err(|err| {
+            ErrorBody::new(
+                ErrorCode::Failed,
+                format!("Cannot decode {}: {err}.", path.display()),
+            )
+            .with_hint("The image may be corrupted or exceed the thumbnail size and memory limits.")
+        })?;
 
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || w > profile.width || h > profile.height {
@@ -2536,7 +2583,7 @@ pub(crate) fn decode_and_render_image_checked(
 /// checked the decoder's dimensions against the size it admitted.
 pub(crate) fn render_from_decoder(
     path: &Path,
-    mut decoder: impl ImageDecoder,
+    mut decoder: Box<dyn ImageDecoder + '_>,
     override_orientation: Option<Orientation>,
     target_size: u32,
     fit: ThumbFit,
@@ -2544,7 +2591,7 @@ pub(crate) fn render_from_decoder(
 ) -> Result<CachedThumb, ErrorBody> {
     let orientation = override_orientation
         .unwrap_or_else(|| decoder.orientation().unwrap_or(Orientation::NoTransforms));
-    let img = DynamicImage::from_decoder(decoder).map_err(|err| {
+    let img = legion_pixels::decode(decoder).map_err(|err| {
         ErrorBody::new(
             ErrorCode::Failed,
             format!("Cannot decode {}: {err}.", path.display()),
@@ -2576,7 +2623,7 @@ pub(crate) fn render_decoded_image(
     // `Contain` and `Cover` are symmetric under 90°/180°/270° rotations and flips, and rotating
     // the tiny <=512px thumbnail avoids allocating a second full-resolution frame (e.g. +143 MiB
     // on a 50 MP portrait photo).
-    let mut resized = resize_for_thumb(&img, target_size, fit);
+    let mut resized = legion_pixels::resize(&img, target_size, fit.into());
     drop(img);
     resized.apply_orientation(orientation);
 
@@ -2587,552 +2634,13 @@ pub(crate) fn render_decoded_image(
         ));
     }
 
-    encode_thumbnail(&resized)
-}
-
-/// Resizes `img` for a square `target_size x target_size` thumbnail using strictly bounded integer
-/// paths whose scratch memory depends ONLY on `target_size` (never `source_width * target_size`).
-///
-/// - For `Cover`, ALWAYS center-crops to a square view `(crop_x, crop_y, side, side)` first with
-///   zero copy so wide/tall strips (such as `20000x200` or `1x20000`) never allocate buffers
-///   proportional to the long axis.
-/// - For `>= 2x` downscales, uses the cache-friendly row-major integer box downscaler (8-bit) or
-///   `imageops::thumbnail` on the crop view (16-bit / `LumaA8`).
-/// - For `< 2x` downscales or upscales, uses a bounded integer bilinear resampler directly from
-///   the source/crop slice into the `dst_w x dst_h` output buffer (`<= 2 MiB`).
-fn resize_for_thumb(img: &DynamicImage, target_size: u32, fit: ThumbFit) -> DynamicImage {
-    let (w, h) = (img.width(), img.height());
-    match fit {
-        ThumbFit::Contain => {
-            if w <= target_size && h <= target_size {
-                return img.clone();
-            }
-            let (dw, dh) = contain_dimensions(w, h, target_size, target_size);
-            if w >= dw.saturating_mul(2) || h >= dh.saturating_mul(2) {
-                fast_box_thumbnail(img, 0, 0, w, h, dw, dh)
-                    .unwrap_or_else(|| thumbnail_crop_rect(img, 0, 0, w, h, dw, dh))
-            } else {
-                bilinear_resize_rect(img, 0, 0, w, h, dw, dh)
-            }
-        }
-        ThumbFit::Cover => {
-            let side = w.min(h);
-            let x = (w - side) / 2;
-            let y = (h - side) / 2;
-            if side == target_size {
-                crop_copy_rect(img, x, y, side, side)
-            } else if side >= target_size.saturating_mul(2) {
-                fast_box_thumbnail(img, x, y, side, side, target_size, target_size).unwrap_or_else(
-                    || thumbnail_crop_rect(img, x, y, side, side, target_size, target_size),
-                )
-            } else {
-                bilinear_resize_rect(img, x, y, side, side, target_size, target_size)
-            }
-        }
-    }
-}
-
-fn contain_dimensions(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    let wratio = f64::from(max_w) / f64::from(width);
-    let hratio = f64::from(max_h) / f64::from(height);
-    let ratio = f64::min(wratio, hratio);
-    let nw = ((f64::from(width) * ratio).round() as u32).max(1);
-    let nh = ((f64::from(height) * ratio).round() as u32).max(1);
-    (nw, nh)
-}
-
-fn fast_box_thumbnail(
-    img: &DynamicImage,
-    crop_x: u32,
-    crop_y: u32,
-    crop_w: u32,
-    crop_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Option<DynamicImage> {
-    match img {
-        DynamicImage::ImageRgb8(buf) => {
-            let raw = box_downscale_8bit::<3>(
-                buf.as_raw(),
-                buf.width() as usize,
-                crop_x as usize,
-                crop_y as usize,
-                crop_w as usize,
-                crop_h as usize,
-                dst_w as usize,
-                dst_h as usize,
-            );
-            image::RgbImage::from_raw(dst_w, dst_h, raw).map(DynamicImage::ImageRgb8)
-        }
-        DynamicImage::ImageRgba8(buf) => {
-            let raw = box_downscale_8bit::<4>(
-                buf.as_raw(),
-                buf.width() as usize,
-                crop_x as usize,
-                crop_y as usize,
-                crop_w as usize,
-                crop_h as usize,
-                dst_w as usize,
-                dst_h as usize,
-            );
-            image::RgbaImage::from_raw(dst_w, dst_h, raw).map(DynamicImage::ImageRgba8)
-        }
-        DynamicImage::ImageLuma8(buf) => {
-            let raw = box_downscale_8bit::<1>(
-                buf.as_raw(),
-                buf.width() as usize,
-                crop_x as usize,
-                crop_y as usize,
-                crop_w as usize,
-                crop_h as usize,
-                dst_w as usize,
-                dst_h as usize,
-            );
-            image::GrayImage::from_raw(dst_w, dst_h, raw).map(DynamicImage::ImageLuma8)
-        }
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn box_downscale_8bit<const C: usize>(
-    src: &[u8],
-    src_w: usize,
-    crop_x: usize,
-    crop_y: usize,
-    crop_w: usize,
-    crop_h: usize,
-    dst_w: usize,
-    dst_h: usize,
-) -> Vec<u8> {
-    let row_stride = src_w * C;
-    let mut out = vec![0u8; dst_w * dst_h * C];
-
-    let mut x_bounds = Vec::with_capacity(dst_w);
-    let mut max_x_span = 1usize;
-    for ox in 0..dst_w {
-        let x0 = crop_x + ox * crop_w / dst_w;
-        let x1 = (crop_x + (ox + 1) * crop_w / dst_w)
-            .max(x0 + 1)
-            .min(crop_x + crop_w);
-        let span = x1 - x0;
-        max_x_span = max_x_span.max(span);
-        x_bounds.push((x0 * C, x1 * C, span));
-    }
-
-    let max_y_span = crop_h.div_ceil(dst_h).max(1);
-    let use_u32 = max_x_span
-        .checked_mul(max_y_span)
-        .is_some_and(|px| px <= 16_000_000);
-
-    if use_u32 {
-        let mut col_sums = vec![[0u32; C]; dst_w];
-        for oy in 0..dst_h {
-            let y0 = crop_y + oy * crop_h / dst_h;
-            let y1 = (crop_y + (oy + 1) * crop_h / dst_h)
-                .max(y0 + 1)
-                .min(crop_y + crop_h);
-            let y_count = (y1 - y0) as u32;
-            col_sums.fill([0u32; C]);
-
-            for y in y0..y1 {
-                let row = &src[y * row_stride..(y + 1) * row_stride];
-                for (acc, &(bx0, bx1, _)) in col_sums.iter_mut().zip(x_bounds.iter()) {
-                    let mut local = [0u32; C];
-                    for px in row[bx0..bx1].as_chunks::<C>().0 {
-                        for ch in 0..C {
-                            local[ch] += u32::from(px[ch]);
-                        }
-                    }
-                    for ch in 0..C {
-                        acc[ch] += local[ch];
-                    }
-                }
-            }
-
-            let out_row = &mut out[oy * dst_w * C..(oy + 1) * dst_w * C];
-            for (dst_px, (acc, &(_, _, x_span))) in out_row
-                .as_chunks_mut::<C>()
-                .0
-                .iter_mut()
-                .zip(col_sums.iter().zip(x_bounds.iter()))
-            {
-                let count = (x_span as u32) * y_count;
-                let half = count / 2;
-                for ch in 0..C {
-                    dst_px[ch] = ((acc[ch] + half) / count) as u8;
-                }
-            }
-        }
-    } else {
-        let mut col_sums = vec![[0u64; C]; dst_w];
-        for oy in 0..dst_h {
-            let y0 = crop_y + oy * crop_h / dst_h;
-            let y1 = (crop_y + (oy + 1) * crop_h / dst_h)
-                .max(y0 + 1)
-                .min(crop_y + crop_h);
-            let y_count = (y1 - y0) as u64;
-            col_sums.fill([0u64; C]);
-
-            for y in y0..y1 {
-                let row = &src[y * row_stride..(y + 1) * row_stride];
-                for (acc, &(bx0, bx1, _)) in col_sums.iter_mut().zip(x_bounds.iter()) {
-                    let mut local = [0u64; C];
-                    for px in row[bx0..bx1].as_chunks::<C>().0 {
-                        for ch in 0..C {
-                            local[ch] += u64::from(px[ch]);
-                        }
-                    }
-                    for ch in 0..C {
-                        acc[ch] += local[ch];
-                    }
-                }
-            }
-
-            let out_row = &mut out[oy * dst_w * C..(oy + 1) * dst_w * C];
-            for (dst_px, (acc, &(_, _, x_span))) in out_row
-                .as_chunks_mut::<C>()
-                .0
-                .iter_mut()
-                .zip(col_sums.iter().zip(x_bounds.iter()))
-            {
-                let count = (x_span as u64) * y_count;
-                let half = count / 2;
-                for ch in 0..C {
-                    dst_px[ch] = ((acc[ch] + half) / count) as u8;
-                }
-            }
-        }
-    }
-
-    out
-}
-
-fn thumbnail_crop_rect(
-    img: &DynamicImage,
-    x: u32,
-    y: u32,
-    crop_w: u32,
-    crop_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> DynamicImage {
-    match img {
-        DynamicImage::ImageLuma8(buf) => {
-            let view = imageops::crop_imm(buf, x, y, crop_w, crop_h);
-            DynamicImage::ImageLuma8(imageops::thumbnail(&*view, dst_w, dst_h))
-        }
-        DynamicImage::ImageLumaA8(buf) => {
-            let view = imageops::crop_imm(buf, x, y, crop_w, crop_h);
-            DynamicImage::ImageLumaA8(imageops::thumbnail(&*view, dst_w, dst_h))
-        }
-        DynamicImage::ImageRgb8(buf) => {
-            let view = imageops::crop_imm(buf, x, y, crop_w, crop_h);
-            DynamicImage::ImageRgb8(imageops::thumbnail(&*view, dst_w, dst_h))
-        }
-        DynamicImage::ImageRgba8(buf) => {
-            let view = imageops::crop_imm(buf, x, y, crop_w, crop_h);
-            DynamicImage::ImageRgba8(imageops::thumbnail(&*view, dst_w, dst_h))
-        }
-        DynamicImage::ImageLuma16(buf) => {
-            let view = imageops::crop_imm(buf, x, y, crop_w, crop_h);
-            DynamicImage::ImageLuma16(imageops::thumbnail(&*view, dst_w, dst_h))
-        }
-        DynamicImage::ImageLumaA16(buf) => {
-            let view = imageops::crop_imm(buf, x, y, crop_w, crop_h);
-            DynamicImage::ImageLumaA16(imageops::thumbnail(&*view, dst_w, dst_h))
-        }
-        DynamicImage::ImageRgb16(buf) => {
-            let view = imageops::crop_imm(buf, x, y, crop_w, crop_h);
-            DynamicImage::ImageRgb16(imageops::thumbnail(&*view, dst_w, dst_h))
-        }
-        DynamicImage::ImageRgba16(buf) => {
-            let view = imageops::crop_imm(buf, x, y, crop_w, crop_h);
-            DynamicImage::ImageRgba16(imageops::thumbnail(&*view, dst_w, dst_h))
-        }
-        other => {
-            let rgba = other.to_rgba8();
-            let view = imageops::crop_imm(&rgba, x, y, crop_w, crop_h);
-            DynamicImage::ImageRgba8(imageops::thumbnail(&*view, dst_w, dst_h))
-        }
-    }
-}
-
-fn crop_copy_rect(img: &DynamicImage, x: u32, y: u32, crop_w: u32, crop_h: u32) -> DynamicImage {
-    match img {
-        DynamicImage::ImageLuma8(buf) => {
-            DynamicImage::ImageLuma8(imageops::crop_imm(buf, x, y, crop_w, crop_h).to_image())
-        }
-        DynamicImage::ImageLumaA8(buf) => {
-            DynamicImage::ImageLumaA8(imageops::crop_imm(buf, x, y, crop_w, crop_h).to_image())
-        }
-        DynamicImage::ImageRgb8(buf) => {
-            DynamicImage::ImageRgb8(imageops::crop_imm(buf, x, y, crop_w, crop_h).to_image())
-        }
-        DynamicImage::ImageRgba8(buf) => {
-            DynamicImage::ImageRgba8(imageops::crop_imm(buf, x, y, crop_w, crop_h).to_image())
-        }
-        DynamicImage::ImageLuma16(buf) => {
-            DynamicImage::ImageLuma16(imageops::crop_imm(buf, x, y, crop_w, crop_h).to_image())
-        }
-        DynamicImage::ImageLumaA16(buf) => {
-            DynamicImage::ImageLumaA16(imageops::crop_imm(buf, x, y, crop_w, crop_h).to_image())
-        }
-        DynamicImage::ImageRgb16(buf) => {
-            DynamicImage::ImageRgb16(imageops::crop_imm(buf, x, y, crop_w, crop_h).to_image())
-        }
-        DynamicImage::ImageRgba16(buf) => {
-            DynamicImage::ImageRgba16(imageops::crop_imm(buf, x, y, crop_w, crop_h).to_image())
-        }
-        other => {
-            let rgba = other.to_rgba8();
-            DynamicImage::ImageRgba8(imageops::crop_imm(&rgba, x, y, crop_w, crop_h).to_image())
-        }
-    }
-}
-
-/// Bounded integer bilinear resampler from `(crop_x, crop_y, crop_w, crop_h)` to `dst_w x dst_h`.
-///
-/// Allocates only the `dst_w x dst_h` output buffer (`<= 2 MiB` at 512px) plus a 1D x-lookup
-/// table of length `dst_w` (`<= 12 KiB`) — zero float buffers and zero memory scaling with source
-/// dimensions.
-fn bilinear_resize_rect(
-    img: &DynamicImage,
-    crop_x: u32,
-    crop_y: u32,
-    crop_w: u32,
-    crop_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> DynamicImage {
-    let (cx, cy, cw, ch, dw, dh) = (
-        crop_x as usize,
-        crop_y as usize,
-        crop_w as usize,
-        crop_h as usize,
-        dst_w as usize,
-        dst_h as usize,
-    );
-    match img {
-        DynamicImage::ImageLuma8(buf) => {
-            let raw = bilinear_u8::<1>(buf.as_raw(), buf.width() as usize, cx, cy, cw, ch, dw, dh);
-            DynamicImage::ImageLuma8(
-                image::GrayImage::from_raw(dst_w, dst_h, raw).unwrap_or_default(),
-            )
-        }
-        DynamicImage::ImageLumaA8(buf) => {
-            let raw = bilinear_u8::<2>(buf.as_raw(), buf.width() as usize, cx, cy, cw, ch, dw, dh);
-            DynamicImage::ImageLumaA8(
-                image::GrayAlphaImage::from_raw(dst_w, dst_h, raw).unwrap_or_default(),
-            )
-        }
-        DynamicImage::ImageRgb8(buf) => {
-            let raw = bilinear_u8::<3>(buf.as_raw(), buf.width() as usize, cx, cy, cw, ch, dw, dh);
-            DynamicImage::ImageRgb8(
-                image::RgbImage::from_raw(dst_w, dst_h, raw).unwrap_or_default(),
-            )
-        }
-        DynamicImage::ImageRgba8(buf) => {
-            let raw = bilinear_u8::<4>(buf.as_raw(), buf.width() as usize, cx, cy, cw, ch, dw, dh);
-            DynamicImage::ImageRgba8(
-                image::RgbaImage::from_raw(dst_w, dst_h, raw).unwrap_or_default(),
-            )
-        }
-        DynamicImage::ImageLuma16(buf) => {
-            let raw = bilinear_u16::<1>(buf.as_raw(), buf.width() as usize, cx, cy, cw, ch, dw, dh);
-            DynamicImage::ImageLuma16(
-                image::ImageBuffer::from_raw(dst_w, dst_h, raw).unwrap_or_default(),
-            )
-        }
-        DynamicImage::ImageLumaA16(buf) => {
-            let raw = bilinear_u16::<2>(buf.as_raw(), buf.width() as usize, cx, cy, cw, ch, dw, dh);
-            DynamicImage::ImageLumaA16(
-                image::ImageBuffer::from_raw(dst_w, dst_h, raw).unwrap_or_default(),
-            )
-        }
-        DynamicImage::ImageRgb16(buf) => {
-            let raw = bilinear_u16::<3>(buf.as_raw(), buf.width() as usize, cx, cy, cw, ch, dw, dh);
-            DynamicImage::ImageRgb16(
-                image::ImageBuffer::from_raw(dst_w, dst_h, raw).unwrap_or_default(),
-            )
-        }
-        DynamicImage::ImageRgba16(buf) => {
-            let raw = bilinear_u16::<4>(buf.as_raw(), buf.width() as usize, cx, cy, cw, ch, dw, dh);
-            DynamicImage::ImageRgba16(
-                image::ImageBuffer::from_raw(dst_w, dst_h, raw).unwrap_or_default(),
-            )
-        }
-        other => {
-            let rgba = other.to_rgba8();
-            let raw =
-                bilinear_u8::<4>(rgba.as_raw(), rgba.width() as usize, cx, cy, cw, ch, dw, dh);
-            DynamicImage::ImageRgba8(
-                image::RgbaImage::from_raw(dst_w, dst_h, raw).unwrap_or_default(),
-            )
-        }
-    }
-}
-
-fn bilinear_axis_sample(
-    dst_idx: usize,
-    crop_origin: usize,
-    crop_len: usize,
-    dst_len: usize,
-) -> (usize, usize, u32, u32) {
-    if crop_len <= 1 || dst_len <= 1 {
-        let i = crop_origin;
-        return (i, i, 256, 0);
-    }
-    let pos = ((dst_idx as f64 + 0.5) * (crop_len as f64) / (dst_len as f64) - 0.5)
-        .clamp(0.0, (crop_len - 1) as f64);
-    let i0 = pos.floor() as usize;
-    let i1 = (i0 + 1).min(crop_len - 1);
-    let w1 = ((pos - i0 as f64) * 256.0).round() as u32;
-    let w0 = 256 - w1;
-    (crop_origin + i0, crop_origin + i1, w0, w1)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn bilinear_u8<const C: usize>(
-    src: &[u8],
-    src_w: usize,
-    crop_x: usize,
-    crop_y: usize,
-    crop_w: usize,
-    crop_h: usize,
-    dst_w: usize,
-    dst_h: usize,
-) -> Vec<u8> {
-    let row_stride = src_w * C;
-    let mut out = vec![0u8; dst_w * dst_h * C];
-    let x_lut: Vec<(usize, usize, u32, u32)> = (0..dst_w)
-        .map(|ox| {
-            let (x0, x1, wx0, wx1) = bilinear_axis_sample(ox, crop_x, crop_w, dst_w);
-            (x0 * C, x1 * C, wx0, wx1)
-        })
-        .collect();
-
-    for oy in 0..dst_h {
-        let (y0, y1, wy0, wy1) = bilinear_axis_sample(oy, crop_y, crop_h, dst_h);
-        let r0 = &src[y0 * row_stride..(y0 + 1) * row_stride];
-        let r1 = &src[y1 * row_stride..(y1 + 1) * row_stride];
-        let out_row = &mut out[oy * dst_w * C..(oy + 1) * dst_w * C];
-        for (dst_px, &(bx0, bx1, wx0, wx1)) in out_row.as_chunks_mut::<C>().0.iter_mut().zip(&x_lut)
-        {
-            let w00 = wx0 * wy0;
-            let w10 = wx1 * wy0;
-            let w01 = wx0 * wy1;
-            let w11 = wx1 * wy1;
-            for ch in 0..C {
-                let sum = u32::from(r0[bx0 + ch]) * w00
-                    + u32::from(r0[bx1 + ch]) * w10
-                    + u32::from(r1[bx0 + ch]) * w01
-                    + u32::from(r1[bx1 + ch]) * w11;
-                dst_px[ch] = ((sum + 32_768) >> 16) as u8;
-            }
-        }
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn bilinear_u16<const C: usize>(
-    src: &[u16],
-    src_w: usize,
-    crop_x: usize,
-    crop_y: usize,
-    crop_w: usize,
-    crop_h: usize,
-    dst_w: usize,
-    dst_h: usize,
-) -> Vec<u16> {
-    let row_stride = src_w * C;
-    let mut out = vec![0u16; dst_w * dst_h * C];
-    let x_lut: Vec<(usize, usize, u64, u64)> = (0..dst_w)
-        .map(|ox| {
-            let (x0, x1, wx0, wx1) = bilinear_axis_sample(ox, crop_x, crop_w, dst_w);
-            (x0 * C, x1 * C, u64::from(wx0), u64::from(wx1))
-        })
-        .collect();
-
-    for oy in 0..dst_h {
-        let (y0, y1, wy0, wy1) = bilinear_axis_sample(oy, crop_y, crop_h, dst_h);
-        let (wy0, wy1) = (u64::from(wy0), u64::from(wy1));
-        let r0 = &src[y0 * row_stride..(y0 + 1) * row_stride];
-        let r1 = &src[y1 * row_stride..(y1 + 1) * row_stride];
-        let out_row = &mut out[oy * dst_w * C..(oy + 1) * dst_w * C];
-        for (dst_px, &(bx0, bx1, wx0, wx1)) in out_row.as_chunks_mut::<C>().0.iter_mut().zip(&x_lut)
-        {
-            let w00 = wx0 * wy0;
-            let w10 = wx1 * wy0;
-            let w01 = wx0 * wy1;
-            let w11 = wx1 * wy1;
-            for ch in 0..C {
-                let sum = u64::from(r0[bx0 + ch]) * w00
-                    + u64::from(r0[bx1 + ch]) * w10
-                    + u64::from(r1[bx0 + ch]) * w01
-                    + u64::from(r1[bx1 + ch]) * w11;
-                dst_px[ch] = ((sum + 32_768) >> 16) as u16;
-            }
-        }
-    }
-    out
-}
-
-fn encode_thumbnail(img: &DynamicImage) -> Result<CachedThumb, ErrorBody> {
-    let width = img.width();
-    let height = img.height();
-
-    if img.color().has_alpha() {
-        let owned_rgba;
-        let rgba = match img.as_rgba8() {
-            Some(existing) => existing,
-            None => {
-                owned_rgba = img.to_rgba8();
-                &owned_rgba
-            }
-        };
-        if rgba.pixels().any(|pixel| pixel.0[3] < 255) {
-            let mut buf = Vec::new();
-            PngEncoder::new(&mut buf)
-                .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
-                .map_err(|err| {
-                    ErrorBody::new(
-                        ErrorCode::Internal,
-                        format!("Encoding PNG thumbnail failed: {err}."),
-                    )
-                })?;
-            return Ok(CachedThumb {
-                mime: "image/png",
-                width,
-                height,
-                bytes: buf,
-            });
-        }
-    }
-
-    let owned_rgb;
-    let rgb = match img.as_rgb8() {
-        Some(existing) => existing,
-        None => {
-            owned_rgb = img.to_rgb8();
-            &owned_rgb
-        }
-    };
-    let mut buf = Vec::new();
-    JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY)
-        .encode(rgb, width, height, image::ExtendedColorType::Rgb8)
-        .map_err(|err| {
-            ErrorBody::new(
-                ErrorCode::Internal,
-                format!("Encoding JPEG thumbnail failed: {err}."),
-            )
-        })?;
+    let encoded = legion_pixels::encode(&resized)
+        .map_err(|failed| ErrorBody::new(ErrorCode::Internal, failed.to_string()))?;
     Ok(CachedThumb {
-        mime: "image/jpeg",
-        width,
-        height,
-        bytes: buf,
+        mime: encoded.mime,
+        width: encoded.width,
+        height: encoded.height,
+        bytes: encoded.bytes,
     })
 }
 
@@ -3485,7 +2993,7 @@ async fn extract_video_poster(
         )
     })?;
 
-    let deadline = Instant::now() + FFMPEG_TIMEOUT;
+    let deadline = Instant::now() + effective_decode_timeout(FFMPEG_TIMEOUT);
     let temp_dir = temp_dir_in_cache(cache_dir)
         .or_else(|_| tempfile::tempdir())
         .map_err(|err| {
@@ -3936,7 +3444,9 @@ impl DecodeTimeBudget {
 mod tests {
     use super::*;
     use crate::fs::thumb_probe::tests::{build_exif_app1, build_mpf_app2};
-    use image::{ImageBuffer, Rgb, Rgba};
+    use image::codecs::jpeg::JpegEncoder;
+    use image::codecs::png::PngEncoder;
+    use image::{ImageBuffer, ImageEncoder, Rgb, Rgba};
     use serde_json::json;
 
     fn decode_helper(
@@ -4481,47 +3991,6 @@ mod tests {
             "follow-up single oversized thumbnail must succeed: {}",
             retry[0]
         );
-    }
-
-    #[test]
-    fn fast_box_downscale_matches_contain_and_cover_dimensions_and_colors() {
-        // 800x600 RGB8 with distinct colored quadrants: red TL, green TR, blue BL, white BR.
-        let mut rgb = image::RgbImage::new(800, 600);
-        for (x, y, px) in rgb.enumerate_pixels_mut() {
-            *px = match (x < 400, y < 300) {
-                (true, true) => image::Rgb([240, 20, 20]),
-                (false, true) => image::Rgb([20, 220, 40]),
-                (true, false) => image::Rgb([30, 50, 230]),
-                (false, false) => image::Rgb([230, 230, 230]),
-            };
-        }
-        let dyn_rgb = DynamicImage::ImageRgb8(rgb);
-
-        let contain = resize_for_thumb(&dyn_rgb, 200, ThumbFit::Contain);
-        assert_eq!((contain.width(), contain.height()), (200, 150));
-        let c_rgb = contain.to_rgb8();
-        assert_eq!(c_rgb.get_pixel(20, 20).0, [240, 20, 20]);
-        assert_eq!(c_rgb.get_pixel(180, 20).0, [20, 220, 40]);
-        assert_eq!(c_rgb.get_pixel(20, 130).0, [30, 50, 230]);
-        assert_eq!(c_rgb.get_pixel(180, 130).0, [230, 230, 230]);
-
-        let cover = resize_for_thumb(&dyn_rgb, 150, ThumbFit::Cover);
-        assert_eq!((cover.width(), cover.height()), (150, 150));
-        let v_rgb = cover.to_rgb8();
-        assert_eq!(v_rgb.get_pixel(20, 20).0, [240, 20, 20]);
-        assert_eq!(v_rgb.get_pixel(130, 130).0, [230, 230, 230]);
-
-        // RGBA8 transparency preservation
-        let rgba = image::RgbaImage::from_pixel(400, 400, image::Rgba([10, 200, 100, 128]));
-        let out_rgba = resize_for_thumb(&DynamicImage::ImageRgba8(rgba), 100, ThumbFit::Contain);
-        assert_eq!((out_rgba.width(), out_rgba.height()), (100, 100));
-        assert_eq!(out_rgba.to_rgba8().get_pixel(50, 50).0, [10, 200, 100, 128]);
-
-        // Luma8
-        let gray = image::GrayImage::from_pixel(600, 300, image::Luma([177]));
-        let out_gray = resize_for_thumb(&DynamicImage::ImageLuma8(gray), 150, ThumbFit::Contain);
-        assert_eq!((out_gray.width(), out_gray.height()), (150, 75));
-        assert_eq!(out_gray.to_luma8().get_pixel(10, 10).0, [177]);
     }
 
     #[test]

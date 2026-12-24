@@ -471,6 +471,9 @@ fn render_sshd_config(
     );
     let _ = writeln!(cfg, "PidFile none");
     let _ = writeln!(cfg, "UsePAM no");
+    // The post-quantum exchange OpenSSH 9.6 prefers takes half the time of a loopback connection,
+    // and no test is about it.
+    let _ = writeln!(cfg, "KexAlgorithms curve25519-sha256");
     let _ = writeln!(cfg, "StrictModes yes");
     let _ = writeln!(cfg, "PubkeyAuthentication yes");
     let _ = writeln!(cfg, "PasswordAuthentication no");

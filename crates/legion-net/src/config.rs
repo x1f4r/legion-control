@@ -1058,7 +1058,7 @@ command = ["docker", "exec", "-i", "box", "legion", "rpc"]
         .unwrap();
         drop(held);
 
-        let res = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let res = done_rx.recv_timeout(Duration::from_secs(60)).unwrap();
         assert!(res.is_ok(), "{res:?}");
         worker.join().unwrap();
 

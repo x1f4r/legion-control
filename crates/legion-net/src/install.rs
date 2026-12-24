@@ -15,8 +15,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use legion_core::{
-    BoxFuture, CancellationToken, Ctx, EventSink, Paths, Registry, Tool, ToolError, input_schema,
-    parse_args,
+    BoxFuture, CancellationToken, Ctx, EventSink, LazySpec, Paths, Registry, Tool, ToolError,
+    input_schema, parse_args,
 };
 use legion_os::OsError;
 use legion_os::run::{RunOptions, run};
@@ -72,29 +72,37 @@ const WINDOWS_PREPARE_DIR_PS_SOURCE: &str = "$ErrorActionPreference = 'Stop'; Ne
 /// Registers `fleet.install` on `registry`.
 pub fn register(registry: &mut Registry, fleet: Fleet) {
     registry.add(InstallTool {
-        spec: ToolSpec {
-            name: "fleet.install".to_owned(),
-            description: "Install or upgrade the legion binary on a machine in fleet.toml using only ssh and scp. Refuses to overwrite a remote binary managed by a system package manager (such as `deb` or `pacman`) and reports the package manager's upgrade command instead. Detects the remote OS and architecture, verifies the offline Ed25519 signature (SHA256SUMS.sig) against the compiled-in release key and checks SHA-256 (for both downloaded and cached releases, with no skip flag; passing `from=<local file>` is the only way to install an unsigned binary, where the admin naming the file vouches for it), copies it atomically into place, opens a normal session to verify the installed version, and ensures the target's `node.toml` has `name = \"<machine>\"` when missing or unset (leaving any different explicit `name` untouched and reporting it in `problems`).".to_owned(),
-            effect: Effect::Admin,
-            input_schema: input_schema::<InstallArgs>(),
-        },
+        spec: LazySpec::new(
+            "fleet.install",
+            Effect::Admin,
+            "Install or upgrade the legion binary on a machine in fleet.toml using only ssh and scp. Refuses to overwrite a remote binary managed by a system package manager (such as `deb` or `pacman`) and reports the package manager's upgrade command instead. Detects the remote OS and architecture, verifies the offline Ed25519 signature (SHA256SUMS.sig) against the compiled-in release key and checks SHA-256 (for both downloaded and cached releases, with no skip flag; passing `from=<local file>` is the only way to install an unsigned binary, where the admin naming the file vouches for it), copies it atomically into place, opens a normal session to verify the installed version, and ensures the target's `node.toml` has `name = \"<machine>\"` when missing or unset (leaving any different explicit `name` untouched and reporting it in `problems`).",
+            input_schema::<InstallArgs>,
+        ),
         fleet,
     });
 }
 
 struct InstallTool {
-    spec: ToolSpec,
+    spec: LazySpec,
     fleet: Fleet,
 }
 
 impl Tool for InstallTool {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        self.spec.get()
+    }
+
+    fn name(&self) -> &str {
+        self.spec.name()
+    }
+
+    fn effect(&self) -> Effect {
+        self.spec.effect()
     }
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
-            let parsed = parse_args::<InstallArgs>(&self.spec.name, args)?;
+            let parsed = parse_args::<InstallArgs>(self.spec.name(), args)?;
             let backend = SystemInstallBackend {
                 fleet: self.fleet.clone(),
                 config_dir: ctx.config().dir().to_path_buf(),

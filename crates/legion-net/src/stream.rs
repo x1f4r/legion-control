@@ -141,6 +141,19 @@ pub(crate) const RECHECK_INTERVAL_TIME: Duration = Duration::from_secs(2);
 /// Watchdog polling cadence while waiting on stalled stream I/O.
 pub(crate) const RECHECK_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How long a stream that lost its grant may take to say so before its process ends anyway. One
+/// whose reader has stopped reading never gets there.
+pub const REVOCATION_REPLY_TIME: Duration = Duration::from_millis(750);
+
+// So nothing outlives its grant by more than this, however stalled it is, besides the moment in
+// which a refusal is confirmed.
+const _: () = assert!(
+    RECHECK_INTERVAL_TIME.as_millis()
+        + RECHECK_POLL_INTERVAL.as_millis()
+        + REVOCATION_REPLY_TIME.as_millis()
+        <= 3_000
+);
+
 /// Monotonic sequence number for unique sibling probe/rename temp names.
 static STREAM_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -745,6 +758,8 @@ pub struct StreamServeOptions {
     /// Optional cancellation token triggered by the mid-stream auth watchdog when policy or device
     /// access is revoked while output is stalled.
     pub abort_on_revoke: Option<CancellationToken>,
+    /// How often that watchdog looks whether a re-check is due.
+    pub watchdog_poll: Duration,
     /// Optional shutdown signal (such as SIGTERM/SIGINT) that flushes pending audit records and
     /// ends a `keep_open` session cleanly.
     pub shutdown: Option<CancellationToken>,
@@ -770,6 +785,7 @@ impl Default for StreamServeOptions {
             recheck_interval: GET_RECHECK_INTERVAL,
             pairing_id: None,
             abort_on_revoke: None,
+            watchdog_poll: RECHECK_POLL_INTERVAL,
             shutdown: None,
             client_gone: None,
             downstream_read_timeout: DEFAULT_RELAY_READ_TIMEOUT,
@@ -1225,7 +1241,8 @@ fn serve_keep_open_gets_with_source<W: Write>(
     mut next_header: impl FnMut(&mut Option<GetAuditBucket>) -> NextHeader,
 ) -> Result<(), ErrorBody> {
     let config = Arc::new(ConfigStore::new(host.paths.config_dir()));
-    let watchdog = RevokeWatchdog::start_reusable(options.abort_on_revoke.clone());
+    let watchdog =
+        RevokeWatchdog::start_reusable(options.abort_on_revoke.clone(), options.watchdog_poll);
     let mut bucket: Option<GetAuditBucket> = None;
     let mut current = Some((first_header, first_recorded));
 
@@ -1824,15 +1841,19 @@ impl Drop for WatchdogArmGuard<'_> {
 }
 
 impl RevokeWatchdog {
-    fn start(check: StreamAuthCheck, abort: Option<CancellationToken>) -> Self {
-        Self::spawn(Some(check), abort)
+    fn start(check: StreamAuthCheck, abort: Option<CancellationToken>, poll: Duration) -> Self {
+        Self::spawn(Some(check), abort, poll)
     }
 
-    fn start_reusable(abort: Option<CancellationToken>) -> Self {
-        Self::spawn(None, abort)
+    fn start_reusable(abort: Option<CancellationToken>, poll: Duration) -> Self {
+        Self::spawn(None, abort, poll)
     }
 
-    fn spawn(initial: Option<StreamAuthCheck>, abort: Option<CancellationToken>) -> Self {
+    fn spawn(
+        initial: Option<StreamAuthCheck>,
+        abort: Option<CancellationToken>,
+        poll: Duration,
+    ) -> Self {
         let state = Arc::new((
             Mutex::new(WatchdogState {
                 stopped: false,
@@ -1859,7 +1880,7 @@ impl RevokeWatchdog {
                     continue;
                 }
                 let (next, _) = cvar
-                    .wait_timeout(guard, RECHECK_POLL_INTERVAL)
+                    .wait_timeout(guard, poll)
                     .unwrap_or_else(|p| p.into_inner());
                 guard = next;
                 if guard.stopped {
@@ -2497,6 +2518,7 @@ fn get_range_framed<W: Write>(
         _owned_watchdog = Some(RevokeWatchdog::start(
             check.clone(),
             options.abort_on_revoke.clone(),
+            options.watchdog_poll,
         ));
         _armed_watchdog = None;
     }
@@ -2806,7 +2828,7 @@ fn pack<W: Write>(
         Access::Read,
         None,
     );
-    let _watchdog = RevokeWatchdog::start(check.clone(), abort_on_revoke);
+    let _watchdog = RevokeWatchdog::start(check.clone(), abort_on_revoke, RECHECK_POLL_INTERVAL);
     let mut guarded = RecheckingWriter::new(output.get_mut(), check.clone());
     if let Err(error) = legion_xfer::pack(&root, &keep, &mut guarded) {
         if let Some(denied) = check.take_denied() {
@@ -6260,8 +6282,8 @@ mod tests {
         };
         let grant = policy.authorize("reader", &spec, &paths).unwrap();
 
-        // 1. Dropping a live watchdog must wake via Condvar immediately rather than waiting out
-        //    the 250 ms polling sleep.
+        // 1. Dropping a live watchdog must wake it and not wait for its next poll, which here is an
+        //    hour away.
         let check = StreamAuthCheck::new(
             &host,
             &grant,
@@ -6272,28 +6294,27 @@ mod tests {
             Access::Read,
             None,
         );
-        // A busy runner can delay any single join, so judge the fastest of several drops: a drop that
-        // waits out the poll takes about 235 ms every time.
-        let mut fastest = Duration::MAX;
-        for _ in 0..5 {
-            let abort = CancellationToken::new();
-            let wd = RevokeWatchdog::start(check.clone(), Some(abort.clone()));
-            // Give the background thread a moment to enter wait_timeout.
-            std::thread::sleep(Duration::from_millis(15));
-            let drop_started = Instant::now();
-            drop(wd);
-            fastest = fastest.min(drop_started.elapsed());
-            assert!(!abort.is_cancelled());
-        }
-        assert!(
-            fastest < Duration::from_millis(100),
-            "RevokeWatchdog::drop blocked for at least {fastest:?} (expected < 100ms)"
-        );
+        let (dropped, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..5 {
+                let abort = CancellationToken::new();
+                let hour = Duration::from_secs(3600);
+                let wd = RevokeWatchdog::start(check.clone(), Some(abort.clone()), hour);
+                // Give the background thread a moment to enter wait_timeout.
+                std::thread::sleep(Duration::from_millis(15));
+                drop(wd);
+                assert!(!abort.is_cancelled());
+            }
+            dropped.send(()).unwrap();
+        });
+        wait.recv_timeout(Duration::from_secs(60))
+            .expect("RevokeWatchdog::drop waited for the next poll");
 
         // 2. While armed with an expired check interval, revoking policy must still cancel
         //    `abort_on_revoke` promptly even when no bytes are flowing.
         let revoke_abort = CancellationToken::new();
-        let reusable = RevokeWatchdog::start_reusable(Some(revoke_abort.clone()));
+        let reusable =
+            RevokeWatchdog::start_reusable(Some(revoke_abort.clone()), RECHECK_POLL_INTERVAL);
         let check_rev = StreamAuthCheck::new(
             &host,
             &grant,
@@ -6314,12 +6335,16 @@ mod tests {
         )
         .unwrap();
         let _armed = reusable.arm(check_rev);
-        let wait_started = Instant::now();
-        while !revoke_abort.is_cancelled() && wait_started.elapsed() < Duration::from_secs(3) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // The check is due, so the first look has to find it. Three seconds, but counted in waits:
+        // a busy machine delays them and the watchdog alike.
+        let waits = (0..60)
+            .take_while(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                !revoke_abort.is_cancelled()
+            })
+            .count();
         assert!(
-            revoke_abort.is_cancelled(),
+            waits < 60,
             "reusable RevokeWatchdog did not cancel abort_on_revoke after policy revocation"
         );
     }

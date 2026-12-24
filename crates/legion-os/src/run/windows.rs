@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::{
 };
 
 use super::{
-    BoundedCapture, CapturedOutput, ChunkCallback, OutputChunk, OutputStream,
+    BoundedCapture, CapturedOutput, ChunkCallback, OutputChunk, OutputStream, PIPE_CAPACITY,
     POST_KILL_DRAIN_TIMEOUT, RunOptions, RunOutput, drain_pipes, finalize_run_output,
     wait_deadline, watch_memory_limit,
 };
@@ -330,13 +330,13 @@ pub(super) async fn run_sandboxed(
         _ => None,
     };
 
-    let drain_stop = CancellationToken::new();
-    let _drain_guard = drain_stop.clone().drop_guard();
+    let ended = CancellationToken::new();
+    let _ended_guard = ended.clone().drop_guard();
 
     let mut stdout_task = Some(tokio::task::spawn_blocking({
         let limit = options.capture_limit;
         let on_output = options.on_output.clone();
-        let stop = drain_stop.clone();
+        let ended = ended.clone();
         let raw_stdout = options.raw_stdout;
         move || {
             read_blocking_stream(
@@ -344,7 +344,7 @@ pub(super) async fn run_sandboxed(
                 limit,
                 OutputStream::Stdout,
                 on_output,
-                stop,
+                ended,
                 raw_stdout,
             )
         }
@@ -352,14 +352,14 @@ pub(super) async fn run_sandboxed(
     let mut stderr_task = Some(tokio::task::spawn_blocking({
         let limit = options.capture_limit;
         let on_output = options.on_output.clone();
-        let stop = drain_stop.clone();
+        let ended = ended.clone();
         move || {
             read_blocking_stream(
                 stderr_reader,
                 limit,
                 OutputStream::Stderr,
                 on_output,
-                stop,
+                ended,
                 false,
             )
         }
@@ -440,7 +440,7 @@ pub(super) async fn run_sandboxed(
 
     if exit_code.is_none() {
         let proc_wait = Arc::clone(&handles);
-        let wait_ms = POST_KILL_DRAIN_TIMEOUT.as_millis().min(2000) as u32;
+        let wait_ms = POST_KILL_DRAIN_TIMEOUT.as_millis() as u32;
         exit_code = tokio::task::spawn_blocking(move || {
             // SAFETY: `proc_wait.process.0` is an owned process handle.
             #[allow(unsafe_code)]
@@ -466,18 +466,7 @@ pub(super) async fn run_sandboxed(
     let mut stdout_captured: Option<(CapturedOutput, Vec<u8>)> = None;
     let mut stderr_captured: Option<(CapturedOutput, Vec<u8>)> = None;
 
-    let _ = tokio::time::timeout(
-        POST_KILL_DRAIN_TIMEOUT,
-        drain_pipes(
-            &mut stdout_task,
-            &mut stderr_task,
-            &mut stdout_captured,
-            &mut stderr_captured,
-        ),
-    )
-    .await;
-
-    drain_stop.cancel();
+    ended.cancel();
     drain_pipes(
         &mut stdout_task,
         &mut stderr_task,
@@ -509,23 +498,29 @@ pub(super) async fn run_sandboxed(
     ))
 }
 
+/// Reads until the end of the pipe, which comes once the job is gone. After `ended` it takes at most
+/// [`PIPE_CAPACITY`].
 fn read_blocking_stream(
     mut file: File,
     limit: usize,
     stream: OutputStream,
     on_output: Option<ChunkCallback>,
-    stop: CancellationToken,
+    ended: CancellationToken,
     keep_raw: bool,
 ) -> (CapturedOutput, Vec<u8>) {
     let mut capture = BoundedCapture::new(limit);
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
+    let mut left = PIPE_CAPACITY;
 
-    while !stop.is_cancelled() {
+    while left > 0 {
         match file.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let chunk = &buf[..n];
+                if ended.is_cancelled() {
+                    left = left.saturating_sub(n);
+                }
                 if keep_raw {
                     let room = limit.saturating_sub(raw.len());
                     if room > 0 {

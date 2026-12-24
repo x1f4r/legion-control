@@ -461,7 +461,7 @@ fn bench_real_disk_root() -> tempfile::TempDir {
 }
 
 #[test]
-#[ignore = "real-disk 1k apply throughput benchmark; run in --release with --ignored --nocapture"]
+#[ignore = "real-disk 1k apply throughput benchmark; scripts/check-rust-tests.mjs runs it on CI when nothing else does"]
 fn apply_throughput_1k_small_files_real_disk() {
     let now = Timestamp::new(1_795_608_000, 0);
     let tmp = bench_real_disk_root();
@@ -569,6 +569,15 @@ fn apply_throughput_1k_small_files_real_disk() {
         count as f64 / plain_secs,
         plain_secs,
     );
+    // CI says what its disks have to manage, so that a slowdown fails there.
+    if let Ok(floor) = std::env::var("LEGION_SYNC_BENCH_FLOOR") {
+        let floor: f64 = floor.parse().unwrap();
+        let rate = count as f64 / apply_secs;
+        assert!(
+            rate >= floor,
+            "applied {rate:.0} files/s, less than the {floor:.0} asked for"
+        );
+    }
 }
 
 #[test]

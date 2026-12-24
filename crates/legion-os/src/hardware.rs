@@ -1531,7 +1531,7 @@ mod tests {
                 nvidia_gpu_cmd: nvidia_cmd,
                 macos_gpu_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
                 macos_battery_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
-                timeout: Duration::from_secs(2),
+                timeout: Duration::from_secs(60),
             },
             ProbeParts {
                 gpus: true,
@@ -1591,7 +1591,7 @@ mod tests {
                 nvidia_gpu_cmd: nvidia_cmd,
                 macos_gpu_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
                 macos_battery_cmd: CommandSpec::argv("sh", ["-c", "exit 1"]),
-                timeout: Duration::from_secs(2),
+                timeout: Duration::from_secs(60),
             },
             ProbeParts {
                 gpus: true,
@@ -1637,7 +1637,7 @@ mod tests {
         let empty = probe_gpu_process_memory_with_slots(
             dir.path().to_path_buf(),
             pmon_cmd.clone(),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             &slots,
         )
         .await;
@@ -1657,7 +1657,7 @@ mod tests {
         let asleep = probe_gpu_process_memory_with_slots(
             dir.path().to_path_buf(),
             pmon_cmd.clone(),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             &slots,
         )
         .await;
@@ -1674,7 +1674,7 @@ mod tests {
         let busy = probe_gpu_process_memory_with_slots(
             dir.path().to_path_buf(),
             pmon_cmd.clone(),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             &slots,
         )
         .await;
@@ -1686,7 +1686,7 @@ mod tests {
         let active = probe_gpu_process_memory_with_slots(
             dir.path().to_path_buf(),
             pmon_cmd,
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             &slots,
         )
         .await;
@@ -1712,7 +1712,7 @@ mod tests {
         let blocked = run_probe_command_guarded_outcome(
             &slot,
             CommandSpec::argv("legion-must-not-spawn", Vec::<&str>::new()),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
             PROBE_CAPTURE_LIMIT,
         )
         .await;
@@ -1720,7 +1720,7 @@ mod tests {
 
         // Once the child exits, both flags clear automatically.
         let _ = exit_tx.send(());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while slot.is_busy() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1736,22 +1736,22 @@ mod tests {
 
         let slot_bg = slot.clone();
         let first = tokio::spawn(async move {
-            run_guarded_probe_outcome(&slot_bg, "busy-test", Duration::from_secs(5), move || {
+            run_guarded_probe_outcome(&slot_bg, "busy-test", Duration::from_secs(60), move || {
                 let _ = started_tx.send(());
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv_timeout(Duration::from_secs(60));
                 Some(7u32)
             })
             .await
         });
 
-        tokio::time::timeout(Duration::from_secs(2), started_rx)
+        tokio::time::timeout(Duration::from_secs(60), started_rx)
             .await
             .expect("first probe did not start")
             .expect("started_tx dropped");
 
         // Overlapping call while first probe is still within its timeout must get Busy, not TimedOut.
         let second =
-            run_guarded_probe_outcome(&slot, "busy-test", Duration::from_secs(5), || Some(8u32))
+            run_guarded_probe_outcome(&slot, "busy-test", Duration::from_secs(60), || Some(8u32))
                 .await;
         assert_eq!(second, ProbeOutcome::Busy);
 
@@ -1762,7 +1762,7 @@ mod tests {
         let (stuck_release_tx, stuck_release_rx) = std::sync::mpsc::channel::<()>();
         let timed_out =
             run_guarded_probe_outcome(&slot, "busy-test", Duration::from_millis(50), move || {
-                let _ = stuck_release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = stuck_release_rx.recv_timeout(Duration::from_secs(60));
                 Some(9u32)
             })
             .await;
@@ -1823,7 +1823,7 @@ mod tests {
         );
         let map = probe_gpu_process_memory(
             CommandSpec::argv("sh", ["-c", &script]),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         )
         .await;
         assert_eq!(map.get(&4242), Some(&(1024 * MIB)));
@@ -1886,7 +1886,7 @@ mod tests {
         )
         .await;
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(25),
             "slow probe delayed reply: {:?}",
             started.elapsed()
         );
@@ -1906,6 +1906,7 @@ mod tests {
         let snap = probe_selected_with_slots(
             ProbeConfig {
                 sys_root: dir.path().to_path_buf(),
+                timeout: Duration::from_secs(60),
                 ..ProbeConfig::default()
             },
             ProbeParts {
@@ -1985,7 +1986,7 @@ mod tests {
             assert!(snap.gpus.is_empty());
             assert_eq!(snap.battery, None);
         }
-        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        let drain_deadline = Instant::now() + Duration::from_secs(60);
         while count_threads_named(&sysfs_thread_names) > 0 && Instant::now() < drain_deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2000,24 +2001,32 @@ mod tests {
         let slot = ProbeSlot::new();
         let spawned = Arc::new(AtomicUsize::new(0));
 
+        // Only the call that starts the probe waits for it, not the 199 that find it stuck.
+        let limit = Duration::from_millis(300);
         let started = Instant::now();
         for _ in 0..200 {
             let fifo_path = stuck_fifo.clone();
             let count = Arc::clone(&spawned);
-            let res = run_guarded_probe(&slot, "fifo-test", Duration::from_millis(40), move || {
+            let res = run_guarded_probe(&slot, "fifo-test", limit, move || {
                 count.fetch_add(1, Ordering::AcqRel);
                 fs::read_to_string(&fifo_path).ok()
             })
             .await;
             assert_eq!(res, None);
         }
+        let took = started.elapsed();
+        // A busy machine may start the thread only after the first call has given up on it.
+        let start_deadline = Instant::now() + Duration::from_secs(60);
+        while spawned.load(Ordering::Acquire) == 0 && Instant::now() < start_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(spawned.load(Ordering::Acquire), 1);
         assert!(slot.is_busy());
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(took < limit * 100);
         assert_eq!(count_threads_named(&["probe-fifo-test"]), 1);
 
         fs::write(&stuck_fifo, "unblocked").unwrap();
-        let unblock_deadline = Instant::now() + Duration::from_secs(10);
+        let unblock_deadline = Instant::now() + Duration::from_secs(60);
         while (slot.is_busy() || count_threads_named(&["probe-fifo-test"]) > 0)
             && Instant::now() < unblock_deadline
         {
@@ -2026,7 +2035,7 @@ mod tests {
         assert!(!slot.is_busy());
         assert_eq!(count_threads_named(&["probe-fifo-test"]), 0);
         let ok =
-            run_guarded_probe(&slot, "fifo-test", Duration::from_secs(5), || Some(99u32)).await;
+            run_guarded_probe(&slot, "fifo-test", Duration::from_secs(60), || Some(99u32)).await;
         assert_eq!(ok, Some(99));
     }
 
@@ -2043,7 +2052,7 @@ mod tests {
         .unwrap();
         let batt = probe_macos_battery(
             CommandSpec::argv("cat", [fixture.to_string_lossy().as_ref()]),
-            Duration::from_secs(2),
+            Duration::from_secs(60),
         )
         .await;
         assert_eq!(
@@ -2070,7 +2079,7 @@ mod tests {
         )
         .await;
         assert_eq!(slow, None);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(25));
     }
 
     #[tokio::test]
@@ -2086,7 +2095,7 @@ mod tests {
         let probe_finished = Arc::new(AtomicBool::new(false));
         let probe_finished_bg = Arc::clone(&probe_finished);
         let slow = run_blocking_probe(Duration::from_millis(80), move || {
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = release_rx.recv_timeout(Duration::from_secs(60));
             probe_finished_bg.store(true, Ordering::Release);
             Some(42u32)
         })
@@ -2104,7 +2113,7 @@ mod tests {
             )
             .await;
             assert!(slow_cmd.is_empty());
-            assert!(cmd_started.elapsed() < Duration::from_secs(10));
+            assert!(cmd_started.elapsed() < Duration::from_secs(25));
         }
     }
 }

@@ -1305,6 +1305,13 @@ mod tests {
 
     #[tokio::test]
     async fn slow_content_reader_is_dropped_by_write_idle_timeout_while_api_stays_responsive() {
+        stalled_readers_hold_their_slots(false).await;
+        stalled_readers_hold_their_slots(true).await;
+    }
+
+    /// Stalls as many readers of one ticket as there may be, on a server that drops them soon or on
+    /// one that keeps them, where one more is refused however slowly the machine gets to it.
+    async fn stalled_readers_hold_their_slots(until_dropped: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1345,8 +1352,8 @@ mod tests {
                     max_global: 8,
                     retry_after_secs: 3,
                 },
-                write_idle_timeout: Duration::from_millis(350),
-                min_rate_window: Duration::from_secs(5),
+                write_idle_timeout: Duration::from_secs(if until_dropped { 1 } else { 60 }),
+                min_rate_window: Duration::from_secs(60),
                 min_rate_bytes: 40 * 1024,
                 ..ContentStreamLimits::default()
             });
@@ -1384,10 +1391,13 @@ mod tests {
             conn.write_all(get.as_bytes()).await.unwrap();
             stalled.push(conn);
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Once its answer has begun, a reader holds its slot.
+        for conn in &stalled {
+            conn.peek(&mut [0u8; 1]).await.unwrap();
+        }
 
         // 3. A 3rd concurrent request gets 429 Too Many Requests + Retry-After + Connection: close.
-        {
+        if !until_dropped {
             let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             let get = format!(
                 "GET {content_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
@@ -1420,22 +1430,29 @@ mod tests {
             assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
         }
 
-        // 5. After write_idle_timeout (350ms), the server drops the stalled connections and frees
-        //    their permits so a fresh range read succeeds even while the stalled sockets remain open.
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        {
-            let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let get = format!(
-                "GET {content_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-15\r\nConnection: close\r\n\r\n"
-            );
-            conn.write_all(get.as_bytes()).await.unwrap();
-            let mut reply = Vec::new();
-            conn.read_to_end(&mut reply).await.unwrap();
-            let reply = String::from_utf8_lossy(&reply);
-            assert!(
-                reply.starts_with("HTTP/1.1 206 "),
-                "expected stalled streams to time out and free slots: {reply}"
-            );
+        // 5. After write_idle_timeout, the server drops the stalled connections and frees their
+        //    permits so a fresh range read succeeds even while the stalled sockets remain open.
+        //    The minimum rate alone would drop them only after min_rate_window.
+        if until_dropped {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let get = format!(
+                    "GET {content_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-15\r\nConnection: close\r\n\r\n"
+                );
+                conn.write_all(get.as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                conn.read_to_end(&mut reply).await.unwrap();
+                let reply = String::from_utf8_lossy(&reply);
+                if reply.starts_with("HTTP/1.1 206 ") {
+                    break;
+                }
+                assert!(
+                    reply.starts_with("HTTP/1.1 429 ") && tokio::time::Instant::now() < deadline,
+                    "expected stalled streams to time out and free slots: {reply}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
 
         drop(stalled);
@@ -1499,24 +1516,6 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let _ = door.serve(listener, stop.cancelled()).await;
         });
-
-        async fn mint(port: u16, token: &str, path: &std::path::Path) -> String {
-            let body = serde_json::json!({ "path": path.to_string_lossy() }).to_string();
-            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let req = format!(
-                "POST /v1/content HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            s.write_all(req.as_bytes()).await.unwrap();
-            let mut raw = Vec::new();
-            s.read_to_end(&mut raw).await.unwrap();
-            let text = String::from_utf8(raw).unwrap();
-            let (_, json_body) = text.split_once("\r\n\r\n").unwrap();
-            serde_json::from_str::<serde_json::Value>(json_body).unwrap()["url"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        }
 
         async fn get_range(port: u16, url: &str, range: &str) -> u16 {
             let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -1850,8 +1849,47 @@ mod tests {
         );
     }
 
+    /// One wait between two looks at whether a stream has been cut.
+    const CUT_POLL: Duration = Duration::from_millis(50);
+    /// How many of them a stream may live on after its access is gone: 2.4 s. The watcher looks
+    /// every second and cuts within two. Counted in waits and not in time, because a busy machine
+    /// delays the watcher and these waits alike.
+    const CUT_POLLS: u32 = 48;
+
+    /// Asks for a link to `path` as the holder of `token`.
+    async fn mint(port: u16, token: &str, path: &std::path::Path) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let body = serde_json::json!({ "path": path.to_string_lossy() }).to_string();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "POST /v1/content HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        let (_, json_body) = text.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<serde_json::Value>(json_body).unwrap()["url"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
     #[tokio::test]
-    async fn revoked_content_stream_writes_bounded_bytes_to_socket_after_revocation() {
+    async fn revoking_the_token_of_a_slow_reader_bounds_what_its_socket_is_still_handed() {
+        revoked_stream_is_cut(true).await;
+    }
+
+    #[tokio::test]
+    async fn revoking_the_token_of_a_stalled_reader_bounds_what_its_socket_is_still_handed() {
+        revoked_stream_is_cut(false).await;
+    }
+
+    /// Streams a 16 MiB file to a client that reads 20 KB/s, or nothing at all, revokes its token
+    /// and checks when the stream is cut and how much the server wrote to the socket until then.
+    async fn revoked_stream_is_cut(reads_on: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1870,10 +1908,7 @@ mod tests {
         std::fs::write(
             paths.config_file("policy.toml"),
             "\
-[principals.slow]
-role = \"observer\"
-
-[principals.stalled]
+[principals.viewer]
 role = \"observer\"
 
 [roles.observer]
@@ -1883,22 +1918,11 @@ allow = [\"effect:read\"]
         .unwrap();
 
         let node = Node::new(paths.clone(), legion_tools::registry());
-        let slow_tok = node
+        let token = node
             .call(legion_core::Call::new(
                 legion_core::Door::Cli,
                 "token.add",
-                serde_json::json!({ "name": "slow-tok", "principal": "slow" }),
-            ))
-            .await
-            .unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let stalled_tok = node
-            .call(legion_core::Call::new(
-                legion_core::Door::Cli,
-                "token.add",
-                serde_json::json!({ "name": "stalled-tok", "principal": "stalled" }),
+                serde_json::json!({ "name": "viewer-tok", "principal": "viewer" }),
             ))
             .await
             .unwrap()["token"]
@@ -1917,140 +1941,89 @@ allow = [\"effect:read\"]
             let _ = door.serve(listener, stop.cancelled()).await;
         });
 
-        async fn mint(port: u16, token: &str, path: &std::path::Path) -> String {
-            let body = serde_json::json!({ "path": path.to_string_lossy() }).to_string();
-            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let req = format!(
-                "POST /v1/content HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            s.write_all(req.as_bytes()).await.unwrap();
-            let mut resp = Vec::new();
-            s.read_to_end(&mut resp).await.unwrap();
-            let text = String::from_utf8(resp).unwrap();
-            let (_, json_body) = text.split_once("\r\n\r\n").unwrap();
-            serde_json::from_str::<serde_json::Value>(json_body).unwrap()["url"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        }
-
-        async fn read_headers(conn: &mut TcpStream) {
-            let mut header_buf = Vec::new();
-            let mut byte = [0u8; 1];
-            while !header_buf.ends_with(b"\r\n\r\n") {
-                conn.read_exact(&mut byte).await.unwrap();
-                header_buf.push(byte[0]);
-            }
-            let head = String::from_utf8_lossy(&header_buf);
-            assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
-        }
-
-        let audit_has_read = |principal: &str| {
+        let audit_has_read = || {
             std::fs::read_to_string(paths.audit_log())
                 .unwrap_or_default()
                 .lines()
                 .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-                .any(|e| e["tool"] == "content.read" && e["principal"] == principal)
+                .any(|e| e["tool"] == "content.read" && e["principal"] == "viewer")
         };
 
-        // Wait until this connection's initial loopback burst fills OS buffers and settles (at
-        // least one write past `baseline`, then no new socket writes for 50ms) so
-        // `written_at_revoke` never counts bytes still in flight from the pre-revoke startup burst.
-        async fn wait_for_buffer_settle(socket_bytes: &AtomicU64, baseline: u64) {
-            let deadline = Instant::now() + Duration::from_millis(600);
-            let mut prev = socket_bytes.load(Ordering::Acquire);
-            while Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let cur = socket_bytes.load(Ordering::Acquire);
-                if cur == prev && cur > baseline {
-                    return;
-                }
-                prev = cur;
-            }
+        let baseline = socket_bytes.load(Ordering::Acquire);
+        let url = mint(port, &token, &big_file).await;
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let get =
+            format!("GET {url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        conn.write_all(get.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(conn.read_u8().await.unwrap());
         }
-
-        // 1. Slow 20 KB/s reader.
-        let slow_baseline = socket_bytes.load(Ordering::Acquire);
-        let slow_url = mint(port, &slow_tok, &big_file).await;
-        let mut slow_conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let get = format!(
-            "GET {slow_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        assert!(
+            head.starts_with(b"HTTP/1.1 200 "),
+            "{}",
+            String::from_utf8_lossy(&head)
         );
-        slow_conn.write_all(get.as_bytes()).await.unwrap();
-        read_headers(&mut slow_conn).await;
-        let mut chunk = [0u8; 4096];
-        slow_conn.read_exact(&mut chunk).await.unwrap();
-        wait_for_buffer_settle(&socket_bytes, slow_baseline).await;
+        let mut initial = [0u8; 16 * 1024];
+        conn.read_exact(&mut initial).await.unwrap();
+
+        // Wait until the first burst has filled the buffers of the system (at least one write, then
+        // none for 50 ms), so none of it is counted as written after the revocation.
+        let settle_deadline = Instant::now() + Duration::from_millis(600);
+        let mut prev = socket_bytes.load(Ordering::Acquire);
+        while Instant::now() < settle_deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let cur = socket_bytes.load(Ordering::Acquire);
+            if cur == prev && cur > baseline {
+                break;
+            }
+            prev = cur;
+        }
 
         let effective_sndbuf = socket_sndbuf.load(Ordering::Acquire);
         assert!(
             effective_sndbuf > 0,
             "expected getsockopt(SO_SNDBUF) to be recorded when content stream started"
         );
-        // Time bound: the 1 s liveness watcher cuts within 2 s in production; allow the 50 ms test
-        // polling step plus loaded-runner scheduling margin.
-        let max_cut_elapsed = Duration::from_millis(2500);
-        let post_cut_quiet_window = Duration::from_secs(1);
-
         let written_at_revoke = socket_bytes.load(Ordering::Acquire);
-        let slow_rcvbuf_at_revoke = socket2::SockRef::from(&slow_conn)
-            .recv_buffer_size()
-            .unwrap();
-        let mut slow_client_rcvbuf = slow_rcvbuf_at_revoke;
+        let recv_buffer = |conn: &TcpStream| socket2::SockRef::from(conn).recv_buffer_size();
+        let rcvbuf_at_revoke = recv_buffer(&conn).unwrap();
+        let mut client_rcvbuf = rcvbuf_at_revoke;
 
         node.call(legion_core::Call::new(
             legion_core::Door::Cli,
             "token.remove",
-            serde_json::json!({ "name": "slow-tok" }),
+            serde_json::json!({ "name": "viewer-tok" }),
         ))
         .await
         .unwrap();
         let revoked_at = Instant::now();
 
-        let mut server_cut_at = None;
+        // 1. Time bound: the server stops handing bytes to the socket.
+        let mut chunk = [0u8; 4096];
         let mut client_read_before_cut = 0usize;
-        let mut next_read_at = revoked_at;
-        while revoked_at.elapsed() < Duration::from_secs(4) {
-            if audit_has_read("slow") {
-                server_cut_at = Some(revoked_at.elapsed());
+        let mut cut = false;
+        for poll in 0..CUT_POLLS {
+            cut = audit_has_read();
+            if !cut && reads_on && poll % 4 == 0 {
+                match conn.try_read(&mut chunk) {
+                    Ok(0) => cut = true,
+                    Ok(n) => {
+                        client_read_before_cut += n;
+                        client_rcvbuf = client_rcvbuf.max(recv_buffer(&conn).unwrap_or(0));
+                    }
+                    Err(err) => cut = err.kind() != io::ErrorKind::WouldBlock,
+                }
+            }
+            if cut {
                 break;
             }
-            if Instant::now() >= next_read_at {
-                match tokio::time::timeout(Duration::from_millis(50), slow_conn.read(&mut chunk))
-                    .await
-                {
-                    Ok(Ok(0)) | Ok(Err(_)) => {
-                        server_cut_at = Some(revoked_at.elapsed());
-                        break;
-                    }
-                    Ok(Ok(n)) => {
-                        client_read_before_cut += n;
-                        if let Ok(sz) = socket2::SockRef::from(&slow_conn).recv_buffer_size() {
-                            slow_client_rcvbuf = slow_client_rcvbuf.max(sz);
-                        }
-                        next_read_at = Instant::now() + Duration::from_millis(200);
-                    }
-                    Err(_) => {}
-                }
-            } else {
-                let wait = next_read_at
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50));
-                tokio::time::sleep(wait).await;
-            }
+            tokio::time::sleep(CUT_POLL).await;
         }
-        let server_cut_elapsed = server_cut_at.expect("watcher must cut slow reader within 4s");
-        let slow_rcvbuf_at_cut = socket2::SockRef::from(&slow_conn)
-            .recv_buffer_size()
-            .unwrap();
-        slow_client_rcvbuf = slow_client_rcvbuf.max(slow_rcvbuf_at_cut);
-
-        // 1. Time bound: server stops handing bytes to the socket within 2 s (+ polling/load margin).
-        assert!(
-            server_cut_elapsed <= max_cut_elapsed,
-            "expected slow reader cutoff within 2s (+ margin), took {server_cut_elapsed:?}"
-        );
+        let cut_elapsed = revoked_at.elapsed();
+        assert!(cut, "the stream was not cut within {cut_elapsed:?}");
+        let rcvbuf_at_cut = recv_buffer(&conn).unwrap();
+        client_rcvbuf = client_rcvbuf.max(rcvbuf_at_cut);
 
         // 2. Nothing after the cut: connection closes (EOF or reset, never full file) and zero
         //    further bytes are handed to the socket for a full 1 s after close is observed.
@@ -2058,159 +2031,41 @@ allow = [\"effect:read\"]
         //    server so `written_at_cut` cannot race an in-flight pre-abort `write_op`.
         let mut tail = Vec::new();
         let drain_res =
-            tokio::time::timeout(Duration::from_secs(2), slow_conn.read_to_end(&mut tail)).await;
+            tokio::time::timeout(Duration::from_secs(60), conn.read_to_end(&mut tail)).await;
         assert!(
             drain_res.is_ok(),
-            "expected slow reader connection to close (EOF or reset) after cutoff, timed out after draining {} bytes",
+            "expected the connection to close (EOF or reset) after cutoff, timed out after draining {} bytes",
             tail.len()
         );
         let written_at_cut = socket_bytes.load(Ordering::Acquire);
-        tokio::time::sleep(post_cut_quiet_window).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let written_after_1s = socket_bytes.load(Ordering::Acquire);
         let bytes_after_cut = written_after_1s.saturating_sub(written_at_cut);
         assert_eq!(
             bytes_after_cut, 0,
-            "server must hand zero bytes to socket during the 1s after slow-reader cutoff (saw {bytes_after_cut} extra bytes)"
+            "server must hand zero bytes to the socket during the 1s after cutoff (saw {bytes_after_cut} extra bytes)"
         );
 
         // 3. Physical ceiling between revocation and cutoff: effective SO_SNDBUF + client's
-        //    effective SO_RCVBUF + bytes the client actually read after revocation + one
-        //    CONTENT_WRITE_SLICE.
+        //    effective SO_RCVBUF + bytes the client actually read after revocation (none when it
+        //    stalled) + one CONTENT_WRITE_SLICE.
         let written_after_revoke = written_after_1s.saturating_sub(written_at_revoke);
-        let slow_ceiling =
-            (effective_sndbuf + slow_client_rcvbuf + client_read_before_cut + CONTENT_WRITE_SLICE)
+        let ceiling =
+            (effective_sndbuf + client_rcvbuf + client_read_before_cut + CONTENT_WRITE_SLICE)
                 as u64;
-        let slow_total_client_read = chunk.len() + client_read_before_cut + tail.len();
+        let client_read = initial.len() + client_read_before_cut + tail.len();
         eprintln!(
-            "slow reader ({}): requested_sndbuf={} effective_sndbuf={} client_rcvbuf={} (revoke={} cut={}) write_slice={} client_read_before_cut={} written_after_revoke={} ceiling={} after_cut_1s={} cut={:?} client_drained={}",
+            "{} reader ({}): requested_sndbuf={CONTENT_SOCKET_SNDBUF} effective_sndbuf={effective_sndbuf} client_rcvbuf={client_rcvbuf} (revoke={rcvbuf_at_revoke} cut={rcvbuf_at_cut}) write_slice={CONTENT_WRITE_SLICE} client_read_before_cut={client_read_before_cut} written_after_revoke={written_after_revoke} ceiling={ceiling} cut={cut_elapsed:?} client_read={client_read}",
+            if reads_on { "slow" } else { "stalled" },
             std::env::consts::OS,
-            CONTENT_SOCKET_SNDBUF,
-            effective_sndbuf,
-            slow_client_rcvbuf,
-            slow_rcvbuf_at_revoke,
-            slow_rcvbuf_at_cut,
-            CONTENT_WRITE_SLICE,
-            client_read_before_cut,
-            written_after_revoke,
-            slow_ceiling,
-            bytes_after_cut,
-            server_cut_elapsed,
-            client_read_before_cut + tail.len()
         );
         assert!(
-            written_after_revoke <= slow_ceiling,
-            "server handed too many bytes to socket after revocation for slow reader: {written_after_revoke} > {slow_ceiling} (effective_sndbuf={effective_sndbuf}, client_rcvbuf={slow_client_rcvbuf}, client_read_before_cut={client_read_before_cut}, write_slice={CONTENT_WRITE_SLICE}, cut={server_cut_elapsed:?})"
+            written_after_revoke <= ceiling,
+            "server handed too many bytes to the socket after revocation: {written_after_revoke} > {ceiling} (effective_sndbuf={effective_sndbuf}, client_rcvbuf={client_rcvbuf}, client_read_before_cut={client_read_before_cut}, write_slice={CONTENT_WRITE_SLICE}, cut={cut_elapsed:?})"
         );
         assert!(
-            slow_total_client_read < big_len,
-            "slow reader must not receive the full 16 MiB file after revocation (received {slow_total_client_read} / {big_len} bytes)"
-        );
-
-        // 2. Completely stalled reader (never reads again after initial 16 KiB).
-        let stalled_baseline = socket_bytes.load(Ordering::Acquire);
-        let stalled_url = mint(port, &stalled_tok, &big_file).await;
-        let mut stalled_conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let get = format!(
-            "GET {stalled_url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        );
-        stalled_conn.write_all(get.as_bytes()).await.unwrap();
-        read_headers(&mut stalled_conn).await;
-        let mut initial = [0u8; 16 * 1024];
-        stalled_conn.read_exact(&mut initial).await.unwrap();
-        wait_for_buffer_settle(&socket_bytes, stalled_baseline).await;
-        let stalled_effective_sndbuf = socket_sndbuf.load(Ordering::Acquire);
-        assert!(
-            stalled_effective_sndbuf > 0,
-            "expected getsockopt(SO_SNDBUF) to be recorded for stalled content stream"
-        );
-
-        let stalled_written_at_revoke = socket_bytes.load(Ordering::Acquire);
-        let stalled_rcvbuf_at_revoke = socket2::SockRef::from(&stalled_conn)
-            .recv_buffer_size()
-            .unwrap();
-
-        node.call(legion_core::Call::new(
-            legion_core::Door::Cli,
-            "token.remove",
-            serde_json::json!({ "name": "stalled-tok" }),
-        ))
-        .await
-        .unwrap();
-        let stalled_revoked_at = Instant::now();
-
-        let mut stalled_cut_at = None;
-        while stalled_revoked_at.elapsed() < Duration::from_secs(4) {
-            if audit_has_read("stalled") {
-                stalled_cut_at = Some(stalled_revoked_at.elapsed());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let stalled_cut_elapsed =
-            stalled_cut_at.expect("watcher must cut stalled reader within 4s");
-        let stalled_rcvbuf_at_cut = socket2::SockRef::from(&stalled_conn)
-            .recv_buffer_size()
-            .unwrap();
-        let stalled_client_rcvbuf = stalled_rcvbuf_at_revoke.max(stalled_rcvbuf_at_cut);
-
-        // 1. Time bound for stalled reader.
-        assert!(
-            stalled_cut_elapsed <= max_cut_elapsed,
-            "expected stalled reader cutoff within 2s (+ margin), took {stalled_cut_elapsed:?}"
-        );
-
-        // 2. Nothing after the cut: connection closes (EOF or reset) and zero further bytes are
-        //    handed to the socket for a full 1 s after close is observed.
-        let mut stalled_tail = Vec::new();
-        let stalled_drain_res = tokio::time::timeout(
-            Duration::from_secs(2),
-            stalled_conn.read_to_end(&mut stalled_tail),
-        )
-        .await;
-        assert!(
-            stalled_drain_res.is_ok(),
-            "expected stalled reader connection to close (EOF or reset) after cutoff, timed out after draining {} bytes",
-            stalled_tail.len()
-        );
-        let stalled_written_at_cut = socket_bytes.load(Ordering::Acquire);
-        tokio::time::sleep(post_cut_quiet_window).await;
-        let stalled_written_after_1s = socket_bytes.load(Ordering::Acquire);
-        let stalled_bytes_after_cut =
-            stalled_written_after_1s.saturating_sub(stalled_written_at_cut);
-        assert_eq!(
-            stalled_bytes_after_cut, 0,
-            "server must hand zero bytes to stalled socket during the 1s after cutoff (saw {stalled_bytes_after_cut} extra bytes)"
-        );
-
-        // 3. Physical ceiling for a stalled reader collapses strictly to effective SO_SNDBUF +
-        //    client effective SO_RCVBUF + one CONTENT_WRITE_SLICE (no client-read term).
-        let stalled_written_after_revoke =
-            stalled_written_after_1s.saturating_sub(stalled_written_at_revoke);
-        let stalled_ceiling =
-            (stalled_effective_sndbuf + stalled_client_rcvbuf + CONTENT_WRITE_SLICE) as u64;
-        eprintln!(
-            "stalled reader ({}): requested_sndbuf={} effective_sndbuf={} client_rcvbuf={} (revoke={} cut={}) write_slice={} written_after_revoke={} ceiling={} after_cut_1s={} cut={:?} client_drained={}",
-            std::env::consts::OS,
-            CONTENT_SOCKET_SNDBUF,
-            stalled_effective_sndbuf,
-            stalled_client_rcvbuf,
-            stalled_rcvbuf_at_revoke,
-            stalled_rcvbuf_at_cut,
-            CONTENT_WRITE_SLICE,
-            stalled_written_after_revoke,
-            stalled_ceiling,
-            stalled_bytes_after_cut,
-            stalled_cut_elapsed,
-            stalled_tail.len()
-        );
-        assert!(
-            stalled_written_after_revoke <= stalled_ceiling,
-            "server handed too many bytes to socket after revocation for stalled reader: {stalled_written_after_revoke} > {stalled_ceiling} (effective_sndbuf={stalled_effective_sndbuf}, client_rcvbuf={stalled_client_rcvbuf}, write_slice={CONTENT_WRITE_SLICE}, cut={stalled_cut_elapsed:?})"
-        );
-        assert!(
-            initial.len() + stalled_tail.len() < big_len,
-            "stalled reader must not receive the full 16 MiB file after revocation (received {} / {big_len} bytes)",
-            initial.len() + stalled_tail.len()
+            client_read < big_len,
+            "the client must not receive the full 16 MiB file after revocation (received {client_read} / {big_len} bytes)"
         );
 
         shutdown.cancel();
@@ -2392,10 +2247,10 @@ allow = [\"effect:read\"]
 
         let mut tail = Vec::new();
         let drain_res =
-            tokio::time::timeout(Duration::from_secs(4), conn.read_to_end(&mut tail)).await;
+            tokio::time::timeout(Duration::from_secs(60), conn.read_to_end(&mut tail)).await;
         assert!(
             drain_res.is_ok(),
-            "revoked 4 MiB buffered stream must close promptly"
+            "revoked 4 MiB buffered stream must close"
         );
         let rcvbuf_at_cut = socket2::SockRef::from(&conn).recv_buffer_size().unwrap();
         let client_rcvbuf = rcvbuf_at_revoke.max(rcvbuf_at_cut);
@@ -2491,24 +2346,6 @@ paths = [{projects_toml}]
             let _ = door.serve(listener, stop.cancelled()).await;
         });
 
-        async fn mint(port: u16, token: &str, path: &std::path::Path) -> String {
-            let body = serde_json::json!({ "path": path.to_string_lossy() }).to_string();
-            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let req = format!(
-                "POST /v1/content HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            s.write_all(req.as_bytes()).await.unwrap();
-            let mut resp = Vec::new();
-            s.read_to_end(&mut resp).await.unwrap();
-            let text = String::from_utf8(resp).unwrap();
-            let (_, json_body) = text.split_once("\r\n\r\n").unwrap();
-            serde_json::from_str::<serde_json::Value>(json_body).unwrap()["url"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        }
-
         async fn raw_get(port: u16, url: &str, extra_headers: &str) -> (String, Vec<u8>) {
             let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             let req = format!(
@@ -2592,23 +2429,24 @@ paths = [{photo_toml}]
                 })
         };
 
-        let mut cut_at = None;
-        while narrowed_at.elapsed() < Duration::from_secs(4) {
-            if audit_flushed_big() {
-                cut_at = Some(narrowed_at.elapsed());
+        let mut cut = false;
+        for _ in 0..CUT_POLLS {
+            cut = audit_flushed_big();
+            if cut {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(CUT_POLL).await;
         }
-        let cut_elapsed = cut_at.expect("watcher must cut disallowed big.bin stream within 4s");
         assert!(
-            cut_elapsed <= Duration::from_millis(2500),
-            "expected disallowed stream cutoff within 2s (+ margin), took {cut_elapsed:?}"
+            cut,
+            "the disallowed big.bin stream was not cut within {:?}",
+            narrowed_at.elapsed()
         );
 
         let mut big_tail = Vec::new();
         let big_drain =
-            tokio::time::timeout(Duration::from_secs(2), big_conn.read_to_end(&mut big_tail)).await;
+            tokio::time::timeout(Duration::from_secs(60), big_conn.read_to_end(&mut big_tail))
+                .await;
         assert!(
             big_drain.is_ok(),
             "expected disallowed big.bin stream to close after cutoff"

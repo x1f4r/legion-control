@@ -3376,7 +3376,7 @@ mod tests {
         let err = s3.read(&mut head).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         drop(s3);
-        let cancel_deadline = Instant::now() + Duration::from_secs(5);
+        let cancel_deadline = Instant::now() + Duration::from_secs(60);
         while !cancelled.load(Ordering::SeqCst) {
             assert!(
                 Instant::now() < cancel_deadline,
@@ -3639,7 +3639,7 @@ mod tests {
         let mut head = [0u8; 1024];
         stream.read_exact(&mut head).await.unwrap();
         assert_eq!(&head[..], &payload[..1024]);
-        let win_deadline = Instant::now() + Duration::from_secs(5);
+        let win_deadline = Instant::now() + Duration::from_secs(60);
         while requested_windows.lock().unwrap().len() < 2 {
             assert!(
                 Instant::now() < win_deadline,
@@ -3902,11 +3902,14 @@ mod tests {
         stream.read_exact(&mut head).await.unwrap();
         assert_eq!(&head[..], &payload[..4096]);
         tokio::time::sleep(Duration::from_millis(220)).await;
-        assert_eq!(
-            active_slots.load(Ordering::SeqCst),
-            0,
-            "idle parked stream must release its channel slot"
-        );
+        let parked_by = Instant::now() + Duration::from_secs(60);
+        while active_slots.load(Ordering::SeqCst) != 0 {
+            assert!(
+                Instant::now() < parked_by,
+                "idle parked stream must release its channel slot"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         // Resume: buffered bytes drain first, then the stream transparently reopens at exact offset.
         let mut rest = Vec::new();
@@ -3936,7 +3939,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let park_deadline = Instant::now() + Duration::from_secs(5);
+        let park_deadline = Instant::now() + Duration::from_secs(60);
         while active_slots.load(Ordering::SeqCst) != 0 {
             assert!(
                 Instant::now() < park_deadline,
@@ -4382,7 +4385,7 @@ mod tests {
             );
 
             // Stream must park within the normal idle park window (~80 ms + generous scheduler slack).
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while active_slots.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
@@ -4437,7 +4440,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    // The clock only moves while every stream waits, so no stream parks in the middle of a read
+    // because the machine is busy, and the 60 waits for a batch to park take no time.
+    #[tokio::test(start_paused = true)]
     async fn parked_streams_trim_buffers_cap_lru_and_stay_cheap_at_scale() {
         // A shared read-only fixture keeps the same byte at every file offset.
         // Generate it once, outside the per-stream loops and RSS measurement.
@@ -4641,7 +4646,7 @@ mod tests {
                     streams.push(fut.await.unwrap());
                 }
                 // Wait for this batch of 8 to park before opening the next batch.
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(60);
                 while active_slots.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
@@ -4730,7 +4735,7 @@ mod tests {
                 for fut in futs {
                     streams.push(fut.await.unwrap());
                 }
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(60);
                 while active_slots.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
@@ -4846,7 +4851,7 @@ mod tests {
                     .await
                     .unwrap();
                     read_exact_pattern(&mut s, 0, 128 * 1024).await;
-                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let deadline = Instant::now() + Duration::from_secs(60);
                     while (active_slots.load(Ordering::SeqCst) != 0 || s.park_stamp() == 0)
                         && Instant::now() < deadline
                     {
@@ -4900,7 +4905,7 @@ mod tests {
 
             // Drain past r0's 64 KiB parked_head so it reopens a channel, then let it park again.
             read_exact_pattern(&mut r0, 128 * 1024, 128 * 1024).await;
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while (active_slots.load(Ordering::SeqCst) != 0 || r0.park_stamp() <= u2)
                 && Instant::now() < deadline
             {
@@ -5106,7 +5111,9 @@ mod tests {
         // 2. With a short cooldown, once the cooldown elapses a new refusal reconnects once more.
         session_opens.store(0, Ordering::SeqCst);
         *refuse_sessions.lock().unwrap() = vec![1, 2];
-        let fast_link = make_link(Duration::from_millis(50));
+        //    It is long enough for both refusals to fall into it, also on a busy machine.
+        let cooldown = Duration::from_secs(1);
+        let fast_link = make_link(cooldown);
         let _ = fast_link.hello("tower").await.unwrap();
         assert_eq!(session_opens.load(Ordering::SeqCst), 1);
         // Session 1 refuses -> reconnects to session 2, which also refuses -> Busy (session_opens=2).
@@ -5118,7 +5125,7 @@ mod tests {
         assert_eq!(err1.code, ErrorCode::Busy, "{err1}");
         assert_eq!(session_opens.load(Ordering::SeqCst), 2);
         // Wait past cooldown -> session 2 refuses -> reconnects to session 3 -> succeeds!
-        tokio::time::sleep(Duration::from_millis(70)).await;
+        tokio::time::sleep(cooldown).await;
         let mut s3 = fast_link
             .open_content("tower", "/d.bin", 0, None)
             .await

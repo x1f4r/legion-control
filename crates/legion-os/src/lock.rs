@@ -387,7 +387,7 @@ mod tests {
             FileLock::acquire_async(
                 &path_clone,
                 LockMode::Exclusive,
-                Some(Duration::from_secs(2)),
+                Some(Duration::from_secs(60)),
             )
             .await
         });

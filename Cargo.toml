@@ -17,6 +17,8 @@ legion-link = { path = "crates/legion-link" }
 legion-content = { path = "crates/legion-content" }
 legion-core = { path = "crates/legion-core" }
 legion-net = { path = "crates/legion-net" }
+legion-pixels = { path = "crates/legion-pixels" }
+legion-testkit = { path = "crates/legion-testkit" }
 legion-tools = { path = "crates/legion-tools" }
 legion-update = { path = "crates/legion-update" }
 legion-xfer = { path = "crates/legion-xfer" }
@@ -56,6 +58,8 @@ toml = "1.2.2"
 toml_edit = { version = "0.25.20", default-features = false, features = ["parse", "display"] }
 unicode-normalization = "0.1.26"
 windows = { version = "0.101.0", default-features = false }
+# The same API without the types that make `windows` slow to compile; it is in the tree anyway.
+windows-sys = "0.61.2"
 zeroize = "1.9.2"
 legion-os = { path = "crates/legion-os" }
 nix = { version = "0.32.0", default-features = false, features = ["signal"] }
@@ -107,49 +111,102 @@ dbg_macro = "warn"
 # boxing it everywhere would cost readability for no measurable gain.
 result_large_err = "allow"
 
+# Crates the tests would wait for if they were not optimised. In one part each, because the sixteen
+# of a dev build cost almost a third more, and there are always other crates to compile meanwhile.
+[profile.dev.package.legion-pixels]
+opt-level = 3
+codegen-units = 1
+[profile.dev.package.legion-testkit]
+opt-level = 3
+codegen-units = 1
 [profile.dev.package.image]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.zune-jpeg]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.zune-core]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.png]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.fdeflate]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.flate2]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.adler2]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.simd-adler32]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.crc32fast]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.gif]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.weezl]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.image-webp]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.bytemuck]
 opt-level = 3
+codegen-units = 1
 [profile.dev.package.color_quant]
 opt-level = 3
+codegen-units = 1
+[profile.dev.package.tiff]
+opt-level = 3
+codegen-units = 1
+[profile.dev.package.heic-rs]
+opt-level = 3
+codegen-units = 1
+[profile.dev.package.base64]
+opt-level = 3
+codegen-units = 1
+
+# The hash of every file and the sync index with the JSON it holds. Unoptimised they are half of
+# what the sync tests compute, and they change so rarely that a build seldom compiles them.
+[profile.dev.package.blake3]
+opt-level = 2
+codegen-units = 1
+[profile.dev.package.redb]
+opt-level = 2
+codegen-units = 1
+[profile.dev.package.serde_json]
+opt-level = 2
+codegen-units = 1
 
 # Large device and favorites registries stress TOML parsing under real sync
-# deadlines. Keep debug assertions and overflow checks in the test profile.
-[profile.test.package.toml]
+# deadlines. Keep debug assertions and overflow checks in the test profile. Set for `dev`, which
+# `test` inherits, so that the program and its tests share these crates.
+[profile.dev.package.toml]
 opt-level = 2
-[profile.test.package.toml_edit]
+codegen-units = 1
+[profile.dev.package.toml_edit]
 opt-level = 2
-[profile.test.package.toml_parser]
+codegen-units = 1
+[profile.dev.package.toml_parser]
 opt-level = 2
-[profile.test.package.toml_writer]
+codegen-units = 1
+[profile.dev.package.toml_writer]
 opt-level = 2
-[profile.test.package.winnow]
+codegen-units = 1
+[profile.dev.package.winnow]
 opt-level = 2
+codegen-units = 1
+[profile.dev.package.jiff]
+opt-level = 2
+codegen-units = 1
 
 [profile.release]
 # Produce a small, stripped static binary for fleet distribution. `panic` is intentionally left at

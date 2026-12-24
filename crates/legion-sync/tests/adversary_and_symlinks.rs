@@ -2,14 +2,13 @@
 //! and forced-rotation rate limiting (Items 4 & 9).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod safety_common;
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::sync::atomic::AtomicBool;
 
+use crate::safety_common::*;
 use legion_sync::{
     FORCED_ROTATION_COOLDOWN_SECS, FetchOptions, HandshakeHello, IndexRecord, IndexStore,
     MAX_VERSION_COUNTER, MemberState, Peer, PeerAckView, PeerHandshake, PeerRollbackClaimDecision,
@@ -17,7 +16,6 @@ use legion_sync::{
 };
 use legion_xfer::hash::hash_bytes;
 use legion_xfer::{EntryKind, Hash, Timestamp};
-use safety_common::*;
 
 struct LyingPeer {
     id: String,

@@ -20,6 +20,10 @@ pub const LEGION_BIN_ENV: &str = "LEGION_BIN";
 /// instead of skips (set in Linux CI jobs).
 pub const REQUIRE_REAL_BINARY_ENV: &str = "LEGION_REQUIRE_REAL_BINARY";
 
+/// Set in the sessions of a test's `sshd`: gives the push that enrolment makes by itself more than
+/// the product's 5 s for each machine, as the processes at the other end may start slowly.
+pub const PUSH_TIMEOUT: &str = "LEGION_TEST_PUSH_TIMEOUT_S=60";
+
 fn env_flag_enabled(value: Option<&OsStr>) -> bool {
     let Some(raw) = value.and_then(OsStr::to_str) else {
         return false;

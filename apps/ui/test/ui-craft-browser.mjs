@@ -224,17 +224,29 @@ browserTest('UI craft: every rendered icon across views resolves to a symbol in 
   }
 });
 
-browserTest(
-  'UI craft: every button kind shows immediate press feedback within one frame, obeys reduced motion, and unifies disabled state',
-  async (_t, tracker) => {
-  const server = await startCraftServer();
-  const browser = await launchBrowser();
-  try {
-    const ctx = await browser.newContext({ viewport: { width: 1024, height: 900 }, colorScheme: 'dark' });
-    const page = tracker.attach(await ctx.newPage(), { label: 'buttons' });
-    await page.goto(`${server.url}/__craft-fixture`, { waitUntil: 'load' });
-    await waitForLayoutSettled(page, 2);
+/** One pass over the fixture's buttons, on its own page so that the passes run side by side. */
+function buttonFixtureTest(name, run) {
+  browserTest(`UI craft: ${name}`, async (_t, tracker) => {
+    const server = await startCraftServer();
+    const browser = await launchBrowser();
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1024, height: 900 }, colorScheme: 'dark' });
+      const page = tracker.attach(await ctx.newPage(), { label: 'buttons' });
+      await page.goto(`${server.url}/__craft-fixture`, { waitUntil: 'load' });
+      await waitForLayoutSettled(page, 2);
+      await run({ page, tracker });
+      assert.deepEqual(tracker.consoleErrors, [], `Unexpected console errors: ${tracker.consoleErrors.join('; ')}`);
+      assert.deepEqual(tracker.pageErrors, [], `Unexpected page errors: ${tracker.pageErrors.join('; ')}`);
+      await ctx.close();
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  });
+}
 
+for (const theme of ['dark', 'light']) {
+  buttonFixtureTest(`every button kind shows immediate press feedback within one frame and unifies disabled state (${theme})`, async ({ page, tracker }) => {
     const kinds = await page.evaluate(() =>
       Array.from(document.querySelectorAll('[data-kind]')).map((el) => ({
         kind: el.dataset.kind,
@@ -243,145 +255,97 @@ browserTest(
     );
     assert.ok(kinds.length >= 20, `Expected every button kind in fixture, got ${kinds.length}`);
 
-    for (const theme of ['dark', 'light']) {
-      tracker.setStep(`button press feedback (${theme})`);
-      await page.evaluate((t) => {
-        document.documentElement.dataset.theme = t;
-      }, theme);
-      await waitForLayoutSettled(page, 2);
+    tracker.setStep(`button press feedback (${theme})`);
+    await page.evaluate((t) => {
+      document.documentElement.dataset.theme = t;
+    }, theme);
+    await waitForLayoutSettled(page, 2);
 
-      for (const { kind, usesBefore } of kinds) {
-        const loc = page.locator(`[data-kind="${kind}"]`);
-        await loc.scrollIntoViewIfNeeded();
-        const box = await loc.boundingBox();
-        assert.ok(box && box.width > 0 && box.height > 0, `Missing box for ${kind} (${theme})`);
+    for (const { kind, usesBefore } of kinds) {
+      const loc = page.locator(`[data-kind="${kind}"]`);
+      await loc.scrollIntoViewIfNeeded();
+      const box = await loc.boundingBox();
+      assert.ok(box && box.width > 0 && box.height > 0, `Missing box for ${kind} (${theme})`);
 
-        const before = await loc.evaluate((el) => {
-          const cs = getComputedStyle(el);
-          const bf = getComputedStyle(el, '::before');
-          return {
-            transform: cs.transform,
-            bg: cs.backgroundColor,
-            beforeOpacity: bf.opacity,
-            beforeBg: bf.backgroundColor,
-          };
-        });
+      const before = await loc.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        const bf = getComputedStyle(el, '::before');
+        return {
+          transform: cs.transform,
+          bg: cs.backgroundColor,
+          beforeOpacity: bf.opacity,
+          beforeBg: bf.backgroundColor,
+        };
+      });
 
-        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-        await page.mouse.down();
-        let pressed;
-        try {
-          // Wait one animation frame (with safety timeout) to confirm press response arrives without lag.
-          pressed = await readButtonStyleNextFrame(loc);
-        } finally {
-          await page.mouse.up();
-        }
-
-        const scale = parseScaleFromMatrix(pressed.transform);
-        assert.ok(
-          Math.abs(scale - 0.97) < 0.01,
-          `${kind} (${theme}): expected scale(0.97) within 1 frame on pointerdown, got transform="${pressed.transform}"`,
-        );
-        assert.equal(
-          pressed.touchAction,
-          'manipulation',
-          `${kind} (${theme}): expected touch-action: manipulation`,
-        );
-
-        if (usesBefore) {
-          assert.equal(
-            pressed.beforeOpacity,
-            '1',
-            `${kind} (${theme}): expected 40 px ::before highlight opacity 1 on pointerdown (was ${before.beforeOpacity})`,
-          );
-          assert.equal(pressed.beforeWidth, '40px', `${kind} (${theme}): expected 40px highlight width`);
-          assert.equal(pressed.beforeHeight, '40px', `${kind} (${theme}): expected 40px highlight height`);
-          assert.notEqual(
-            pressed.beforeBg,
-            'rgba(0, 0, 0, 0)',
-            `${kind} (${theme}): expected visible highlight background color`,
-          );
-        } else {
-          assert.notEqual(
-            pressed.bg,
-            before.bg,
-            `${kind} (${theme}): expected background-color step within 1 frame on pointerdown (stayed ${pressed.bg})`,
-          );
-        }
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      let pressed;
+      try {
+        // Wait one animation frame (with safety timeout) to confirm press response arrives without lag.
+        pressed = await readButtonStyleNextFrame(loc);
+      } finally {
+        await page.mouse.up();
       }
 
-      // Disabled controls share opacity 0.45, cursor default, and zero press response.
-      const disabledKinds = await page.evaluate(() =>
-        Array.from(document.querySelectorAll('[data-disabled-kind]')).map((el) => ({
-          kind: el.dataset.disabledKind,
-          usesBefore: el.dataset.usesBefore === '1',
-        })),
+      const scale = parseScaleFromMatrix(pressed.transform);
+      assert.ok(
+        Math.abs(scale - 0.97) < 0.01,
+        `${kind} (${theme}): expected scale(0.97) within 1 frame on pointerdown, got transform="${pressed.transform}"`,
       );
-      for (const { kind, usesBefore } of disabledKinds) {
-        const loc = page.locator(`[data-disabled-kind="${kind}"]`);
-        await loc.scrollIntoViewIfNeeded();
-        const box = await loc.boundingBox();
-        const before = await loc.evaluate((el) => {
-          const cs = getComputedStyle(el);
-          const bf = getComputedStyle(el, '::before');
-          return {
-            opacity: cs.opacity,
-            cursor: cs.cursor,
-            transform: cs.transform,
-            bg: cs.backgroundColor,
-            beforeOpacity: bf.opacity,
-          };
-        });
-        assert.equal(before.opacity, '0.45', `${kind} (${theme}): expected disabled opacity 0.45`);
-        assert.equal(before.cursor, 'default', `${kind} (${theme}): expected disabled cursor default`);
+      assert.equal(
+        pressed.touchAction,
+        'manipulation',
+        `${kind} (${theme}): expected touch-action: manipulation`,
+      );
 
-        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-        await page.mouse.down();
-        let pressed;
-        try {
-          pressed = await readButtonStyleNextFrame(loc);
-        } finally {
-          await page.mouse.up();
-        }
-        assert.equal(pressed.transform, 'none', `${kind} (${theme}): disabled control must not scale on press`);
-        assert.equal(pressed.bg, before.bg, `${kind} (${theme}): disabled control must not change fill on press`);
-        if (usesBefore) {
-          assert.equal(
-            pressed.beforeOpacity,
-            '0',
-            `${kind} (${theme}): disabled icon button must not show round highlight on press`,
-          );
-        }
+      if (usesBefore) {
+        assert.equal(
+          pressed.beforeOpacity,
+          '1',
+          `${kind} (${theme}): expected 40 px ::before highlight opacity 1 on pointerdown (was ${before.beforeOpacity})`,
+        );
+        assert.equal(pressed.beforeWidth, '40px', `${kind} (${theme}): expected 40px highlight width`);
+        assert.equal(pressed.beforeHeight, '40px', `${kind} (${theme}): expected 40px highlight height`);
+        assert.notEqual(
+          pressed.beforeBg,
+          'rgba(0, 0, 0, 0)',
+          `${kind} (${theme}): expected visible highlight background color`,
+        );
+      } else {
+        assert.notEqual(
+          pressed.bg,
+          before.bg,
+          `${kind} (${theme}): expected background-color step within 1 frame on pointerdown (stayed ${pressed.bg})`,
+        );
       }
     }
 
-    // Reduced motion: colour step stays, scale does not.
-    tracker.setStep('reduced-motion press feedback');
-    await page.emulateMedia({ reducedMotion: 'reduce' });
-    await page.evaluate(() => {
-      document.documentElement.dataset.theme = 'dark';
-    });
-    await waitForLayoutSettled(page, 2);
-    for (const kind of [
-      'btn',
-      'btn-primary',
-      'btn-icon',
-      'chip-btn',
-      'tabs-btn',
-      'swipe-danger',
-      'update-note-dismiss',
-      'ov-strip',
-      'ov-unreported',
-      'ov-pending',
-    ]) {
-      const loc = page.locator(`[data-kind="${kind}"]`);
-      const usesBefore = (await loc.getAttribute('data-uses-before')) === '1';
+    // Disabled controls share opacity 0.45, cursor default, and zero press response.
+    const disabledKinds = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-disabled-kind]')).map((el) => ({
+        kind: el.dataset.disabledKind,
+        usesBefore: el.dataset.usesBefore === '1',
+      })),
+    );
+    for (const { kind, usesBefore } of disabledKinds) {
+      const loc = page.locator(`[data-disabled-kind="${kind}"]`);
       await loc.scrollIntoViewIfNeeded();
       const box = await loc.boundingBox();
-      const before = await loc.evaluate((el) => ({
-        bg: getComputedStyle(el).backgroundColor,
-        beforeOpacity: getComputedStyle(el, '::before').opacity,
-      }));
+      const before = await loc.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        const bf = getComputedStyle(el, '::before');
+        return {
+          opacity: cs.opacity,
+          cursor: cs.cursor,
+          transform: cs.transform,
+          bg: cs.backgroundColor,
+          beforeOpacity: bf.opacity,
+        };
+      });
+      assert.equal(before.opacity, '0.45', `${kind} (${theme}): expected disabled opacity 0.45`);
+      assert.equal(before.cursor, 'default', `${kind} (${theme}): expected disabled cursor default`);
+
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
       await page.mouse.down();
       let pressed;
@@ -390,35 +354,75 @@ browserTest(
       } finally {
         await page.mouse.up();
       }
-      assert.equal(
-        pressed.transform,
-        'none',
-        `${kind} (reduced-motion): scale must be dropped under prefers-reduced-motion: reduce`,
-      );
+      assert.equal(pressed.transform, 'none', `${kind} (${theme}): disabled control must not scale on press`);
+      assert.equal(pressed.bg, before.bg, `${kind} (${theme}): disabled control must not change fill on press`);
       if (usesBefore) {
         assert.equal(
           pressed.beforeOpacity,
-          '1',
-          `${kind} (reduced-motion): colour highlight must stay under prefers-reduced-motion: reduce`,
-        );
-      } else {
-        assert.notEqual(
-          pressed.bg,
-          before.bg,
-          `${kind} (reduced-motion): colour step must stay under prefers-reduced-motion: reduce`,
+          '0',
+          `${kind} (${theme}): disabled icon button must not show round highlight on press`,
         );
       }
     }
+  });
+}
 
-    assert.deepEqual(tracker.consoleErrors, [], `Unexpected console errors: ${tracker.consoleErrors.join('; ')}`);
-    assert.deepEqual(tracker.pageErrors, [], `Unexpected page errors: ${tracker.pageErrors.join('; ')}`);
-    await ctx.close();
-  } finally {
-    await browser.close();
-    await server.stop();
+// Colour step stays, scale does not.
+buttonFixtureTest('press feedback obeys reduced motion', async ({ page, tracker }) => {
+  tracker.setStep('reduced-motion press feedback');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = 'dark';
+  });
+  await waitForLayoutSettled(page, 2);
+  for (const kind of [
+    'btn',
+    'btn-primary',
+    'btn-icon',
+    'chip-btn',
+    'tabs-btn',
+    'swipe-danger',
+    'update-note-dismiss',
+    'ov-strip',
+    'ov-unreported',
+    'ov-pending',
+  ]) {
+    const loc = page.locator(`[data-kind="${kind}"]`);
+    const usesBefore = (await loc.getAttribute('data-uses-before')) === '1';
+    await loc.scrollIntoViewIfNeeded();
+    const box = await loc.boundingBox();
+    const before = await loc.evaluate((el) => ({
+      bg: getComputedStyle(el).backgroundColor,
+      beforeOpacity: getComputedStyle(el, '::before').opacity,
+    }));
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    let pressed;
+    try {
+      pressed = await readButtonStyleNextFrame(loc);
+    } finally {
+      await page.mouse.up();
+    }
+    assert.equal(
+      pressed.transform,
+      'none',
+      `${kind} (reduced-motion): scale must be dropped under prefers-reduced-motion: reduce`,
+    );
+    if (usesBefore) {
+      assert.equal(
+        pressed.beforeOpacity,
+        '1',
+        `${kind} (reduced-motion): colour highlight must stay under prefers-reduced-motion: reduce`,
+      );
+    } else {
+      assert.notEqual(
+        pressed.bg,
+        before.bg,
+        `${kind} (reduced-motion): colour step must stay under prefers-reduced-motion: reduce`,
+      );
+    }
   }
-  },
-);
+});
 
 browserTest(
   'UI craft: focus rings on .tabs and .filters fit fully inside their scroll containers and follow element shapes',

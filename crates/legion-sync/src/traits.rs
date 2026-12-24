@@ -15,6 +15,7 @@ use legion_xfer::{EntryKind, Hash, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SyncError};
+use crate::flush::Flush;
 use crate::model::{
     BinEntry, DeferredItem, FetchOptions, FolderId, FolderMarker, FolderMeta, HandshakeHello,
     HeldBackRecord, IndexRecord, MemberId, PageLimit, PeerCursor, PeerHandshake, PendingOp,
@@ -170,6 +171,7 @@ pub trait InstanceTokenStore {
 #[derive(Debug, Clone)]
 pub struct FileInstanceTokenStore {
     state_dir: PathBuf,
+    flush: Flush,
 }
 
 impl FileInstanceTokenStore {
@@ -177,6 +179,7 @@ impl FileInstanceTokenStore {
     pub fn new(state_dir: impl AsRef<Path>) -> Self {
         Self {
             state_dir: state_dir.as_ref().to_path_buf(),
+            flush: Flush::here(),
         }
     }
 
@@ -212,7 +215,7 @@ impl InstanceTokenStore for FileInstanceTokenStore {
         let path = self.token_path(folder_id)?;
         std::fs::create_dir_all(&self.state_dir)
             .map_err(|err| SyncError::from_io(Some(self.state_dir.display().to_string()), err))?;
-        write_sync_state(&path, format!("{token}\n").as_bytes())
+        write_sync_state(&path, format!("{token}\n").as_bytes(), self.flush.waits())
             .map_err(|err| SyncError::from_os(Some(path.display().to_string()), err))?;
         Ok(())
     }

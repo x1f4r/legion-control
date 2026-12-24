@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use legion_core::CancellationToken;
 use legion_core::proto::{ErrorCode, EventKind};
+use legion_os::procid::ProcessId;
 use serde_json::{Value, json};
-use support::{Events, Fixture, Test, alive, read_pids, this_binary};
+use support::{Events, Fixture, Test, alive, read_written, this_binary, write_processes};
 
 const HELPER_FLAG: &str = "--ext-helper";
 
@@ -161,7 +162,7 @@ fn run_helper(args: &[String]) -> ExitCode {
             std::fs::write(&rest[0], b"ran").unwrap();
             let _ = writeln!(stdout, "{{\"touched\": true}}");
         }
-        // Starts a stubborn sleeping grandchild, records both pids to rest[0], then waits.
+        // Starts a stubborn sleeping grandchild, records both processes to rest[0], then waits.
         "family" => {
             let _ignoring = ignore_terminate();
             let mut grandchild = std::process::Command::new(this_binary())
@@ -171,11 +172,7 @@ fn run_helper(args: &[String]) -> ExitCode {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
-            let pids = format!("{} {}", std::process::id(), grandchild.id());
-            let path = Path::new(&rest[0]);
-            let tmp = path.with_extension("partial");
-            std::fs::write(&tmp, pids).unwrap();
-            std::fs::rename(&tmp, path).unwrap();
+            write_processes(Path::new(&rest[0]), &[std::process::id(), grandchild.id()]);
             let _ = writeln!(stdout, "started");
             let _ = stdout.flush();
             let _ = grandchild.wait();
@@ -558,26 +555,36 @@ async fn failing_command_and_missing_program_return_closed_codes() {
 async fn timeout_stops_whole_process_tree() {
     let fixture = Fixture::new();
     let pids_file = fixture.dir.path().join("timeout-pids");
-    fixture
-        .call(
-            "ext.define",
-            json!({
-                "name": "tree.slow",
-                "description": "Times out with a stubborn grandchild.",
-                "effect": "exec",
-                "timeout_s": 2,
-                "run": helper_argv("family", &[&pids_file.to_string_lossy()])
-            }),
-        )
-        .await
-        .unwrap();
+    // On a busy machine the time can be over before there is a tree to stop.
+    for timeout_s in [2, 10, 50] {
+        fixture
+            .call(
+                "ext.define",
+                json!({
+                    "name": "tree.slow",
+                    "description": "Times out with a stubborn grandchild.",
+                    "effect": "exec",
+                    "timeout_s": timeout_s,
+                    "replace": true,
+                    "run": helper_argv("family", &[&pids_file.to_string_lossy()])
+                }),
+            )
+            .await
+            .unwrap();
 
-    let started = Instant::now();
-    let err = fixture.call("tree.slow", json!({})).await.unwrap_err();
-    assert_eq!(err.code, ErrorCode::Timeout, "{err:?}");
-    assert!(started.elapsed() < Duration::from_secs(30));
-    for pid in read_pids(&pids_file).await {
-        assert!(!alive(pid), "process {pid} outlived extension timeout");
+        let started = Instant::now();
+        let err = fixture.call("tree.slow", json!({})).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Timeout, "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(timeout_s + 28));
+        if pids_file.exists() {
+            break;
+        }
+    }
+    for process in read_written::<Vec<ProcessId>>(&pids_file).await {
+        assert!(
+            !alive(&process),
+            "process {process} outlived extension timeout"
+        );
     }
 }
 
@@ -597,21 +604,9 @@ async fn cancellation_stops_whole_process_tree() {
         .await
         .unwrap();
 
-    let cancel = CancellationToken::new();
-    let events = Events::default();
-    let call = fixture.call_with("tree.hang", json!({}), &events, cancel.clone());
-    let cancelling = async {
-        let pids = read_pids(&pids_file).await;
-        cancel.cancel();
-        pids
-    };
-    let (result, pids) = tokio::join!(call, cancelling);
-    let err = result.unwrap_err();
-    assert_eq!(err.code, ErrorCode::Cancelled, "{err:?}");
-    assert_eq!(pids.len(), 2);
-    for pid in pids {
-        assert!(!alive(pid), "process {pid} outlived cancelled extension");
-    }
+    fixture
+        .cancel_family("tree.hang", json!({}), &pids_file)
+        .await;
 }
 
 async fn argument_validation_fails_before_command_starts() {

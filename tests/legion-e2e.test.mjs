@@ -14,6 +14,7 @@ import {
   redactSecrets,
   shouldRunStep,
   validateThumbReply,
+  waitsOutPower,
   windowsForcedCommandError,
 } from '../scripts/legion-e2e.mjs';
 
@@ -47,6 +48,27 @@ test('only hosted GitHub PR jobs shorten the real power countdown and bound each
   }
   for (const invalid of [undefined, '600', 89, 90.5]) {
     assert.throws(() => realPowerTiming(invalid, pr), /safe delay/);
+  }
+});
+
+test('the cancelled power actions are waited out unless a pull request leaves their code alone', () => {
+  const pr = { GITHUB_EVENT_NAME: 'pull_request' };
+  assert.equal(waitsOutPower(pr, ['crates/legion-tools/src/fav.rs', 'apps/ui/app.js']), false);
+  for (const file of [
+    'crates/legion-tools/src/power.rs', 'crates/legion-tools/src/power/delay.rs', 'crates/legion-tools/src/job.rs',
+    'crates/legion-os/src/detach/unix.rs', 'crates/legion-cli/src/main.rs', 'Cargo.lock',
+    'scripts/legion-e2e.mjs', '.github/workflows/legion-e2e.yml',
+  ]) {
+    assert.equal(waitsOutPower(pr, ['apps/ui/app.js', file]), true, file);
+  }
+  // Unknown changes and every other kind of run wait.
+  for (const changed of [null, undefined, []]) assert.equal(waitsOutPower(pr, changed), true);
+  // Of the two shells of Windows, one waits.
+  assert.equal(waitsOutPower({ ...pr, E2E_SHELL: 'powershell' }, ['Cargo.lock']), true);
+  assert.equal(waitsOutPower({ ...pr, E2E_SHELL: 'cmd' }, ['Cargo.lock']), false);
+  assert.equal(waitsOutPower({ GITHUB_EVENT_NAME: 'push', E2E_SHELL: 'cmd' }, ['Cargo.lock']), true);
+  for (const event of ['workflow_dispatch', 'schedule', undefined]) {
+    assert.equal(waitsOutPower({ GITHUB_EVENT_NAME: event }, ['apps/ui/app.js']), true, String(event));
   }
 });
 

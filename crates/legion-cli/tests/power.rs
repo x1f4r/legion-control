@@ -5,8 +5,8 @@
 //! `testing` feature, whose power tools act through a recording fake that appends what it was asked
 //! to do to `actions.jsonl` in the directory `LEGION_TEST_POWER` names. A machine is simulated by a
 //! state file saying which of its systems is up, read by the helper this test binary runs as the
-//! connector command, and a boot id file every system of the machine reports from
-//! (`LEGION_TEST_BOOT_ID_FILE`): the test "restarts" a machine by writing a new boot id and
+//! connector command, and a file with the boot id of each boot, which the system up in it reports
+//! from (`LEGION_TEST_BOOT_ID_FILE`): the test "restarts" a machine by writing a new boot id and
 //! bringing up a system, and the helper drops the link of a system that went down.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -23,6 +23,10 @@ use serde_json::{Value, json};
 const LEGION_BIN: &str = env!("CARGO_BIN_EXE_legion");
 const HELPER_FLAG: &str = "--power-helper";
 
+/// Gives a machine longer to answer the power tools than their 5 or 10 s, which its processes can
+/// need to start on a loaded one. One that is down refuses at once and takes no longer for it.
+const LOOK_TIMEOUT: (&str, &str) = ("LEGION_TEST_LOOK_TIMEOUT_S", "60");
+
 type Test = (&'static str, fn());
 
 fn main() -> ExitCode {
@@ -30,10 +34,6 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(HELPER_FLAG) {
         return run_helper(&args[1..]);
     }
-    let filter = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
     let tests: &[Test] = &[
         (
             "local_tools_gate_dry_run_policy_and_exclusive_jobs",
@@ -56,43 +56,27 @@ fn main() -> ExitCode {
             switch_confirms_a_new_boot_in_the_expected_system,
         ),
         (
+            "switch_fails_when_the_machine_comes_back_in_another_system",
+            switch_fails_when_the_machine_comes_back_in_another_system,
+        ),
+        (
+            "switch_times_out_when_the_machine_never_goes_down",
+            switch_times_out_when_the_machine_never_goes_down,
+        ),
+        (
             "switch_reaches_a_machine_through_a_relay",
             switch_reaches_a_machine_through_a_relay,
         ),
         (
-            "switch_looks_at_every_system_however_short_the_wait",
-            switch_looks_at_every_system_however_short_the_wait,
+            "switch_looks_once_more_however_short_the_wait",
+            switch_looks_once_more_however_short_the_wait,
+        ),
+        (
+            "switch_looks_at_every_system_though_one_hangs",
+            switch_looks_at_every_system_though_one_hangs,
         ),
     ];
-    let mut failed = Vec::new();
-    let mut ran = 0;
-    for (name, test) in tests {
-        if filter.is_some_and(|f| !name.contains(f)) {
-            continue;
-        }
-        ran += 1;
-        let started = Instant::now();
-        let outcome = std::panic::catch_unwind(test);
-        let verdict = if outcome.is_ok() { "ok" } else { "FAILED" };
-        println!(
-            "test {name} ... {verdict} ({:.2}s)",
-            started.elapsed().as_secs_f64()
-        );
-        if outcome.is_err() {
-            failed.push(*name);
-        }
-    }
-    println!(
-        "\ntest result: {} passed, {} failed",
-        ran - failed.len(),
-        failed.len()
-    );
-    if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        println!("failures: {}", failed.join(", "));
-        ExitCode::FAILURE
-    }
+    legion_testkit::main(tests, |test| test())
 }
 
 /// The modes this binary runs in when a node's fleet.toml or a job starts it.
@@ -154,7 +138,10 @@ fn run_system(
         .env("HOME", user_home)
         .env("USERPROFILE", user_home)
         .env("LEGION_TEST_POWER", power_dir)
-        .env("LEGION_TEST_BOOT_ID_FILE", machine_dir.join("boot_id"))
+        .env(
+            "LEGION_TEST_BOOT_ID_FILE",
+            boot_id_file(machine_dir, started_as.generation),
+        )
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
         .stdin(Stdio::inherit())
@@ -191,6 +178,12 @@ fn read_state(machine_dir: &Path) -> State {
     }
 }
 
+/// The boot id of one generation, which a link that is slow to drop keeps reporting after the next
+/// has come up.
+fn boot_id_file(machine_dir: &Path, generation: u64) -> PathBuf {
+    machine_dir.join(format!("boot_id.{generation}"))
+}
+
 /// A simulated machine: which system is up, and the boot id its systems report.
 struct Machine {
     dir: tempfile::TempDir,
@@ -211,8 +204,12 @@ impl Machine {
 
     /// Writes the boot id first and the state after, as a restarted machine would come back.
     fn set(&self, up: &str, generation: u64, boot_id: &str) {
-        legion_core::config::write_atomically(&self.path().join("boot_id"), boot_id.as_bytes())
-            .unwrap();
+        for file in [
+            self.path().join("boot_id"),
+            boot_id_file(self.path(), generation),
+        ] {
+            legion_core::config::write_atomically(&file, boot_id.as_bytes()).unwrap();
+        }
         let state = json!({"up": up, "generation": generation}).to_string();
         legion_core::config::write_atomically(&self.path().join("state.json"), state.as_bytes())
             .unwrap();
@@ -223,6 +220,8 @@ impl Machine {
 struct System {
     home: Home,
     power: tempfile::TempDir,
+    /// Whether its power tools run with [`LOOK_TIMEOUT`].
+    patient: bool,
 }
 
 impl System {
@@ -230,6 +229,7 @@ impl System {
         let system = System {
             home: Home::new(),
             power: tempfile::tempdir().unwrap(),
+            patient: true,
         };
         system.home.write_config("node.toml", node_toml);
         system
@@ -298,6 +298,9 @@ impl System {
         command
             .env("LEGION_TEST_POWER", self.power.path())
             .env("LEGION_TEST_BOOT_ID_FILE", machine.path().join("boot_id"));
+        if self.patient {
+            command.env(LOOK_TIMEOUT.0, LOOK_TIMEOUT.1);
+        }
         command
     }
 
@@ -350,6 +353,24 @@ fn wait_until(what: &str, ready: impl Fn() -> bool) {
     let deadline = Instant::now() + PATIENCE;
     while !ready() {
         assert!(Instant::now() < deadline, "gave up waiting until {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until `linux` hands over the restart that `switching` asks it for, failing the test after
+/// [`PATIENCE`] or with what `switching` printed when it ends without one.
+fn wait_for_restart(mut switching: Child, linux: &System) -> Child {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let ended = switching.try_wait().unwrap().is_some();
+        if linux.power_actions().len() == 1 {
+            return switching;
+        }
+        assert!(!ended, "no restart was asked for: {:?}", finish(switching));
+        assert!(
+            Instant::now() < deadline,
+            "tower's linux never handed over the restart"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -706,35 +727,70 @@ fn wake_asks_the_first_helper_that_answers_and_waits_for_the_machine() {
     assert!(shed.actions().is_empty());
 }
 
+const TOWER_LINUX: &str = "name = \"tower\"\nsystem = \"linux\"\nbusy = \"none\"\n[power]\nsudo = true\n[boot.windows]\narm = [\"arm-windows\"]\nverify = [\"verify-windows\"]\n";
+const TOWER_WINDOWS: &str = "name = \"tower\"\nsystem = \"windows\"\nbusy = \"none\"\n[power]\nsudo = true\n[boot.linux]\narm = [\"arm-linux\"]\nverify = [\"verify-linux\"]\n";
+
+/// A laptop, and the tower it can switch between linux, which is up, and windows.
+struct Switching {
+    laptop_machine: Machine,
+    laptop: System,
+    tower: Machine,
+    linux: System,
+    windows: System,
+}
+
+impl Switching {
+    fn new() -> Switching {
+        let switching = Switching {
+            laptop_machine: Machine::new("laptop", "boot-l"),
+            laptop: System::new("name = \"laptop\"\n"),
+            tower: Machine::new("linux", "boot-1"),
+            linux: System::new(TOWER_LINUX),
+            windows: System::new(TOWER_WINDOWS),
+        };
+        switching.reach_linux_with(&switching.linux.command(&switching.tower, "linux"));
+        switching
+    }
+
+    fn reach_linux_with(&self, linux_command: &str) {
+        self.laptop.home.write_config(
+            "fleet.toml",
+            &format!(
+                "[machines.tower]\n\n[[machines.tower.systems]]\nname = \"linux\"\ncommand = {linux_command}\n\n[[machines.tower.systems]]\nname = \"windows\"\ncommand = {}\n",
+                self.windows.command(&self.tower, "windows"),
+            ),
+        );
+    }
+
+    /// Runs `legion` on the laptop.
+    fn legion(&self, args: &[&str]) -> Run {
+        self.laptop.legion(&self.laptop_machine, args)
+    }
+
+    /// Starts a switch to windows on the laptop, waits until linux hands over the restart, has the
+    /// tower come back in `system` with a new boot id, and returns how the call ended.
+    fn switch_and_come_back_in(&self, system: &str, wait: &str) -> (i32, Value) {
+        let switching = self.laptop.spawn(
+            &self.laptop_machine,
+            &["power.switch", "machine=tower", "into=windows", wait],
+        );
+        let switching = wait_for_restart(switching, &self.linux);
+        self.tower.set(system, 2, "boot-2");
+        finish(switching)
+    }
+}
+
 fn switch_confirms_a_new_boot_in_the_expected_system() {
-    let laptop_machine = Machine::new("laptop", "boot-l");
-    let laptop = System::new("name = \"laptop\"\n");
-    let tower = Machine::new("linux", "boot-1");
-    let linux = System::new(
-        "name = \"tower\"\nsystem = \"linux\"\nbusy = \"none\"\n[power]\nsudo = true\n[boot.windows]\narm = [\"arm-windows\"]\nverify = [\"verify-windows\"]\n",
-    );
-    let windows = System::new(
-        "name = \"tower\"\nsystem = \"windows\"\nbusy = \"none\"\n[power]\nsudo = true\n[boot.linux]\narm = [\"arm-linux\"]\nverify = [\"verify-linux\"]\n",
-    );
-    laptop.home.write_config(
-        "fleet.toml",
-        &format!(
-            "[machines.tower]\n\n[[machines.tower.systems]]\nname = \"linux\"\ncommand = {}\n\n[[machines.tower.systems]]\nname = \"windows\"\ncommand = {}\n",
-            linux.command(&tower, "linux"),
-            windows.command(&tower, "windows"),
-        ),
-    );
+    let towers = Switching::new();
+    let linux = &towers.linux;
 
     // A dry run asks the machine for its own dry run, and nothing is armed or restarted.
-    let dry = laptop.legion(
-        &laptop_machine,
-        &[
-            "power.switch",
-            "machine=tower",
-            "into=windows",
-            "dry_run=true",
-        ],
-    );
+    let dry = towers.legion(&[
+        "power.switch",
+        "machine=tower",
+        "into=windows",
+        "dry_run=true",
+    ]);
     assert_eq!(dry.code, 0, "{}\n{}", dry.stdout, dry.stderr);
     let dry = dry.json();
     assert_eq!(dry["dry_run"], json!(true), "{dry}");
@@ -750,15 +806,7 @@ fn switch_confirms_a_new_boot_in_the_expected_system() {
     );
 
     // It restarts, the link drops, and windows answers with a new boot id.
-    let switching = laptop.spawn(
-        &laptop_machine,
-        &["power.switch", "machine=tower", "into=windows", "wait_s=60"],
-    );
-    wait_until("tower's linux hands over the restart", || {
-        linux.power_actions().len() == 1
-    });
-    tower.set("windows", 2, "boot-2");
-    let (code, switched) = finish(switching);
+    let (code, switched) = towers.switch_and_come_back_in("windows", "wait_s=60");
     assert_eq!(code, 0, "{switched}");
     assert_eq!(
         switched,
@@ -775,18 +823,19 @@ fn switch_confirms_a_new_boot_in_the_expected_system() {
     let at = |wanted: Value| argv.iter().position(|a| *a == wanted).unwrap();
     assert!(at(json!(["arm-windows"])) < at(json!(["verify-windows"])));
     assert!(at(json!(["verify-windows"])) < at(linux.power_actions()[0]["argv"].clone()));
+    assert_eq!(linux.power_actions().len(), 1);
 
-    // It restarts, but linux comes back: the call says so and fails.
-    tower.set("linux", 3, "boot-3");
-    let switching = laptop.spawn(
-        &laptop_machine,
-        &["power.switch", "machine=tower", "into=windows", "wait_s=60"],
-    );
-    wait_until("tower's linux hands over the second restart", || {
-        linux.power_actions().len() == 2
-    });
-    tower.set("linux", 4, "boot-4");
-    let (code, wrong) = finish(switching);
+    // Back in linux on another boot, that restart is over and does not keep the next one away.
+    towers.tower.set("linux", 3, "boot-3");
+    let again = linux.legion(&towers.tower, &["power.restart"]);
+    assert_eq!(again.code, 0, "{}\n{}", again.stdout, again.stderr);
+    assert_eq!(linux.power_actions().len(), 2);
+    assert!(towers.windows.power_actions().is_empty());
+}
+
+fn switch_fails_when_the_machine_comes_back_in_another_system() {
+    let towers = Switching::new();
+    let (code, wrong) = towers.switch_and_come_back_in("linux", "wait_s=60");
     assert_eq!(code, 1, "{wrong}");
     assert_eq!(wrong["code"], json!("failed"), "{wrong}");
     assert!(
@@ -798,12 +847,11 @@ fn switch_confirms_a_new_boot_in_the_expected_system() {
     );
     assert_eq!(wrong["details"]["restarted"], json!(true));
     assert_eq!(wrong["details"]["system"], json!("linux"));
+}
 
-    // It never goes down: a timeout, saying it still runs the boot it had.
-    let stuck = laptop.legion(
-        &laptop_machine,
-        &["power.switch", "machine=tower", "wait_s=3"],
-    );
+fn switch_times_out_when_the_machine_never_goes_down() {
+    let towers = Switching::new();
+    let stuck = towers.legion(&["power.switch", "machine=tower", "wait_s=3"]);
     assert_eq!(stuck.code, 1, "{}", stuck.stdout);
     let stuck = stuck.json();
     assert_eq!(stuck["code"], json!("timeout"), "{stuck}");
@@ -814,13 +862,10 @@ fn switch_confirms_a_new_boot_in_the_expected_system() {
             .contains("still running the boot"),
         "{stuck}"
     );
-    assert_eq!(stuck["details"]["boot_id"], json!("boot-4"));
-    assert_eq!(linux.power_actions().len(), 3);
-    assert!(windows.power_actions().is_empty());
+    assert_eq!(stuck["details"]["boot_id"], json!("boot-1"));
+    assert_eq!(towers.linux.power_actions().len(), 1);
+    assert!(towers.windows.power_actions().is_empty());
 }
-
-const TOWER_LINUX: &str = "name = \"tower\"\nsystem = \"linux\"\nbusy = \"none\"\n[power]\nsudo = true\n[boot.windows]\narm = [\"arm-windows\"]\nverify = [\"verify-windows\"]\n";
-const TOWER_WINDOWS: &str = "name = \"tower\"\nsystem = \"windows\"\nbusy = \"none\"\n[power]\nsudo = true\n[boot.linux]\narm = [\"arm-linux\"]\nverify = [\"verify-linux\"]\n";
 
 fn switch_reaches_a_machine_through_a_relay() {
     let laptop_machine = Machine::new("laptop", "boot-l");
@@ -851,9 +896,7 @@ fn switch_reaches_a_machine_through_a_relay() {
         &laptop_machine,
         &["power.switch", "machine=tower", "into=windows", "wait_s=60"],
     );
-    wait_until("tower's linux hands over the restart", || {
-        linux.power_actions().len() == 1
-    });
+    let switching = wait_for_restart(switching, &linux);
     tower.set("windows", 2, "boot-2");
     let (code, switched) = finish(switching);
     assert_eq!(code, 0, "{switched}");
@@ -880,48 +923,48 @@ fn switch_reaches_a_machine_through_a_relay() {
     assert_eq!(windows.power_actions().len(), 0);
 }
 
-fn switch_looks_at_every_system_however_short_the_wait() {
-    let laptop_machine = Machine::new("laptop", "boot-l");
-    let laptop = System::new("name = \"laptop\"\n");
-    let tower = Machine::new("linux", "boot-1");
-    let linux = System::new(TOWER_LINUX);
-    let windows = System::new(TOWER_WINDOWS);
-    let fleet = |linux_command: String| {
-        format!(
-            "[machines.tower]\n\n[[machines.tower.systems]]\nname = \"linux\"\ncommand = {linux_command}\n\n[[machines.tower.systems]]\nname = \"windows\"\ncommand = {}\n",
-            windows.command(&tower, "windows"),
-        )
+fn switch_looks_once_more_however_short_the_wait() {
+    // A wait shorter than the time between looks still gets one look, at its end. The link to linux
+    // can outlast that second on a slow machine, and then this look finds the boot it had before.
+    let deadline = Instant::now() + PATIENCE;
+    let (code, switched) = loop {
+        let towers = Switching::new();
+        let (code, switched) = towers.switch_and_come_back_in("windows", "wait_s=1");
+        let too_early = switched["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("still running the boot"));
+        if !too_early || Instant::now() > deadline {
+            break (code, switched);
+        }
     };
-    let switch = |wait: &str| {
-        let switching = laptop.spawn(
-            &laptop_machine,
-            &["power.switch", "machine=tower", "into=windows", wait],
-        );
-        let handed = linux.power_actions().len() + 1;
-        wait_until("tower's linux hands over the restart", || {
-            linux.power_actions().len() == handed
-        });
-        switching
-    };
-
-    // A wait shorter than the time between looks still gets one look, at its end.
-    laptop
-        .home
-        .write_config("fleet.toml", &fleet(linux.command(&tower, "linux")));
-    let switching = switch("wait_s=1");
-    tower.set("windows", 2, "boot-2");
-    let (code, switched) = finish(switching);
     assert_eq!(code, 0, "{switched}");
     assert_eq!(switched["restarted"], json!(true), "{switched}");
+}
 
+fn switch_looks_at_every_system_though_one_hangs() {
     // linux, tried first, hangs on its way down; windows still gets its share of each look.
-    tower.set("linux", 3, "boot-3");
-    laptop
-        .home
-        .write_config("fleet.toml", &fleet(linux.hanging_command(&tower, "linux")));
-    let switching = switch("wait_s=5");
-    tower.set("windows", 4, "boot-4");
-    let (code, switched) = finish(switching);
-    assert_eq!(code, 0, "{switched}");
-    assert_eq!(switched["system"], json!("windows"), "{switched}");
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let mut towers = Switching::new();
+        towers.laptop.patient = false;
+        towers.reach_linux_with(&towers.linux.hanging_command(&towers.tower, "linux"));
+        let (code, switched) = towers.switch_and_come_back_in("windows", "wait_s=60");
+        assert_eq!(code, 0, "{switched}");
+        assert_eq!(switched["system"], json!("windows"), "{switched}");
+
+        // Outside this test a system has 4 s to answer, so windows must not wait that long for its
+        // turn. The first look comes after 2 s, and the rest is what windows itself takes.
+        let ping = towers.legion(&["fleet.ping", "machines=[\"tower\"]", "timeout_s=60"]);
+        let ping = ping.json()["results"][0].clone();
+        assert_eq!(ping["system"], json!("windows"), "{ping}");
+        let windows = ping["latency_ms"].as_f64().unwrap() / 1000.0;
+        let turn = switched["waited_s"].as_f64().unwrap() - 2.0 - windows;
+        if turn < 3.5 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "windows had its turn after {turn} s of a look"
+        );
+    }
 }

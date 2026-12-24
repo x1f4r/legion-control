@@ -131,11 +131,7 @@ impl Registry {
         O: Serialize + 'static,
         F: for<'a> Handler<'a, A, O>,
     {
-        // The name is known without forcing this function's schema.
-        self.add_named(
-            name.to_owned(),
-            FnTool::new(name, effect, description, handler),
-        );
+        self.add(FnTool::new(name, effect, description, handler));
     }
 
     /// Adds a tool that implements [`Tool`] itself.
@@ -143,16 +139,12 @@ impl Registry {
     /// # Panics
     ///
     /// As [`Registry::add_fn`]. Tools defined at run time go through [`Registry::try_add`].
-    pub fn add(&mut self, tool: impl Tool) {
-        self.add_named(tool.spec().name.clone(), tool);
-    }
-
     #[allow(
         clippy::panic,
         reason = "a built-in tool's name is fixed in the code that adds it"
     )]
-    fn add_named(&mut self, name: String, tool: impl Tool) {
-        if let Err(error) = self.insert(name, tool) {
+    pub fn add(&mut self, tool: impl Tool) {
+        if let Err(error) = self.try_add(tool) {
             panic!("{}", error.message);
         }
     }
@@ -160,10 +152,8 @@ impl Registry {
     /// Adds a tool, or says why it cannot be added: its name is not `family.verb` in lower case,
     /// or a tool already has it.
     pub fn try_add(&mut self, tool: impl Tool) -> Result<(), ErrorBody> {
-        self.insert(tool.spec().name.clone(), tool)
-    }
-
-    fn insert(&mut self, name: String, tool: impl Tool) -> Result<(), ErrorBody> {
+        // The name is known without forcing a built-in tool's schema.
+        let name = tool.name().to_owned();
         if !is_tool_name(&name) {
             return Err(ErrorBody::new(
                 legion_proto::ErrorCode::InvalidArgs,

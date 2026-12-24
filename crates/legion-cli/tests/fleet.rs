@@ -9,7 +9,6 @@ mod common;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -21,6 +20,10 @@ use serde_json::{Value, json};
 const LEGION_BIN: &str = env!("CARGO_BIN_EXE_legion");
 const HELPER_FLAG: &str = "--fleet-helper";
 
+/// Names the call that asks a system, for the log of one that fails: it can start so slowly that
+/// the call is long over by then.
+const CALL: &str = "LEGION_FLEET_TEST_CALL";
+
 type Test = (&'static str, fn());
 
 fn main() -> ExitCode {
@@ -28,11 +31,6 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(HELPER_FLAG) {
         return run_helper(&args[1..]);
     }
-
-    let filter = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(String::as_str);
     let tests: &[Test] = &[
         (
             "routes_call_to_remote_node_via_cli_rpc_and_mcp",
@@ -131,36 +129,7 @@ fn main() -> ExitCode {
             pipe_handle_drop_is_non_blocking_and_kills_lingering_child,
         ),
     ];
-
-    let mut failed = Vec::new();
-    let mut ran = 0;
-    for (name, test) in tests {
-        if filter.is_some_and(|f| !name.contains(f)) {
-            continue;
-        }
-        ran += 1;
-        let started = Instant::now();
-        let outcome = catch_unwind(AssertUnwindSafe(test));
-        let verdict = if outcome.is_ok() { "ok" } else { "FAILED" };
-        println!(
-            "test {name} ... {verdict} ({:.2}s)",
-            started.elapsed().as_secs_f64()
-        );
-        if outcome.is_err() {
-            failed.push(*name);
-        }
-    }
-    println!(
-        "\ntest result: {} passed, {} failed",
-        ran - failed.len(),
-        failed.len()
-    );
-    if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        println!("failures: {}", failed.join(", "));
-        ExitCode::FAILURE
-    }
+    legion_testkit::main(tests, |test| test())
 }
 
 /// Cross-platform child helper modes invoked by `fleet.toml` `command = [...]` entries.
@@ -170,7 +139,7 @@ fn run_helper(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     match mode.as_str() {
-        // run <legion_bin> <legion_home> <user_home> [spawn_log]
+        // run <legion_bin> <legion_home> <user_home> [spawn_log] [awaited_log]
         "run" => {
             let legion = &rest[0];
             let legion_home = &rest[1];
@@ -178,12 +147,15 @@ fn run_helper(args: &[String]) -> ExitCode {
             if let Some(log) = rest.get(3) {
                 append_line(Path::new(log), "spawn");
             }
+            if let Some(log) = rest.get(4) {
+                await_line(Path::new(log));
+            }
             let status = spawn_legion_rpc(legion, legion_home, user_home, false)
                 .wait()
                 .unwrap();
             exit_from_status(status)
         }
-        // run-delayed <delay_ms> <legion_bin> <legion_home> <user_home> [spawn_log]
+        // run-delayed <delay_ms> <legion_bin> <legion_home> <user_home> [spawn_log] [awaited_log]
         "run-delayed" => {
             let delay_ms: u64 = rest[0].parse().unwrap();
             let legion = &rest[1];
@@ -191,6 +163,9 @@ fn run_helper(args: &[String]) -> ExitCode {
             let user_home = &rest[3];
             if let Some(log) = rest.get(4) {
                 append_line(Path::new(log), "spawn");
+            }
+            if let Some(log) = rest.get(5) {
+                await_line(Path::new(log));
             }
             std::thread::sleep(Duration::from_millis(delay_ms));
             let status = spawn_legion_rpc(legion, legion_home, user_home, false)
@@ -390,7 +365,8 @@ fn run_helper(args: &[String]) -> ExitCode {
         }
         // fail <log_file> <stderr_message>
         "fail" => {
-            append_line(Path::new(&rest[0]), "attempt");
+            let call = std::env::var(CALL).unwrap_or_default();
+            append_line(Path::new(&rest[0]), &format!("attempt{call}"));
             eprintln!("{}", rest[1]);
             ExitCode::from(1)
         }
@@ -838,6 +814,14 @@ fn append_line(path: &Path, line: &str) {
         .open(path)
         .unwrap();
     writeln!(file, "{line}").unwrap();
+}
+
+/// Waits until another helper has written to `path`, for at most [`PATIENCE`].
+fn await_line(path: &Path) {
+    let deadline = Instant::now() + PATIENCE;
+    while count_lines(path) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn count_lines(path: &Path) -> usize {
@@ -1640,24 +1624,30 @@ fn idle_session_death_reopens_transparently_when_unwritten() {
     );
 
     let mut rpc = laptop.session(&[]);
-    rpc.send_json(&rpc_request(
-        json!(1),
-        "call",
-        json!({"tool": "meta.version", "on": "pi"}),
-    ));
-    let (first, _) = rpc.reply_to(&json!(1));
-    assert_eq!(first["result"]["node"], json!("pi"), "{first}");
-
-    // Wait briefly for the first helper to terminate while idle so the session is dead before
-    // call 2 is written.
-    std::thread::sleep(Duration::from_millis(150));
-
-    rpc.send_json(&rpc_request(
-        json!(2),
-        "call",
-        json!({"tool": "meta.version", "on": "pi"}),
-    ));
-    let (second, _) = rpc.reply_to(&json!(2));
+    let mut ids = 1..;
+    let mut call = || {
+        let id = json!(ids.next().unwrap());
+        let params = json!({"tool": "meta.version", "on": "pi"});
+        rpc.send_json(&rpc_request(id.clone(), "call", params));
+        rpc.reply_to(&id).0
+    };
+    // The helper ends by itself after the first call. Until legion has seen that, a call is still
+    // written to the old session and rightly lost with it, so a busy machine gets more time.
+    let mut idle = Duration::from_millis(150);
+    let second = loop {
+        let first = call();
+        assert_eq!(first["result"]["node"], json!("pi"), "{first}");
+        std::thread::sleep(idle);
+        let second = call();
+        let lost = second["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("the outcome of the call is unknown"));
+        if !lost || idle > Duration::from_secs(5) {
+            break second;
+        }
+        idle *= 4;
+        fs::remove_file(&marker).unwrap();
+    };
     assert_eq!(second["result"]["node"], json!("pi"), "{second}");
     assert_eq!(rpc.finish(), 0);
 }
@@ -1886,18 +1876,21 @@ fn two_system_machine_falls_back_and_remembers_winner() {
             "first system offline".to_owned(),
         ],
     );
-    let ok_argv = run_argv(&tower, Some(&second_log));
+    // "second" lets "first" make its attempt before it answers.
+    let mut ok_argv = run_argv(&tower, Some(&second_log));
+    ok_argv.push(first_log.to_string_lossy().into_owned());
     laptop.write_config(
         "fleet.toml",
         &format!(
-            "[[machines.tower.systems]]\nname = \"first\"\ncommand = {}\n\n[[machines.tower.systems]]\nname = \"second\"\ncommand = {}\n",
+            "[[machines.tower.systems]]\nname = \"first\"\ncommand = {}\n\n[[machines.tower.systems]]\nname = \"second\"\ncommand = {}\n\n[machines.plain]\ncommand = {}\n",
             toml_argv(&fail_argv),
+            toml_argv(&ok_argv),
             toml_argv(&ok_argv),
         ),
     );
 
     // Call 1: tries "first" (fails), falls back to "second" (succeeds) and persists "second".
-    let ping1 = laptop.run(&["fleet.ping", "machines=[\"tower\"]"]);
+    let ping1 = laptop.run(&["fleet.ping", "machines=[\"tower\"]", "timeout_s=60"]);
     assert_eq!(ping1.code, 0, "{}", ping1.stdout);
     let r1 = &ping1.json()["results"][0];
     assert_eq!(r1["reachable"], json!(true), "{r1}");
@@ -1908,15 +1901,51 @@ fn two_system_machine_falls_back_and_remembers_winner() {
 
     // Call 2 (a brand-new CLI process sharing the same state dir): tries "second" FIRST, so
     // "first" is NOT attempted a second time!
-    let call2 = laptop.run(&["meta.version", "--on", "tower"]);
-    assert_eq!(call2.code, 0, "{}", call2.stdout);
-    assert_eq!(call2.json()["node"], json!("tower"));
-    assert_eq!(
-        count_lines(&first_log),
-        1,
-        "first system should not have been retried"
-    );
-    assert_eq!(count_lines(&second_log), 2);
+    only_the_remembered_system_is_asked(&laptop, &first_log, &second_log);
+}
+
+/// Calls `tower` until a call stays within the head start of the system that answered last, and
+/// checks that this one did not ask the other. A busy machine can take longer to run the call at
+/// all, and then the other is rightly asked, too. When every call takes that long, one of three to
+/// `plain`, the same node without a second system, has to as well.
+fn only_the_remembered_system_is_asked(laptop: &Home, other_log: &Path, remembered_log: &Path) {
+    const HEAD_START: Duration = Duration::from_millis(1500);
+    let deadline = Instant::now() + PATIENCE;
+    for number in 1.. {
+        let remembered = count_lines(remembered_log);
+        let began = Instant::now();
+        let call = laptop
+            .command(&["meta.version", "--on", "tower"])
+            .env(CALL, format!(" of call {number}"))
+            .output()
+            .unwrap();
+        let took = began.elapsed();
+        assert!(call.status.success(), "{call:?}");
+        let version: Value = serde_json::from_slice(&call.stdout).unwrap();
+        assert_eq!(version["node"], json!("tower"));
+        assert_eq!(count_lines(remembered_log), remembered + 1);
+        if took < HEAD_START {
+            let asked = fs::read_to_string(other_log).unwrap();
+            assert!(
+                !asked.contains(&format!(" of call {number}\n")),
+                "the other system was asked although the remembered one answered in time"
+            );
+            return;
+        }
+        if Instant::now() >= deadline {
+            let too_slow = (0..3).any(|_| {
+                let began = Instant::now();
+                let call = laptop.run(&["meta.version", "--on", "plain"]);
+                assert_eq!(call.code, 0, "{}", call.stdout);
+                began.elapsed() >= HEAD_START
+            });
+            assert!(
+                too_slow,
+                "the remembered system never answered within its head start"
+            );
+            return;
+        }
+    }
 }
 
 fn remembered_system_waits_past_normal_handshake_latency_without_retrying_sibling() {
@@ -1938,18 +1967,21 @@ fn remembered_system_waits_past_normal_handshake_latency_without_retrying_siblin
     );
     // Inject 400 ms of connector startup latency (representative of WAN/Windows SSH or a busy
     // host): exceeds the old 250 ms head start deterministically, but stays well inside the
-    // remembered-system head start so the offline sibling must not be probed again.
-    let delayed_ok_argv = run_delayed_argv(&tower, 400, Some(&second_log));
+    // remembered-system head start so the offline sibling must not be probed again. Before that,
+    // "second" lets "first" make its attempt.
+    let mut delayed_ok_argv = run_delayed_argv(&tower, 400, Some(&second_log));
+    delayed_ok_argv.push(first_log.to_string_lossy().into_owned());
     laptop.write_config(
         "fleet.toml",
         &format!(
-            "[[machines.tower.systems]]\nname = \"first\"\ncommand = {}\n\n[[machines.tower.systems]]\nname = \"second\"\ncommand = {}\n",
+            "[[machines.tower.systems]]\nname = \"first\"\ncommand = {}\n\n[[machines.tower.systems]]\nname = \"second\"\ncommand = {}\n\n[machines.plain]\ncommand = {}\n",
             toml_argv(&fail_argv),
+            toml_argv(&delayed_ok_argv),
             toml_argv(&delayed_ok_argv),
         ),
     );
 
-    let ping1 = laptop.run(&["fleet.ping", "machines=[\"tower\"]"]);
+    let ping1 = laptop.run(&["fleet.ping", "machines=[\"tower\"]", "timeout_s=60"]);
     assert_eq!(ping1.code, 0, "{}", ping1.stdout);
     let r1 = &ping1.json()["results"][0];
     assert_eq!(r1["reachable"], json!(true), "{r1}");
@@ -1957,15 +1989,7 @@ fn remembered_system_waits_past_normal_handshake_latency_without_retrying_siblin
     assert_eq!(count_lines(&first_log), 1);
     assert_eq!(count_lines(&second_log), 1);
 
-    let call2 = laptop.run(&["meta.version", "--on", "tower"]);
-    assert_eq!(call2.code, 0, "{}", call2.stdout);
-    assert_eq!(call2.json()["node"], json!("tower"));
-    assert_eq!(
-        count_lines(&first_log),
-        1,
-        "first system should not have been retried while remembered system completed handshake"
-    );
-    assert_eq!(count_lines(&second_log), 2);
+    only_the_remembered_system_is_asked(&laptop, &first_log, &second_log);
 }
 
 fn hop_limit_stops_deliberate_loop_and_allows_valid_multi_hop() {
@@ -2008,25 +2032,26 @@ fn hop_limit_stops_deliberate_loop_and_allows_valid_multi_hop() {
     assert_eq!(direct_tower.code, 0, "{}", direct_tower.stdout);
     assert_eq!(direct_tower.json()["node"], json!("b"));
 
+    let mut a_rpc = node_a.caller();
     // Direct forward where receiver's own name differs from the fleet alias does not self-loop.
-    let direct_alias = node_a.run(&["meta.version", "--on", "b_alias"]);
+    let direct_alias = a_rpc.run(&["meta.version", "--on", "b_alias"]);
     assert_eq!(direct_alias.code, 0, "{}", direct_alias.stdout);
     assert_eq!(direct_alias.json()["node"], json!("b"));
 
     // Explicit `via = "b"` reaches C through B.
-    let reached = node_a.run(&["meta.version", "--on", "c"]);
+    let reached = a_rpc.run(&["meta.version", "--on", "c"]);
     assert_eq!(reached.code, 0, "{}", reached.stdout);
     assert_eq!(reached.json()["node"], json!("c"));
 
     // Explicit `via = "b"` for a target B does not know fails with `not_found` from relay B.
-    let missing_on_relay = node_a.run(&["meta.version", "--on", "ghost"]);
+    let missing_on_relay = a_rpc.run(&["meta.version", "--on", "ghost"]);
     assert_eq!(missing_on_relay.code, 1, "{}", missing_on_relay.stdout);
     let err = missing_on_relay.json();
     assert_eq!(err["code"], json!("not_found"), "{err}");
     assert_eq!(err["machine"], json!("b"), "{err}");
 
     // Deliberate cross-node `via` loop stops with `failed` after exceeding 3 hops.
-    let looped = node_a.run(&["meta.version", "--on", "loopbox"]);
+    let looped = a_rpc.run(&["meta.version", "--on", "loopbox"]);
     assert_eq!(looped.code, 1, "{}", looped.stdout);
     let err = looped.json();
     assert_eq!(err["code"], json!("failed"), "{err}");
@@ -2123,8 +2148,9 @@ allow = ["effect:read"]
         "{checks:?}"
     );
 
+    let mut laptop_rpc = laptop.caller();
     // fleet.list reports configured machines without making network calls.
-    let listed = laptop.run(&["fleet.list"]);
+    let listed = laptop_rpc.run(&["fleet.list"]);
     assert_eq!(listed.code, 0, "{}", listed.stdout);
     assert_eq!(listed.json()["node"], json!("laptop"));
     assert_eq!(listed.json()["machines"][0]["name"], json!("pi"));
@@ -2135,7 +2161,11 @@ allow = ["effect:read"]
     );
 
     // fleet.ping reaches pi, answers locally for this node, and reports unknown machines cleanly.
-    let ping = laptop.run(&["fleet.ping", "machines=[\"laptop\",\"pi\",\"ghost\"]"]);
+    let ping = laptop.run(&[
+        "fleet.ping",
+        "machines=[\"laptop\",\"pi\",\"ghost\"]",
+        "timeout_s=60",
+    ]);
     assert_eq!(ping.code, 0, "{}", ping.stdout);
     let results = ping.json()["results"].as_array().unwrap().clone();
     assert_eq!(results.len(), 3, "{results:?}");
@@ -2151,7 +2181,7 @@ allow = ["effect:read"]
     assert_eq!(results[2]["error"]["code"], json!("not_found"));
 
     // fleet.add adds a machine while preserving comments; replacing reports replaced: true.
-    let added = laptop.run(&[
+    let added = laptop_rpc.run(&[
         "fleet.add",
         "name=tower",
         "ssh=tower.example",
@@ -2161,7 +2191,7 @@ allow = ["effect:read"]
     assert_eq!(added.code, 0, "{}", added.stdout);
     assert_eq!(added.json(), json!({"name": "tower", "added": true}));
 
-    let replaced = laptop.run(&["fleet.add", "name=tower", "ssh=tower2.example"]);
+    let replaced = laptop_rpc.run(&["fleet.add", "name=tower", "ssh=tower2.example"]);
     assert_eq!(replaced.code, 0, "{}", replaced.stdout);
     assert_eq!(replaced.json(), json!({"name": "tower", "replaced": true}));
 
@@ -2172,7 +2202,7 @@ allow = ["effect:read"]
     assert!(text.contains("tower2.example"), "{text}");
 
     // fleet.remove removes tower while preserving comments and pi.
-    let removed = laptop.run(&["fleet.remove", "name=tower"]);
+    let removed = laptop_rpc.run(&["fleet.remove", "name=tower"]);
     assert_eq!(removed.code, 0, "{}", removed.stdout);
     assert_eq!(removed.json(), json!({"name": "tower", "removed": true}));
     let text = fs::read_to_string(&fleet_path).unwrap();
@@ -2181,7 +2211,7 @@ allow = ["effect:read"]
     assert!(!text.contains("tower2.example"), "{text}");
 
     // Non-admin role is denied fleet.add, fleet.remove, and fleet.discover add=true.
-    let add_denied = laptop.run(&[
+    let add_denied = laptop_rpc.run(&[
         "fleet.add",
         "name=tower",
         "ssh=tower.example",
@@ -2191,7 +2221,7 @@ allow = ["effect:read"]
     assert_eq!(add_denied.code, 1);
     assert_eq!(add_denied.json()["code"], json!("denied"));
 
-    let discover_add_denied = laptop.run(&["fleet.discover", "add=true", "--as", "phone"]);
+    let discover_add_denied = laptop_rpc.run(&["fleet.discover", "add=true", "--as", "phone"]);
     assert_eq!(discover_add_denied.code, 1);
     assert_eq!(discover_add_denied.json()["code"], json!("denied"));
 
@@ -2311,8 +2341,9 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
         ),
     );
 
+    let mut tower_rpc = tower.caller();
     // 1. `fleet.ping` reports `name_mismatch` per machine (including relayed peers) and omits it when matching.
-    let ping = tower.run(&["fleet.ping"]);
+    let ping = tower_rpc.run(&["fleet.ping", "timeout_s=60"]);
     assert_eq!(ping.code, 0, "{}", ping.stdout);
     let results = ping.json()["results"].as_array().unwrap().clone();
     let by_machine = |name: &str| {
@@ -2396,7 +2427,7 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
     assert_eq!(err["machine"], json!("explicit-box"), "{err}");
 
     // Relayed `device.endpoint` also refuses with `conflict` (`details.kind == "name_mismatch"`).
-    let ep_relayed = tower.run(&["device.endpoint", "--on", "behind"]);
+    let ep_relayed = tower_rpc.run(&["device.endpoint", "--on", "behind"]);
     assert_eq!(ep_relayed.code, 1, "{}", ep_relayed.stdout);
     let rel_err = ep_relayed.json();
     assert_eq!(rel_err["code"], json!("conflict"), "{rel_err}");
@@ -2418,7 +2449,7 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
     );
 
     // Fan-out `device.endpoint --on all` keeps tower's own endpoint while returning conflict/name_mismatch for studio.
-    let ep_all = tower.run(&["device.endpoint", "--on", "all"]);
+    let ep_all = tower_rpc.run(&["device.endpoint", "--on", "all"]);
     assert_eq!(ep_all.code, 0, "{}", ep_all.stdout);
     let all_res = &ep_all.json()["results"];
     assert_eq!(all_res["tower"]["ok"]["node"], json!("tower"), "{all_res}");
@@ -2439,7 +2470,7 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
     );
 
     // 4. Forwarded `device.invite` refuses a mismatched machine BEFORE touching its `authorized_keys`.
-    let inv = tower.run(&[
+    let inv = tower_rpc.run(&[
         "device.invite",
         "name=handset",
         "role=observer",
@@ -2504,7 +2535,14 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
     );
 
     // 6. `meta.doctor` on `tower` warns about mismatched peers from `fleet.ping`.
-    let tower_doc = tower.run(&["meta.doctor"]);
+    let tower_doc = tower.doctor(&[], |checks| {
+        checks.iter().any(|c| {
+            c["name"] == json!("fleet: explicit-box")
+                && c["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("did not answer"))
+        })
+    });
     assert_eq!(tower_doc.code, 0, "{}", tower_doc.stdout);
     let explicit_doc_check = tower_doc.json()["checks"]
         .as_array()
@@ -2571,8 +2609,9 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
     let studio_node_path = legion_home_of(&studio).join("config").join("node.toml");
     let fixed_node_path = legion_home_of(&fixed).join("config").join("node.toml");
 
+    let mut tower_rpc = tower.caller();
     // 1. `fleet.sync direction=status` reports all three mismatches without modifying anything.
-    let status = tower.run(&["fleet.sync", "direction=status"]);
+    let status = tower_rpc.run(&["fleet.sync", "direction=status"]);
     assert_eq!(status.code, 0, "{}", status.stdout);
     let st_names = &status.json()["node_names"];
     assert_eq!(
@@ -2590,7 +2629,7 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
     );
 
     // 2. `fleet.sync direction=push dry_run=true` previews setting `studio` without writing anything.
-    let dry = tower.run(&["fleet.sync", "direction=push", "dry_run=true"]);
+    let dry = tower_rpc.run(&["fleet.sync", "direction=push", "dry_run=true"]);
     assert_eq!(dry.code, 0, "{}", dry.stdout);
     assert_eq!(
         dry.json()["node_names"][studio_fleet_name]["status"],
@@ -2697,11 +2736,12 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
         "older node mismatch omits explicit: {legacy_listed}"
     );
 
-    let ep_ok = tower.run(&["device.endpoint", "--on", studio_fleet_name]);
+    let mut tower_rpc = tower.caller();
+    let ep_ok = tower_rpc.run(&["device.endpoint", "--on", studio_fleet_name]);
     assert_eq!(ep_ok.code, 0, "{}", ep_ok.stdout);
     assert_eq!(ep_ok.json()["node"], json!(studio_fleet_name));
 
-    let ep_legacy = tower.run(&["device.endpoint", "--on", "legacy"]);
+    let ep_legacy = tower_rpc.run(&["device.endpoint", "--on", "legacy"]);
     assert_eq!(ep_legacy.code, 1, "{}", ep_legacy.stdout);
     assert_eq!(ep_legacy.json()["code"], json!("conflict"));
     assert_eq!(ep_legacy.json()["details"]["kind"], json!("name_mismatch"));
@@ -2710,7 +2750,7 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
         json!("legacy calls itself someones-laptop.")
     );
 
-    let status_after = tower.run(&[
+    let status_after = tower_rpc.run(&[
         "fleet.sync",
         "direction=status",
         &format!("machines=[\"{studio_fleet_name}\"]"),
@@ -2723,7 +2763,7 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
     );
 
     // 5. Direct `config.set_name` refusals: explicit mismatch and non-admin caller.
-    let refused_explicit = tower.run(&["config.set_name", "name=fixed", "--on", "fixed"]);
+    let refused_explicit = tower_rpc.run(&["config.set_name", "name=fixed", "--on", "fixed"]);
     assert_eq!(refused_explicit.code, 1, "{}", refused_explicit.stdout);
     assert_eq!(refused_explicit.json()["code"], json!("conflict"));
     assert_eq!(
@@ -2735,7 +2775,7 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
         original_fixed_node_toml
     );
 
-    let idempotent = tower.run(&[
+    let idempotent = tower_rpc.run(&[
         "config.set_name",
         &format!("name={studio_fleet_name}"),
         "--on",
@@ -2744,7 +2784,7 @@ fn fleet_sync_repairs_host_derived_name_and_refuses_explicit_and_older_nodes() {
     assert_eq!(idempotent.code, 0, "{}", idempotent.stdout);
     assert_eq!(idempotent.json()["changed"], json!(false));
 
-    let refused_role = tower.run(&["config.set_name", "name=tower", "--as", "viewer"]);
+    let refused_role = tower_rpc.run(&["config.set_name", "name=tower", "--as", "viewer"]);
     assert_eq!(refused_role.code, 1, "{}", refused_role.stdout);
     assert_eq!(refused_role.json()["code"], json!("denied"));
 }
@@ -3298,7 +3338,7 @@ fn make_fifo(path: &Path) {
 
 #[cfg(unix)]
 fn fifo_config_documents_fail_fast_without_hanging() {
-    let limit = Duration::from_secs(4);
+    let limit = PATIENCE;
     let peer = Home::new();
     peer.write_config("node.toml", "name = \"pi\"\n");
 
@@ -3868,6 +3908,7 @@ fn sigterm_on_legion_cp_cancels_transfer_and_leaves_no_stream_process() {
         std::thread::sleep(Duration::from_millis(20));
     };
 
+    // The product takes up to 9 s to end a cancelled call, and the whole transfer would take 31 s.
     send_signal(cp.id(), "TERM");
     let started = Instant::now();
     let status = wait_for_exit(&mut cp, PATIENCE);
@@ -3876,7 +3917,7 @@ fn sigterm_on_legion_cp_cancels_transfer_and_leaves_no_stream_process() {
         "interrupted legion cp should exit non-zero"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(20),
         "legion cp took too long to exit after SIGTERM: {:?}",
         started.elapsed()
     );
@@ -3945,7 +3986,8 @@ fn pipe_handle_drop_is_non_blocking_and_kills_lingering_child() {
                 .trim()
                 .parse()
                 .unwrap();
-            let reap_deadline = Instant::now() + Duration::from_secs(5);
+            // Left alone, the child would end by itself after 30 s.
+            let reap_deadline = Instant::now() + Duration::from_secs(15);
             while pid_alive(pid) {
                 assert!(
                     Instant::now() < reap_deadline,

@@ -424,6 +424,15 @@ impl TicketTable {
             .count()
     }
 
+    /// Makes a ticket older than its hard lifetime while its last use stays recent. Only the wall
+    /// clock is set back, because an [`Instant`] may not reach that far.
+    #[cfg(test)]
+    pub(crate) fn outlive_absolute_ttl(&self, key_hash: &[u8; 32]) {
+        if let Some(entry) = self.lock().entries.get_mut(key_hash) {
+            entry.created.wall = SystemTime::UNIX_EPOCH;
+        }
+    }
+
     fn is_expired(&self, entry: &Entry, now: TicketNow) -> bool {
         now.elapsed_since(entry.last_used) >= self.config.sliding_ttl
             || now.elapsed_since(entry.created) >= self.config.absolute_ttl

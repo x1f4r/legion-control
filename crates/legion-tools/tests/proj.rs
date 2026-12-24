@@ -2,8 +2,10 @@
 //! repositories in temporary directories.
 //!
 //! Git must not read the configuration of the machine running the tests, so the test binary
-//! first re-executes itself with `GIT_CONFIG_GLOBAL` pointing at an empty file and
-//! `GIT_CONFIG_NOSYSTEM` set; the tools' own git commands inherit that. The test binary is also
+//! first re-executes itself with `GIT_CONFIG_GLOBAL` pointing at a file that only says who
+//! commits and `GIT_CONFIG_NOSYSTEM` set; the tools' own git commands inherit that. Before it
+//! does, it makes one repository of each kind the tests start from, which they copy: starting a
+//! handful of programs for every repository costs seconds on Windows. The test binary is also
 //! the program a task runs (`--proj-helper`) and the job supervisor `job.start` starts, so no
 //! test needs `sh` or any other program but git.
 
@@ -18,11 +20,15 @@ use std::process::{Command, ExitCode, Stdio};
 
 use legion_core::CancellationToken;
 use legion_core::proto::{ErrorCode, EventKind};
+use legion_os::procid::{self, ProcessId};
 use serde_json::{Value, json};
 use support::{Events, Fixture, HELPER, Test, this_binary};
 
-/// Set in the re-executed test binary, whose git reads no configuration of the machine's.
+/// Set in the re-executed test binary, whose git reads no configuration of the machine's, to the
+/// directory with the repositories to copy.
 const HERMETIC: &str = "LEGION_PROJ_TEST_HERMETIC";
+/// What the copied clone has as its remote, for [`checkout`] to replace.
+const REMOTE: &str = "legion-test-remote";
 /// The first argument that makes the test binary a task's program.
 const TASK_HELPER: &str = "--proj-helper";
 /// The first argument that makes the test binary play ssh for git: it writes down its process id
@@ -55,10 +61,6 @@ fn main() -> ExitCode {
     }
     if env::var_os(HERMETIC).is_none() {
         return hermetic(&args);
-    }
-    if !git_installed() {
-        println!("git is not installed: the proj tests are skipped");
-        return ExitCode::SUCCESS;
     }
     let tests: &[Test] = &[
         ("list_and_add_record_projects_per_machine", || {
@@ -115,19 +117,55 @@ fn main() -> ExitCode {
     support::main(tests)
 }
 
-/// Runs the tests again in a child whose git reads an empty global configuration and no system
-/// one.
+/// Runs the tests again in a child whose git reads a global configuration of ours and no system
+/// one, with the repositories to copy.
 fn hermetic(args: &[String]) -> ExitCode {
+    if !git_installed() {
+        println!("git is not installed: the proj tests are skipped");
+        return ExitCode::SUCCESS;
+    }
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("gitconfig");
-    std::fs::write(&config, "").unwrap();
-    let status = Command::new(this_binary())
-        .args(args)
-        .env(HERMETIC, "1")
-        .env("GIT_CONFIG_GLOBAL", &config)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .status()
-        .unwrap();
+    std::fs::write(&config, "[user]\n\tname = Me\n\temail = me@example.com\n").unwrap();
+    let hermetic = |program: &mut Command| {
+        program
+            .env(HERMETIC, dir.path())
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap()
+    };
+    let git = |cwd: &Path, args: &[&str]| {
+        let status = hermetic(Command::new("git").args(QUIET).args(args).current_dir(cwd));
+        assert!(status.success(), "git {args:?} failed");
+    };
+    let work = dir.path().join("work");
+    git(
+        dir.path(),
+        &[
+            "init",
+            "--quiet",
+            "--template=",
+            "--initial-branch=main",
+            "work",
+        ],
+    );
+    std::fs::write(work.join("README.md"), "hello\n").unwrap();
+    git(&work, &["add", "README.md"]);
+    git(&work, &["commit", "--quiet", "-m", "First commit"]);
+    git(
+        dir.path(),
+        &["clone", "--quiet", "--template=", "--bare", "work", "bare"],
+    );
+    git(
+        dir.path(),
+        &["clone", "--quiet", "--template=", "bare", "clone"],
+    );
+    git(
+        &dir.path().join("clone"),
+        &["config", "remote.origin.url", REMOTE],
+    );
+    let status = hermetic(Command::new(this_binary()).args(args));
     if status.success() {
         ExitCode::SUCCESS
     } else {
@@ -162,7 +200,8 @@ fn fake_ssh(args: &[String]) -> ExitCode {
         .iter()
         .map(|name| ((*name).to_owned(), json!(env::var(name).ok())))
         .collect();
-    let record = json!({"pid": std::process::id(), "env": seen});
+    let process = procid::of_pid(std::process::id()).unwrap().unwrap();
+    let record = json!({"process": process, "env": seen});
     let target = PathBuf::from(&args[0]);
     let partial = target.with_extension("partial");
     std::fs::write(&partial, record.to_string()).unwrap();
@@ -181,9 +220,14 @@ fn git_installed() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Settings for the git commands of the tests themselves: a commit or a push would otherwise start
+/// more programs, to see whether these repositories of a few files need packing.
+const QUIET: [&str; 2] = ["-c", "maintenance.auto=false"];
+
 /// Runs git in `dir` and returns its standard output, failing the test when git fails.
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
+        .args(QUIET)
         .args(args)
         .current_dir(dir)
         .env("LC_ALL", "C")
@@ -199,53 +243,46 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// A new repository at `dir` with one commit, configured only inside itself.
-fn repo(dir: &Path) -> String {
-    std::fs::create_dir_all(dir).unwrap();
-    git(dir, &["init", "--quiet", "--initial-branch=main"]);
-    identity(dir);
-    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
-    git(dir, &["add", "README.md"]);
-    git(dir, &["commit", "--quiet", "-m", "First commit"]);
-    git(dir, &["rev-parse", "HEAD"])
+/// Copies the repository called `kind` that [`hermetic`] made to `to`, which may exist.
+fn copy_of(kind: &str, to: &Path) {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+    copy(
+        &PathBuf::from(env::var_os(HERMETIC).unwrap()).join(kind),
+        to,
+    );
 }
 
-fn identity(dir: &Path) {
-    git(dir, &["config", "user.name", "Me"]);
-    git(dir, &["config", "user.email", "me@example.com"]);
-    git(dir, &["config", "commit.gpgsign", "false"]);
+/// A new repository at `dir` with one commit.
+fn repo(dir: &Path) {
+    copy_of("work", dir);
 }
 
 /// A bare repository holding one commit on `main`, as a remote to clone from.
 fn bare(root: &Path, name: &str) -> PathBuf {
-    let seed = root.join(format!("{name}-seed"));
-    repo(&seed);
     let bare = root.join(format!("{name}.git"));
-    git(
-        root,
-        &[
-            "clone",
-            "--quiet",
-            "--bare",
-            seed.to_str().unwrap(),
-            bare.to_str().unwrap(),
-        ],
-    );
+    copy_of("bare", &bare);
     bare
 }
 
-/// Clones `bare` to `dir` with an identity of its own.
-fn checkout(bare: &Path, dir: &Path) {
-    git(
-        dir.parent().unwrap(),
-        &[
-            "clone",
-            "--quiet",
-            bare.to_str().unwrap(),
-            dir.to_str().unwrap(),
-        ],
-    );
-    identity(dir);
+/// A clone at `dir` of `remote`, which [`bare`] or [`repo`] made.
+fn checkout(remote: &Path, dir: &Path) {
+    copy_of("clone", dir);
+    let config = dir.join(".git").join("config");
+    let text = std::fs::read_to_string(&config).unwrap();
+    // Git takes forward slashes everywhere, and reads a backslash in this file as an escape.
+    let remote = remote.to_str().unwrap().replace('\\', "/");
+    std::fs::write(&config, text.replace(REMOTE, &remote)).unwrap();
 }
 
 fn commit(dir: &Path, file: &str, text: &str) -> String {
@@ -658,11 +695,11 @@ async fn pull_fast_forwards_and_refuses_to_merge() {
     let fixture = tower();
     let root = fixture.dir.path().join("remotes");
     std::fs::create_dir_all(&root).unwrap();
-    let remote = bare(&root, "app");
+    // Commits are made in the remote itself: a push would start eight more programs for each.
     let upstream = root.join("upstream");
-    checkout(&remote, &upstream);
+    repo(&upstream);
     let here = fixture.home().join("app");
-    checkout(&remote, &here);
+    checkout(&upstream, &here);
     fixture.write_config("projects.toml", "[projects.app.on]\ntower = \"~/app\"\n");
 
     let unchanged = fixture
@@ -675,7 +712,6 @@ async fn pull_fast_forwards_and_refuses_to_merge() {
 
     let before = git(&here, &["rev-parse", "HEAD"]);
     let pushed = commit(&upstream, "new.txt", "one\ntwo\n");
-    git(&upstream, &["push", "--quiet", "origin", "main"]);
     let pulled = fixture
         .call("proj.pull", json!({"project": "app"}))
         .await
@@ -695,7 +731,6 @@ async fn pull_fast_forwards_and_refuses_to_merge() {
     // Diverged: a local commit and a different one upstream.
     let local = commit(&here, "local.txt", "mine\n");
     commit(&upstream, "theirs.txt", "theirs\n");
-    git(&upstream, &["push", "--quiet", "origin", "main"]);
     let refused = fixture
         .call("proj.pull", json!({"project": "app"}))
         .await
@@ -1377,14 +1412,14 @@ async fn remote_git_never_prompts_and_stops_when_cancelled() {
         cancel.clone(),
     );
     tokio::pin!(pulling);
-    let pid = loop {
+    let ssh: ProcessId = loop {
         tokio::select! {
             result = &mut pulling => panic!("the pull ended before it was cancelled: {result:?}"),
             () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
         }
         if let Ok(text) = std::fs::read_to_string(&record) {
             let seen: Value = serde_json::from_str(&text).unwrap();
-            break u32::try_from(seen["pid"].as_u64().unwrap()).unwrap();
+            break serde_json::from_value(seen["process"].clone()).unwrap();
         }
     };
     let started = std::time::Instant::now();
@@ -1393,7 +1428,7 @@ async fn remote_git_never_prompts_and_stops_when_cancelled() {
     assert_eq!(error.code, ErrorCode::Cancelled, "{error:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert!(
-        !support::alive(pid),
+        !support::alive(&ssh),
         "ssh was left running after the call returned"
     );
 }

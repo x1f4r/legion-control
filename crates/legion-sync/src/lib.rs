@@ -77,6 +77,7 @@ pub mod apply;
 pub mod codec;
 pub mod engine;
 pub mod error;
+mod flush;
 pub mod fs_real;
 pub mod model;
 pub mod path;
@@ -90,6 +91,8 @@ pub mod version;
 pub use apply::{ApplyOutcome, RecoveryReport};
 pub use engine::{DEFAULT_PAGE_LIMIT, FOLDER_MARKER_PROBLEM_SENTENCE, PullReport, SyncEngine};
 pub use error::{FsErrorKind, INDEX_DAMAGED_PROBLEM_SENTENCE, Result, SyncError};
+#[cfg(feature = "testing")]
+pub use flush::testing;
 pub use fs_real::{
     RealFs, RealFsDurabilityAudit, RealFsDurabilityEvent, audit_real_fs_durability,
     check_folders_not_nested,

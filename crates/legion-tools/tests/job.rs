@@ -21,11 +21,12 @@ use legion_core::proto::ErrorCode;
 use legion_core::{Call, CancellationToken, Door, Node, Paths};
 use legion_os::detach::{DetachHandle, stop_detached};
 use legion_os::lock::FileLock;
-use legion_os::procid;
+use legion_os::procid::{self, ProcessId};
 use legion_tools::job::exclusive_running_jobs;
 use serde_json::{Value, json};
 use support::{
-    Events, Fixture, HELPER, Test, alive, gone, read_pids, spawn_helper, this_binary, wait_for,
+    Events, Fixture, HELPER, Test, alive, gone, read_written, spawn_helper, this_binary, wait_for,
+    write_processes,
 };
 
 const JOB_HELPER: &str = "LEGION_JOB_HELPER";
@@ -122,27 +123,20 @@ fn job_helper(mode: &str, args: Vec<String>) -> ExitCode {
             let _ = std::io::stderr().flush();
             ExitCode::SUCCESS
         }
-        // Starts a sleeping grandchild, writes "<own pid> <grandchild pid>" atomically, prints
+        // Starts a sleeping grandchild, writes both processes to `args[0]`, prints
         // "ready", then waits for the grandchild.
         "family" => {
             let mut grandchild = spawn_helper("sleep", &["600"]);
-            let line = format!("{} {}", std::process::id(), grandchild.id());
-            let target = Path::new(&args[0]);
-            let partial = target.with_extension("partial");
-            fs::write(&partial, &line).unwrap();
-            fs::rename(&partial, target).unwrap();
+            write_processes(Path::new(&args[0]), &[std::process::id(), grandchild.id()]);
             let _ = writeln!(stdout, "ready");
             let _ = stdout.flush();
             let _ = grandchild.wait();
             ExitCode::SUCCESS
         }
-        // Writes its own PID atomically to `args[0]`, then sleeps until killed by cancel or
+        // Writes its own process to `args[0]`, then sleeps until killed by cancel or
         // test cleanup.
         "hold" => {
-            let target = Path::new(&args[0]);
-            let partial = target.with_extension("partial");
-            fs::write(&partial, format!("{}\n", std::process::id())).unwrap();
-            fs::rename(&partial, target).unwrap();
+            write_processes(Path::new(&args[0]), &[std::process::id()]);
             std::thread::sleep(Duration::from_secs(3600));
             ExitCode::SUCCESS
         }
@@ -182,12 +176,12 @@ fn run_starter_child(args: Vec<String>) -> ExitCode {
     }
 }
 
-/// Ensures every detached job and helper PID started by a test is terminated even if the test
+/// Ensures every detached job and helper started by a test is terminated even if the test
 /// panics. Declared after `Fixture` so it drops while the temporary directory still exists.
 struct Cleanup {
     state_dir: PathBuf,
     jobs: Vec<String>,
-    pids: Vec<u32>,
+    processes: Vec<ProcessId>,
 }
 
 impl Cleanup {
@@ -195,7 +189,7 @@ impl Cleanup {
         Self {
             state_dir: fixture.node.paths().state_dir().to_path_buf(),
             jobs: Vec::new(),
-            pids: Vec::new(),
+            processes: Vec::new(),
         }
     }
 
@@ -203,19 +197,19 @@ impl Cleanup {
         self.jobs.push(id.to_owned());
     }
 
-    fn track_pids(&mut self, pids: &[u32]) {
-        self.pids.extend_from_slice(pids);
+    fn track(&mut self, processes: &[ProcessId]) {
+        self.processes.extend_from_slice(processes);
     }
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if self.jobs.is_empty() && self.pids.is_empty() {
+        if self.jobs.is_empty() && self.processes.is_empty() {
             return;
         }
         let state_dir = self.state_dir.clone();
         let jobs = std::mem::take(&mut self.jobs);
-        let pids = std::mem::take(&mut self.pids);
+        let processes = std::mem::take(&mut self.processes);
         // Run cleanup on a fresh OS thread so dropping inside a Tokio worker or during a panic
         // unwind never hits "cannot start a runtime from within a runtime".
         let _ = std::thread::spawn(move || {
@@ -241,10 +235,9 @@ impl Drop for Cleanup {
                         let _ = stop_detached(&handle, Duration::ZERO).await;
                     }
                 }
-                for &pid in &pids {
-                    if let Ok(Some(proc_id)) = procid::of_pid(pid) {
-                        let _ = procid::kill_tree(&proc_id, Duration::ZERO).await;
-                    }
+                // Most of them are long gone and their ids given to others, such as another test.
+                for process in &processes {
+                    let _ = procid::kill_tree(process, Duration::ZERO).await;
                 }
             });
         })
@@ -313,11 +306,14 @@ async fn job_outlives_the_process_that_started_it() {
 
     // The starter process has already exited; verify the detached job and its family are still
     // alive and observable from this completely separate process.
-    let family = read_pids(&pids_file).await;
-    cleanup.track_pids(&family);
+    let family: Vec<ProcessId> = read_written(&pids_file).await;
+    cleanup.track(&family);
     assert_eq!(family.len(), 2);
-    for &pid in &family {
-        assert!(alive(pid), "process {pid} did not outlive starter process");
+    for process in &family {
+        assert!(
+            alive(process),
+            "process {process} did not outlive starter process"
+        );
     }
 
     // `family` renames `pids_file` before flushing `"ready"` through the supervisor's stdout pipe,
@@ -349,8 +345,8 @@ async fn job_outlives_the_process_that_started_it() {
     let cancelled = fixture.call("job.cancel", json!({"id": id})).await.unwrap();
     assert_eq!(cancelled["state"], json!("cancelled"));
     assert_eq!(cancelled["survivors"], json!([]));
-    for pid in family {
-        assert!(gone(pid).await, "process {pid} survived cancel");
+    for process in &family {
+        assert!(gone(process).await, "process {process} survived cancel");
     }
 }
 
@@ -777,8 +773,8 @@ async fn cancel_stops_the_whole_tree_and_reports_cancelled() {
     let id = started["id"].as_str().unwrap().to_owned();
     cleanup.track_job(&id);
 
-    let family = read_pids(&pids_file).await;
-    cleanup.track_pids(&family);
+    let family: Vec<ProcessId> = read_written(&pids_file).await;
+    cleanup.track(&family);
     assert_eq!(family.len(), 2);
 
     let cancelled = fixture.call("job.cancel", json!({"id": id})).await.unwrap();
@@ -786,8 +782,8 @@ async fn cancel_stops_the_whole_tree_and_reports_cancelled() {
     assert_eq!(cancelled["state"], json!("cancelled"), "{cancelled:#}");
     assert_eq!(cancelled["survivors"], json!([]));
 
-    for pid in family {
-        assert!(gone(pid).await, "process {pid} survived job.cancel");
+    for process in &family {
+        assert!(gone(process).await, "process {process} survived job.cancel");
     }
 
     let status = fixture.call("job.status", json!({"id": id})).await.unwrap();
@@ -834,12 +830,9 @@ async fn cancel_stops_setsid_descendants_even_after_exit() {
         let id = started["id"].as_str().unwrap().to_owned();
         cleanup.track_job(&id);
 
-        let setsid_pids = read_pids(&setsid_pid_file).await;
-        let fg_pids = read_pids(&fg_pid_file).await;
-        cleanup.track_pids(&setsid_pids);
-        cleanup.track_pids(&fg_pids);
-        assert_eq!(setsid_pids.len(), 1);
-        assert_eq!(fg_pids.len(), 1);
+        let [setsid]: [ProcessId; 1] = read_written(&setsid_pid_file).await;
+        let [foreground]: [ProcessId; 1] = read_written(&fg_pid_file).await;
+        cleanup.track(&[setsid, foreground]);
 
         let status = fixture.call("job.status", json!({"id": id})).await.unwrap();
         let handle: DetachHandle = serde_json::from_value(status["detach"].clone()).unwrap();
@@ -848,12 +841,11 @@ async fn cancel_stops_setsid_descendants_even_after_exit() {
         let cancelled = fixture.call("job.cancel", json!({"id": id})).await.unwrap();
         assert_eq!(cancelled["state"], json!("cancelled"), "{cancelled:#}");
         assert_eq!(cancelled["survivors"], json!([]));
-        assert!(gone(fg_pids[0]).await, "foreground child survived cancel");
+        assert!(gone(&foreground).await, "foreground child survived cancel");
         if has_scope {
             assert!(
-                gone(setsid_pids[0]).await,
-                "setsid child {} survived normal job.cancel",
-                setsid_pids[0]
+                gone(&setsid).await,
+                "setsid child {setsid} survived normal job.cancel"
             );
             assert!(
                 !detached_active(&handle).await.unwrap(),
@@ -887,9 +879,8 @@ async fn cancel_stops_setsid_descendants_even_after_exit() {
         let id2 = started2["id"].as_str().unwrap().to_owned();
         cleanup.track_job(&id2);
 
-        let orphan_pids = read_pids(&orphan_file).await;
-        cleanup.track_pids(&orphan_pids);
-        assert_eq!(orphan_pids.len(), 1);
+        let [orphan]: [ProcessId; 1] = read_written(&orphan_file).await;
+        cleanup.track(&[orphan]);
         let waited = fixture
             .call("job.wait", json!({"id": id2, "timeout_s": 60}))
             .await
@@ -898,7 +889,7 @@ async fn cancel_stops_setsid_descendants_even_after_exit() {
         let handle2: DetachHandle = serde_json::from_value(waited["detach"].clone()).unwrap();
         if handle2.systemd_unit.is_some() {
             assert!(
-                alive(orphan_pids[0]),
+                alive(&orphan),
                 "setsid descendant exited before cancel was tested"
             );
             let swept = fixture
@@ -908,12 +899,24 @@ async fn cancel_stops_setsid_descendants_even_after_exit() {
             assert_eq!(swept["state"], json!("succeeded"), "{swept:#}");
             assert_eq!(swept["survivors"], json!([]));
             assert!(
-                gone(orphan_pids[0]).await,
-                "setsid child {} survived cancel on finished job",
-                orphan_pids[0]
+                gone(&orphan).await,
+                "setsid child {orphan} survived cancel on finished job"
             );
             assert!(!detached_active(&handle2).await.unwrap());
         }
+    }
+}
+
+/// The status of a job whose supervisor is gone. The job counts as supervised for as long as its
+/// lock is held, and Windows takes a moment to release the locks of a process that has ended.
+async fn status_without_supervisor(fixture: &Fixture, id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = fixture.call("job.status", json!({"id": id})).await.unwrap();
+        if status["supervised"] != json!(true) || tokio::time::Instant::now() > deadline {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -932,27 +935,31 @@ async fn forced_cancel_works_when_supervisor_was_killed_first() {
     let id = started["id"].as_str().unwrap().to_owned();
     cleanup.track_job(&id);
 
-    let family = read_pids(&pids_file).await;
-    cleanup.track_pids(&family);
+    let family: Vec<ProcessId> = read_written(&pids_file).await;
+    cleanup.track(&family);
 
     let status_before = fixture.call("job.status", json!({"id": id})).await.unwrap();
-    let sup_pid = status_before["detach"]["process"]["pid"].as_u64().unwrap() as u32;
+    let supervisor: ProcessId =
+        serde_json::from_value(status_before["detach"]["process"].clone()).unwrap();
     let has_systemd_unit = status_before["detach"]["systemd_unit"].is_string();
 
     // Kill ONLY the supervisor process abruptly, simulating a supervisor crash.
     let killed = fixture
         .call(
             "sys.kill",
-            json!({"pid": sup_pid, "tree": false, "force": true}),
+            json!({"pid": supervisor.pid, "tree": false, "force": true}),
         )
         .await
         .unwrap();
     assert_eq!(killed["stopped"], json!(true), "{killed:#}");
-    assert!(gone(sup_pid).await, "supervisor {sup_pid} stayed alive");
+    assert!(
+        gone(&supervisor).await,
+        "supervisor {supervisor} stayed alive"
+    );
 
     // With the supervisor gone while the command tree still runs, the job stays `running` with
     // `supervised: false`, and forced cancel stops the detached handle and records `cancelled`.
-    let mid = fixture.call("job.status", json!({"id": id})).await.unwrap();
+    let mid = status_without_supervisor(&fixture, &id).await;
     if mid["state"] == json!("running") {
         assert_eq!(mid["supervised"], json!(false), "{mid:#}");
 
@@ -982,10 +989,10 @@ async fn forced_cancel_works_when_supervisor_was_killed_first() {
         assert_eq!(exit_json["forced"], json!(true));
 
         if has_systemd_unit || cfg!(windows) {
-            for pid in family {
+            for process in &family {
                 assert!(
-                    gone(pid).await,
-                    "descendant {pid} survived forced cancel of systemd scope"
+                    gone(process).await,
+                    "descendant {process} survived forced cancel of systemd scope"
                 );
             }
         }
@@ -1064,35 +1071,36 @@ async fn killed_supervisor_and_reboot_yield_interrupted() {
     let id = started["id"].as_str().unwrap().to_owned();
     cleanup.track_job(&id);
 
-    let family = read_pids(&pids_file).await;
-    cleanup.track_pids(&family);
+    let family: Vec<ProcessId> = read_written(&pids_file).await;
+    cleanup.track(&family);
 
     let running = fixture.call("job.status", json!({"id": id})).await.unwrap();
     assert_eq!(running["state"], json!("running"));
     assert_eq!(running["supervised"], json!(true));
-    let sup_pid = running["detach"]["process"]["pid"].as_u64().unwrap() as u32;
+    let supervisor: ProcessId =
+        serde_json::from_value(running["detach"]["process"].clone()).unwrap();
 
     // Kill ONLY the supervisor: on Unix the command family keeps running under the detached handle,
     // so derived state must stay `running` with `supervised: false` and keep counting as busy.
     fixture
         .call(
             "sys.kill",
-            json!({"pid": sup_pid, "tree": false, "force": true}),
+            json!({"pid": supervisor.pid, "tree": false, "force": true}),
         )
         .await
         .unwrap();
-    assert!(gone(sup_pid).await);
+    assert!(gone(&supervisor).await);
 
     // On Windows the command runs in a job object that closes with the supervisor, so its
     // processes are already on their way out: wait for that instead of racing it.
     if cfg!(windows) {
-        for &pid in &family {
-            let _ = gone(pid).await;
+        for process in &family {
+            let _ = gone(process).await;
         }
     }
 
-    if family.iter().any(|&pid| alive(pid)) {
-        let unsupervised = fixture.call("job.status", json!({"id": id})).await.unwrap();
+    if family.iter().any(alive) {
+        let unsupervised = status_without_supervisor(&fixture, &id).await;
         assert_eq!(unsupervised["state"], json!("running"), "{unsupervised:#}");
         assert_eq!(unsupervised["supervised"], json!(false), "{unsupervised:#}");
         let detail = unsupervised["detail"].as_str().unwrap();
@@ -1107,18 +1115,21 @@ async fn killed_supervisor_and_reboot_yield_interrupted() {
         );
 
         // Now kill the remaining command processes so nothing under the handle is active.
-        for &pid in &family {
-            if alive(pid) {
+        for process in &family {
+            if alive(process) {
                 let _ = fixture
-                    .call("sys.kill", json!({"pid": pid, "tree": true, "force": true}))
+                    .call(
+                        "sys.kill",
+                        json!({"pid": process.pid, "tree": true, "force": true}),
+                    )
                     .await;
-                assert!(gone(pid).await, "process {pid} stayed alive");
+                assert!(gone(process).await, "process {process} stayed alive");
             }
         }
     }
 
     // Once nothing is active and no exit record exists, state becomes `interrupted` and busy clears.
-    let interrupted = fixture.call("job.status", json!({"id": id})).await.unwrap();
+    let interrupted = status_without_supervisor(&fixture, &id).await;
     assert_eq!(
         interrupted["state"],
         json!("interrupted"),
@@ -1127,7 +1138,7 @@ async fn killed_supervisor_and_reboot_yield_interrupted() {
     assert!(interrupted.get("supervised").is_none());
     let detail = interrupted["detail"].as_str().unwrap();
     assert!(
-        detail.contains("supervisor") && detail.contains(&sup_pid.to_string()),
+        detail.contains("supervisor") && detail.contains(&supervisor.pid.to_string()),
         "{detail}"
     );
     assert!(

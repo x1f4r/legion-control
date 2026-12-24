@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
+
+[features]
+# Lets a test open a folder and its index without waiting for the disk (see src/flush.rs). This
+# crate's own tests turn it on through the dev-dependency below; a shipped build never has it.
+testing = []
 
 [dependencies]
 blake3.workspace = true
@@ -21,8 +27,13 @@ thiserror.workspace = true
 unicode-normalization.workspace = true
 
 [dev-dependencies]
+legion-sync = { path = ".", features = ["testing"] }
 proptest.workspace = true
 tempfile.workspace = true
+
+[[test]]
+name = "sync"
+path = "tests/main.rs"
 
 [lints]
 workspace = true

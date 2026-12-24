@@ -37,6 +37,7 @@ toml_edit.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+legion-testkit.workspace = true
 legion-tools = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

@@ -40,7 +40,12 @@ pub trait Tool: Send + Sync + 'static {
     /// How the tool describes itself.
     fn spec(&self) -> &ToolSpec;
 
-    /// The effect in the tool's spec. Built-in functions know it before generating a schema.
+    /// The name in the tool's spec. Built-in tools know it before generating a schema.
+    fn name(&self) -> &str {
+        &self.spec().name
+    }
+
+    /// The effect in the tool's spec. Built-in tools know it before generating a schema.
     fn effect(&self) -> Effect {
         self.spec().effect
     }
@@ -92,11 +97,53 @@ where
     }
 }
 
+/// A [`ToolSpec`] whose input schema is generated when something first asks for it.
+///
+/// Every process registers every tool and most call one, so generating all the schemas at the
+/// start would be most of the work a short-lived `legion` does.
+pub struct LazySpec {
+    name: String,
+    effect: Effect,
+    spec: LazyLock<ToolSpec, Box<dyn FnOnce() -> ToolSpec + Send + Sync>>,
+}
+
+impl LazySpec {
+    /// A spec that gets its input schema from `schema`, usually [`input_schema`] of the tool's
+    /// argument type.
+    pub fn new(name: &str, effect: Effect, description: &str, schema: fn() -> Value) -> LazySpec {
+        let named = name.to_owned();
+        let description = description.to_owned();
+        LazySpec {
+            name: name.to_owned(),
+            effect,
+            spec: LazyLock::new(Box::new(move || ToolSpec {
+                name: named,
+                description,
+                effect,
+                input_schema: schema(),
+            })),
+        }
+    }
+
+    /// The tool's name, without generating the schema.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The tool's effect, without generating the schema.
+    pub fn effect(&self) -> Effect {
+        self.effect
+    }
+
+    /// The whole spec.
+    pub fn get(&self) -> &ToolSpec {
+        &self.spec
+    }
+}
+
 /// A tool made from a [`Handler`].
 pub(crate) struct FnTool<A, O, F> {
-    // Most CLI invocations need just one schema. Authorisation and discovery share it.
-    spec: LazyLock<ToolSpec, Box<dyn FnOnce() -> ToolSpec + Send + Sync>>,
-    effect: Effect,
+    spec: LazySpec,
     handler: F,
     types: PhantomData<fn(A) -> O>,
 }
@@ -108,16 +155,8 @@ where
     F: for<'a> Handler<'a, A, O>,
 {
     pub(crate) fn new(name: &str, effect: Effect, description: &str, handler: F) -> Self {
-        let name = name.to_owned();
-        let description = description.to_owned();
         FnTool {
-            effect,
-            spec: LazyLock::new(Box::new(move || ToolSpec {
-                name,
-                description,
-                effect,
-                input_schema: input_schema::<A>(),
-            })),
+            spec: LazySpec::new(name, effect, description, input_schema::<A>),
             handler,
             types: PhantomData,
         }
@@ -131,18 +170,22 @@ where
     F: for<'a> Handler<'a, A, O>,
 {
     fn spec(&self) -> &ToolSpec {
-        &self.spec
+        self.spec.get()
+    }
+
+    fn name(&self) -> &str {
+        self.spec.name()
     }
 
     fn effect(&self) -> Effect {
-        self.effect
+        self.spec.effect()
     }
 
     fn call<'a>(&'a self, ctx: &'a Ctx, args: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
-            let args = parse_args::<A>(&self.spec.name, args)?;
+            let args = parse_args::<A>(self.spec.name(), args)?;
             let out = self.handler.run(ctx, args).await?;
-            into_object(&self.spec.name, &out)
+            into_object(self.spec.name(), &out)
         })
     }
 }

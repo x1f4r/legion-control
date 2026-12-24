@@ -1,0 +1,15 @@
+# How CI builds the programs it runs and then throws away. Only scripts/check-rust-tests.mjs and
+# scripts/ci-node.sh hand this to Cargo, both of them, so that either can use what the other built.
+# Nothing that anybody installs may be built with it.
+
+# A program that passed its tests is known by its contents, and with the time of the build in it no
+# program would come out the same twice.
+[env]
+SOURCE_DATE_EPOCH = "1767225600"
+
+# Some fifty test programs are linked, each with most of the workspace in it. The linker that comes
+# with Rust does that faster than Microsoft's, and the debug file rustc asks for whatever the profile
+# says is as large again as the program. /Brepro keeps the time of linking out of it.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
+rustflags = ["-Clink-arg=/DEBUG:NONE", "-Clink-arg=/Brepro"]

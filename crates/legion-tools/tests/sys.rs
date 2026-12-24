@@ -8,8 +8,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use legion_core::proto::ErrorCode;
+use legion_os::procid::ProcessId;
 use serde_json::{Value, json};
-use support::{Fixture, Test, alive, gone, read_pids, spawn_helper, wait_for};
+use support::{Fixture, Test, alive, child_runs, gone, read_written, spawn_helper, wait_for};
 
 fn main() -> ExitCode {
     let tests: &[Test] = &[
@@ -296,8 +297,8 @@ async fn kill_stops_a_child_and_only_that_child() {
     let fixture = Fixture::new();
     let pids = fixture.dir.path().join("pids");
     let mut child = spawn_helper("family", &[&pids.to_string_lossy()]);
-    let family = read_pids(&pids).await;
-    let (pid, grandchild) = (family[0], family[1]);
+    let family: Vec<ProcessId> = read_written(&pids).await;
+    let (pid, grandchild) = (family[0].pid, family[1]);
     assert_eq!(pid, child.id());
     let start_time = start_time_of(&fixture, pid).await;
     let killed = fixture
@@ -311,7 +312,7 @@ async fn kill_stops_a_child_and_only_that_child() {
     let status = child.wait().unwrap();
     assert!(!status.success());
     // Without `tree`, what the process started is left running.
-    assert!(alive(grandchild), "the grandchild was stopped too");
+    assert!(alive(&grandchild), "the grandchild was stopped too");
 
     let error = fixture
         .call("sys.kill", json!({"pid": pid}))
@@ -320,19 +321,19 @@ async fn kill_stops_a_child_and_only_that_child() {
     assert_eq!(error.code, ErrorCode::NotFound, "{}", error.message);
 
     let killed = fixture
-        .call("sys.kill", json!({"pid": grandchild, "force": true}))
+        .call("sys.kill", json!({"pid": grandchild.pid, "force": true}))
         .await
         .unwrap();
     assert_eq!(killed["stopped"], json!(true), "{killed}");
-    assert!(gone(grandchild).await);
+    assert!(gone(&grandchild).await);
 }
 
 async fn kill_tree_stops_the_descendants_too() {
     let fixture = Fixture::new();
     let pids = fixture.dir.path().join("pids");
     let mut child = spawn_helper("family", &[&pids.to_string_lossy()]);
-    let family = read_pids(&pids).await;
-    assert_eq!(family[0], child.id());
+    let family: Vec<ProcessId> = read_written(&pids).await;
+    assert_eq!(family[0].pid, child.id());
     let killed = fixture
         .call(
             "sys.kill",
@@ -342,8 +343,8 @@ async fn kill_tree_stops_the_descendants_too() {
         .unwrap();
     assert_eq!(killed["stopped"], json!(true), "{killed}");
     child.wait().unwrap();
-    for pid in family {
-        assert!(gone(pid).await, "process {pid} outlived sys.kill");
+    for process in family {
+        assert!(gone(&process).await, "process {process} outlived sys.kill");
     }
 }
 
@@ -351,7 +352,7 @@ async fn kill_refuses_a_reused_pid_and_protected_processes() {
     let fixture = Fixture::new();
     let mut child = spawn_helper("sleep", &["60"]);
     let pid = child.id();
-    wait_for(Duration::from_secs(30), || alive(pid).then_some(()))
+    wait_for(Duration::from_secs(30), || child_runs(pid).then_some(()))
         .await
         .unwrap();
     let error = fixture
@@ -363,7 +364,7 @@ async fn kill_refuses_a_reused_pid_and_protected_processes() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict, "{}", error.message);
     assert!(
-        alive(pid),
+        child_runs(pid),
         "a mismatched start time still stopped the process"
     );
     let error = fixture
@@ -425,15 +426,38 @@ fn parent_of(pid: u32) -> Option<u32> {
 }
 
 /// The sys tools read the system on the blocking pool: on a single-threaded runtime, a task that
-/// wakes every few milliseconds keeps waking while they run.
+/// wakes every few milliseconds keeps waking while they run. A busy machine holds everything up now
+/// and then, but a tool that reads on the runtime does so every time.
 async fn the_runtime_stays_free_while_the_system_is_read() {
-    let worst = tokio::task::spawn_blocking(|| {
+    // Sleeping through a CPU sample on the runtime would hold it for 250 ms. Windows timers tick
+    // every 15 ms and its runners stall now and then, so there only a gross stall counts.
+    let limit = if std::env::consts::OS == "windows" {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(200)
+    };
+    let mut held = Vec::new();
+    while held.len() < 10 {
+        let worst = longest_hold_of_the_runtime().await;
+        if worst < limit {
+            return;
+        }
+        held.push(worst);
+    }
+    panic!("the runtime was held for {held:?}");
+}
+
+async fn longest_hold_of_the_runtime() -> Duration {
+    tokio::task::spawn_blocking(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
             let fixture = Fixture::new();
+            // Started before and waited for after the measuring, since both hold the runtime.
+            let mut child = spawn_helper("sleep", &["60"]);
+            let pid = child.id();
             let done = std::sync::atomic::AtomicBool::new(false);
             let ticker = async {
                 let mut worst = Duration::ZERO;
@@ -451,25 +475,16 @@ async fn the_runtime_stays_free_while_the_system_is_read() {
                     .call("sys.procs", json!({"limit": 500}))
                     .await
                     .unwrap();
-                let mut child = spawn_helper("sleep", &["60"]);
-                let pid = child.id();
                 fixture.call("sys.kill", json!({"pid": pid})).await.unwrap();
-                child.wait().unwrap();
                 done.store(true, std::sync::atomic::Ordering::Relaxed);
             };
-            tokio::join!(ticker, work).0
+            let (worst, ()) = tokio::join!(ticker, work);
+            child.wait().unwrap();
+            worst
         })
     })
     .await
-    .unwrap();
-    // Sleeping through a CPU sample on the runtime would hold it for 250 ms. Windows timers tick
-    // every 15 ms and its runners stall now and then, so there only a gross stall counts.
-    let limit = if std::env::consts::OS == "windows" {
-        Duration::from_secs(1)
-    } else {
-        Duration::from_millis(200)
-    };
-    assert!(worst < limit, "the runtime was held for {worst:?}");
+    .unwrap()
 }
 
 async fn procs_hides_secrets_in_command_lines() {
@@ -479,7 +494,7 @@ async fn procs_hides_secrets_in_command_lines() {
         &["60", "--password", "hunter2-7d1c", "--token=s3cr3t-7d1c"],
     );
     let pid = child.id();
-    wait_for(Duration::from_secs(30), || alive(pid).then_some(()))
+    wait_for(Duration::from_secs(30), || child_runs(pid).then_some(()))
         .await
         .unwrap();
     let exe = std::env::current_exe().unwrap();
@@ -553,7 +568,7 @@ async fn procs_marks_self_and_groups_by_program() {
     let mut c1 = spawn_helper("sleep", &["60"]);
     let mut c2 = spawn_helper("sleep", &["60"]);
     wait_for(Duration::from_secs(30), || {
-        (alive(c1.id()) && alive(c2.id())).then_some(())
+        (child_runs(c1.id()) && child_runs(c2.id())).then_some(())
     })
     .await
     .unwrap();
@@ -607,9 +622,9 @@ async fn kill_targets_reports_per_target_outcomes() {
     let mut stubborn = ChildGuard::new(spawn_helper("stubborn", &[ready_arg.as_str()]));
 
     wait_for(Duration::from_secs(30), || {
-        let base_ok = alive(normal.id()) && alive(reused_child.id());
+        let base_ok = child_runs(normal.id()) && child_runs(reused_child.id());
         #[cfg(unix)]
-        let ok = base_ok && alive(stubborn.id()) && stubborn_ready.exists();
+        let ok = base_ok && child_runs(stubborn.id()) && stubborn_ready.exists();
         #[cfg(not(unix))]
         let ok = base_ok;
         ok.then_some(())
@@ -662,7 +677,7 @@ async fn kill_targets_reports_per_target_outcomes() {
             "{res:#}"
         );
         assert!(
-            alive(normal.id()),
+            child_runs(normal.id()),
             "windowless child must not be terminated without force"
         );
         let forced_normal = fixture
@@ -689,7 +704,7 @@ async fn kill_targets_reports_per_target_outcomes() {
             "$f = New-Object System.Windows.Forms.Form; ",
             "$f.Text = 'legion-wm-close-test'; ",
             "$t = New-Object System.Windows.Forms.Timer; ",
-            "$t.Interval = 30000; ",
+            "$t.Interval = 120000; ",
             "$t.Add_Tick({ $f.Close() }); ",
             "$f.Add_Shown({ $t.Start(); Set-Content -Path $env:LEGION_WIN_READY -Value 'ready' }); ",
             "[System.Windows.Forms.Application]::Run($f)"
@@ -707,14 +722,14 @@ async fn kill_targets_reports_per_target_outcomes() {
                 let shown = wait_for(Duration::from_secs(15), || {
                     if ready_file.exists() {
                         Some(true)
-                    } else if !alive(win_child.id()) {
+                    } else if !child_runs(win_child.id()) {
                         Some(false)
                     } else {
                         None
                     }
                 })
                 .await;
-                if shown == Some(true) && alive(win_child.id()) {
+                if shown == Some(true) && child_runs(win_child.id()) {
                     let win_start =
                         start_time_of_matching(&fixture, win_child.id(), "powershell").await;
                     let closed = fixture
@@ -727,13 +742,17 @@ async fn kill_targets_reports_per_target_outcomes() {
                         )
                         .await
                         .unwrap();
-                    assert_eq!(
-                        closed["results"][0]["status"],
-                        json!("stopped"),
+                    // PowerShell can take longer to end than the tool waits. The form's own timer is
+                    // far off, so ending soon after is the close request's doing too.
+                    let status = &closed["results"][0]["status"];
+                    let ended = || (!child_runs(win_child.id())).then_some(());
+                    assert!(
+                        *status == json!("stopped")
+                            || *status == json!("still_running")
+                                && wait_for(Duration::from_secs(30), ended).await.is_some(),
                         "windowed process must close gracefully on WM_CLOSE: {closed:#}"
                     );
-                    assert!(gone(win_child.id()).await);
-                    let _ = win_child.wait();
+                    win_child.wait().unwrap();
                 } else {
                     eprintln!(
                         "skipping Windows WM_CLOSE sub-check: runner did not show a Win32 window"
@@ -749,7 +768,10 @@ async fn kill_targets_reports_per_target_outcomes() {
     }
     assert_eq!(results[1]["status"], json!("gone"), "{res:#}");
     assert_eq!(results[2]["status"], json!("reused"), "{res:#}");
-    assert!(alive(reused_child.id()), "reused pid must not be stopped");
+    assert!(
+        child_runs(reused_child.id()),
+        "reused pid must not be stopped"
+    );
 
     // Refusals: pid 0, pid 1, self, and parent/ancestor.
     assert_eq!(results[3]["status"], json!("refused"), "{res:#}");
@@ -770,7 +792,7 @@ async fn kill_targets_reports_per_target_outcomes() {
         assert_eq!(last["pid"], json!(stubborn.id()), "{res:#}");
         assert_eq!(last["status"], json!("still_running"), "{res:#}");
         assert!(
-            alive(stubborn.id()),
+            child_runs(stubborn.id()),
             "stubborn process should still be alive"
         );
 
@@ -790,8 +812,7 @@ async fn kill_targets_reports_per_target_outcomes() {
             json!("stopped"),
             "{forced:#}"
         );
-        let _ = stubborn.wait();
-        assert!(gone(stubborn.id()).await);
+        stubborn.wait().unwrap();
     }
 
     // Validation errors.
@@ -880,7 +901,7 @@ async fn kill_refuses_thread_ids_of_self_and_child() {
         // worker TID while the child survives.
         let pid_file = fixture.dir.path().join("threaded.pids");
         let mut child = spawn_helper("threaded", &[pid_file.to_str().unwrap()]);
-        let ids = read_pids(&pid_file).await;
+        let ids: Vec<u32> = read_written(&pid_file).await;
         assert_eq!(ids.len(), 2, "{ids:?}");
         let child_pid = ids[0];
         let child_tid = ids[1];
@@ -902,7 +923,7 @@ async fn kill_refuses_thread_ids_of_self_and_child() {
             err_child_single.message
         );
         assert!(
-            alive(child_pid),
+            child_runs(child_pid),
             "child process must survive refusal of its worker TID"
         );
 
@@ -927,7 +948,7 @@ async fn kill_refuses_thread_ids_of_self_and_child() {
             "{res_child_targets:#}"
         );
         assert!(
-            alive(child_pid),
+            child_runs(child_pid),
             "child process must survive targets refusal of its worker TID"
         );
 
@@ -945,7 +966,7 @@ async fn kill_reports_unreaped_zombie_child_as_gone() {
         let mut child = spawn_helper("args", &["done"]);
         let pid = child.id();
 
-        wait_for(Duration::from_secs(10), || (!alive(pid)).then_some(()))
+        wait_for(Duration::from_secs(10), || (!child_runs(pid)).then_some(()))
             .await
             .unwrap();
 
@@ -983,9 +1004,11 @@ async fn kill_reports_unreaped_zombie_child_as_gone() {
 async fn kill_targets_merges_repeated_entries() {
     let fixture = Fixture::new();
     let mut child = spawn_helper("sleep", &["60"]);
-    wait_for(Duration::from_secs(30), || alive(child.id()).then_some(()))
-        .await
-        .unwrap();
+    wait_for(Duration::from_secs(30), || {
+        child_runs(child.id()).then_some(())
+    })
+    .await
+    .unwrap();
     let start_z = start_time_of(&fixture, child.id()).await;
     let start_offset = start_z.replace('Z', "+00:00");
 

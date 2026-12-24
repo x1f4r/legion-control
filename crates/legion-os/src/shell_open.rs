@@ -115,9 +115,9 @@ mod platform {
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
-    use windows::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{PCWSTR, w};
+    use windows::core::{BOOL, PCWSTR, w};
+    use windows_sys::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW};
 
     use super::{DEFAULT_VERB_MASK, OPEN_AS_MASK, ShellOpenError, win32_code_from_hresult};
 
@@ -145,8 +145,8 @@ mod platform {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
             fMask: mask,
-            lpVerb: verb,
-            lpFile: PCWSTR(wide_path.as_ptr()),
+            lpVerb: verb.as_ptr(),
+            lpFile: wide_path.as_ptr(),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
@@ -154,7 +154,8 @@ mod platform {
         // `lpFile` points at `wide_path`, a NUL-terminated UTF-16 buffer that outlives the call,
         // and `lpVerb` is null or a static NUL-terminated literal. No process handle is requested,
         // so nothing needs closing afterwards.
-        unsafe { ShellExecuteExW(&mut info) }
+        BOOL(unsafe { ShellExecuteExW(&mut info) })
+            .ok()
             .map_err(|err| ShellOpenError::from_win32(win32_code_from_hresult(err.code().0)))
     }
 }
@@ -192,7 +193,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn mask_values_match_the_windows_headers() {
-        use windows::Win32::UI::Shell as shell;
+        use windows_sys::Win32::UI::Shell as shell;
         assert_eq!(SEE_MASK_INVOKEIDLIST, shell::SEE_MASK_INVOKEIDLIST);
         assert_eq!(SEE_MASK_NOASYNC, shell::SEE_MASK_NOASYNC);
         assert_eq!(SEE_MASK_FLAG_NO_UI, shell::SEE_MASK_FLAG_NO_UI);

@@ -275,6 +275,13 @@ pub(super) fn boot_id() -> Result<String> {
     Ok(format!("boot-win-{unbiased}"))
 }
 
+/// Whether the process behind `pid` carries `marker`. The number can pass to another process at any
+/// time, so a caller that acts on the answer asks again while it holds the process open.
+fn has_marker(pid: u32, marker: &str) -> bool {
+    win_proc::check_process_env_marker(pid, crate::detach::DETACH_MARKER_ENV, marker)
+        == EnvMarkerCheck::Matched
+}
+
 pub(super) async fn find_marked_live_processes(marker: &str) -> Result<Vec<ProcessId>> {
     let marker_owned = marker.to_owned();
     let own_pid = std::process::id();
@@ -285,13 +292,10 @@ pub(super) async fn find_marked_live_processes(marker: &str) -> Result<Vec<Proce
             if entry.pid == 0 || entry.pid == own_pid {
                 continue;
             }
-            if win_proc::check_process_env_marker(
-                entry.pid,
-                crate::detach::DETACH_MARKER_ENV,
-                &marker_owned,
-            ) == EnvMarkerCheck::Matched
+            if has_marker(entry.pid, &marker_owned)
                 && let OpenPinnedOutcome::Pinned(proc_handle) =
                     win_proc::open_pinned_query_only(entry.pid, false)
+                && has_marker(entry.pid, &marker_owned)
             {
                 found.push(proc_handle.id);
             }
@@ -339,15 +343,10 @@ pub(super) async fn tree_is_active(identity: &ProcessId, marker: Option<&str>) -
             if entry.pid == 0 || entry.pid == own_pid {
                 continue;
             }
-            if win_proc::check_process_env_marker(
-                entry.pid,
-                crate::detach::DETACH_MARKER_ENV,
-                marker_val,
-            ) == EnvMarkerCheck::Matched
-                && matches!(
-                    win_proc::open_pinned_query_only(entry.pid, false),
-                    OpenPinnedOutcome::Pinned(_)
-                )
+            if has_marker(entry.pid, marker_val)
+                && let OpenPinnedOutcome::Pinned(_held) =
+                    win_proc::open_pinned_query_only(entry.pid, false)
+                && has_marker(entry.pid, marker_val)
             {
                 return Ok(true);
             }
@@ -747,6 +746,7 @@ fn discover_marked_orphans_pass(
             EnvMarkerCheck::Matched => {
                 if let OpenPinnedOutcome::Pinned(proc_handle) =
                     win_proc::open_pinned(entry.pid, false)
+                    && has_marker(entry.pid, marker)
                 {
                     if proc_handle.is_protected_system() {
                         continue;
