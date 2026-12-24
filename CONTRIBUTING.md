@@ -22,8 +22,20 @@ clippy`, which works anywhere), together with:
 A pull request starts from what the last run on main built, compiles what it changed, and leaves out
 the test programs that have passed before, on main or on an earlier push, and came out byte for byte
 the same (`scripts/check-rust-tests.mjs`). It also leaves out the jobs it cannot affect, and those that
-passed on an earlier push and that no file changed since concerns (`scripts/ci-plan.mjs`). Main builds
-from nothing and runs everything.
+passed on an earlier push and that no file changed since concerns (`scripts/ci-plan.mjs`). Main compiles
+all of Legion itself again and runs all of its tests. A pull request from a fork does too.
+
+The summary of a run says of each job why it runs or not. To try everything before a merge, start the
+workflow by hand on the branch: such a run leaves nothing out and packs as it ships, like the weekly
+one. What to look at when CI does something odd:
+
+- it left out a job it should have run: the rules are in `checksJobs` and `appJobs` of
+  `scripts/ci-plan.mjs`, one line for each job, and `tests/ci-plan.test.mjs` has an example of each;
+- it did not compile a change: `scripts/ci-snapshot.mjs` dates the files for Cargo. Deleting the
+  `rust-snapshot-` caches makes the next run start from nothing;
+- it did not run a test program again: the list and the run that passed it are in the log of the Rust
+  job. The records are the `rust-passed-` caches;
+- a job was cancelled because GitHub had no machine: `.github/workflows/rerun-lost.yml` starts it again.
 
 When you add or change a built-in tool or its schema, regenerate the tool reference before
 committing:
