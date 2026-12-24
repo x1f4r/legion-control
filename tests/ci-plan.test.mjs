@@ -8,6 +8,7 @@ import { appPlan, builtFrom, changedFiles, crateGraph, jobUses, listedPlan, pass
 
 const repository = path.resolve(import.meta.dirname, '..');
 const graph = crateGraph(repository);
+const read = file => fs.readFileSync(path.join(repository, file), 'utf8').replaceAll('\r\n', '\n');
 const CHECKS = '.github/workflows/checks.yml', APP = '.github/workflows/legion-app.yml';
 const needed = files => Object.entries(plan(files, graph)).filter(([, value]) => value === true).map(([job]) => job);
 
@@ -70,6 +71,7 @@ jobs:
 `;
   const jobs = workflowJobs(workflow);
   assert.deepEqual([...jobs.keys()], ['first', 'second', 'third']);
+  assert.deepEqual(workflowJobs(workflow.replaceAll('\n', '\r\n')), jobs, 'as Git checks it out on Windows');
   const changes = (from, to) => {
     assert.ok(workflow.includes(from), from);
     const now = workflowJobs(workflow.replace(from, to));
@@ -103,11 +105,11 @@ test('GitHub starts a workflow for every script that only its jobs use', () => {
   const uses = jobUses(repository);
   const helpers = fs.globSync(['scripts/**/*.*', '.github/actions/*/*'], { cwd: repository }).map(file => file.replaceAll('\\', '/'));
   const used = (file, text) => helpers.filter(each => [...workflowJobs(text).keys()].some(job => uses(file, job)(each)));
-  const tried = used(CHECKS, fs.readFileSync(path.join(repository, CHECKS), 'utf8'));
+  const tried = used(CHECKS, read(CHECKS));
   assert.ok(tried.includes('scripts/ci-plan.mjs'));
   for (const name of ['legion-app', 'legion-e2e', 'legion-packages', 'legion-pairing']) {
     const file = `.github/workflows/${name}.yml`;
-    const text = fs.readFileSync(path.join(repository, file), 'utf8');
+    const text = read(file);
     const lists = [...text.matchAll(/^ {4}paths:\n((?: {6}.*\n)+)/gm)].map(([, list]) => [...list.matchAll(/^ {6}- '?([^'\n]+)'?$/gm)].map(match => match[1]));
     assert.ok(lists.length > 0, name);
     const own = used(file, text).filter(each => !tried.includes(each));
@@ -167,7 +169,7 @@ test('the app is tried where a change can break it, and packed and updated where
     assert.deepEqual(app(file), ['rust', 'android', 'linux bundle+update', 'ios iphone', 'macos app+update', 'windows app+update'], file);
   }
   const all = ['rust', 'android', 'phone', 'ipa', 'linux bundle+update', 'ios iphone+ipad', 'macos bundle+update', 'windows bundle+update', 'distros'];
-  assert.deepEqual(app(`${APP}#plan`, ...[...workflowJobs(fs.readFileSync(path.join(repository, APP), 'utf8')).keys()].map(job => `${APP}#${job}`)), all);
+  assert.deepEqual(app(`${APP}#plan`, ...[...workflowJobs(read(APP)).keys()].map(job => `${APP}#${job}`)), all);
   assert.deepEqual(app('scripts/ci-plan.mjs'), all, 'it may leave out what it should not');
   assert.deepEqual(app(`${APP}#windows-desktop`), ['windows bundle+update']);
   assert.deepEqual(app('scripts/ios-sim-check.sh'), ['ios iphone+ipad']);

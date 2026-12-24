@@ -66,7 +66,8 @@ const builtWith = (graph, ...crates) => {
  * for. When the workflow runs, and what comments say, is not part of that.
  */
 export function workflowJobs(workflow) {
-  const text = workflow.replace(/^ {0,6}#.*\n/gm, '');
+  // Git writes the line ends of Windows there.
+  const text = workflow.replaceAll('\r\n', '\n').replace(/^ {0,6}#.*\n/gm, '');
   const start = text.search(/^jobs:\n/m);
   const settings = text.slice(0, start).replace(/^on:\n(?: .*\n|\n)*/m, '');
   const jobs = new Map(text.slice(start).split(/^ {2}(?=[\w-]+:\n)/m).slice(1).map(job => [/^[\w-]+/.exec(job)[0], job]));
