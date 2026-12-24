@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [features]
 # Tools that exist only so the command line and the rpc session can be tested end to end: one that
@@ -57,6 +58,10 @@ rustix.workspace = true
 legion-core = { workspace = true, features = ["testing"] }
 legion-testkit = { workspace = true, features = ["media"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal"] }
+
+[[test]]
+name = "tools"
+path = "tests/main.rs"
 
 # These re-execute their own binary as the child processes they need, so they cannot use the
 # standard harness, which writes to stdout before any test code runs.
