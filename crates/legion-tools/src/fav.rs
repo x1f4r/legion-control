@@ -5696,6 +5696,7 @@ target = "unknown_peer"
 
     #[tokio::test]
     async fn property_hammer_add_set_remove_merge_at_limits_never_wedges_fav_list() {
+        let _skip = legion_core::config::testing::skip_disk_flushes();
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::under(tmp.path().join("home"));
         std::fs::create_dir_all(paths.config_dir()).unwrap();

@@ -54,6 +54,7 @@ nix.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+legion-core = { workspace = true, features = ["testing"] }
 legion-testkit = { workspace = true, features = ["media"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal"] }
 

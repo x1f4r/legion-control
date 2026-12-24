@@ -214,7 +214,9 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    temporary.as_file().sync_all()?;
+    if must_reach_disk() {
+        temporary.as_file().sync_all()?;
+    }
     let started = Instant::now();
     let mut pause = Duration::from_millis(10);
     loop {
@@ -240,6 +242,49 @@ impl fmt::Debug for ConfigStore {
         f.debug_struct("ConfigStore")
             .field("dir", &self.dir)
             .finish_non_exhaustive()
+    }
+}
+
+/// Whether [`write_atomically`] waits for the disk: always, but in a test that asked it not to.
+fn must_reach_disk() -> bool {
+    #[cfg(feature = "testing")]
+    let skipping = testing::skipping();
+    #[cfg(not(feature = "testing"))]
+    let skipping = false;
+    !skipping
+}
+
+/// Lets a test write without waiting for the disk.
+///
+/// A flush protects against a power loss, which no test here causes, and takes some 20 ms on a
+/// hosted Windows runner: a test that writes hundreds of times waits for little else.
+#[cfg(feature = "testing")]
+pub mod testing {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SKIPS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn skipping() -> bool {
+        SKIPS.load(Ordering::Relaxed) > 0
+    }
+
+    /// While it lives, no thread of this process waits for the disk in
+    /// [`write_atomically`](super::write_atomically). Every thread, as the tools write from
+    /// `spawn_blocking`.
+    #[must_use = "flushes are skipped only while the guard lives"]
+    #[derive(Debug)]
+    pub struct SkipDiskFlushes(());
+
+    /// Stops this process from waiting for the disk until the guard is dropped.
+    pub fn skip_disk_flushes() -> SkipDiskFlushes {
+        SKIPS.fetch_add(1, Ordering::Relaxed);
+        SkipDiskFlushes(())
+    }
+
+    impl Drop for SkipDiskFlushes {
+        fn drop(&mut self) {
+            SKIPS.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -806,6 +851,18 @@ mod tests {
             std::fs::write(dir.path().join("node.toml"), nothing).unwrap();
             assert!(store.get::<NodeFile>().unwrap().name.is_none());
         }
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn writes_wait_for_the_disk_unless_a_test_asks_otherwise() {
+        assert!(must_reach_disk());
+        {
+            let _outer = testing::skip_disk_flushes();
+            drop(testing::skip_disk_flushes());
+            assert!(!must_reach_disk(), "the outer guard still lives");
+        }
+        assert!(must_reach_disk());
     }
 
     #[test]
