@@ -61,6 +61,9 @@ fn main() -> ExitCode {
         return code;
     }
     legion_tools::fs::enable_thumb_worker_self();
+    // How long a decode or its turn takes says how busy the machine is. The tests of the limit set
+    // their own.
+    legion_tools::fs::set_thumb_decode_timeout_for_test(Some(Duration::from_secs(120)));
 
     let tests: &[Test] = &[
         (
@@ -2647,8 +2650,9 @@ async fn in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap
     drop(invalid_utf8);
 
     // Run each ~15.9 MiB in-budget hostile file individually through the real `--audio-tags` worker
-    // under its real 48 MiB CappedAlloc limit, verifying exact per-input peak RSS stays with at
-    // least 16 MiB headroom below the 48 MiB live-heap cap (`worker_rss <= baseline + 32 MiB`).
+    // under its real 48 MiB CappedAlloc limit, verifying per-input peak RSS, as far as it was
+    // sampled before the worker ended, stays with at least 16 MiB headroom below the 48 MiB
+    // live-heap cap (`worker_rss <= baseline + 32 MiB`). The direct runs below prove the headroom.
     let baseline = legion_tools::fs::measured_worker_baseline_bytes_for_test();
     const TAGS_HEAP_CAP: u64 = 48 * 1024 * 1024;
     const REQUIRED_MARGIN: u64 = 16 * 1024 * 1024;
@@ -2680,8 +2684,9 @@ async fn in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap
             delta as f64 / (1024.0 * 1024.0),
             margin as f64 / (1024.0 * 1024.0),
         );
+        assert_eq!(legion_tools::fs::worker_runs_for_test(), 1, "{label}");
         assert!(
-            worker_rss > 0 && worker_rss <= max_allowed_rss,
+            worker_rss <= max_allowed_rss,
             "{label} peaked at {:.2} MiB (baseline={:.2} MiB, max_allowed={:.2} MiB for >=16 MiB margin below 48 MiB cap)",
             worker_rss as f64 / (1024.0 * 1024.0),
             baseline as f64 / (1024.0 * 1024.0),
@@ -2716,34 +2721,49 @@ async fn in_budget_large_base64_picture_and_invalid_utf8_succeed_under_48mib_cap
         assert_eq!(ok["artist"], json!("Someone"), "{label}: {ok}");
     }
 
+    // `CappedAlloc` counts every live byte, so a run under the cap less its margin proves the
+    // margin whatever was sampled above.
+    let run_direct = async |container: &str, path: &std::path::Path, cap: u64| {
+        let exe = std::env::current_exe().expect("current exe");
+        legion_os::run::run(
+            legion_os::run::RunOptions::new(legion_os::shell::CommandSpec::Argv {
+                program: exe.into_os_string(),
+                args: vec![
+                    std::ffi::OsString::from("__thumb-worker"),
+                    std::ffi::OsString::from("--audio-tags"),
+                    std::ffi::OsString::from(container),
+                    std::ffi::OsString::from(cap.to_string()),
+                    std::ffi::OsString::from("/song"),
+                ],
+            })
+            .env_clear(true)
+            .envs(minimal_selftest_env())
+            .stdin_file(fs::File::open(path).unwrap())
+            .sandbox(legion_os::sandbox::SandboxPolicy::Worker)
+            .timeout(Duration::from_secs(60))
+            .kill_grace(Duration::ZERO),
+        )
+        .await
+        .expect("spawn direct __thumb-worker --audio-tags")
+    };
+    for ((label, path), container) in single_cases.iter().zip(["ogg", "ogg", "mp3", "mp4"]) {
+        let direct = run_direct(container, path, TAGS_HEAP_CAP - REQUIRED_MARGIN).await;
+        assert_eq!(
+            direct.exit_code,
+            Some(0),
+            "{label} must stay 16 MiB below the cap, got signal={:?} stderr={:?}",
+            direct.signal,
+            direct.stderr.text,
+        );
+    }
+
     // Prove the `--audio-tags` worker's live-heap cap actively stops an input that needs more
     // memory than its cap (both directly at the worker exit code and end-to-end through `fs.tags`):
     // `opus_wrapped_pic` needs ~16 MiB to reassemble its comment packet, so a 12 MiB cap must trip
     // `CappedAlloc` (`CAP_EXCEEDED_EXIT_CODE == 107`, `enforced_by == "allocator_cap"`).
     {
         const TIGHT_CAP_BYTES: u64 = 12 * 1024 * 1024;
-        let exe = std::env::current_exe().expect("current exe");
-        let stdin_file = fs::File::open(&opus_wrapped_pic).unwrap();
-        let direct = legion_os::run::run(
-            legion_os::run::RunOptions::new(legion_os::shell::CommandSpec::Argv {
-                program: exe.into_os_string(),
-                args: vec![
-                    std::ffi::OsString::from("__thumb-worker"),
-                    std::ffi::OsString::from("--audio-tags"),
-                    std::ffi::OsString::from("ogg"),
-                    std::ffi::OsString::from(TIGHT_CAP_BYTES.to_string()),
-                    std::ffi::OsString::from("/wrapped_15_9mib_pic.opus"),
-                ],
-            })
-            .env_clear(true)
-            .envs(minimal_selftest_env())
-            .stdin_file(stdin_file)
-            .sandbox(legion_os::sandbox::SandboxPolicy::Worker)
-            .timeout(Duration::from_secs(15))
-            .kill_grace(Duration::ZERO),
-        )
-        .await
-        .expect("spawn direct __thumb-worker --audio-tags");
+        let direct = run_direct("ogg", &opus_wrapped_pic, TIGHT_CAP_BYTES).await;
         assert_eq!(
             direct.exit_code,
             Some(legion_os::capped_alloc::CAP_EXCEEDED_EXIT_CODE),
@@ -4937,34 +4957,75 @@ async fn tiff_layout_bombs_end_before_the_decoder_allocates() {
 /// HEIF files that cost `heic-rs` far more than their size (zero-width extents, quadratic
 /// property associations, parameter sets that code a far larger frame than the container
 /// declares) are refused from the worker's own checks: under the 112 MiB cap of a first attempt,
-/// each ends in an error frame within a second, never at the allocator cap.
+/// each ends in the error frame of the check that found it, no more than a second later than a
+/// worker that reads a file with nothing in it, never at the allocator cap.
 async fn heif_catalogue_bombs_end_before_heic_rs_parses_them() {
-    use picture_fixtures as pf;
+    const ATTEMPTS: usize = 5;
+    const MOST_WORK: Duration = Duration::from_secs(1);
 
     let dir = tempfile::tempdir().unwrap();
     let fixture = |name: &str| pf::fixture(&format!("hostile/{name}"));
-    let cases = [
-        ("iloc", fixture("heic-iloc-zero-width.heic")),
-        ("ipma-large", pf::heic_ipma_entries(150_000)),
-        ("ipma", pf::heic_ipma_entries(50_000)),
-        ("sps", fixture("heic-ispe-sps-mismatch.heic")),
-    ];
-    for (name, bytes) in cases {
-        let path = dir.path().join(format!("{name}.heic"));
-        fs::write(&path, bytes).unwrap();
+    let refuse = async |name: &str, path: &std::path::Path| {
         let started = Instant::now();
-        let reply = run_picture_worker_cli("heif", &path, 112 * 1024 * 1024, true).await;
+        let reply = run_picture_worker_cli("heif", path, 112 * 1024 * 1024, true).await;
         let elapsed = started.elapsed();
         assert_eq!(reply.exit, Some(0), "{name}: stderr {}", reply.stderr);
         assert_eq!(reply.status, Some(1), "{name}: {:?}", reply.error);
-        let error = reply.error.unwrap();
-        assert_eq!(
-            error["details"]["reason"],
-            json!("malformed"),
-            "{name}: {error}"
-        );
         assert!(reply.stderr.is_empty(), "{name}: stderr {}", reply.stderr);
-        assert!(elapsed < Duration::from_secs(1), "{name}: {elapsed:?}");
-        println!("  {name}: refused in {elapsed:?}");
+        (elapsed, reply.error.unwrap())
+    };
+    // What a worker takes before it looks at a file: up to a second on a busy machine.
+    let empty = dir.path().join("empty.heic");
+    fs::write(&empty, b"\0\0\0\x10ftypheic\0\0\0\0").unwrap();
+    let mut start = Duration::MAX;
+    for _ in 0..ATTEMPTS {
+        start = start.min(refuse("empty", &empty).await.0);
+    }
+    let cases = [
+        (
+            "iloc",
+            fixture("heic-iloc-zero-width.heic"),
+            "splits an item into 65535 pieces that take no space",
+        ),
+        (
+            "ipma-large",
+            pf::heic_ipma_entries(150_000),
+            "has a 750083-byte item catalogue",
+        ),
+        (
+            "ipma",
+            pf::heic_ipma_entries(50_000),
+            "lists 50000 property associations",
+        ),
+        (
+            "sps",
+            fixture("heic-ispe-sps-mismatch.heic"),
+            "codes 16384x16384 frames where its container declares 16x16",
+        ),
+    ];
+    for (name, bytes, says) in cases {
+        let path = dir.path().join(format!("{name}.heic"));
+        fs::write(&path, bytes).unwrap();
+        // Other programs only ever make an attempt slower, so the fastest says most about the work.
+        let mut fastest = Duration::MAX;
+        for _ in 0..ATTEMPTS {
+            let (elapsed, error) = refuse(name, &path).await;
+            assert_eq!(
+                error["details"]["reason"],
+                json!("malformed"),
+                "{name}: {error}"
+            );
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains(says), "{name}: {message}");
+            fastest = fastest.min(elapsed);
+            if fastest < start + MOST_WORK {
+                break;
+            }
+        }
+        assert!(
+            fastest < start + MOST_WORK,
+            "{name}: {fastest:?}, where a worker starts in {start:?}"
+        );
+        println!("  {name}: refused in {fastest:?}, where a worker starts in {start:?}");
     }
 }

@@ -539,6 +539,12 @@ pub(crate) fn effective_decode_timeout(default: Duration) -> Duration {
     }
 }
 
+/// How long a file waits for decode capacity. A test that gives decodes longer lets others wait for
+/// them as long, or a busy machine fails the ones that queue.
+pub(crate) fn effective_wait_timeout(default: Duration) -> Duration {
+    default.max(effective_decode_timeout(default))
+}
+
 /// Result of running one out-of-process image decode worker.
 #[derive(Debug)]
 pub(crate) enum WorkerOutcome {

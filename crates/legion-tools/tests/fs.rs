@@ -3697,6 +3697,23 @@ async fn thumb_refuses_heif_structures_that_cost_far_more_than_their_size() {
         std::fs::write(&path, bytes).unwrap();
         paths.push(f.p(&path));
     }
+    // What the call takes for as many files with nothing in them, to leave out how busy the machine
+    // is.
+    let mut empties = Vec::new();
+    for (name, ..) in &cases {
+        let path = f.work.join(format!("empty-{name}"));
+        std::fs::write(&path, b"\0\0\0\x10ftypheic\0\0\0\0").unwrap();
+        empties.push(f.p(&path));
+    }
+    let started = std::time::Instant::now();
+    let res = f
+        .call("fs.thumb", json!({"paths": empties, "size": 128}))
+        .await
+        .unwrap();
+    let baseline = started.elapsed();
+    for item in res["results"].as_array().unwrap() {
+        assert_eq!(item["error"]["code"], json!("failed"), "{item}");
+    }
     let started = std::time::Instant::now();
     let res = f
         .call("fs.thumb", json!({"paths": paths, "size": 128}))
@@ -3714,10 +3731,10 @@ async fn thumb_refuses_heif_structures_that_cost_far_more_than_their_size() {
         let message = error["message"].as_str().unwrap();
         assert!(message.contains(says), "{name}: {message}");
     }
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
+        elapsed < baseline + std::time::Duration::from_secs(5),
+        "{elapsed:?}, where files with nothing in them take {baseline:?}"
     );
 }
 

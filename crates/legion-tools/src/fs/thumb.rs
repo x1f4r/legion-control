@@ -137,9 +137,9 @@ use super::thumb_probe::{
 use super::thumb_worker::{
     AudioCoverWorkerOutcome, PictureWorkerOutcome, WorkerOutcome, compute_worker_limits,
     decode_timeout_error, dev_unsandboxed_reply_details, effective_decode_timeout,
-    heap_cap_from_estimate, is_sandbox_unavailable_error, minimal_system_env,
-    run_audio_cover_worker, run_picture_worker, run_thumb_worker, worker_baseline_rss_bytes,
-    worker_enabled,
+    effective_wait_timeout, heap_cap_from_estimate, is_sandbox_unavailable_error,
+    minimal_system_env, run_audio_cover_worker, run_picture_worker, run_thumb_worker,
+    worker_baseline_rss_bytes, worker_enabled,
 };
 use super::{
     cancelled_error, check_fs_path, check_regular_file, map_io_error, open_regular_file, platform,
@@ -1072,7 +1072,12 @@ async fn thumb_audio(
                 compute_worker_limits(requested_heap_cap, budget, baseline);
 
             let permit = match image_pool()
-                .acquire(principal, rss_limit_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+                .acquire(
+                    principal,
+                    rss_limit_bytes,
+                    effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+                    &cancel,
+                )
                 .await
             {
                 Ok(permit) => permit,
@@ -1265,7 +1270,12 @@ async fn thumb_audio(
     let (_, reserve_bytes, _) =
         compute_worker_limits(AUDIO_COVER_INITIAL_HEAP_CAP_BYTES, budget, baseline);
     let permit = match image_pool()
-        .acquire(principal, reserve_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+        .acquire(
+            principal,
+            reserve_bytes,
+            effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+            &cancel,
+        )
         .await
     {
         Ok(permit) => permit,
@@ -1552,7 +1562,12 @@ async fn thumb_image(
     // Reserve the worker's exact resident budget from the fair image pool BEFORE reading the full
     // file or launching a decode worker so the sum of live workers' limits never exceeds budget.
     let permit = match image_pool()
-        .acquire(principal, reserve_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+        .acquire(
+            principal,
+            reserve_bytes,
+            effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+            &cancel,
+        )
         .await
     {
         Ok(permit) => permit,
@@ -1864,7 +1879,12 @@ async fn thumb_container_picture(
                 worker_baseline_rss_bytes(),
             );
             let permit = match image_pool()
-                .acquire(principal, rss_limit_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+                .acquire(
+                    principal,
+                    rss_limit_bytes,
+                    effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+                    &cancel,
+                )
                 .await
             {
                 Ok(permit) => permit,
@@ -1953,7 +1973,12 @@ async fn thumb_container_picture(
         worker_baseline_rss_bytes(),
     );
     let permit = match image_pool()
-        .acquire(principal, reserve_bytes, IMAGE_WAIT_TIMEOUT, &cancel)
+        .acquire(
+            principal,
+            reserve_bytes,
+            effective_wait_timeout(IMAGE_WAIT_TIMEOUT),
+            &cancel,
+        )
         .await
     {
         Ok(permit) => permit,
