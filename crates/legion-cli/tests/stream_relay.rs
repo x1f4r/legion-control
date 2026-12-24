@@ -2569,7 +2569,7 @@ fn assert_revoked_alike(
         "the relayed message must match the direct one: relayed={relayed_reply} direct={direct_reply}"
     );
     assert!(
-        *relayed_elapsed < Duration::from_secs(6),
+        *relayed_elapsed < PROMPTLY,
         "a relayed upload must stop promptly after the revocation (took {relayed_elapsed:?}, direct={direct_elapsed:?})"
     );
     for files in [direct_files, relayed_files] {
@@ -2683,7 +2683,7 @@ fn assert_unread_download_stops_on_revocation(
 
         let revoked_at = Instant::now();
         write_device_role_policy(route.entry(), pairing_id, "allow = [\"meta.*\"]");
-        let status = wait_child_exit_within(&mut child, Duration::from_secs(6));
+        let status = wait_child_exit_within(&mut child, PROMPTLY);
         assert!(
             !status.success(),
             "a revoked download must exit non-zero (relayed={relayed}, took {:?})",
@@ -3036,7 +3036,7 @@ fn relayed_tunnel_idle_survives_short_timeout_revocation_and_teardown() {
             String::from_utf8_lossy(&rm_out.stderr)
         );
 
-        let status = wait_child_exit_within(&mut child, Duration::from_secs(6));
+        let status = wait_child_exit_within(&mut child, PROMPTLY);
         assert!(
             !status.success(),
             "revoked live idle tunnel must exit non-zero (took {:?})",
