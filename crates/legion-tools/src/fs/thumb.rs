@@ -2173,7 +2173,12 @@ async fn thumb_video(
     let outcome = loop {
         let (rss_limit, budget_reserve, video_slots) = video_tier_limits(tier);
         let video_permit = match video_pool()
-            .acquire(principal, video_slots, VIDEO_WAIT_TIMEOUT, &cancel)
+            .acquire(
+                principal,
+                video_slots,
+                effective_wait_timeout(VIDEO_WAIT_TIMEOUT),
+                &cancel,
+            )
             .await
         {
             Ok(permit) => permit,
@@ -2194,7 +2199,12 @@ async fn thumb_video(
             }
         };
         let mem_permit = match image_pool()
-            .acquire(principal, budget_reserve, VIDEO_WAIT_TIMEOUT, &cancel)
+            .acquire(
+                principal,
+                budget_reserve,
+                effective_wait_timeout(VIDEO_WAIT_TIMEOUT),
+                &cancel,
+            )
             .await
         {
             Ok(permit) => permit,
@@ -2983,7 +2993,7 @@ async fn extract_video_poster(
         )
     })?;
 
-    let deadline = Instant::now() + FFMPEG_TIMEOUT;
+    let deadline = Instant::now() + effective_decode_timeout(FFMPEG_TIMEOUT);
     let temp_dir = temp_dir_in_cache(cache_dir)
         .or_else(|_| tempfile::tempdir())
         .map_err(|err| {
