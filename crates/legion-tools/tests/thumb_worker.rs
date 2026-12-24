@@ -81,18 +81,16 @@ fn main() -> ExitCode {
             "measured_baseline_and_honest_12mp_never_false_killed",
             || Box::pin(measured_baseline_and_honest_12mp_never_false_killed()),
         ),
-        (
-            "honest_corpus_all_formats_extremes_and_fits_at_96_and_128",
-            || Box::pin(honest_corpus_all_formats_extremes_and_fits_at_96_and_128()),
-        ),
-        (
-            "honest_corpus_all_formats_extremes_and_fits_at_256_and_384",
-            || Box::pin(honest_corpus_all_formats_extremes_and_fits_at_256_and_384()),
-        ),
-        (
-            "honest_corpus_all_formats_extremes_and_fits_at_512_and_1024",
-            || Box::pin(honest_corpus_all_formats_extremes_and_fits_at_512_and_1024()),
-        ),
+        ("honest_corpus_in_small_sizes", || {
+            Box::pin(honest_corpus_in_sizes(SMALL))
+        }),
+        #[cfg(target_os = "linux")]
+        ("honest_corpus_in_middle_sizes", || {
+            Box::pin(honest_corpus_in_sizes(MIDDLE))
+        }),
+        ("honest_corpus_in_large_sizes", || {
+            Box::pin(honest_corpus_in_sizes(LARGE))
+        }),
         ("honest_lossy_webp_sizes_and_fits", || {
             Box::pin(honest_lossy_webp_sizes_and_fits())
         }),
@@ -526,8 +524,24 @@ fn honest_corpus(home: &std::path::Path) -> Vec<Honest> {
     corpus
 }
 
+// The sizes to ask for. The decoders, and the allocator that holds them to a cap by the bytes they
+// have in use, do the same on every system. So one runs the whole matrix, and the others the ends of
+// it, for what their own sandbox and memory limit add.
+const SMALL: &[u32] = if cfg!(target_os = "linux") {
+    &[96, 128]
+} else {
+    &[96]
+};
+#[cfg(target_os = "linux")]
+const MIDDLE: &[u32] = &[256, 384];
+const LARGE: &[u32] = if cfg!(target_os = "linux") {
+    &[512, 1024]
+} else {
+    &[1024]
+};
+
 /// Makes a thumbnail of every picture of `corpus` through the real worker, in each of `sizes` and
-/// both fits. The three tests below share out the sizes, so that they can run side by side.
+/// both fits.
 async fn honest_pictures_become_thumbnails(
     dir: &std::path::Path,
     corpus: &[Honest],
@@ -589,7 +603,8 @@ async fn honest_pictures_become_thumbnails(
     );
 }
 
-async fn honest_corpus_at(sizes: &[u32]) {
+/// The sizes are shared out between a few tests, so that they can run side by side.
+async fn honest_corpus_in_sizes(sizes: &[u32]) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
@@ -597,78 +612,40 @@ async fn honest_corpus_at(sizes: &[u32]) {
     honest_pictures_become_thumbnails(dir.path(), &corpus, sizes).await;
 }
 
-async fn honest_corpus_all_formats_extremes_and_fits_at_96_and_128() {
-    honest_corpus_at(&[96, 128]).await;
-}
-
-async fn honest_corpus_all_formats_extremes_and_fits_at_256_and_384() {
-    honest_corpus_at(&[256, 384]).await;
-}
-
-async fn honest_corpus_all_formats_extremes_and_fits_at_512_and_1024() {
-    honest_corpus_at(&[512, 1024]).await;
-}
-
-/// When `magick` is installed, also test real lossy WebP, lossy WebP with alpha, and animated WebP
-/// (the exact subtypes that tripped the old factors).
+/// Lossy WebP, plain, with an alpha plane and animated: the subtypes that tripped the old factors.
+/// Nothing in the tests can write one, so these are files.
 async fn honest_lossy_webp_sizes_and_fits() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let has_magick = std::process::Command::new("magick")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_magick {
-        eprintln!("magick is not installed: lossy WebP is not tested");
-        return;
-    }
     let mut corpus = Vec::new();
-    for (name, args) in [
+    for (name, bytes, chunk) in [
         (
-            "webp_lossy_1920x1080.webp",
-            vec!["-size", "1920x1080", "plasma:fractal", "-quality", "80"],
+            "lossy-1920x1080.webp",
+            &include_bytes!("fixtures/pictures/lossy-1920x1080.webp")[..],
+            b"VP8 ",
         ),
         (
-            "webp_lossy_alpha_1920x1080.webp",
-            vec![
-                "-size",
-                "1920x1080",
-                "plasma:fractal",
-                "-alpha",
-                "set",
-                "-quality",
-                "80",
-            ],
+            "lossy-alpha-1920x1080.webp",
+            &include_bytes!("fixtures/pictures/lossy-alpha-1920x1080.webp")[..],
+            b"ALPH",
         ),
         (
-            "webp_animated_1280x720.webp",
-            vec![
-                "-size",
-                "1280x720",
-                "plasma:fractal",
-                "-size",
-                "1280x720",
-                "gradient:red-blue",
-                "-quality",
-                "75",
-            ],
+            "lossy-animated-1280x720.webp",
+            &include_bytes!("fixtures/pictures/lossy-animated-1280x720.webp")[..],
+            b"ANMF",
         ),
     ] {
-        let p = home.join(name);
-        let st = std::process::Command::new("magick")
-            .args(&args)
-            .arg(&p)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if st.is_ok_and(|s| s.success()) && p.exists() {
-            corpus.push((name.to_owned(), p));
-        }
+        assert!(
+            bytes.windows(4).any(|at| at == chunk),
+            "{name} is not of the kind its name says"
+        );
+        let path = home.join(name);
+        fs::write(&path, bytes).unwrap();
+        corpus.push((name.to_owned(), path));
     }
-    honest_pictures_become_thumbnails(dir.path(), &corpus, &[96, 128, 256, 384, 512, 1024]).await;
+    honest_pictures_become_thumbnails(dir.path(), &corpus, SMALL).await;
+    honest_pictures_become_thumbnails(dir.path(), &corpus, LARGE).await;
 }
 
 async fn lying_headers_and_sibling_survival() {
