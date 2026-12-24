@@ -5,8 +5,8 @@
 //! `testing` feature, whose power tools act through a recording fake that appends what it was asked
 //! to do to `actions.jsonl` in the directory `LEGION_TEST_POWER` names. A machine is simulated by a
 //! state file saying which of its systems is up, read by the helper this test binary runs as the
-//! connector command, and a boot id file every system of the machine reports from
-//! (`LEGION_TEST_BOOT_ID_FILE`): the test "restarts" a machine by writing a new boot id and
+//! connector command, and a file with the boot id of each boot, which the system up in it reports
+//! from (`LEGION_TEST_BOOT_ID_FILE`): the test "restarts" a machine by writing a new boot id and
 //! bringing up a system, and the helper drops the link of a system that went down.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -22,6 +22,10 @@ use serde_json::{Value, json};
 
 const LEGION_BIN: &str = env!("CARGO_BIN_EXE_legion");
 const HELPER_FLAG: &str = "--power-helper";
+
+/// Gives a machine longer to answer the power tools than their 5 or 10 s, which its processes can
+/// need to start on a loaded one. One that is down refuses at once and takes no longer for it.
+const LOOK_TIMEOUT: (&str, &str) = ("LEGION_TEST_LOOK_TIMEOUT_S", "60");
 
 type Test = (&'static str, fn());
 
@@ -134,7 +138,10 @@ fn run_system(
         .env("HOME", user_home)
         .env("USERPROFILE", user_home)
         .env("LEGION_TEST_POWER", power_dir)
-        .env("LEGION_TEST_BOOT_ID_FILE", machine_dir.join("boot_id"))
+        .env(
+            "LEGION_TEST_BOOT_ID_FILE",
+            boot_id_file(machine_dir, started_as.generation),
+        )
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
         .stdin(Stdio::inherit())
@@ -171,6 +178,12 @@ fn read_state(machine_dir: &Path) -> State {
     }
 }
 
+/// The boot id of one generation, which a link that is slow to drop keeps reporting after the next
+/// has come up.
+fn boot_id_file(machine_dir: &Path, generation: u64) -> PathBuf {
+    machine_dir.join(format!("boot_id.{generation}"))
+}
+
 /// A simulated machine: which system is up, and the boot id its systems report.
 struct Machine {
     dir: tempfile::TempDir,
@@ -191,8 +204,12 @@ impl Machine {
 
     /// Writes the boot id first and the state after, as a restarted machine would come back.
     fn set(&self, up: &str, generation: u64, boot_id: &str) {
-        legion_core::config::write_atomically(&self.path().join("boot_id"), boot_id.as_bytes())
-            .unwrap();
+        for file in [
+            self.path().join("boot_id"),
+            boot_id_file(self.path(), generation),
+        ] {
+            legion_core::config::write_atomically(&file, boot_id.as_bytes()).unwrap();
+        }
         let state = json!({"up": up, "generation": generation}).to_string();
         legion_core::config::write_atomically(&self.path().join("state.json"), state.as_bytes())
             .unwrap();
@@ -203,6 +220,8 @@ impl Machine {
 struct System {
     home: Home,
     power: tempfile::TempDir,
+    /// Whether its power tools run with [`LOOK_TIMEOUT`].
+    patient: bool,
 }
 
 impl System {
@@ -210,6 +229,7 @@ impl System {
         let system = System {
             home: Home::new(),
             power: tempfile::tempdir().unwrap(),
+            patient: true,
         };
         system.home.write_config("node.toml", node_toml);
         system
@@ -278,6 +298,9 @@ impl System {
         command
             .env("LEGION_TEST_POWER", self.power.path())
             .env("LEGION_TEST_BOOT_ID_FILE", machine.path().join("boot_id"));
+        if self.patient {
+            command.env(LOOK_TIMEOUT.0, LOOK_TIMEOUT.1);
+        }
         command
     }
 
@@ -330,6 +353,24 @@ fn wait_until(what: &str, ready: impl Fn() -> bool) {
     let deadline = Instant::now() + PATIENCE;
     while !ready() {
         assert!(Instant::now() < deadline, "gave up waiting until {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until `linux` hands over the restart that `switching` asks it for, failing the test after
+/// [`PATIENCE`] or with what `switching` printed when it ends without one.
+fn wait_for_restart(mut switching: Child, linux: &System) -> Child {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let ended = switching.try_wait().unwrap().is_some();
+        if linux.power_actions().len() == 1 {
+            return switching;
+        }
+        assert!(!ended, "no restart was asked for: {:?}", finish(switching));
+        assert!(
+            Instant::now() < deadline,
+            "tower's linux never handed over the restart"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -733,9 +774,7 @@ impl Switching {
             &self.laptop_machine,
             &["power.switch", "machine=tower", "into=windows", wait],
         );
-        wait_until("tower's linux hands over the restart", || {
-            self.linux.power_actions().len() == 1
-        });
+        let switching = wait_for_restart(switching, &self.linux);
         self.tower.set(system, 2, "boot-2");
         finish(switching)
     }
@@ -857,9 +896,7 @@ fn switch_reaches_a_machine_through_a_relay() {
         &laptop_machine,
         &["power.switch", "machine=tower", "into=windows", "wait_s=60"],
     );
-    wait_until("tower's linux hands over the restart", || {
-        linux.power_actions().len() == 1
-    });
+    let switching = wait_for_restart(switching, &linux);
     tower.set("windows", 2, "boot-2");
     let (code, switched) = finish(switching);
     assert_eq!(code, 0, "{switched}");
@@ -887,18 +924,47 @@ fn switch_reaches_a_machine_through_a_relay() {
 }
 
 fn switch_looks_once_more_however_short_the_wait() {
-    // A wait shorter than the time between looks still gets one look, at its end.
-    let towers = Switching::new();
-    let (code, switched) = towers.switch_and_come_back_in("windows", "wait_s=1");
+    // A wait shorter than the time between looks still gets one look, at its end. The link to linux
+    // can outlast that second on a slow machine, and then this look finds the boot it had before.
+    let deadline = Instant::now() + PATIENCE;
+    let (code, switched) = loop {
+        let towers = Switching::new();
+        let (code, switched) = towers.switch_and_come_back_in("windows", "wait_s=1");
+        let too_early = switched["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("still running the boot"));
+        if !too_early || Instant::now() > deadline {
+            break (code, switched);
+        }
+    };
     assert_eq!(code, 0, "{switched}");
     assert_eq!(switched["restarted"], json!(true), "{switched}");
 }
 
 fn switch_looks_at_every_system_though_one_hangs() {
     // linux, tried first, hangs on its way down; windows still gets its share of each look.
-    let towers = Switching::new();
-    towers.reach_linux_with(&towers.linux.hanging_command(&towers.tower, "linux"));
-    let (code, switched) = towers.switch_and_come_back_in("windows", "wait_s=5");
-    assert_eq!(code, 0, "{switched}");
-    assert_eq!(switched["system"], json!("windows"), "{switched}");
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let mut towers = Switching::new();
+        towers.laptop.patient = false;
+        towers.reach_linux_with(&towers.linux.hanging_command(&towers.tower, "linux"));
+        let (code, switched) = towers.switch_and_come_back_in("windows", "wait_s=60");
+        assert_eq!(code, 0, "{switched}");
+        assert_eq!(switched["system"], json!("windows"), "{switched}");
+
+        // Outside this test a system has 4 s to answer, so windows must not wait that long for its
+        // turn. The first look comes after 2 s, and the rest is what windows itself takes.
+        let ping = towers.legion(&["fleet.ping", "machines=[\"tower\"]", "timeout_s=60"]);
+        let ping = ping.json()["results"][0].clone();
+        assert_eq!(ping["system"], json!("windows"), "{ping}");
+        let windows = ping["latency_ms"].as_f64().unwrap() / 1000.0;
+        let turn = switched["waited_s"].as_f64().unwrap() - 2.0 - windows;
+        if turn < 3.5 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "windows had its turn after {turn} s of a look"
+        );
+    }
 }

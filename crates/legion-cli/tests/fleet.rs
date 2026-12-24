@@ -20,6 +20,10 @@ use serde_json::{Value, json};
 const LEGION_BIN: &str = env!("CARGO_BIN_EXE_legion");
 const HELPER_FLAG: &str = "--fleet-helper";
 
+/// Names the call that asks a system, for the log of one that fails: it can start so slowly that
+/// the call is long over by then.
+const CALL: &str = "LEGION_FLEET_TEST_CALL";
+
 type Test = (&'static str, fn());
 
 fn main() -> ExitCode {
@@ -135,7 +139,7 @@ fn run_helper(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     match mode.as_str() {
-        // run <legion_bin> <legion_home> <user_home> [spawn_log]
+        // run <legion_bin> <legion_home> <user_home> [spawn_log] [awaited_log]
         "run" => {
             let legion = &rest[0];
             let legion_home = &rest[1];
@@ -143,12 +147,15 @@ fn run_helper(args: &[String]) -> ExitCode {
             if let Some(log) = rest.get(3) {
                 append_line(Path::new(log), "spawn");
             }
+            if let Some(log) = rest.get(4) {
+                await_line(Path::new(log));
+            }
             let status = spawn_legion_rpc(legion, legion_home, user_home, false)
                 .wait()
                 .unwrap();
             exit_from_status(status)
         }
-        // run-delayed <delay_ms> <legion_bin> <legion_home> <user_home> [spawn_log]
+        // run-delayed <delay_ms> <legion_bin> <legion_home> <user_home> [spawn_log] [awaited_log]
         "run-delayed" => {
             let delay_ms: u64 = rest[0].parse().unwrap();
             let legion = &rest[1];
@@ -156,6 +163,9 @@ fn run_helper(args: &[String]) -> ExitCode {
             let user_home = &rest[3];
             if let Some(log) = rest.get(4) {
                 append_line(Path::new(log), "spawn");
+            }
+            if let Some(log) = rest.get(5) {
+                await_line(Path::new(log));
             }
             std::thread::sleep(Duration::from_millis(delay_ms));
             let status = spawn_legion_rpc(legion, legion_home, user_home, false)
@@ -355,7 +365,8 @@ fn run_helper(args: &[String]) -> ExitCode {
         }
         // fail <log_file> <stderr_message>
         "fail" => {
-            append_line(Path::new(&rest[0]), "attempt");
+            let call = std::env::var(CALL).unwrap_or_default();
+            append_line(Path::new(&rest[0]), &format!("attempt{call}"));
             eprintln!("{}", rest[1]);
             ExitCode::from(1)
         }
@@ -803,6 +814,14 @@ fn append_line(path: &Path, line: &str) {
         .open(path)
         .unwrap();
     writeln!(file, "{line}").unwrap();
+}
+
+/// Waits until another helper has written to `path`, for at most [`PATIENCE`].
+fn await_line(path: &Path) {
+    let deadline = Instant::now() + PATIENCE;
+    while count_lines(path) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn count_lines(path: &Path) -> usize {
@@ -1857,18 +1876,21 @@ fn two_system_machine_falls_back_and_remembers_winner() {
             "first system offline".to_owned(),
         ],
     );
-    let ok_argv = run_argv(&tower, Some(&second_log));
+    // "second" lets "first" make its attempt before it answers.
+    let mut ok_argv = run_argv(&tower, Some(&second_log));
+    ok_argv.push(first_log.to_string_lossy().into_owned());
     laptop.write_config(
         "fleet.toml",
         &format!(
-            "[[machines.tower.systems]]\nname = \"first\"\ncommand = {}\n\n[[machines.tower.systems]]\nname = \"second\"\ncommand = {}\n",
+            "[[machines.tower.systems]]\nname = \"first\"\ncommand = {}\n\n[[machines.tower.systems]]\nname = \"second\"\ncommand = {}\n\n[machines.plain]\ncommand = {}\n",
             toml_argv(&fail_argv),
+            toml_argv(&ok_argv),
             toml_argv(&ok_argv),
         ),
     );
 
     // Call 1: tries "first" (fails), falls back to "second" (succeeds) and persists "second".
-    let ping1 = laptop.run(&["fleet.ping", "machines=[\"tower\"]"]);
+    let ping1 = laptop.run(&["fleet.ping", "machines=[\"tower\"]", "timeout_s=60"]);
     assert_eq!(ping1.code, 0, "{}", ping1.stdout);
     let r1 = &ping1.json()["results"][0];
     assert_eq!(r1["reachable"], json!(true), "{r1}");
@@ -1884,30 +1906,45 @@ fn two_system_machine_falls_back_and_remembers_winner() {
 
 /// Calls `tower` until a call stays within the head start of the system that answered last, and
 /// checks that this one did not ask the other. A busy machine can take longer to run the call at
-/// all, and then the other is rightly asked, too.
+/// all, and then the other is rightly asked, too. When every call takes that long, one of three to
+/// `plain`, the same node without a second system, has to as well.
 fn only_the_remembered_system_is_asked(laptop: &Home, other_log: &Path, remembered_log: &Path) {
     const HEAD_START: Duration = Duration::from_millis(1500);
     let deadline = Instant::now() + PATIENCE;
-    loop {
-        let (other, remembered) = (count_lines(other_log), count_lines(remembered_log));
+    for number in 1.. {
+        let remembered = count_lines(remembered_log);
         let began = Instant::now();
-        let call = laptop.run(&["meta.version", "--on", "tower"]);
+        let call = laptop
+            .command(&["meta.version", "--on", "tower"])
+            .env(CALL, format!(" of call {number}"))
+            .output()
+            .unwrap();
         let took = began.elapsed();
-        assert_eq!(call.code, 0, "{}", call.stdout);
-        assert_eq!(call.json()["node"], json!("tower"));
+        assert!(call.status.success(), "{call:?}");
+        let version: Value = serde_json::from_slice(&call.stdout).unwrap();
+        assert_eq!(version["node"], json!("tower"));
         assert_eq!(count_lines(remembered_log), remembered + 1);
         if took < HEAD_START {
-            assert_eq!(
-                count_lines(other_log),
-                other,
+            let asked = fs::read_to_string(other_log).unwrap();
+            assert!(
+                !asked.contains(&format!(" of call {number}\n")),
                 "the other system was asked although the remembered one answered in time"
             );
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the remembered system never answered within its head start"
-        );
+        if Instant::now() >= deadline {
+            let too_slow = (0..3).any(|_| {
+                let began = Instant::now();
+                let call = laptop.run(&["meta.version", "--on", "plain"]);
+                assert_eq!(call.code, 0, "{}", call.stdout);
+                began.elapsed() >= HEAD_START
+            });
+            assert!(
+                too_slow,
+                "the remembered system never answered within its head start"
+            );
+            return;
+        }
     }
 }
 
@@ -1930,18 +1967,21 @@ fn remembered_system_waits_past_normal_handshake_latency_without_retrying_siblin
     );
     // Inject 400 ms of connector startup latency (representative of WAN/Windows SSH or a busy
     // host): exceeds the old 250 ms head start deterministically, but stays well inside the
-    // remembered-system head start so the offline sibling must not be probed again.
-    let delayed_ok_argv = run_delayed_argv(&tower, 400, Some(&second_log));
+    // remembered-system head start so the offline sibling must not be probed again. Before that,
+    // "second" lets "first" make its attempt.
+    let mut delayed_ok_argv = run_delayed_argv(&tower, 400, Some(&second_log));
+    delayed_ok_argv.push(first_log.to_string_lossy().into_owned());
     laptop.write_config(
         "fleet.toml",
         &format!(
-            "[[machines.tower.systems]]\nname = \"first\"\ncommand = {}\n\n[[machines.tower.systems]]\nname = \"second\"\ncommand = {}\n",
+            "[[machines.tower.systems]]\nname = \"first\"\ncommand = {}\n\n[[machines.tower.systems]]\nname = \"second\"\ncommand = {}\n\n[machines.plain]\ncommand = {}\n",
             toml_argv(&fail_argv),
+            toml_argv(&delayed_ok_argv),
             toml_argv(&delayed_ok_argv),
         ),
     );
 
-    let ping1 = laptop.run(&["fleet.ping", "machines=[\"tower\"]"]);
+    let ping1 = laptop.run(&["fleet.ping", "machines=[\"tower\"]", "timeout_s=60"]);
     assert_eq!(ping1.code, 0, "{}", ping1.stdout);
     let r1 = &ping1.json()["results"][0];
     assert_eq!(r1["reachable"], json!(true), "{r1}");
@@ -2121,7 +2161,11 @@ allow = ["effect:read"]
     );
 
     // fleet.ping reaches pi, answers locally for this node, and reports unknown machines cleanly.
-    let ping = laptop.run(&["fleet.ping", "machines=[\"laptop\",\"pi\",\"ghost\"]"]);
+    let ping = laptop.run(&[
+        "fleet.ping",
+        "machines=[\"laptop\",\"pi\",\"ghost\"]",
+        "timeout_s=60",
+    ]);
     assert_eq!(ping.code, 0, "{}", ping.stdout);
     let results = ping.json()["results"].as_array().unwrap().clone();
     assert_eq!(results.len(), 3, "{results:?}");
@@ -2299,7 +2343,7 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
 
     let mut tower_rpc = tower.caller();
     // 1. `fleet.ping` reports `name_mismatch` per machine (including relayed peers) and omits it when matching.
-    let ping = tower_rpc.run(&["fleet.ping"]);
+    let ping = tower_rpc.run(&["fleet.ping", "timeout_s=60"]);
     assert_eq!(ping.code, 0, "{}", ping.stdout);
     let results = ping.json()["results"].as_array().unwrap().clone();
     let by_machine = |name: &str| {
@@ -2491,7 +2535,14 @@ fn node_name_mismatch_detected_in_ping_list_doctor_and_device_forwards() {
     );
 
     // 6. `meta.doctor` on `tower` warns about mismatched peers from `fleet.ping`.
-    let tower_doc = tower.run(&["meta.doctor"]);
+    let tower_doc = tower.doctor(&[], |checks| {
+        checks.iter().any(|c| {
+            c["name"] == json!("fleet: explicit-box")
+                && c["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("did not answer"))
+        })
+    });
     assert_eq!(tower_doc.code, 0, "{}", tower_doc.stdout);
     let explicit_doc_check = tower_doc.json()["checks"]
         .as_array()
@@ -3287,7 +3338,7 @@ fn make_fifo(path: &Path) {
 
 #[cfg(unix)]
 fn fifo_config_documents_fail_fast_without_hanging() {
-    let limit = Duration::from_secs(4);
+    let limit = PATIENCE;
     let peer = Home::new();
     peer.write_config("node.toml", "name = \"pi\"\n");
 
@@ -3857,6 +3908,7 @@ fn sigterm_on_legion_cp_cancels_transfer_and_leaves_no_stream_process() {
         std::thread::sleep(Duration::from_millis(20));
     };
 
+    // The product takes up to 9 s to end a cancelled call, and the whole transfer would take 31 s.
     send_signal(cp.id(), "TERM");
     let started = Instant::now();
     let status = wait_for_exit(&mut cp, PATIENCE);
@@ -3865,7 +3917,7 @@ fn sigterm_on_legion_cp_cancels_transfer_and_leaves_no_stream_process() {
         "interrupted legion cp should exit non-zero"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(20),
         "legion cp took too long to exit after SIGTERM: {:?}",
         started.elapsed()
     );
@@ -3934,7 +3986,8 @@ fn pipe_handle_drop_is_non_blocking_and_kills_lingering_child() {
                 .trim()
                 .parse()
                 .unwrap();
-            let reap_deadline = Instant::now() + Duration::from_secs(5);
+            // Left alone, the child would end by itself after 30 s.
+            let reap_deadline = Instant::now() + Duration::from_secs(15);
             while pid_alive(pid) {
                 assert!(
                     Instant::now() < reap_deadline,

@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Home, ends_with};
+use common::{Home, PATIENCE, ends_with};
 use serde_json::{Value, json};
 
 const POLICY: &str = r#"
@@ -500,7 +500,23 @@ fn thumb_reports_unsupported_with_hint_when_ffmpeg_is_not_on_path() {
 
 #[test]
 fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
+    // The search for a favourite that moved gets 150 ms, and is not repeated for a minute after it
+    // was cut off. So every try has a home of its own.
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while let Err(missed) = rename_and_bin_a_favourite() {
+        assert!(std::time::Instant::now() < deadline, "{missed}");
+    }
+}
+
+/// Renames a favourite outside Legion and then moves it to the bin. An error says after which of
+/// the two `fav.list` went on calling it missing, as it does once its search was cut off.
+fn rename_and_bin_a_favourite() -> Result<(), String> {
     let home = Home::new_strict();
+    let only_missing = |entries: &[Value], path: &str| {
+        entries
+            .iter()
+            .any(|e| e["path"] == json!(path) && e["gone"] == json!("missing"))
+    };
     let notes = home.home().join("projects").join("app");
     let plan = notes.join("plan.md");
     std::fs::write(&plan, "# Plan\n").unwrap();
@@ -509,7 +525,7 @@ fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
     if legion_os::file_id::birth_time(&plan).is_none()
         || !legion_os::fs_kind::supports_stable_file_identity(&plan)
     {
-        return;
+        return Ok(());
     }
 
     let plan_str = plan.to_string_lossy().into_owned();
@@ -528,6 +544,7 @@ fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
     std::fs::rename(&plan, &roadmap).unwrap();
 
     let mut followed = false;
+    let mut last_entries = Vec::new();
     for _ in 0..10 {
         let listed = home.run(&["fav.list"]);
         assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
@@ -540,12 +557,16 @@ fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
             followed = true;
             break;
         }
+        last_entries = entries;
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(
-        followed,
-        "expected fav.list to follow external rename to {roadmap_str}"
-    );
+    if !followed {
+        let missed = format!(
+            "expected fav.list to follow external rename to {roadmap_str}; last entries: {last_entries:?}"
+        );
+        assert!(only_missing(&last_entries, &plan_str), "{missed}");
+        return Err(missed);
+    }
 
     // Move into an OS-appropriate bin-shaped folder -> reported as `gone: "bin"`, never followed.
     let bin_dir = if cfg!(windows) {
@@ -567,7 +588,6 @@ fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
     // then verify `fav.list` reports `gone: "bin"` without following into trash.
     std::thread::sleep(std::time::Duration::from_millis(260));
     let mut saw_bin = false;
-    let mut last_entries = Vec::new();
     for _ in 0..20 {
         let listed = home.run(&["fav.list"]);
         assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
@@ -582,10 +602,14 @@ fn fav_follows_external_rename_and_reports_bin_through_real_cli() {
         last_entries = entries;
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(
-        saw_bin,
-        "expected fav.list to report gone=\"bin\" without following into trash; last entries: {last_entries:?}"
-    );
+    if !saw_bin {
+        let missed = format!(
+            "expected fav.list to report gone=\"bin\" without following into trash; last entries: {last_entries:?}"
+        );
+        assert!(only_missing(&last_entries, &roadmap_str), "{missed}");
+        return Err(missed);
+    }
+    Ok(())
 }
 
 #[test]

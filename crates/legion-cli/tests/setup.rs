@@ -934,6 +934,13 @@ role = \"operator\"
 }
 
 fn meta_doctor_fleet_reachability_quick_and_policy_warning() {
+    // What the check of the thumbnail sandbox says when its worker was ended before it answered.
+    const SANDBOX_CUT_OFF: &str = "unavailable (decode worker sandbox probe)";
+    let gave_up = |checks: &[Value], detail: &str| {
+        checks
+            .iter()
+            .any(|c| c["detail"].as_str().is_some_and(|d| d.contains(detail)))
+    };
     let laptop = Home::new();
     let pi = Home::new();
 
@@ -949,7 +956,7 @@ fn meta_doctor_fleet_reachability_quick_and_policy_warning() {
 
     // Full doctor pings fleet machines concurrently: an unreachable machine is a warning (leaving
     // the node healthy) and operator allowing exec is warned too.
-    let full = laptop.run(&["meta.doctor"]);
+    let full = laptop.doctor(&[], |checks| gave_up(checks, SANDBOX_CUT_OFF));
     assert_eq!(full.code, 0, "{}", full.stderr);
     let full_json = full.json();
     assert_eq!(full_json["ok"], json!(true), "{full_json}");
@@ -1000,7 +1007,7 @@ fn meta_doctor_fleet_reachability_quick_and_policy_warning() {
         toml_argv(&helper_argv("bad-hello")),
     );
     laptop.write_config("fleet.toml", &bad_fleet_toml);
-    let bad_proto = laptop.run(&["meta.doctor"]);
+    let bad_proto = laptop.doctor(&[], |checks| gave_up(checks, "did not answer"));
     assert_eq!(bad_proto.code, 0, "{}", bad_proto.stderr);
     let bad_json = bad_proto.json();
     assert_eq!(bad_json["ok"], json!(false), "{bad_json}");
@@ -1020,7 +1027,7 @@ fn meta_doctor_fleet_reachability_quick_and_policy_warning() {
     laptop.write_config("fleet.toml", &fleet_toml);
 
     // quick=true skips fleet reachability checks so the local node reports healthy.
-    let quick = laptop.run(&["meta.doctor", "quick=true"]);
+    let quick = laptop.doctor(&["quick=true"], |checks| gave_up(checks, SANDBOX_CUT_OFF));
     assert_eq!(quick.code, 0, "{}", quick.stderr);
     let quick_json = quick.json();
     assert_eq!(quick_json["ok"], json!(true), "{quick_json}");

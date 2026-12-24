@@ -2270,7 +2270,7 @@ fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() 
             "-o".to_owned(),
             "ControlMaster=no".to_owned(),
             "-o".to_owned(),
-            "ConnectTimeout=3".to_owned(),
+            "ConnectTimeout=30".to_owned(),
             "-o".to_owned(),
             "LogLevel=ERROR".to_owned(),
             "-p".to_owned(),
@@ -2584,7 +2584,11 @@ fn real_sshd_two_node_fleet_devices_sync_roles_revocation_and_legacy_adoption() 
 
     // Restore reachability and check `meta.doctor` warns about device drift before syncing.
     write_fleet_a(sshd_b.port());
-    let doc_drifted = node_a.run(&["meta.doctor"]).json();
+    let doc_drifted = node_a
+        .doctor(&[], |checks| {
+            !checks.iter().any(|c| c["name"] == json!("fleet devices"))
+        })
+        .json();
     let drift_check = doc_drifted["checks"]
         .as_array()
         .unwrap()

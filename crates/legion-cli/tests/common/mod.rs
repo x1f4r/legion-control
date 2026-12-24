@@ -19,6 +19,9 @@ pub const PATIENCE: Duration = Duration::from_secs(60);
 /// loaded machine is not cut off while the processes at the other end are still starting.
 pub const PUSH_TIMEOUT: (&str, &str) = ("LEGION_TEST_PUSH_TIMEOUT_S", "60");
 
+/// The same for each system of a machine that has several, which has 4 s to answer.
+pub const SYSTEM_TIMEOUT: (&str, &str) = ("LEGION_TEST_SYSTEM_TIMEOUT_S", "60");
+
 pub struct Home {
     dir: tempfile::TempDir,
 }
@@ -121,6 +124,7 @@ impl Home {
             .env("HOME", self.home())
             .env("USERPROFILE", self.home())
             .env(PUSH_TIMEOUT.0, PUSH_TIMEOUT.1)
+            .env(SYSTEM_TIMEOUT.0, SYSTEM_TIMEOUT.1)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
             .current_dir(self.dir.path());
@@ -129,6 +133,21 @@ impl Home {
 
     pub fn run(&self, args: &[&str]) -> Run {
         self.run_with_stdin(args, "")
+    }
+
+    /// Runs `meta.doctor`, and again for up to [`PATIENCE`] while `cut_off` finds in its checks that
+    /// it gave up on something, for which its 5 s can be too short when processes start slowly.
+    pub fn doctor(&self, args: &[&str], cut_off: impl Fn(&[Value]) -> bool) -> Run {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let run = self.run(&[&["meta.doctor"], args].concat());
+            if run.code != 0
+                || !cut_off(run.json()["checks"].as_array().unwrap())
+                || Instant::now() > deadline
+            {
+                return run;
+            }
+        }
     }
 
     pub fn run_with_stdin(&self, args: &[&str], stdin: &str) -> Run {
