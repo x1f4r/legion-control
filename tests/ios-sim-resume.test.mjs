@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { describe } from 'node:test';
+import { run } from './run.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const SCRIPT = path.join(REPO_ROOT, 'scripts', 'ios-sim-resume.sh');
@@ -119,7 +120,7 @@ process.exit(0);
 }
 
 function runResumeScript(envSetup, { frontmostTimeout = 5, waitSecs = 1, extraArgs = [] } = {}) {
-  return spawnSync(
+  return run(
     'bash',
     [
       SCRIPT,
@@ -144,7 +145,6 @@ function runResumeScript(envSetup, { frontmostTimeout = 5, waitSecs = 1, extraAr
       ...extraArgs,
     ],
     {
-      encoding: 'utf8',
       env: {
         ...process.env,
         PATH: `${envSetup.binDir}${path.delimiter}${process.env.PATH || ''}`,
@@ -163,10 +163,12 @@ test('ios-sim-resume.sh has valid bash syntax and is wired into legion-app.yml v
   assert.doesNotMatch(workflow, /com\.apple\.Preferences[^\n]*\n\s*sleep 3\n\s*xcrun simctl launch/);
 });
 
-test('ios-sim-resume.sh waits for Preferences frontmost confirmation before returning to Legion', (t) => {
+// These mostly wait for the script's clocks, so they do it at the same time.
+describe('ios-sim-resume.sh', { concurrency: 5 }, () => {
+test('ios-sim-resume.sh waits for Preferences frontmost confirmation before returning to Legion', async (t) => {
   if (process.platform === 'win32') return;
   const envSetup = makeFakeEnv(t, { frontmostOnPoll: 2, passOnLegionCycle: 1 });
-  const res = runResumeScript(envSetup);
+  const res = await runResumeScript(envSetup);
 
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /com\.apple\.Preferences confirmed frontmost/);
@@ -179,10 +181,10 @@ test('ios-sim-resume.sh waits for Preferences frontmost confirmation before retu
   assert.equal(calls[3], 'simctl launch FAKE-UDID-1234 com.x1f4r.legion');
 });
 
-test('ios-sim-resume.sh retries bounded cycles and passes when cycle 2 reports resume_ok', (t) => {
+test('ios-sim-resume.sh retries bounded cycles and passes when cycle 2 reports resume_ok', async (t) => {
   if (process.platform === 'win32') return;
   const envSetup = makeFakeEnv(t, { frontmostOnPoll: 1, passOnLegionCycle: 2 });
-  const res = runResumeScript(envSetup);
+  const res = await runResumeScript(envSetup);
 
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.match(res.stdout, /cycle 1\/3\)\.\.\./);
@@ -191,34 +193,35 @@ test('ios-sim-resume.sh retries bounded cycles and passes when cycle 2 reports r
   assert.match(res.stdout, /passed on cycle 2\/3/);
 });
 
-test('ios-sim-resume.sh aborts immediately when media-result reports ok=false', (t) => {
+test('ios-sim-resume.sh aborts immediately when media-result reports ok=false', async (t) => {
   if (process.platform === 'win32') return;
   const envSetup = makeFakeEnv(t, { frontmostOnPoll: 1, passOnLegionCycle: 0, failOnLegionCycle: 1 });
-  const res = runResumeScript(envSetup);
+  const res = await runResumeScript(envSetup);
 
   assert.equal(res.status, 1, res.stdout + res.stderr);
   assert.match(res.stdout, /ipad failed at stage: post-resume media check \(cycle 1\/3.*Simulated post-resume image error\)/);
   assert.doesNotMatch(res.stdout, /cycle 2\/3/);
 });
 
-test('ios-sim-resume.sh fails cleanly after 3 cycles and names the missing stage', (t) => {
+test('ios-sim-resume.sh fails cleanly after 3 cycles without a result, and names the missing stage', async (t) => {
   if (process.platform === 'win32') return;
+  // Preferences came to the front, but resume_ok never became true.
+  const res = await runResumeScript(makeFakeEnv(t, { frontmostOnPoll: 1, passOnLegionCycle: 0 }));
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stdout, /cycle 1\/3: resume_ok still pending/);
+  assert.match(res.stdout, /cycle 2\/3: resume_ok still pending/);
+  assert.match(res.stdout, /cycle 3\/3: resume_ok still pending/);
+  assert.match(res.stdout, /ipad failed at stage: post-resume result \(resume_ok never turned true across 3 cycles of 1s\)/);
+});
 
-  // Case A: frontmost was confirmed, but resume_ok never became true.
-  const envPending = makeFakeEnv(t, { frontmostOnPoll: 1, passOnLegionCycle: 0 });
-  const resPending = runResumeScript(envPending);
-  assert.equal(resPending.status, 1, resPending.stdout + resPending.stderr);
-  assert.match(resPending.stdout, /cycle 1\/3: resume_ok still pending/);
-  assert.match(resPending.stdout, /cycle 2\/3: resume_ok still pending/);
-  assert.match(resPending.stdout, /cycle 3\/3: resume_ok still pending/);
-  assert.match(resPending.stdout, /ipad failed at stage: post-resume result \(resume_ok never turned true across 3 cycles of 1s\)/);
-
-  // Case B: Preferences never confirmed frontmost across all 3 cycles.
-  const envNoFrontmost = makeFakeEnv(t, { frontmostOnPoll: 0, passOnLegionCycle: 0 });
-  const resNoFrontmost = runResumeScript(envNoFrontmost, { frontmostTimeout: 1 });
-  assert.equal(resNoFrontmost.status, 1, resNoFrontmost.stdout + resNoFrontmost.stderr);
+test('ios-sim-resume.sh fails cleanly after 3 cycles in which Preferences never came to the front', async (t) => {
+  if (process.platform === 'win32') return;
+  // The wait for a result is the test's above.
+  const res = await runResumeScript(makeFakeEnv(t, { frontmostOnPoll: 0, passOnLegionCycle: 0 }), { frontmostTimeout: 1, waitSecs: 0 });
+  assert.equal(res.status, 1, res.stdout + res.stderr);
   assert.match(
-    resNoFrontmost.stdout,
+    res.stdout,
     /ipad failed at stage: background switch \(com\.apple\.Preferences was never confirmed frontmost across 3 cycles; resume_ok stayed false\)/,
   );
+});
 });

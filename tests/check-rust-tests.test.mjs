@@ -108,12 +108,12 @@ function scratch(t) {
     write('messages', messages.join('\n') + '\n');
     write('bin/cargo', `#!/bin/sh
 printf '%s\\n' "$*" >> "${root}/calls"
-case "$*" in *--no-run*) cat "${root}/messages" ;; clippy*) echo linted; exit "\${CLIPPY:-0}" ;; esac
+case "$*" in *--no-run*) cat "${root}/messages" ;; *clippy*) echo linted; exit "\${CLIPPY:-0}" ;; esac
 `);
     fs.rmSync(path.join(root, 'calls'), { force: true });
     const result = spawnSync(process.execPath, [path.join(repository, 'scripts/check-rust-tests.mjs'), ...args], {
       cwd: root, encoding: 'utf8',
-      env: { ...process.env, GITHUB_ACTIONS: '', GITHUB_OUTPUT: '', GITHUB_REF: 'refs/heads/main', GITHUB_RUN_NUMBER: '7', LEGION_TEST_RECORD: '', PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, ...env },
+      env: { ...process.env, GITHUB_ACTIONS: '', GITHUB_OUTPUT: '', GITHUB_REF: 'refs/heads/main', GITHUB_RUN_NUMBER: '7', LEGION_TEST_RECORD: '', LEGION_CARGO_CONFIG: '', PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, ...env },
     });
     return { ...result, calls: fs.readFileSync(path.join(root, 'calls'), 'utf8').trim().split('\n') };
   };
@@ -130,6 +130,10 @@ test('every program runs in its package directory, and a failure is reported aft
     'test --workspace --locked --doc',
     'test --workspace --locked --no-run --message-format=json-render-diagnostics',
   ]);
+
+  const configured = run([passing, finished], ['--clippy'], { LEGION_CARGO_CONFIG: 'ci.toml' });
+  assert.equal(configured.status, 0, configured.stdout + configured.stderr);
+  assert.deepEqual(configured.calls.sort(), green.calls.map(call => `--config ci.toml ${call}`), 'as CI builds, everything it builds');
 
   const output = path.join(os.tmpdir(), `legion-output-${process.pid}`);
   t.after(() => fs.rmSync(output, { force: true }));

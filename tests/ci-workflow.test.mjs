@@ -213,6 +213,25 @@ test('every job a plan can leave out says so when it passed, by the name the pla
   assert.match(job('rust'), /if: \$\{\{ !cancelled\(\) && steps\.e2e\.outcome == 'success' \}\}\n +with:\n +key: \$\{\{ fromJSON\(steps\.plan\.outputs\.keys\)\.e2e \}\}/);
 });
 
+test('a cache of compiled crates is named after what sets how they are built', () => {
+  // Cargo builds them all again when that changes, and a cache whose name still fits is not saved
+  // again: every later run would restore crates it cannot use.
+  let seen = 0;
+  for (const file of workflows) {
+    for (const [id, lines] of jobs(read(file))) {
+      const text = lines.join('\n');
+      const settings = [];
+      if (/uses: \.\/\.github\/actions\/rust$|^ {6}- \*rust_workspace$/m.test(text)) settings.push('.github/actions/rust/action.yml');
+      for (const key of lines.filter(line => /^\s+key: .*hashFiles\(.*Cargo\.lock'/.test(line) && !/registry/.test(line))) {
+        const own = text.includes('scripts/ci-pr-profile.sh') && !/key: app-debug-/.test(key) ? [...settings, 'scripts/ci-pr-profile.sh'] : settings;
+        for (const each of own) assert.ok(key.includes(`'${each}'`), `${file}: ${id} does not name ${each} in ${key.trim()}`);
+        seen += own.length;
+      }
+    }
+  }
+  assert.ok(seen >= 9, `${seen}`);
+});
+
 test('no program that people install is built the way the throwaway ones are', () => {
   const settings = read('.github/actions/rust/throwaway.toml');
   assert.match(settings, /^\[env\]\nSOURCE_DATE_EPOCH = "\d+"$/m);

@@ -3,7 +3,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { describe } from 'node:test';
+import { run } from './run.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const SH_SCRIPT = path.join(REPO_ROOT, 'scripts', 'retry-fetch.sh');
@@ -68,14 +69,14 @@ ${jsBody}
 function runPs(args, options = {}) {
   const quoted = args.map((a) => (a === '--' || /^-[A-Za-z]+$/.test(a) ? a : `'${a.replaceAll("'", "''")}'`));
   const script = `& '${PS_SCRIPT.replaceAll("'", "''")}' ${quoted.join(' ')}; exit $LASTEXITCODE`;
-  return spawnSync('pwsh', ['-NoProfile', '-Command', script], { encoding: 'utf8', ...options });
+  return run('pwsh', ['-NoProfile', '-Command', script], options);
 }
 
 // Runs a PowerShell snippet that calls retry-fetch.ps1 (as `& $RetryFetch ...`), and exits with
 // the helper's exit code.
 function runPsScript(snippet, options = {}) {
   const script = `$RetryFetch = '${PS_SCRIPT.replaceAll("'", "''")}'\n${snippet}\nexit $LASTEXITCODE`;
-  return spawnSync('pwsh', ['-NoProfile', '-Command', script], { encoding: 'utf8', ...options });
+  return run('pwsh', ['-NoProfile', '-Command', script], options);
 }
 
 const psQuote = (value) => `'${value.replaceAll("'", "''")}'`;
@@ -725,10 +726,12 @@ test('retry-fetch.ps1 follows repository PowerShell and PSScriptAnalyzer convent
   assert.match(text, /gateway timeout/i);
 });
 
+// Each of these starts PowerShell anew, up to five times, so they run side by side.
+describe('retry-fetch.ps1 in PowerShell', { concurrency: true }, () => {
 test(
   'retry-fetch.ps1 retries transient 504 twice then succeeds (with pwsh)',
   { skip: !HAS_PWSH },
-  (t) => {
+  async (t) => {
     const { counterFile, scriptPath } = makeNodeFixture(
       t,
       `if (count < 3) {
@@ -739,7 +742,7 @@ console.log('installed ok on attempt ' + count);
 `,
     );
 
-    const res = runPs(['-Attempts', '4', '-Delays', '0,0,0', '--', process.execPath, scriptPath]);
+    const res = await runPs(['-Attempts', '4', '-Delays', '0,0,0', '--', process.execPath, scriptPath]);
     assert.equal(res.status, 0, res.stderr);
     assert.equal(readCount(counterFile), 3);
     assert.match(res.stdout, /installed ok on attempt 3/);
@@ -750,14 +753,14 @@ console.log('installed ok on attempt ' + count);
 test(
   'retry-fetch.ps1 bounds attempts, preserves exit code, and rejects non-fetch failures (with pwsh)',
   { skip: !HAS_PWSH },
-  (t) => {
+  async (t) => {
     const alwaysFail = makeNodeFixture(
       t,
       `console.error('504 (Gateway Timeout)');
 process.exit(42);
 `,
     );
-    const failRes = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, alwaysFail.scriptPath]);
+    const failRes = await runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, alwaysFail.scriptPath]);
     assert.equal(failRes.status, 42);
     assert.equal(readCount(alwaysFail.counterFile), 3);
     assert.match(failRes.stderr, /giving up/);
@@ -768,7 +771,7 @@ process.exit(42);
 process.exit(101);
 `,
     );
-    const nonFetchRes = runPs(['-Attempts', '3', '-Delays', '0,0', '--', process.execPath, nonFetch.scriptPath]);
+    const nonFetchRes = await runPs(['-Attempts', '3', '-Delays', '0,0', '--', process.execPath, nonFetch.scriptPath]);
     assert.equal(nonFetchRes.status, 101);
     assert.equal(readCount(nonFetch.counterFile), 1);
     assert.match(nonFetchRes.stderr, /not retrying/);
@@ -778,9 +781,9 @@ process.exit(101);
 test(
   'retry-fetch.ps1 -VerifyCommand fails when expected tool is missing on PATH even after exit 0 (with pwsh)',
   { skip: !HAS_PWSH },
-  (t) => {
+  async (t) => {
     const { counterFile, scriptPath } = makeNodeFixture(t, `console.log('done');`);
-    const res = runPs(
+    const res = await runPs(
       [
         '-Attempts',
         '3',
@@ -802,7 +805,7 @@ test(
 test(
   'retry-fetch.ps1 -ScriptBlock retries a cmdlet that throws a transient 503 (with pwsh)',
   { skip: !HAS_PWSH },
-  (t) => {
+  async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-fetch-ps-block-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const counterFile = path.join(dir, 'count.txt');
@@ -813,10 +816,9 @@ test(
   if ($n -lt 2) { throw 'Response status code does not indicate success: 503 (Service Unavailable).' }
   'module installed'
 }`;
-    const res = spawnSync(
+    const res = await run(
       'pwsh',
       ['-NoProfile', '-Command', `& '${PS_SCRIPT}' -Attempts 3 -Delays 0 -ScriptBlock ${block}; exit $LASTEXITCODE`],
-      { encoding: 'utf8' },
     );
     assert.equal(res.status, 0, res.stderr);
     assert.equal(readCount(counterFile), 2);
@@ -827,7 +829,7 @@ test(
 test(
   'retry-fetch.ps1 -VerifyCommand retries an install that exits 0 after a 504 without the tool (with pwsh)',
   { skip: !HAS_PWSH || process.platform === 'win32' },
-  (t) => {
+  async (t) => {
     // What choco did on the Windows worker sandbox job: a 504 mid-install, exit code 0, no ffmpeg.
     const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-fetch-ps-bin-'));
     t.after(() => fs.rmSync(binDir, { recursive: true, force: true }));
@@ -842,7 +844,7 @@ fs.writeFileSync(${JSON.stringify(tool)}, '#!/bin/sh\\nexit 0\\n', { mode: 0o755
 console.log('installed');
 `,
     );
-    const res = runPs(
+    const res = await runPs(
       [
         '-Attempts',
         '3',
@@ -865,10 +867,10 @@ console.log('installed');
 test(
   'retry-fetch.ps1 fails an attempt on a non-terminating error from a module function (with pwsh)',
   { skip: !HAS_PWSH },
-  () => {
+  async () => {
     // Install-Module and the Windows PowerShell compatibility proxy for Add-WindowsCapability
     // report failure this way; the caller's $ErrorActionPreference does not reach the module.
-    const res = runPsScript(`
+    const res = await runPsScript(`
 $null = New-Module -Name FakeGallery -ScriptBlock {
   function Install-Fake { Write-Error "Cannot install 'Nope': the module manifest is not valid." }
 } | Import-Module
@@ -882,16 +884,16 @@ $null = New-Module -Name FakeGallery -ScriptBlock {
 test(
   'retry-fetch.ps1 keeps the exit code of a .ps1 script, also behind an alias (with pwsh)',
   { skip: !HAS_PWSH },
-  (t) => {
+  async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'retry-fetch-ps-script-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const script = path.join(dir, 'fail.ps1');
     fs.writeFileSync(script, "Write-Output 'npm error code E1'\nexit 42\n");
 
-    const direct = runPsScript(`& $RetryFetch -Attempts 3 -Delays 0 -- ${psQuote(script)}`);
+    const direct = await runPsScript(`& $RetryFetch -Attempts 3 -Delays 0 -- ${psQuote(script)}`);
     assert.equal(direct.status, 42, direct.stdout + direct.stderr);
 
-    const aliased = runPsScript(
+    const aliased = await runPsScript(
       `Set-Alias -Name legion-fake-npm -Value ${psQuote(script)}\n& $RetryFetch -Attempts 3 -Delays 0 -- legion-fake-npm`,
     );
     assert.equal(aliased.status, 42, aliased.stdout + aliased.stderr);
@@ -901,8 +903,8 @@ test(
 test(
   'retry-fetch.ps1 fails a -ScriptBlock whose native command exits non-zero (with pwsh)',
   { skip: !HAS_PWSH },
-  () => {
-    const res = runPsScript(
+  async () => {
+    const res = await runPsScript(
       `& $RetryFetch -Attempts 3 -Delays 0 -ScriptBlock { & ${psQuote(process.execPath)} -e 'process.exit(7)' }`,
     );
     assert.equal(res.status, 7, res.stdout + res.stderr);
@@ -913,10 +915,10 @@ test(
 test(
   'retry-fetch.ps1 retries a gallery outage reported as a warning next to "No match was found" (with pwsh)',
   { skip: !HAS_PWSH },
-  () => {
+  async () => {
     // What Install-Module prints when it cannot reach the PowerShell Gallery at all.
     for (const call of ['Install-Fake', 'Install-Fake -ErrorAction Stop']) {
-      const res = runPsScript(`
+      const res = await runPsScript(`
 $null = New-Module -Name FakeGallery -ScriptBlock {
   $script:calls = 0
   function Install-Fake {
@@ -941,7 +943,7 @@ $null = New-Module -Name FakeGallery -ScriptBlock {
 test(
   'retry-fetch.ps1 fails at once on permanent refusals and packaging errors, and retries a 503 (with pwsh)',
   { skip: !HAS_PWSH },
-  (t) => {
+  async (t) => {
     const permanent = [
       'failed to get successful HTTP response from `https://static.crates.io/crates/nope/9.9.9/download` (192.0.2.20), got 404',
       'error: caused by: http request returned an unsuccessful status code: 404',
@@ -955,7 +957,7 @@ test(
 process.exit(9);
 `,
       );
-      const res = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
+      const res = await runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
       assert.equal(res.status, 9, `${line}: ${res.stderr}`);
       assert.equal(readCount(counterFile), 1, `${line}: should not retry`);
     }
@@ -969,7 +971,7 @@ process.exit(9);
 console.log('ok');
 `,
     );
-    const res = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
+    const res = await runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
     assert.equal(res.status, 0, res.stderr);
     assert.equal(readCount(counterFile), 2);
   },
@@ -978,14 +980,14 @@ console.log('ok');
 test(
   'retry-fetch.ps1 handles output with blank lines, on success and on a transient failure (with pwsh)',
   { skip: !HAS_PWSH },
-  (t) => {
+  async (t) => {
     const ok = makeNodeFixture(
       t,
       `console.log('Chocolatey v2.3.0\\n\\nInstalling ffmpeg...\\nffmpeg installed.');
 process.exit(0);
 `,
     );
-    const okRes = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, ok.scriptPath]);
+    const okRes = await runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, ok.scriptPath]);
     assert.equal(okRes.status, 0, okRes.stdout + okRes.stderr);
     assert.equal(readCount(ok.counterFile), 1);
     assert.match(okRes.stdout, /ffmpeg installed\./);
@@ -999,7 +1001,7 @@ process.exit(0);
 console.log('ffmpeg installed.');
 `,
     );
-    const flakyRes = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, flaky.scriptPath]);
+    const flakyRes = await runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, flaky.scriptPath]);
     assert.equal(flakyRes.status, 0, flakyRes.stdout + flakyRes.stderr);
     assert.equal(readCount(flaky.counterFile), 2);
   },
@@ -1008,7 +1010,7 @@ console.log('ffmpeg installed.');
 test(
   'retry-fetch.ps1 retries .NET wording for 5xx answers and fails at once on an HttpClient 404 (with pwsh)',
   { skip: !HAS_PWSH },
-  (t) => {
+  async (t) => {
     const transient = [
       'The remote server returned an error: (500) Internal Server Error.',
       'The remote server returned an error: (503) Server Unavailable.\nThe package was not found with the source(s) listed.',
@@ -1023,7 +1025,7 @@ test(
 console.log('ok');
 `,
       );
-      const res = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
+      const res = await runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
       assert.equal(res.status, 0, `${text}: ${res.stderr}`);
       assert.equal(readCount(counterFile), 2, text);
     }
@@ -1035,7 +1037,7 @@ console.error('Failed to download file.');
 process.exit(1);
 `,
     );
-    const res = runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
+    const res = await runPs(['-Attempts', '3', '-Delays', '0', '--', process.execPath, scriptPath]);
     assert.equal(res.status, 1, res.stderr);
     assert.equal(readCount(counterFile), 1);
     assert.match(res.stderr, /not retrying/);
@@ -1045,8 +1047,8 @@ process.exit(1);
 test(
   'retry-fetch.ps1 reads the inner exception of an error record (with pwsh)',
   { skip: !HAS_PWSH },
-  () => {
-    const res = runPsScript(`
+  async () => {
+    const res = await runPsScript(`
 $null = New-Module -Name FakeInstaller -ScriptBlock {
   $script:calls = 0
   function Install-Fake {
@@ -1070,10 +1072,11 @@ $null = New-Module -Name FakeInstaller -ScriptBlock {
 test(
   'retry-fetch.ps1 keeps the exit code of a native program run by a function (with pwsh)',
   { skip: !HAS_PWSH },
-  () => {
-    const res = runPsScript(`
+  async () => {
+    const res = await runPsScript(`
 function Invoke-FakeInstall { & ${psQuote(process.execPath)} -e 'process.exit(7)' }
 & $RetryFetch -Attempts 3 -Delays 0 -- Invoke-FakeInstall`);
     assert.equal(res.status, 7, res.stdout + res.stderr);
   },
 );
+});
