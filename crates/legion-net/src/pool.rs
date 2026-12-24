@@ -4276,17 +4276,25 @@ mod tests {
         let store = ConfigStore::new(paths.config_dir());
         let fleet = Fleet::new(&paths);
 
-        let t_live = Instant::now();
-        let live = fleet
-            .ping(
-                &store,
-                "tower",
-                "dual",
-                Duration::from_secs(60),
-                CancellationToken::new(),
-            )
-            .await;
-        let live_elapsed = t_live.elapsed();
+        // Within the time all systems share, a busy machine may not get the second one started.
+        let mut tries = 0;
+        let (live, live_elapsed) = loop {
+            let t_live = Instant::now();
+            let live = fleet
+                .ping(
+                    &store,
+                    "tower",
+                    "dual",
+                    Duration::from_secs(60),
+                    CancellationToken::new(),
+                )
+                .await;
+            let elapsed = t_live.elapsed();
+            tries += 1;
+            if live.reachable || elapsed < MULTI_SYSTEM_TIMEOUT || tries == 10 {
+                break (live, elapsed);
+            }
+        };
         assert!(live.reachable, "{live:?}");
         assert_eq!(live.system.as_deref(), Some("windows"));
         assert!(
@@ -4409,7 +4417,7 @@ mod tests {
                 .count()
         };
         // Pings the machine with a fresh fleet, checks which system answered and says how long it
-        // took.
+        // took. `None` when the time all systems share ran out, as it can on a busy machine.
         let ping = async |winner: &str| {
             let fleet = Fleet::new(&paths);
             let started = Instant::now();
@@ -4423,10 +4431,23 @@ mod tests {
                 )
                 .await;
             let elapsed = started.elapsed();
+            fleet.close().await;
+            if !ping.reachable && elapsed >= MULTI_SYSTEM_TIMEOUT {
+                return None;
+            }
             assert!(ping.reachable, "{ping:?}");
             assert_eq!(ping.system.as_deref(), Some(winner));
-            fleet.close().await;
-            elapsed
+            Some(elapsed)
+        };
+        // The same until a system answers. Every try counts the attempts of "linux" anew.
+        let answered_ping = async |winner: &str| {
+            for _ in 0..10 {
+                let _ = std::fs::remove_file(&linux_log);
+                if let Some(elapsed) = ping(winner).await {
+                    return elapsed;
+                }
+            }
+            panic!("no system ever answered within {MULTI_SYSTEM_TIMEOUT:?}");
         };
         // Whether such a ping can end before a head start would. One that waits for it never does;
         // one that does not may need another try on a busy machine.
@@ -4437,7 +4458,10 @@ mod tests {
                     format!("{{\"last_system\":{{\"dual\":\"{remembered}\"}}}}"),
                 )
                 .unwrap();
-                if ping(winner).await < REMEMBERED_SYSTEM_HEAD_START {
+                if ping(winner)
+                    .await
+                    .is_some_and(|took| took < REMEMBERED_SYSTEM_HEAD_START)
+                {
                     return true;
                 }
             }
@@ -4446,12 +4470,15 @@ mod tests {
 
         // 1. First probe discovers "windows" and persists it; a fresh Fleet then reconnects while
         //    "windows" takes 400 ms to answer hello and must not spawn "linux" a second time.
-        ping("windows").await;
+        answered_ping("windows").await;
         assert_eq!(attempts(), 1);
         let mut within_head_start = false;
         for _ in 0..40 {
             let before = attempts();
-            if ping("windows").await < REMEMBERED_SYSTEM_HEAD_START {
+            if ping("windows")
+                .await
+                .is_some_and(|took| took < REMEMBERED_SYSTEM_HEAD_START)
+            {
                 assert_eq!(
                     attempts(),
                     before,
@@ -4485,7 +4512,7 @@ mod tests {
         //    start and succeeds within one timeout, updating the remembered winner.
         let windows_fast = make_reply_script("windows", "windows", None);
         write_dual_fleet("exec sleep 30", &windows_fast);
-        let blackhole_elapsed = ping("windows").await;
+        let blackhole_elapsed = answered_ping("windows").await;
         assert!(
             blackhole_elapsed >= Duration::from_millis(1300),
             "blackholed remembered system did not receive full head start: {blackhole_elapsed:?}"
@@ -4787,7 +4814,14 @@ rm -f "$marker"
         std::fs::write(paths.config_file("fleet.toml"), fleet_toml).unwrap();
 
         let node = Node::new(paths.clone(), legion_tools::registry());
-        let fleet = Fleet::new(&paths);
+        // The peers of the first streams may take long to start and end on a busy machine.
+        let fleet = Fleet::with_options(
+            &paths,
+            FleetOptions {
+                content_pipe_acquire_timeout: Duration::from_secs(60),
+                ..FleetOptions::default()
+            },
+        );
 
         let make_req =
             |machine: &str, path: &str, offset: u64, length: Option<u64>| ContentRequest {

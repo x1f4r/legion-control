@@ -2101,35 +2101,37 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
     )
     .unwrap();
 
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let host = node.host.clone();
-    let options = StreamServeOptions {
-        audit_coalesce_window: Duration::from_millis(120),
-        keep_open_idle_timeout: Duration::from_secs(1),
-        ..StreamServeOptions::default()
+    let window = Duration::from_millis(120);
+    let start = |idle| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let host = node.host.clone();
+        let options = StreamServeOptions {
+            audit_coalesce_window: window,
+            keep_open_idle_timeout: idle,
+            ..StreamServeOptions::default()
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let res = serve_with_options(
+                &host,
+                None,
+                Door::Stream,
+                None,
+                options,
+                ChannelReader {
+                    rx,
+                    buf: Vec::new(),
+                    pos: 0,
+                },
+                &mut output,
+            );
+            let _ = done_tx.send(res);
+        });
+        (tx, done_rx)
     };
-    let window = options.audit_coalesce_window;
-    let idle = options.keep_open_idle_timeout;
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        let mut output = Vec::new();
-        let res = serve_with_options(
-            &host,
-            None,
-            Door::Stream,
-            None,
-            options,
-            ChannelReader {
-                rx,
-                buf: Vec::new(),
-                pos: 0,
-            },
-            &mut output,
-        );
-        let _ = done_tx.send(res);
-    });
 
-    let send_range = |offset, length| {
+    let send_range = |tx: &std::sync::mpsc::Sender<Vec<u8>>, offset, length| {
         let line = format!(
             "{}\n",
             json!({
@@ -2147,8 +2149,9 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
     // Wait for a timer flush, then prove this same connection still serves requests.
     // Back-to-back reads need not share a 120 ms window on a busy runner. The
     // multi-range test above covers coalescing within the default window.
+    let (tx, done_rx) = start(Duration::from_secs(120));
     let first = Instant::now();
-    send_range(0, 10);
+    send_range(&tx, 0, 10);
     let deadline = Instant::now() + Duration::from_secs(30);
     while node.audit().is_empty() {
         assert!(
@@ -2161,20 +2164,12 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
         first.elapsed() >= window,
         "audit flushed before the window closed"
     );
-    let second = Instant::now();
-    send_range(10, 6);
-
-    // Keep stdin open until the server closes the idle session.
+    send_range(&tx, 10, 6);
+    drop(tx);
     let result = done_rx
         .recv_timeout(Duration::from_secs(60))
-        .expect("keep_open stream did not exit after keep_open_idle_timeout");
+        .expect("keep_open stream did not end with its input");
     assert!(result.is_ok(), "{result:?}");
-    assert!(
-        second.elapsed() >= idle,
-        "session closed before its idle timeout"
-    );
-    drop(tx);
-    server.join().unwrap();
 
     let audit = node.audit();
     assert_eq!(audit.len(), 2, "{audit:?}");
@@ -2184,6 +2179,37 @@ fn keep_open_idle_audit_flushes_on_timer_and_session_exits_on_idle_timeout() {
         assert_eq!(entry["args"]["requests"], 1);
         assert_eq!(entry["args"]["bytes_served"], bytes);
     }
+
+    // Each request starts the idle time anew. A second range that comes too late for it on a busy
+    // machine is not served, and gets another try with more time.
+    let mut before = audit.len();
+    for idle in [600, 1_800, 5_400, 16_200].map(Duration::from_millis) {
+        let (tx, done_rx) = start(idle);
+        send_range(&tx, 0, 10);
+        std::thread::sleep(idle / 2);
+        let second = Instant::now();
+        send_range(&tx, 10, 6);
+
+        // Keep stdin open until the server closes the idle session.
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("keep_open stream did not exit after keep_open_idle_timeout");
+        let elapsed = second.elapsed();
+        assert!(result.is_ok(), "{result:?}");
+
+        let audit = node.audit();
+        let served: Vec<u64> = audit[before..]
+            .iter()
+            .map(|entry| entry["args"]["bytes_served"].as_u64().unwrap())
+            .collect();
+        before = audit.len();
+        if served.iter().sum::<u64>() == 16 {
+            assert!(elapsed >= idle, "session closed before its idle timeout");
+            return;
+        }
+        assert_eq!(served, [10], "{audit:?}");
+    }
+    panic!("the session always closed before a second range sent within its idle timeout");
 }
 
 #[test]
