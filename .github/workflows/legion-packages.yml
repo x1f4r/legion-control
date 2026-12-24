@@ -42,7 +42,7 @@ on:
       - scripts/legion-distro-test.sh
       - scripts/pairing-openssh-test.sh
       - .github/workflows/legion-packages.yml
-  # The arm64 package and the build from source on Arch as they ship as well.
+  # Everything as it ships, optimised. Releases are built that way too.
   schedule:
     - cron: '13 1 * * 0'
   workflow_dispatch:
@@ -89,8 +89,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Use parallel release code generation on pull requests
-        if: github.event_name == 'pull_request'
+      - name: Use parallel release code generation for what nobody installs
+        if: env.SHIPPED != 'true'
         shell: bash
         run: bash scripts/ci-throwaway.sh
       - name: Install Rust and musl target
@@ -112,7 +112,7 @@ jobs:
             !target/release/build/legion-*
             target/*-unknown-linux-musl/release/build/*
             !target/*-unknown-linux-musl/release/build/legion-*
-          key: cargo-pkg-amd64-${{ github.event_name == 'pull_request' && 'fast' || 'release' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/ci-throwaway.sh') }}
+          key: cargo-pkg-amd64-${{ env.SHIPPED == 'true' && 'release' || 'fast' }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/ci-throwaway.sh') }}
       - name: Install musl-tools
         shell: bash
         run: |
@@ -159,12 +159,6 @@ jobs:
             target/packages/legion_*_amd64.deb
             target/x86_64-unknown-linux-musl/release/legion
           if-no-files-found: error
-      # main packs this one as it ships. The client that pairs with it and the build from source on
-      # Arch are thrown away.
-      - name: Use parallel release code generation for what nobody installs
-        if: github.event_name == 'push'
-        shell: bash
-        run: bash scripts/ci-throwaway.sh
       - name: Build the client of the pairing test
         shell: bash
         env:

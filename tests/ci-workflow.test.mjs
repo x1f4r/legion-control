@@ -738,8 +738,7 @@ test('the node, UI and native app packages advertise the same release version', 
 });
 
 test('only builds that nobody installs use the fast profile', (t) => {
-  // main packs the Linux package as it ships and builds what it is tried with after that.
-  const steps = new Map([["github.event_name == 'pull_request'", 0], ["github.event_name == 'push'", 0], ["env.SHIPPED != 'true'", 0], ["env.SHIPPED != 'true' || matrix.phase == 'update'", 0]]);
+  const steps = new Map([["env.SHIPPED != 'true'", 0], ["env.SHIPPED != 'true' || matrix.phase == 'update'", 0]]);
   for (const file of workflows) {
     const text = read(file);
     for (const [id, lines] of jobs(text)) {
@@ -755,11 +754,7 @@ test('only builds that nobody installs use the fast profile', (t) => {
       }
     }
   }
-  assert.deepEqual([...steps.values()], [1, 1, 2, 3]);
-  const packages = jobs(read('.github/workflows/legion-packages.yml')).get('build-amd64').join('\n');
-  const order = ['-p legion-cli', 'actions/upload-artifact@', "if: github.event_name == 'push'", '--example link', 'archlinux:latest pkgbuild'].map(each => packages.indexOf(each));
-  assert.ok(order[0] > 0);
-  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  assert.deepEqual([...steps.values()], [3, 3]);
   // Dependencies built that way are kept apart from those of a bundle that ships.
   assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-${{ env.SHIPPED == 'true' && contains(matrix.phase, 'bundle') && 'shipped' || 'fast' }}-"));
   assert.ok(read('.github/workflows/legion-app.yml').includes("key: app-ipa-${{ env.SHIPPED == 'true' && 'shipped' || 'fast' }}-"));
