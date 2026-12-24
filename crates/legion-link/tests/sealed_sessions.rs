@@ -1892,8 +1892,16 @@ async fn real_sealed_six_downloads_and_three_uploads_share_one_tunnel() {
         return;
     };
     let root = strict_tempdir();
-    let (tower, studio, link) =
-        tower_and_studio(root.path(), &legion_bin, loopback_options()).await;
+    // A session carries eight streams at once, so the ninth transfer waits for one of the others to
+    // end. It may wait as long as connecting may take, which a busy machine needs more of.
+    let options = LinkOptions {
+        ssh_timeouts: SshTimeouts {
+            connect: Duration::from_secs(60),
+            ..SshTimeouts::default()
+        },
+        ..loopback_options()
+    };
+    let (tower, studio, link) = tower_and_studio(root.path(), &legion_bin, options).await;
 
     const SIZE: usize = 8 * 1024 * 1024;
     let mut downloads = Vec::new();
