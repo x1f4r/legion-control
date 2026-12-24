@@ -148,9 +148,27 @@ test('main builds from nothing and tests everything, and pull requests start fro
   for (const file of workflows.filter(each => /\/(checks|legion-app|legion-e2e)\.yml$/.test(each))) {
     assert.doesNotMatch(read(file), /cargo build --locked --bin legion/, file);
   }
-  const old = job('old-snapshots');
+  const old = job('old-caches');
   // Main's and a pull request's own, and never those of another branch.
-  assert.match(old, /&ref=\$GITHUB_REF&/);
+  assert.match(old, /\?ref=\$GITHUB_REF&/);
+  assert.match(read('.github/workflows/drop-caches.yml'), /\?ref=\$GITHUB_REF&/);
+});
+
+test('every job that keeps what it compiled packs it at half the size', () => {
+  // All branches share 10 GB, and one set of these caches took 6.5 of them.
+  assert.match(rustAction, /run: sh scripts\/ci-zstd\.sh\n/);
+  let seen = 0;
+  for (const file of workflows) {
+    for (const [id, lines] of jobs(read(file))) {
+      const text = lines.join('\n');
+      const save = text.search(/uses: actions\/cache(?:\/save)?@/);
+      if (save < 0 || !/\/build\/|path: \*(?:debug|release)_path|path: \*(?:android|mobile)_deps/.test(text)) continue;
+      const packs = text.search(/^ +sh scripts\/ci-zstd\.sh$|uses: \.\/\.github\/actions\/rust$|^ {6}- \*rust_workspace$/m);
+      assert.ok(packs >= 0 && packs < save, `${file}: ${id}`);
+      seen++;
+    }
+  }
+  assert.ok(seen >= 10, `${seen}`);
 });
 
 test('no cache of third-party crates carries our own', () => {

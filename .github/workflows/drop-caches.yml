@@ -1,0 +1,23 @@
+name: Drop caches
+# Only the pull request itself can use what it cached, and all branches share 10 GB. GitHub would
+# drop what was used least recently first, and that can be what main left for the next one.
+on:
+  pull_request:
+    types: [closed]
+permissions:
+  actions: write
+jobs:
+  drop:
+    # The token of a fork may only read.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          caches="repos/$GITHUB_REPOSITORY/actions/caches"
+          while ids="$(gh api "$caches?ref=$GITHUB_REF&per_page=100" --jq '.actions_caches[].id')" && [[ -n $ids ]]; do
+            for id in $ids; do gh api -X DELETE "$caches/$id"; done
+          done

@@ -142,6 +142,7 @@ jobs:
           set -euo pipefail
           sh scripts/retry-fetch.sh -- rustup toolchain install
           sh scripts/retry-fetch.sh -- rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc
+          sh scripts/ci-zstd.sh
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -345,10 +346,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # Every job starts from the newest ones only, and the older ones would push the other caches out
-  # of the repository's 10 GB. A fork may not delete any, so it keeps none either.
-  old-snapshots:
-    name: Drop old snapshots
+  # Every job starts from the newest cache of its kind only, and the older ones would push the others
+  # out of the repository's 10 GB. A fork may not delete any, so it keeps no snapshot either.
+  old-caches:
+    name: Drop old caches
     needs: rust
     if: ${{ !cancelled() && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-latest
@@ -361,12 +362,11 @@ jobs:
         run: |
           set -euo pipefail
           caches="repos/$GITHUB_REPOSITORY/actions/caches"
-          for name in rust-snapshot- rust-crates-; do
-            gh api "$caches?key=$name&ref=$GITHUB_REF&per_page=100" --jq '
-              .actions_caches | group_by(.key | sub("-[0-9a-f]+$"; ""))[]
-                | sort_by(.created_at) | .[:-1][].id' |
-              while read -r id; do gh api -X DELETE "$caches/$id"; done
-          done
+          # The records of what passed are tiny and say which files they are for, so all of them stay.
+          gh api "$caches?ref=$GITHUB_REF&sort=size_in_bytes&direction=desc&per_page=100" --jq '
+            .actions_caches | map(select(.key | test("^(rust-)?passed-") | not))
+              | group_by(.key | sub("-[0-9a-f]{40,}$"; ""))[] | sort_by(.created_at) | .[:-1][].id' |
+            while read -r id; do gh api -X DELETE "$caches/$id"; done
 
   # The builds nothing else in this workflow makes.
   rust-variants:
@@ -427,7 +427,10 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         shell: bash
-        run: sh scripts/retry-fetch.sh -- rustup toolchain install
+        run: |
+          set -euo pipefail
+          sh scripts/retry-fetch.sh -- rustup toolchain install
+          sh scripts/ci-zstd.sh
       # Only third-party release outputs, never the benchmark, its files or a workspace crate.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

@@ -36,6 +36,8 @@ runs:
         rm -rf ~/.cargo/registry
         mkdir -p ~/.cargo "$RUNNER_TEMP/registry"
         node -e "fs.symlinkSync(path.join(process.env.RUNNER_TEMP, 'registry'), path.join(os.homedir(), '.cargo', 'registry'), 'junction')"
+    - shell: bash
+      run: sh scripts/ci-zstd.sh
     # The runners come with rustup, so the toolchain is installed through it rather than through an
     # action that would be one more thing to pin. rust-toolchain.toml names the release and its
     # components, so CI builds with the compiler a local checkout does.
