@@ -2459,6 +2459,19 @@ fn raw_fallback_resolved(path: &Path) -> Resolved {
     }
 }
 
+/// Whether a canonical path is what Windows calls a file that was deleted or replaced while it was
+/// open: it moves such a file to a hidden directory of the volume until the last handle is closed.
+fn names_deleted_file(path: &Path) -> bool {
+    cfg!(windows) && in_deleted_directory(&path.to_string_lossy())
+}
+
+fn in_deleted_directory(path: &str) -> bool {
+    path.split('\\')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair == ["$Extend", "$Deleted"])
+}
+
 /// Resolves every part of an absolute path that exists, symbolic links and `..` included, and
 /// appends the parts that do not exist yet as they are.
 ///
@@ -2474,6 +2487,10 @@ fn resolve(path: &Path) -> Result<Resolved, Unresolved> {
         match std::fs::symlink_metadata(&existing) {
             Ok(_) => {
                 match dunce::canonicalize(&existing) {
+                    // Another file took the name while this one was asked for its own.
+                    Ok(resolved) if vanish_retries < 8 && names_deleted_file(&resolved) => {
+                        vanish_retries += 1;
+                    }
                     Ok(resolved) => {
                         missing.reverse();
                         return Ok(Resolved {
@@ -3329,6 +3346,44 @@ paths = ["~/projects/**"]
             confined.check("~/projects/alias/x"),
             Ok(projects.join("app").join("x"))
         );
+    }
+
+    #[test]
+    fn the_place_of_a_deleted_file_is_told_from_any_other() {
+        for (path, deleted) in [
+            (r"D:\$Extend\$Deleted\001D0000000050B97CB4B79E", true),
+            (r"\\server\share\$Extend\$Deleted\001D", true),
+            (r"D:\$Extend\shared.txt", false),
+            (r"D:\$Extend\x\$Deleted\shared.txt", false),
+            (r"D:\work\$Deleted\shared.txt", false),
+            (r"D:\work\shared.txt", false),
+        ] {
+            assert_eq!(in_deleted_directory(path), deleted, "{path}");
+        }
+    }
+
+    /// A tool that asks for a file while another replaces it gets the file's own path, on Windows
+    /// too, where the replaced one has moved elsewhere in between.
+    #[test]
+    fn a_file_replaced_meanwhile_keeps_its_path() {
+        let confined = Confined::new();
+        let file = confined.home().join("projects").join("shared.txt");
+        std::fs::write(&file, "0").unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let next = file.with_extension("next");
+                for n in 0..300 {
+                    std::fs::write(&next, n.to_string()).unwrap();
+                    // Windows refuses while a reader has the file open without sharing its name.
+                    let _ = std::fs::rename(&next, &file);
+                }
+                done.store(true, std::sync::atomic::Ordering::Release);
+            });
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                assert_eq!(confined.check("~/projects/shared.txt"), Ok(file.clone()));
+            }
+        });
     }
 
     #[cfg(unix)]
