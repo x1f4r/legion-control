@@ -87,6 +87,21 @@ const SINGLE_SYSTEM_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shorter per-system connect timeout when probing a multi-system machine.
 const MULTI_SYSTEM_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// How long another machine gets to answer, which is `limit`.
+///
+/// Reaching a machine starts at least one process there, and a loaded test machine can need longer
+/// for that than anyone would wait for an answer. So a test can give a debug build more time, in
+/// seconds, in the environment variable `name`. A program that ships never looks.
+pub(crate) fn time_to_answer(name: &str, limit: Duration) -> Duration {
+    if cfg!(debug_assertions)
+        && let Ok(raw) = std::env::var(name)
+        && let Ok(seconds) = raw.trim().parse()
+    {
+        return Duration::from_secs(seconds);
+    }
+    limit
+}
+
 /// Head start given to the last-responding system of a multi-system machine before probing its
 /// sibling systems in parallel.
 ///
@@ -2046,9 +2061,10 @@ impl Fleet {
         // previously, give it a head start long enough for a healthy handshake so reconnections
         // never spawn redundant sibling probes, while falling through immediately on fast failure.
         let (ordered, has_remembered) = self.order_systems(machine, systems);
+        let limit = time_to_answer("LEGION_TEST_SYSTEM_TIMEOUT_S", MULTI_SYSTEM_TIMEOUT);
         let per_system_timeout = match timeout_override {
-            Some(total) => total.min(MULTI_SYSTEM_TIMEOUT),
-            None => MULTI_SYSTEM_TIMEOUT,
+            Some(total) => total.min(limit),
+            None => limit,
         };
         let deadline = Instant::now() + per_system_timeout;
 
