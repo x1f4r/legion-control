@@ -3,7 +3,7 @@
 import { html, render, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './vendor/preact-htm.js';
 import { JumpButton, JumpDialog, jumpShortcut } from './views/jump.js';
 import { Icon, IconSprite } from './icons.js';
-import { findActionById } from './lib/actions.js';
+import { findActionById, hasManageScreen } from './lib/actions.js';
 import {
   describeDryRunSummary,
   formatMachineDetailSubtitle,
@@ -66,6 +66,7 @@ import {
   applySettingsToRoot,
   detectDeviceNoun,
   readSettings,
+  settingsPageTitle,
   writeSettings,
 } from './lib/settings.js';
 import {
@@ -76,13 +77,10 @@ import {
   shouldCheckOnResume,
 } from './lib/updates.js';
 import { createWakeController, setDefaultWakeController } from './lib/wake.js';
+import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageScreen, SettingsView } from './lazy.js';
 import { createLink } from './link/index.js';
-import { ActionsView } from './views/actions.js';
-import { hasManageScreen, ManageScreen } from './views/manage/index.js';
 import { ActivityView } from './views/activity.js';
 import { MachineName, Notice, Sheet, WakeSheet } from './views/common.js';
-import { FilesDock, FilesView } from './views/files.js';
-import { FilesViewer } from './views/files-viewer.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
 import { MachinesView } from './views/machines.js';
@@ -90,7 +88,6 @@ import { leaveOverlay } from './views/menu.js';
 import { MiniPlayer } from './views/music-mini.js';
 import { onOpenPower, pendingSentence, PowerButton, PowerMenu, powerRequest } from './views/power.js';
 import { ScrollContainer } from './views/scroll-container.js';
-import { settingsPageTitle, SettingsView } from './views/settings.js';
 import { ShareFlow } from './views/share.js';
 import { StartView } from './views/start.js';
 
@@ -127,6 +124,7 @@ function safeSessionStorage() {
 }
 
 const WAKE_TTL_MS = 120_000;
+const ASK_BEFORE_DRAWING_MS = 30;
 const PASSIVE_REFRESH_TOOLS = new Set([
   'fleet.list',
   'fleet.ping',
@@ -400,7 +398,15 @@ function App() {
   const [booting, setBooting] = useState(true);
   const [linkState, setLinkState] = useState(null);
   const [tools, setTools] = useState([]);
-  const [snapshot, setSnapshot] = useState(null);
+  // Until the link answers, the Machines screen shows the machines this device knew last.
+  const [remembered] = useState(() =>
+    typeof link.initialFleetCache === 'function' || extractHashToken(window.location.hash).token
+      ? null
+      : hydrateFleetCache(persistentCache.get('fleet')?.value),
+  );
+  const [showRemembered, setShowRemembered] = useState(false);
+  const [answered, setSnapshot] = useState(null);
+  const snapshot = !booting ? answered : showRemembered ? remembered : null;
   const [fleetError, setFleetError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState(null);
@@ -476,8 +482,9 @@ function App() {
   const wakeControllerRef = useRef(null);
 
   const deviceNoun = useMemo(
-    () => detectDeviceNoun(link.kind, typeof navigator !== 'undefined' ? navigator.userAgent : '', viewportWidth),
-    [link.kind, viewportWidth],
+    () => link.deviceNoun
+      || detectDeviceNoun(link.kind, typeof navigator !== 'undefined' ? navigator.userAgent : '', viewportWidth),
+    [link, viewportWidth],
   );
 
   const updateSettings = useCallback((patch) => {
@@ -1428,6 +1435,11 @@ function App() {
     [link, capsStore, sessionCache, persistentCache, applyLocalNodeMigration, refreshFleet, triggerLearnInBackground, checkUpdatesQuietly],
   );
 
+  // Once the first screen is up, load what the other screens need.
+  useEffect(() => {
+    if (!booting) loadOtherViews();
+  }, [booting]);
+
   const linkReadyRef = useRef(Boolean(linkState?.ready));
   linkReadyRef.current = Boolean(linkState?.ready);
   const hydrateRef = useRef(hydrate);
@@ -1709,7 +1721,10 @@ function App() {
           return;
         }
       }
-      const st = await link.state();
+      const answer = link.state();
+      // Drawing a screen of machines holds up the calls that ask for the real ones. They go first.
+      const show = window.setTimeout(() => setShowRemembered(true), ASK_BEFORE_DRAWING_MS);
+      const st = await answer.finally(() => window.clearTimeout(show));
       if (alive) await hydrate(st);
     })();
     return () => {
@@ -3091,13 +3106,15 @@ function App() {
       <${IconSprite} />
       ${startupUpdating
         ? html`<div class="startup-update" role="status" aria-live="polite">Updating…</div>`
-        : booting
+        : booting && !(snapshot && route.section === 'machines')
         ? html`
             <div class="app standalone">
-              <main class="main"><div class="empty late" role="status">Connecting</div></main>
+              <main class="main">
+                ${remembered && !showRemembered ? null : html`<div class="empty late" role="status">Connecting</div>`}
+              </main>
             </div>
           `
-        : !linkState?.ready || pairingOpen
+        : (!booting && !linkState?.ready) || pairingOpen
           ? html`
               <${StartView}
                 link=${link}

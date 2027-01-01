@@ -1,8 +1,8 @@
 //! Copies the static frontend from `apps/ui` into `apps/legion-app/dist` before Tauri embeds it.
 //!
-//! `apps/ui/design` and `apps/ui/test` are skipped. Until `apps/ui/index.html` exists, a small
-//! built-in placeholder page is written into `dist/` so the shell can be built and verified on its
-//! own.
+//! Reference designs, tests and documentation are skipped. Until `apps/ui/index.html` exists, a
+//! small built-in placeholder page is written into `dist/` so the shell can be built and verified
+//! on its own.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const SKIPPED_TOP_LEVEL: &[&str] = &["design", "test"];
+const SKIPPED: &[&str] = &["design", "test", "node_modules"];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
@@ -171,10 +171,7 @@ fn read_ui_tree(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>)
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
 
-        if dir.as_os_str().is_empty() && SKIPPED_TOP_LEVEL.contains(&name.as_ref()) {
-            continue;
-        }
-        if name.starts_with('.') {
+        if SKIPPED.contains(&name.as_ref()) || name.starts_with('.') || name.ends_with(".md") {
             continue;
         }
 

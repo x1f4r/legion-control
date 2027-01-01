@@ -507,3 +507,9 @@ test('kind groups', () => {
   for (const kind of ['unreachable', 'denied', 'view_only', 'failed', 'gone', 'partial', 'no_space']) assert.ok(isProblemKind(kind));
   assert.ok(!isProblemKind('stopped') && !isProblemKind('done'));
 });
+
+test('a computer names its own reason when dropped files cannot be sent', () => {
+  assert.match(JSON.stringify(shareView({ kind: 'empty' }, { ownFiles: true })), /files, not folders/);
+  assert.doesNotMatch(JSON.stringify(shareView({ kind: 'gone' }, { ownFiles: true })), /Android/);
+  assert.match(JSON.stringify(shareView({ kind: 'gone' }, {})), /Android/);
+});

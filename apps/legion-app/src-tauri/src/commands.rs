@@ -143,6 +143,10 @@ pub const EVENT_WINDOW_SHOWN: &str = "legion://window-shown";
 /// or withdrawn) so background polling stops when nobody is looking at the desktop window.
 pub const EVENT_WINDOW_VISIBILITY: &str = "legion://window-visibility";
 
+/// Event telling the page whether files are being dragged over the desktop window.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const EVENT_FILES_OVER: &str = "legion://files-over";
+
 /// Tracks whether Legion entered desktop full screen so leaving only undoes what Legion did.
 ///
 /// If the window was already full screen when immersive started, entering changes nothing and
@@ -845,7 +849,7 @@ pub async fn transfer_upload(
 }
 
 /// Returns the share another app handed to Legion (or the newest share still held), as names and
-/// sizes only. `None` when there is none, and always on desktop and iOS.
+/// sizes only. `None` when there is none, and always on iOS.
 #[tauri::command]
 pub async fn share_pending(
     transfers: State<'_, SharedTransfers>,

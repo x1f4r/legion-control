@@ -2,17 +2,16 @@
 
 import { createAppLink } from './app.js';
 import { createHttpLink } from './http.js';
-import { createMockLink } from './mock.js';
+
+const params = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search);
+
+// The mock and its sample files are as large as half the interface, so only ?mock fetches them.
+const mock = params.has('mock') ? await import('./mock.js') : null;
 
 export function createLink() {
-  if (typeof window !== 'undefined') {
-    const params = new URLSearchParams(window.location.search);
-    if (params.has('mock')) {
-      return createMockLink(params.get('mock') || '');
-    }
-    if (window.__TAURI__) {
-      return createAppLink();
-    }
-  }
-  return createHttpLink();
+  if (mock) return mock.createMockLink(params.get('mock') || '');
+  if (typeof window !== 'undefined' && window.__TAURI__) return createAppLink();
+  const link = createHttpLink();
+  if (typeof window !== 'undefined') link.attachToPage();
+  return link;
 }

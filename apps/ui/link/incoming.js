@@ -1,0 +1,93 @@
+// Files handed to the page from outside: dropped on it or pasted. They take the same way as a share
+// on a phone or a drop on the desktop app's window: the share screen asks where to, and the upload
+// queue sends them.
+
+import { parseRoute } from '../lib/route.js';
+import { groupUploads } from './uploads.js';
+
+const sizeOf = (group) => group.files.reduce((sum, { file }) => sum + file.size, 0);
+
+export function createIncoming({
+  uploads,
+  hash = () => window.location.hash,
+  mayNotify = () => window.Notification?.permission === 'granted',
+}) {
+  const watchers = new Set();
+  let held = null;
+  let sequence = 0;
+
+  const mine = async () => (await uploads.transfers()).filter((item) => held?.sent?.ids.includes(item.id));
+
+  /** Holds `files` and shows the share screen. A share already being sent goes on by itself. */
+  function offer(files) {
+    const groups = groupUploads(files);
+    if (groups.length === 0) return;
+    held = { id: `web-${(sequence += 1)}`, files, groups, sent: null, open: parseRoute(hash()) };
+    for (const watcher of watchers) watcher();
+  }
+
+  const share = {
+    // Their person's own, not what another app gave away.
+    ownFiles: true,
+
+    async pending() {
+      if (!held) return null;
+      const { id, groups, sent, open } = held;
+      // Files dropped while a folder is open are most likely meant for it.
+      const folder = open.section === 'files' && open.view === 'folder' && open.machine && open.path;
+      return {
+        id,
+        kind: 'files',
+        count: groups.length,
+        totalBytes: groups.reduce((sum, group) => sum + sizeOf(group), 0),
+        sizeKnown: true,
+        items: groups.map((group) => ({
+          name: group.name,
+          size: sizeOf(group),
+          mime: group.folder ? null : group.files[0].file.type || null,
+        })),
+        textPreview: null,
+        saveName: null,
+        skipped: 0,
+        truncated: false,
+        shortcutMachine: folder ? open.machine : null,
+        shortcutDir: folder ? open.path : null,
+        sent: sent ? { ...sent } : null,
+      };
+    },
+
+    async send({ id, machine, dir } = {}) {
+      if (held?.id !== id) throw { code: 'not_found', message: 'These files are no longer held.', hint: null };
+      const again = held.sent?.machine === machine && held.sent.dir === dir;
+      if (again) {
+        for (const item of await mine()) {
+          if (item.state === 'failed') await uploads.transferControl(item.id, 'resume');
+        }
+      } else {
+        for (const item of await mine()) {
+          if (item.state !== 'done') await uploads.transferControl(item.id, 'cancel');
+        }
+        const { ids, batch } = await uploads.upload({ machine, dir, files: held.files });
+        held.sent = { batch, machine, dir, ids };
+      }
+      const { ids, batch } = held.sent;
+      return { batch, ids, count: ids.length, notifications: mayNotify() };
+    },
+
+    async discard(id) {
+      if (held?.id !== id) return;
+      const items = await mine();
+      held = null;
+      for (const item of items) {
+        if (item.state !== 'done' && item.state !== 'cancelled') await uploads.transferControl(item.id, 'cancel');
+      }
+    },
+
+    watch(listener) {
+      watchers.add(listener);
+      return () => watchers.delete(listener);
+    },
+  };
+
+  return { share, offer };
+}

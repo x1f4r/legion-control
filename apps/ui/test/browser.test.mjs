@@ -25,6 +25,7 @@ import {
 } from './browser-helpers.mjs';
 import { pictureContainerSet } from './picture-containers.mjs';
 import './activity-browser.mjs';
+import './door-browser.mjs';
 import './files-browser.mjs';
 import './folder-navigation-browser.mjs';
 import './text-reader-browser.mjs';
@@ -39,6 +40,7 @@ import './player-browser.mjs';
 import './player-pip-browser.mjs';
 import './share-browser.mjs';
 import './split-view-browser.mjs';
+import './start-browser.mjs';
 import './shell-browser.mjs';
 import './ui-craft-browser.mjs';
 

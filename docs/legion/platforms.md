@@ -63,6 +63,12 @@ into the app exactly as it sits in the repository. It may vendor small, pinned, 
 modules with their licences; it fetches nothing at run time and sets a strict content security
 policy. Everything a node returns is shown as text, never as markup.
 
+It starts with the modules the Machines screen needs, which `index.html` lists so that a browser
+asks for them together (`node scripts/ui-preloads.mjs --write` after an import changed). `lazy.js`
+loads the large views afterwards. `legion serve` sends text compressed and points the page at
+`/ui-<build>/`, whose files a browser keeps until the next build. `node scripts/bench/run.mjs --suite
+ui-start --compare <older legion>` measures the start.
+
 `apps/legion-app` is its own Cargo workspace, so the node's workspace never builds a web view. Its
 Rust side is thin: commands that open links and pass calls through `legion-link`.
 
@@ -89,19 +95,36 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | Feature | Android | iOS and iPadOS | macOS | Windows | Linux | Browser and home screen |
 | --- | --- | --- | --- | --- | --- | --- |
 | Run tools on this device | Controller only | Controller only | Local node | Local node | Local node | Served node only |
-| Pair with an invite | Camera or text | Camera or text | QR image or text | QR image or text | QR image or text | Token instead |
+| Pair with an invite | Camera or text | Camera or text | Camera, image or text | Camera, image or text | Camera, image or text | Token instead |
+| Take files from the system | Share sheet | Not yet | Dock, Open With, drop | Send to, drop | Open With, drop | Drop, paste |
+| Notice when a transfer ends | Yes | Not yet | When in another window | When in another window | When in another window | Page must be open |
+| Notice when a job ends | Not yet | Not yet | When in another window | When in another window | When in another window | Not yet |
+| Keys for places, full screen and zoom | No | No | Menu bar | Ctrl and F11 | Ctrl and F11 | The browser's own |
 | Background music and system controls | Native session | Native Now Playing | Media Session | Media Session | Media Session | Media Session |
 | Keep screen awake during video | Window flag | Idle timer | caffeinate | Display request | Portal or ScreenSaver | Screen Wake Lock |
 | Picture in picture | Native | WebKit | Web view | Web view | Web view | Browser API |
+| Send files to a machine | Picker, share sheet | Not yet | Picker, drop | Picker, drop | Picker, drop | Picker, drop, paste |
+| Send a folder | Not yet | Not yet | Not yet | Not yet | Not yet | Drop |
+| Sending goes on with the app closed | Yes | Not yet | While it runs hidden | While it runs hidden | While it runs hidden | No, the page must stay open |
+| Opens while the machine is away | Yes | Yes | Yes | Yes | Yes | Yes, once connected |
 | Automatic app updates | APK when permitted | Apple distribution | App bundle | Per-user installer | AppImage only | Reload from node |
 
 - **Local control and pairing.** Mobile apps run in a sandbox without the node's system access.
   A browser connects over HTTPS with a token and has no local process or SSH pipe. Desktop apps
-  can import an invite image without a camera. Live camera capture is still mobile-only.
+  read the code through a camera too, or from an image where there is none.
+- **Window and system.** The desktop window takes the theme chosen in Appearance, frame included, and
+  opens where it was closed. Wayland keeps a window's place to itself, so there only the size comes
+  back. Files from the system go to the same screen as Android's share sheet; folders are left out,
+  since a share carries files. An app that is not open gets no notice, and macOS shows notices under
+  the name of Script Editor, because its own need a signed app.
 - **[Playback](player.md).** Desktop and browser music continues across views. Hiding or closing
   the desktop window pauses it. Browsers can suspend a tab. System controls and floating video
   depend on the actions and APIs exposed by the browser or embedded web view. Android also
   supports automatic picture in picture when leaving during playback.
+- **Sending from a browser.** A page has no file pipe, so files go up in pieces through `fs.write`
+  (see [files](files.md)). Nothing outlives the page: the browser asks before it closes one that is
+  still sending. Notifications that files arrived come only once the person allowed them, which an
+  installed app asks for with the first upload.
 - **Screen wake.** A browser needs a visible, secure page and may deny the request to save power.
   Linux needs a session service that supports idle inhibition. Playback still works without it.
 - **[Updates](updates.md).** Supported desktop installs can apply verified updates at startup or
@@ -276,6 +299,18 @@ reason under Technical details.
 published only by something like Tailscale Serve. The page asks for a bearer token once and keeps
 it for that origin. With a web manifest and icons it can be added to a home screen on iOS, iPadOS
 and Android, which is the way onto an iPhone or iPad without an Apple developer account.
+
+After the first connection a service worker (`apps/ui/sw.js`) keeps the interface's public files, so
+that it also opens while the machine is away and shows what was last known. An interface added to an
+iPhone's home screen would otherwise open to an error page without a button to try again. It cannot
+show an old interface: the page itself comes from the machine whenever the machine answers, and it
+names its files under a folder of its own build. Setting `[serve] ui = false`, or removing the token
+in Settings, removes the worker and what it kept. What it may not touch is in
+[security](security.md) (`TM-3.4`).
+
+There is deliberately no `share_target` and no `file_handlers` in the manifest. A share target has to
+be a page that accepts a `POST` from anywhere, so any web site could hand files to Legion, and the
+worker cannot tell such a request from the system's. The Android app has a real share target.
 
 ## Installing
 

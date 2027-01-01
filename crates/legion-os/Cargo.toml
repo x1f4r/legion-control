@@ -9,6 +9,8 @@ publish.workspace = true
 
 [features]
 webview2 = ["dep:webview2-com"]
+# What the desktop app needs of Windows and the `legion` binary does not.
+desktop-shell = ["windows/Data_Xml_Dom", "windows/UI_Notifications", "windows/Win32_Graphics_Dwm"]
 
 [dependencies]
 process-wrap = { workspace = true, features = ["tokio1", "std", "process-group", "process-session", "job-object", "creation-flags", "kill-on-drop"] }

@@ -26,9 +26,11 @@ pub mod run;
 pub mod sandbox;
 pub mod shell;
 pub mod shell_open;
+pub mod toast;
 pub mod user;
 pub mod webview2;
 #[cfg(windows)]
 mod win_proc;
+pub mod window_frame;
 
 pub use error::{OsError, Result};

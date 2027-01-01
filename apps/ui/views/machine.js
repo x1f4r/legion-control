@@ -4,7 +4,7 @@ import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/pr
 import { Notice } from './common.js';
 import { ActivityDetail, ActivityGroups, useLiveTransferPolling } from './activity.js';
 import { CommandComposer, CommandStream } from './command.js';
-import { MachineFilesBrowser } from './files.js';
+import { MachineFilesBrowser } from '../lazy.js';
 import { OverviewTab } from './machine-overview.js';
 import { ProjectsTab } from './projects.js';
 import { ServicesTab } from './services.js';

@@ -26,15 +26,6 @@ const SCREENS = {
   'text-search': TextSearchScreen,
 };
 
-// These ask every machine for itself, so one that refuses does not close them for the others.
-const EACH_FOR_ITSELF = new Set(['checkup', 'update', 'agents', 'tokens', 'history', 'custom-tools', 'text-search']);
-
-/** Whether `action` (from findActionById) has a screen of its own and may be opened. */
-export function hasManageScreen(action, machines = []) {
-  if (!action || !SCREENS[action.id]) return false;
-  return action.allowed || (EACH_FOR_ITSELF.has(action.id) && machines.filter((m) => m.reachable).length > 1);
-}
-
 export function ManageScreen({ action, item = null, ...props }) {
   const Screen = SCREENS[action];
   return Screen ? html`<${Screen} key=${`${action}:${item || ''}`} item=${item} ...${props} />` : null;

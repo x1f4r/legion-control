@@ -1180,6 +1180,7 @@ name = "legion-doors"
 version = "0.2.2"
 dependencies = [
  "axum",
+ "flate2",
  "form_urlencoded",
  "http-body",
  "hyper",

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+flate2.workspace = true
 form_urlencoded.workspace = true
 http-body.workspace = true
 hyper.workspace = true
@@ -23,6 +24,9 @@ socket2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 # rt for the task tracker that lets a session wait for its cancelled calls to reach the audit log.
 tokio-util = { workspace = true, features = ["rt"] }
+
+[build-dependencies]
+flate2.workspace = true
 
 [dev-dependencies]
 legion-tools = { workspace = true, features = ["testing"] }

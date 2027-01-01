@@ -10,11 +10,17 @@ pub mod content;
 mod invite_image;
 pub mod keep_screen_on;
 pub mod link_backend;
+#[cfg(target_os = "macos")]
+mod menu;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod notify;
 pub mod store;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod transfers;
 pub mod updater;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod window;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -402,10 +408,25 @@ fn build_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Web
         .first()
         .cloned()
         .ok_or_else(|| tauri::Error::Io(std::io::Error::other("missing main window config")))?;
-    let window = WebviewWindowBuilder::from_config(app, &window_config)?
+    let builder = WebviewWindowBuilder::from_config(app, &window_config)?
         .on_navigation(is_allowed_navigation_url)
-        .on_new_window(|_, _| NewWindowResponse::Deny)
-        .build()?;
+        .on_new_window(|_, _| NewWindowResponse::Deny);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = {
+        let memory = app.state::<window::WindowMemory>();
+        window::prepare(builder, &memory).on_permission_request(|_, kind| {
+            use tauri::webview::{PermissionKind, PermissionResponse};
+            match kind {
+                // For the code of an invite. macOS and Windows ask the person themselves.
+                PermissionKind::Camera => PermissionResponse::Allow,
+                PermissionKind::Microphone | PermissionKind::DisplayCapture => {
+                    PermissionResponse::Deny
+                }
+                _ => PermissionResponse::Default,
+            }
+        })
+    };
+    let window = builder.build()?;
 
     #[cfg(target_os = "linux")]
     {
@@ -447,8 +468,16 @@ fn build_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Web
         let term_app = app.clone();
         let term_label = window.label().to_owned();
         let _ = window.with_webview(move |webview| {
-            use webkit2gtk::WebViewExt;
+            use webkit2gtk::{SettingsExt, WebViewExt};
             let wv = webview.inner();
+            if let Some(settings) = WebViewExt::settings(&wv) {
+                // Off in WebKitGTK unless asked for: without it a page cannot use the camera.
+                settings.set_enable_media_stream(true);
+                #[cfg(debug_assertions)]
+                if std::env::var_os("LEGION_APP_TEST_CAMERA").is_some() {
+                    settings.set_enable_mock_capture_devices(true);
+                }
+            }
             wv.connect_web_process_terminated(move |_, _| {
                 let win = term_app.get_webview_window(&term_label);
                 reset_desktop_player_state(&term_app, win.as_ref());
@@ -469,7 +498,33 @@ fn build_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Web
         });
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    window::finish(&window);
+
     Ok(window)
+}
+
+/// Brings the main window back from wherever it is: hidden while transfers finish, minimised, or
+/// behind other windows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(desktop) = app.try_state::<SharedDesktopTransferPlatform>() {
+        desktop.0.clear_hidden_for_drain();
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.emit(commands::EVENT_WINDOW_SHOWN, ());
+        let _ = window.emit(commands::EVENT_WINDOW_VISIBILITY, true);
+    }
+}
+
+/// Hands files from outside to the share screen. False when there were none.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn offer_files(app: &tauri::AppHandle, paths: &[std::path::PathBuf]) -> bool {
+    app.try_state::<SharedDesktopTransferPlatform>()
+        .is_some_and(|desktop| desktop.0.offer_files(paths))
 }
 
 /// Builds the main Legion WebView window from `tauri.conf.json` with our strict bundled-origin
@@ -532,6 +587,11 @@ pub fn run() {
     });
 
     #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(menu::build)
+        .on_menu_event(|app, event| menu::chosen(app, event.id().as_ref()));
+
+    #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(|webview| {
         let app = webview.app_handle();
         let win = app.get_webview_window(webview.label());
@@ -540,17 +600,11 @@ pub fn run() {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = if should_register_single_instance(verify_only) {
-        builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(desktop) = app.try_state::<SharedDesktopTransferPlatform>() {
-                desktop.0.clear_hidden_for_drain();
-            }
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-                let _ = window.emit(commands::EVENT_WINDOW_SHOWN, ());
-                let _ = window.emit(commands::EVENT_WINDOW_VISIBILITY, true);
-            }
+        builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let args = args.into_iter().skip(1).map(std::ffi::OsString::from);
+            let files = transfers::desktop_share::files_in_args(args, std::path::Path::new(&cwd));
+            show_main_window(app);
+            offer_files(app, &files);
         }))
     } else {
         builder
@@ -663,6 +717,14 @@ pub fn run() {
         app.manage(SharedUpdater(updater));
         app.manage(commands::DesktopImmersiveState::default());
         app.manage(commands::DesktopKeepScreenOn::default());
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            app.manage(window::WindowMemory::load(&data_dir));
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let files = transfers::desktop_share::files_in_args(std::env::args_os().skip(1), &cwd);
+            offer_files(app.handle(), &files);
+        }
 
         let window = build_main_webview_window(app.handle())?;
 
@@ -802,6 +864,11 @@ pub fn run() {
         commands::audio_debug_trace,
         commands::transfer_upload_test_files,
         invite_image::scan_invite,
+        invite_image::scan_invite_frame,
+        notify::notify,
+        window::window_action,
+        window::window_set_theme,
+        window::window_zoom,
         commands::reveal_local_file,
     ));
 
@@ -816,6 +883,11 @@ pub fn run() {
         commands::debug_set_window_fullscreen,
         commands::audio_debug_trace,
         invite_image::scan_invite,
+        invite_image::scan_invite_frame,
+        notify::notify,
+        window::window_action,
+        window::window_set_theme,
+        window::window_zoom,
         commands::reveal_local_file,
     ));
 
@@ -825,6 +897,11 @@ pub fn run() {
     ))]
     let builder = builder.invoke_handler(legion_invoke_handler!(
         invite_image::scan_invite,
+        invite_image::scan_invite_frame,
+        notify::notify,
+        window::window_action,
+        window::window_set_theme,
+        window::window_zoom,
         commands::reveal_local_file
     ));
 
@@ -891,16 +968,35 @@ pub fn run() {
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => {
-            if let Some(desktop) = app_handle.try_state::<SharedDesktopTransferPlatform>() {
-                desktop.0.clear_hidden_for_drain();
+            show_main_window(app_handle);
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Opened { urls } => {
+            let files: Vec<_> = urls
+                .iter()
+                .filter_map(|url| url.to_file_path().ok())
+                .collect();
+            if offer_files(app_handle, &files) {
+                show_main_window(app_handle);
             }
-            if let Some(window) = app_handle.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-                let _ = window.emit(commands::EVENT_WINDOW_SHOWN, ());
-                let _ = window.emit(commands::EVENT_WINDOW_VISIBILITY, true);
-            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::DragDrop(drag),
+            ..
+        } => {
+            use tauri::DragDropEvent;
+            let over = match &drag {
+                DragDropEvent::Enter { paths, .. } => !paths.is_empty(),
+                DragDropEvent::Over { .. } => return,
+                DragDropEvent::Drop { paths, .. } => {
+                    offer_files(app_handle, paths);
+                    false
+                }
+                _ => false,
+            };
+            let _ = app_handle.emit_to(label, commands::EVENT_FILES_OVER, over);
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         RunEvent::WindowEvent {
@@ -1107,6 +1203,12 @@ mod tests {
         assert!(
             desktop.lines().any(|line| line.trim() == "Name=Legion"),
             "desktop template should keep Name=Legion for application launchers"
+        );
+        assert!(
+            desktop
+                .lines()
+                .any(|line| line.trim() == "Exec={{exec}} %F"),
+            "desktop template should pass the files of \"Open with\" on"
         );
         Ok(())
     }

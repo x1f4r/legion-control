@@ -63,6 +63,15 @@ export function findActionById(id, tools = [], allowedSet = null, whoami = null)
   return resolveActions({ tools, allowedSet, whoami }).find((item) => item.id === id) || null;
 }
 
+// These ask every machine for itself, so one that refuses does not close them for the others.
+const EACH_FOR_ITSELF = new Set(['checkup', 'update', 'agents', 'tokens', 'history', 'custom-tools', 'text-search']);
+
+/** Whether `action` (from findActionById) has a screen of its own and may be opened. */
+export function hasManageScreen(action, machines = []) {
+  if (action?.kind !== 'screen') return false;
+  return action.allowed || (EACH_FOR_ITSELF.has(action.id) && machines.filter((m) => m.reachable).length > 1);
+}
+
 /**
  * What the power menu of `machine` offers: the verbs, which of them are refused and why, and what
  * the machine is already about to do.

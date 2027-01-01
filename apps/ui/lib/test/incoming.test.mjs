@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createIncoming } from '../../link/incoming.js';
+
+/** An upload queue that records what it is asked and lets the test set each state. */
+function fakeUploads() {
+  const items = [];
+  const asked = [];
+  return {
+    items,
+    asked,
+    async upload({ machine, dir, files }) {
+      const ids = files.map((file) => {
+        items.push({ id: `u${items.length}`, machine, dir, name: file.path, state: 'running' });
+        return items.at(-1).id;
+      });
+      return { id: ids[0], ids, batch: `b${items.length}`, count: ids.length };
+    },
+    transfers: async () => items.map((item) => ({ ...item })),
+    async transferControl(id, action) {
+      asked.push(`${action} ${id}`);
+      const item = items.find((each) => each.id === id);
+      item.state = action === 'cancel' ? 'cancelled' : 'running';
+    },
+  };
+}
+
+const named = (name, size = 3) => ({ file: new File([new Uint8Array(size)], name, { type: 'image/png' }), path: name });
+
+function setup(hash = '#/files/tower/~/Photos') {
+  const uploads = fakeUploads();
+  const incoming = createIncoming({ uploads, hash: () => hash, mayNotify: () => false });
+  let shown = 0;
+  incoming.share.watch(() => (shown += 1));
+  return { uploads, ...incoming, shown: () => shown };
+}
+
+test('dropped files wait for the share screen, with the open folder as where they most likely go', async () => {
+  const { offer, share, shown } = setup();
+  assert.equal(share.ownFiles, true);
+  assert.equal(await share.pending(), null);
+  offer([]);
+  assert.equal(shown(), 0);
+  offer([named('a.png'), named('b.png', 4)]);
+  assert.equal(shown(), 1);
+  const held = await share.pending();
+  assert.deepEqual(
+    [held.kind, held.count, held.totalBytes, held.shortcutMachine, held.shortcutDir, held.sent],
+    ['files', 2, 7, 'tower', '~/Photos', null],
+  );
+  assert.deepEqual(held.items[0], { name: 'a.png', size: 3, mime: 'image/png' });
+  const elsewhere = setup('#/machines');
+  elsewhere.offer([named('a.png')]);
+  assert.equal((await elsewhere.share.pending()).shortcutMachine, null);
+});
+
+test('sending again to the same place resumes what failed, and to another place starts over', async () => {
+  const { uploads, offer, share } = setup();
+  offer([named('a.png'), named('b.png')]);
+  const { id } = await share.pending();
+  const first = await share.send({ id, machine: 'tower', dir: '~' });
+  assert.deepEqual([first.ids, first.count, first.notifications], [['u0', 'u1'], 2, false]);
+  uploads.items[0].state = 'done';
+  uploads.items[1].state = 'failed';
+  const again = await share.send({ id, machine: 'tower', dir: '~' });
+  assert.deepEqual(again.ids, first.ids);
+  assert.deepEqual(uploads.asked, ['resume u1']);
+  const other = await share.send({ id, machine: 'pi', dir: '~' });
+  assert.deepEqual(other.ids, ['u2', 'u3']);
+  assert.deepEqual(uploads.asked, ['resume u1', 'cancel u1']);
+});
+
+test('discard stops what is unfinished, and a later share is another one', async () => {
+  const { uploads, offer, share } = setup();
+  offer([named('a.png')]);
+  const { id } = await share.pending();
+  await share.send({ id, machine: 'tower', dir: '~' });
+  await share.discard('web-99');
+  assert.ok(await share.pending());
+  await share.discard(id);
+  assert.equal(uploads.items[0].state, 'cancelled');
+  assert.equal(await share.pending(), null);
+  await assert.rejects(share.send({ id, machine: 'tower', dir: '~' }), (err) => err.code === 'not_found');
+});

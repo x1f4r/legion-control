@@ -1293,3 +1293,25 @@ export function formatInvitedDeviceSyncNotice(deviceName, summary, technical = f
     detail: 'Ready to connect.',
   };
 }
+
+const SUB_TITLES = {
+  pair: 'Pair a machine',
+  invite: 'Let a device in',
+  incoming: 'Device',
+};
+
+export const PAGE_TITLES = {
+  connections: 'Connections',
+  appearance: 'Appearance',
+  refreshing: 'Machine list',
+  about: 'Updates',
+};
+
+/** The title of a settings page; `#/settings/device` is where Connections begins. */
+export function settingsPageTitle(route) {
+  const page = route?.page === 'device' ? 'connections' : route?.page;
+  if (page === 'connections' && route?.sub) {
+    return SUB_TITLES[route.sub] || route.item || PAGE_TITLES.connections;
+  }
+  return PAGE_TITLES[page] || 'Settings';
+}

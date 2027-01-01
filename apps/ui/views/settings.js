@@ -8,7 +8,13 @@ import { Facts, ValueRow } from './connection-parts.js';
 import { ConnectionsPage } from './connections.js';
 import { SplitView } from './split-view.js';
 import { routeHref } from '../lib/route.js';
-import { ACCENT_SWATCHES, describeRefreshing, isReservedNameConnection } from '../lib/settings.js';
+import {
+  ACCENT_SWATCHES,
+  describeRefreshing,
+  isReservedNameConnection,
+  PAGE_TITLES,
+  settingsPageTitle,
+} from '../lib/settings.js';
 import { describeUpdateSummary, formatUpdateTechnicalRows } from '../lib/updates.js';
 
 export const UI_VERSION = '0.2.2';
@@ -285,29 +291,6 @@ function UpdateSettings({
 }
 
 // ── The shell ────────────────────────────────────────────────────────────────────────────────
-
-const SUB_TITLES = {
-  pair: 'Pair a machine',
-  invite: 'Let a device in',
-  add: 'Add over SSH',
-  incoming: 'Device',
-};
-
-const PAGE_TITLES = {
-  connections: 'Connections',
-  appearance: 'Appearance',
-  refreshing: 'Machine list',
-  about: 'Updates',
-};
-
-/** The title of a settings page; `#/settings/device` is where Connections begins. */
-export function settingsPageTitle(route) {
-  const page = route?.page === 'device' ? 'connections' : route?.page;
-  if (page === 'connections' && route?.sub) {
-    return SUB_TITLES[route.sub] || route.item || PAGE_TITLES.connections;
-  }
-  return PAGE_TITLES[page] || 'Settings';
-}
 
 /** The one thing worth saying about the connections before they are opened. */
 function connectionsValue(linkState, link) {

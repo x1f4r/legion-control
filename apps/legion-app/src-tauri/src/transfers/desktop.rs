@@ -23,9 +23,11 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::backend::{AppError, BoxFuture, ErrorCode};
+use crate::notify;
+use crate::transfers::desktop_share::DesktopShares;
 use crate::transfers::file_policy::{
     MAX_OPEN_EXTERNALLY_CACHE_AGE, MAX_OPEN_EXTERNALLY_CACHE_BYTES,
     MAX_OPEN_EXTERNALLY_CACHE_FILES, REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name,
@@ -36,14 +38,21 @@ use crate::transfers::file_policy::{
 use crate::transfers::local::shell_path_from_canonical;
 #[cfg(windows)]
 use crate::transfers::local::{GONE_HINT, GONE_MESSAGE, NO_PERMISSION_HINT, NO_PERMISSION_MESSAGE};
-use crate::transfers::{PickedUploadFile, QueueNotificationSummary, TransferPlatform};
+use crate::transfers::share::{NativeShare, parse_share_path};
+use crate::transfers::{
+    BatchNotice, DeviceTransfer, FileUploadSource, PickedUploadFile, QueueNotificationSummary,
+    TransferDirection, TransferPlatform, UploadByteSource,
+};
 
 /// Desktop implementation of [`TransferPlatform`].
 pub struct DesktopTransferPlatform {
     app: AppHandle,
     downloads_dir: PathBuf,
     cache_dir: PathBuf,
+    shares: DesktopShares,
     hidden_while_draining: Arc<AtomicBool>,
+    /// While the closed app only finishes its queue, one notice at the end stands for all.
+    quiet: AtomicBool,
     exit_requested: Arc<AtomicBool>,
 }
 
@@ -71,7 +80,9 @@ impl DesktopTransferPlatform {
             app,
             downloads_dir,
             cache_dir,
+            shares: DesktopShares::load(data_dir),
             hidden_while_draining: Arc::new(AtomicBool::new(false)),
+            quiet: AtomicBool::new(false),
             exit_requested,
         }
     }
@@ -86,9 +97,11 @@ impl DesktopTransferPlatform {
     /// exits automatically once the queue drains.
     pub fn mark_hidden_for_drain(&self) {
         self.hidden_while_draining.store(true, Ordering::SeqCst);
-        notify_background_transfer(
-            "Legion is still transferring",
-            "Legion will stay open in the background until your transfers finish.",
+        self.quiet.store(true, Ordering::SeqCst);
+        notify::post(
+            &self.app,
+            "Still transferring",
+            "Legion closes by itself when everything has arrived.",
         );
     }
 
@@ -96,6 +109,16 @@ impl DesktopTransferPlatform {
     /// or macOS dock click).
     pub fn clear_hidden_for_drain(&self) {
         self.hidden_while_draining.store(false, Ordering::SeqCst);
+        self.quiet.store(false, Ordering::SeqCst);
+    }
+
+    /// Takes files handed over from outside and tells the page to ask where they go.
+    pub fn offer_files(&self, paths: &[PathBuf]) -> bool {
+        let offered = self.shares.offer(paths);
+        if offered {
+            let _ = self.app.emit("legion://share", json!({}));
+        }
+        offered
     }
 }
 
@@ -307,21 +330,61 @@ impl TransferPlatform for DesktopTransferPlatform {
         })
     }
 
+    fn open_upload_source<'a>(
+        &'a self,
+        local_path: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn UploadByteSource>, AppError>> {
+        Box::pin(async move {
+            let path = match parse_share_path(local_path) {
+                Some((share_id, n)) => self.shares.path(share_id, n)?,
+                None => PathBuf::from(local_path),
+            };
+            let source = FileUploadSource::open(&path).await?;
+            Ok(Box::new(source) as Box<dyn UploadByteSource>)
+        })
+    }
+
+    fn take_pending_share(
+        &self,
+        _wait: bool,
+    ) -> BoxFuture<'_, Result<Option<NativeShare>, AppError>> {
+        Box::pin(async { Ok(self.shares.take()) })
+    }
+
+    fn release_share<'a>(&'a self, share_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.shares.release(share_id) })
+    }
+
+    fn device_noun(&self) -> String {
+        "computer".to_owned()
+    }
+
+    fn on_transfer_completed(&self, transfer: &DeviceTransfer) {
+        if self.quiet.load(Ordering::SeqCst) {
+            return;
+        }
+        let end = match transfer.direction {
+            TransferDirection::Download => "Saved to Downloads".to_owned(),
+            TransferDirection::Upload => format!("Sent to {}", transfer.machine),
+        };
+        notify::when_away(&self.app, &end, &transfer.name);
+    }
+
+    fn on_batch_finished(&self, notice: &BatchNotice) {
+        if !self.quiet.load(Ordering::SeqCst) {
+            notify::when_away(&self.app, &notice.title, &notice.text);
+        }
+    }
+
     fn on_queue_updated(&self, summary: QueueNotificationSummary) {
         if summary.active_count == 0
             && summary.cancelling_count == 0
             && self.hidden_while_draining.swap(false, Ordering::SeqCst)
         {
             if summary.paused_count > 0 {
-                notify_background_transfer(
-                    "Transfers paused",
-                    "Remaining transfers are paused. Open Legion again to resume.",
-                );
+                notify::post(&self.app, "Transfers paused", "Open Legion to go on.");
             } else {
-                notify_background_transfer(
-                    "Transfers finished",
-                    "All Legion transfers have finished.",
-                );
+                notify::post(&self.app, "Transfers finished", "Everything has arrived.");
             }
             let app = self.app.clone();
             let exit_requested = Arc::clone(&self.exit_requested);
@@ -979,42 +1042,6 @@ pub fn confirm_update_with_active_work() -> bool {
         .show();
     matches!(choice, rfd::MessageDialogResult::Ok)
         || matches!(choice, rfd::MessageDialogResult::Custom(ref s) if s == "Update now")
-}
-
-/// Emits a best-effort desktop system notification using the platform's standard mechanism.
-pub fn notify_background_transfer(title: &str, body: &str) {
-    #[cfg(debug_assertions)]
-    println!("legion-app: background notification: {title} — {body}");
-    let title = title.to_owned();
-    let body = body.to_owned();
-    std::thread::spawn(move || {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = Command::new("notify-send")
-                .args(["--app-name=Legion", &title, &body])
-                .status();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("osascript")
-                .args([
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "display notification (item 2 of argv) with title (item 1 of argv)",
-                    "-e",
-                    "end run",
-                    "--",
-                    &title,
-                    &body,
-                ])
-                .status();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = (&title, &body);
-        }
-    });
 }
 
 #[cfg(test)]

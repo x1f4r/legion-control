@@ -1,5 +1,5 @@
-// Share to Legion: the screen that opens over the whole app when another app shares files with
-// Legion on Android. It takes the held share from `link.share`, lets the person pick a machine,
+// Share to Legion: the screen that opens over the whole app when files are handed to it, by another
+// app on Android or by dropping them on the window on a computer. It takes the held share from `link.share`, lets the person pick a machine,
 // and follows the send in the device's transfer queue until it is done or needs them.
 
 import { Icon } from '../icons.js';
@@ -47,7 +47,7 @@ async function needsPerson(link, summary) {
 }
 
 /**
- * Mounts the share screen when this link can receive shares (the Android app). Renders nothing
+ * Mounts the share screen when this link can receive shares (the apps for Android and computers). Renders nothing
  * until a share arrives. `wakeController` is accepted for "Wake and send".
  */
 export function ShareFlow(props) {
@@ -234,7 +234,8 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   }, [link, target, whoami]);
 
   const targetWhoami = whoami[target] || null;
-  const dir = send && !choosing ? send.dir : defaultShareFolder({ machine: selected, memory, whoami: targetWhoami });
+  const openDir = selected && selected === summary?.shortcutMachine ? summary.shortcutDir : null;
+  const dir = send && !choosing ? send.dir : openDir || defaultShareFolder({ machine: selected, memory, whoami: targetWhoami });
   const targetRow = rows.find((r) => r.name === target) || null;
 
   // Which screen state applies.
@@ -265,6 +266,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     machine: target || '',
     dir,
     deviceNoun,
+    ownFiles: Boolean(link.share?.ownFiles),
     technical,
     role: targetWhoami?.role || '',
     firstName,
