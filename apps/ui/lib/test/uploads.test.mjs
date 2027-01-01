@@ -274,3 +274,26 @@ test('a refusal fails the upload with the machine\'s own reason, and a cancelled
   assert.equal(machine.calls.length, 1);
   assert.deepEqual(ended.map((items) => items.map((each) => each.state)), [['failed']]);
 });
+
+test('a batch longer than the history is reported whole, and leaves the history whole', async () => {
+  const machine = fakeMachine({
+    before(c) {
+      if (c.args.path === '~/0') throw { code: 'denied', message: 'No.' };
+    },
+  });
+  const ended = [];
+  const { uploads, settled } = start(machine, { onSettled: (items) => ended.push(items) });
+  const many = (from, count) => Array.from({ length: count }, (_, i) => fileOf(String(from + i), bytesOf(1)));
+  const first = await uploads.upload({ machine: 'tower', dir: '~', files: many(0, 70) });
+  await settled(first.ids.at(-1));
+  while (ended.length < 1) await new Promise((resolve) => setTimeout(resolve, 1));
+  assert.equal(ended[0].length, 70);
+  assert.deepEqual(ended[0].filter((item) => item.state === 'failed').map((item) => item.name), ['0']);
+  assert.equal((await uploads.transfers()).length, 70);
+
+  const second = await uploads.upload({ machine: 'tower', dir: '~', files: many(100, 60) });
+  while (ended.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+  const third = await uploads.upload({ machine: 'tower', dir: '~', files: many(200, 1) });
+  while (ended.length < 3) await new Promise((resolve) => setTimeout(resolve, 1));
+  assert.deepEqual((await uploads.transfers()).map((item) => item.id), [...second.ids, ...third.ids]);
+});

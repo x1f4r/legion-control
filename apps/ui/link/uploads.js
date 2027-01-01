@@ -123,7 +123,7 @@ export function createUploads({
   wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   onSettled = null,
 }) {
-  const jobs = [];
+  let jobs = [];
   const listeners = new Set();
   let sequence = 0;
   let sending = 0;
@@ -159,8 +159,16 @@ export function createUploads({
     if (state !== 'cancelled' && batch.every((other) => TERMINAL.has(other.item.state))) {
       onSettled?.(batch.map((other) => ({ ...other.item })));
     }
-    const finished = jobs.filter((other) => TERMINAL.has(other.item.state));
-    for (const old of finished.slice(0, Math.max(0, finished.length - KEEP_FINISHED))) jobs.splice(jobs.indexOf(old), 1);
+    trimHistory(job.item.batch);
+  }
+
+  /** Drops what ended longest ago, a whole batch at a time: how one went is told from all of it. */
+  function trimHistory(latest) {
+    const kept = new Set([latest]);
+    for (const { item } of jobs) if (!TERMINAL.has(item.state)) kept.add(item.batch);
+    const ended = jobs.filter(({ item }) => !kept.has(item.batch));
+    for (const { item } of ended.slice(-KEEP_FINISHED)) kept.add(item.batch);
+    jobs = jobs.filter(({ item }) => kept.has(item.batch));
   }
 
   function wakeUp(job) {
