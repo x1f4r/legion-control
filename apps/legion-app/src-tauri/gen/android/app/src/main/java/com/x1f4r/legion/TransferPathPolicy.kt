@@ -491,7 +491,7 @@ object TransferPathPolicy {
         target = NotificationTapTarget.OPEN_DOWNLOADS,
         mime = null,
         title = "Downloaded $safeName",
-        body = "Saved in Downloads/Legion · Open from Files",
+        body = "Saved in Downloads/Legion",
       )
     }
     if (localUri.startsWith("content://")) {

@@ -4710,7 +4710,7 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
             _ => "Paused",
         };
         (
-            format!("{reason} · {}", t.name),
+            format!("{reason}: {}", t.name),
             format_progress_line(t.bytes_done, t.bytes_total),
             Some(t.id.clone()),
         )

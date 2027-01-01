@@ -828,8 +828,8 @@ fn batch_notice(batch: &str, members: &[&DeviceTransfer], noun: &str) -> Option<
             return None;
         }
         let text = match done.as_slice() {
-            [one] => format!("{} · in {folder}", one.name),
-            many => format!("{} items · in {folder}", many.len()),
+            [one] => format!("{} in {folder}", one.name),
+            many => format!("{} items in {folder}", many.len()),
         };
         (format!("Sent to {machine}"), text, false, true)
     } else if done.is_empty() {
@@ -1278,7 +1278,7 @@ mod tests {
         let notices = h.platform.notices.lock().unwrap().clone();
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert_eq!(notices[0].title, "Sent to tower");
-        assert_eq!(notices[0].text, "2 items · in Downloads");
+        assert_eq!(notices[0].text, "2 items in Downloads");
         assert!(notices[0].open_folder);
         assert!(!notices[0].retry);
         assert_eq!(notices[0].dir, FOLDER);
@@ -1320,7 +1320,7 @@ mod tests {
         })
         .await;
         let notice = h.platform.notices.lock().unwrap()[0].clone();
-        assert_eq!(notice.text, "IMG_2041 (2).jpg · in Downloads");
+        assert_eq!(notice.text, "IMG_2041 (2).jpg in Downloads");
     }
 
     #[tokio::test]
@@ -1637,7 +1637,7 @@ mod tests {
         assert_eq!(*h.platform.completed.lock().unwrap(), vec![single.id]);
         let notices = h.platform.notices.lock().unwrap().clone();
         assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].text, "2 items · in Pair");
+        assert_eq!(notices[0].text, "2 items in Pair");
     }
 
     #[test]
@@ -1732,7 +1732,7 @@ mod tests {
         let n = batch_notice("b", &[&one], "phone").unwrap();
         assert_eq!(
             (n.title.as_str(), n.text.as_str()),
-            ("Sent to tower", "a.jpg · in Downloads")
+            ("Sent to tower", "a.jpg in Downloads")
         );
         assert_eq!(n.dir, "~/Downloads");
 
