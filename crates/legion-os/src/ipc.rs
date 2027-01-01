@@ -7,6 +7,9 @@ use std::convert::Infallible;
 use std::io;
 use std::path::Path;
 
+// The name of a pipe on Windows is random. Named already, so that every build shows whether it can
+// be made for that system.
+use getrandom as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// The reading half of a byte stream.
