@@ -357,24 +357,24 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
 - One file whose destination already holds another version of it: only the blocks that changed are
   sent. Both ends hash their file in blocks of one size, which follows from the size of the new one.
   The source does so in the same reading that gives the hash of the whole file (`stat_blocks`), so
-  it reads its file twice, as for any transfer: once for the hash and once for what it sends. So
-  does the destination when the old file has the size of the new one; otherwise it reads its old
-  file for the comparison alone (`blocks`), and of a longer one only the part the new one can share. Blocks at the same
-  place are compared, and the destination puts the new file together in its partial file from the
-  ranges that arrive and its own old file, which it opens once. So an edit in place or an append
-  costs what it touched, while content that moved within the file is sent again. Everything after
-  that is the same: the whole-file hash, the rename, and what an interrupted transfer leaves to
-  continue from, which the next one again does with the changed blocks only. This is an attempt to
-  send less and never decides whether the transfer works. It is made when one end is another
-  machine, both advertise `blocks`, `if_exists` is `replace`, the destination is a regular file (not
-  a link), and at least 8 MiB and a quarter of the file are left to send; when less than a quarter
-  of that is shared, or an end refuses, the file is sent whole. So it is, too, when the old file
-  changed meanwhile and the result has the wrong hash. `bytes_sent` counts the bytes of the file
-  that were sent, those of an attempt that failed included; progress counts what the destination had
-  already as done. Not in it are the lists the ends exchange: 1 MiB of hashes for each GiB from each
-  end that is another machine, at most 4 MiB, and less than 1 MiB of `ranges` to each when changes
-  are scattered all over the file. A source on another machine sends its list with the hash, before
-  it is known whether there is anything to compare it with.
+  it reads its file once, and after that only what it sends. The destination does the same when the
+  old file has the size of the new one; otherwise it reads its old file for the comparison alone
+  (`blocks`), and of a longer one only the part the new one can share. Either way it reads the old
+  file once more to copy what stays. Blocks at the same place are compared, and the destination puts
+  the new file together in its partial file from the ranges that arrive and its own old file, which
+  it opens once. So an edit in place or an append costs what it touched, while content that moved
+  within the file is sent again. Everything after that is the same: the whole-file hash, the rename,
+  and what an interrupted transfer leaves to continue from, which the next one again does with the
+  changed blocks only. This is an attempt to send less and never decides whether the transfer works.
+  It is made when one end is another machine, both advertise `blocks`, `if_exists` is `replace`, the
+  destination is a regular file (not a link), and at least 8 MiB and a quarter of the file are left
+  to send; when less than a quarter of that is shared, or an end refuses, the file is sent whole. So
+  it is, too, when the old file changed meanwhile and the result has the wrong hash. `bytes_sent`
+  counts the bytes of the file that were sent, those of an attempt that failed included; progress
+  counts what the destination had already as done. Not in it are the lists the ends exchange: 1 MiB
+  of hashes for each GiB from each end that is another machine, at most 4 MiB, and less than 1 MiB
+  of `ranges` to each when changes are scattered all over the file. A source on another machine
+  sends its list with the hash, before it is known whether there is anything to compare it with.
   The comparison is not free. An old file of the same size was read for its hash before, too, but
   one of another size is now read where it was not, and where little is shared that gains nothing.
   With 1 GiB, a link of 50 MB/s and a fast disk that is lost in the rest (22.2 and 22.3 s with
@@ -382,8 +382,9 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   the destination has the old file on a slow disk and not in memory: an append of 4 MiB to 1 GiB on
   a disk of 150 MB/s took 15.5 s instead of 14.8 s over 110 MB/s, and 28.8 s instead of 26.8 s where
   memory holds less than the file. Over a link faster than that disk (280 MB/s) it took 17.2 s
-  instead of 10.7 s, for far fewer bytes sent: the old bytes come from the slower of the two. An
-  edit in place was faster in each of these cases.
+  instead of 10.7 s, for far fewer bytes sent: the old bytes come from the slower of the two. With
+  a source that is larger than memory too, on a disk as slow, the append took 35.0 s instead of
+  34.2 s over 110 MB/s. An edit in place was faster in each of these cases.
 - A directory: both sides list their tree (size and modification time, or hash with
   `checksum: true`), only what differs is packed, and a second run sends nothing. When
   `checksum: true`, each unpacked file is verified against its planned hash before replacing the
