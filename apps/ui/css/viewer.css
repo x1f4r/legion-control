@@ -304,6 +304,11 @@
 }
 
 /* Steps to the neighbouring picture for a mouse. A finger swipes. */
+.viewer .btn.icon.viewer-step::before {
+  width: calc(100% + 2px);
+  height: calc(100% + 2px);
+}
+
 .viewer .btn.icon.viewer-step {
   position: absolute;
   top: 50%;
