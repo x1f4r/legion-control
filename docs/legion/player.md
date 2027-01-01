@@ -239,8 +239,8 @@ inside a `mediaPlayback` `MediaSessionService`, keeping one shared state with th
 - **Lock screen and notification.** Shows cover, title, artist, play or pause, previous, next (only
   when a next song exists), and a seekable position bar. Tapping the notification opens Legion on
   the song's screen, even if the activity was swiped away from Recents while music kept playing.
-- **Notification permission.** Android asks once, when music starts for the first time. Refusing
-  still plays.
+- **No permission needed.** Android shows playback controls without the notification permission, so
+  starting music never asks for it.
 - **Focus and headphones.** Unplugging headphones (`ACTION_AUDIO_BECOMING_NOISY`) pauses. Permanent
   audio-focus loss pauses and stays paused; a transient duck lowers volume and restores it; a
   transient loss such as a call pauses and resumes when the call ends if music was playing before.

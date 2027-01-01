@@ -383,7 +383,6 @@ mod platform {
         active_playing: AtomicBool,
         active_machine: Mutex<Option<String>>,
         active_url: Mutex<Option<String>>,
-        notification_permission_asked: AtomicBool,
         shutting_down: AtomicBool,
     }
 
@@ -434,7 +433,6 @@ mod platform {
                 active_playing: AtomicBool::new(false),
                 active_machine: Mutex::new(None),
                 active_url: Mutex::new(None),
-                notification_permission_asked: AtomicBool::new(false),
                 shutting_down: AtomicBool::new(false),
             });
 
@@ -528,33 +526,6 @@ mod platform {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
-        }
-
-        /// Asks for Android 13+ notification permission once when music starts for the first time.
-        /// Never blocks playback if
-        /// refused.
-        pub async fn request_notification_permission(&self) -> bool {
-            if self
-                .notification_permission_asked
-                .swap(true, Ordering::SeqCst)
-            {
-                return true;
-            }
-            let plugin = self
-                .plugin
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            let Some(plugin) = plugin else {
-                return false;
-            };
-            let res: Result<Value, _> = plugin
-                .0
-                .run_mobile_plugin_async("ensureMusicNotificationPermission", json!({}))
-                .await;
-            res.ok()
-                .and_then(|v| v.get("granted").and_then(Value::as_bool))
-                .unwrap_or(false)
         }
 
         /// Loads a folder queue into `MusicPlaybackService` and starts preparing/playing the
@@ -1354,11 +1325,6 @@ mod platform {
         /// Returns `{ "loaded": false }` off Android.
         pub fn state(&self) -> Value {
             json!({ "loaded": false })
-        }
-
-        /// Returns `false` off Android.
-        pub async fn request_notification_permission(&self) -> bool {
-            false
         }
 
         /// Returns `Unsupported` off Android.
