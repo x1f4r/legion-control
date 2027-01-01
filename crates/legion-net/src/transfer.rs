@@ -11,7 +11,8 @@
 //! the destination holds another version of a big file, only the blocks that differ are sent and the
 //! destination takes the others from its own file. A tree is listed at both ends,
 //! [`legion_xfer::plan::plan`] decides what differs, and only that is packed at the source and
-//! unpacked at the destination, so a second run sends nothing.
+//! unpacked at the destination, so a second run sends nothing. A big file in it that the destination
+//! holds another version of is sent like a single one first, and packed if that does not work.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -36,8 +37,8 @@ use legion_xfer::blocks::{
     ByteRange, block_len, changed_ranges, hashes_cover, ranges_from, ranges_len,
 };
 use legion_xfer::{
-    CaseCollision, Entry, EntryKind, Hash, IfExists, Manifest, Plan, PlanConflict, PlanOptions,
-    RenamedEntry, SkippedEntry, Timestamp,
+    CaseCollision, Entry, EntryKind, Hash, IfExists, Manifest, PlacedFileMeta, Plan, PlanConflict,
+    PlanOptions, RenamedEntry, SkippedEntry, Timestamp,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -59,6 +60,7 @@ use crate::stream::{
     PackReady, Planned, ProbeConfirm, ProbeFsLocality, ProbeReply, PutDone, PutReady, RenameDone,
     SameEntryDecision, StatReply, UnpackDone, UnpackReady, classify_same_entry,
 };
+use crate::sync::join_all_concurrent;
 
 /// How many bytes the relay and the in-process pipes hold at once: memory stays bounded however
 /// big the transfer, and a slow end slows the other.
@@ -134,6 +136,12 @@ const MOST_LISTED: usize = 100;
 /// The least that has to be left to send of a file for its blocks to be compared first: less is
 /// sent sooner than it is hashed at both ends.
 const LEAST_COMPARED: u64 = 8 * 1024 * 1024;
+
+/// How many files of a tree are compared at once, and how long all of them may be: several, so that
+/// not each has to wait for an answer from both ends, and not big ones, as a disk reads those faster
+/// one after the other.
+const MOST_COMPARED_FILES: usize = 4;
+const MOST_COMPARED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Message returned when `fs.transfer` is called with `move: true` while moving between places is
 /// disabled.
@@ -2148,13 +2156,13 @@ impl Transfer<'_> {
         let size = source.size;
         let if_exists = IfExists::from(args.if_exists);
         let mut target = to.clone();
-        let mut look = json!({"if_size": size, "if_hash": hash});
+        let look = json!({"if_size": size, "if_hash": hash});
         // A file of the same size is hashed there now, and what its blocks hold comes with it.
         let compare = may_compare(from, to, if_exists) && size >= LEAST_COMPARED;
         let (mut there, to_caps) = self.look(to, look.clone(), compare).await?;
         if there.kind == "dir" || ends_in_separator(&to.path) {
             target = to.with_path(join(&to.path, file_name(&from.path)));
-            (there, _) = self.look(&target, look.clone(), compare).await?;
+            (there, _) = self.look(&target, look, compare).await?;
         }
         Self::check_peer_capabilities(from, from_caps, &target, &to_caps, if_exists, args)?;
         let mut proof_cache: HashMap<(String, String), DirPairProof> = HashMap::new();
@@ -2378,6 +2386,10 @@ impl Transfer<'_> {
             }
             return Ok(report);
         }
+        let meter = |attempt| {
+            let name = file_name(&from.path).to_owned();
+            Meter::new(self.ctx, self.sent, size, 1, Some(name), attempt)
+        };
         let mut partial = partial;
         let mut accepted = false;
         let mut outcome = self
@@ -2388,37 +2400,20 @@ impl Transfer<'_> {
                 partial,
                 ranges.as_deref(),
                 if_exists,
-                1,
+                &mut meter(1),
                 &mut accepted,
             )
             .await;
         let tried = ranges.is_some();
-        let send_whole = |error: &ErrorBody| match error.code {
-            ErrorCode::Cancelled => false,
-            ErrorCode::Conflict
-            | ErrorCode::Denied
-            | ErrorCode::NotFound
-            | ErrorCode::InvalidArgs
-            | ErrorCode::Unsupported => true,
-            // The ranges did not get across, or took too long to.
-            _ => !accepted,
-        };
         if tried
             && let Err(error) = &outcome
-            && send_whole(error)
+            && is_sent_whole_after(error, accepted)
         {
             // The destination could not make the file out of its own old one (it changed or went
             // away meanwhile, or may not be read after all), or did not get to it, so send the file
             // whole. What it may have left is continued like any other partial file, and like any
             // other may turn out not to be the start of this one.
-            look["op"] = json!("stat");
-            look["path"] = json!(target.path);
-            partial = self
-                .request::<StatReply>(&target, look)
-                .await
-                .ok()
-                .and_then(|there| there.partial)
-                .filter(|len| *len <= size);
+            partial = self.partial(&target, size, hash).await;
             outcome = self
                 .send_file(
                     from,
@@ -2427,7 +2422,7 @@ impl Transfer<'_> {
                     partial,
                     None,
                     if_exists,
-                    2,
+                    &mut meter(2),
                     &mut accepted,
                 )
                 .await;
@@ -2448,7 +2443,7 @@ impl Transfer<'_> {
                     None,
                     None,
                     if_exists,
-                    attempt,
+                    &mut meter(attempt),
                     &mut accepted,
                 )
                 .await?
@@ -2537,13 +2532,9 @@ impl Transfer<'_> {
         there: &StatReply,
         offset: u64,
     ) -> Option<Vec<ByteRange>> {
-        let (size, old_size) = (source.size, there.size);
+        let size = source.size;
         let left = size - offset;
-        if there.kind != "file"
-            || there.is_symlink
-            // Comparing reads the whole file at both ends, whatever is already there.
-            || left < LEAST_COMPARED.max(size / 4)
-            || old_size.saturating_sub(offset) < left / 4
+        if there.kind != "file" || there.is_symlink || !is_worth_comparing(size, there.size, offset)
         {
             return None;
         }
@@ -2606,6 +2597,13 @@ impl Transfer<'_> {
         self.request_with_caps(end, header, &[]).await
     }
 
+    /// How much of a file with this size and hash an earlier attempt left at `end`.
+    async fn partial(&self, end: &End, size: u64, hash: Hash) -> Option<u64> {
+        let header = json!({"op": "stat", "path": end.path, "if_size": size, "if_hash": hash});
+        let there: StatReply = self.request(end, header).await.ok()?;
+        there.partial.filter(|len| *len <= size)
+    }
+
     /// What the blocks of the first `length` bytes of `file` at `end` hold. The list must be of the
     /// file `stat` described, and whole: nothing else a peer could say there is taken on trust,
     /// since the destination checks the hash of the whole file.
@@ -2645,7 +2643,7 @@ impl Transfer<'_> {
         hint: Option<u64>,
         ranges: Option<&[ByteRange]>,
         if_exists: IfExists,
-        attempt: u32,
+        meter: &mut Meter<'_>,
         accepted: &mut bool,
     ) -> Result<(u64, u64, PutDone), ErrorBody> {
         let size = source_file.size;
@@ -2708,16 +2706,7 @@ impl Transfer<'_> {
         let to_send = left_to_send(size, offset, ranges);
         // What the destination takes from its own file is as good as sent, like what an earlier
         // attempt left there.
-        let mut meter = Meter::new(
-            self.ctx,
-            self.sent,
-            size,
-            size - to_send,
-            1,
-            Some(file_name(&from.path).to_owned()),
-            false,
-            attempt,
-        );
+        meter.one_file(size - to_send);
         let relayed = relay(
             &mut source,
             &mut dest,
@@ -2725,7 +2714,7 @@ impl Transfer<'_> {
                 Some(_) => Amount::Patch(to_send),
                 None => Amount::Exactly(to_send),
             },
-            &mut meter,
+            meter,
         )
         .await;
         if let Err(broken) = relayed {
@@ -2770,6 +2759,148 @@ impl Transfer<'_> {
                 Err(error)
             }
         }
+    }
+
+    /// Sends `files` of a tree, which the destination holds other versions of, one by one like single
+    /// files, so that only what changed of each is sent. Gives what an `unpack` of them would answer,
+    /// and the names of those that are still to be packed. Those are all that did not work, so that
+    /// what becomes of them is decided there, as it is for every other file. `roots` is what `stat`
+    /// said of the tree at both ends.
+    async fn changed_files(
+        &self,
+        from: &End,
+        to: &End,
+        roots: [&StatReply; 2],
+        mut files: &[&Entry],
+        meter: &mut Meter<'_>,
+    ) -> Result<(UnpackDone, Vec<String>), ErrorBody> {
+        let mut done = UnpackDone::default();
+        let mut left = Vec::new();
+        let sent_before = self.sent.bytes.load(Ordering::Relaxed);
+        while !files.is_empty() {
+            let (together, rest) = files.split_at(compared_at_once(files));
+            files = rest;
+            let compared = join_all_concurrent(
+                together
+                    .iter()
+                    .map(|file| -> BoxFuture<'_, _> {
+                        Box::pin(self.compare(from, to, roots, file))
+                    })
+                    .collect(),
+            )
+            .await;
+            for (file, compared) in together.iter().zip(compared) {
+                let name = &file.path;
+                let found = match compared {
+                    Ok(Some(found)) => found,
+                    Ok(None) => {
+                        left.push(name.clone());
+                        continue;
+                    }
+                    Err(_) => {
+                        left.push(name.clone());
+                        // Nor would an end that is gone answer for the files after this one.
+                        left.extend(std::mem::take(&mut files).iter().map(|f| f.path.clone()));
+                        continue;
+                    }
+                };
+                let (base, bytes) = (meter.bytes_base, meter.attempt_bytes);
+                meter.current = Some(name.clone());
+                let mut accepted = false;
+                let outcome = self
+                    .send_file(
+                        &found.from,
+                        &found.to,
+                        &found.source,
+                        found.partial,
+                        found.ranges.as_deref(),
+                        IfExists::Replace,
+                        meter,
+                        &mut accepted,
+                    )
+                    .await;
+                match outcome {
+                    Ok((_, _, placed)) => {
+                        done.files += 1;
+                        done.verified_files.push(name.clone());
+                        let meta = PlacedFileMeta {
+                            file_id: placed.file_id,
+                            size: placed.size,
+                            mtime: placed.mtime,
+                        };
+                        done.placed_meta.insert(name.clone(), meta);
+                    }
+                    // An end may take longer to put a huge file together than it is waited for.
+                    // Packing has no such wait.
+                    Err(error)
+                        if is_sent_whole_after(&error, accepted)
+                            || error.code == ErrorCode::Timeout =>
+                    {
+                        meter.again(base, bytes);
+                        left.push(name.clone());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        // What was sent in vain was sent all the same.
+        done.bytes = self.sent.bytes.load(Ordering::Relaxed) - sent_before;
+        Ok((done, left))
+    }
+
+    /// Finds out what has to be sent of a file of a tree that the destination holds another version
+    /// of. Nothing when it is better packed, and an error only when an end is gone.
+    async fn compare(
+        &self,
+        from: &End,
+        to: &End,
+        [from_root, to_root]: [&StatReply; 2],
+        file: &Entry,
+    ) -> Result<Option<ChangedFile>, ErrorBody> {
+        let from = from.with_path(join(&from.path, &file.path));
+        let to = to.with_path(join(&to.path, &file.path));
+        // Both read their file now, at once, as the listing has said what size to expect.
+        let header = json!({"if_size": file.size, "if_hash": file.hash});
+        let looked = tokio::join!(
+            self.look(&from, json!({}), true),
+            self.look(&to, header, true)
+        );
+        let (mut source, there) = match looked {
+            (Ok((source, _)), Ok((there, _))) => (source, there),
+            (Err(error), _) | (_, Err(error)) => {
+                return match error.code {
+                    ErrorCode::Unreachable | ErrorCode::Timeout => Err(error),
+                    _ => Ok(None),
+                };
+            }
+        };
+        let as_listed = source.kind == "file"
+            && source.size == file.size
+            && (file.hash.is_none() || file.hash == source.hash)
+            && is_reached_without_links(from_root, &file.path, &source)
+            && is_reached_without_links(to_root, &file.path, &there);
+        let Some(hash) = source.hash.filter(|_| as_listed) else {
+            return Ok(None);
+        };
+        // What an archive says of a file from a system that has no modes.
+        source.mode.get_or_insert(0o644);
+        let partial = match there.partial {
+            // It was found before the hash was known, so it may be of another version.
+            Some(_) => self.partial(&to, file.size, hash).await,
+            None => None,
+        };
+        let ranges = self
+            .changed_blocks(&source, &to, &there, partial.unwrap_or(0))
+            .await;
+        Ok(
+            (ranges.is_some() || partial.is_some()).then_some(ChangedFile {
+                from,
+                to,
+                source,
+                partial,
+                ranges,
+            }),
+        )
     }
 
     async fn tree(
@@ -3034,18 +3165,45 @@ impl Transfer<'_> {
             self.ctx,
             self.sent,
             plan.totals.bytes_to_send,
-            0,
             plan.totals.files_to_send,
             None,
-            true,
             1,
         );
+        let mut packed = std::mem::take(&mut plan.send);
+        let mut changed = UnpackDone::default();
+        if may_compare(from, to, if_exists)
+            && from_caps.contains(CAP_BLOCKS)
+            && to_caps.contains(CAP_BLOCKS)
+        {
+            let another_version = |name: &str| {
+                let (new, old) = (*listed.get(name)?, dest_listed.get(name)?);
+                (new.kind == EntryKind::File
+                    && old.kind == EntryKind::File
+                    && is_worth_comparing(new.size, old.size, 0))
+                .then_some(new)
+            };
+            let mut files = Vec::new();
+            packed.retain(|name| match another_version(name) {
+                Some(file) => {
+                    files.push(file);
+                    false
+                }
+                None => true,
+            });
+            let (done, left) = self
+                .changed_files(from, to, [source_stat, &there], &files, &mut meter)
+                .await
+                .map_err(|error| left_in_place(error, extras.len(), &to.machine))?;
+            changed = done;
+            packed.extend(left);
+            packed.sort();
+        }
         // A destination that does not exist yet is made even when there is nothing to put in it,
         // so an empty tree arrives as an empty directory.
         let mut rounds = if args.move_source {
-            move_batches(&plan.send, &listed)
+            move_batches(&packed, &listed)
         } else {
-            batches(&plan.send)
+            batches(&packed)
         };
         if rounds.is_empty() && missing {
             rounds.push(&[]);
@@ -3053,24 +3211,27 @@ impl Transfer<'_> {
         let mut renamed: Vec<RenamedEntry> = Vec::new();
         let mut unsafe_dirs: HashSet<String> = HashSet::new();
         let mut any_source_kept = false;
-        for names in rounds {
-            let budget = archive_budget(names, &listed);
-            let done = self
-                .pack_unpack(
-                    from,
-                    to,
-                    Round {
-                        names,
-                        budget,
-                        listed: &listed,
-                        checksum: effective_checksum,
-                        if_exists,
-                    },
-                    &mut meter,
-                    &mut skipped,
-                )
-                .await
-                .map_err(|error| left_in_place(error, extras.len(), &to.machine))?;
+        // The files sent one by one are a round of their own, which has arrived already.
+        for names in std::iter::once(None).chain(rounds.into_iter().map(Some)) {
+            let done = match names {
+                None => std::mem::take(&mut changed),
+                Some(names) => self
+                    .pack_unpack(
+                        from,
+                        to,
+                        Round {
+                            names,
+                            budget: archive_budget(names, &listed),
+                            listed: &listed,
+                            checksum: effective_checksum,
+                            if_exists,
+                        },
+                        &mut meter,
+                        &mut skipped,
+                    )
+                    .await
+                    .map_err(|error| left_in_place(error, extras.len(), &to.machine))?,
+            };
             report.files_sent += done.files;
             report.bytes_sent += done.bytes;
             report.files_skipped += done.files_skipped;
@@ -3481,6 +3642,7 @@ impl Transfer<'_> {
             dest.abort().await;
             return Err(error);
         }
+        meter.archive();
         if let Err(broken) = relay(&mut source, &mut dest, Amount::AtMost(budget), meter).await {
             return Err(blame(broken.explain(source, dest).await, from));
         }
@@ -3663,6 +3825,16 @@ fn left_in_place(error: ErrorBody, extras: usize, machine: &str) -> ErrorBody {
     let mut error = error.with_hint(hint);
     error.details = Some(Value::Object(details));
     error
+}
+
+/// A file of a tree that is sent like a single one: where it is at both ends, what the source said of
+/// it, and what of it is there already or has to be sent.
+struct ChangedFile {
+    from: End,
+    to: End,
+    source: StatReply,
+    partial: Option<u64>,
+    ranges: Option<Vec<ByteRange>>,
 }
 
 /// One archive's worth of a tree: its names, the most bytes the archive may take, what the source
@@ -3867,6 +4039,53 @@ fn changed(from: &End) -> ErrorBody {
 /// node sending costs no more than comparing does, and only `replace` has a file to take parts from.
 fn may_compare(from: &End, to: &End, if_exists: IfExists) -> bool {
     if_exists == IfExists::Replace && (from.remote || to.remote)
+}
+
+/// How many of `files` are compared at once.
+fn compared_at_once(files: &[&Entry]) -> usize {
+    let mut bytes = 0;
+    files
+        .iter()
+        .take(MOST_COMPARED_FILES)
+        .take_while(|file| {
+            bytes += file.size;
+            bytes <= MOST_COMPARED_BYTES
+        })
+        .count()
+        .max(1)
+}
+
+/// Whether enough of a file of `size` is left to send from `offset` on, and its older version is
+/// long enough, for comparing the two to pay. That reads all of both, whatever is already there.
+fn is_worth_comparing(size: u64, old_size: u64, offset: u64) -> bool {
+    let left = size - offset;
+    left >= LEAST_COMPARED.max(size / 4) && old_size.saturating_sub(offset) >= left / 4
+}
+
+/// Whether a file of which only changed blocks could not be sent is sent whole. `accepted` is whether
+/// both ends were ready for the first byte: until then, the ranges did not get across or took too long
+/// to, and after that an end that is lost is lost for the whole file, too.
+fn is_sent_whole_after(error: &ErrorBody, accepted: bool) -> bool {
+    match error.code {
+        ErrorCode::Cancelled => false,
+        ErrorCode::Conflict
+        | ErrorCode::Denied
+        | ErrorCode::NotFound
+        | ErrorCode::InvalidArgs
+        | ErrorCode::Unsupported => true,
+        _ => !accepted,
+    }
+}
+
+/// Whether the node that said `file` of `name` in the tree `root` went through no link below the root.
+/// An archive is neither read nor written through one.
+fn is_reached_without_links(root: &StatReply, name: &str, file: &StatReply) -> bool {
+    // The root is as the caller wrote it, which may be in other letters than its name has.
+    let caseless = root.case_insensitive.unwrap_or(false);
+    let (Some(root), Some(path)) = (&root.resolved_path, &file.resolved_path) else {
+        return false;
+    };
+    normalize_compare_path(&join(root, name), caseless) == normalize_compare_path(path, caseless)
 }
 
 /// How many bytes are sent of a file of `size` from `offset` on: all, or what `ranges` hold.
@@ -5125,7 +5344,7 @@ struct Meter<'a> {
     ctx: Option<&'a Ctx>,
     sent: &'a Sent,
     bytes_total: u64,
-    /// Bytes already on disk before this attempt started (for resumed single files).
+    /// Bytes of the files sent one by one that the destination had already.
     bytes_base: u64,
     /// Bytes transferred in this attempt (tracks reality even when a stale partial restarts from 0).
     attempt_bytes: u64,
@@ -5160,15 +5379,12 @@ impl<'a> Meter<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &'a Ctx,
         sent: &'a Sent,
         bytes_total: u64,
-        bytes_base: u64,
         files_total: u64,
         current: Option<String>,
-        tar: bool,
         attempt: u32,
     ) -> Meter<'a> {
         let now = Instant::now();
@@ -5176,17 +5392,44 @@ impl<'a> Meter<'a> {
             ctx: Some(ctx),
             sent,
             bytes_total,
-            bytes_base,
+            bytes_base: 0,
             attempt_bytes: 0,
             files_total,
             current,
-            tar: tar.then(TarCounter::default),
+            tar: None,
             started: now,
             last: now,
-            last_bytes_done: bytes_base.min(bytes_total),
+            last_bytes_done: 0,
             last_files_done: 0,
             attempt,
         }
+    }
+
+    /// What passes next is the content of one file, of which the destination has `held` bytes
+    /// already.
+    fn one_file(&mut self, held: u64) {
+        self.tar = None;
+        self.bytes_base = self.bytes_base.saturating_add(held);
+        if self.attempt_bytes == 0 {
+            // Opening both ends, and comparing, is not part of the rate.
+            self.started = Instant::now();
+            self.last = self.started;
+        }
+    }
+
+    /// What passes next is an archive.
+    fn archive(&mut self) {
+        self.tar = Some(TarCounter::default());
+    }
+
+    /// Goes back to what `bytes_base` and `attempt_bytes` were before a file that is sent once more.
+    fn again(&mut self, bytes_base: u64, attempt_bytes: u64) {
+        self.bytes_base = bytes_base;
+        self.attempt_bytes = attempt_bytes;
+        self.last_bytes_done = bytes_base
+            .saturating_add(attempt_bytes)
+            .min(self.bytes_total);
+        self.attempt += 1;
     }
 
     fn add(&mut self, chunk: &[u8]) {
@@ -5901,6 +6144,53 @@ mod tests {
             }
             assert_eq!((content, files), (71_000, 3), "chunk {chunk}");
         }
+    }
+
+    #[test]
+    fn a_few_files_are_compared_at_once_and_big_ones_alone() {
+        const MIB: u64 = 1024 * 1024;
+        for (sizes, together) in [
+            (&[10, 10, 10, 10, 10][..], 4),
+            (&[40, 20, 10], 2),
+            (&[4096, 10], 1),
+            (&[10], 1),
+        ] {
+            let files: Vec<Entry> = sizes
+                .iter()
+                .map(|size| Entry {
+                    path: "f".to_owned(),
+                    kind: EntryKind::File,
+                    size: size * MIB,
+                    mtime: Timestamp::new(0, 0),
+                    mode: None,
+                    link_target: None,
+                    hash: None,
+                })
+                .collect();
+            let files: Vec<&Entry> = files.iter().collect();
+            assert_eq!(compared_at_once(&files), together, "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn progress_of_a_tree_goes_back_when_a_file_is_sent_again() {
+        let sent = Sent::default();
+        let mut meter = Meter::quiet(&sent);
+        meter.bytes_total = 1000;
+        let done = |meter: &Meter<'_>| meter.bytes_base + meter.attempt_bytes;
+        // One file of which 10 bytes of 100 are sent, then one that fails after 5.
+        meter.one_file(90);
+        meter.add(&[0; 10]);
+        assert_eq!(done(&meter), 100);
+        let before = (meter.bytes_base, meter.attempt_bytes);
+        meter.one_file(600);
+        meter.add(&[0; 5]);
+        assert_eq!(done(&meter), 705);
+        meter.again(before.0, before.1);
+        assert_eq!((done(&meter), meter.last_bytes_done), (100, 100));
+        assert_eq!(meter.attempt, 2);
+        // All that was sent counts as sent.
+        assert_eq!(sent.bytes.load(Ordering::Relaxed), 15);
     }
 
     #[test]

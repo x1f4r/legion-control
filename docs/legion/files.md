@@ -236,8 +236,8 @@ The existing move implementation and its tests remain behind the off-by-default 
   `{job: {id, machine}}` at once. The job belongs to the caller's principal (and pairing id when
   started by a paired device), is listed by `job.list` with `kind: "transfer"` and a `title` a
   person can read ("Copy Holiday.mp4 to pi"), reports `progress` (`bytes_done`, `bytes_total`,
-  `files_done`, `files_total`, `current`, `rate`, and `attempt` when a stale partial restarts from
-  offset 0 so `bytes_done` stays honest per attempt) in `job.status`, and survives the caller
+  `files_done`, `files_total`, `current`, `rate`, and `attempt` when a file is sent again from
+  an earlier place, so `bytes_done` stays honest per attempt) in `job.status`, and survives the caller
   disconnecting. Its owner may cancel it with `job.cancel` without holding `effect:exec`;
   cancelling keeps the partial file, so starting the same transfer again resumes. Removing the
   paired device, revoking its transfer permissions, or leaving `policy.toml` or `devices.toml`

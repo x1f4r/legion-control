@@ -422,10 +422,29 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   source that is larger than memory too, on a disk as slow, the append took 35.0 s instead of 34.2 s
   over 110 MB/s. An edit in place was faster in each of these cases.
 - A directory: both sides list their tree (size and modification time, or hash with
-  `checksum: true`), only what differs is packed, and a second run sends nothing. When
+  `checksum: true`), only what differs is sent, and a second run sends nothing. When
   `checksum: true`, each unpacked file is verified against its planned hash before replacing the
   destination. `delete: true` removes what the source no longer has only after the new content has
   arrived (entries removed to make room for a kind change go first).
+- In a directory, a changed file whose destination already holds another version of it is sent like a
+  single file, with the changed blocks only, under the same conditions as one. These files go first,
+  one after the other, and everything else follows in archives. Whatever does not work this way (an
+  end refuses, a file has another size than was listed, a link is on the way to it now, little is
+  shared) goes into an archive like any other file, and what becomes of it is decided there. Only a
+  connection that is lost while the blocks are sent, or a destination that fails then, as with a full
+  disk, ends the transfer, as either does during an archive.
+  The partial file then stays beside the old one, and the next run continues it; one that the next
+  run has no use for goes when the file is replaced. Nodes without `blocks` are asked nothing more
+  than before. Progress counts what the destination had already as done, and starts such a file over,
+  with another `attempt`, when it is sent whole after all.
+  Without `checksum` listing reads no file, so here the comparison reads what was not read before:
+  the source its file once more than for an archive, and the destination its old one, both at the same
+  time and up to four files at once, unless they are big (64 MiB in all). Where little is shared that
+  gains nothing. Over a link of 50 MB/s with a fast disk, a folder with a file of 1 GiB took 1.2 s
+  instead of 22.0 s when 4 MiB of it had changed, and 22.5 s instead of 21.8 s with nothing in common;
+  60 files of 10 MiB with nothing in common took 13.5 s instead of 12.8 s. A disk slower than the link
+  costs more: each of the two reads takes as long as that disk needs for the file.
+  A dry run only lists, so its `bytes_sent` counts these files whole.
 - The bytes are relayed through the calling node, which can reach both ends directly. A machine
   reached `via` a relay cannot be an end of a transfer started elsewhere; run the transfer on the
   relay instead (`legion fs.transfer --on <relay> ...`). A direct path between two ends is an
