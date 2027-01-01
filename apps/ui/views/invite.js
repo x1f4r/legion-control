@@ -6,7 +6,7 @@ import { CopyButton, Notice, QrCode } from './common.js';
 import { Facts, LIST_HREF, Outcome, OwnerSwitch, RoleChoice } from './connection-parts.js';
 import { sayLate } from './kept.js';
 import { describeRolePlain } from '../lib/activity.js';
-import { joinNames } from '../lib/manage.js';
+import { joinNames, makeSure } from '../lib/manage.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import {
   buildDeviceInviteArgs,
@@ -268,8 +268,10 @@ export function InvitePage({
     () => roleOptions.find((opt) => opt.name === role.trim()) || null,
     [roleOptions, role],
   );
-  // Until the roles are known, an invite would silently share an existing identity.
-  const rolesPending = Boolean(roleProp) && ['idle', 'loading', 'failed'].includes(rolesStatus);
+  // Until the roles are known and the first is chosen, an invite would silently share an existing identity.
+  const rolesPending =
+    Boolean(roleProp) &&
+    (['idle', 'loading', 'failed'].includes(rolesStatus) || (hasNameProp && !role && !roleTouched && roleOptions.length > 0));
   const usesRoleName = Boolean(hasNameProp && roleProp && (role.trim() || rolesPending));
   const activeLabel = usesRoleName ? deviceLabel : principal;
   const wantsOwner = Boolean(
@@ -326,7 +328,11 @@ export function InvitePage({
 
         let summary = null;
         try {
-          const allRes = await link.call('device.list', {}, { on: 'all' });
+          // One machine that does not answer must not hold back that the device is in.
+          const allRes = await Promise.race([
+            link.call('device.list', {}, { on: 'all' }),
+            new Promise((_, giveUp) => setTimeout(giveUp, 3000)),
+          ]);
           if (alive && allRes?.results) {
             summary = summarizeInvitedDeviceFleet(allRes, added);
           }
@@ -405,12 +411,14 @@ export function InvitePage({
     setPairedDelivery(null);
     try {
       beforeDeviceKeysRef.current = new Set((targetDevices || []).map(deviceKey));
+      const list = () => link.call('device.list', {}, { on: targetNode });
+      let before = null;
       if (canListDevices) {
         try {
-          const cur = await link.call('device.list', {}, { on: targetNode });
-          if (Array.isArray(cur?.devices)) {
-            setTargetDevices(cur.devices);
-            beforeDeviceKeysRef.current = new Set(cur.devices.map(deviceKey));
+          before = await list();
+          if (Array.isArray(before?.devices)) {
+            setTargetDevices(before.devices);
+            beforeDeviceKeysRef.current = new Set(before.devices.map(deviceKey));
           }
         } catch {
           // Keep target-scoped device snapshot.
@@ -423,7 +431,14 @@ export function InvitePage({
         validMinutes,
         allowOwner: wantsOwner && allowOwner,
       });
-      const res = await link.call('device.invite', args, { on: targetNode });
+      // An invite is shown only once, so one whose answer was lost is taken back.
+      const res = await makeSure(targetNode, () => link.call('device.invite', args, { on: targetNode }), async () => {
+        if (!before) throw null;
+        const known = new Set((before.invites || []).map((inv) => inv.id));
+        for (const { id } of ((await list()).invites || []).filter((inv) => !known.has(inv.id))) {
+          await link.call('device.remove', { id }, { on: targetNode });
+        }
+      });
       setInviteRes({
         ...res,
         validMinutes,
@@ -437,6 +452,8 @@ export function InvitePage({
       else sayLate(`No invite was made on ${targetNode}.`, err);
     } finally {
       setBusy(false);
+      // Nobody saw its code, so it has to be on the list, where it can be cancelled.
+      if (!shown.current) onDevicePairedRef.current?.();
     }
   }
 
