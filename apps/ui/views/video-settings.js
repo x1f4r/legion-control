@@ -88,7 +88,7 @@ export function VideoSettings({
     };
   }, []);
 
-  const sleepLabel = sleep ? new Date(sleep).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'Off';
+  const sleepLabel = sleep ? new Date(sleep.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'Off';
   const captions = tracks.map((t, i) => ({ value: i, label: t.label || t.language || `Track ${i + 1}` }));
   const shownCaptions = tracks.findIndex((t) => t.mode === 'showing');
   // A press also closes the sheet. The arrow keys do not, so they can go on.
@@ -149,8 +149,8 @@ export function VideoSettings({
         `}
         ${page === 'sleep' && html`
           ${sleep && html`<p class="video-note">Pauses at ${sleepLabel}</p>`}
-          ${choices('video-choices', [{ value: 0, label: 'Off' }, ...SLEEP_MINUTES.map((n) => ({ value: n, label: `${n} minutes` }))], sleep ? null : 0,
-            (n) => setSleep(n ? Date.now() + n * 60000 : null))}
+          ${choices('video-choices', [{ value: 0, label: 'Off' }, ...SLEEP_MINUTES.map((n) => ({ value: n, label: `${n} minutes` }))], sleep?.minutes || 0,
+            (minutes) => setSleep(minutes ? { minutes, at: Date.now() + minutes * 60000 } : null))}
         `}
         ${page === 'guide' && html`
           <dl class="video-guide">

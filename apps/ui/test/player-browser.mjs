@@ -3345,6 +3345,10 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     await autoplay.tap();
     await setting('Sleep timer').tap();
     await page.getByText('5 minutes', { exact: true }).tap();
+    await gear.tap();
+    await setting('Sleep timer').tap();
+    assert.equal(await page.locator('.sheet [aria-checked=true]').innerText(), '5 minutes');
+    await page.getByText('5 minutes', { exact: true }).tap();
     await page.waitForFunction(() => typeof window.expireTimer === 'function');
     await video.evaluate(async (v) => {
       v.currentTime = 0;

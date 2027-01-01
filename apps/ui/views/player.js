@@ -451,7 +451,7 @@ export function VideoPlayer({
   const skipRef = useRef(prefs.skip);
   skipRef.current = prefs.skip;
   const [loop, setLoop] = useState(false);
-  const [sleep, setSleep] = useState(null);
+  const [sleep, setSleep] = useState(null); // { minutes, at }
   const [panel, setPanel] = useState(null);
   const [tracks, setTracks] = useState([]);
   const updatePrefs = useCallback((change) => setPrefs((prev) => ({ ...prev, ...change })), []);
@@ -934,9 +934,9 @@ export function VideoPlayer({
       setPendingPlayIntent(pending);
       videoRef.current?.pause();
     };
-    const timer = scheduleClockTimeout(pause, Math.max(0, sleep - Date.now()));
+    const timer = scheduleClockTimeout(pause, Math.max(0, sleep.at - Date.now()));
     const check = () => {
-      if (Date.now() >= sleep) pause();
+      if (Date.now() >= sleep.at) pause();
     };
     document.addEventListener('visibilitychange', check);
     return () => {
@@ -1997,7 +1997,7 @@ export function VideoPlayer({
           onMediaEndedRef.current?.(e.currentTarget);
           resumeStore.clear(identityRef.current);
           controller.setEnded(true);
-          if (prefs.autoplay && !loop && queue.next && onNavigateSibling && (!sleep || Date.now() < sleep)) {
+          if (prefs.autoplay && !loop && queue.next && onNavigateSibling && (!sleep || Date.now() < sleep.at)) {
             pendingPlayIntentRef.current = true;
             setPendingPlayIntent(true);
             onNavigateSibling(queue.next);
