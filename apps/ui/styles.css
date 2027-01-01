@@ -1430,7 +1430,7 @@ button.row:active {
   background: var(--bad);
 }
 
-/* Is it there? Filled: on. Amber: on and busy. Ring: off. Faint ring: never seen, checking. */
+/* Is it there? Filled: on. With a halo: on and busy. Ring: off. Faint ring: never seen, checking. */
 .dot {
   flex: none;
   width: 8px;
@@ -1440,7 +1440,7 @@ button.row:active {
 }
 
 .dot.busy {
-  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--live) 24%, transparent);
 }
 
 .dot.off {
