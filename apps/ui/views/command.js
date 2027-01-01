@@ -1,0 +1,353 @@
+// The Command section: what ran, newest last, and the line to type the next one on.
+
+import { html, useEffect, useRef } from '../vendor/preact-htm.js';
+import { Notice } from './common.js';
+import { friendlyJobName } from '../lib/activity.js';
+import { formatDurationMs } from '../lib/format.js';
+import { unavailableReason } from '../lib/schema.js';
+
+/** Output closer to its end than this keeps following new lines. */
+const FOLLOW_PX = 48;
+
+const ENDINGS = { timed_out: 'Timed out', cancelled: 'Stopped' };
+
+/** How a command went, for the end of its line. One that worked says only how long it took. */
+export function runMeta(entry, technical) {
+  const took = entry.durationMs != null ? formatDurationMs(entry.durationMs) : '';
+  const failed = entry.exitCode != null && entry.exitCode !== 0;
+  const word =
+    ENDINGS[entry.status] ||
+    (technical && entry.exitCode != null ? `exit ${entry.exitCode}` : failed ? 'Failed' : '');
+  return [word, took].filter(Boolean).join(', ');
+}
+
+export function CommandComposer({
+  machine,
+  link,
+  allowedSet,
+  runs = [],
+  state,
+  onStateChange,
+  onAppendRun,
+  onUpdateRun,
+  onClearRuns,
+  onEnsureAwake,
+  autoFocus = false,
+}) {
+  const abortRef = useRef(null);
+  const inputRef = useRef(null);
+  // How far back in this machine's history the line is, and what was typed before going there.
+  const historyRef = useRef({ at: 0, typed: '' });
+  const canExec = allowedSet ? allowedSet.has('exec.run') : true;
+  const canJob = allowedSet ? allowedSet.has('job.start') : true;
+  const on = machine.name;
+
+  useEffect(() => {
+    historyRef.current = { at: 0, typed: '' };
+    if (autoFocus) inputRef.current?.focus({ preventScroll: true });
+    return () => abortRef.current?.abort();
+  }, [machine.name]);
+
+  if (!canExec && !canJob) return null;
+
+  const cmd = state.cmd || '';
+  const asJob = Boolean(state.asJob) || !canExec;
+  const jobName = state.jobName || '';
+  const running = Boolean(state.running);
+
+  async function startJob(trimmed, name) {
+    onStateChange({ running: true, error: null });
+    try {
+      const args = { cmd: trimmed };
+      if (name.trim()) args.name = name.trim();
+      const res = await link.call('job.start', args, { on });
+      onAppendRun(machine.name, {
+        id: `run-${res.id}`,
+        cmd: trimmed,
+        jobId: res.id,
+        jobName: res.name || name.trim() || '',
+        status: 'started',
+        at: Date.now(),
+      });
+      onStateChange({ cmd: '', jobName: '', running: false, error: null });
+    } catch (err) {
+      onStateChange({ running: false, error: err });
+    }
+  }
+
+  async function execute(trimmed) {
+    const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    const update = (patch) => onUpdateRun(machine.name, runId, patch);
+
+    onAppendRun(machine.name, {
+      id: runId,
+      cmd: trimmed,
+      status: 'running',
+      chunks: [],
+      exitCode: null,
+      durationMs: null,
+      at: Date.now(),
+    });
+    onStateChange({ cmd: '', running: true, error: null });
+
+    let streamed = false;
+    try {
+      const res = await link.call(
+        'exec.run',
+        { cmd: trimmed },
+        {
+          on,
+          signal: ctrl.signal,
+          onEvent(evt) {
+            if (evt?.kind !== 'stdout' && evt?.kind !== 'stderr') return;
+            streamed = true;
+            update((prev) => ({
+              ...prev,
+              chunks: [...(prev.chunks || []), { kind: evt.kind, text: String(evt.data ?? '') }],
+            }));
+          },
+        },
+      );
+      update((prev) => ({
+        ...prev,
+        chunks: streamed
+          ? prev.chunks || []
+          : [
+              ...(res.stdout ? [{ kind: 'stdout', text: res.stdout }] : []),
+              ...(res.stderr ? [{ kind: 'stderr', text: res.stderr }] : []),
+            ],
+        status: res.timed_out ? 'timed_out' : res.exit_code === 0 ? 'succeeded' : 'failed',
+        exitCode: res.exit_code ?? null,
+        durationMs: res.duration_ms ?? 0,
+      }));
+    } catch (err) {
+      update((prev) =>
+        err?.code === 'cancelled' ? { ...prev, status: 'cancelled' } : { ...prev, status: 'error', error: err },
+      );
+    } finally {
+      abortRef.current = null;
+      onStateChange({ running: false });
+    }
+  }
+
+  async function submit(e) {
+    e.preventDefault();
+    if (running) {
+      abortRef.current?.abort();
+      return;
+    }
+    const trimmed = cmd.trim();
+    if (!trimmed) return;
+    historyRef.current = { at: 0, typed: '' };
+
+    if (!machine.reachable && onEnsureAwake) {
+      const shortCmd = trimmed.length > 48 ? `${trimmed.slice(0, 47)}…` : trimmed;
+      const res = await onEnsureAwake(machine, {
+        kind: 'command',
+        label: `run ${shortCmd}`,
+        onContinue: ({ inBackground }) =>
+          asJob || (inBackground && canJob) ? startJob(trimmed, jobName) : execute(trimmed),
+      });
+      if (!res?.awake && res?.canWake === false) {
+        onStateChange({
+          error: {
+            code: 'unreachable',
+            message: `${machine.name} is off.`,
+            hint: machine.canWake
+              ? 'This device is not allowed to wake machines.'
+              : 'Wake-on-LAN is not set up for this machine.',
+          },
+        });
+      }
+      return;
+    }
+    await (asJob ? startJob(trimmed, jobName) : execute(trimmed));
+  }
+
+  function keyDown(e) {
+    if (e.isComposing || e.altKey || e.metaKey) return;
+    const input = e.currentTarget;
+    if (e.ctrlKey) {
+      if (e.key === 'c' && running && input.selectionStart === input.selectionEnd) {
+        e.preventDefault();
+        abortRef.current?.abort();
+      } else if (e.key === 'l' && onClearRuns) {
+        e.preventDefault();
+        onClearRuns(machine.name);
+      }
+      return;
+    }
+    const step = { ArrowUp: 1, ArrowDown: -1 }[e.key];
+    if (!step || e.shiftKey) return;
+    const history = historyRef.current;
+    const past = [...new Set(runs.map((r) => r.cmd).reverse())];
+    const at = history.at + step;
+    if (at < 0 || at > past.length) return;
+    e.preventDefault();
+    if (history.at === 0) history.typed = cmd;
+    history.at = at;
+    onStateChange({ cmd: at === 0 ? history.typed : past[at - 1] });
+  }
+
+  return html`
+    <div class="composer">
+      ${state.error ? html`<${Notice} error=${state.error} />` : null}
+      <form class="prompt" onSubmit=${submit}>
+        <input
+          ref=${inputRef}
+          type="text"
+          value=${cmd}
+          onInput=${(e) => {
+            historyRef.current.at = 0;
+            onStateChange({ cmd: e.target.value });
+          }}
+          onKeyDown=${keyDown}
+          placeholder="Type a command"
+          aria-label="Command"
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          enterkeyhint="go"
+          spellcheck="false"
+        />
+        ${running || cmd.trim()
+          ? html`
+              <button type="submit" class=${running ? 'btn small danger' : 'btn small primary'}>
+                ${running ? 'Stop' : 'Run'}
+              </button>
+            `
+          : null}
+      </form>
+      ${canJob
+        ? html`
+            <div class="composer-job">
+              <label class="switch composer-keep">
+                <input
+                  type="checkbox"
+                  checked=${asJob}
+                  onChange=${(e) => onStateChange({ asJob: e.target.checked })}
+                />
+                <span>Keep running after I leave</span>
+              </label>
+              ${asJob
+                ? html`
+                    <input
+                      class="input plain"
+                      type="text"
+                      value=${jobName}
+                      onInput=${(e) => onStateChange({ jobName: e.target.value })}
+                      placeholder="Name, optional"
+                      aria-label="Name for background task"
+                      autocomplete="off"
+                    />
+                  `
+                : null}
+            </div>
+          `
+        : null}
+    </div>
+  `;
+}
+
+function Run({ entry, machine, technical, onOpenJob }) {
+  const chunks = entry.chunks || [];
+  const running = entry.status === 'running';
+  const meta = entry.jobId ? '' : runMeta(entry, technical);
+  const failed = !entry.jobId && (entry.status === 'error' || Boolean(entry.exitCode));
+  return html`
+    <div class="run">
+      <div class="run-head">
+        <span class="run-cmd">${entry.cmd}</span>
+        ${running
+          ? html`<span class="run-meta late" role="status">Running</span>`
+          : meta
+            ? html`<span class=${failed ? 'run-meta failed' : 'run-meta'}>${meta}</span>`
+            : null}
+      </div>
+      ${entry.error ? html`<${Notice} error=${entry.error} technical=${technical} />` : null}
+      ${entry.jobId
+        ? html`
+            <div class="run-job">
+              <span>
+                Started ${technical
+                  ? entry.jobName || entry.jobId
+                  : friendlyJobName({ name: entry.jobName, command: entry.cmd })}
+              </span>
+              <button type="button" class="btn small" onClick=${() => onOpenJob(entry.jobId)}>
+                Follow output
+              </button>
+            </div>
+          `
+        : chunks.length > 0
+          ? html`<pre class="out">${chunks.map((c, i) =>
+              c.kind === 'stderr'
+                ? html`<span key=${i} class="err">${c.text}</span>`
+                : html`<span key=${i}>${c.text}</span>`,
+            )}</pre>`
+          : null}
+    </div>
+  `;
+}
+
+/** Whether this device may run anything on a command line here. */
+export function mayCommand(allowedSet) {
+  return !allowedSet || allowedSet.has('exec.run') || allowedSet.has('job.start');
+}
+
+export function CommandStream({ machine, runs, canWake, technical, allowedSet, nodeInfo, onOpenJob }) {
+  const endRef = useRef(null);
+  const followRef = useRef(true);
+  const last = runs[runs.length - 1];
+
+  // Follow the output as it arrives, unless the person scrolled up to read.
+  useEffect(() => {
+    const scroller = endRef.current?.closest('.scroll-container');
+    if (!scroller) return undefined;
+    const onScroll = () => {
+      followRef.current =
+        scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < FOLLOW_PX;
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => scroller.removeEventListener('scroll', onScroll);
+  }, []);
+  useEffect(() => {
+    followRef.current = true;
+  }, [machine.name, last?.id]);
+  useEffect(() => {
+    const scroller = endRef.current?.closest('.scroll-container');
+    if (scroller && followRef.current) scroller.scrollTop = scroller.scrollHeight;
+  }, [machine.name, last?.id, last?.status, last?.chunks?.length]);
+
+  if (!mayCommand(allowedSet)) {
+    return html`
+      <${Notice}
+        kind="neutral"
+        title="Running commands is not allowed on this device."
+        hint=${technical
+          ? unavailableReason({ name: 'exec.run', effect: 'exec' }, nodeInfo?.whoami)
+          : null}
+      />
+    `;
+  }
+
+  return html`
+    ${runs.length === 0 && !machine.reachable
+      ? html`<div class="empty">${machine.name} is off.${canWake ? ' A command wakes it.' : ''}</div>`
+      : null}
+    ${runs.map(
+      (entry) => html`
+        <${Run}
+          key=${entry.id}
+          entry=${entry}
+          machine=${machine}
+          technical=${technical}
+          onOpenJob=${onOpenJob}
+        />
+      `,
+    )}
+    <div ref=${endRef} class="run-end" aria-hidden="true"></div>
+  `;
+}

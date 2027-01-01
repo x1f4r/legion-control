@@ -1,0 +1,253 @@
+// The Projects section: the repositories a machine works on, pulling them and running their tasks.
+
+import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { Notice } from './common.js';
+import { Menu, MoreButton } from './menu.js';
+import { routeHref } from '../lib/route.js';
+
+/** The last list of each machine, so coming back to it shows something at once. */
+const seen = new Map();
+
+/** One line about a project: where it is, its branch, and what is not committed. */
+export function projectFacts(project) {
+  if (!project.present) {
+    const elsewhere = project.elsewhere || [];
+    return elsewhere.length > 0 ? `On ${elsewhere.join(', ')}` : 'Not on this machine';
+  }
+  const git = project.status?.git;
+  const changed = (git?.changed || 0) + (git?.staged || 0);
+  return [
+    git?.branch,
+    changed > 0 ? `${changed} changed` : null,
+    project.path,
+  ]
+    .filter(Boolean)
+    .join(', ') || project.description || '';
+}
+
+export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRefresh = null }) {
+  const [projects, setProjects] = useState(() => seen.get(machine.name) || null);
+  const [failure, setFailure] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [output, setOutput] = useState(null);
+  const [menu, setMenu] = useState(null);
+  const abortRef = useRef(null);
+  const aliveRef = useRef(true);
+  const on = machine.name;
+  const may = (tool) => (allowedSet ? allowedSet.has(tool) : true);
+
+  async function load() {
+    try {
+      const [listed, statuses] = await Promise.all([
+        link.call('proj.list', {}, { on }),
+        link.call('proj.status', {}, { on }).catch(() => ({ projects: [] })),
+      ]);
+      const byName = new Map((statuses?.projects || []).map((p) => [p.name, p]));
+      const next = (listed?.projects || []).map((p) => ({ ...p, status: byName.get(p.name) || null }));
+      seen.set(on, next);
+      if (!aliveRef.current) return;
+      setProjects(next);
+      setFailure(null);
+    } catch (error) {
+      if (aliveRef.current) setFailure({ name: null, error });
+    }
+  }
+
+  useEffect(() => {
+    aliveRef.current = true;
+    load();
+    return () => {
+      aliveRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, [on]);
+
+  useEffect(() => {
+    if (typeof onRegisterRefresh !== 'function') return undefined;
+    return onRegisterRefresh(load);
+  }, [onRegisterRefresh, on]);
+
+  async function work(project, doing, run) {
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setBusy({ name: project.name, doing });
+    setFailure(null);
+    setOutput({ name: project.name, text: '' });
+    try {
+      setOutput({ name: project.name, ...(await run(ctrl.signal)) });
+      await load();
+    } catch (error) {
+      if (error?.code !== 'cancelled') setFailure({ name: project.name, error });
+    } finally {
+      abortRef.current = null;
+      setBusy(null);
+    }
+  }
+
+  const pull = (project) =>
+    work(project, 'Pulling…', async (signal) => {
+      const res = await link.call('proj.pull', { project: project.name }, { on, signal });
+      return { text: res?.summary || 'Up to date.' };
+    });
+
+  const clone = (project) =>
+    work(project, 'Cloning…', async (signal) => {
+      const res = await link.call('proj.clone', { project: project.name }, { on, signal });
+      return { text: res?.path ? `Cloned to ${res.path}` : 'Cloned.' };
+    });
+
+  const runTask = (project, task) =>
+    work(project, `Running ${task}…`, async (signal) => {
+      let text = '';
+      const res = await link.call(
+        'proj.run',
+        { project: project.name, task },
+        {
+          on,
+          signal,
+          onEvent(evt) {
+            if (evt?.kind !== 'stdout' && evt?.kind !== 'stderr') return;
+            text += String(evt.data ?? '');
+            setOutput({ name: project.name, text });
+          },
+        },
+      );
+      const job = res?.job || res?.id;
+      if (job) return { text: `Started ${task}`, job };
+      const said = text || `${res?.stdout || ''}${res?.stderr || ''}`;
+      return { text: said || `${task} finished.`, failed: Boolean(res?.exit_code) };
+    });
+
+  function actionsFor(project) {
+    if (!project.present) {
+      return project.repo && may('proj.clone')
+        ? [{ key: 'clone', label: 'Clone', onSelect: () => clone(project) }]
+        : [];
+    }
+    return [
+      ...(may('proj.pull') ? [{ key: 'pull', label: 'Pull', onSelect: () => pull(project) }] : []),
+      ...(may('proj.run')
+        ? (project.tasks || []).map((task) => ({
+            key: `run:${task}`,
+            label: `Run ${task}`,
+            onSelect: () => runTask(project, task),
+          }))
+        : []),
+      ...(project.path && may('fs.list')
+        ? [
+            {
+              key: 'folder',
+              label: 'Open folder',
+              onSelect: () => {
+                window.location.hash = routeHref({
+                  section: 'files',
+                  view: 'folder',
+                  machine: on,
+                  path: project.path,
+                });
+              },
+            },
+          ]
+        : []),
+    ];
+  }
+
+  return html`
+    <div class="section">
+      ${failure && failure.name === null ? html`<${Notice} error=${failure.error} />` : null}
+      ${projects === null
+        ? failure
+          ? null
+          : html`<div class="empty late" role="status">Loading projects</div>`
+        : projects.length === 0
+          ? html`<div class="empty">${machine.name} has no projects.</div>`
+          : html`
+              <div class="list">
+                ${projects.map((p) => {
+                  const actions = actionsFor(p);
+                  const front = actions.filter((a) => a.key !== 'folder').slice(0, 2);
+                  const rest = actions.filter((a) => !front.includes(a));
+                  const working = busy?.name === p.name;
+                  const said = output?.name === p.name ? output : null;
+                  return html`
+                    <div class="item" key=${p.name}>
+                      <div class="row item-row item-wrap">
+                        <span class="body">
+                          <span class="title">${p.name}</span>
+                          <span class="sub">${working ? busy.doing : projectFacts(p)}</span>
+                        </span>
+                        <span class="item-actions">
+                          ${working
+                            ? html`
+                                <button
+                                  type="button"
+                                  class="btn small"
+                                  aria-label=${`Stop ${p.name}`}
+                                  onClick=${() => abortRef.current?.abort()}
+                                >
+                                  Stop
+                                </button>
+                              `
+                            : front.map(
+                                (a) => html`
+                                  <button
+                                    type="button"
+                                    key=${a.key}
+                                    class="btn small"
+                                    aria-label=${`${a.label}, ${p.name}`}
+                                    disabled=${Boolean(busy)}
+                                    onClick=${a.onSelect}
+                                  >
+                                    ${a.label}
+                                  </button>
+                                `,
+                              )}
+                          ${rest.length > 0
+                            ? html`
+                                <${MoreButton}
+                                  label=${`More for ${p.name}`}
+                                  onOpen=${(anchor) => setMenu({ anchor, title: p.name, items: rest })}
+                                />
+                              `
+                            : null}
+                        </span>
+                      </div>
+                      ${failure?.name === p.name ? html`<${Notice} error=${failure.error} />` : null}
+                      ${said?.job
+                        ? html`
+                            <div class="item-more run-job" role="status">
+                              <span>${said.text}</span>
+                              <button type="button" class="btn small" onClick=${() => onOpenJob(said.job)}>
+                                Follow output
+                              </button>
+                            </div>
+                          `
+                        : said?.text
+                          ? html`
+                              <div class="item-more" role="status">
+                                ${said.failed ? html`<p class="run-meta failed">Failed</p>` : null}
+                                <pre class="out wrap">${said.text}</pre>
+                              </div>
+                            `
+                          : null}
+                    </div>
+                  `;
+                })}
+              </div>
+            `}
+      ${menu
+        ? html`
+            <${Menu}
+              title=${menu.title}
+              anchor=${menu.anchor}
+              items=${menu.items.map((a) => ({
+                ...a,
+                disabled: Boolean(busy) && a.key !== 'folder',
+              }))}
+              onClose=${() => setMenu(null)}
+            />
+          `
+        : null}
+    </div>
+  `;
+}
