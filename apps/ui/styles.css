@@ -858,6 +858,7 @@ textarea {
 }
 
 .label.label-row {
+  white-space: nowrap;
   display: flex;
   align-items: baseline;
   justify-content: space-between;

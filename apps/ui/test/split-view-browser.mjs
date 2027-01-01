@@ -395,13 +395,14 @@ function edgeCaseTest(name, run) {
 const TABS = [
   {
     name: 'machines',
-    url: '/?mock#/machines',
+    // Long enough for the filter, so that every row of the grid is filled.
+    url: '/?mock=longlist#/machines',
     ready: async (page) => {
       await page.locator('.split-left a.machine', { hasText: 'tower' }).waitFor();
       await page.locator('.split-right h2.pane-title', { hasText: 'tower' }).waitFor();
       await page.locator('.split-right .ov-line').first().waitFor();
       // Each section label counts its machines; the legend names the figures once for every row.
-      assert.equal(await page.locator('.split-left .split-label-text').innerText(), '3 on');
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), '15 on');
       assert.equal(await page.locator('.split-left .split-label-fact').innerText(), 'Processor, memory, storage');
       assert.equal(await page.locator('.split-left p.label').innerText(), '2 off');
       assert.equal(await page.locator('.split-left .machine-figures').count(), 3, 'every machine that is on has its figures');
@@ -424,7 +425,7 @@ const TABS = [
       assert.equal(await page.locator('.split-left .label').first().locator('.label-fact').count(), 0);
       assert.equal(
         await page.locator('.split-left .label-row', { hasText: 'Machines' }).locator('.label-fact').innerText(),
-        '3 on',
+        '15 on',
       );
     },
     expectRightFactAlignedWithList: true,

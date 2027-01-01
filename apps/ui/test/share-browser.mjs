@@ -446,7 +446,7 @@ shareTest('a name that already exists, and Done', async ({ browser, tracker, err
   await page.locator('.share-bar .btn.primary').click();
   await runSend(page);
   await page.locator('.share-card-title', { hasText: 'Sent to pi' }).waitFor({ timeout: 15_000 });
-  assert.equal(await page.locator('.share-card-line').innerText(), 'IMG_2041.jpg in Downloads');
+  assert.equal(await page.locator('.share-card-line').innerText(), 'IMG_2041 (2).jpg in Downloads');
   assert.equal(await page.locator('.share-card-detail').innerText(), 'IMG_2041.jpg already existed there.');
   await shot(page, 'phone-done-renamed');
   await page.getByRole('button', { name: 'Done' }).click();
