@@ -70,7 +70,7 @@ use legion_os::atomic::{
     FileIdentity, WriteOptions, file_identity, symlink_file_identity, write_atomic,
 };
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
-use legion_tools::device::registry::DevicesFile;
+use legion_tools::device::registry::{DevicesFile, held_back_device};
 use legion_tools::xfer::{error as xfer_error, manifest, resolve_root};
 use legion_xfer::blocks::{
     ByteRange, FileBlocks, MAX_BLOCKS, MIN_BLOCK_LEN, OldFile, PatchedReader, block_len,
@@ -1897,7 +1897,8 @@ fn authorise(
         .map_err(|error| (Some(principal), error))
 }
 
-/// Checks whether a paired device (`pairing_id`) has been removed in `devices.toml`.
+/// Checks whether a paired device (`pairing_id`) has been removed in `devices.toml` or is held back
+/// there, as a call of its session is checked.
 pub(crate) fn check_pairing_not_revoked(
     config: &ConfigStore,
     pairing_id: &str,
@@ -1913,7 +1914,7 @@ pub(crate) fn check_pairing_not_revoked(
         )
         .with_hint("Pair the device again if it should still have access."));
     }
-    Ok(())
+    held_back_device(&devices, pairing_id).map_or(Ok(()), Err)
 }
 
 /// Whom a stream acts as, and how that came about, so that it can be asked again. The role that

@@ -1161,74 +1161,64 @@ fn confirmed_after(entry: &FleetDevice, removed_ts: Timestamp) -> bool {
 pub fn quarantined_devices_with_timestamps(
     devices: &DevicesFile,
 ) -> BTreeMap<String, (Timestamp, String)> {
-    let mut quarantined: BTreeMap<String, (Timestamp, String)> = BTreeMap::new();
+    devices
+        .devices
+        .keys()
+        .filter_map(|id| Some((id.clone(), quarantine_of(devices, id)?)))
+        .collect()
+}
 
-    for (id, entry) in &devices.devices {
-        let Some(creator_id) = entry.paired_by.as_ref().and_then(|p| p.device.as_deref()) else {
-            continue;
-        };
-        let Some(tomb) = devices.removed.get(creator_id) else {
-            continue;
-        };
-        let (Ok(paired_ts), Ok(removed_ts)) = (
-            entry.paired_at.parse::<Timestamp>(),
-            tomb.removed_at.parse::<Timestamp>(),
-        ) else {
-            continue;
-        };
+/// Says of one device what [`quarantined_devices_with_timestamps`] says of all of them. It looks only
+/// at the devices that this one descends from, since it is asked for every call of a session.
+fn quarantine_of(devices: &DevicesFile, pairing_id: &str) -> Option<(Timestamp, String)> {
+    // The device, the one that paired it and so on, each with the id of its creator, up to one that
+    // no live device paired. The limit ends the walk where a damaged file goes round in a circle.
+    let mut line = Vec::new();
+    let mut id = pairing_id;
+    while line.len() < devices.devices.len()
+        && let Some(entry) = devices.devices.get(id)
+        && let Some(creator_id) = entry.paired_by.as_ref().and_then(|p| p.device.as_deref())
+    {
+        line.push((entry, creator_id));
+        id = creator_id;
+    }
+
+    let created_after_removal = |entry: &FleetDevice, creator_id: &str| {
+        let tomb = devices.removed.get(creator_id)?;
+        let paired_ts = entry.paired_at.parse::<Timestamp>().ok()?;
+        let removed_ts = tomb.removed_at.parse::<Timestamp>().ok()?;
         let cutoff = removed_ts
             .checked_sub(MAX_FUTURE_SKEW)
             .unwrap_or(Timestamp::MIN);
-        if paired_ts >= cutoff && !confirmed_after(entry, removed_ts) {
-            quarantined.insert(
-                id.clone(),
-                (
-                    removed_ts,
-                    format!(
-                        "created by removed device {} ({creator_id}) at {} (creator was removed at {})",
-                        tomb.name, entry.paired_at, tomb.removed_at
-                    ),
-                ),
-            );
-        }
+        (paired_ts >= cutoff && !confirmed_after(entry, removed_ts)).then_some((removed_ts, tomb))
+    };
+    // From the top down, a device is quarantined for its own creation or because its creator is.
+    let mut cause = None;
+    for (entry, creator_id) in line.iter().rev() {
+        cause = match created_after_removal(entry, creator_id) {
+            Some((removed_ts, tomb)) => Some((removed_ts, Some(tomb))),
+            None => cause
+                .filter(|(removed_ts, _)| !confirmed_after(entry, *removed_ts))
+                .map(|(removed_ts, _)| (removed_ts, None)),
+        };
     }
 
-    loop {
-        let mut added = Vec::new();
-        for (id, entry) in &devices.devices {
-            if quarantined.contains_key(id) {
-                continue;
-            }
-            let Some(creator_id) = entry.paired_by.as_ref().and_then(|p| p.device.as_deref())
-            else {
-                continue;
-            };
-            if let Some((parent_removed_ts, _)) = quarantined.get(creator_id)
-                && !confirmed_after(entry, *parent_removed_ts)
-            {
-                let creator_name = devices
-                    .devices
-                    .get(creator_id)
-                    .map(|d| d.name.as_str())
-                    .unwrap_or(creator_id);
-                added.push((
-                    id.clone(),
-                    (
-                        *parent_removed_ts,
-                        format!("created by quarantined device {creator_name} ({creator_id})"),
-                    ),
-                ));
-            }
+    let (removed_ts, tomb) = cause?;
+    let (entry, creator_id) = line.first()?;
+    let reason = match tomb {
+        Some(tomb) => format!(
+            "created by removed device {} ({creator_id}) at {} (creator was removed at {})",
+            tomb.name, entry.paired_at, tomb.removed_at
+        ),
+        None => {
+            let creator_name = devices
+                .devices
+                .get(*creator_id)
+                .map_or(*creator_id, |creator| creator.name.as_str());
+            format!("created by quarantined device {creator_name} ({creator_id})")
         }
-        if added.is_empty() {
-            break;
-        }
-        for (id, entry) in added {
-            quarantined.insert(id, entry);
-        }
-    }
-
-    quarantined
+    };
+    Some((removed_ts, reason))
 }
 
 /// Returns the live pairing ids in `devices` that are quarantined because they (or an unconfirmed
@@ -3155,18 +3145,9 @@ pub fn verify_gate_device(
         ));
     }
 
-    let quarantined = quarantined_devices(&devices);
-    if let Some(reason) = quarantined.get(pairing_id) {
+    if let Some(held_back) = held_back_device(&devices, pairing_id) {
         let _ = reconcile_devices_and_auth_keys_blocking(paths, node_name, node_file, false);
-        return Err(ErrorBody::new(
-            ErrorCode::Denied,
-            format!(
-                "Device {device_name} ({pairing_id}) is quarantined ({reason}) and cannot connect until confirmed by the owner."
-            ),
-        )
-        .with_hint(format!(
-            "Confirm this device as owner with `legion device.set id={pairing_id} confirm=true`, or remove it with `legion device.remove id={pairing_id}`."
-        )));
+        return Err(held_back);
     }
 
     let policy_path = paths.config_file(Policy::FILE);
@@ -3220,32 +3201,6 @@ pub fn verify_gate_device(
             format!("Device {device_name} is no longer authorized as {principal}."),
         ));
     };
-
-    if entry.conflict {
-        let _ = reconcile_devices_and_auth_keys_blocking(paths, node_name, node_file, false);
-        return Err(ErrorBody::new(
-            ErrorCode::Denied,
-            format!(
-                "Device {device_name} ({pairing_id}) has conflicting immutable identity or pairing provenance across peers and cannot connect."
-            ),
-        )
-        .with_hint(format!(
-            "Remove the conflicted entry with `legion device.remove id={pairing_id}` and re-pair if needed."
-        )));
-    }
-
-    if entry.role_conflict {
-        let _ = reconcile_devices_and_auth_keys_blocking(paths, node_name, node_file, false);
-        return Err(ErrorBody::new(
-            ErrorCode::Denied,
-            format!(
-                "Device {device_name} ({pairing_id}) has conflicting role updates with equal stamp and origin across peers and cannot connect."
-            ),
-        )
-        .with_hint(format!(
-            "Resolve the role conflict as owner with `legion device.set id={pairing_id} role=<role>`, or remove the device with `legion device.remove id={pairing_id}`."
-        )));
-    }
 
     if entry.name != device_name || entry.principal != principal {
         let _ = reconcile_devices_and_auth_keys_blocking(paths, node_name, node_file, false);
@@ -3990,12 +3945,64 @@ pub fn parse_fleet_push_outcomes(sync_result: &Value) -> BTreeMap<String, FleetP
     out
 }
 
-/// Whether the device paired as `pairing_id` may go on using a session it has open, asked for each of
-/// its calls (see [`legion_core::Registry::set_pairing_check`]).
+/// Why a device that `devices` still lists may not use this machine, as the refusal it gets, or
+/// `None` when nothing in there holds it back: it is quarantined, or the machines of the fleet
+/// disagree about who it is or about its role, and the owner has to settle that first.
 ///
-/// It may not once `devices.toml` has it as removed or no longer has it, except for a device that
-/// was never in there and that [`verify_gate_device`] lets in because of its `authorized_keys` line:
-/// it is checked by that line here too. Without a `devices.toml` nothing was ever removed.
+/// This one rule holds for a device that connects, for every call, stream and tunnel of a session it
+/// has open, and for the transfers it left running.
+pub fn held_back_device(devices: &DevicesFile, pairing_id: &str) -> Option<ErrorBody> {
+    let entry = devices.devices.get(pairing_id)?;
+    let device = format!("Device {} ({pairing_id})", entry.name);
+    let refusal = |message: String, hint: String| {
+        Some(ErrorBody::new(ErrorCode::Denied, message).with_hint(hint))
+    };
+    if let Some((_, reason)) = quarantine_of(devices, pairing_id) {
+        return refusal(
+            format!(
+                "{device} is quarantined ({reason}) and cannot connect until confirmed by the owner."
+            ),
+            format!(
+                "Confirm this device as owner with `legion device.set id={pairing_id} confirm=true`, or remove it with `legion device.remove id={pairing_id}`."
+            ),
+        );
+    }
+    if entry.conflict {
+        return refusal(
+            format!(
+                "{device} has conflicting immutable identity or pairing provenance across peers and cannot connect."
+            ),
+            format!(
+                "Remove the conflicted entry with `legion device.remove id={pairing_id}` and re-pair if needed."
+            ),
+        );
+    }
+    if entry.role_conflict {
+        return refusal(
+            format!(
+                "{device} has conflicting role updates with equal stamp and origin across peers and cannot connect."
+            ),
+            format!(
+                "Resolve the role conflict as owner with `legion device.set id={pairing_id} role=<role>`, or remove the device with `legion device.remove id={pairing_id}`."
+            ),
+        );
+    }
+    None
+}
+
+/// Whether the device paired as `pairing_id` may go on using a session it has open, asked for each of
+/// its calls (see [`legion_core::Registry::set_pairing_check`]) and while one runs.
+///
+/// It may not once `devices.toml` has it as removed, holds it back ([`held_back_device`]) or no
+/// longer has it, except for a device that was never in there and that [`verify_gate_device`] lets
+/// in because of its `authorized_keys` line: it is checked by that line here too. Without a
+/// `devices.toml` nothing was ever removed.
+///
+/// What [`verify_gate_device`] asks beyond that is asked only when a device connects: whether its
+/// name, principal and key are still those of its entry, and whether `policy.toml` gives its
+/// principal to it and with the recorded role. Those change in several files one after the other
+/// when a device is renamed, given another role or synced, and a look in between must not end its
+/// calls. What the principal may do is read from `policy.toml` for each call anyway.
 pub(crate) fn check_pairing(
     paths: &Paths,
     config: &ConfigStore,
@@ -4003,7 +4010,7 @@ pub(crate) fn check_pairing(
 ) -> Result<(), ErrorBody> {
     let devices = config.get::<DevicesFile>()?;
     if devices.devices.contains_key(pairing_id) {
-        return Ok(());
+        return held_back_device(&devices, pairing_id).map_or(Ok(()), Err);
     }
     if !devices.removed.contains_key(pairing_id) {
         let no_file = matches!(config.path_of::<DevicesFile>().try_exists(), Ok(false));
@@ -5256,6 +5263,112 @@ role = \"observer\"
 
         std::fs::write(paths.config_file("devices.toml"), "version = ").unwrap();
         assert!(check(live).is_err(), "nobody can tell who was removed");
+    }
+
+    #[test]
+    fn an_open_session_is_refused_for_what_keeps_its_device_from_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(&home);
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let auth_keys = dir.path().join("authorized_keys");
+        let auth_escaped = auth_keys.display().to_string().replace('\\', "\\\\");
+        std::fs::write(
+            paths.config_file("node.toml"),
+            format!("name = \"tower\"\n[devices]\nauthorized_keys = \"{auth_escaped}\"\n"),
+        )
+        .unwrap();
+        let config = ConfigStore::new(paths.config_dir());
+        let node_file = config.get::<NodeFile>().unwrap();
+
+        let paired_by = |creator: u8| {
+            Some(PairedBy {
+                principal: "device:handset".to_owned(),
+                device: Some(sample_id(creator)),
+            })
+        };
+        let at = "2026-11-24T10:00:00Z";
+        let removed_at = "2026-11-24T10:05:00Z";
+        let names = ["child", "grandchild", "conflicted", "role-conflicted"];
+        let mut devices = DevicesFile::default();
+        devices.removed.insert(
+            sample_id(9),
+            sample_tombstone("handset", removed_at, "tower"),
+        );
+        for (id, name) in (1..).zip(names) {
+            devices
+                .devices
+                .insert(sample_id(id), sample_device(id, name, None, at, "tower"));
+        }
+        let mut change = |id: u8, change: &dyn Fn(&mut FleetDevice)| {
+            change(devices.devices.get_mut(&sample_id(id)).unwrap());
+            std::fs::write(paths.config_file("devices.toml"), devices.to_toml_string()).unwrap();
+        };
+        change(1, &|device| device.paired_by = paired_by(9));
+        change(2, &|device| device.paired_by = paired_by(1));
+        change(3, &|device| device.conflict = true);
+        change(4, &|device| device.role_conflict = true);
+
+        for ((id, name), why) in (1..).zip(names).zip([
+            "created by removed device handset",
+            "created by quarantined device child",
+            "conflicting immutable identity",
+            "conflicting role updates",
+        ]) {
+            let refused = check_pairing(&paths, &config, &sample_id(id)).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Denied, "{name}");
+            assert!(refused.message.contains(why), "{name}: {}", refused.message);
+            let gate = verify_gate_device(
+                &paths,
+                "tower",
+                &node_file,
+                name,
+                &sample_id(id),
+                &format!("device:{name}"),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(refused, gate, "{name}");
+        }
+
+        // The owner vouches for the first one, and with it for the one that it paired.
+        change(1, &|device| {
+            device.confirmed_by = Some("owner".to_owned());
+            device.confirmed_at = Some("2026-11-24T10:06:00Z".to_owned());
+        });
+        change(3, &|device| device.conflict = false);
+        change(4, &|device| device.role_conflict = false);
+        for (id, name) in (1..).zip(names) {
+            assert_eq!(
+                check_pairing(&paths, &config, &sample_id(id)),
+                Ok(()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quarantine_reaches_through_a_circle_of_devices_that_paired_each_other() {
+        let at = "2026-11-24T10:00:00Z";
+        let mut devices = DevicesFile::default();
+        for (id, creator) in [(1, 3), (2, 1), (3, 2), (4, 3), (5, 5)] {
+            let mut device = sample_device(id, &format!("phone-{id}"), None, at, "tower");
+            device.paired_by = Some(PairedBy {
+                principal: "owner".to_owned(),
+                device: Some(sample_id(creator)),
+            });
+            devices.devices.insert(sample_id(id), device);
+        }
+        assert_eq!(quarantined_devices(&devices), BTreeMap::new());
+
+        // Only a damaged file has a device both paired and removed.
+        devices.removed.insert(
+            sample_id(1),
+            sample_tombstone("phone-1", "2026-11-24T09:55:00Z", "tower"),
+        );
+        let held: Vec<String> = quarantined_devices(&devices).into_keys().collect();
+        assert_eq!(held, [1, 2, 3, 4].map(sample_id));
     }
 
     #[test]

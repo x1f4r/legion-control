@@ -455,14 +455,15 @@ impl RelayAuthCheck {
                         .with_machine(&self.host_name));
                     }
                 }
-                if let Some(role) = policy.refused_role(principal) {
+                if let Some(refused) = policy.refused_role(principal) {
                     return Err(ErrorBody::new(
                         ErrorCode::Denied,
-                        format!("{principal} has {role} and may not hold an open stream tunnel."),
+                        format!(
+                            "{principal} has {} and may not hold an open stream tunnel.",
+                            refused.role
+                        ),
                     )
-                    .with_hint(
-                        "Assign a role other than nobody in policy.toml to allow sealed sessions.",
-                    )
+                    .with_hint(refused.hint)
                     .with_machine(&self.host_name));
                 }
             }
@@ -3891,6 +3892,41 @@ mod tests {
                 let times = said.matches("{\"busy\":true}\n").count() as u64;
                 assert_eq!(times, took.as_secs() / HEARTBEAT.as_secs(), "{said}");
             }
+        }
+    }
+
+    #[test]
+    fn a_tunnel_ends_with_what_helps_when_its_role_comes_to_allow_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().join("legion"));
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let host = Host::new(paths.clone(), "studio");
+        let check = RelayAuthCheck::new(
+            &host,
+            Arc::new(ConfigStore::new(paths.config_dir())),
+            None,
+            Some("phone"),
+            &StreamServeOptions::default(),
+            RelayAuthTarget::Tunnel,
+        );
+        let held = |role: &str| {
+            let policy = format!("[principals.phone]\nrole = {role}\n");
+            std::fs::write(paths.config_file("policy.toml"), policy).unwrap();
+            check.verify_once()
+        };
+        held("\"some\"\n[roles.some]\nallow = [\"fs.read\"]").unwrap();
+        for (role, why, helps) in [
+            ("\"nobody\"", "nobody", "role other than nobody"),
+            (
+                "\"some\"\n[roles.some]\nallow = [\"*\"]\ndeny = [\"effect:future\"]",
+                "effect:future",
+                "update legion",
+            ),
+        ] {
+            let err = held(role).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Denied, "{role}");
+            assert!(err.message.contains(why), "{err:?}");
+            assert!(err.hint.as_deref().unwrap().contains(helps), "{err:?}");
         }
     }
 

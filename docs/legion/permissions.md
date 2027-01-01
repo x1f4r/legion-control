@@ -59,8 +59,10 @@ role = "editor"
 - **A rule this version cannot read never widens access.** A newer version can add effects or kinds of
   rules, and a synced `policy.toml` can hold them before every machine is updated. Under `allow` such
   a rule grants nothing. Under `deny` it refuses the whole role, since nobody can say here what it was
-  meant to keep out. A misspelt rule is treated the same way. `legion meta.doctor` lists each of them
-  (`policy.unread`).
+  meant to keep out. A misspelt rule is treated the same way, so `config.write` refuses a
+  `policy.toml` that gains such a rule and names it, unless `accept_unread=true` says that it is
+  meant. `fleet.sync` carries it on, since another machine can be a version ahead, and warns of what
+  it costs. `legion meta.doctor` lists each of them (`policy.unread`).
 
 ## Effects and what each promises
 
@@ -481,9 +483,10 @@ log:
   next node.
 - The target node resolves that principal in **its own** `policy.toml` and decides independently.
   If the target does not name that principal, it gets `nobody` and the call fails with `denied`.
-- If a forwarded call names an extension tool that exists only on the target and whose effect the
-  forwarding node cannot determine, the forwarding node fails closed unless its policy denies no
-  effects and allows `*`.
+- If a forwarded call names an extension tool that exists only on the target, the forwarding node
+  asks the target for its effect. An effect of a newer version is refused for every role. When the
+  effect cannot be determined, as behind a relay, the forwarding node fails closed unless its policy
+  denies no effects and allows `*`.
 
 ## The audit log
 

@@ -25,11 +25,11 @@ use crate::policy::Policy;
 use crate::registry::{Registry, SourceCheck};
 use crate::tool::Tool;
 
-/// How often a running call looks whether its paired device was removed, which is as often as a
-/// running stream does.
+/// How often a running call looks whether its paired device may still use the session, which is as
+/// often as a running stream does.
 const PAIRING_RECHECK: Duration = Duration::from_secs(2);
-/// A removal is confirmed this many times, this far apart, before it ends a running call, so a file
-/// caught half written by an editor does not.
+/// That it may not is confirmed this many times, this far apart, before it ends a running call, so a
+/// file caught half written by an editor does not.
 const PAIRING_CONFIRM: (usize, Duration) = (2, Duration::from_millis(200));
 
 static BUILD: OnceLock<&'static str> = OnceLock::new();
@@ -368,8 +368,8 @@ impl Node {
     ///
     /// `policy.toml` is read for every call, so an edit applies to the next one. A file that does
     /// not parse fails the call; nothing falls back to a default that could allow more. So is the
-    /// list of paired devices, for a call that came from one: a removed device is refused, and a
-    /// call it has running is stopped.
+    /// list of paired devices, for a call that came from one: a device that was removed or is held
+    /// back is refused, and a call it has running is stopped.
     ///
     /// Cancelling `call.cancel` cancels the tool's context, and the call ends with what the tool
     /// returns within [`CANCEL_GRACE`], or as `cancelled` when it has not returned by then.
@@ -527,10 +527,10 @@ impl Node {
     /// Whether the paired device a session belongs to may still ask for anything, `Ok` for a session
     /// without one.
     ///
-    /// Removing a device ends its sessions, but one can outlive that: its process could not be
-    /// ended, or the removal came from another machine. So each request asks, as it asks the
-    /// policy. [`Node::call`] does so itself; a door asks before answering anything else, and a
-    /// router before forwarding a call.
+    /// Removing a device, or holding it back until the owner has confirmed it, ends its sessions,
+    /// but one can outlive that: its process could not be ended, or the change came from another
+    /// machine. So each request asks, as it asks the policy. [`Node::call`] does so itself; a door
+    /// asks before answering anything else, and a router before forwarding a call.
     pub fn check_pairing(&self, pairing_id: Option<&str>) -> Result<(), ErrorBody> {
         let Some(pairing_id) = pairing_id else {
             return Ok(());
@@ -539,15 +539,15 @@ impl Node {
             Some(check) => check(&self.inner.paths, &self.inner.config, pairing_id),
             None => Err(ErrorBody::new(
                 ErrorCode::Internal,
-                "This node has no way to tell whether the paired device was removed, so its call is refused.",
+                "This node has no way to tell whether the paired device may still use it, so its call is refused.",
             )),
         };
         checked.map_err(|error| error.with_machine(self.name()))
     }
 
-    /// Does `work`, which is a call of `tool`, and ends it when the paired device it came from is
-    /// removed before it is done: `cancel` is cancelled, and after [`CANCEL_GRACE`] at the latest the
-    /// call fails as `denied`, whatever it has come to by then.
+    /// Does `work`, which is a call of `tool`, and ends it when the paired device it came from may no
+    /// longer use its session before it is done: `cancel` is cancelled, and after [`CANCEL_GRACE`]
+    /// at the latest the call fails as `denied`, whatever it has come to by then.
     pub async fn while_paired<T>(
         &self,
         tool: &str,
@@ -570,9 +570,7 @@ impl Node {
         cancel.cancel();
         let _ = tokio::time::timeout(CANCEL_GRACE, &mut work).await;
         if error.code == ErrorCode::Denied {
-            error.message = format!(
-                "The paired device this call to {tool} came from has been removed, so the call was stopped."
-            );
+            error.message = format!("{} Its call to {tool} was stopped.", error.message);
         }
         Err(error)
     }

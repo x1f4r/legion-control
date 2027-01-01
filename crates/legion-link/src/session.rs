@@ -166,7 +166,7 @@ pub struct Session {
     transport: Arc<tokio::sync::Mutex<Option<BoxHandle>>>,
     stream_opener: Option<Arc<dyn crate::content::StreamOpener>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
-    tools_cache: tokio::sync::Mutex<Option<HashMap<String, Effect>>>,
+    tools_cache: tokio::sync::Mutex<HashMap<String, Effect>>,
 }
 
 impl Session {
@@ -398,7 +398,7 @@ impl Session {
             transport: transport_arc,
             stream_opener,
             reader_task: Mutex::new(Some(reader_handle)),
-            tools_cache: tokio::sync::Mutex::new(None),
+            tools_cache: tokio::sync::Mutex::default(),
         })
     }
 
@@ -557,24 +557,42 @@ impl Session {
 
     /// Queries and caches the remote node's `tools` list so a forwarding node can authorise an
     /// extension tool that exists only on the target by the effect the target reports for it.
+    ///
+    /// A tool that is not in the cached list is asked for again: it can have been added since.
     pub async fn tool_effect(
         &self,
         tool: &str,
         cancel: CancellationToken,
     ) -> Result<Option<Effect>, CallError> {
-        let mut cache = self.tools_cache.lock().await;
-        if let Some(map) = cache.as_ref() {
-            return Ok(map.get(tool).copied());
+        let mut cache = tokio::select! {
+            biased;
+            cache = self.tools_cache.lock() => cache,
+            // Another call is waiting for the list, and this one need not wait with it.
+            () = cancel.cancelled() => return Err(self.cancelled_before_sent()),
+        };
+        if let Some(effect) = cache.get(tool) {
+            return Ok(Some(*effect));
         }
         let parsed = self.tools(None, cancel, None).await?;
-        let map: HashMap<String, Effect> = parsed
+        *cache = parsed
             .tools
             .into_iter()
             .map(|spec| (spec.name, spec.effect))
             .collect();
-        let effect = map.get(tool).copied();
-        *cache = Some(map);
-        Ok(effect)
+        Ok(cache.get(tool).copied())
+    }
+
+    fn cancelled_before_sent(&self) -> CallError {
+        CallError::Remote(
+            ErrorBody::new(
+                ErrorCode::Cancelled,
+                format!(
+                    "The call on {} was cancelled before it was sent.",
+                    self.machine
+                ),
+            )
+            .with_machine(&self.machine),
+        )
     }
 
     async fn request(
@@ -587,16 +605,7 @@ impl Session {
         gate: Option<&RelayGate>,
     ) -> Result<Value, CallError> {
         if cancel.is_cancelled() {
-            return Err(CallError::Remote(
-                ErrorBody::new(
-                    ErrorCode::Cancelled,
-                    format!(
-                        "The call on {} was cancelled before it was sent.",
-                        self.machine
-                    ),
-                )
-                .with_machine(&self.machine),
-            ));
+            return Err(self.cancelled_before_sent());
         }
         if !self.is_alive() {
             return Err(CallError::NotWritten(self.dead_session_error(false)));
@@ -642,13 +651,7 @@ impl Session {
             biased;
             () = cancel.cancelled() => {
                 drop(guard);
-                return Err(CallError::Remote(
-                    ErrorBody::new(
-                        ErrorCode::Cancelled,
-                        format!("The call on {} was cancelled before it was sent.", self.machine),
-                    )
-                    .with_machine(&self.machine),
-                ));
+                return Err(self.cancelled_before_sent());
             }
             lock = self.stdin.lock() => lock,
         };

@@ -312,7 +312,7 @@ fn transfer_record_still_authorized(
         if devices.removed.contains_key(pid) || !devices.devices.contains_key(pid) {
             return false;
         }
-        if crate::device::registry::quarantined_devices(devices).contains_key(pid) {
+        if crate::device::registry::held_back_device(devices, pid).is_some() {
             return false;
         }
     }
@@ -2256,6 +2256,89 @@ mod tests {
         assert!(wait_timeout_of(Some(0.0)).is_err());
         assert!(wait_timeout_of(Some(3601.0)).is_err());
         assert_eq!(wait_timeout_of(None).unwrap(), Duration::from_secs(60));
+    }
+
+    fn own_transfer(principal: &str, pairing_id: Option<&str>) -> TransferJobSpec {
+        TransferJobSpec {
+            name: "copy-mine".to_owned(),
+            title: "Copy a.txt to b.txt".to_owned(),
+            principal: principal.to_owned(),
+            device: None,
+            pairing_id: pairing_id.map(str::to_owned),
+            transfer_paths: vec!["~/a.txt".to_owned(), "~/b.txt".to_owned()],
+            transfer_has_remote: false,
+            transfer_local_from: Some("~/a.txt".to_owned()),
+            transfer_local_to: Some("~/b.txt".to_owned()),
+            transfer_move: false,
+            exclusive: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_refuses_a_principal_also_keeps_it_from_its_own_transfer_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(dir.path().join("home"));
+        let job = create_transfer_job(paths.state_dir(), own_transfer("phone", None))
+            .await
+            .unwrap();
+        let registry = crate::registry();
+        let cancel = registry.get("job.cancel").unwrap();
+        let may = |policy: &Policy, who: &str| {
+            cancel
+                .authorize(policy, who, None, &paths, &json!({"id": job.id}))
+                .map(|grant| grant.role().to_owned())
+                .map_err(|error| error.code)
+        };
+        let parse = |text: &str| {
+            legion_core::config::parse::<Policy>(Path::new("policy.toml"), text.as_bytes()).unwrap()
+        };
+
+        // A principal may cancel its own transfer although its role allows no job tools.
+        let writer =
+            parse("[principals.phone]\nrole = \"writer\"\n[roles.writer]\nallow = [\"fs.*\"]\n");
+        assert_eq!(may(&writer, "phone"), Ok("writer".to_owned()));
+        assert_eq!(may(&writer, "stranger"), Err(ErrorCode::Denied));
+
+        // Not where the role is refused as a whole, and not while nobody can say what it is.
+        let refused = parse(
+            "[principals.phone]\nrole = \"writer\"\n\
+             [roles.writer]\nallow = [\"fs.*\"]\ndeny = [\"effect:future\"]\n",
+        );
+        for policy in [&refused, &Policy::owner_only()] {
+            assert_eq!(may(policy, "phone"), Err(ErrorCode::Denied));
+            assert_eq!(may(policy, "stranger"), Err(ErrorCode::Denied));
+            assert_eq!(may(policy, "owner"), Ok("owner".to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transfer_job_ends_with_what_keeps_its_device_from_connecting() {
+        use crate::device::registry::{DevicesFile, next_updated_timestamp};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(dir.path().join("home"));
+        let pairing = "0c".repeat(16);
+        let job = create_transfer_job(paths.state_dir(), own_transfer("owner", Some(&pairing)))
+            .await
+            .unwrap();
+        let record = read_job_record(&job.dir, &job.id).unwrap();
+        let now = next_updated_timestamp(None).unwrap();
+        let key = crate::device::keys::ed25519_public_key_from_seed(&[0x0c; 32]);
+        let may_go_on = |flags: &str| {
+            let text = format!(
+                "version = 1\n\n[devices.{pairing}]\nname = \"phone\"\npublic_key = \"{key}\"\n\
+                 principal = \"owner\"\npaired_at = \"{now}\"\npaired_on = \"tower\"\n\
+                 updated_at = \"{now}\"\nupdated_on = \"tower\"\n\
+                 name_updated_at = \"{now}\"\nname_updated_on = \"tower\"\n\
+                 role_updated_at = \"{now}\"\nrole_updated_on = \"tower\"\n{flags}"
+            );
+            let devices: DevicesFile =
+                legion_core::config::parse(Path::new("devices.toml"), text.as_bytes()).unwrap();
+            transfer_record_still_authorized(&paths, &Policy::default(), Some(&devices), &record)
+        };
+        assert!(may_go_on(""));
+        assert!(!may_go_on("conflict = true\n"));
+        assert!(!may_go_on("role_conflict = true\n"));
     }
 
     #[tokio::test]
