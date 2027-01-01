@@ -7,9 +7,11 @@
 //! exactly what a remote one is.
 //!
 //! A file is hashed at the source, the destination says where an earlier attempt stopped, only the
-//! rest is sent, and the destination renames it into place once the whole file's hash matches. A
-//! tree is listed at both ends, [`legion_xfer::plan::plan`] decides what differs, and only that is
-//! packed at the source and unpacked at the destination, so a second run sends nothing.
+//! rest is sent, and the destination renames it into place once the whole file's hash matches. When
+//! the destination holds another version of a big file, only the blocks that differ are sent and the
+//! destination takes the others from its own file. A tree is listed at both ends,
+//! [`legion_xfer::plan::plan`] decides what differs, and only that is packed at the source and
+//! unpacked at the destination, so a second run sends nothing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -30,6 +32,9 @@ use legion_os::detach::{DetachOptions, spawn_detached};
 use legion_os::shell::CommandSpec;
 use legion_proto::{Effect, ErrorBody, ErrorCode, EventKind, ToolSpec};
 use legion_tools::job::{self as transfer_job, JobProgress, TransferJobSpec};
+use legion_xfer::blocks::{
+    ByteRange, block_len, changed_ranges, hashes_cover, ranges_from, ranges_len,
+};
 use legion_xfer::{
     CaseCollision, Entry, EntryKind, Hash, IfExists, Manifest, Plan, PlanConflict, PlanOptions,
     RenamedEntry, SkippedEntry, Timestamp,
@@ -49,10 +54,10 @@ use crate::config::{FleetFile, validate_machine_name};
 use crate::connector::PipeHandle;
 use crate::pool::Fleet;
 use crate::stream::{
-    self, CAP_IF_EXISTS, CAP_LOCK, CAP_MOVE, CAP_PROBE, CAP_RENAME, DeleteDone, FsNameBehavior,
-    GetReady, Host, LockEntry, LockReady, LockRenewReply, ManifestDone, PackReady, Planned,
-    ProbeConfirm, ProbeFsLocality, ProbeReply, PutDone, PutReady, RenameDone, SameEntryDecision,
-    StatReply, UnpackDone, UnpackReady, classify_same_entry,
+    self, BlocksReply, CAP_BLOCKS, CAP_IF_EXISTS, CAP_LOCK, CAP_MOVE, CAP_PROBE, CAP_RENAME,
+    DeleteDone, FsNameBehavior, GetReady, Host, LockEntry, LockReady, LockRenewReply, ManifestDone,
+    PackReady, Planned, ProbeConfirm, ProbeFsLocality, ProbeReply, PutDone, PutReady, RenameDone,
+    SameEntryDecision, StatReply, UnpackDone, UnpackReady, classify_same_entry,
 };
 
 /// How many bytes the relay and the in-process pipes hold at once: memory stays bounded however
@@ -121,6 +126,10 @@ const MOST_LISTING_BYTES: usize = 512 * 1024 * 1024;
 /// How many paths a result lists in each of its lists; the counts are always whole.
 const MOST_LISTED: usize = 100;
 
+/// The least that has to be left to send of a file for its blocks to be compared first: less is
+/// sent sooner than it is hashed at both ends.
+const LEAST_COMPARED: u64 = 8 * 1024 * 1024;
+
 /// Message returned when `fs.transfer` is called with `move: true` while moving between places is
 /// disabled.
 #[cfg(not(feature = "move-between-places"))]
@@ -140,9 +149,9 @@ fn transfer_input_schema() -> Value {
 /// Adds `fs.transfer`, which holds the fleet's session pool to reach the other ends.
 pub fn register(registry: &mut Registry, fleet: Fleet) {
     #[cfg(feature = "move-between-places")]
-    let description = "Copy or move a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); move removes each source file only after its destination copy is verified by hash (refused up front unless the caller may fs.remove the source); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent, deleted and removed without changing anything.";
+    let description = "Copy or move a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); move removes each source file only after its destination copy is verified by hash (refused up front unless the caller may fs.remove the source); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent, deleted and removed without changing anything.";
     #[cfg(not(feature = "move-between-places"))]
-    let description = "Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.";
+    let description = "Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.";
     registry.add(TransferTool {
         spec: LazySpec::new(
             "fs.transfer",
@@ -2355,9 +2364,18 @@ impl Transfer<'_> {
             IfExists::Fail | IfExists::Skip | IfExists::Rename => {}
         }
         let partial = there.partial.filter(|len| *len <= size);
+        let ranges = if if_exists == IfExists::Replace
+            && from_caps.contains(CAP_BLOCKS)
+            && to_caps.contains(CAP_BLOCKS)
+        {
+            self.changed_blocks(from, source, &target, &there, partial.unwrap_or(0))
+                .await
+        } else {
+            None
+        };
         if args.dry_run {
             report.files_sent = 1;
-            report.bytes_sent = size - partial.unwrap_or(0);
+            report.bytes_sent = left_to_send(size, partial.unwrap_or(0), ranges.as_deref());
             report.resumed_from = partial;
             report.would_send = Some(vec![target.path.clone()]);
             if args.move_source {
@@ -2367,15 +2385,42 @@ impl Transfer<'_> {
             return Ok(report);
         }
         let (resumed, sent, done) = match self
-            .send_file(from, &target, source, partial, if_exists, 1)
+            .send_file(
+                from,
+                &target,
+                source,
+                partial,
+                ranges.as_deref(),
+                if_exists,
+                1,
+            )
             .await
         {
+            Err(error)
+                if ranges.is_some()
+                    && matches!(
+                        error.code,
+                        ErrorCode::Conflict
+                            | ErrorCode::Denied
+                            | ErrorCode::NotFound
+                            | ErrorCode::InvalidArgs
+                            | ErrorCode::Unsupported
+                    ) =>
+            {
+                // The destination could not make the file out of its own old one (it changed or
+                // went away meanwhile, or may not be read after all), so send the file as if there
+                // were none. What was sent in vain was sent all the same, and is counted.
+                let (resumed, _, done) = self
+                    .send_file(from, &target, source, None, None, if_exists, 2)
+                    .await?;
+                (resumed, self.sent.bytes.load(Ordering::Relaxed), done)
+            }
             Err(error) if partial.is_some() && error.code == ErrorCode::Conflict => {
                 // What an earlier attempt left was not a prefix of this file (it changed since):
                 // the destination dropped it when the hash did not match, so start over once on
                 // attempt 2 with honest per-attempt byte progress.
                 self.sent.bytes.store(0, Ordering::Relaxed);
-                self.send_file(from, &target, source, None, if_exists, 2)
+                self.send_file(from, &target, source, None, None, if_exists, 2)
                     .await?
             }
             other => other?,
@@ -2447,14 +2492,64 @@ impl Transfer<'_> {
         Ok(report)
     }
 
-    /// Sends one file, returning the offset it continued from, the bytes it sent, and the
-    /// destination's `PutDone`.
+    /// The ranges of a file that differ from the version the destination holds, or nothing when
+    /// the file is better sent as it is: when little is left to send from `offset` on, when the two
+    /// have little in common, or when either end will not say. Finding that out is only an attempt
+    /// to send less, so nothing that goes wrong here fails the transfer.
+    async fn changed_blocks(
+        &self,
+        from: &End,
+        source: &StatReply,
+        to: &End,
+        there: &StatReply,
+        offset: u64,
+    ) -> Option<Vec<ByteRange>> {
+        let (size, old_size) = (source.size, there.size);
+        let left = size - offset;
+        // Within this node, sending costs no more than comparing does.
+        if !(from.remote || to.remote)
+            || there.kind != "file"
+            || there.is_symlink
+            // Comparing reads the whole file at both ends, whatever is already there.
+            || left < LEAST_COMPARED.max(size / 4)
+            || old_size.saturating_sub(offset) < left / 4
+        {
+            return None;
+        }
+        let block = block_len(size.max(old_size));
+        let ask = |end: &End| {
+            let header = json!({"op": "blocks", "path": end.path, "block": block});
+            let end = end.clone();
+            async move { self.request::<BlocksReply>(&end, header).await }
+        };
+        let (new, old) = tokio::try_join!(ask(from), ask(to)).ok()?;
+        // Each list must be of the file `stat` described, and whole: nothing else a peer could say
+        // there is taken on trust, since the destination checks the hash of the whole file.
+        let describes = |reply: &BlocksReply, file: &StatReply| {
+            reply.size == file.size
+                && Some(reply.mtime) == file.mtime
+                && reply.block == block
+                && hashes_cover(&reply.hashes, file.size, block)
+        };
+        if !describes(&new, source) || !describes(&old, there) {
+            return None;
+        }
+        let ranges = changed_ranges(&new.hashes, &old.hashes, size, block);
+        let sent = left_to_send(size, offset, Some(&ranges));
+        (left - sent >= left / 4).then_some(ranges)
+    }
+
+    /// Sends one file, or just `ranges` of it to a destination that holds the rest in its old
+    /// version, returning the offset it continued from, the bytes it sent, and the destination's
+    /// `PutDone`.
+    #[allow(clippy::too_many_arguments)]
     async fn send_file(
         &self,
         from: &End,
         to: &End,
         source_file: &StatReply,
         hint: Option<u64>,
+        ranges: Option<&[ByteRange]>,
         if_exists: IfExists,
         attempt: u32,
     ) -> Result<(u64, u64, PutDone), ErrorBody> {
@@ -2464,7 +2559,7 @@ impl Transfer<'_> {
         };
         let mut offset = hint.unwrap_or(0);
         // The source first: a source that refuses leaves nothing behind at the destination.
-        let (mut source, ready) = self.get(from, offset).await?;
+        let (mut source, ready) = self.get(from, offset, ranges).await?;
         if ready.size != size {
             source.abort().await;
             return Err(changed(from));
@@ -2482,6 +2577,10 @@ impl Transfer<'_> {
             header["if_exists"] = json!(if_exists);
             req_caps.push(CAP_IF_EXISTS);
         }
+        if let Some(ranges) = ranges {
+            header["ranges"] = json!(ranges);
+            req_caps.push(CAP_BLOCKS);
+        }
         let mut dest = self.open_with_caps(to, header, &req_caps).await?;
         let started: PutReady = match dest.first().await {
             Ok(ready) => ready,
@@ -2495,7 +2594,7 @@ impl Transfer<'_> {
             // The destination knows better where to start; ask the source again from there.
             source.abort().await;
             offset = started.offset;
-            let (again, ready) = match self.get(from, offset).await {
+            let (again, ready) = match self.get(from, offset, ranges).await {
                 Ok(opened) => opened,
                 Err(error) => {
                     dest.abort().await;
@@ -2509,11 +2608,14 @@ impl Transfer<'_> {
             }
             source = again;
         }
+        let to_send = left_to_send(size, offset, ranges);
+        // What the destination takes from its own file is as good as sent, like what an earlier
+        // attempt left there.
         let mut meter = Meter::new(
             self.ctx,
             self.sent,
             size,
-            offset,
+            size - to_send,
             1,
             Some(file_name(&from.path).to_owned()),
             false,
@@ -2522,7 +2624,10 @@ impl Transfer<'_> {
         let relayed = relay(
             &mut source,
             &mut dest,
-            Amount::Exactly(size - offset),
+            match ranges {
+                Some(_) => Amount::Patch(to_send),
+                None => Amount::Exactly(to_send),
+            },
             &mut meter,
         )
         .await;
@@ -2540,16 +2645,23 @@ impl Transfer<'_> {
             self.sent.files.fetch_add(1, Ordering::Relaxed);
         }
         meter.emit(true);
-        Ok((offset, size - offset, done))
+        Ok((offset, to_send, done))
     }
 
-    async fn get(&self, from: &End, offset: u64) -> Result<(Conn, GetReady), ErrorBody> {
-        let mut source = self
-            .open(
-                from,
-                json!({"op": "get", "path": from.path, "offset": offset}),
-            )
-            .await?;
+    /// Opens the source from `offset` on, or for what `ranges` hold from there.
+    async fn get(
+        &self,
+        from: &End,
+        offset: u64,
+        ranges: Option<&[ByteRange]>,
+    ) -> Result<(Conn, GetReady), ErrorBody> {
+        let mut header = json!({"op": "get", "path": from.path, "offset": offset});
+        let mut req_caps: Vec<&str> = Vec::new();
+        if let Some(ranges) = ranges {
+            header["ranges"] = json!(ranges_from(ranges, offset));
+            req_caps.push(CAP_BLOCKS);
+        }
+        let mut source = self.open_with_caps(from, header, &req_caps).await?;
         match source.first::<GetReady>().await {
             Ok(ready) => Ok((source, ready)),
             Err(error) => {
@@ -3650,6 +3762,14 @@ fn changed(from: &End) -> ErrorBody {
     .with_machine(from.machine.clone())
 }
 
+/// How many bytes are sent of a file of `size` from `offset` on: all, or what `ranges` hold.
+fn left_to_send(size: u64, offset: u64, ranges: Option<&[ByteRange]>) -> u64 {
+    match ranges {
+        Some(ranges) => ranges_len(&ranges_from(ranges, offset)),
+        None => size - offset,
+    }
+}
+
 /// Names a machine in each reason, since a result gathers what both ends left out.
 fn on(machine: &str, entries: Vec<SkippedEntry>) -> impl Iterator<Item = SkippedEntry> + '_ {
     entries.into_iter().map(move |entry| SkippedEntry {
@@ -3865,7 +3985,8 @@ impl Conn {
                 )
                 .with_machine(ctx.node_name())
             })?;
-            let recorded = header.clone();
+            let mut recorded = header.clone();
+            stream::shorten_ranges(&mut recorded);
             // The other node decides whether the caller may act as this principal, as it does
             // for a forwarded call.
             header["as"] = json!(ctx.principal());
@@ -4509,6 +4630,9 @@ impl Broken {
 enum Amount {
     /// A file's bytes from the offset on, exactly as many as its source announced.
     Exactly(u64),
+    /// Exactly the ranges of a file that changed. Between two of them the destination may copy any
+    /// amount of its old file, so one that takes nothing but says it is busy has not stalled.
+    Patch(u64),
     /// An archive, which ends when its source ends it and is cut off once it passes this many
     /// bytes: what the planned entries can take, headers included.
     AtMost(u64),
@@ -4548,7 +4672,10 @@ async fn flush_opt(writer: &mut Option<BoxWrite>) -> std::io::Result<()> {
 ///   the relay immediately with [`Broken::Destination`].
 /// - Any other JSON reply (e.g. an early `{"ok": true, ...}\n`) is queued on `dest.pending_lines`
 ///   and sets `*dest_replied_ok = true` so [`Conn::first`] reads it intact once the relay ends.
-fn drain_dest_control(dest: &mut Conn, dest_replied_ok: &mut bool) -> Result<(), Broken> {
+///
+/// Says whether there was a heartbeat.
+fn drain_dest_control(dest: &mut Conn, dest_replied_ok: &mut bool) -> Result<bool, Broken> {
+    let mut busy = false;
     while !*dest_replied_ok {
         let avail = dest.reader.buffer();
         if avail.is_empty() {
@@ -4569,7 +4696,10 @@ fn drain_dest_control(dest: &mut Conn, dest_replied_ok: &mut bool) -> Result<(),
         let line = std::mem::take(&mut dest.partial_line);
         match serde_json::from_slice::<Value>(&line) {
             Ok(Value::Object(ref fields))
-                if fields.len() == 1 && fields.get("busy") == Some(&Value::Bool(true)) => {}
+                if fields.len() == 1 && fields.get("busy") == Some(&Value::Bool(true)) =>
+            {
+                busy = true;
+            }
             Ok(Value::Object(ref fields)) if fields.contains_key("error") => {
                 dest.pending_lines.push_back(line);
                 return Err(Broken::Destination("while it received".to_owned()));
@@ -4584,7 +4714,7 @@ fn drain_dest_control(dest: &mut Conn, dest_replied_ok: &mut bool) -> Result<(),
             }
         }
     }
-    Ok(())
+    Ok(busy)
 }
 
 /// Copies the source's output to the destination's input in fixed chunks, never more than
@@ -4614,8 +4744,9 @@ async fn relay_with_timeout(
     let mut buf = vec![0u8; CHUNK];
     let mut copied = 0u64;
     let limit = match amount {
-        Amount::Exactly(total) | Amount::AtMost(total) => total,
+        Amount::Exactly(total) | Amount::Patch(total) | Amount::AtMost(total) => total,
     };
+    let waits_while_busy = matches!(amount, Amount::Patch(_));
     let source_revoke = source.revoke_token.clone();
     let dest_revoke = dest.revoke_token.clone();
     // Once `dest` sends a non-error, non-busy reply (e.g. `UnpackDone` right before `source` sends
@@ -4628,7 +4759,7 @@ async fn relay_with_timeout(
         // An archive is read one byte past its limit, to tell an archive that ends there from one
         // that goes on.
         let room = match amount {
-            Amount::Exactly(_) => limit - copied,
+            Amount::Exactly(_) | Amount::Patch(_) => limit - copied,
             Amount::AtMost(_) => limit - copied + 1,
         };
         let want = usize::try_from(room).unwrap_or(CHUNK).min(CHUNK);
@@ -4651,7 +4782,9 @@ async fn relay_with_timeout(
                         Ok([]) | Err(_) => {
                             return Err(Broken::Destination("while it received".to_owned()));
                         }
-                        Ok(_) => drain_dest_control(dest, &mut dest_replied_ok)?,
+                        Ok(_) => {
+                            drain_dest_control(dest, &mut dest_replied_ok)?;
+                        }
                     },
                     () = wait_revoked(&source_revoke) => {
                         return Err(Broken::Source("because access was revoked".to_owned()));
@@ -4666,7 +4799,7 @@ async fn relay_with_timeout(
             }
         };
         if read == 0 {
-            if let Amount::Exactly(_) = amount {
+            if let Amount::Exactly(_) | Amount::Patch(_) = amount {
                 return Err(Broken::Source(format!(
                     "after {copied} bytes, before the rest"
                 )));
@@ -4680,6 +4813,7 @@ async fn relay_with_timeout(
         // Write `buf[..read]` with an explicit offset owned outside `select!`: each `select!` only
         // polls a single cancellation-safe `write(&buf[written..read])`, never `write_all`.
         let mut written = 0usize;
+        let since = tokio::time::Instant::now();
         {
             let idle = tokio::time::sleep(idle_timeout);
             tokio::pin!(idle);
@@ -4707,7 +4841,15 @@ async fn relay_with_timeout(
                         Ok([]) | Err(_) => {
                             return Err(Broken::Destination("while it received".to_owned()));
                         }
-                        Ok(_) => drain_dest_control(dest, &mut dest_replied_ok)?,
+                        Ok(_) => {
+                            if drain_dest_control(dest, &mut dest_replied_ok)?
+                                && waits_while_busy
+                                && since.elapsed() < MOST_BUSY
+                            {
+                                idle.as_mut()
+                                    .reset(tokio::time::Instant::now() + idle_timeout);
+                            }
+                        }
                     },
                     () = wait_revoked(&source_revoke) => {
                         return Err(Broken::Source("because access was revoked".to_owned()));
@@ -4739,7 +4881,15 @@ async fn relay_with_timeout(
                         Ok([]) | Err(_) => {
                             return Err(Broken::Destination("while it received".to_owned()));
                         }
-                        Ok(_) => drain_dest_control(dest, &mut dest_replied_ok)?,
+                        Ok(_) => {
+                            if drain_dest_control(dest, &mut dest_replied_ok)?
+                                && waits_while_busy
+                                && since.elapsed() < MOST_BUSY
+                            {
+                                idle.as_mut()
+                                    .reset(tokio::time::Instant::now() + idle_timeout);
+                            }
+                        }
                     },
                     () = wait_revoked(&source_revoke) => {
                         return Err(Broken::Source("because access was revoked".to_owned()));
@@ -4756,7 +4906,7 @@ async fn relay_with_timeout(
         copied += read as u64;
         meter.add(&buf[..read]);
     }
-    if let Amount::Exactly(_) = amount {
+    if let Amount::Exactly(_) | Amount::Patch(_) = amount {
         // All that was announced has passed; a source that has more is not behaving.
         let mut more = [0u8; 1];
         if let Ok(Ok(read)) = tokio::time::timeout(EXIT_WAIT, source.reader.read(&mut more)).await
@@ -6027,5 +6177,51 @@ mod tests {
         );
         assert_eq!(started.elapsed(), Duration::from_secs(4));
         hb_task.abort();
+    }
+
+    /// A destination that puts a file together from its own old one takes nothing for as long as it
+    /// copies. Saying it is busy is enough there, and silence is still a stall.
+    #[tokio::test(start_paused = true)]
+    async fn a_destination_that_copies_its_old_file_is_waited_for() {
+        for busy in [true, false] {
+            let payload = make_payload(5, 100);
+            let (dest_ctrl_in, mut dest_ctrl_out) = tokio::io::duplex(4096);
+            let (_src_sink, src_writer) = tokio::io::duplex(64);
+            let (dest_sink, dest_writer) = tokio::io::duplex(1);
+            let mut source = custom_conn(
+                "src",
+                Box::new(std::io::Cursor::new(payload.clone())),
+                Box::new(src_writer),
+            );
+            let mut dest = custom_conn("dst", Box::new(dest_ctrl_in), Box::new(dest_writer));
+            let copying = tokio::spawn(async move {
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if busy && dest_ctrl_out.write_all(b"{\"busy\":true}\n").await.is_err() {
+                        break;
+                    }
+                }
+                let mut taken = vec![0; 100];
+                let mut dest_sink = dest_sink;
+                let _ = dest_sink.read_exact(&mut taken).await;
+                (taken, dest_ctrl_out)
+            });
+            let sent = Sent::default();
+            let mut meter = Meter::quiet(&sent);
+            let relayed = relay_with_timeout(
+                &mut source,
+                &mut dest,
+                Amount::Patch(100),
+                &mut meter,
+                Duration::from_secs(5),
+            )
+            .await;
+            if busy {
+                relayed.unwrap();
+                assert_eq!(copying.await.unwrap().0, payload);
+            } else {
+                assert!(matches!(relayed, Err(Broken::Stalled { source: false })));
+            }
+        }
     }
 }

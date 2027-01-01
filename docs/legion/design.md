@@ -329,6 +329,19 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
 
 - One file: resumable. The destination keeps a partial file, the transfer continues from its
   length, and the result is renamed into place only after the whole-file hash matches.
+- One file whose destination already holds another version of it: only the blocks that changed are
+  sent. Both ends hash their file in blocks of one size (`blocks`), blocks at the same place are
+  compared, and the destination puts the new file together in its partial file from the ranges that
+  arrive and its own old file, which it opens once. So an edit in place or an append costs what it
+  touched, while content that moved within the file is sent again. Everything after that is the same:
+  the whole-file hash, the rename, and what an interrupted transfer leaves to continue from, which
+  the next one again does with the changed blocks only. This is an attempt to send less and never
+  decides whether the transfer works. It is made when one end is another machine, both advertise
+  `blocks`, `if_exists` is `replace`, the destination is a regular file (not a link), and at least
+  8 MiB and a quarter of the file are left to send; when less than a quarter of that is shared, or
+  an end refuses, the file is sent whole. So it is, too, when the old file changed meanwhile and the
+  result has the wrong hash. `bytes_sent` counts the bytes of the file that were sent, those of an
+  attempt that failed included; progress counts what the destination had already as done.
 - A directory: both sides list their tree (size and modification time, or hash with
   `checksum: true`), only what differs is packed, and a second run sends nothing. When
   `checksum: true`, each unpacked file is verified against its planned hash before replacing the
