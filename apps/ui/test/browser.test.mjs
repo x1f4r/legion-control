@@ -38,6 +38,7 @@ import './player-browser.mjs';
 import './player-pip-browser.mjs';
 import './share-browser.mjs';
 import './split-view-browser.mjs';
+import './start-browser.mjs';
 import './shell-browser.mjs';
 import './ui-craft-browser.mjs';
 
