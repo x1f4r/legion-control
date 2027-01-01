@@ -393,7 +393,9 @@ last use and takes no new sessions after ten.
   it was started in, and every session over it with it. Until then, or for two minutes, it counts as
   one of the processes there and keeps the directory it was started in busy.
 - Calls share one connection. A transfer has one to itself that later transfers use again; transfers
-  at the same time each make their own, since two over one connection take longer.
+  at the same time each make their own, since two over one connection take longer. More calls at
+  once than the other end takes over one connection (`MaxSessions`, 10 by default) connect on their
+  own, as without this.
 - One that was already there is waited for alone for a quarter of the connect timeout, at most 2.5
   s. Then a new connection is tried beside it, and the first that answers is used. So a dead one
   costs that moment once, or twice that if the machine is gone. A caller that waits for more than

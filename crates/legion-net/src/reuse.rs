@@ -506,12 +506,20 @@ fn is_same_for_everybody(path: &str) -> bool {
     path == "none" || (path.starts_with(['/', '~']) && !path.contains('$'))
 }
 
+/// Where `ssh` looks for the hosts that everybody on the machine knows: the system's, and that of
+/// Homebrew on both kinds of Mac.
+const EVERYBODYS_KNOWN_HOSTS: [&str; 3] = [
+    "/etc/ssh/ssh_known_hosts",
+    "/opt/homebrew/etc/ssh/ssh_known_hosts",
+    "/usr/local/etc/ssh/ssh_known_hosts",
+];
+
 /// Whether `files` can only mean one list of files. `ssh -G` prints one file with a space in its
 /// name like two, so more than one are only taken if they are what `ssh` uses when nobody says,
 /// which for a user is in `home`.
 fn is_one_list(files: &str, home: Option<&Path>) -> bool {
     let first = files.split(' ').next().unwrap_or_default();
-    let usual = first == "/etc/ssh/ssh_known_hosts"
+    let usual = EVERYBODYS_KNOWN_HOSTS.contains(&first)
         || home.is_some_and(|home| Path::new(first) == home.join(".ssh/known_hosts"));
     is_same_for_everybody(first)
         && (files == first || (usual && files == format!("{first} {first}2")))
@@ -635,6 +643,8 @@ mod tests {
             "userknownhostsfile /home/me/.ssh/known_hosts /home/me/.ssh/known_hosts2",
             "userknownhostsfile /home/me/known",
             "globalknownhostsfile /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2",
+            "globalknownhostsfile /opt/homebrew/etc/ssh/ssh_known_hosts \
+             /opt/homebrew/etc/ssh/ssh_known_hosts2",
             "globalknownhostsfile none",
         ] {
             assert!(may_share(&format!("{PLAIN}{usual}\n")), "{usual}");
