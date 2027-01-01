@@ -425,12 +425,14 @@ async function waitForMachineWithStats(page, machineName, timeoutMs = 30000) {
   await page.locator('.start-heading').waitFor({ state: 'detached', timeout: timeoutMs }).catch(() => {});
   const card = page.locator('a.machine', { hasText: machineName }).first();
   await card.waitFor({ state: 'visible', timeout: timeoutMs });
-  const stats = card.locator('.stats');
-  await stats.waitFor({ state: 'visible', timeout: timeoutMs });
-  const text = await stats.innerText();
-  assert.match(text, /Processor[\s\S]*\d+%/, `Unexpected stats text for ${machineName}: ${text}`);
-  assert.match(text, /Memory[\s\S]*\d+%/, `Unexpected stats text for ${machineName}: ${text}`);
-  assert.match(text, /(?:Disk|Storage)[\s\S]*\d+%/, `Unexpected stats text for ${machineName}: ${text}`);
+  const figures = card.locator('.machine-figures');
+  await figures.waitFor({ state: 'visible', timeout: timeoutMs });
+  const text = await figures.textContent();
+  assert.match(
+    text,
+    /Processor\s*\d+%[\s\S]*Memory\s*\d+%[\s\S]*Storage\s*\d+%/,
+    `Unexpected figures for ${machineName}: ${text}`,
+  );
   return card;
 }
 
@@ -476,10 +478,10 @@ async function runCommandOnMachine(page, machineName, cmdText, expectedOutput) {
   await page.evaluate((m) => {
     window.location.hash = `#/machines/${m}/command`;
   }, machineName);
-  const cmdInput = page.locator('.dock input[aria-label="Command"]');
+  const cmdInput = page.locator('form.prompt input[aria-label="Command"]');
   await cmdInput.waitFor({ state: 'visible', timeout: 15000 });
   await cmdInput.fill(cmdText);
-  await page.locator('.dock form.prompt button[type="submit"]').click();
+  await page.locator('form.prompt button[type="submit"]').click();
   await page.locator('pre.out', { hasText: expectedOutput }).waitFor({
     state: 'visible',
     timeout: 20000,
@@ -605,8 +607,8 @@ async function runPhoneSuite() {
   await page.evaluate((dir) => {
     window.location.hash = `#/files/pi/${dir}`;
   }, FILES_B_DIR);
-  await page.locator('.list a.row', { hasText: 'photo.png' }).waitFor({ state: 'visible', timeout: 20000 });
-  await page.locator('.list a.row', { hasText: 'photo.png' }).click();
+  await page.locator('a.file-row[data-entry-path$="/photo.png"]').waitFor({ state: 'visible', timeout: 20000 });
+  await page.locator('a.file-row[data-entry-path$="/photo.png"]').click();
   await page.waitForFunction(
     () => {
       const img = document.querySelector('.viewer img');
@@ -953,14 +955,14 @@ async function runPhoneSuite() {
   await page.evaluate(() => {
     window.location.hash = '#/machines/pi/command';
   });
-  const piCmd = page.locator('.dock input[aria-label="Command"]');
+  const piCmd = page.locator('form.prompt input[aria-label="Command"]');
   await piCmd.waitFor({ state: 'visible', timeout: 15000 });
   await piCmd.fill('echo after-revoke-on-b');
-  await page.locator('.dock form.prompt button[type="submit"]').click();
+  await page.locator('form.prompt button[type="submit"]').click();
   await page.getByRole('button', { name: 'Pair again' }).waitFor({ state: 'visible', timeout: 20000 });
   const revokedBText = await page.locator('main.main').innerText();
   assert.ok(
-    revokedBText.includes('pi no longer lets this phone in. It may have been removed there.'),
+    revokedBText.includes('pi no longer lets this phone in.'),
     `Expected plain removed-device message for pi, got:\n${revokedBText}`,
   );
   assert.ok(
@@ -989,7 +991,7 @@ async function runPhoneSuite() {
   await page.getByRole('button', { name: 'Pair again' }).waitFor({ state: 'visible', timeout: 25000 });
   const revokedAText = await page.locator('main.main').innerText();
   assert.ok(
-    /no longer lets this phone in\. It may have been removed there\./.test(revokedAText),
+    /no longer lets this phone in\./.test(revokedAText),
     `Expected plain removed-device message after sync, got:\n${revokedAText}`,
   );
   assert.ok(

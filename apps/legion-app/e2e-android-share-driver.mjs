@@ -829,7 +829,7 @@ async function heldDescriptorSurvivesTaskRemoval(page) {
   await waitChoose(page);
   await sendTo(page, 'tower');
   await waitTransfer(page, 'held-1.bin', (t) => t.bytes_done > 2 * MB || t.phase === 'sending', 300000, 'never started');
-  await press(page, 'Hide');
+  await page.locator('.share-head').getByRole('button', { name: 'Hide' }).click();
   await shareClosed(page);
   const recents = shell('dumpsys activity recents');
   const task = (recents.split('\n').find((l) => l.includes(APP_ID) && /Task\{[0-9a-f]+ #\d+/.test(l)) || '').match(/Task\{[0-9a-f]+ #(\d+)/);

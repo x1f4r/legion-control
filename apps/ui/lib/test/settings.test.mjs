@@ -361,7 +361,8 @@ test('formatPairSyncNotice describes synced and pending fleet machines without l
   );
   assert.equal(allSynced.kind, 'neutral');
   assert.match(allSynced.title, /Paired with tower and shared with pi and studio/);
-  assert.ok(!allSynced.detail.includes('fleet.sync'));
+  // The list below shows which route each takes; this does not guess.
+  assert.equal(allSynced.detail, null);
 
   const partialPlain = formatPairSyncNotice(
     {

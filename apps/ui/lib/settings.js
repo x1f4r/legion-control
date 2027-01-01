@@ -702,7 +702,7 @@ export function formatPairSyncNotice(lastPaired, technical = false) {
     return {
       kind: 'neutral',
       title,
-      detail: 'This device can reach them directly.',
+      detail: null,
     };
   }
 
