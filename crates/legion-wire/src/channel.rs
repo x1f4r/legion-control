@@ -633,6 +633,7 @@ impl fmt::Debug for ChildIo {
 }
 
 /// How long output is waited for that something else still holds open after the program has ended.
+/// Time in which the near side took nothing does not count.
 const LEFTOVER: Duration = Duration::from_secs(5);
 /// How long a program may take to end after it was stopped.
 const STOPPED: Duration = Duration::from_secs(10);
@@ -804,32 +805,32 @@ impl Program {
             }
             let waits = gatherer.waits();
             let did = tokio::select! {
-                did = self.next(gatherer.buffer(), &mut errors) => did,
-                () = sleep(PAUSE), if waits => {
-                    gatherer.rest(&mut frames);
-                    out.send_all(std::mem::take(&mut frames)).await?;
-                    continue;
-                }
+                // What is there is read, however late it is.
+                biased;
+                did = self.next(gatherer.buffer(), &mut errors) => Some(did),
+                () = sleep(PAUSE), if waits => None,
                 () = sleep_until(leftover), if self.code.is_some() => {
                     self.stdout = None;
                     self.stderr = None;
                     continue;
                 }
             };
-            leftover = Instant::now() + LEFTOVER;
             match did {
-                Did::Write(Ok(1..)) => gatherer.full(&mut frames),
+                None => gatherer.rest(&mut frames),
+                Some(Did::Write(Ok(1..))) => gatherer.full(&mut frames),
                 // An output that cannot be read has ended as well.
-                Did::Write(_) => self.stdout = None,
-                Did::Complain(Ok(1..)) => {
+                Some(Did::Write(_)) => self.stdout = None,
+                Some(Did::Complain(Ok(1..))) => {
                     frames.push(Frame::new(tag::ERR, errors.split().freeze()));
                 }
-                Did::Complain(_) => self.stderr = None,
-                Did::Exit(code) => self.code = Some(code),
+                Some(Did::Complain(_)) => self.stderr = None,
+                Some(Did::Exit(code)) => self.code = Some(code),
             }
             if !frames.is_empty() {
                 out.send_all(std::mem::take(&mut frames)).await?;
             }
+            // Only now, since nothing is read while the near side takes nothing.
+            leftover = Instant::now() + LEFTOVER;
         };
         gatherer.rest(&mut frames);
         frames.push(Frame::json(

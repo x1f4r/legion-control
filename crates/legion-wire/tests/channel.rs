@@ -3,8 +3,11 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,9 +19,9 @@ use legion_wire::channel::{
 use legion_wire::{
     Code, Ended, Frame, FrameReader, FrameWriter, MAX_DATA, StreamIo, Zip, ended, tag,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
 use tokio::sync::oneshot;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, Sleep, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 const BUFFER: usize = 64 * 1024;
@@ -29,6 +32,19 @@ fn busy(ran: bool) -> Frame {
         ran,
     }
     .frame()
+}
+
+/// Bytes that do not pack.
+fn noise(size: usize) -> Vec<u8> {
+    let mut state = 88_172_645_463_325_252u64;
+    std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as u8
+    })
+    .take(size)
+    .collect()
 }
 
 fn end(code: i32) -> Frame {
@@ -541,6 +557,73 @@ async fn output_that_a_grandchild_holds_open_is_not_waited_for_long() {
         "{took:?}"
     );
     assert_eq!(served.await.unwrap(), End::Clean { code: 0 });
+}
+
+#[tokio::test(start_paused = true)]
+async fn leftover_output_waits_for_a_reader_that_pauses() {
+    // Once in one go, and once in two that are each sent after a pause.
+    for (size, pieces) in [(4_000_000, 1), (300_000, 2)] {
+        let output = noise(size);
+        for _ in 0..20 {
+            let (near, far) = StreamIo::pair(BUFFER);
+            let written = output.clone();
+            let child = fake(move |_input, mut output, errors| async move {
+                tokio::spawn(async move {
+                    let _errors = errors;
+                    for piece in written.chunks(size / pieces) {
+                        output.write_all(piece).await.unwrap();
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                });
+                0
+            });
+            let (served, _progress, _gone) = serve(far, child.io, Gather::Block);
+            let (mut reader, _writer, end_of) = channel(near, Gather::Block, Zip::Auto);
+            sleep(Duration::from_secs(6)).await;
+            let mut all = Vec::new();
+            reader.read_to_end(&mut all).await.unwrap();
+            assert_eq!(all.len(), size, "{:?}", end_of.finished().await);
+            assert!(all == output, "something else came");
+            assert_eq!(served.await.unwrap(), End::Clean { code: 0 });
+        }
+    }
+}
+
+/// Output that comes at one moment, and its end right after it.
+struct Late {
+    at: Pin<Box<Sleep>>,
+    left: &'static [u8],
+}
+
+impl AsyncRead for Late {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        into: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        ready!(self.at.as_mut().poll(cx));
+        into.put_slice(std::mem::take(&mut self.left));
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn output_that_is_there_is_read_before_it_is_given_up() {
+    for _ in 0..40 {
+        let (near, far) = StreamIo::pair(BUFFER);
+        let mut child = fake(|_input, _output, _errors| async { 0 });
+        // In the same moment in which the time for leftovers has passed.
+        child.io.stdout = Box::new(Late {
+            at: Box::pin(sleep(Duration::from_secs(5))),
+            left: b"just in time",
+        });
+        let (served, _progress, _gone) = serve(far, child.io, Gather::Block);
+        let (mut reader, _writer, _end) = channel(near, Gather::Block, Zip::Auto);
+        let mut all = String::new();
+        reader.read_to_string(&mut all).await.unwrap();
+        assert_eq!(all, "just in time");
+        assert_eq!(served.await.unwrap(), End::Clean { code: 0 });
+    }
 }
 
 #[tokio::test]
