@@ -15,6 +15,17 @@ export function lost(jobs) {
   return alike ? bad.map(({ name }) => name) : [];
 }
 
+/** Whether a pull request has a newer one of `runs` than `run`. Only one of them may go on at a time,
+ * so running the older one again would cancel the one that counts. */
+export function replaced(run, runs) {
+  return run.event === 'pull_request' && runs.some(other => other.event === run.event
+    && other.run_number > run.run_number
+    && other.workflow_id === run.workflow_id
+    && other.head_branch === run.head_branch
+    // A fork can have a branch of the same name.
+    && other.head_repository?.id === run.head_repository?.id);
+}
+
 function main([repository, run, attempt]) {
   const api = (...args) => execFileSync('gh', ['api', ...args], { encoding: 'utf8' });
   const jobs = JSON.parse(api(`repos/${repository}/actions/runs/${run}/attempts/${attempt}/jobs?per_page=100`)).jobs;
@@ -25,6 +36,13 @@ function main([repository, run, attempt]) {
   }
   const names = lost(jobs);
   if (!names.length) return console.log('Nothing here failed for want of a machine alone.');
+  // Asked last, since a push can come at any time.
+  const old = JSON.parse(api(`repos/${repository}/actions/runs/${run}`));
+  if (old.event === 'pull_request') {
+    const query = new URLSearchParams({ event: old.event, branch: old.head_branch, per_page: '20' });
+    const { workflow_runs: runs } = JSON.parse(api(`repos/${repository}/actions/workflows/${old.workflow_id}/runs?${query}`));
+    if (replaced(old, runs)) return console.log(`Not running again, since ${old.head_branch} has a newer run: ${names.join(', ')}`);
+  }
   api('-X', 'POST', `repos/${repository}/actions/runs/${run}/rerun-failed-jobs`);
   console.log(`Running again: ${names.join(', ')}`);
 }
