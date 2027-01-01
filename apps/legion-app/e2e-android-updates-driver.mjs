@@ -242,8 +242,9 @@ async function main() {
   await tapNode(/^Paste invite$/i, { label: 'Paste invite button', timeoutMs: 20_000 });
   await waitForNode(/^Invite$/i, { label: 'Invite field label', timeoutMs: 10_000 });
   await sleep(600);
-  // Scroll the form up so the Invite textarea and Pair device button sit comfortably in view.
-  adb(['shell', 'input', 'swipe', '540', '1650', '540', '700', '250']);
+  // Scroll the form up so the Invite textarea and Pair device button sit comfortably in view. The
+  // swipe starts above the keyboard, which would take it for a word written by gliding.
+  adb(['shell', 'input', 'swipe', '540', '1300', '540', '350', '250']);
   await sleep(500);
 
   // Locate the Invite textarea EditText below the "Invite" label (or the last EditText).
@@ -333,7 +334,7 @@ async function main() {
   );
 
   await dismissKeyboardIfShown();
-  await tapNode(/^Pair (device|machine)$/i, { label: 'Pair submit button' });
+  await tapNode(/^Pair (with tower|device|machine)$/i, { label: 'Pair submit button' });
 
   await waitForNode(/^tower$/i, { label: 'tower machine card after pairing', timeoutMs: 30_000 });
   log('Paired successfully with tower');
@@ -447,6 +448,25 @@ async function main() {
     log(`Waiting ${Math.ceil(throttleWaitMs / 1000)}s for Android SilentUpdatePolicy 30s throttle`);
     await sleep(throttleWaitMs);
   }
+
+  // Automatic installs keep an hour's distance from the last install, so leaving now changes nothing.
+  log('Sending Legion to background within an hour of the last install; it must stay on seq2');
+  adb(['shell', 'input', 'keyevent', 'KEYCODE_HOME']);
+  await sleep(10_000);
+  assert.equal(
+    installedVersionCode(),
+    VC2,
+    'Legion installed an update by itself within an hour of the last install',
+  );
+
+  log('Moving the clock of the emulator on by an hour');
+  adb(['root']);
+  adb(['wait-for-device']);
+  adb(['shell', 'settings', 'put', 'global', 'auto_time', '0']);
+  const deviceNow = Number(adb(['shell', 'date', '+%s']).trim());
+  adb(['shell', 'date', `@${deviceNow + 3660}`]);
+  adb(['shell', 'am', 'start', '-W', '-n', ACTIVITY]);
+  await sleep(6000);
 
   log('Sending Legion to background (KEYCODE_HOME) to trigger silent background self-update');
   adb(['shell', 'input', 'keyevent', 'KEYCODE_HOME']);

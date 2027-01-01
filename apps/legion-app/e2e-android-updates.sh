@@ -190,6 +190,9 @@ RUN_DIR="$(mktemp -d "$CACHE_DIR/e2e-updates-run-XXXXXX")"
 chmod 700 "$RUN_DIR"
 
 ARTIFACTS_DIR="$RUN_DIR"
+# Legion refuses to put a binary that others can change, or whose folder they can change, into a
+# forced command, and Ubuntu makes new files and folders writable for the group.
+umask 022
 if [ -n "$BUILD_DIR" ]; then
 	mkdir -p "$BUILD_DIR"
 	chmod 700 "$BUILD_DIR"
@@ -379,7 +382,8 @@ s.on("error", () => process.exit(1));
 	sleep 0.1
 done
 
-INVITE_JSON="$(LEGION_HOME="$NODE_HOME" "$LEGION_BIN" pair --name phone --role operator --host 10.0.2.2 --port "$SSH_PORT" --json)"
+INVITE_JSON="$(LEGION_HOME="$NODE_HOME" "$LEGION_BIN" pair --name phone --role operator --host 10.0.2.2 --port "$SSH_PORT" --json)" \
+	|| die "failed to create pairing invite: $INVITE_JSON"
 INVITE="$(printf '%s' "$INVITE_JSON" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0,"utf8")); console.log(d.invite || "");')"
 [ -n "$INVITE" ] || die "failed to create pairing invite: $INVITE_JSON"
 
