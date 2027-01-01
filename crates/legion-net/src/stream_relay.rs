@@ -3904,8 +3904,7 @@ mod tests {
         let check = RelayAuthCheck::new(
             &host,
             Arc::new(ConfigStore::new(paths.config_dir())),
-            None,
-            Some("phone"),
+            ActsAs::new(None, Some("phone"), "phone"),
             &StreamServeOptions::default(),
             RelayAuthTarget::Tunnel,
         );
