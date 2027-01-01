@@ -146,7 +146,8 @@ the last byte that node took:
 A header is at most 64 MiB long and holds at most 262144 values, the names of its fields counted
 too, because a short value takes some hundred times the memory of its text. A node and a relay stop
 reading at the first value too many and answer `invalid_args`. A transfer stays below both: it sends
-at most 20000 names or entries at once, of about 4 MiB of names.
+at most 20000 names or entries at once, of about 4 MiB of names. Of a header longer than 64 KiB the
+audit log is given the length of each list and not the list.
 
 A `put` or `patch` replaces nothing once its sender has gone away, which can be long after the last
 byte arrived: what is left is to copy the rest of an old file, to sync and to hash. The node stops

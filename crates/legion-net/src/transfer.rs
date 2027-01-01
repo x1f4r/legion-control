@@ -4098,8 +4098,7 @@ impl Conn {
             })?;
             let mut needed = vec![underlying];
             needed.extend(stream::op_also_needs(&op));
-            let mut recorded = header.clone();
-            stream::shorten_ranges(&mut recorded);
+            let recorded = stream::for_audit(&header, false);
             // The other node decides whether the caller may act as this principal, as it does
             // for a forwarded call.
             header["as"] = json!(ctx.principal());

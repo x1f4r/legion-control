@@ -236,6 +236,9 @@ pub const LONGEST_HEADER: usize = 64 * 1024 * 1024;
 /// three for each, and an `unpack` of the 20,000 entries that a transfer sends at once eleven.
 const MOST_VALUES: usize = 4 * MAX_BLOCKS as usize;
 
+/// Of a header longer than this the audit log is told how long its lists are, and not what is in them.
+const LONG_HEADER: usize = 64 * 1024;
+
 /// How much output is gathered before it is written: a file's bytes go out in large writes, and
 /// a listing's lines are not written one by one.
 pub(crate) const OUTPUT_BUFFER: usize = 64 * 1024;
@@ -1004,24 +1007,24 @@ pub fn serve_with_options<R: Read + Send + 'static, W: Write>(
     };
     if let Op::Relay { on, request, hops } = header.op {
         if on == host.name {
-            let (inner_op, _) =
-                match crate::stream_relay::validate_relay_header(host, &on, &request) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
-                        let _ = reply_error(&mut output, &error);
-                        record(
-                            host,
-                            pinned.map(str::to_owned),
-                            door,
-                            device,
-                            "stream.relay",
-                            recorded,
-                            started,
-                            &Err(error.clone()),
-                        );
-                        return Err(error);
-                    }
-                };
+            let (inner_op, _) = match crate::stream_relay::validate_relay_header(host, &on, request)
+            {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let _ = reply_error(&mut output, &error);
+                    record(
+                        host,
+                        pinned.map(str::to_owned),
+                        door,
+                        device,
+                        "stream.relay",
+                        recorded,
+                        started,
+                        &Err(error.clone()),
+                    );
+                    return Err(error);
+                }
+            };
             let local_header = Header {
                 as_principal: header.as_principal,
                 op: inner_op,
@@ -1593,7 +1596,7 @@ pub(crate) fn read_next_header<R: BufRead>(
     if read == 0 {
         return Ok(None);
     }
-    parse_header_bytes(&line).map(Some)
+    parse_header_bytes(line).map(Some)
 }
 
 /// Reads and parses the header line, returning it and the arguments the audit log records.
@@ -1616,7 +1619,7 @@ fn read_header<R: BufRead>(input: &mut R) -> Result<(Header, Value), ErrorBody> 
         )
         .with_hint("Send one JSON object on the first line, such as {\"op\":\"stat\",\"path\":\"~/notes.txt\"}."));
     }
-    parse_header_bytes(&line)
+    parse_header_bytes(line)
 }
 
 /// Reads any JSON value as [`Value`] does, and stops at the first one past as many as are left.
@@ -1713,7 +1716,26 @@ fn header_value(line: &[u8]) -> Result<Value, ErrorBody> {
         })
 }
 
-fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
+/// A header as the audit log is given it: without whom it acts as, and with the length of its
+/// `ranges` instead of them, which would push out the path and everything else the line is there to
+/// say. The same goes for every list of a `long` header.
+pub(crate) fn for_audit(header: &Value, long: bool) -> Value {
+    let Value::Object(fields) = header else {
+        return header.clone();
+    };
+    let kept = fields.iter().filter(|(name, _)| *name != "as");
+    let kept = kept.map(|(name, value)| {
+        let value = match value {
+            Value::Object(_) if name == "request" => for_audit(value, long),
+            Value::Array(items) if long || name == "ranges" => json!(items.len()),
+            _ => value.clone(),
+        };
+        (name.clone(), value)
+    });
+    Value::Object(kept.collect())
+}
+
+fn parse_header_bytes(line: Vec<u8>) -> Result<(Header, Value), ErrorBody> {
     if line.len() > LONGEST_HEADER {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -1721,7 +1743,9 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
         )
         .with_hint("Send the names of a big tree in several operations."));
     }
-    let value = header_value(line)?;
+    let value = header_value(&line)?;
+    let long = line.len() > LONG_HEADER;
+    drop(line);
     let Value::Object(fields) = &value else {
         return Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -1773,7 +1797,8 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
             ));
         }
     }
-    let header: Header = serde_json::from_value(value.clone()).map_err(|error| {
+    let recorded = for_audit(&value, long);
+    let header: Header = serde_json::from_value(value).map_err(|error| {
         ErrorBody::new(
             ErrorCode::InvalidArgs,
             format!("The stream's header does not name an operation it can do: {error}."),
@@ -1781,14 +1806,6 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
         .with_hint("op is one of manifest, stat, stat_blocks, blocks, get, get_ranges, put, patch, pack, unpack, delete, relay and tunnel.")
     })?;
     validate_op_enabled(&header.op)?;
-    let mut recorded = value;
-    if let Value::Object(map) = &mut recorded {
-        map.remove("as");
-        if let Some(Value::Object(req)) = map.get_mut("request") {
-            req.remove("as");
-        }
-    }
-    shorten_ranges(&mut recorded);
     Ok((header, recorded))
 }
 
@@ -1810,18 +1827,6 @@ pub(crate) fn refuse_stray_ranges(
 
 /// Where a header can have `ranges`.
 const RANGES_AT: [&str; 2] = ["/ranges", "/request/ranges"];
-
-/// Leaves only how many `ranges` a header has, for the audit log: a long list would push out the
-/// path and everything else the line is there to say.
-pub(crate) fn shorten_ranges(recorded: &mut Value) {
-    for place in RANGES_AT {
-        if let Some(ranges) = recorded.pointer_mut(place)
-            && let Some(list) = ranges.as_array()
-        {
-            *ranges = json!(list.len());
-        }
-    }
-}
 
 /// Refuses stream operations or move-only `delete` options disabled in this build (when the
 /// `move-between-places` feature is off), matching direct and relayed requests identically.
@@ -5739,13 +5744,26 @@ mod tests {
                 "op": "relay", "protocol": 1, "on": "studio", "hops": 1, "as": "owner",
                 "request": request,
             });
-            let (direct, _) = parsed(&request.to_string()).unwrap();
+            let (direct, recorded) = parsed(&request.to_string()).unwrap();
             assert_eq!(direct.op.name(), request["op"]);
-            let (relay, _) = parsed(&relayed.to_string()).unwrap();
+            // The log is told where it was and how long the list, and not as whom.
+            let mut short = request.clone();
+            short.as_object_mut().unwrap().remove("as");
+            for list in ["names", "entries", "ranges"] {
+                if let Some(items) = request[list].as_array() {
+                    short[list] = json!(items.len());
+                }
+            }
+            assert_eq!(recorded, short);
+            let (relay, recorded) = parsed(&relayed.to_string()).unwrap();
             let Op::Relay { request: inner, .. } = relay.op else {
                 panic!("{relayed}");
             };
             assert!(inner == request);
+            let logged = json!({
+                "op": "relay", "protocol": 1, "on": "studio", "hops": 1, "request": short,
+            });
+            assert_eq!(recorded, logged);
         }
     }
 
