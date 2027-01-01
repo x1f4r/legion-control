@@ -705,14 +705,16 @@ fn build_downstream_header(
     next_hops: u32,
 ) -> Vec<u8> {
     let payload = if chained {
-        json!({
+        let mut relay = json!({
             "protocol": STREAM_PROTOCOL,
             "op": "relay",
             "on": target,
             "hops": next_hops,
             "as": principal,
-            "request": Value::Object(inner_map),
-        })
+        });
+        // Not inside `json!`, which would build it a second time.
+        relay["request"] = Value::Object(inner_map);
+        relay
     } else {
         inner_map.insert("as".to_owned(), Value::String(principal.to_owned()));
         Value::Object(inner_map)
