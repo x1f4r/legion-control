@@ -569,10 +569,10 @@ export function filterEntries(
       }
     }
 
-    if (entry.kind !== 'dir') {
-      if (minSize != null && (entry.size ?? 0) < minSize) return false;
-      if (maxSize != null && (entry.size ?? 0) > maxSize) return false;
-    }
+    // How much is in a folder is not known, so no folder is of a chosen size.
+    if (entry.kind === 'dir' && (minSize != null || maxSize != null)) return false;
+    if (minSize != null && (entry.size ?? 0) < minSize) return false;
+    if (maxSize != null && (entry.size ?? 0) > maxSize) return false;
 
     if (Number.isFinite(afterMs)) {
       const ts = entry.mtime ? Date.parse(entry.mtime) : NaN;
@@ -1199,6 +1199,19 @@ export function sizePresetBounds(preset) {
     default:
       return { min_size: null, max_size: null };
   }
+}
+
+/**
+ * What to ask `fs.find` for the chosen kinds, one request each: it knows a folder by its `kind` and
+ * a file by its category, and takes only what fits both. It knows no size of a folder.
+ */
+export function findRequests(kinds = [], bySize = false) {
+  if (kinds.length === 0) return [{}];
+  const categories = kinds.filter((kind) => kind !== 'folder');
+  return [
+    ...(kinds.includes('folder') && !bySize ? [{ kind: 'dir' }] : []),
+    ...(categories.length > 0 ? [{ categories }] : []),
+  ];
 }
 
 /**

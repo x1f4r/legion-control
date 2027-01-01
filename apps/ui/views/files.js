@@ -24,6 +24,7 @@ import {
   entryIconName,
   extensionFromName,
   filterEntries,
+  findRequests,
   folderDisplayName,
   formatFolderTotal,
   formatPathForDisplay,
@@ -47,6 +48,7 @@ import {
 } from '../lib/files-store.js';
 import { applyPathChange, applyPathRemoved, buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { plainErrorMessage } from '../lib/errors.js';
+import { joinNames } from '../lib/manage.js';
 import { createCoalescedRefetch, STALE_AFTER_MS } from '../lib/folder-changes.js';
 import { formatBytes, formatElapsed, formatRelativeTime, primaryDisk } from '../lib/format.js';
 import {
@@ -1213,15 +1215,13 @@ function useMachineCaps(capsStore, machine, { fallbackTools = [], fallbackAllowe
 function buildOldFindGlob(query) {
   const trimmed = String(query || '').trim();
   if (!trimmed) return null;
-  if (/[*?]/.test(trimmed)) return trimmed;
   const words = trimmed.split(/\s+/).filter(Boolean);
   const longest = words.reduce((a, b) => (b.length > a.length ? b : a), trimmed);
   let pattern = '';
   for (const ch of longest) {
-    if (ch >= 'a' && ch <= 'z') {
-      pattern += `[${ch}${ch.toUpperCase()}]`;
-    } else if (ch >= 'A' && ch <= 'Z') {
-      pattern += `[${ch.toLowerCase()}${ch}]`;
+    const [lower, upper] = [ch.toLowerCase(), ch.toUpperCase()];
+    if (lower !== upper && lower.length === 1 && upper.length === 1) {
+      pattern += `[${lower}${upper}]`;
     } else if ('[]{}*?!\\'.includes(ch)) {
       pattern += `\\${ch}`;
     } else {
@@ -1303,21 +1303,13 @@ function entryTechDetail(entry) {
 /** Says something about a synced folder only when it is not simply up to date. */
 function syncFolderSub(folder) {
   const summary = withCommas(folder.summary);
-  const names = joinMemberNames(folder.members);
+  const names = joinNames((folder.members || []).map((m) => m.machine).filter(Boolean));
   return !summary || /up to date$/i.test(summary) ? names : summary;
 }
 
 /** Sentences that arrive from a machine separate facts with a dot. Here a comma does. */
 function withCommas(sentence) {
   return String(sentence || '').replaceAll(' · ', ', ');
-}
-
-function joinMemberNames(members) {
-  const names = (members || []).map((m) => m.machine).filter(Boolean);
-  if (names.length === 0) return '';
-  if (names.length === 1) return names[0];
-  if (names.length === 2) return `${names[0]} and ${names[1]}`;
-  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 }
 
 // ── Batched lazy thumbnail loader hooks ──────────────────────────────────────────────────────
@@ -3533,9 +3525,11 @@ export function FilesSearchView({
   capsStore = null,
   link,
   technical,
+  showHidden = false,
   thumbCache,
   wide = false,
   onRegisterRefresh = null,
+  onRefreshFleet = null,
   onNavigateFolder,
   onOpenFile,
   onOpenItemSheet = null,
@@ -3561,18 +3555,18 @@ export function FilesSearchView({
     ),
   );
 
-  // What each machine answered: `entries` and `truncated`, or the `error` it failed with.
+  // What each machine answered: `entries`, whether that is all (`searching`, `truncated`,
+  // `outOfTime`), and the `error` it failed with.
   const [hits, setHits] = useState({});
   const [searchRev, setSearchRev] = useState(0);
   const lastSearchRef = useRef('');
   const refreshResolversRef = useRef([]);
 
-  const settleRefreshWaiters = useCallback(() => {
-    const waiters = refreshResolversRef.current;
-    refreshResolversRef.current = [];
-    for (const resolve of waiters) resolve();
-  }, []);
-
+  const checkOffRef = useRef(null);
+  // One that has come on since is found out now, and searched then.
+  checkOffRef.current = () => {
+    if (machines.some((m) => !m.reachable)) onRefreshFleet?.({ background: true, forceOffline: true });
+  };
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
     return onRegisterRefresh(
@@ -3580,6 +3574,7 @@ export function FilesSearchView({
         new Promise((resolve) => {
           refreshResolversRef.current.push(resolve);
           setSearchRev((n) => n + 1);
+          checkOffRef.current();
         }),
     );
   }, [onRegisterRefresh]);
@@ -3617,15 +3612,19 @@ export function FilesSearchView({
     [favourites],
   );
 
-  const onlineMachines = useMemo(() => machines.filter((m) => m.reachable), [machines]);
-  const offMachines = useMemo(() => machines.filter((m) => !m.reachable), [machines]);
-  const machineOrder = scopeMachine ? [scopeMachine] : onlineMachines.map((m) => m.name);
+  // One that has not said yet whether it is on is asked too, or it would be left out without a word.
+  const isAsked = (m) => m.reachable || m.asking;
+  const refused = machines.filter((m) => !isAsked(m) && machineRefused(m)).map((m) => m.name);
+  const off = machines.filter((m) => !isAsked(m) && !machineRefused(m)).map((m) => m.name);
+  const requests = findRequests(kinds, Boolean(size));
+  const machineOrder =
+    requests.length === 0 ? [] : scopeMachine ? [scopeMachine] : machines.filter(isAsked).map((m) => m.name);
   const searchedKey = machineOrder.join(',');
   const hasCriteria = Boolean(q.trim() || kinds.length > 0 || size || changed);
 
   useEffect(() => {
     // The same search again keeps what it found until the new answers arrive. Another one starts empty.
-    const search = JSON.stringify([q.trim(), kindsKey, size, changed, scopeMachine, scopePath]);
+    const search = JSON.stringify([q.trim(), kindsKey, size, changed, showHidden, scopeMachine, scopePath]);
     const again = search === lastSearchRef.current;
     lastSearchRef.current = search;
     setHits((prev) =>
@@ -3635,8 +3634,10 @@ export function FilesSearchView({
           )
         : {},
     );
+    // A refresh waits for the search on the screen, and not for one that was replaced.
+    const settle = () => refreshResolversRef.current.splice(0).forEach((resolve) => resolve());
     if (!hasCriteria) {
-      settleRefreshWaiters();
+      settle();
       return undefined;
     }
     const ctrl = new AbortController();
@@ -3644,98 +3645,102 @@ export function FilesSearchView({
     const { min_size, max_size } = sizePresetBounds(size);
     const modified_after = changedPresetCutoff(changed);
 
-    const buildArgsForMachine = (basePath, mCaps) => {
-      if (mCaps?.hasFindEnhanced) {
-        const args = { path: basePath, limit: 100 };
-        if (q.trim()) args.name = q.trim();
-        if (kinds.length > 0) {
-          const fileCats = kinds.filter((k) => k !== 'folder');
-          if (kinds.length === 1 && kinds[0] === 'folder') {
-            args.kind = 'dir';
-          } else if (fileCats.length > 0) {
-            args.categories = fileCats;
-          }
-        }
-        if (mCaps.hasFindFilters) {
-          if (min_size != null) args.min_size = min_size;
-          if (max_size != null) args.max_size = max_size;
-          if (modified_after) args.modified_after = modified_after;
-        }
+    const basePath = (scopeMachine && scopePath) || '~';
+    const buildArgs = (mCaps) => {
+      if (!mCaps?.hasFindEnhanced) {
+        // Older node degrade: basic glob/kind + client-side filtering.
+        const args = { path: basePath, limit: 300 };
+        const glob = buildOldFindGlob(q);
+        if (glob) args.glob = glob;
+        if (kindsKey === 'folder') args.kind = 'dir';
+        // It has one switch for hidden files and for what Git ignores.
+        if (showHidden) args.ignore = false;
+        return [args];
+      }
+      const args = { path: basePath, limit: 100, hidden: showHidden };
+      if (q.trim()) args.name = q.trim();
+      if (mCaps.hasFindFilters) {
+        if (min_size != null) args.min_size = min_size;
+        if (max_size != null) args.max_size = max_size;
+        if (modified_after) args.modified_after = modified_after;
+      }
+      return requests.map((request) => ({ ...args, ...request }));
+    };
+
+    const searchMachine = async (mName, showFirst) => {
+      if (capsStore) await capsStore.ensure(mName, { signal: ctrl.signal });
+      const mCaps = capsStore ? capsStore.fileCapabilities(mName) : caps;
+      const find = async (more = {}) => {
+        const answers = await Promise.all(
+          buildArgs(mCaps).map(async (own) => {
+            const args = { ...own, ...more };
+            if (!capsStore) return link.call('fs.find', args, { on: mName, signal: ctrl.signal });
+            // Each machine gets only what its own version understands.
+            const optional = Object.keys(args).filter((key) => key !== 'path');
+            return (await capsStore.call('fs.find', args, { on: mName, optional, signal: ctrl.signal })).value;
+          }),
+        );
         return {
-          args,
-          optional: [
-            'name',
-            'categories',
-            'kind',
-            'min_size',
-            'max_size',
-            'modified_after',
-            'sort',
-            'order',
-            'hidden',
-            'budget_ms',
-          ],
+          entries: filterEntries(
+            normalizeFindEntries(answers.flatMap((res) => res?.matches || res?.entries || [])),
+            {
+              hidden: showHidden,
+              query: q.trim(),
+              categories: kinds,
+              minSize: min_size,
+              maxSize: max_size,
+              modifiedAfter: modified_after,
+            },
+          ),
+          truncated: answers.some((res) => res?.truncated),
+          outOfTime: answers.some((res) => res?.reason === 'time'),
         };
+      };
+      const first = await find();
+      if (first.truncated || !mCaps?.hasFindEnhanced) return first;
+      // So far it passed over what Git ignores and other drives. That comes last, so that it does
+      // not crowd out the rest.
+      if (first.entries.length > 0) showFirst({ ...first, searching: true });
+      let rest;
+      try {
+        rest = await find({ ignore: false, cross_filesystems: true });
+      } catch (error) {
+        if (first.entries.length === 0) throw error;
+        return { ...first, truncated: true, outOfTime: true };
       }
-      // Older node degrade: basic glob/kind + client-side filtering.
-      const args = { path: basePath, limit: 300 };
-      const glob = buildOldFindGlob(q);
-      if (glob) args.glob = glob;
-      if (kinds.length === 1 && kinds[0] === 'folder') args.kind = 'dir';
-      return { args, optional: ['glob', 'kind'] };
-    };
-
-    const filterClient = (rawRes) => {
-      const normalized = normalizeFindEntries(rawRes?.matches || rawRes?.entries || []);
-      return filterEntries(normalized, {
-        hidden: false,
-        query: q.trim(),
-        categories: kinds,
-        minSize: min_size,
-        maxSize: max_size,
-        modifiedAfter: modified_after,
-      });
-    };
-
-    const searchOneMachine = async (mName, basePath) => {
-      if (!capsStore) {
-        const { args } = buildArgsForMachine(basePath, caps);
-        return link.call('fs.find', args, { on: mName, signal: ctrl.signal });
-      }
-      // Each machine gets only what its own version understands.
-      await capsStore.ensure(mName, { signal: ctrl.signal });
-      const { args, optional } = buildArgsForMachine(basePath, capsStore.fileCapabilities(mName));
-      const outcome = await capsStore.call('fs.find', args, { on: mName, optional, signal: ctrl.signal });
-      return outcome.value;
+      const seen = new Set(first.entries.map((entry) => entry.path));
+      return { ...rest, entries: [...first.entries, ...rest.entries.filter((entry) => !seen.has(entry.path))] };
     };
 
     Promise.all(
       machineOrder.map(async (mName) => {
-        let hit;
+        const show = (hit) => {
+          if (!ctrl.signal.aborted) setHits((prev) => ({ ...prev, [mName]: { ...prev[mName], searching: false, ...hit } }));
+        };
         try {
-          const res = await searchOneMachine(mName, (scopeMachine && scopePath) || '~');
-          hit = { entries: filterClient(res), truncated: Boolean(res?.truncated) };
+          show(await searchMachine(mName, show));
         } catch (error) {
-          hit = { error };
+          show({ error });
         }
-        if (!ctrl.signal.aborted) setHits((prev) => ({ ...prev, [mName]: { ...prev[mName], ...hit } }));
       }),
     ).then(() => {
-      if (!ctrl.signal.aborted) settleRefreshWaiters();
+      if (!ctrl.signal.aborted) settle();
     });
 
-    return () => {
-      ctrl.abort();
-      settleRefreshWaiters();
-    };
-  }, [q, kindsKey, size, changed, scopeMachine, scopePath, searchedKey, capsStore, link, searchRev, settleRefreshWaiters]);
+    return () => ctrl.abort();
+  }, [q, kindsKey, size, changed, showHidden, scopeMachine, scopePath, searchedKey, capsStore, link, searchRev]);
 
-  const answered = machineOrder.filter((mName) => hits[mName]?.entries);
+  useEffect(() => () => refreshResolversRef.current.splice(0).forEach((resolve) => resolve()), []);
+
   const failed = machineOrder.filter((mName) => hits[mName]?.error);
-  const totalMatches = answered.reduce((sum, mName) => sum + hits[mName].entries.length, 0);
+  const answered = machineOrder.filter((mName) => hits[mName]?.entries && !hits[mName].error);
+  const withMatches = machineOrder.filter((mName) => hits[mName]?.entries?.length > 0);
+  const totalMatches = withMatches.reduce((sum, mName) => sum + hits[mName].entries.length, 0);
+  const isSearching = machineOrder.some((mName) => !hits[mName] || hits[mName].searching);
+  const more = isSearching || withMatches.some((mName) => hits[mName].truncated);
   useEffect(() => {
-    onResultCountChange?.({ count: totalMatches, machineCount: answered.length });
-  }, [totalMatches, answered.length]);
+    onResultCountChange?.({ count: totalMatches, machineCount: withMatches.length, more });
+  }, [totalMatches, withMatches.length, more]);
 
   const activeKinds = new Set(kinds);
   const hasMoreFilters = Boolean(size || changed);
@@ -3786,11 +3791,10 @@ export function FilesSearchView({
   }
 
   // No machines at all means that the list of them is still on its way.
-  const nothingYet = machineOrder.length > 0 ? !machineOrder.some((mName) => hits[mName]) : machines.length === 0;
+  const nothingYet = machineOrder.length > 0 ? !machineOrder.some((mName) => hits[mName]) : requests.length > 0 && machines.length === 0;
   // A search that ran out of time without a match has not shown that there is none.
   const cutShort = answered.filter((mName) => hits[mName].truncated && hits[mName].entries.length === 0);
-  const nothingFound =
-    answered.length > 0 && totalMatches === 0 && cutShort.length === 0 && machineOrder.every((mName) => hits[mName]);
+  const nothingFound = answered.length > 0 && totalMatches === 0 && cutShort.length === 0 && !isSearching;
   const hasActiveFilters = kinds.length > 0 || Boolean(size) || Boolean(changed);
 
   return html`
@@ -3799,7 +3803,7 @@ export function FilesSearchView({
       ${failed.length > 0
         ? html`<${Notice}
             error=${hits[failed[0]].error}
-            title=${`Could not search ${joinMemberNames(failed.map((machine) => ({ machine })))}.`}
+            title=${`Could not search ${joinNames(failed)}.`}
             hint=${failed.length === 1 ? plainErrorMessage(hits[failed[0]].error, '', { technical }) : null}
             technical=${technical}
             onRetry=${() => setSearchRev((n) => n + 1)}
@@ -3820,7 +3824,7 @@ export function FilesSearchView({
                   </a>
                 `}
               >
-                Nothing found. Try a shorter word or fewer filters.
+                ${failed.length > 0 ? `Nothing found on ${joinNames(answered)}.` : 'Nothing found.'} Try a shorter word or fewer filters.${showHidden ? '' : ' Hidden files were not searched.'}
               <//>
             `
           : machineOrder.map((mName) => {
@@ -3867,7 +3871,7 @@ export function FilesSearchView({
                             e.preventDefault();
                             if (searchLongPress.consumeFired()) return;
                             if (entry.kind === 'dir') onNavigateFolder(mName, entry.path);
-                            else onOpenFile(mName, entry, items);
+                            else onOpenFile(mName, entry, items, hits[mName].truncated || hits[mName].searching);
                           }}
                         >
                           <${EntryThumb} entry=${entry} thumbUrl=${thumbUrl} starred=${starred} />
@@ -3895,9 +3899,13 @@ export function FilesSearchView({
                       `;
                     })}
                   <//>
-                  ${hits[mName].truncated
-                    ? html`<p class="search-note">Showing the first ${items.length} matches on ${mName}. Narrow your search to see more.</p>`
-                    : null}
+                  ${hits[mName].searching
+                    ? html`<p class="search-note late">Searching…</p>`
+                    : hits[mName].outOfTime
+                      ? html`<p class="search-note">Not all of ${mName} was searched. Try a smaller folder.</p>`
+                      : hits[mName].truncated
+                        ? html`<p class="search-note">Showing the first ${items.length} matches on ${mName}. Narrow your search to see more.</p>`
+                        : null}
                 </div>
               `;
             })}
@@ -3905,17 +3913,21 @@ export function FilesSearchView({
       ${cutShort.length > 0
         ? html`
             <p class="search-note">
-              ${`Found nothing on ${joinMemberNames(cutShort.map((machine) => ({ machine })))}, but not all of it was searched. Try a smaller folder.`}
+              ${`Found nothing on ${joinNames(cutShort)}, but not all of it was searched. Try a smaller folder.`}
             </p>
           `
         : null}
-      ${!scopeMachine && offMachines.length > 0
+      ${kinds.includes('folder') && size
+        ? html`<p class="search-note">Folders are left out, because their size is not known.</p>`
+        : null}
+      ${!scopeMachine && requests.length > 0
         ? html`
-            <p class="search-note">
-              ${offMachines.length === 1
-                ? `${offMachines[0].name} is off and was not searched.`
-                : `${joinMemberNames(offMachines.map((m) => ({ machine: m.name })))} are off and were not searched.`}
-            </p>
+            ${off.length > 0
+              ? html`<p class="search-note">${joinNames(off)} ${off.length === 1 ? 'is off and was' : 'are off and were'} not searched.</p>`
+              : null}
+            ${refused.length > 0
+              ? html`<p class="search-note">${joinNames(refused)} refused this device and ${refused.length === 1 ? 'was' : 'were'} not searched.</p>`
+              : null}
           `
         : null}
     </div>
@@ -5512,9 +5524,11 @@ export function FilesView({
           capsStore=${capsStore}
           link=${link}
           technical=${technical}
+          showHidden=${filesState.showHidden}
           thumbCache=${thumbCache}
           wide=${wide}
           onRegisterRefresh=${onRegisterRefresh}
+          onRefreshFleet=${onRefreshFleet}
           onNavigateFolder=${navigateFolder}
           onOpenFile=${openFile}
           onOpenItemSheet=${openItemSheet}
@@ -5772,7 +5786,7 @@ export function FilesView({
         ? `Search in ${folderDisplayName(route.path, { technical })}`
         : 'Search all machines';
       rightTitle = 'Search';
-      rightFact = wideSearchSummary.count > 0 ? `${wideSearchSummary.count} found` : null;
+      rightFact = wideSearchSummary.count > 0 ? `${wideSearchSummary.count}${wideSearchSummary.more ? '+' : ''} found` : null;
       rightTools = html`
         <div class="files-wide-tools">
           <input

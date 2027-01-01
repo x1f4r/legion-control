@@ -16,6 +16,7 @@ import {
   extractThumbMap,
   filesFallbackBackRoute,
   filterEntries,
+  findRequests,
   folderDisplayName,
   formatFolderTotal,
   formatPathForDisplay,
@@ -339,6 +340,15 @@ test('filterEntries, shouldDefaultToGrid, and selection helpers behave accuratel
     filterEntries(entries, { query: 'arr mp4' }).map((e) => e.name),
     ['Arrival.mp4'],
   );
+  // How much is in a folder is not known, so it is neither small nor large.
+  assert.deepEqual(
+    filterEntries(entries, { maxSize: 5000 }).map((e) => e.name),
+    ['IMG_1.jpg', 'notes.txt'],
+  );
+  assert.deepEqual(findRequests([]), [{}]);
+  assert.deepEqual(findRequests(['folder', 'image']), [{ kind: 'dir' }, { categories: ['image'] }]);
+  assert.deepEqual(findRequests(['folder', 'image'], true), [{ categories: ['image'] }]);
+  assert.deepEqual(findRequests(['folder'], true), []);
   assert.equal(shouldDefaultToGrid(entries), true);
   assert.equal(
     shouldDefaultToGrid([
