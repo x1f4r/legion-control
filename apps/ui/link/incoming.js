@@ -89,5 +89,8 @@ export function createIncoming({
     },
   };
 
-  return { share, offer };
+  /** Lets go of what is held, when whoever handed it over is no longer signed in. */
+  const clear = () => (held = null);
+
+  return { share, offer, clear };
 }

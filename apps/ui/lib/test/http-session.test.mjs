@@ -11,6 +11,7 @@ const NEW = 'lgn_new';
 async function atDoor(stored, run) {
   const before = { fetch: globalThis.fetch, localStorage: globalThis.localStorage, window: globalThis.window };
   const store = new Map(Object.entries(stored));
+  let arrived = 0;
   const door = { calls: [], down: false, store, before: async () => {} };
   const json = (status, value) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
   globalThis.localStorage = {
@@ -18,7 +19,10 @@ async function atDoor(stored, run) {
     setItem: (key, value) => store.set(key, String(value)),
     removeItem: (key) => store.delete(key),
   };
-  globalThis.window = { location: { origin: 'http://127.0.0.1:4433' } };
+  globalThis.window = Object.assign(new EventTarget(), {
+    location: { origin: 'http://127.0.0.1:4433', hash: '' },
+    document: { visibilityState: 'visible', documentElement: { toggleAttribute() {} } },
+  });
   globalThis.fetch = async (url, init) => {
     if (door.down) throw new TypeError('Failed to fetch');
     if (url === '/v1/health') return json(200, { node: 'tower' });
@@ -28,7 +32,8 @@ async function atDoor(stored, run) {
     await door.before(call);
     if (![OLD, NEW].includes(bearer)) return json(401, { code: 'denied', message: 'Unknown token.' });
     if (call.tool === 'meta.whoami') return json(200, { node: 'tower', principal: bearer, role: 'operator' });
-    return json(200, call.tool === 'fs.write' ? { size: 2 * 1024 * 1024 } : {});
+    if (call.tool === 'fs.write') arrived += Buffer.from(call.args.content, 'base64').length;
+    return json(200, { size: arrived });
   };
   try {
     await run(createHttpLink({ retryDelayMs: 0 }), door);
@@ -73,5 +78,53 @@ test('an answer that comes after forgetting leaves nothing behind', async () => 
     answer();
     await asked;
     assert.deepEqual([...door.store], []);
+  });
+});
+
+/** Drops a file on the page, as a person does. */
+function drop(name) {
+  const file = new File(['x'], name);
+  const dataTransfer = { types: ['Files'], items: [{ kind: 'file', getAsFile: () => file }] };
+  window.dispatchEvent(Object.assign(new Event('drop'), { dataTransfer }));
+}
+
+const until = async (holds) => {
+  while (!(await holds())) await new Promise((resolve) => setTimeout(resolve, 1));
+};
+
+for (const [name, leave] of [
+  ['forgetting', (link) => link.forget()],
+  ['another token', (link) => link.setToken(NEW)],
+]) {
+  test(`${name} ends the uploads and lets go of the files of whoever was signed in`, async () => {
+    await atDoor(known, async (link, door) => {
+      link.attachToPage();
+      drop('dropped.txt');
+      await until(() => link.share.pending());
+      const files = [new File([new Uint8Array(5 * 1024 * 1024)], 'film.mkv')];
+      const { id } = await link.upload({ machine: 'tower', dir: '~', files });
+      await until(() => door.calls.some((call) => call.tool === 'fs.write'));
+      await link.transferControl(id, 'pause');
+
+      await leave(link);
+      assert.deepEqual(await link.transfers(), []);
+      assert.equal(await link.share.pending(), null);
+      await link.setToken(NEW);
+      await assert.rejects(link.transferControl(id, 'resume'), { code: 'not_found' });
+      await until(() => door.calls.some((call) => call.tool === 'fs.remove'));
+      const sent = door.calls.filter((call) => call.tool.startsWith('fs.'));
+      assert.deepEqual([...new Set(sent.map((call) => call.bearer))], [OLD], 'also what clears up after it');
+      assert.deepEqual(await link.transfers(), []);
+    });
+  });
+}
+
+test('files dropped before signing in are still there after it', async () => {
+  await atDoor({}, async (link) => {
+    link.attachToPage();
+    drop('dropped.txt');
+    await until(() => link.share.pending());
+    await link.setToken(NEW);
+    assert.equal((await link.share.pending()).count, 1);
   });
 });

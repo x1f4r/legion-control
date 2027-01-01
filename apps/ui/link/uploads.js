@@ -113,11 +113,13 @@ const PAUSED = Symbol('paused');
 const notWhole = () => ({ code: 'conflict', message: 'The file did not arrive whole.', hint: 'Try again.' });
 
 /**
- * @param {{ call: Function, pick?: typeof pickFiles, now?: () => number, wait?: (ms: number) => Promise<void>, onSettled?: (items: object[]) => void }} options
+ * @param {{ call?: Function, connection?: () => Function, pick?: typeof pickFiles, now?: () => number, wait?: (ms: number) => Promise<void>, onSettled?: (items: object[]) => void }} options
+ *   `connection` gives the `call` of whoever is signed in now, which an upload keeps to its end.
  *   `onSettled` hears about a batch once nothing of it is left to do.
  */
 export function createUploads({
   call,
+  connection = () => call,
   pick = pickFiles,
   now = () => Date.now(),
   wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -152,6 +154,7 @@ export function createUploads({
 
   function setState(job, state, extra = {}) {
     Object.assign(job.item, { state, error: null, rate: null }, extra);
+    if (!jobs.includes(job)) return;
     if (TERMINAL.has(state)) job.item.finished = new Date(now()).toISOString();
     notify();
     if (!TERMINAL.has(state)) return;
@@ -191,7 +194,7 @@ export function createUploads({
   }
 
   const tool = (job, name, args) =>
-    call(name, args, { on: job.item.machine, signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
+    job.call(name, args, { on: job.item.machine, signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
 
   /** Calls a tool whose repetition does no harm until it answers. */
   async function ask(job, name, args) {
@@ -444,11 +447,13 @@ export function createUploads({
   async function upload({ machine, dir, files = null, folder = false } = {}) {
     const groups = groupUploads(files || (await pick({ folder })));
     if (groups.length === 0) return null;
+    const mine = connection();
     const batch = `browser-batch-${(sequence += 1)}`;
     const ids = groups.map((group) => {
       const id = `browser-up-${(sequence += 1)}`;
       const loose = group.folder ? null : group.files[0].file;
       jobs.push({
+        call: mine,
         group,
         dir: dir || '~',
         root: null,
@@ -513,6 +518,17 @@ export function createUploads({
     onTransferEvent(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+    /** Stops every upload and forgets it, when whoever started them is no longer signed in. */
+    clear() {
+      const stopped = jobs;
+      jobs = [];
+      for (const job of stopped) {
+        job.cancelled = true;
+        wakeUp(job);
+        if (!job.started) removeParts(job);
+      }
+      notify();
     },
     /** Asks again at once wherever an upload waits for a lost connection. */
     retryNow: () => jobs.forEach(wakeUp),

@@ -647,7 +647,9 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         }
       );
     }
-    if (trimmed !== (token || readToken())) {
+    const previous = token || readToken();
+    if (trimmed !== previous) {
+      if (previous) dropWork();
       token = trimmed;
       writeToken(trimmed);
       keep(nextState.nodes[0]);
@@ -655,9 +657,16 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     return nextState;
   }
 
-  async function forget() {
-    token = '';
+  /** Files someone chose are never sent in the name of whoever signs in next. */
+  function dropWork() {
+    uploads.clear();
+    incoming.clear();
     cachedLocalTools = null;
+  }
+
+  async function forget() {
+    dropWork();
+    token = '';
     writeToken('');
     writeLastNode(null);
     await forgetInterface();
@@ -791,7 +800,10 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
   const browserImmersive = createBrowserImmersive();
 
   const uploads = createUploads({
-    call,
+    connection() {
+      const bearer = token || readToken();
+      return (...args) => callAs(bearer, ...args);
+    },
     async pick(options) {
       const files = await pickFiles(options);
       if (files.length > 0) askToNotify();
