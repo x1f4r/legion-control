@@ -430,7 +430,7 @@ command = ["ssh", "-F", "$FLEET_SSH_CFG", "tower", "legion", "rpc"]
 EOF
 
 PENALTIES_LINE=""
-if "$SSHD_BIN" -T -o PerSourcePenalties=no -h "$HOST_KEY_A" >/dev/null 2>&1; then
+if "$SSHD_BIN" -T -f /dev/null -o PerSourcePenalties=no -h "$HOST_KEY_A" >/dev/null 2>&1; then
 	PENALTIES_LINE="PerSourcePenalties no"
 fi
 

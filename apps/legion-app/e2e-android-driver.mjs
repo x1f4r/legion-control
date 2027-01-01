@@ -1022,7 +1022,7 @@ async function runTabletSuite() {
   await page.waitForFunction(
     () => {
       const text = document.body.innerText || '';
-      return /health/i.test(text) && text.includes('Processor') && text.includes('tower') && text.includes('pi');
+      return text.includes('Overview') && text.includes('Processor') && text.includes('tower') && text.includes('pi');
     },
     null,
     { timeout: 20000 },
