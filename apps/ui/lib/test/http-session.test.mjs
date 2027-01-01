@@ -12,7 +12,7 @@ async function atDoor(stored, run) {
   const before = { fetch: globalThis.fetch, localStorage: globalThis.localStorage, window: globalThis.window };
   const store = new Map(Object.entries(stored));
   let arrived = 0;
-  const door = { calls: [], down: false, store, before: async () => {} };
+  const door = { calls: [], down: false, store, reloads: 0, before: async () => {}, answer: () => null };
   const json = (status, value) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
   globalThis.localStorage = {
     getItem: (key) => store.get(key) ?? null,
@@ -20,16 +20,18 @@ async function atDoor(stored, run) {
     removeItem: (key) => store.delete(key),
   };
   globalThis.window = Object.assign(new EventTarget(), {
-    location: { origin: 'http://127.0.0.1:4433', hash: '' },
+    location: { origin: 'http://127.0.0.1:4433', hash: '', reload: () => (door.reloads += 1) },
     document: { visibilityState: 'visible', documentElement: { toggleAttribute() {} } },
   });
   globalThis.fetch = async (url, init) => {
     if (door.down) throw new TypeError('Failed to fetch');
     if (url === '/v1/health') return json(200, { node: 'tower' });
     const bearer = init.headers.Authorization.replace('Bearer ', '');
-    const call = { bearer, ...JSON.parse(await new Response(init.body).text()) };
+    const call = { bearer, ...(init.body ? JSON.parse(await new Response(init.body).text()) : { tool: url }) };
     door.calls.push(call);
     await door.before(call);
+    const special = door.answer(call);
+    if (special) return special;
     if (![OLD, NEW].includes(bearer)) return json(401, { code: 'denied', message: 'Unknown token.' });
     if (call.tool === 'meta.whoami') return json(200, { node: 'tower', principal: bearer, role: 'operator' });
     if (call.tool === 'fs.write') arrived += Buffer.from(call.args.content, 'base64').length;
@@ -126,5 +128,47 @@ test('files dropped before signing in are still there after it', async () => {
     await until(() => link.share.pending());
     await link.setToken(NEW);
     assert.equal((await link.share.pending()).count, 1);
+  });
+});
+
+const cutOff = () => new Response('{"size":', { status: 200, headers: { 'content-type': 'application/json' } });
+
+test('an answer that cannot be read is a lost one, never a success', async () => {
+  await atDoor(known, async (link, door) => {
+    door.answer = cutOff;
+    await assert.rejects(link.call('fs.write', { path: '~/a', content: '' }), { code: 'unreachable' });
+    await assert.rejects(link.tools(), { code: 'unreachable' });
+    const away = await link.state();
+    assert.deepEqual([away.ready, away.nodes[0].reachable], [true, false]);
+
+    door.answer = () => {
+      const body = new ReadableStream({ pull: (stream) => stream.error(new DOMException('Stopped.', 'AbortError')) });
+      return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    await assert.rejects(link.call('fs.write', { path: '~/a', content: '' }), { code: 'cancelled' });
+
+    door.answer = () => new Response('null', { status: 200 });
+    assert.equal(await link.call('fs.write', { path: '~/a', content: '' }), null, 'an empty answer is one');
+  });
+});
+
+test('a small upload whose answer was cut off is looked up before it counts', async () => {
+  await atDoor(known, async (link, door) => {
+    let written = null;
+    door.answer = (call) => {
+      if (call.tool === 'fs.write' && written === null) {
+        written = call.args.content;
+        return cutOff();
+      }
+      if (call.tool === 'fs.write') return new Response('{"code":"exists","message":"It exists."}', { status: 409 });
+      if (call.tool === 'fs.read') return new Response(JSON.stringify({ content: written }));
+      if (call.tool === 'fs.stat') return new Response('{"size":1}');
+      return null;
+    };
+    const { id } = await link.upload({ machine: 'tower', dir: '~', files: [new File(['x'], 'a.txt')] });
+    const item = async () => (await link.transfers()).find((each) => each.id === id);
+    await until(async () => ['done', 'failed'].includes((await item()).state));
+    assert.deepEqual([(await item()).state, (await item()).path], ['done', '~/a.txt']);
+    assert.ok(door.calls.some((call) => call.tool === 'fs.read'));
   });
 });

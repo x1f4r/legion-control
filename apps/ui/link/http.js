@@ -153,6 +153,22 @@ function toError(body, status) {
   };
 }
 
+/**
+ * The JSON of an answer, or null for an error that carries none. A success that broke off says as
+ * little about what happened as an answer that never came.
+ */
+async function readAnswer(res) {
+  try {
+    return await res.json();
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw { code: 'cancelled', message: 'The call was cancelled.', hint: null, machine: null };
+    }
+    if (!res.ok) return null;
+    throw { code: 'unreachable', message: 'The answer did not arrive whole.', hint: 'Try again.', machine: null };
+  }
+}
+
 function readToken() {
   try {
     return localStorage.getItem(TOKEN_KEY) || '';
@@ -468,12 +484,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       };
     }
 
-    let parsed = null;
-    try {
-      parsed = await res.json();
-    } catch {
-      parsed = null;
-    }
+    const parsed = await readAnswer(res);
 
     if (res.ok || isFanOut(parsed)) {
       const answer = fanOutFromServer(parsed);
@@ -518,12 +529,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         machine: null,
       };
     }
-    let parsed = null;
-    try {
-      parsed = await res.json();
-    } catch {
-      parsed = null;
-    }
+    const parsed = await readAnswer(res);
     if (!res.ok) throw toError(parsed, res.status);
     if (localNodeName) clearContentUnsupported([localNodeName]);
     const list = Array.isArray(parsed?.tools) ? parsed.tools : [];
@@ -731,12 +737,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       };
     }
 
-    let parsed = null;
-    try {
-      parsed = await res.json();
-    } catch {
-      parsed = null;
-    }
+    const parsed = await readAnswer(res);
     if (!res.ok) {
       const err = toError(parsed, res.status);
       if (marksContentUnsupported(err)) {

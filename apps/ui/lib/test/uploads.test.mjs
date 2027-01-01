@@ -341,3 +341,19 @@ test('a name keeps every backslash on Unix, also one in front that hides a paren
   assert.deepEqual([...machine.files.keys()].sort(), ['/home/me/\\..', '/home/me/folder/\\../file']);
   assert.ok(machine.dirs.has('/home/me/folder/\\..'));
 });
+
+test('an upload whose size the machine does not confirm is not done', async () => {
+  for (const size of [10, 2 * MIB]) {
+    for (const answer of [null, {}, { size: size - 1 }]) {
+      const machine = fakeMachine();
+      const call = async (tool, ...rest) => {
+        const result = await machine.call(tool, ...rest);
+        return tool === 'fs.write' ? answer : result;
+      };
+      const { uploads, settled } = start({ call });
+      const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('x', bytesOf(size))] });
+      const item = await settled(id);
+      assert.deepEqual([item.state, item.error?.code], ['failed', 'conflict'], `${size} ${JSON.stringify(answer)}`);
+    }
+  }
+});

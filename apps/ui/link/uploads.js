@@ -263,7 +263,8 @@ export function createUploads({
       for (let attempt = 0; ; attempt += 1) {
         checkpoint(job);
         try {
-          await tool(job, 'fs.write', { path, content, encoding: 'base64', mode: 'create' });
+          const written = await tool(job, 'fs.write', { path, content, encoding: 'base64', mode: 'create' });
+          if (written?.size !== file.size) throw notWhole();
           return;
         } catch (err) {
           if (err?.code === 'exists' && attempt > 0) {
@@ -291,7 +292,7 @@ export function createUploads({
       const startedAt = now();
       let size;
       try {
-        ({ size } = await tool(job, 'fs.write', { path: part, content, encoding: 'base64', mode: 'append' }));
+        size = (await tool(job, 'fs.write', { path: part, content, encoding: 'base64', mode: 'append' }))?.size;
         const wanted = Math.min(length * 2, (length * CHUNK_TARGET_MS) / Math.max(1, now() - startedAt));
         if (length >= chunkBytes) chunkBytes = Math.round(Math.max(MIN_CHUNK_BYTES, Math.min(MAX_CHUNK_BYTES, wanted)));
         attempt = 0;
@@ -303,7 +304,7 @@ export function createUploads({
         // All, part or nothing of the piece may have arrived. What is there is the start of it.
         size = (await sizeOnDisk(job, part)) ?? 0;
       }
-      if (size < offset || size > offset + length) throw notWhole();
+      if (!(size >= offset && size <= offset + length)) throw notWhole();
       offset = size;
       progress(job, entry, offset);
     }
