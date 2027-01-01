@@ -27,11 +27,11 @@ use crate::config::validate_machine_name;
 use crate::connector::{PipeHandle, StderrTail};
 use crate::pool::{Fleet, MAX_HOPS, RelayPipe};
 use crate::stream::{
-    CAP_STREAM_RELAY, CAP_STREAM_RELAY_TUNNEL, CAP_STREAM_TUNNEL, GetAuditBucket, GetReady, Header,
-    Host, NextHeader, OPS, OUTPUT_BUFFER, Op, PutReady, QUEUED_CHUNKS, RECHECK_INTERVAL_BYTES,
-    RECHECK_INTERVAL_TIME, RECHECK_POLL_INTERVAL, STREAM_PROTOCOL, StreamServeOptions,
-    check_pairing_not_revoked, gone, machine_or, read_next_header, record_for_target, reply_error,
-    unsupported, validate_op_enabled,
+    ActsAs, CAP_STREAM_RELAY, CAP_STREAM_RELAY_TUNNEL, CAP_STREAM_TUNNEL, GetAuditBucket, GetReady,
+    Header, Host, NextHeader, OPS, OUTPUT_BUFFER, Op, PutReady, QUEUED_CHUNKS,
+    RECHECK_INTERVAL_BYTES, RECHECK_INTERVAL_TIME, RECHECK_POLL_INTERVAL, STREAM_PROTOCOL,
+    StreamServeOptions, check_pairing_not_revoked, gone, machine_or, read_next_header,
+    record_for_target, reply_error, unsupported, validate_op_enabled,
 };
 use crate::stream_tunnel::{authorise_tunnel_relay, validate_tunnel_fields};
 use crate::transfer::MOST_BUSY;
@@ -316,9 +316,8 @@ pub(crate) struct RelayAuthCheck {
     host_name: String,
     paths: Paths,
     config: Arc<ConfigStore>,
-    pinned: Option<String>,
     pairing_id: Option<String>,
-    as_principal: Arc<Mutex<Option<String>>>,
+    acts_as: Arc<Mutex<ActsAs>>,
     target: RelayAuthTarget,
     recheck_bytes: u64,
     recheck_interval: Duration,
@@ -332,8 +331,7 @@ impl RelayAuthCheck {
     pub(crate) fn new(
         host: &Host,
         config: Arc<ConfigStore>,
-        pinned: Option<&str>,
-        as_principal: Option<&str>,
+        acts_as: ActsAs,
         options: &StreamServeOptions,
         target: RelayAuthTarget,
     ) -> Self {
@@ -341,9 +339,8 @@ impl RelayAuthCheck {
             host_name: host.name().to_owned(),
             paths: host.paths().clone(),
             config,
-            pinned: pinned.map(str::to_owned),
             pairing_id: options.pairing_id.clone(),
-            as_principal: Arc::new(Mutex::new(as_principal.map(str::to_owned))),
+            acts_as: Arc::new(Mutex::new(acts_as)),
             target,
             recheck_bytes: options.recheck_bytes.clamp(1, RECHECK_INTERVAL_BYTES),
             recheck_interval: options.recheck_interval.min(RECHECK_INTERVAL_TIME),
@@ -354,10 +351,8 @@ impl RelayAuthCheck {
         }
     }
 
-    fn set_as_principal(&self, as_principal: Option<String>) {
-        if let Ok(mut slot) = self.as_principal.lock() {
-            *slot = as_principal;
-        }
+    fn set_acts_as(&self, acts_as: ActsAs) {
+        *self.acts_as.lock().unwrap_or_else(|p| p.into_inner()) = acts_as;
     }
 
     pub(crate) fn revoke_token(&self) -> &CancellationToken {
@@ -390,9 +385,13 @@ impl RelayAuthCheck {
             .config
             .get::<Policy>()
             .map_err(|err| machine_or(err, &self.host_name))?;
-        let as_principal = self.as_principal.lock().ok().and_then(|slot| slot.clone());
-        let principal = policy
-            .resolve(as_principal.as_deref(), self.pinned.as_deref())
+        let acts_as = self
+            .acts_as
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let principal = acts_as
+            .still(&policy)
             .map_err(|err| machine_or(err, &self.host_name))?;
         match self.target {
             RelayAuthTarget::Tool(needed, also) => {
@@ -404,15 +403,14 @@ impl RelayAuthCheck {
                         input_schema: json!({"type": "object"}),
                     };
                     let _ = policy
-                        .authorize(&principal, &spec, &self.paths)
+                        .authorize(principal, &spec, &self.paths)
                         .map_err(|err| machine_or(err, &self.host_name))?;
                 }
             }
             RelayAuthTarget::Tunnel => {
                 if self.pairing_id.is_none() {
-                    let caller = self
-                        .pinned
-                        .as_deref()
+                    let caller = acts_as
+                        .pinned()
                         .unwrap_or_else(|| policy.default_principal());
                     let (_, caller_role) = policy.role_of(caller);
                     if !caller_role.delegate {
@@ -423,7 +421,7 @@ impl RelayAuthCheck {
                         .with_machine(&self.host_name));
                     }
                 }
-                let (role_name, _) = policy.role_of(&principal);
+                let (role_name, _) = policy.role_of(principal);
                 if role_name == NOBODY {
                     return Err(ErrorBody::new(
                         ErrorCode::Denied,
@@ -882,8 +880,7 @@ pub(crate) fn serve_relay_remote_spawned<R: Read + Send + 'static, W: Write>(
     let auth_check = RelayAuthCheck::new(
         host,
         Arc::clone(&config),
-        pinned,
-        as_principal.as_deref(),
+        ActsAs::new(pinned, as_principal.as_deref(), &principal),
         options,
         auth_target,
     );
@@ -2248,7 +2245,11 @@ async fn relay_keep_open_gets<W: Write>(
             },
         };
 
-        auth_check.set_as_principal(req.as_principal.clone());
+        auth_check.set_acts_as(ActsAs::new(
+            pinned,
+            req.as_principal.as_deref(),
+            &req.principal,
+        ));
         let header_bytes = build_downstream_header(
             &req.inner_map,
             &req.principal,
@@ -3645,8 +3646,7 @@ mod tests {
         let check = RelayAuthCheck::new(
             &host,
             Arc::clone(&config),
-            Some("alice"),
-            None,
+            ActsAs::new(Some("alice"), None, "alice"),
             &StreamServeOptions::default(),
             RelayAuthTarget::Tool(("fs.read", Effect::Read), None),
         );
@@ -3666,5 +3666,36 @@ mod tests {
             .verify_once()
             .expect_err("revoked role must be denied immediately");
         assert_eq!(err.code, ErrorCode::Denied);
+    }
+
+    /// Both may read, so only the right of the one to act as the other makes the difference.
+    #[test]
+    fn relay_auth_check_notices_that_the_caller_may_no_longer_act_as_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().join("legion"));
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let policy = |role: &str| {
+            std::fs::write(
+                paths.config_file("policy.toml"),
+                format!(
+                    "[roles.r]\nallow = [\"fs.read\"]\n\n\
+                     [principals.alice]\nrole = \"{role}\"\n\n[principals.bob]\nrole = \"r\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        policy("owner");
+        let check = RelayAuthCheck::new(
+            &Host::new(paths.clone(), "relay"),
+            Arc::new(ConfigStore::new(paths.config_dir())),
+            ActsAs::new(Some("alice"), Some("bob"), "bob"),
+            &StreamServeOptions::default(),
+            RelayAuthTarget::Tool(("fs.read", Effect::Read), None),
+        );
+        check.verify_once().expect("alice may act as bob");
+        policy("r");
+        let err = check.verify_once().expect_err("she no longer may");
+        assert_eq!(err.code, ErrorCode::Denied);
+        assert!(err.message.contains("no longer act as bob"), "{err:?}");
     }
 }

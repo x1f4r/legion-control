@@ -149,7 +149,10 @@ The file operations are the same permission-checked operations as the `fs.*` too
 because its sender learns whether the old content has the hash they named: here, at every relay it
 passes, and until the end. It is looked at again once the result is hashed, before the file is
 placed or anything is said of the hash, and when it is gone the partial file goes too. The audit log
-keeps the number of ranges, not the list. A `tunnel` grants no access on its own, as everything
+keeps the number of ranges, not the list. Every check that is repeated while bytes
+move, at a relay too, starts over from whom the caller acts as: when the caller may no longer act as
+the principal the operation was started for, it ends, whatever that principal or the caller itself
+may do. A `tunnel` grants no access on its own, as everything
 inside the pipe is authenticated by the target's `sshd` against the caller's own key and forced
 command; the rules below decide only who may open one and where it may lead:
 

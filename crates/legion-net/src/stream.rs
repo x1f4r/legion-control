@@ -1401,8 +1401,7 @@ fn serve_keep_open_gets_with_source<W: Write>(
         match get_range_framed(
             host,
             &config,
-            pinned,
-            header.as_principal.as_deref(),
+            &ActsAs::new(pinned, header.as_principal.as_deref(), &principal),
             &grant,
             options,
             &path,
@@ -1760,6 +1759,47 @@ pub(crate) fn check_pairing_not_revoked(
     Ok(())
 }
 
+/// Whom a stream acts as, and how that came about, so that it can be asked again. The role that
+/// lets a caller act `as` another can be taken away while the stream runs, and the other's own
+/// rights say nothing of that.
+#[derive(Clone, Debug)]
+pub(crate) struct ActsAs {
+    pinned: Option<String>,
+    requested: Option<String>,
+    principal: String,
+}
+
+impl ActsAs {
+    pub(crate) fn new(pinned: Option<&str>, requested: Option<&str>, principal: &str) -> Self {
+        Self {
+            pinned: pinned.map(str::to_owned),
+            requested: requested.map(str::to_owned),
+            principal: principal.to_owned(),
+        }
+    }
+
+    pub(crate) fn pinned(&self) -> Option<&str> {
+        self.pinned.as_deref()
+    }
+
+    /// The principal the stream was started for, if `policy` still gives its caller that one. A
+    /// pinned caller that may no longer act as another resolves to itself, which is not whom the
+    /// stream was allowed for.
+    pub(crate) fn still(&self, policy: &Policy) -> Result<&str, ErrorBody> {
+        let now = policy.resolve(self.requested.as_deref(), self.pinned.as_deref())?;
+        if now == self.principal {
+            return Ok(&self.principal);
+        }
+        Err(ErrorBody::new(
+            ErrorCode::Denied,
+            format!(
+                "{now} may no longer act as {}, so the stream was stopped.",
+                self.principal
+            ),
+        ))
+    }
+}
+
 /// Live permission and device-revocation re-checker run periodically while streaming large files
 /// (every [`RECHECK_INTERVAL_BYTES`] or [`RECHECK_INTERVAL_TIME`], whichever comes first, and even
 /// while a stream is stalled).
@@ -1767,7 +1807,7 @@ pub(crate) fn check_pairing_not_revoked(
 struct StreamAuthCheck {
     paths: Paths,
     config: Arc<ConfigStore>,
-    principal: String,
+    acts_as: ActsAs,
     pairing_id: Option<String>,
     tool: &'static str,
     effect: Effect,
@@ -1796,7 +1836,7 @@ impl StreamAuthCheck {
         Self::with_config(
             host,
             Arc::new(ConfigStore::new(host.paths.config_dir())),
-            grant,
+            &ActsAs::new(Some(grant.principal()), None, grant.principal()),
             pairing_id,
             tool,
             effect,
@@ -1810,7 +1850,7 @@ impl StreamAuthCheck {
     fn with_config(
         host: &Host,
         config: Arc<ConfigStore>,
-        grant: &Grant,
+        acts_as: &ActsAs,
         pairing_id: Option<&str>,
         tool: &'static str,
         effect: Effect,
@@ -1821,7 +1861,7 @@ impl StreamAuthCheck {
         Self {
             paths: host.paths.clone(),
             config,
-            principal: grant.principal().to_owned(),
+            acts_as: acts_as.clone(),
             pairing_id: pairing_id.map(str::to_owned),
             tool,
             effect,
@@ -1851,7 +1891,8 @@ impl StreamAuthCheck {
             effect: self.effect,
             input_schema: json!({"type": "object"}),
         };
-        let live_grant = policy.authorize(&self.principal, &spec, &self.paths)?;
+        let principal = self.acts_as.still(&policy)?;
+        let live_grant = policy.authorize(principal, &spec, &self.paths)?;
         let checked = live_grant.check_path(&self.path, self.access)?;
         if let Some(kind) = self.create_kind {
             live_grant.check_create(&checked, kind, true)?;
@@ -1863,7 +1904,7 @@ impl StreamAuthCheck {
                 ..spec
             };
             policy
-                .authorize(&self.principal, &spec, &self.paths)?
+                .authorize(principal, &spec, &self.paths)?
                 .check_path(&self.path, Access::Read)?;
         }
         Ok(())
@@ -2215,6 +2256,7 @@ fn run<R: Read + Send + 'static, W: Write>(
     input: &mut Option<BufReader<R>>,
     output: &mut BufWriter<W>,
 ) -> Result<(), Failure> {
+    let acts_as = &ActsAs::new(pinned, as_principal, grant.principal());
     let pairing_id = options.pairing_id.as_deref();
     let abort_on_revoke = options.abort_on_revoke.clone();
     match op {
@@ -2232,8 +2274,7 @@ fn run<R: Read + Send + 'static, W: Write>(
         } => stat(
             host,
             config,
-            pinned,
-            as_principal,
+            acts_as,
             pairing_id,
             grant,
             &path,
@@ -2248,16 +2289,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             block,
             length,
         } => blocks(
-            host,
-            config,
-            pinned,
-            as_principal,
-            pairing_id,
-            grant,
-            &path,
-            block,
-            length,
-            output,
+            host, config, acts_as, pairing_id, grant, &path, block, length, output,
         ),
         Op::Get {
             path,
@@ -2266,18 +2298,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             keep_open: _,
             ranges,
         } => get_range_framed(
-            host,
-            config,
-            pinned,
-            as_principal,
-            grant,
-            options,
-            &path,
-            offset,
-            length,
-            ranges,
-            false,
-            None,
+            host, config, acts_as, grant, options, &path, offset, length, ranges, false, None,
             output,
         )
         .map(|_| ()),
@@ -2292,6 +2313,7 @@ fn run<R: Read + Send + 'static, W: Write>(
         } => put(
             host,
             config,
+            acts_as,
             grant,
             options,
             &path,
@@ -2307,6 +2329,7 @@ fn run<R: Read + Send + 'static, W: Write>(
         Op::Pack { root, names } => pack(
             host,
             config,
+            acts_as,
             grant,
             pairing_id,
             abort_on_revoke,
@@ -2319,7 +2342,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             entries,
             if_exists,
         } => unpack(
-            host, config, grant, pairing_id, &root, &entries, if_exists, input, output,
+            host, config, acts_as, grant, pairing_id, &root, &entries, if_exists, input, output,
         ),
         Op::Delete {
             root,
@@ -2499,8 +2522,7 @@ fn write_listing<W: Write>(
 fn stat<W: Write>(
     host: &Host,
     config: &ConfigStore,
-    pinned: Option<&str>,
-    as_principal: Option<&str>,
+    acts_as: &ActsAs,
     pairing_id: Option<&str>,
     grant: &Grant,
     path: &str,
@@ -2619,7 +2641,7 @@ fn stat<W: Write>(
             .unzip();
         let blocks = blocks.filter(|_| whole != expected_hash);
         if blocks.is_some() {
-            recheck_get_access(host, config, pinned, as_principal, pairing_id, asked_for)?;
+            recheck_get_access(host, config, acts_as, pairing_id, asked_for)?;
         }
         StatReply {
             kind: "file".to_owned(),
@@ -2679,8 +2701,7 @@ fn check_block_len(block: u64) -> Result<(), ErrorBody> {
 fn blocks<W: Write>(
     host: &Host,
     config: &ConfigStore,
-    pinned: Option<&str>,
-    as_principal: Option<&str>,
+    acts_as: &ActsAs,
     pairing_id: Option<&str>,
     grant: &Grant,
     path: &str,
@@ -2692,7 +2713,7 @@ fn blocks<W: Write>(
     check_block_len(block)?;
     let length = length.unwrap_or(u64::MAX);
     let read = busy(output, || FileBlocks::read(&checked, block, length))?.map_err(xfer_error)?;
-    recheck_get_access(host, config, pinned, as_principal, pairing_id, path)?;
+    recheck_get_access(host, config, acts_as, pairing_id, path)?;
     reply(
         output,
         &BlocksReply {
@@ -2708,8 +2729,7 @@ fn blocks<W: Write>(
 fn get_range_framed<W: Write>(
     host: &Host,
     config: &Arc<ConfigStore>,
-    pinned: Option<&str>,
-    as_principal: Option<&str>,
+    acts_as: &ActsAs,
     grant: &Grant,
     options: &StreamServeOptions,
     raw_path: &str,
@@ -2741,7 +2761,7 @@ fn get_range_framed<W: Write>(
     let check = StreamAuthCheck::with_config(
         host,
         Arc::clone(config),
-        grant,
+        acts_as,
         options.pairing_id.as_deref(),
         "fs.read",
         Effect::Read,
@@ -2793,8 +2813,7 @@ fn get_range_framed<W: Write>(
             recheck_get_access(
                 host,
                 config,
-                pinned,
-                as_principal,
+                acts_as,
                 options.pairing_id.as_deref(),
                 raw_path,
             )
@@ -2811,14 +2830,13 @@ fn get_range_framed<W: Write>(
     Ok(written)
 }
 
-/// Re-verifies live `policy.toml` authorization for `fs.read` and `Grant::check_path` (plus
+/// Re-verifies whom the caller acts as, live `policy.toml` authorization for `fs.read` and `Grant::check_path` (plus
 /// paired-device status when applicable) during a long `get` so revoking a principal's role,
 /// narrowing its allowed paths, or removing its paired device stops active streams.
 fn recheck_get_access(
     host: &Host,
     config: &ConfigStore,
-    pinned: Option<&str>,
-    as_principal: Option<&str>,
+    acts_as: &ActsAs,
     pairing_id: Option<&str>,
     raw_path: &str,
 ) -> Result<(), ErrorBody> {
@@ -2826,14 +2844,14 @@ fn recheck_get_access(
         check_pairing_not_revoked(config, pid)?;
     }
     let policy = config.get::<Policy>()?;
-    let principal = policy.resolve(as_principal, pinned)?;
+    let principal = acts_as.still(&policy)?;
     let spec = ToolSpec {
         name: "fs.read".to_owned(),
         description: String::new(),
         effect: Effect::Read,
         input_schema: json!({"type": "object"}),
     };
-    let grant = policy.authorize(&principal, &spec, &host.paths)?;
+    let grant = policy.authorize(principal, &spec, &host.paths)?;
     let _ = grant.check_path(raw_path, Access::Read)?;
     Ok(())
 }
@@ -2842,6 +2860,7 @@ fn recheck_get_access(
 fn put<R: Read + Send + 'static, W: Write>(
     host: &Host,
     config: &Arc<ConfigStore>,
+    acts_as: &ActsAs,
     grant: &Grant,
     options: &StreamServeOptions,
     path: &str,
@@ -2915,7 +2934,7 @@ fn put<R: Read + Send + 'static, W: Write>(
     let mut check = StreamAuthCheck::with_config(
         host,
         Arc::clone(config),
-        grant,
+        acts_as,
         options.pairing_id.as_deref(),
         "fs.write",
         Effect::Write,
@@ -3012,7 +3031,7 @@ fn put<R: Read + Send + 'static, W: Write>(
                 }
                 Ok(())
             };
-            let mut still_allowed = || {
+            let still_allowed = || {
                 check_for_feed
                     .verify()
                     .map_err(|source| legion_xfer::Error::PermissionDenied {
@@ -3020,9 +3039,13 @@ fn put<R: Read + Send + 'static, W: Write>(
                         source,
                     })
             };
+            let mut may_read = || still_allowed();
             let mut still_wanted = || {
                 delay_placing_in_tests(&listener);
-                listener.ask().map_err(legion_xfer::Error::from)
+                listener.ask()?;
+                // A big file takes long to sync and hash, in which the right to write can go, too.
+                // With ranges that was just looked at, in `may_read`.
+                if patched { Ok(()) } else { still_allowed() }
             };
             let res = session.finish_asking(
                 hash,
@@ -3030,7 +3053,7 @@ fn put<R: Read + Send + 'static, W: Write>(
                 mode,
                 check_target,
                 PutQuestions {
-                    may_read: patched.then_some(&mut still_allowed),
+                    may_read: patched.then_some(&mut may_read),
                     still_wanted: Some(&mut still_wanted),
                 },
             );
@@ -3100,6 +3123,7 @@ fn delay_placing_in_tests(listener: &Listener) {
 fn pack<W: Write>(
     host: &Host,
     config: &Arc<ConfigStore>,
+    acts_as: &ActsAs,
     grant: &Grant,
     pairing_id: Option<&str>,
     abort_on_revoke: Option<CancellationToken>,
@@ -3144,7 +3168,7 @@ fn pack<W: Write>(
     let check = StreamAuthCheck::with_config(
         host,
         Arc::clone(config),
-        grant,
+        acts_as,
         pairing_id,
         "fs.read",
         Effect::Read,
@@ -3167,6 +3191,7 @@ fn pack<W: Write>(
 fn unpack<R: Read + Send + 'static, W: Write>(
     host: &Host,
     config: &Arc<ConfigStore>,
+    acts_as: &ActsAs,
     grant: &Grant,
     pairing_id: Option<&str>,
     root: &str,
@@ -3225,7 +3250,7 @@ fn unpack<R: Read + Send + 'static, W: Write>(
     let check = StreamAuthCheck::with_config(
         host,
         Arc::clone(config),
-        grant,
+        acts_as,
         pairing_id,
         "fs.write",
         Effect::Write,

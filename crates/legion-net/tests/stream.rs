@@ -868,6 +868,97 @@ fn a_put_that_nobody_waits_for_any_more_leaves_the_old_file() {
     });
 }
 
+/// An output that runs `then` at the first bytes of a file.
+struct Interrupting<F> {
+    then: Option<F>,
+    said: Vec<u8>,
+}
+
+impl<F: FnOnce()> io::Write for Interrupting<F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !buf.starts_with(b"{")
+            && let Some(then) = self.then.take()
+        {
+            then();
+        }
+        let taken = buf.len().min(1024);
+        self.said.extend_from_slice(&buf[..taken]);
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Both the caller and the one it acts as may do all of this, so only that the one may no longer act
+/// as the other can stop it.
+#[test]
+fn losing_the_right_to_act_as_another_ends_what_was_started_as_them() {
+    // Only the owner's role lets a caller act as another.
+    let may = |role: &str| {
+        format!(
+            "[principals.mover]\nrole = \"{role}\"\n\n[principals.\"agent:x\"]\nrole = \"r\"\n\n\
+             [roles.r]\nallow = [\"effect:read\", \"effect:write\"]\n"
+        )
+    };
+    let old = blocky();
+    let mut new = old.clone();
+    new[2 * BLOCK] ^= 1;
+    for what in ["get", "put", "ranges"] {
+        let node = Node::new();
+        node.policy(&may("owner"));
+        let target = node.home().join("projects/f.bin");
+        fs::write(&target, &old).unwrap();
+        let mut header = put_ranges(&new, &json!([[2 * BLOCK, 10]]));
+        let mut body = new[2 * BLOCK..2 * BLOCK + 10].to_vec();
+        match what {
+            "get" => header = json!({"op": "get", "path": "~/projects/f.bin"}),
+            "put" => {
+                header.as_object_mut().unwrap().remove("ranges");
+                body = new.clone();
+            }
+            _ => {}
+        }
+        header["protocol"] = json!(STREAM_PROTOCOL);
+        header["as"] = json!("agent:x");
+        let (policy, alone) = (node.config().join("policy.toml"), may("r"));
+        let revoke = move || fs::write(&policy, &alone).unwrap();
+        // While the last range is still to come.
+        let at_input = (what != "get").then(|| revoke.clone());
+        let input = Interrupted {
+            first: Cursor::new(format!("{header}\n").into_bytes()),
+            then: at_input,
+            rest: Cursor::new(body),
+        };
+        let mut output = Interrupting {
+            then: (what == "get").then_some(revoke),
+            said: Vec::new(),
+        };
+        let options = StreamServeOptions {
+            recheck_bytes: 1,
+            ..StreamServeOptions::default()
+        };
+        let error = serve_with_options(
+            &node.host,
+            Some("mover"),
+            Door::Stream,
+            None,
+            options,
+            input,
+            &mut output,
+        )
+        .expect_err(what);
+        assert_eq!(error.code, ErrorCode::Denied, "{what}: {error:?}");
+        assert!(
+            error.message.contains("mover may no longer act as agent:x"),
+            "{what}: {error:?}"
+        );
+        assert!(output.said.len() < old.len(), "{what}");
+        assert!(fs::read(&target).unwrap() == old, "{what}");
+    }
+}
+
 #[test]
 fn an_old_file_that_changes_during_a_put_with_ranges_fails_its_hash() {
     for shrinks in [false, true] {
