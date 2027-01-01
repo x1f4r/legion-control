@@ -2,8 +2,11 @@
 //! values over and over.
 //!
 //! Every tool's answer goes through here, and only on its way out of this door: the command line,
-//! the HTTP API and other nodes read the tool's own form. Nothing is left out. A list stays as the
-//! tool gave it unless the table is much shorter, since the plain form is easier to read.
+//! the HTTP API and other nodes read the tool's own form. Nothing is left out. The plain form is
+//! easier to read, so an answer keeps it unless its tables make it much shorter, and has either all
+//! of its lists of entries as tables or none.
+
+use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
@@ -12,29 +15,27 @@ const KEY: &str = "tables";
 
 const NOTE: &str = "An object with `columns` and `rows` is a table of entries, with nothing left out. Each row has the values of `columns`, in that order. A row that ends early has the `usual` values in the columns it leaves out. null means that the entry has no such field. Put the `prefix` of a column before each of its values. `also` says how to get a field that has no column.";
 
-/// The least a table has to save, in bytes: more than the note costs.
-const LEAST_SAVED: usize = 500;
-
-/// A list of entries with more fields than this stays as it is: entries that share few of their
-/// fields would become rows of nulls.
-const MOST_COLUMNS: usize = 64;
-
-/// An answer as one line of JSON, its long lists as tables.
+/// An answer as one line of JSON, with its lists of entries as tables when that makes it shorter by
+/// at least a fifth, the note included.
 pub(super) fn text(mut answer: Value) -> String {
-    if !has_rows(&answer)
-        && let Value::Object(fields) = &mut answer
-        // A tool with a field of this name keeps it, and its own form.
-        && !fields.contains_key(KEY)
+    let plain = answer.to_string();
+    // The note needs an object to go into, and a tool with a field called as the note keeps it.
+    if !answer.is_object()
+        || answer.get(KEY).is_some()
+        || has_rows(&answer)
+        || shorten(&mut answer) != Some(true)
     {
-        let mut tables = false;
-        for value in fields.values_mut() {
-            tables |= shorten(value);
-        }
-        if tables {
-            fields.shift_insert(0, KEY.to_owned(), json!(NOTE));
-        }
+        return plain;
     }
-    answer.to_string()
+    if let Value::Object(fields) = &mut answer {
+        fields.shift_insert(0, KEY.to_owned(), json!(NOTE));
+    }
+    let tables = answer.to_string();
+    if tables.len() * 5 <= plain.len() * 4 {
+        tables
+    } else {
+        plain
+    }
 }
 
 /// Whether a tool's own data has an object with `rows`, as the answer of a database has. Next to a
@@ -47,38 +48,31 @@ fn has_rows(value: &Value) -> bool {
     }
 }
 
-/// Turns the long lists in a value into tables, and says whether there was one.
-fn shorten(value: &mut Value) -> bool {
+/// Turns the lists of entries in an answer into tables, and says whether there was one, or nothing
+/// when one of them cannot be a table. A list inside an entry stays as it is.
+fn shorten(value: &mut Value) -> Option<bool> {
     let mut tables = false;
     match value {
         Value::Object(fields) => {
             for field in fields.values_mut() {
-                tables |= shorten(field);
+                tables |= shorten(field)?;
             }
         }
-        Value::Array(entries) => {
-            for entry in entries.iter_mut() {
-                tables |= shorten(entry);
-            }
-            if let Some(table) = table(entries) {
-                *value = table;
-                tables = true;
-            }
+        Value::Array(list) if !list.is_empty() && list.iter().all(Value::is_object) => {
+            *value = table(list)?;
+            tables = true;
         }
         _ => {}
     }
-    tables
+    Some(tables)
 }
 
-/// A list of objects as a table, when that is shorter by a fifth and by [`LEAST_SAVED`].
+/// A list of objects as a table.
 fn table(list: &[Value]) -> Option<Value> {
-    let entries: Vec<&Map<String, Value>> =
-        list.iter().map(Value::as_object).collect::<Option<_>>()?;
-    let before = length(list);
-    if before < LEAST_SAVED {
-        return None;
-    }
+    let entries: Vec<&Map<String, Value>> = list.iter().filter_map(Value::as_object).collect();
     let mut columns: Vec<&str> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut values = 0;
     for entry in &entries {
         for (field, value) in *entry {
             // null stands for a field that is not there, so a list that has a null of its own
@@ -86,13 +80,15 @@ fn table(list: &[Value]) -> Option<Value> {
             if value.is_null() {
                 return None;
             }
-            if !columns.contains(&field.as_str()) {
-                if columns.len() == MOST_COLUMNS {
-                    return None;
-                }
+            values += 1;
+            if seen.insert(field) {
                 columns.push(field);
             }
         }
+    }
+    // Entries that share few of their fields would be a large table of nulls.
+    if columns.len() * entries.len() > values * 2 {
+        return None;
     }
 
     let mut also = Map::new();
@@ -113,29 +109,6 @@ fn table(list: &[Value]) -> Option<Value> {
     }
     usual.sort_by_key(|(others, ..)| std::cmp::Reverse(*others));
 
-    let rows: Vec<Value> = entries
-        .iter()
-        .map(|entry| {
-            let mut row: Vec<Value> = plain
-                .iter()
-                .map(|(column, prefix)| match entry.get(*column) {
-                    Some(Value::String(text)) => json!(text.get(prefix.len()..)),
-                    other => json!(other),
-                })
-                .collect();
-            let differs = usual
-                .iter()
-                .rposition(|(_, column, value)| !same(entry.get(*column), *value))
-                .map_or(0, |last| last + 1);
-            row.extend(
-                usual[..differs]
-                    .iter()
-                    .map(|(_, column, _)| json!(entry.get(*column))),
-            );
-            Value::Array(row)
-        })
-        .collect();
-
     let mut table = Map::new();
     table.insert(
         "columns".to_owned(),
@@ -150,24 +123,36 @@ fn table(list: &[Value]) -> Option<Value> {
         .filter(|(_, prefix)| !prefix.is_empty())
         .map(|(column, prefix)| ((*column).to_owned(), json!(prefix)))
         .collect();
-    let usual: Map<String, Value> = usual
-        .into_iter()
-        .map(|(_, column, value)| (column.to_owned(), json!(value)))
+    let usuals: Map<String, Value> = usual
+        .iter()
+        .map(|(_, column, value)| ((*column).to_owned(), json!(value)))
         .collect();
-    for (key, explained) in [("prefix", prefixes), ("also", also), ("usual", usual)] {
+    let rows = entries
+        .iter()
+        .map(|entry| {
+            let differs = usual
+                .iter()
+                .rposition(|(_, column, value)| !same(entry.get(*column), *value))
+                .map_or(0, |last| last + 1);
+            let first = plain
+                .iter()
+                .map(|(column, prefix)| match entry.get(*column) {
+                    Some(Value::String(text)) => json!(text.get(prefix.len()..)),
+                    other => other.cloned().unwrap_or_default(),
+                });
+            let last = usual[..differs]
+                .iter()
+                .map(|(_, column, _)| entry.get(*column).cloned().unwrap_or_default());
+            first.chain(last).collect::<Value>()
+        })
+        .collect();
+    for (key, explained) in [("prefix", prefixes), ("also", also), ("usual", usuals)] {
         if !explained.is_empty() {
             table.insert(key.to_owned(), Value::Object(explained));
         }
     }
-    table.insert("rows".to_owned(), Value::Array(rows));
-    let table = Value::Object(table);
-    let saved = before.saturating_sub(table.to_string().len());
-    (saved >= LEAST_SAVED && saved >= before / 5).then_some(table)
-}
-
-/// The bytes a list takes as JSON.
-fn length(list: &[Value]) -> usize {
-    list.iter().map(|entry| entry.to_string().len() + 1).sum()
+    table.insert("rows".to_owned(), rows);
+    Some(Value::Object(table))
 }
 
 /// Whether an entry's name only says again how its path ends.
@@ -186,7 +171,7 @@ fn ends_in_name(entry: &Map<String, Value>) -> bool {
 }
 
 /// What more than half of the entries have in a column, where having nothing counts as well, and
-/// how many have something else.
+/// how many have something else. One entry alone has nothing usual.
 fn usual_value<'a>(
     entries: &[&'a Map<String, Value>],
     column: &str,
@@ -208,7 +193,7 @@ fn usual_value<'a>(
         .iter()
         .filter(|entry| same(entry.get(column), candidate))
         .count();
-    (count * 2 > entries.len()).then_some((candidate, entries.len() - count))
+    (count > 1 && count * 2 > entries.len()).then_some((candidate, entries.len() - count))
 }
 
 /// Whether two values are written the same. `==` is not enough: it takes -0.0 for 0.0, and an object
@@ -408,18 +393,17 @@ mod tests {
             "pi": {"ok": {"path": "/srv", "entries": []}},
             "nas": {"error": {"code": "unreachable", "message": "nas does not answer."}},
         }});
-        // Lists inside the entries of a list, texts that start alike inside a character, and
+        // Lists inside the entries of a list, which stay lists, texts that start alike inside a character, and
         // fields that are empty, missing or of another type from one entry to the next.
-        let mixed: Vec<Value> = (0..60)
+        let mut mixed: Vec<Value> = (0..200)
             .map(|at| match at % 4 {
-                0 => json!({"path": "/srv/ä", "deep": {"list": [1, "two", null]}, "on": true}),
-                1 => json!({"path": "/srv/ö", "text": "", "on": at}),
-                2 => json!({}),
-                _ => {
-                    json!({"text": "same", "members": listing("/usr/lib/", 30)["entries"]})
-                }
+                0 => json!({"id": at, "path": "/srv/ä", "deep": {"list": [1, "two", null]}, "on": true}),
+                1 => json!({"id": at, "path": "/srv/ö", "text": "", "on": at}),
+                2 => json!({"id": at, "path": "/srv/"}),
+                _ => json!({"id": at, "text": "same", "members": [{"pid": at}, {"pid": 1}]}),
             })
             .collect();
+        mixed[2] = json!({});
         for answer in [windows, fan_out, json!({"mixed": mixed})] {
             let text = text(answer.clone());
             assert!(text.contains("\"columns\""), "{text}");
@@ -488,6 +472,95 @@ mod tests {
     }
 
     #[test]
+    fn the_columns_that_differ_least_often_come_last() {
+        let entries: Vec<Value> = (0..60)
+            .map(|at| json!({"state": "running", "scope": if at % 3 == 0 {"user"} else {"system"}, "id": at}))
+            .collect();
+        let answer: Value = serde_json::from_str(&text(json!({"services": entries}))).unwrap();
+        let table = &answer["services"];
+        assert_eq!(table["columns"], json!(["id", "scope", "state"]));
+        assert_eq!(table["rows"][0], json!([0, "user"]));
+        assert_eq!(table["rows"][1], json!([1]));
+    }
+
+    #[test]
+    fn a_field_has_one_form_in_the_whole_answer() {
+        // One machine has many entries and the other has one, and only one entry has long members.
+        let mut many = listing("/usr/bin/", 60);
+        for (at, entry) in many["entries"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let count = if at == 0 { 60 } else { 1 };
+            entry["members"] = (0..count)
+                .map(|member| json!({"pid": at * 100 + member, "start_time": "2027-01-01T20:45:07Z"}))
+                .collect();
+        }
+        let answer = json!({"results": {"tower": {"ok": many}, "pi": {"ok": listing("/srv/", 1)}}});
+        let text = text(answer.clone());
+        assert_eq!(read(&text), answer);
+        let tables: Value = serde_json::from_str(&text).unwrap();
+        let [tower, pi] = ["tower", "pi"].map(|name| &tables["results"][name]["ok"]["entries"]);
+        // One entry alone has nothing usual, so its row says everything.
+        assert_eq!(pi.get("usual"), None);
+        assert_eq!(
+            pi["rows"][0].as_array().unwrap().len(),
+            pi["columns"].as_array().unwrap().len()
+        );
+        let columns = tower["columns"].as_array().unwrap();
+        let members = columns
+            .iter()
+            .position(|column| column == "members")
+            .unwrap();
+        for row in tower["rows"].as_array().unwrap() {
+            assert!(row[members].is_array(), "{row}");
+        }
+
+        // One list that cannot be a table keeps the others from being one.
+        let mut answer =
+            json!({"here": listing("/usr/bin/", 60), "there": listing("/usr/bin/", 60)});
+        answer["there"]["entries"][3]["target"] = Value::Null;
+        assert_eq!(super::text(answer.clone()), answer.to_string());
+    }
+
+    #[test]
+    fn a_prefix_is_only_what_is_worth_telling() {
+        for (directories, prefixed) in [
+            (["/usr/lib/a/", "/usr/lib/b/"], Some("/usr/lib/")),
+            (["/usr/share/", "/var/share/"], None),
+        ] {
+            let mut answer = listing(directories[0], 60);
+            let other = listing(directories[1], 60)["entries"].take();
+            let entries = answer["entries"].as_array_mut().unwrap();
+            entries.extend(other.as_array().unwrap().iter().cloned());
+            let text = text(answer.clone());
+            assert_eq!(read(&text), answer);
+            let tables: Value = serde_json::from_str(&text).unwrap();
+            assert!(tables["entries"]["rows"].is_array());
+            assert_eq!(tables["entries"]["prefix"]["path"].as_str(), prefixed);
+        }
+    }
+
+    #[test]
+    fn entries_that_share_few_fields_are_given_up_before_a_table_is_made() {
+        let entries = |shared: usize| -> Vec<Value> {
+            (0..100)
+                .map(|at| {
+                    let fields = (0..8).map(|field| {
+                        let of = if field < shared { 0 } else { at };
+                        (format!("field-{field}-{of}"), json!(at))
+                    });
+                    Value::Object(fields.collect())
+                })
+                .collect()
+        };
+        assert!(table(&entries(8)).is_some());
+        assert_eq!(table(&entries(7)), None);
+    }
+
+    #[test]
     fn the_plain_form_stays_where_a_table_gains_little_or_would_be_wrong() {
         let mut own_null = listing("/usr/bin/", 50);
         own_null["entries"][3]["target"] = Value::Null;
@@ -496,17 +569,15 @@ mod tests {
         let told: Vec<Value> = (0..50)
             .map(|at| json!({"id": at, "text": format!("{at} ").repeat(60)}))
             .collect();
-        let unlike: Vec<Value> = (0..100)
-            .map(|at| json!({format!("field-{at}"): "x".repeat(20)}))
-            .collect();
         for answer in [
             listing("/usr/bin/", 3),
             own_null,
             own_key,
             json!({"told": told}),
-            json!({"unlike": unlike}),
+            // A long list that gains much, in an answer that gains little.
+            json!({"text": "x".repeat(50_000), "entries": listing("/usr/bin/", 60)["entries"]}),
             json!({"lines": vec!["the same line"; 200]}),
-            json!([1, 2]),
+            listing("/usr/bin/", 60)["entries"].clone(),
             json!("text"),
         ] {
             assert_eq!(text(answer.clone()), answer.to_string());

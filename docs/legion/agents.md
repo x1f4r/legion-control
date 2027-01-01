@@ -60,10 +60,10 @@ Long-lived MCP sessions watch the registry dynamically, so extension tools added
 
 An answer is sent once, as one line of JSON text. (`structuredContent` is not sent as well: the
 protocol asks for it only from tools that declare an output schema, and many clients would show the
-model both.) Where an answer has a long list of entries, such as the files of `fs.list` or the
-services of `svc.list`, MCP sends the list as a table, which is about a third of the size for a
-large directory. Nothing is left out, and the answer begins with `tables`, a text that says how to
-read it:
+model both.) When an answer has long lists of entries, such as the files of `fs.list` or the
+services of `svc.list`, MCP sends them as tables. For a large directory that is about a third of the
+characters and half of the tokens. Nothing is left out, and the answer begins with `tables`, a text
+that says how to read it:
 
 ```json
 {
@@ -91,10 +91,16 @@ read it:
 - `also` says how to get a field that has no column.
 
 `prefix`, `also` and `usual` are there only when the table uses them. The rule is the same for every
-tool, extension tools included, and for each machine of a fan-out. A list stays a plain list of
-objects when a table would save less than 500 bytes or less than a fifth, or when one of its entries
-has a field that is `null`. An answer in which the tool has `tables` or an object with `rows` of its
-own, such as an extension that asks a database, has no tables at all. A program that reads answers over MCP therefore has to look whether
+tool, extension tools included. Either all lists of entries in an answer are tables, for every
+machine of a fan-out, or none is. A list inside an entry always stays a list. The whole answer keeps
+the tool's own form when
+
+- the tables would not make it shorter by at least a fifth,
+- an entry has a field that is `null`, or the entries of a list share few of their fields, or
+- the tool's own data has an object with `rows`, as the answer of a database has, or a field called
+  `tables`. So wherever the text in `tables` is, an object with `rows` is a table of this kind.
+
+A program that reads answers over MCP therefore has to look whether
 `tables` is there. The command line (`--json`) and the HTTP API always give the plain form, which is
 what the rest of this documentation shows.
 
