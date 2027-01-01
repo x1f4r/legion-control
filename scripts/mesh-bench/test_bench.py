@@ -283,6 +283,8 @@ class Settings(unittest.TestCase):
             ("mesh-terminal", "echo", "wan", 23),
             ("mesh-terminal", "attach", "wan", 42),
             ("mesh-ctrl-c", "prompt", "dsl", 250),
+            ("beside", "call-exec", "dsl", 150),
+            ("beside", "call-copy", "far", 350),
             ("mesh-back", "terminal", "move", 3000),
             ("mesh-back", "pipe", "move", 5000),
             ("mesh-copy", "tree", "lan", 700),
@@ -290,6 +292,8 @@ class Settings(unittest.TestCase):
         ):
             self.assertEqual(compare.limit(limits[case, metric], profile, profiles, []), most, f"{case} {metric}")
         for case, metric, profile, other, most in (
+            ("beside", "transfer", "dsl", ("beside", "transfer-alone"), 333),
+            ("mesh-exec", "output", "far", ("mesh-exec", "copy"), 125),
             ("mesh-udp", "down-lost", "loss", ("udp", "down-lost"), 105),
             ("mesh-udp", "up-delay-p99", "lan", ("udp", "up-delay-p99"), 110),
             ("wakeups", "mesh-voluntary", "wan", ("wakeups", "tailscaled-voluntary"), 100),
