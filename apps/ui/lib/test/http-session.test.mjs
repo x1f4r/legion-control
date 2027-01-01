@@ -248,6 +248,9 @@ test('an answer that cannot be read is a lost one, never a success', async () =>
       return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
     };
     await assert.rejects(link.call('fs.write', { path: '~/a', content: '' }), { code: 'cancelled' });
+    // Some browsers call a time limit that ran out the same.
+    const signal = AbortSignal.abort(new DOMException('Timed out.', 'TimeoutError'));
+    await assert.rejects(link.call('fs.write', { path: '~/a', content: '' }, { signal }), { code: 'unreachable' });
 
     door.answer = () => new Response('null', { status: 200 });
     assert.equal(await link.call('fs.write', { path: '~/a', content: '' }), null, 'an empty answer is one');

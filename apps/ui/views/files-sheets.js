@@ -104,12 +104,14 @@ function CopyAction({ text, label }) {
 const isStranger = (error) => error?.code === 'not_found' && /no machine called/i.test(error.message || '');
 
 /** What a machine says before it makes a job. */
-const REFUSED = new Set(['denied', 'invalid_args', 'unsupported', 'unknown_tool', 'needs_newer_legion']);
+const REFUSED = new Set(['busy', 'denied', 'invalid_args', 'unsupported', 'unknown_tool', 'needs_newer_legion']);
 
 /** Whether the transfer that ended with `error` never began and never will. */
 function neverBegan(error) {
   const { code, details } = error || {};
   if (details && 'started' in details) return details.started === false;
+  // An older machine says so of a job that it stopped before it ran.
+  if (details?.id && details.state === 'failed') return true;
   if (code === 'unreachable' || details?.sent === false) return !isAnswerLost(error);
   return REFUSED.has(code) || details?.reason === 'unknown_machine' || isStranger(error);
 }
@@ -370,13 +372,14 @@ export function SendToSheet({
 
   // The sheet is closed by the time a machine refuses, so the edge of the window says it.
   function sayNotSent({ failed, unsure = 0 }, asked, happened, error) {
-    if (!error || error.code === 'cancelled') return;
+    if (!error) return;
     const which = (count) => (asked.length === 1 ? asked[0].name || baseFileName(asked[0].path) : `${count} of ${asked.length} items`);
     const said = [
       unsure > 0 && `${which(unsure)} may still be ${happened}. Look in Activity before you try again.`,
       failed > 0 && `${which(failed)} ${failed === 1 ? 'was' : 'were'} not ${happened}.`,
     ];
-    sayLate(said.filter(Boolean).join(' '), error);
+    // A machine that stopped in the middle says only that it did.
+    sayLate(said.filter(Boolean).join(' '), error.code === 'cancelled' ? null : error);
   }
 
   const isDeviceDest = dest === '__device__';
@@ -413,7 +416,8 @@ export function SendToSheet({
             }),
         ),
       ).then((results) => {
-        sayNotSent({ failed: results.filter((r) => !r).length }, files, 'downloaded', error);
+        // Whoever closed the question where to save it knows.
+        if (error?.code !== 'cancelled') sayNotSent({ failed: results.filter((r) => !r).length }, files, 'downloaded', error);
         return results.map((r) => r?.id).filter(Boolean);
       });
       if (onStarted) {
@@ -467,8 +471,8 @@ export function SendToSheet({
           } catch (error) {
             errors.push(error);
             if (neverBegan(error)) continue;
-            const { started, id } = error?.details || {};
-            if (started === null && id) res = { job: { id, machine } };
+            const id = error?.details?.id;
+            if (id) res = { job: { id, machine } };
             // An older machine makes no job, and is done with it when it answers.
             else unsure = isAnswerLost(error) || !capsStore.isKnown(machine) || capsStore.acceptsArg(machine, 'fs.transfer', 'background');
           }

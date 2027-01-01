@@ -154,7 +154,7 @@ function randomId() {
 /** A hidden name in `dir` that nothing else has or will have. */
 const partIn = (dir) => joinFilePath(dir, `.legion-put-${randomId()}.legion-part`);
 
-/** A call that may or may not have happened: the answer never came. Some browsers call a time limit `cancelled`. */
+/** A call that may or may not have happened: the answer never came. A machine that stops says `cancelled`. */
 export const isLost = (err) => ['unreachable', 'timeout', 'busy', 'cancelled'].includes(err?.code);
 
 /** For a role that may write but not look: `otherwise` stands in for what the machine would not say. */
@@ -286,7 +286,8 @@ export function createUploads({
 
   /**
    * Whether the file at `path` has `size` bytes. A role that may not look may still add nothing to
-   * it, which the machine refuses when the file has another size.
+   * it, which the machine refuses when the file has another size. Undefined when a machine from
+   * before `expect_size` cannot say.
    */
   async function hasSize(job, path, size) {
     try {
@@ -298,22 +299,25 @@ export function createUploads({
         return true;
       } catch (err) {
         if (err?.code === 'conflict' || err?.code === 'not_found') return false;
-        // A machine from before `expect_size` cannot say.
-        throw stopsAll(err) ? err : denied;
+        if (stopsAll(err)) throw err;
+        return undefined;
       }
     }
   }
 
   /** Whether the file at `path` is the one in `content`. A machine answers with less than asked. */
   async function holds(job, path, content, size) {
-    if (!(await hasSize(job, path, size))) return false;
+    const sized = await hasSize(job, path, size);
+    if (sized === false) return false;
     for (let at = 0; at < content.length; ) {
       const asked = { path, offset: (at / 4) * 3, length: size, encoding: 'base64' };
-      const there = await ask(job, 'fs.read', asked).catch(unlessDenied({ content: content.slice(at) }));
-      if (!there?.content || !content.startsWith(there.content, at)) return false;
+      const there = await ask(job, 'fs.read', asked).catch(unlessDenied(undefined));
+      // Then only its size can say so, and without that it may be someone else's.
+      if (there === undefined) return Boolean(sized);
+      if (!there?.content || (there.size ?? size) !== size || !content.startsWith(there.content, at)) return false;
       at += there.content.length;
     }
-    return true;
+    return sized ?? size > 0;
   }
 
   /** `file` is the whole of `blob`. In a folder of many, its name says which one to look at. */
@@ -488,7 +492,7 @@ export function createUploads({
     entry.name ??= await place(job, entry, dir, name);
     entry.part = null;
     const path = joinFilePath(dir, entry.name);
-    if (await hasSize(job, path, entry.file.size).catch(unlessDenied(true))) return entry.name;
+    if ((await hasSize(job, path, entry.file.size)) !== false) return entry.name;
     entry.name = null;
     throw notWhole();
   }
@@ -703,8 +707,7 @@ export function createUploads({
       if (sizes.get(entry.name) === entry.file.size) continue;
       checkpoint(job);
       // A disk may list a name in another spelling of the same letters.
-      const there = await hasSize(job, joinFilePath(dir, entry.name), entry.file.size).catch(unlessDenied(true));
-      if (!there) missing.push(entry);
+      if ((await hasSize(job, joinFilePath(dir, entry.name), entry.file.size)) === false) missing.push(entry);
     }
     return missing;
   }
@@ -761,7 +764,8 @@ export function createUploads({
       job.started = false;
       if (err === CANCELLED || job.cancelled) setState(job, 'cancelled', { unsent: unsentOf(job) });
       else if (err === PAUSED) setState(job, job.paused ? 'paused' : 'queued');
-      else setState(job, 'failed', { error: err, unsent: unsentOf(job) });
+      // A lost answer names no machine.
+      else setState(job, 'failed', { error: isLost(err) ? { ...err, machine: job.item.machine } : err, unsent: unsentOf(job) });
     }
   }
 

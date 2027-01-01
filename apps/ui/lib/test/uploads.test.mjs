@@ -52,7 +52,7 @@ function fakeMachine(hooks = {}, os = 'linux') {
     },
     'fs.read'({ path, offset = 0, length }) {
       if (!files.has(path)) fail('not_found');
-      return { content: files.get(path).subarray(offset, offset + Math.min(length, MAX_READ_BYTES)).toString('base64') };
+      return { size: files.get(path).length, content: files.get(path).subarray(offset, offset + Math.min(length, MAX_READ_BYTES)).toString('base64') };
     },
     'fs.move'({ from, to }) {
       check(to);
@@ -677,6 +677,34 @@ test('a role that may write but not look sends everything once, whichever answer
       for (const [path, bytes] of arrived) assert.ok(bytes.equals(Buffer.from(bytesOf(path.endsWith('a') ? 3 : 2.5 * MIB))), path);
       more = machine.calls.length > lost;
     }
+  }
+});
+
+test('on an older machine a small file whose answer was lost is told by its content when a role may not look', async () => {
+  // Written, a longer file of another person in its place, and the same where nothing may be read.
+  for (const [taken, mayRead, paths] of [
+    [null, true, ['~/a']],
+    [Buffer.concat([Buffer.from(bytesOf(10)), Buffer.from('more')]), true, ['~/a', '~/a (2)']],
+    [Buffer.from(bytesOf(10, 2)), false, ['~/a', '~/a (2)']],
+  ]) {
+    let answers = 0;
+    const machine = fakeMachine({
+      old: true,
+      before({ tool }) {
+        if (tool === 'fs.stat' || (tool === 'fs.read' && !mayRead)) throw { code: 'denied', message: 'No.' };
+        if (taken && (answers += 1) === 1) throw offline;
+      },
+      after() {
+        if (!taken && (answers += 1) === 1) throw offline;
+      },
+    });
+    if (taken) machine.files.set('~/a', taken);
+    const { uploads, settled } = start(machine);
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('a', bytesOf(10))] });
+    const item = await settled(id);
+    assert.deepEqual([item.state, item.path], ['done', paths.at(-1)]);
+    assert.deepEqual([...machine.files.keys()], paths);
+    assert.ok(machine.files.get(item.path).equals(Buffer.from(bytesOf(10))));
   }
 });
 

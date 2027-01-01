@@ -153,12 +153,13 @@ export function isRouteError(error) {
 
 /**
  * Whether the call that ended with `error` may have been carried out all the same: it was sent, and
- * its answer never came. A machine that was never reached is named by whoever tried.
+ * its answer never came, or the machine stopped in the middle. A machine that was never reached is
+ * named by whoever tried.
  */
 export function isAnswerLost(error) {
   const { code, machine, message, details } = error || {};
   if (details?.sent === false) return false;
-  return code === 'timeout' || (code === 'unreachable' && (!machine || /outcome of the call is unknown/.test(message)));
+  return ['timeout', 'cancelled'].includes(code) || (code === 'unreachable' && (!machine || /outcome of the call is unknown/.test(message)));
 }
 
 /**

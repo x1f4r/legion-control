@@ -77,6 +77,9 @@ function isTransientFetchError(err, signal) {
   return /err_network_changed|network.?changed|failed to fetch|load failed|networkerror/i.test(msg);
 }
 
+/** Whether the caller gave a call up. Some browsers say so too when its time limit ran out. */
+const isGivenUp = (err, signal) => err?.name === 'AbortError' && signal?.reason?.name !== 'TimeoutError';
+
 function waitAbortable(ms, signal) {
   if (signal?.aborted) return Promise.reject(makeAbortError());
   if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
@@ -157,11 +160,11 @@ function toError(body, status) {
  * The JSON of an answer, or null for an error that carries none. A success that broke off says as
  * little about what happened as an answer that never came.
  */
-async function readAnswer(res) {
+async function readAnswer(res, signal) {
   try {
     return await res.json();
   } catch (err) {
-    if (err?.name === 'AbortError') {
+    if (isGivenUp(err, signal)) {
       throw { code: 'cancelled', message: 'The call was cancelled.', hint: null, machine: null };
     }
     if (!res.ok) return null;
@@ -399,7 +402,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         { retry: isSafeToRetryTool(tool) },
       );
     } catch (err) {
-      if (err && err.name === 'AbortError') {
+      if (isGivenUp(err, signal)) {
         throw {
           code: 'cancelled',
           message: 'The call was cancelled.',
@@ -486,7 +489,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
       };
     }
 
-    const parsed = await readAnswer(res);
+    const parsed = await readAnswer(res, signal);
 
     if (res.ok || isFanOut(parsed)) {
       const answer = fanOutFromServer(parsed);

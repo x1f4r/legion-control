@@ -22,7 +22,7 @@ const MAX_LISTED_NAMES = 3;
 /** Title text of a link or text share keeps this many characters. */
 const TEXT_TITLE_CHARS = 60;
 
-const UNREACHABLE_CODES = new Set(['unreachable', 'timeout', 'busy']);
+const UNREACHABLE_CODES = new Set(['unreachable', 'timeout', 'busy', 'cancelled']);
 const ACTIVE_STATES = new Set(['queued', 'running', 'paused', 'cancelling']);
 
 // ── Remembered destination ──────────────────────────────────────────────────────────────────────
