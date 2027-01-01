@@ -40,6 +40,18 @@ fn main() -> ExitCode {
             "delete_checksum_and_exclude_decide_what_changes",
             delete_checksum_and_exclude_decide_what_changes,
         ),
+        (
+            "a_copy_never_removes_or_replaces_a_part_of_its_own_source",
+            a_copy_never_removes_or_replaces_a_part_of_its_own_source,
+        ),
+        (
+            "a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost",
+            a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost,
+        ),
+        (
+            "a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source",
+            a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source,
+        ),
         ("a_dry_run_changes_nothing", a_dry_run_changes_nothing),
         (
             "an_interrupted_file_resumes_where_it_stopped",
@@ -1546,6 +1558,256 @@ fn delete_checksum_and_exclude_decide_what_changes() {
     ));
     assert_eq!(by_hash["files_sent"], 1, "{by_hash}");
     assert_eq!(fs::read(dst.join("index.html")).unwrap(), b"<h1>two</h1>");
+}
+
+/// Writes each of `files` under `root` with these bytes, and the folders they need.
+fn write_all(root: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+/// Asserts that this copy is refused, naming `first` as what it would take from the source, that
+/// a dry run says exactly the same, and that neither changes anything under `~/p`.
+fn assert_source_is_kept(home: &Home, args: &Value, first: &str) {
+    let before = tree_of(&home.home().join("p"));
+    let mut dry = args.clone();
+    dry["dry_run"] = json!(true);
+    let planned = refused(&transfer(home, dry, &[]));
+    let error = refused(&transfer(home, args.clone(), &[]));
+    assert_eq!(tree_of(&home.home().join("p")), before, "{args}");
+    assert_eq!(planned, error, "{args}");
+    assert_eq!(error["code"], "invalid_args", "{args}: {error}");
+    assert_eq!(
+        error["details"]["source_entries"][0], first,
+        "{args}: {error}"
+    );
+    let message = error["message"].as_str().unwrap();
+    for end in ["from", "to"] {
+        assert!(message.contains(args[end].as_str().unwrap()), "{error}");
+    }
+    assert!(
+        error["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing was changed"),
+        "{error}"
+    );
+}
+
+fn a_copy_never_removes_or_replaces_a_part_of_its_own_source() {
+    let plain: &[(&str, &str)] = &[("src/a", "one"), ("src/b", "two")];
+    // What is there, the two ends, whether with delete, and the first entry that would be lost.
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str, bool, &'a str);
+    let cases: &[Case] = &[
+        // The folder would make room for the file of its name, and then be gone when it is packed.
+        (
+            &[("src/precious", "one"), ("src/src", "two")],
+            "~/p/src",
+            "~/p",
+            true,
+            "src",
+        ),
+        (plain, "~/p/src", "~/p", true, "src"),
+        (plain, "~/p/src", "{home}/p", true, "src"),
+        (plain, "{home}/p/src", "~/p/", true, "src"),
+        (
+            &[("a/src/f", "one"), ("a/other", "two")],
+            "~/p/a/src",
+            "~/p",
+            true,
+            "a/src",
+        ),
+        // Without delete, a folder still makes room where a file is, and a file replaces a file.
+        (
+            &[("src/a", "one"), ("src/src/a/x", "in")],
+            "~/p/src",
+            "~/p",
+            false,
+            "src/a",
+        ),
+        (
+            &[("src/a", "one"), ("src/src/a", "another")],
+            "~/p/src",
+            "~/p",
+            false,
+            "src/a",
+        ),
+        // The destination lies inside the source.
+        (
+            &[("src/a", "one"), ("src/back/old", "old")],
+            "~/p/src",
+            "~/p/src/back",
+            true,
+            "old",
+        ),
+        (
+            &[("src/a", "one"), ("src/back/a", "older")],
+            "~/p/src",
+            "~/p/src/back",
+            false,
+            "a",
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (files, from, to, delete, first) in cases {
+            scope.spawn(move || {
+                let tower = node("tower");
+                write_all(&tower.home().join("p"), files);
+                let home = tower.home().to_string_lossy().into_owned();
+                let args = json!({
+                    "from": from.replace("{home}", &home),
+                    "to": to.replace("{home}", &home),
+                    "delete": delete,
+                });
+                assert_source_is_kept(&tower, &args, first);
+            });
+        }
+    });
+
+    let tower = node("tower");
+    let p = tower.home().join("p");
+    write_all(&p, &[("src/a", "one"), ("src/deep/keep", "two")]);
+    // What is left out of the copy is a part of the folder all the same.
+    let args =
+        json!({"from": "~/p/src", "to": "~/p", "delete": true, "exclude": ["a", "deep/keep"]});
+    assert_source_is_kept(&tower, &args, "src");
+    // Written in other letters, where that is the same folder.
+    if tower.home().join("P").exists() {
+        for (from, to) in [("~/P/SRC", "~/p"), ("~/p/src", "~/P")] {
+            let args = json!({"from": from, "to": to, "delete": true});
+            assert_source_is_kept(&tower, &args, "src");
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("p/src", tower.home().join("to-src")).unwrap();
+        std::os::unix::fs::symlink("p", tower.home().join("to-p")).unwrap();
+        for (from, to) in [
+            ("~/to-src", "~/p"),
+            ("~/p/src", "~/to-p"),
+            ("~/to-src", "~/to-p"),
+        ] {
+            let args = json!({"from": from, "to": to, "delete": true});
+            assert_source_is_kept(&tower, &args, "src");
+        }
+        // A pipe is not copied, but a file sent to its place would replace it.
+        write_all(&p, &[("src/src/pipe", "a file")]);
+        let pipe = p.join("src/pipe");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let args = json!({"from": "~/p/src", "to": "~/p"});
+        let error = refused(&transfer(&tower, args, &[]));
+        assert_eq!(
+            error["details"]["source_entries"],
+            json!(["src/pipe"]),
+            "{error}"
+        );
+        assert!(!fs::symlink_metadata(&pipe).unwrap().is_file());
+    }
+}
+
+fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
+    let tower = node("tower");
+    let mut rpc = tower.caller();
+    let p = tower.home().join("p");
+    let src = p.join("src");
+    // `src/src` is a file where the destination has the source: it is held back as before.
+    write_all(
+        &p,
+        &[("src/a", "one"), ("src/b/c", "two"), ("src/src", "three")],
+    );
+    let before = tree_of(&src);
+    let up = json!({"from": "~/p/src", "to": "~/p"});
+    let first = ok(&rpc.transfer(up.clone()));
+    assert_eq!(first["files_sent"], 2, "{first}");
+    assert_eq!(first["conflicts"][0]["path"], "src", "{first}");
+    assert_eq!(fs::read(p.join("b/c")).unwrap(), b"two");
+    assert_eq!(tree_of(&src), before);
+    let second = ok(&rpc.transfer(up));
+    assert_eq!(second["files_sent"], 0, "{second}");
+
+    // With the source excluded, the rest of its parent is made the same as it.
+    fs::write(p.join("extra"), b"x").unwrap();
+    let mirrored =
+        ok(&rpc
+            .transfer(json!({"from": "~/p/src", "to": "~/p", "delete": true, "exclude": ["src"]})));
+    assert_eq!(mirrored["deleted"], 1, "{mirrored}");
+    assert!(!p.join("extra").exists());
+    assert_eq!(tree_of(&src), before);
+
+    // Onto itself there is nothing to do.
+    let same = ok(&rpc.transfer(json!({"from": "~/p/src", "to": "~/p/src", "delete": true})));
+    assert_eq!(
+        (&same["files_sent"], &same["deleted"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(tree_of(&src), before);
+
+    // Into a new folder inside itself, and into one that is excluded from the source.
+    ok(&rpc.transfer(json!({"from": "~/p/src", "to": "~/p/src/back", "delete": true})));
+    assert_eq!(tree_of(&src.join("back")), before);
+    write_all(&src, &[("a", "newer"), ("back/old", "old")]);
+    let kept = ok(&rpc.transfer(
+        json!({"from": "~/p/src", "to": "~/p/src/back", "delete": true, "exclude": ["back/"]}),
+    ));
+    assert_eq!(kept["deleted"], 1, "{kept}");
+    assert_eq!(fs::read(src.join("back/a")).unwrap(), b"newer");
+
+    // What is there is left alone by skip and rename, and new files only add to the source.
+    write_all(
+        &tower.home().join("q"),
+        &[
+            ("src/a", "one"),
+            ("src/src/a", "another"),
+            ("src/src/new", "n"),
+        ],
+    );
+    for mode in ["skip", "rename"] {
+        ok(&rpc.transfer(json!({"from": "~/q/src", "to": "~/q", "if_exists": mode})));
+        let q = tower.home().join("q/src");
+        assert_eq!(fs::read(q.join("a")).unwrap(), b"one", "{mode}");
+        assert_eq!(fs::read(q.join("new")).unwrap(), b"n", "{mode}");
+    }
+}
+
+fn a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source() {
+    let tower = node("tower");
+    let pi = node("pi");
+    fleet(
+        &tower,
+        &[
+            ("twin", &tower, "node", vec![]),
+            ("pi", &pi, "node", vec![]),
+        ],
+    );
+    let files = [("src/precious", "one"), ("src/src", "two")];
+    write_all(&tower.home().join("p"), &files);
+    for (from, to) in [
+        ("~/p/src", "twin:~/p"),
+        ("twin:~/p/src", "~/p"),
+        ("twin:~/p/src", "twin:~/p"),
+    ] {
+        let args = json!({"from": from, "to": to, "delete": true});
+        assert_source_is_kept(&tower, &args, "src");
+    }
+
+    // The same paths on another machine have nothing to do with the source.
+    write_all(&pi.home().join("p"), &files);
+    let done = ok(&transfer(
+        &tower,
+        json!({"from": "~/p/src", "to": "pi:~/p", "delete": true}),
+        &[],
+    ));
+    assert_eq!(done["files_sent"], 2, "{done}");
+    assert_eq!(fs::read(pi.home().join("p/src")).unwrap(), b"two");
 }
 
 fn a_dry_run_changes_nothing() {

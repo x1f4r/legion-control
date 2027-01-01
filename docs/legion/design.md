@@ -430,6 +430,13 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   reached `via` a relay cannot be an end of a transfer started elsewhere; run the transfer on the
   relay instead (`legion fs.transfer --on <relay> ...`). A direct path between two ends is an
   optimisation for later, not a different result.
+- Where one folder lies in the other, a copy may hit its own source. Anything it would delete
+  or overwrite there refuses the whole transfer (`invalid_args`) before the first change, and in a
+  `dry_run` too; what only adds to the source goes on. Whether one lies in the other is told by the
+  identity (device and inode) of the folders above them, not by how the paths are written. Two
+  names of one machine are found out the same way, and confirmed by the boot both sessions report.
+  Not found out: a folder that two machines share over the network, and a source that is mounted a
+  second time below the destination.
 
 ### Extension tools
 
