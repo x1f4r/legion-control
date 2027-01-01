@@ -136,9 +136,7 @@
 }
 
 .composer .prompt {
-  padding: 0;
   border: 0;
-  background: none;
   gap: 8px;
 }
 
@@ -183,9 +181,7 @@
 
 /* Docked on a phone, the line looks like the field it is. */
 .dock .composer .prompt {
-  padding-inline: 14px 5px;
   border-radius: 10px;
-  background: var(--surface);
 }
 
 /* A command is typed at a size that does not make iOS zoom in. */
@@ -210,8 +206,6 @@
 
   .terminal .composer .prompt {
     flex: 1 1 320px;
-    padding-inline: 14px 5px;
-    background: var(--surface);
   }
 
   .terminal .composer .prompt input {

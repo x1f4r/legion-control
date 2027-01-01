@@ -428,6 +428,45 @@ accessTest('Enter and a second click never stop a command, Stop does', DESK, asy
   assert.equal(await aborts(), 1);
 });
 
+accessTest('a double click never confirms what it opened, and turns a switch twice', DESK, async (page, open) => {
+  await open('#/machines/tower', 'multi');
+  await page.locator('.ov-prog').first().click();
+  const stop = page.locator('.sheet .btn.danger');
+  await stop.waitFor();
+  await page.waitForTimeout(600);
+  await stop.dblclick({ delay: 10 });
+  await page.getByText('Anything unsaved').waitFor();
+  assert.equal(await page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === 'sys.kill').length), 0);
+  await open('#/settings/appearance');
+  const row = page.locator('label.switch').first();
+  const was = await row.locator('input').isChecked();
+  await row.locator('span').first().dblclick({ delay: 10 });
+  await page.waitForTimeout(200);
+  assert.equal(await row.locator('input').isChecked(), was);
+});
+
+accessTest('a stroke across the command line does not end what runs', PHONE, async (page, open) => {
+  const stroke = async () => {
+    const touch = await page.context().newCDPSession(page);
+    const send = (type, x) => touch.send('Input.dispatchTouchEvent', { type, touchPoints: x ? [{ x, y: 400 }] : [] });
+    await send('touchStart', 300);
+    for (let x = 270; x >= 100; x -= 30) await send('touchMove', x);
+    await send('touchEnd');
+  };
+  await open('#/machines/tower/command');
+  await page.getByLabel('Command', { exact: true }).fill('sleep 9');
+  await holdAnswer(page, 'exec.run');
+  await page.keyboard.press('Enter');
+  await page.getByRole('button', { name: 'Stop', exact: true }).waitFor();
+  await stroke();
+  await page.waitForTimeout(300);
+  assert.match(page.url(), /command$/);
+  await letAnswer(page, 'exec.run');
+  await page.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'detached' });
+  await stroke();
+  await page.waitForURL(/services$/);
+});
+
 accessTest('the keyboard stays beside what it removed', DESK, async (page, open) => {
   const focused = (selector) => page.waitForFunction((s) => document.activeElement?.matches(s), selector);
   const confirm = async () => {

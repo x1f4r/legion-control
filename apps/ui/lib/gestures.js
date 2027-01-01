@@ -56,7 +56,7 @@ export function shouldIgnoreSwipeTarget(target, boundaryEl = null) {
   while (el && el !== boundaryEl) {
     if (el.nodeType === 1) {
       const tag = el.tagName ? el.tagName.toUpperCase() : '';
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'PRE' || tag === 'DIALOG') {
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'PRE') {
         return true;
       }
       if (el.dataset && el.dataset.noSwipe === 'true') {
@@ -78,16 +78,21 @@ export function shouldIgnoreSwipeTarget(target, boundaryEl = null) {
 const PRESSED = 'button, a[href], summary, input, select, textarea, [role="option"]';
 /** Two presses of a key closer than this are one that bounced. */
 const BOUNCE_MS = 300;
+/** A phone counts two taps this far apart as a double tap too. They are two presses. */
+const SAME_PLACE_PX = 24;
 
-/** What lies under a press, and what it says it does. */
+/** What lies under a press, and what it says where it stops or removes something. */
 function pressOf(target) {
-  const el = target.closest?.(PRESSED) || (target.matches?.('.scrim, dialog') ? target : null);
-  return { el, says: el?.matches('button, a, summary') ? el.getAttribute('aria-label') || el.textContent : '' };
+  const el =
+    target.closest?.(PRESSED) ||
+    target.closest?.('label')?.control ||
+    (target.matches?.('.scrim, dialog') ? target : null);
+  return { el, danger: el?.matches('.danger') ? el.getAttribute('aria-label') || el.textContent : '' };
 }
 
 /**
  * One press does one thing. A held Enter or Escape repeats, and a double click comes down a second
- * time: by then something else can lie there, or the button says something else. Nobody chose that.
+ * time: by then something else can lie there, or the same button stops what it started.
  */
 export function guardPresses(win = window) {
   let last = null;
@@ -100,13 +105,16 @@ export function guardPresses(win = window) {
   };
   const onClick = (e) => {
     if (!e.isTrusted) return;
-    const now = { ...pressOf(e.target), at: e.timeStamp };
+    const now = { ...pressOf(e.target), at: e.timeStamp, x: e.clientX, y: e.clientY };
     const before = last;
     last = now;
     if (!before || !now.el) return;
     const same = before.el === now.el;
-    const again = e.detail > 1 || (e.detail === 0 && same && now.at - before.at < BOUNCE_MS);
-    if (again && !(same && before.says === now.says)) drop(e);
+    const again =
+      e.detail > 1
+        ? Math.hypot(now.x - before.x, now.y - before.y) < SAME_PLACE_PX
+        : e.detail === 0 && same && now.at - before.at < BOUNCE_MS;
+    if (again && (!same || (now.danger && now.danger !== before.danger))) drop(e);
   };
   win.addEventListener('keydown', onKey, true);
   win.addEventListener('click', onClick, true);

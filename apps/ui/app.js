@@ -147,9 +147,6 @@ const PASSIVE_REFRESH_TOOLS = new Set([
   'sync.list',
 ]);
 
-/** What lies over the whole screen while it is open. */
-const OVERLAY = '.scrim, dialog[open], [aria-modal="true"]';
-
 function ConfirmSheet({ request, technical, onClose, onLateError }) {
   const [dryResult, setDryResult] = useState(null);
   const [dryError, setDryError] = useState(null);
@@ -2592,7 +2589,8 @@ function App() {
       return;
     }
 
-    if (inMachinePhone && !filesSelecting) {
+    // Leaving the command line ends what runs on it, which takes more than a stroke.
+    if (inMachinePhone && !filesSelecting && !document.querySelector('[data-hold]')) {
       const nextTab = route.jobId ? null : stepTab(MACHINE_TABS, route.tab, swipe);
       if (nextTab) openTab(route.machine, nextTab);
     }
@@ -2613,7 +2611,6 @@ function App() {
       return;
     }
     // Own real touch swipes via touch events so browser pointercancel on links never drops edge-back.
-    swipeRef.current = null;
     touchSwipeRef.current = {
       id: t.identifier,
       x: t.clientX,
@@ -2717,7 +2714,7 @@ function App() {
 
   const canJump = linkState?.ready && !booting && !pullDisabled && !musicOverlayOpen;
   const openJump = useCallback(() => {
-    if (!canJump || document.querySelector(OVERLAY)) return;
+    if (!canJump || document.querySelector('.scrim, dialog[open], [aria-modal="true"]')) return;
     // Escape removes the sheet before Back completes. Pushing now would immediately close Jump.
     if (closingOverlay.current) {
       window.addEventListener('popstate', openJump, { once: true });
