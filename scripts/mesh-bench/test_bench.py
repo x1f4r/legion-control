@@ -293,7 +293,8 @@ class Settings(unittest.TestCase):
             self.assertEqual(compare.limit(limits[case, metric], profile, profiles, []), most, f"{case} {metric}")
         for case, metric, profile, other, most in (
             ("beside", "transfer", "dsl", ("beside", "transfer-alone"), 333),
-            ("mesh-exec", "output", "far", ("mesh-exec", "copy"), 125),
+            ("mesh-exec", "output", "far", ("mesh-exec", "copy-down"), 125),
+            ("mesh-exec", "input", "dsl", ("mesh-exec", "copy-up"), 125),
             ("mesh-udp", "down-lost", "loss", ("udp", "down-lost"), 105),
             ("mesh-udp", "up-delay-p99", "lan", ("udp", "up-delay-p99"), 110),
             ("wakeups", "mesh-voluntary", "wan", ("wakeups", "tailscaled-voluntary"), 100),

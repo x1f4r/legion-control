@@ -121,7 +121,7 @@ The cases the budgets name, for the programs that come with the mesh:
 | `mesh-terminal` | `echo` of a key; `attach`, the time and `attach-in`, the bytes until the screen is there |
 | `mesh-ctrl-c` | `prompt`, and `prompt-beside-copy` while a file is sent |
 | `beside` | `call-exec`, `call-hold` and `call-copy`, a call beside the endless output of a program, a folder copied through a program and a file copied by Legion; `transfer` of a file beside such a stream and `transfer-alone`. Each run counts the slower of the two directions |
-| `mesh-exec` | `output` of 100 MB by a program, and `copy` of a file with the same 100 MB |
+| `mesh-exec` | `output`, 100 MB from a program, and `copy-down`, a file with the same 100 MB the same way; `input`, 100 MB into a program, and `copy-up` |
 | `mesh-udp` | `down-lost`, `up-lost`, `down-delay-p99` and `up-delay-p99`, as in `udp` |
 | `mesh-back` | `terminal` and `pipe`: from the network being up again to the first new byte |
 | `mesh-idle` | `closed`, from the end of the last stream to the end of the connection |
