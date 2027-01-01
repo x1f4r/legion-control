@@ -52,6 +52,15 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         UIBackgroundModes:
           - audio
+        # Every file another app shares: Legion is offered in its share sheet and opens with it.
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: File
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.data]
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations: {}
         UILaunchStoryboardName: LaunchScreen
         UIViewControllerBasedStatusBarAppearance: true
         UIRequiredDeviceCapabilities: [arm64, metal]
@@ -90,9 +99,13 @@ targets:
       - sdk: MediaPlayer.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework
+      - sdk: Network.framework
+      - sdk: PhotosUI.framework
       - sdk: QuartzCore.framework
       - sdk: Security.framework
       - sdk: UIKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: UserNotifications.framework
       - sdk: WebKit.framework
     preBuildScripts:
       - script: |

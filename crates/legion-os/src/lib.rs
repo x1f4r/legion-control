@@ -15,6 +15,8 @@ mod error;
 pub mod file_id;
 pub mod fs_kind;
 pub mod hardware;
+#[cfg(any(target_os = "ios", test))]
+pub mod ios_bridge;
 pub mod lock;
 pub mod mem_limit;
 pub mod mounts;

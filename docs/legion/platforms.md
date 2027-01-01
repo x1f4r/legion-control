@@ -93,6 +93,9 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | Background music and system controls | Native session | Native Now Playing | Media Session | Media Session | Media Session | Media Session |
 | Keep screen awake during video | Window flag | Idle timer | caffeinate | Display request | Portal or ScreenSaver | Screen Wake Lock |
 | Picture in picture | Native | WebKit | Web view | Web view | Web view | Browser API |
+| Send files from this device | Picker or another app's share sheet | Picker or another app's share sheet | Picker | Picker | Picker | Not yet |
+| Open a file in another app | App chooser | Share sheet | Default app | Default app | Default app | Download it |
+| Transfers after leaving the app | Until done | About half a minute, then on return | While the window is hidden | While the window is hidden | While the window is hidden | No |
 | Automatic app updates | APK when permitted | Apple distribution | App bundle | Per-user installer | AppImage only | Reload from node |
 
 - **Local control and pairing.** Mobile apps run in a sandbox without the node's system access.
@@ -102,6 +105,12 @@ and any alternative here. An implementation gap stays open until it has an equiv
   the desktop window pauses it. Browsers can suspend a tab. System controls and floating video
   depend on the actions and APIs exposed by the browser or embedded web view. Android also
   supports automatic picture in picture when leaving during playback.
+- **iPhone and iPad.** Apple allows less than Android in four places. iOS suspends an app soon after
+  it leaves the screen, so [transfers](files.md) pause and resume on return, and what ended is said
+  in a notification. Floating video starts with its button, because WebKit gives an app no automatic
+  start. Other apps offer files as "Open in Legion", while text and links would need a share
+  extension signed by an Apple developer account. Real devices are untested for the same reason.
+  Still open: iOS 26 can finish a long transfer in the background with progress on the lock screen.
 - **Screen wake.** A browser needs a visible, secure page and may deny the request to save power.
   Linux needs a session service that supports idle inhibition. Playback still works without it.
 - **[Updates](updates.md).** Supported desktop installs can apply verified updates at startup or

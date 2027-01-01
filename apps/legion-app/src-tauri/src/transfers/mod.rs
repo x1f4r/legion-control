@@ -17,6 +17,8 @@ pub mod desktop;
 pub mod file_policy;
 #[cfg(target_os = "ios")]
 pub mod ios;
+#[cfg(any(target_os = "ios", test))]
+mod ios_paths;
 mod local;
 pub mod share;
 
@@ -685,7 +687,7 @@ pub trait TransferPlatform: Send + Sync + 'static {
     /// Called once when every member of a batch has ended (drives the one batch notification).
     fn on_batch_finished(&self, _notice: &BatchNotice) {}
 
-    /// Hands over the share another app sent to Legion, if one is waiting (Android only). With
+    /// Hands over the share another app sent to Legion, if one is waiting (Android and iOS). With
     /// `wait`, a share still being read is waited for.
     fn take_pending_share(
         &self,
@@ -1355,6 +1357,25 @@ impl TransferManager {
             self.persist_locked_snapshot();
             self.broadcast_state_change();
         }
+    }
+
+    /// Where every upload that is not done or cancelled reads from, so a platform that keeps
+    /// copies (iOS) can tell which ones it still needs.
+    pub fn upload_sources(&self) -> Vec<String> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .items
+            .iter()
+            .map(|rec| &rec.transfer)
+            .filter(|t| {
+                t.direction == TransferDirection::Upload
+                    && !matches!(t.state, TransferState::Done | TransferState::Cancelled)
+            })
+            .filter_map(|t| t.local_path.clone())
+            .collect()
     }
 
     /// Resumes transfers previously paused for `reason` (used when iOS returns to foreground).

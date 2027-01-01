@@ -534,7 +534,11 @@ The interface's content security policy grows by exactly what this needs: `img-s
   one batch through the same upload queue as "Add from this device", with a "Preparing" phase
   while each file is checked before sending. Back cancels before sending and hides while sending;
   the send carries on in the background. Text and links show "Nothing to send" for now.
-- **One notification per batch** (Android): uploads started together (a share, or several picked
+- **Share to Legion** (iPhone and iPad app): the share sheet offers "Open in Legion" for files, and
+  for nothing else. iOS lends a file for a moment, so Legion copies it at once below `transfers/` in
+  its own data, where it stays until it has been sent or the share is dropped, also across a
+  restart. Folders are left out. The share screen and the limit of 500 items are the same.
+- **One notification per batch** (Android, iPhone and iPad): uploads started together (a share, or several picked
   files) post no per-file completion. While they run the ongoing notification reads "Sending 3
   items to tower"; when the last one ends, one notification says "Sent to tower" (tapping it opens
   the folder in Legion), "Not sent to tower" with Retry when the machine could not be reached, or
@@ -562,13 +566,14 @@ so they do not depend on a screen being open:
 - **Desktop (Linux, macOS, Windows)**: the same queue. Closing the window while it is working
   hides the window, sends a system notification, and exits automatically once the queue drains;
   quitting outright asks for confirmation first. Unfinished transfers resume on the next start.
-- **iPhone and iPad**: runs the same queue while Legion is in the foreground; when iOS suspends
-  the app, active transfers pause automatically and resume when Legion returns to the foreground.
-  `state()` reports `transfer_capabilities: { background: false, pauses_in_background: true,
-  can_upload: false, can_open_externally: false, can_open_downloads: false }` and the app link
-  omits upload and open-in-another-app until native iOS document picker / share-sheet bridges exist.
-  Downloads land in `Documents/Downloads` visible in Apple Files (`UIFileSharingEnabled` and
-  `LSSupportsOpeningDocumentsInPlace`).
+- **iPhone and iPad**: the same queue. When the person leaves Legion, transfers go on for as long as
+  iOS lets an app run (about half a minute), then pause, and resume when Legion returns. What ended
+  meanwhile is said in a notification. iOS asks about those with the first transfer a person starts,
+  and the transfer does not wait for the answer. `state()` reports `transfer_capabilities:
+  { background: false, pauses_in_background: true, can_upload: true, can_open_externally: true,
+  can_open_downloads: true }`. "Add from this device" offers the photo library and Files. "Open in
+  another app" shows iOS's share sheet. Downloads land in `Documents/Downloads`, and "Show in
+  folder" opens them in Apple Files (`UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace`).
 
 Two transfers run at once by default while the rest wait in order, stalled streams pause
 automatically with a visible reason, and a persisted Wi-Fi-only setting (default off; threshold
