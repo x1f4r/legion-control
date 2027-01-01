@@ -213,6 +213,24 @@ fn main() -> ExitCode {
         ),
         #[cfg(feature = "move-between-places")]
         (
+            "a_move_into_its_own_source_under_another_name_changes_nothing",
+            a_move_into_its_own_source_under_another_name_changes_nothing,
+        ),
+        #[cfg(feature = "move-between-places")]
+        (
+            "a_move_that_cannot_be_told_from_its_source_keeps_all_of_it",
+            a_move_that_cannot_be_told_from_its_source_keeps_all_of_it,
+        ),
+        (
+            "too_many_exclude_patterns_are_refused_by_name",
+            too_many_exclude_patterns_are_refused_by_name,
+        ),
+        (
+            "both_ends_log_where_a_long_list_of_names_belongs",
+            both_ends_log_where_a_long_list_of_names_belongs,
+        ),
+        #[cfg(feature = "move-between-places")]
+        (
             "crossing_moves_same_node_and_two_nodes_never_lose_data",
             crossing_moves_same_node_and_two_nodes_never_lose_data,
         ),
@@ -610,6 +628,32 @@ fn helper(args: &[String]) -> ExitCode {
             });
             exit_of(child.wait().unwrap())
         }
+        // Answers no `probe_read` that names more folders than the first argument says.
+        "few-probed" if subcommand == "stream" => {
+            let most: usize = extra[0].parse().unwrap();
+            let mut input = BufReader::new(std::io::stdin());
+            let mut header = Vec::new();
+            input.read_until(b'\n', &mut header).unwrap();
+            let asked: Value = serde_json::from_slice(&header).unwrap_or(Value::Null);
+            if asked["op"] == "probe_read" && asked["subdirs"].as_array().unwrap().len() > most {
+                println!(
+                    "{}",
+                    json!({"protocol": 1, "capabilities": ["if_exists", "lock", "move", "probe", "rename"]})
+                );
+                println!(
+                    "{}",
+                    json!({"error": {"code": "invalid_args", "message": "Too many folders."}})
+                );
+                return ExitCode::SUCCESS;
+            }
+            let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+            let mut child_in = child.stdin.take().unwrap();
+            child_in.write_all(&header).unwrap();
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut input, &mut child_in);
+            });
+            exit_of(child.wait().unwrap())
+        }
         // Makes `probe_write` return `{dir: null, marker: null, exists: false}` so directory
         // distinctness cannot be proven (proving move fails safe and keeps both copies).
         "inconclusive-probe" if subcommand == "stream" => {
@@ -797,6 +841,7 @@ fn helper(args: &[String]) -> ExitCode {
         | "unknown-fs-peer"
         | "unconfirmed-probe-peer"
         | "inconclusive-probe"
+        | "few-probed"
         | "pause-after-lock" => exit_of(command.status().unwrap()),
         other => {
             eprintln!("unknown helper mode {other}");
@@ -5339,6 +5384,190 @@ fn move_tree_shared_subfolder_and_inconclusive_probe_keep_source() {
             }),
             "skipped must name both folders that could not be told apart: {moved}"
         );
+    }
+}
+
+/// The fleet has a second name for the node itself, so that only the marker can show that the
+/// destination is a folder of the source. There is a file where the source has a folder, which would
+/// be removed to make room before anything is sent.
+#[cfg(feature = "move-between-places")]
+fn a_move_into_its_own_source_under_another_name_changes_nothing() {
+    let laptop = node("laptop");
+    let src = laptop.home().join("src");
+    let (named, twin) = ("~/src", "twin:~/src");
+    let same = "refer to the same";
+    let unknown = "could not be checked whether the destination is a part of the source";
+    for (mode, extra, folders, from, to, said) in [
+        ("node", None, 1, twin, named, same),
+        ("node", None, 1, named, twin, same),
+        // It could not be asked, or was no answer.
+        ("few-probed", Some(0), 1, twin, named, unknown),
+        ("inconclusive-probe", None, 1, named, twin, unknown),
+        // It was seen, which is an answer wherever it was.
+        ("network-fs-peer", None, 1, named, twin, same),
+        ("unknown-fs-peer", None, 1, named, twin, same),
+        // It is gone by the time it is looked for, or just not yet.
+        (
+            "unconfirmed-probe-peer",
+            None,
+            1,
+            named,
+            twin,
+            "Cannot move",
+        ),
+        // It is in the last of more folders than are asked about at once.
+        ("few-probed", Some(20_000), 20_001, twin, named, same),
+    ] {
+        let extra = extra.iter().map(i32::to_string).collect();
+        fleet(&laptop, &[("twin", &laptop, mode, extra)]);
+        for at in 0..folders {
+            fs::create_dir_all(src.join(format!("a/{at}"))).unwrap();
+        }
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/a"), b"only here").unwrap();
+        // A folder that is left out of the move is still a part of the source.
+        for exclude in [json!([]), json!(["sub/"])] {
+            let error = refused(&transfer(
+                &laptop,
+                json!({"from": from, "to": format!("{to}/sub"), "move": true, "exclude": exclude}),
+                &[],
+            ));
+            let what = format!("{mode}, {folders} folders, without {exclude}: {error}");
+            assert!(error["message"].as_str().unwrap().contains(said), "{what}");
+            assert_eq!(fs::read(src.join("sub/a")).unwrap(), b"only here", "{what}");
+            assert_eq!(names_in(&src), ["a", "sub"], "{what}");
+            assert_eq!(names_in(&src.join("sub")), ["a"], "{what}");
+        }
+    }
+
+    // The destination is in a folder that can be entered and not listed. Root lists it, and then
+    // the marker is seen there.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fleet(&laptop, &[("twin", &laptop, "node", vec![])]);
+        let src = laptop.home().join("closed");
+        fs::create_dir_all(src.join("a")).unwrap();
+        fs::write(src.join("a/file"), b"x").unwrap();
+        fs::create_dir_all(src.join("hidden/sub")).unwrap();
+        fs::write(src.join("hidden/sub/a"), b"only here").unwrap();
+        let mode = |bits| {
+            fs::set_permissions(src.join("hidden"), fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o311);
+        let listed = fs::read_dir(src.join("hidden")).is_ok();
+        let error = refused(&transfer(
+            &laptop,
+            json!({"from": "twin:~/closed", "to": "~/closed/hidden/sub", "move": true}),
+            &[],
+        ));
+        mode(0o755);
+        let message = error["message"].as_str().unwrap();
+        let said = if listed {
+            same
+        } else {
+            "hidden on twin could not be listed"
+        };
+        assert!(message.contains(said), "{error}");
+        assert_eq!(fs::read(src.join("hidden/sub/a")).unwrap(), b"only here");
+        assert_eq!(fs::read(src.join("a/file")).unwrap(), b"x");
+    }
+}
+
+/// Into a directory that is new nothing is replaced, so the copy is made where the source cannot be
+/// told from the destination. That each pair of folders is distinct must not remove it afterwards.
+#[cfg(feature = "move-between-places")]
+fn a_move_that_cannot_be_told_from_its_source_keeps_all_of_it() {
+    let laptop = node("laptop");
+    fleet(
+        &laptop,
+        &[("twin", &laptop, "few-probed", vec!["0".to_owned()])],
+    );
+    let src = laptop.home().join("src");
+    fs::create_dir_all(src.join("a")).unwrap();
+    fs::create_dir_all(src.join("empty")).unwrap();
+    // Not one beside the folders, which would keep the empty one too.
+    fs::write(src.join("a/file"), b"file").unwrap();
+    for to in ["~/src/dst", "~/elsewhere"] {
+        let moved = ok(&transfer(
+            &laptop,
+            json!({"from": "twin:~/src", "to": to, "move": true, "exclude": ["dst/"]}),
+            &[],
+        ));
+        assert_eq!(moved["source_removed"].as_u64().unwrap_or(0), 0, "{moved}");
+        assert!(
+            moved["skipped"].as_array().unwrap().iter().any(|entry| {
+                let reason = entry["reason"].as_str().unwrap();
+                entry["path"] == "~/src"
+                    && reason.contains("could not be proven distinct")
+                    && reason.contains("Too many folders")
+            }),
+            "{moved}"
+        );
+        for root in [src.clone(), laptop.home().join(&to[2..])] {
+            assert_eq!(fs::read(root.join("a/file")).unwrap(), b"file", "{moved}");
+            assert!(root.join("empty").is_dir(), "{moved}");
+        }
+    }
+}
+
+/// Every pattern goes to both ends, which would refuse the list without saying what it is a list of.
+fn too_many_exclude_patterns_are_refused_by_name() {
+    let (laptop, pi) = (node("laptop"), node("pi"));
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    fs::create_dir(laptop.home().join("src")).unwrap();
+    for name in ["keep", "19999"] {
+        fs::write(laptop.home().join("src").join(name), b"x").unwrap();
+    }
+    // More than a command line holds.
+    let mut caller = laptop.caller();
+    let patterns = |count: usize| (0..count).map(|at| at.to_string()).collect::<Vec<_>>();
+    let args =
+        |exclude: Vec<String>| json!({"from": "~/src", "to": "pi:~/dst", "exclude": exclude});
+    let long = vec!["x".repeat(4 * 1024 * 1024 + 1)];
+    for (exclude, background) in [
+        (patterns(20_001), false),
+        (long, false),
+        (patterns(20_001), true),
+    ] {
+        let mut args = args(exclude);
+        args["background"] = json!(background);
+        let error = refused(&caller.transfer(args));
+        assert_eq!(error["code"], "invalid_args", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.starts_with("exclude has "), "{message}");
+        assert!(
+            error["hint"].as_str().unwrap().contains("wider patterns"),
+            "{error}"
+        );
+    }
+    assert!(stream_lines(&laptop).is_empty() && stream_lines(&pi).is_empty());
+    ok(&caller.transfer(args(patterns(20_000))));
+    assert_eq!(caller.finish(), 0);
+    assert_eq!(names_in(&pi.home().join("dst")), ["keep"]);
+}
+
+fn both_ends_log_where_a_long_list_of_names_belongs() {
+    let (laptop, pi) = (node("laptop"), node("pi"));
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    fs::create_dir(laptop.home().join("src")).unwrap();
+    for at in 0..600 {
+        fs::write(laptop.home().join(format!("src/{at:030}")), b"x").unwrap();
+    }
+    ok(&transfer(
+        &laptop,
+        json!({"from": "~/src", "to": "pi:~/dst"}),
+        &[],
+    ));
+    for home in [&laptop, &pi] {
+        let audit = home.audit();
+        let unpack =
+            |line: &&Value| line["tool"] == "stream.unpack" && line["args"]["entries"] == 600;
+        let line = audit
+            .iter()
+            .find(unpack)
+            .unwrap_or_else(|| panic!("{audit:?}"));
+        assert_eq!(line["args"]["root"], "~/dst", "{line}");
     }
 }
 
