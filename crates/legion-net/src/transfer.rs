@@ -2738,8 +2738,18 @@ impl Transfer<'_> {
         source.close().await;
         dest.close().await;
         let done = done?;
-        if !done.skipped && done.hash != hash {
-            return Err(changed(from));
+        // Only `skip` keeps the file that is there. After anything else this one has arrived, and what
+        // comes next relies on it: its source may go, and what the source no longer has.
+        let kept = done.skipped && if_exists == IfExists::Skip;
+        if !kept && (done.skipped || done.hash != hash || done.size != size) {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                format!(
+                    "{} does not say that {} arrived whole.",
+                    to.machine, to.path
+                ),
+            )
+            .with_machine(to.machine.clone()));
         }
         if !done.skipped {
             self.sent.files.fetch_add(1, Ordering::Relaxed);
