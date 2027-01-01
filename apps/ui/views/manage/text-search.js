@@ -14,7 +14,7 @@ const LINES = 3;
 // `left` are the machines that were still to answer, and the page's history entry has the same `id`.
 let last = { id: 0, text: '', folder: '~', machine: '', results: null, left: [] };
 
-export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterRefresh }) {
+export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterRefresh, onRefreshFleet }) {
   // Opened for one machine, it must not show what others answered. Coming back to a search is not
   // opening it: the person may have chosen another machine there.
   useState(() => {
@@ -22,17 +22,24 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
   });
   const machines = snapshot?.machines || [];
   const on = machines.filter((m) => m.reachable);
+  // One that has not said yet whether it is on is asked too, or it would be left out without a word.
+  const names = machines.filter((m) => m.reachable || m.asking).map((m) => m.name);
   const [text, setText] = useState(last.text);
   const [folder, setFolder] = useState(last.folder);
   const [machine, setMachine] = useState(last.machine);
   const [results, setResults] = useState(last.results);
   const [busy, setBusy] = useState(false);
   const stop = useRef(null);
+  const asked = useRef([]);
+  // Leaving stops the search.
+  useEffect(() => () => stop.current?.abort(), []);
   useEffect(() => {
-    // Leaving stops the search. The machines that had not answered are asked when coming back.
-    if (last.results && last.left.length) ask(last.results, last.left);
-    return () => stop.current?.abort();
-  }, []);
+    // Who had not answered when the person left, and who came on since the search.
+    if (!results) return;
+    const due = results.machine ? [] : names.filter((name) => !results.reads.has(name));
+    const wanted = [...new Set([...last.left, ...due])];
+    if (wanted.some((name) => !asked.current.includes(name))) ask(results, wanted);
+  }, [names.join('\n')]);
   useEffect(() => {
     last = { ...last, text, folder, machine, results };
   }, [text, folder, machine, results]);
@@ -42,22 +49,31 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
     if (!needle) return undefined;
     last.id = Date.now();
     window.history.replaceState({ ...window.history.state, textSearch: last.id }, '');
-    // One that has not said yet whether it is on is asked too, or it would be left out without a word.
-    const names = machine ? [machine] : machines.filter((m) => m.reachable || m.asking).map((m) => m.name);
-    return ask({ needle, where: folder.trim() || '~', machine, reads: new Map() }, names);
+    return ask({ needle, where: folder.trim() || '~', machine, reads: new Map() }, machine ? [machine] : names);
   }
 
+  /** The search on the screen again. What was found stays until each machine has answered anew. */
+  const again = useRef(null);
+  again.current = () => {
+    if (!results) return undefined;
+    if (machines.some((m) => !m.reachable)) onRefreshFleet?.({ background: true, forceOffline: true });
+    const whom = results.machine ? [results.machine] : names;
+    return ask({ ...results, reads: new Map([...results.reads].filter(([name]) => whom.includes(name))) }, whom);
+  };
+  useEffect(() => onRegisterRefresh?.(() => again.current()), [onRegisterRefresh]);
+
   /** Stops what is being asked, so `names` has everyone whose answer is still wanted. */
-  async function ask(from, names) {
+  async function ask(from, whom) {
     const { needle, where } = from;
+    asked.current = whom;
     stop.current?.abort();
     const abort = new AbortController();
     stop.current = abort;
     setBusy(true);
     setResults(from);
-    last.left = names;
+    last.left = whom;
     await Promise.all(
-      names.map(async (name) => {
+      whom.map(async (name) => {
         let read;
         try {
           const { value } = await capsStore.call(
@@ -76,7 +92,6 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
     );
     if (!abort.signal.aborted) setBusy(false);
   }
-  useEffect(() => onRegisterRefresh?.(search), [onRegisterRefresh, text, folder, machine]);
 
   const reads = results?.reads || new Map();
   const groups = [...reads]
@@ -105,10 +120,10 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
           <section key=${name}>
             <p class="label label-row">
               <span>${name}</span>
-              <span class="label-fact">${truncated ? `The first ${files.length} files` : files.length === 1 ? '1 file' : `${files.length} files`}</span>
+              <span class="label-fact">${truncated ? 'The first ' : ''}${files.length === 1 ? (truncated ? 'file' : '1 file') : `${files.length} files`}</span>
             </p>
             <div class="list">
-              ${files.map(({ path, matches }) => {
+              ${files.map(({ path, matches }, at) => {
                 const parent = parentFilePath(path) || '~';
                 return html`
                   <a key=${path} class="row manage-match"
@@ -123,7 +138,9 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
                           )}</span></span>`,
                         )}
                       </span>
-                      ${matches.length > LINES ? html`<span class="sub">${matches.length - LINES} more in this file</span>` : null}
+                      ${matches.length > LINES
+                        ? html`<span class="sub">${truncated && at === files.length - 1 ? 'At least ' : ''}${matches.length - LINES} more in this file</span>`
+                        : null}
                     </span>
                   </a>
                 `;
@@ -134,7 +151,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
       )}
       ${busy ? html`<p class="manage-gaps" role="status">Searching…</p>` : null}
       ${results && !busy && groups.length === 0 && [...reads.values()].some((r) => r.value)
-        ? html`<div class="empty">No file there says “${results.needle}”.</div>`
+        ? html`<div class="empty">No file there says “${results.needle}”. Hidden files and files that Git ignores were not searched.</div>`
         : null}
       ${!results ? html`<div class="empty manage-empty"><${Icon} name="search" />Looks inside text files, not at their names.</div>` : null}
       ${results ? html`<${Gaps} machines=${results.machine ? machines.filter((m) => m.name === results.machine) : machines} reads=${reads}

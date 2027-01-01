@@ -24,12 +24,14 @@ import {
   entryIconName,
   extensionFromName,
   filterEntries,
+  findRequests,
   folderDisplayName,
   formatFolderTotal,
   formatPathForDisplay,
   formatShowingCount,
   isThumbEligible,
   parentFilePath,
+  selectAllLabel,
   selectionSummary,
   shouldDefaultToGrid,
   sizePresetBounds,
@@ -44,8 +46,16 @@ import {
   removePathFromRecents,
   writeFolderViewMode,
 } from '../lib/files-store.js';
-import { applyPathChange, applyPathRemoved, buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
+import {
+  applyPathChange,
+  applyPathRemoved,
+  buildFindItHref,
+  isFileNotFoundError,
+  pathMatchesTarget,
+  rewriteMatchedPath,
+} from '../lib/path-change.js';
 import { plainErrorMessage } from '../lib/errors.js';
+import { joinNames } from '../lib/manage.js';
 import { createCoalescedRefetch, STALE_AFTER_MS } from '../lib/folder-changes.js';
 import { formatBytes, formatElapsed, formatRelativeTime, primaryDisk } from '../lib/format.js';
 import {
@@ -74,6 +84,7 @@ import {
 } from './files-sheets.js';
 import { FileName, FileNameList } from './file-name.js';
 import { FilesViewer } from './files-viewer.js';
+import { sayLate } from './kept.js';
 import { canDropInto, sendWithinMachine } from '../lib/files-local.js';
 import { useFileDrag } from './files-drag.js';
 import { FolderPath, SelectSlot, folderOrder, nextAfterDelete, useFolderNavigation } from './folder-navigation.js';
@@ -1211,15 +1222,13 @@ function useMachineCaps(capsStore, machine, { fallbackTools = [], fallbackAllowe
 function buildOldFindGlob(query) {
   const trimmed = String(query || '').trim();
   if (!trimmed) return null;
-  if (/[*?]/.test(trimmed)) return trimmed;
   const words = trimmed.split(/\s+/).filter(Boolean);
   const longest = words.reduce((a, b) => (b.length > a.length ? b : a), trimmed);
   let pattern = '';
   for (const ch of longest) {
-    if (ch >= 'a' && ch <= 'z') {
-      pattern += `[${ch}${ch.toUpperCase()}]`;
-    } else if (ch >= 'A' && ch <= 'Z') {
-      pattern += `[${ch.toLowerCase()}${ch}]`;
+    const [lower, upper] = [ch.toLowerCase(), ch.toUpperCase()];
+    if (lower !== upper && lower.length === 1 && upper.length === 1) {
+      pattern += `[${lower}${upper}]`;
     } else if ('[]{}*?!\\'.includes(ch)) {
       pattern += `\\${ch}`;
     } else {
@@ -1253,12 +1262,18 @@ function safeStorage() {
   }
 }
 
+/** This node takes what is on another machine for a file, unless it is told. */
+function favouriteKind(entry) {
+  return entry.kind === 'dir' ? 'dir' : 'file';
+}
+
 function freeSpace(machine) {
   const free = primaryDisk(machine?.sys?.disks)?.disk?.available;
   return free != null ? `${formatBytes(free)} free` : '';
 }
 
 function offlineMachineSub(machine) {
+  if (machine.asking) return 'Checking';
   if (machineRefused(machine)) return 'No access';
   const ago = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt) : '';
   return ago && ago !== 'just now' ? `Last on ${ago}` : 'Off';
@@ -1295,21 +1310,13 @@ function entryTechDetail(entry) {
 /** Says something about a synced folder only when it is not simply up to date. */
 function syncFolderSub(folder) {
   const summary = withCommas(folder.summary);
-  const names = joinMemberNames(folder.members);
+  const names = joinNames((folder.members || []).map((m) => m.machine).filter(Boolean));
   return !summary || /up to date$/i.test(summary) ? names : summary;
 }
 
 /** Sentences that arrive from a machine separate facts with a dot. Here a comma does. */
 function withCommas(sentence) {
   return String(sentence || '').replaceAll(' · ', ', ');
-}
-
-function joinMemberNames(members) {
-  const names = (members || []).map((m) => m.machine).filter(Boolean);
-  if (names.length === 0) return '';
-  if (names.length === 1) return names[0];
-  if (names.length === 2) return `${names[0]} and ${names[1]}`;
-  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 }
 
 // ── Batched lazy thumbnail loader hooks ──────────────────────────────────────────────────────
@@ -2474,7 +2481,8 @@ function FolderBrowser({
       }
 
       const nextTotalCount = typeof lastRes?.total === 'number' ? lastRes.total : list.length;
-      const nextTotalExact = lastRes?.total_exact !== false;
+      // An older node does not say how many there are, only that there are more.
+      const nextTotalExact = typeof lastRes?.total === 'number' ? lastRes.total_exact !== false : !lastRes?.truncated;
       const nextHasMorePages = Boolean(lastRes?.truncated && usedServerOffset);
       const nextOldTruncated = Boolean(lastRes?.truncated && !usedServerOffset);
 
@@ -2812,6 +2820,12 @@ function FolderBrowser({
           offsetRef.current += more.length;
           const nextHasMore = Boolean(res?.truncated && more.length > 0);
           setHasMorePages(nextHasMore);
+          // The folder changed since the page before, so the two may not fit together.
+          if (typeof res?.total === 'number' && res.total !== totalCount) {
+            setTotalCount(res.total);
+            if (mergedList) rawEntriesRef.current = mergedList;
+            coalescedRef.current?.trigger({ highlightNew: false });
+          }
           setRenderLimit((n) =>
             Math.max(n + RENDER_STEP, mergedList ? mergedList.length : 0, offsetRef.current),
           );
@@ -2842,7 +2856,7 @@ function FolderBrowser({
         });
       return true;
     },
-    [loadingMore, pageError, hasMorePages, caps?.hasListOffset, caps?.hasListSort, caps?.hasListCategories, resolvedPath, path, showHidden, sortPref.sort, sortPref.order, kindFilter, capsStore, folderChanges, link, machine],
+    [loadingMore, pageError, hasMorePages, totalCount, caps?.hasListOffset, caps?.hasListSort, caps?.hasListCategories, resolvedPath, path, showHidden, sortPref.sort, sortPref.order, kindFilter, capsStore, folderChanges, link, machine],
   );
 
   // Client-side filter & sort guarantees consistent behavior on older nodes too.
@@ -2861,15 +2875,19 @@ function FolderBrowser({
     if (onEntriesChange) onEntriesChange(entries, resolvedPath, loading && reachable && !error);
   }, [entries, resolvedPath, loading, reachable, error]);
 
+  const partial = hasMorePages || oldTruncated;
+  // An older node counts every kind, and the one chosen is picked out here.
+  const total = kindFilter && !serverFilteredKind ? (partial ? null : entries.length) : totalCount;
   useEffect(() => {
     if (typeof onTotalChange === 'function') {
       onTotalChange({
-        totalCount: reachable && !error ? totalCount : null,
+        totalCount: reachable && !error ? total : null,
         totalExact,
+        partial,
         resolvedPath,
       });
     }
-  }, [onTotalChange, totalCount, totalExact, resolvedPath, reachable, error]);
+  }, [onTotalChange, total, totalExact, partial, resolvedPath, reachable, error]);
 
   const savedMode = readFolderViewMode(safeStorage(), machine, resolvedPath);
   const effectiveMode = viewModeOverride || savedMode || (shouldDefaultToGrid(rawEntries) ? 'grid' : 'list');
@@ -3077,6 +3095,7 @@ function FolderBrowser({
 
   if (unknown) return html`<${FilesBlank}>There is no machine called ${machine}.<//>`;
   if (machineRefused(machineObj)) return html`<${FilesBlank}>${machine} refused this device.<//>`;
+  if (machineObj?.asking && !reachable) return html`<${FilesBlank} late=${true}>Checking ${machine}…<//>`;
   if (!reachable || error?.code === 'unreachable') {
     const wake = machineObj?.canWake && canWake && onEnsureAwake
       ? html`
@@ -3124,7 +3143,7 @@ function FolderBrowser({
     if (entry.kind === 'dir') {
       onNavigateFolder(machine, entry.path);
     } else {
-      onOpenFile(machine, entry, entries);
+      onOpenFile(machine, entry, entries, partial);
     }
   }
 
@@ -3418,7 +3437,7 @@ function FolderBrowser({
             ? kindFilter
               ? html`
                   <${FilesBlank}>
-                    No ${(KIND_FILTER_LABELS[kindFilter] || kindFilter).toLowerCase()} in this folder.
+                    No ${(KIND_FILTER_LABELS[kindFilter] || kindFilter).toLowerCase()} ${partial ? 'among the first items' : ''} in this folder.
                   <//>
                 `
               : html`
@@ -3443,7 +3462,7 @@ function FolderBrowser({
                         `
                       : null}
                   >
-                    This folder is empty.
+                    ${showHidden ? 'This folder is empty.' : 'Nothing here. Hidden files are not shown.'}
                   <//>
                 `
             : effectiveMode === 'grid'
@@ -3465,7 +3484,7 @@ function FolderBrowser({
       ${!error && oldTruncated
         ? html`
             <p class="folder-limit-note">
-              Showing the first ${rawEntries.length.toLocaleString()}. Update Legion on ${machine} to see everything.
+              ${kindFilter ? 'Only looked at' : 'Showing'} the first ${rawEntries.length.toLocaleString()}. Update Legion on ${machine} to see everything.
             </p>
           `
         : null}
@@ -3473,7 +3492,7 @@ function FolderBrowser({
       ${!error && !loading && (hasMoreToRender || hasMorePages)
         ? html`
             <div ref=${pagerRef} class="folder-pager">
-              <span>${formatShowingCount(visibleEntries.length, totalCount, totalExact)}</span>
+              <span>${formatShowingCount(visibleEntries.length, total, totalExact)}</span>
               ${pageError && !hasMoreToRender
                 ? html`<span class="field-err" role="status">${plainErrorMessage(pageError, undefined, { technical, deviceNoun })}</span>`
                 : null}
@@ -3513,9 +3532,12 @@ export function FilesSearchView({
   capsStore = null,
   link,
   technical,
+  showHidden = false,
   thumbCache,
   wide = false,
   onRegisterRefresh = null,
+  onRefreshFleet = null,
+  pathChangedRef,
   onNavigateFolder,
   onOpenFile,
   onOpenItemSheet = null,
@@ -3541,18 +3563,18 @@ export function FilesSearchView({
     ),
   );
 
-  // What each machine answered: `entries` and `truncated`, or the `error` it failed with.
+  // What each machine answered: `entries`, whether that is all (`searching`, `truncated`,
+  // `outOfTime`), and the `error` it failed with.
   const [hits, setHits] = useState({});
   const [searchRev, setSearchRev] = useState(0);
   const lastSearchRef = useRef('');
   const refreshResolversRef = useRef([]);
 
-  const settleRefreshWaiters = useCallback(() => {
-    const waiters = refreshResolversRef.current;
-    refreshResolversRef.current = [];
-    for (const resolve of waiters) resolve();
-  }, []);
-
+  const checkOffRef = useRef(null);
+  // One that has come on since is found out now, and searched then.
+  checkOffRef.current = () => {
+    if (machines.some((m) => !m.reachable)) onRefreshFleet?.({ background: true, forceOffline: true });
+  };
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
     return onRegisterRefresh(
@@ -3560,6 +3582,7 @@ export function FilesSearchView({
         new Promise((resolve) => {
           refreshResolversRef.current.push(resolve);
           setSearchRev((n) => n + 1);
+          checkOffRef.current();
         }),
     );
   }, [onRegisterRefresh]);
@@ -3597,15 +3620,19 @@ export function FilesSearchView({
     [favourites],
   );
 
-  const onlineMachines = useMemo(() => machines.filter((m) => m.reachable), [machines]);
-  const offMachines = useMemo(() => machines.filter((m) => !m.reachable), [machines]);
-  const machineOrder = scopeMachine ? [scopeMachine] : onlineMachines.map((m) => m.name);
+  // One that has not said yet whether it is on is asked too, or it would be left out without a word.
+  const isAsked = (m) => m.reachable || m.asking;
+  const refused = machines.filter((m) => !isAsked(m) && machineRefused(m)).map((m) => m.name);
+  const off = machines.filter((m) => !isAsked(m) && !machineRefused(m)).map((m) => m.name);
+  const requests = findRequests(kinds, Boolean(size));
+  const machineOrder =
+    requests.length === 0 ? [] : scopeMachine ? [scopeMachine] : machines.filter(isAsked).map((m) => m.name);
   const searchedKey = machineOrder.join(',');
   const hasCriteria = Boolean(q.trim() || kinds.length > 0 || size || changed);
 
   useEffect(() => {
     // The same search again keeps what it found until the new answers arrive. Another one starts empty.
-    const search = JSON.stringify([q.trim(), kindsKey, size, changed, scopeMachine, scopePath]);
+    const search = JSON.stringify([q.trim(), kindsKey, size, changed, showHidden, scopeMachine, scopePath]);
     const again = search === lastSearchRef.current;
     lastSearchRef.current = search;
     setHits((prev) =>
@@ -3615,8 +3642,10 @@ export function FilesSearchView({
           )
         : {},
     );
+    // A refresh waits for the search on the screen, and not for one that was replaced.
+    const settle = () => refreshResolversRef.current.splice(0).forEach((resolve) => resolve());
     if (!hasCriteria) {
-      settleRefreshWaiters();
+      settle();
       return undefined;
     }
     const ctrl = new AbortController();
@@ -3624,98 +3653,129 @@ export function FilesSearchView({
     const { min_size, max_size } = sizePresetBounds(size);
     const modified_after = changedPresetCutoff(changed);
 
-    const buildArgsForMachine = (basePath, mCaps) => {
-      if (mCaps?.hasFindEnhanced) {
-        const args = { path: basePath, limit: 100 };
-        if (q.trim()) args.name = q.trim();
-        if (kinds.length > 0) {
-          const fileCats = kinds.filter((k) => k !== 'folder');
-          if (kinds.length === 1 && kinds[0] === 'folder') {
-            args.kind = 'dir';
-          } else if (fileCats.length > 0) {
-            args.categories = fileCats;
-          }
-        }
-        if (mCaps.hasFindFilters) {
-          if (min_size != null) args.min_size = min_size;
-          if (max_size != null) args.max_size = max_size;
-          if (modified_after) args.modified_after = modified_after;
-        }
+    const basePath = (scopeMachine && scopePath) || '~';
+    const buildArgs = (mCaps) => {
+      if (!mCaps?.hasFindEnhanced) {
+        // Older node degrade: basic glob/kind + client-side filtering.
+        const args = { path: basePath, limit: 300 };
+        const glob = buildOldFindGlob(q);
+        if (glob) args.glob = glob;
+        if (kindsKey === 'folder') args.kind = 'dir';
+        // It has one switch for hidden files and for what Git ignores.
+        if (showHidden) args.ignore = false;
+        return [args];
+      }
+      const args = { path: basePath, limit: 100, hidden: showHidden };
+      if (q.trim()) args.name = q.trim();
+      if (mCaps.hasFindFilters) {
+        if (min_size != null) args.min_size = min_size;
+        if (max_size != null) args.max_size = max_size;
+        if (modified_after) args.modified_after = modified_after;
+      }
+      return requests.map((request) => ({ ...args, ...request }));
+    };
+
+    const searchMachine = async (mName, showFirst) => {
+      if (capsStore) await capsStore.ensure(mName, { signal: ctrl.signal });
+      const mCaps = capsStore ? capsStore.fileCapabilities(mName) : caps;
+      const find = async (more = {}) => {
+        const answers = await Promise.all(
+          buildArgs(mCaps).map(async (own) => {
+            const args = { ...own, ...more };
+            if (!capsStore) return link.call('fs.find', args, { on: mName, signal: ctrl.signal });
+            // Each machine gets only what its own version understands.
+            const optional = Object.keys(args).filter((key) => key !== 'path');
+            return (await capsStore.call('fs.find', args, { on: mName, optional, signal: ctrl.signal })).value;
+          }),
+        );
         return {
-          args,
-          optional: [
-            'name',
-            'categories',
-            'kind',
-            'min_size',
-            'max_size',
-            'modified_after',
-            'sort',
-            'order',
-            'hidden',
-            'budget_ms',
-          ],
+          entries: filterEntries(
+            normalizeFindEntries(answers.flatMap((res) => res?.matches || res?.entries || [])),
+            {
+              hidden: showHidden,
+              query: q.trim(),
+              categories: kinds,
+              minSize: min_size,
+              maxSize: max_size,
+              modifiedAfter: modified_after,
+            },
+          ),
+          truncated: answers.some((res) => res?.truncated),
+          outOfTime: answers.some((res) => res?.reason === 'time'),
         };
+      };
+      const first = await find();
+      if (first.truncated || !mCaps?.hasFindEnhanced) return first;
+      // So far it passed over what Git ignores and other drives. That comes last, so that it does
+      // not crowd out the rest.
+      if (first.entries.length > 0) showFirst({ ...first, searching: true });
+      let rest;
+      try {
+        rest = await find({ ignore: false, cross_filesystems: true });
+      } catch (error) {
+        if (first.entries.length === 0) throw error;
+        return { ...first, truncated: true, outOfTime: true };
       }
-      // Older node degrade: basic glob/kind + client-side filtering.
-      const args = { path: basePath, limit: 300 };
-      const glob = buildOldFindGlob(q);
-      if (glob) args.glob = glob;
-      if (kinds.length === 1 && kinds[0] === 'folder') args.kind = 'dir';
-      return { args, optional: ['glob', 'kind'] };
-    };
-
-    const filterClient = (rawRes) => {
-      const normalized = normalizeFindEntries(rawRes?.matches || rawRes?.entries || []);
-      return filterEntries(normalized, {
-        hidden: false,
-        query: q.trim(),
-        categories: kinds,
-        minSize: min_size,
-        maxSize: max_size,
-        modifiedAfter: modified_after,
-      });
-    };
-
-    const searchOneMachine = async (mName, basePath) => {
-      if (!capsStore) {
-        const { args } = buildArgsForMachine(basePath, caps);
-        return link.call('fs.find', args, { on: mName, signal: ctrl.signal });
-      }
-      // Each machine gets only what its own version understands.
-      await capsStore.ensure(mName, { signal: ctrl.signal });
-      const { args, optional } = buildArgsForMachine(basePath, capsStore.fileCapabilities(mName));
-      const outcome = await capsStore.call('fs.find', args, { on: mName, optional, signal: ctrl.signal });
-      return outcome.value;
+      const seen = new Set(first.entries.map((entry) => entry.path));
+      return { ...rest, entries: [...first.entries, ...rest.entries.filter((entry) => !seen.has(entry.path))] };
     };
 
     Promise.all(
       machineOrder.map(async (mName) => {
-        let hit;
+        const show = (hit) => {
+          if (ctrl.signal.aborted) return;
+          setHits((prev) => {
+            const next = { ...prev[mName], searching: false, ...hit };
+            // Half an answer does not take away what was found before.
+            if (hit.searching && prev[mName]?.entries?.length > 0) next.entries = prev[mName].entries;
+            return { ...prev, [mName]: next };
+          });
+        };
         try {
-          const res = await searchOneMachine(mName, (scopeMachine && scopePath) || '~');
-          hit = { entries: filterClient(res), truncated: Boolean(res?.truncated) };
+          show(await searchMachine(mName, show));
         } catch (error) {
-          hit = { error };
+          show({ error });
         }
-        if (!ctrl.signal.aborted) setHits((prev) => ({ ...prev, [mName]: { ...prev[mName], ...hit } }));
       }),
     ).then(() => {
-      if (!ctrl.signal.aborted) settleRefreshWaiters();
+      if (!ctrl.signal.aborted) settle();
     });
 
-    return () => {
-      ctrl.abort();
-      settleRefreshWaiters();
-    };
-  }, [q, kindsKey, size, changed, scopeMachine, scopePath, searchedKey, capsStore, link, searchRev, settleRefreshWaiters]);
+    return () => ctrl.abort();
+  }, [q, kindsKey, size, changed, showHidden, scopeMachine, scopePath, searchedKey, capsStore, link, searchRev]);
 
-  const answered = machineOrder.filter((mName) => hits[mName]?.entries);
-  const failed = machineOrder.filter((mName) => hits[mName]?.error);
-  const totalMatches = answered.reduce((sum, mName) => sum + hits[mName].entries.length, 0);
+  useEffect(() => () => refreshResolversRef.current.splice(0).forEach((resolve) => resolve()), []);
+
+  // What was just deleted, renamed or moved here (`to` is its new path) changes at once, and the
+  // search is asked again, because an answer on its way may still have it.
   useEffect(() => {
-    onResultCountChange?.({ count: totalMatches, machineCount: answered.length });
-  }, [totalMatches, answered.length]);
+    pathChangedRef.current = (machine, from, to, isDir) => {
+      const follow = (entry) => {
+        if (!pathMatchesTarget(entry.path, from, isDir)) return [entry];
+        const path = to && rewriteMatchedPath(entry.path, from, to, isDir);
+        return path ? [{ ...entry, path, name: baseFileName(path) }] : [];
+      };
+      setHits((prev) =>
+        prev[machine]?.entries
+          ? { ...prev, [machine]: { ...prev[machine], entries: prev[machine].entries.flatMap(follow) } }
+          : prev,
+      );
+      setSearchRev((n) => n + 1);
+    };
+    return () => {
+      pathChangedRef.current = null;
+    };
+  }, []);
+
+  const failed = machineOrder.filter((mName) => hits[mName]?.error);
+  const answered = machineOrder.filter((mName) => hits[mName]?.entries && !hits[mName].error);
+  const withMatches = machineOrder.filter((mName) => hits[mName]?.entries?.length > 0);
+  const totalMatches = withMatches.reduce((sum, mName) => sum + hits[mName].entries.length, 0);
+  const isSearching = machineOrder.some((mName) => !hits[mName] || hits[mName].searching);
+  const more = isSearching || withMatches.some((mName) => hits[mName].truncated);
+  useEffect(() => {
+    onResultCountChange?.({ count: totalMatches, machineCount: withMatches.length, more });
+  }, [totalMatches, withMatches.length, more]);
 
   const activeKinds = new Set(kinds);
   const hasMoreFilters = Boolean(size || changed);
@@ -3766,11 +3826,12 @@ export function FilesSearchView({
   }
 
   // No machines at all means that the list of them is still on its way.
-  const nothingYet = machineOrder.length > 0 ? !machineOrder.some((mName) => hits[mName]) : machines.length === 0;
-  // A search that ran out of time without a match has not shown that there is none.
-  const cutShort = answered.filter((mName) => hits[mName].truncated && hits[mName].entries.length === 0);
-  const nothingFound =
-    answered.length > 0 && totalMatches === 0 && cutShort.length === 0 && machineOrder.every((mName) => hits[mName]);
+  const nothingYet = machineOrder.length > 0 ? !machineOrder.some((mName) => hits[mName]) : requests.length > 0 && machines.length === 0;
+  // These may have more, and without a match they have not shown that there is none.
+  const unfinished = answered.filter(
+    (mName) => hits[mName].outOfTime || (hits[mName].truncated && hits[mName].entries.length === 0),
+  );
+  const nothingFound = answered.length > 0 && totalMatches === 0 && unfinished.length === 0 && !isSearching;
   const hasActiveFilters = kinds.length > 0 || Boolean(size) || Boolean(changed);
 
   return html`
@@ -3779,7 +3840,7 @@ export function FilesSearchView({
       ${failed.length > 0
         ? html`<${Notice}
             error=${hits[failed[0]].error}
-            title=${`Could not search ${joinMemberNames(failed.map((machine) => ({ machine })))}.`}
+            title=${`Could not search ${joinNames(failed)}.`}
             hint=${failed.length === 1 ? plainErrorMessage(hits[failed[0]].error, '', { technical }) : null}
             technical=${technical}
             onRetry=${() => setSearchRev((n) => n + 1)}
@@ -3800,14 +3861,14 @@ export function FilesSearchView({
                   </a>
                 `}
               >
-                Nothing found. Try a shorter word or fewer filters.
+                ${failed.length > 0 ? `Nothing found on ${joinNames(answered)}.` : 'Nothing found.'}${showHidden ? '' : ' Hidden files were not searched.'}
               <//>
             `
           : machineOrder.map((mName) => {
               const items = hits[mName]?.entries;
               if (!hits[mName]) {
                 return html`
-                  <div key=${mName}>
+                  <div key=${mName} class="search-group">
                     <p class="label">${mName}</p>
                     <p class="search-note late">Searching…</p>
                   </div>
@@ -3815,7 +3876,7 @@ export function FilesSearchView({
               }
               if (!items?.length) return null;
               return html`
-                <div key=${mName}>
+                <div key=${mName} class="search-group">
                   <p class="label">${mName}</p>
                   <${FileNameList} className="list" lines=${2} dim=${false}>
                     ${items.map((entry, idx) => {
@@ -3847,7 +3908,7 @@ export function FilesSearchView({
                             e.preventDefault();
                             if (searchLongPress.consumeFired()) return;
                             if (entry.kind === 'dir') onNavigateFolder(mName, entry.path);
-                            else onOpenFile(mName, entry, items);
+                            else onOpenFile(mName, entry, items, hits[mName].truncated || hits[mName].searching);
                           }}
                         >
                           <${EntryThumb} entry=${entry} thumbUrl=${thumbUrl} starred=${starred} />
@@ -3875,27 +3936,33 @@ export function FilesSearchView({
                       `;
                     })}
                   <//>
-                  ${hits[mName].truncated
-                    ? html`<p class="search-note">Showing the first ${items.length} matches on ${mName}. Narrow your search to see more.</p>`
-                    : null}
+                  ${hits[mName].searching
+                    ? html`<p class="search-note late">Searching…</p>`
+                    : hits[mName].truncated && !hits[mName].outOfTime
+                      ? html`<p class="search-note">Showing the first ${items.length} matches on ${mName}. Narrow your search to see more.</p>`
+                      : null}
                 </div>
               `;
             })}
 
-      ${cutShort.length > 0
+      ${unfinished.length > 0
         ? html`
             <p class="search-note">
-              ${`Found nothing on ${joinMemberNames(cutShort.map((machine) => ({ machine })))}, but not all of it was searched. Try a smaller folder.`}
+              ${totalMatches === 0 && !isSearching ? 'Nothing found, but not' : 'Not'} all of ${joinNames(unfinished)} was searched. Try a smaller folder.
             </p>
           `
         : null}
-      ${!scopeMachine && offMachines.length > 0
+      ${kinds.includes('folder') && size
+        ? html`<p class="search-note">Folders are left out, because their size is not known.</p>`
+        : null}
+      ${!scopeMachine && requests.length > 0
         ? html`
-            <p class="search-note">
-              ${offMachines.length === 1
-                ? `${offMachines[0].name} is off and was not searched.`
-                : `${joinMemberNames(offMachines.map((m) => ({ machine: m.name })))} are off and were not searched.`}
-            </p>
+            ${off.length > 0
+              ? html`<p class="search-note">${joinNames(off)} ${off.length === 1 ? 'is off and was' : 'are off and were'} not searched.</p>`
+              : null}
+            ${refused.length > 0
+              ? html`<p class="search-note">${joinNames(refused)} refused this device and ${refused.length === 1 ? 'was' : 'were'} not searched.</p>`
+              : null}
           `
         : null}
     </div>
@@ -4039,11 +4106,12 @@ function RecentView({
   onCheckRecents = null,
 }) {
   const reachableMap = useMemo(() => new Map((machines || []).map((m) => [m.name, Boolean(m.reachable)])), [machines]);
+  const on = (machines || []).filter((m) => m.reachable).map((m) => m.name).join('\n');
   useEffect(() => {
     if (typeof onCheckRecents === 'function') {
       onCheckRecents(recentFiles);
     }
-  }, [onCheckRecents, recentFiles]);
+  }, [onCheckRecents, recentFiles, on]);
 
   const recentMenu = useCallback(
     (item) => {
@@ -4140,20 +4208,35 @@ function SyncFolderView({
 }) {
   const [detail, setDetail] = useState(null);
   const [error, setError] = useState(null);
-  const [busyPause, setBusyPause] = useState(false);
+  // What the switch was just set to, until the machine has answered.
+  const [wantedPause, setWantedPause] = useState(null);
   const [pauseError, setPauseError] = useState(null);
+  const seqRef = useRef(0);
+  const shownRef = useRef(true);
 
   const load = useCallback(() => {
+    const seq = ++seqRef.current;
     setError(null);
-    return link
-      .call('sync.status', { id: syncId }, { on: localNode })
-      .then((res) => setDetail(res))
-      .catch((err) => setError(err));
+    return link.call('sync.status', { id: syncId }, { on: localNode }).then(
+      (res) => {
+        if (seq === seqRef.current) setDetail(res);
+      },
+      (err) => {
+        if (seq === seqRef.current) setError(err);
+      },
+    );
   }, [link, syncId, localNode]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    shownRef.current = true;
+    return () => {
+      shownRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
@@ -4179,16 +4262,20 @@ function SyncFolderView({
   }
 
   async function togglePause(checked) {
-    setBusyPause(true);
+    setWantedPause(checked);
     setPauseError(null);
     try {
       await link.call(checked ? 'sync.pause' : 'sync.resume', { id: detail.id }, { on: localNode });
-      await load();
+      // What was asked before the switch does not know of it.
+      seqRef.current += 1;
+      setDetail((prev) => ({ ...prev, paused: checked }));
+      load();
       if (onSyncChanged) onSyncChanged();
     } catch (err) {
-      setPauseError(err);
+      if (shownRef.current) setPauseError(err);
+      else sayLate(`${detail.name} was not ${checked ? 'paused' : 'resumed'}.`, err);
     } finally {
-      setBusyPause(false);
+      setWantedPause(null);
     }
   }
 
@@ -4299,8 +4386,8 @@ function SyncFolderView({
           <span class="body"><span class="title">Pause syncing</span></span>
           <input
             type="checkbox"
-            disabled=${busyPause}
-            checked=${Boolean(detail.paused)}
+            disabled=${wantedPause !== null}
+            checked=${wantedPause ?? Boolean(detail.paused)}
             onChange=${(e) => togglePause(e.target.checked)}
           />
         </label>
@@ -4439,7 +4526,7 @@ export function FilesView({
   const [missingRecents, setMissingRecents] = useState(() => new Set());
   const [folderEntries, setFolderEntries] = useState([]);
   const [resolvedFolderPath, setResolvedFolderPath] = useState(route.path || '~');
-  const [folderSummary, setFolderSummary] = useState({ totalCount: null, totalExact: true });
+  const [folderSummary, setFolderSummary] = useState({ totalCount: null, totalExact: true, partial: false });
   const [wideSearchSummary, setWideSearchSummary] = useState({ count: 0, machineCount: 0 });
   const [wideSearchText, setWideSearchText] = useState(route.query?.q || '');
   const [reloadToken, setReloadToken] = useState(0);
@@ -4448,6 +4535,8 @@ export function FilesView({
   const peerFavCacheRef = useRef(new Map());
   const favLoadSeqRef = useRef(0);
   const favBusyRef = useRef(new Set());
+  const syncLoadSeqRef = useRef(0);
+  const searchPathChangedRef = useRef(null);
   const recentStatCacheRef = useRef(new Map());
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
@@ -4551,7 +4640,7 @@ export function FilesView({
 
   useEffect(() => {
     setResolvedFolderPath(activeFolderPath || '~');
-    setFolderSummary({ totalCount: null, totalExact: true });
+    setFolderSummary({ totalCount: null, totalExact: true, partial: false });
   }, [activeFolderMachine, activeFolderPath]);
 
   useEffect(() => {
@@ -4568,6 +4657,7 @@ export function FilesView({
     const byPath = new Map(peerEntries.map((e) => [e.path, e]));
     const matchedPeerIds = new Set();
     const updated = [];
+    let unmatched = false;
     for (const item of baseList) {
       if (item.machine !== peerMachine) {
         updated.push(item);
@@ -4584,11 +4674,13 @@ export function FilesView({
           gone: match.gone,
         });
       } else {
+        unmatched = true;
         updated.push(item);
       }
     }
-    // Include any entry the peer followed to a fresh id/path not yet merged back to localNode.
-    for (const peerItem of peerEntries) {
+    // Include any entry the peer followed to a fresh id/path not yet merged back to localNode. The
+    // old one is still listed here then. Otherwise the peer has not heard yet that it was removed.
+    for (const peerItem of unmatched ? peerEntries : []) {
       if (!matchedPeerIds.has(peerItem.id) && peerItem.machine === peerMachine) {
         updated.push(peerItem);
       }
@@ -4700,6 +4792,7 @@ export function FilesView({
   const loadSyncFolders = useCallback(() => {
     if (!localNode) return Promise.resolve();
     if (!localCaps.known) return learnLocalNode();
+    const seq = ++syncLoadSeqRef.current;
     setReadError('sync', null);
     if (!localCaps.hasSync) {
       setSyncFolders([]);
@@ -4708,15 +4801,26 @@ export function FilesView({
     const req = capsStore
       ? capsStore.call('sync.list', {}, { on: localNode }).then((r) => r.value)
       : link.call('sync.list', {}, { on: localNode });
-    return req
-      .then((res) => setSyncFolders(Array.isArray(res?.folders) ? res.folders : []))
-      .catch((err) => setReadError('sync', err));
+    return req.then(
+      (res) => {
+        if (seq === syncLoadSeqRef.current) setSyncFolders(Array.isArray(res?.folders) ? res.folders : []);
+      },
+      (err) => {
+        if (seq === syncLoadSeqRef.current) setReadError('sync', err);
+      },
+    );
   }, [learnLocalNode, localCaps.known, localCaps.hasSync, capsStore, link, localNode]);
 
   useEffect(() => {
     loadFavourites();
     loadSyncFolders();
   }, [loadFavourites, loadSyncFolders]);
+
+  // One that has come on since can say which of its favourites are gone.
+  const onNames = machines.filter((m) => m.reachable).map((m) => m.name).join('\n');
+  useEffect(() => {
+    if (favouritesLoaded) loadFavourites();
+  }, [onNames]);
 
   const shownReadErrors =
     !localCaps.known && localEntry?.error ? { favourites: localEntry.error, sync: localEntry.error } : readErrors;
@@ -4726,6 +4830,7 @@ export function FilesView({
   };
 
   const refreshFilesHome = useCallback(async () => {
+    recentStatCacheRef.current.clear();
     setRecentFiles(readRecentFiles(safeStorage()));
     await Promise.all([
       loadFavourites({ forcePeers: true }),
@@ -4821,9 +4926,10 @@ export function FilesView({
       machine: activeFolderMachine,
       resolvedPath: resolvedFolderPath,
       entries: folderEntries,
+      partial: folderSummary.partial,
       syncFolders,
     });
-  }, [dockCaps, activeFolderMachine, resolvedFolderPath, folderEntries, syncFolders]);
+  }, [dockCaps, activeFolderMachine, resolvedFolderPath, folderEntries, folderSummary.partial, syncFolders]);
 
   const navigateHref = useCallback(
     (href) => {
@@ -4840,7 +4946,7 @@ export function FilesView({
   );
 
   const openFile = useCallback(
-    (machine, entry, siblings = null) => {
+    (machine, entry, siblings = null, moreSiblings = false) => {
       const nextRecent = recordRecentFile(safeStorage(), {
         machine,
         path: entry.path,
@@ -4851,7 +4957,7 @@ export function FilesView({
         mtime: entry.mtime,
       });
       setRecentFiles(nextRecent);
-      setViewerEntryCache({ machine, entry, siblings: siblings || folderEntries });
+      setViewerEntryCache({ machine, entry, siblings: siblings || folderEntries, moreSiblings });
       navigateHref(routeHref({ ...route, viewer: { machine, path: entry.path } }));
     },
     [route, folderEntries, navigateHref],
@@ -4893,7 +4999,7 @@ export function FilesView({
           await link.call('fav.remove', { id: existing.id }, { on: localNode });
           return `Removed ${name} from Favourites.`;
         }
-        await link.call('fav.add', { machine, path: entry.path, pinned: false }, { on: localNode });
+        await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: false }, { on: localNode });
         return `Starred ${name}.`;
       }),
     [changeFavourite, link, localNode],
@@ -4907,7 +5013,7 @@ export function FilesView({
           await link.call('fav.set', { id: existing.id, pinned: !existing.pinned }, { on: localNode });
           return existing.pinned ? `Unpinned ${label}.` : `Pinned ${label} to Files.`;
         }
-        await link.call('fav.add', { machine, path: entry.path, pinned: true }, { on: localNode });
+        await link.call('fav.add', { machine, path: entry.path, kind: favouriteKind(entry), pinned: true }, { on: localNode });
         return `Pinned ${entry.name || folderDisplayName(entry.path)} to Files.`;
       }),
     [changeFavourite, link, localNode],
@@ -4925,7 +5031,7 @@ export function FilesView({
     let error = null;
     for (const item of missing) {
       try {
-        await link.call('fav.add', { machine, path: item.path, pinned: false }, { on: localNode });
+        await link.call('fav.add', { machine, path: item.path, kind: favouriteKind(item), pinned: false }, { on: localNode });
         added += 1;
       } catch (err) {
         error ||= err;
@@ -5198,6 +5304,7 @@ export function FilesView({
               route: routeRef.current,
               closeViewer: filesActions.closeViewer,
             });
+            searchPathChangedRef.current?.(machine, item.path, null, item.kind === 'dir');
           }
           setRecentFiles(readRecentFiles(storage));
           if (!folderChanges) setReloadToken((n) => n + 1);
@@ -5264,6 +5371,7 @@ export function FilesView({
             window.dispatchEvent(new HashChangeEvent('hashchange'));
           },
         });
+        searchPathChangedRef.current?.(machine, moved.from, moved.to, moved.kind === 'dir');
       }
       setRecentFiles(readRecentFiles(storage));
       loadFavourites({ forcePeers: true });
@@ -5389,11 +5497,11 @@ export function FilesView({
             setFolderEntries(list);
             setResolvedFolderPath(rPath);
           }}
-          onTotalChange=${({ totalCount, totalExact, resolvedPath: rPath }) => {
+          onTotalChange=${({ totalCount, totalExact, partial, resolvedPath: rPath }) => {
             setFolderSummary((prev) =>
-              prev.totalCount === totalCount && prev.totalExact === totalExact
+              prev.totalCount === totalCount && prev.totalExact === totalExact && prev.partial === partial
                 ? prev
-                : { totalCount, totalExact },
+                : { totalCount, totalExact, partial },
             );
             if (rPath) setResolvedFolderPath(rPath);
           }}
@@ -5463,9 +5571,12 @@ export function FilesView({
           capsStore=${capsStore}
           link=${link}
           technical=${technical}
+          showHidden=${filesState.showHidden}
           thumbCache=${thumbCache}
           wide=${wide}
           onRegisterRefresh=${onRegisterRefresh}
+          onRefreshFleet=${onRefreshFleet}
+          pathChangedRef=${searchPathChangedRef}
           onNavigateFolder=${navigateFolder}
           onOpenFile=${openFile}
           onOpenItemSheet=${openItemSheet}
@@ -5576,6 +5687,9 @@ export function FilesView({
     return [];
   }, [viewer, folderEntries, viewerEntryCache]);
 
+  const viewerHasMore =
+    viewerSiblings === folderEntries ? folderSummary.partial : Boolean(viewerEntryCache?.moreSiblings);
+
   const viewerFav = viewer
     ? favourites.find((f) => f.machine === viewer.machine && f.path === viewer.path)
     : null;
@@ -5619,7 +5733,7 @@ export function FilesView({
           ${inMachine ? html`<span class="selection-count" role="status">${sum.count} <span>${words}</span></span>` : null}
           <${SelectionActions} machine=${activeFolderMachine} caps=${folderCaps} sum=${sum} filesActions=${filesActions} />
           <button type="button" class="btn small quiet" onClick=${() => filesActions.toggleSelectAll(folderEntries)}>
-            ${hasEntries && sum.count === folderEntries.length ? 'Deselect all' : 'Select all'}
+            ${hasEntries && sum.count === folderEntries.length ? 'Deselect all' : selectAllLabel(folderEntries.length, folderSummary.partial)}
           </button>
         </div>
       `;
@@ -5720,7 +5834,7 @@ export function FilesView({
         ? `Search in ${folderDisplayName(route.path, { technical })}`
         : 'Search all machines';
       rightTitle = 'Search';
-      rightFact = wideSearchSummary.count > 0 ? `${wideSearchSummary.count} found` : null;
+      rightFact = wideSearchSummary.count > 0 ? `${wideSearchSummary.count}${wideSearchSummary.more ? '+' : ''} found` : null;
       rightTools = html`
         <div class="files-wide-tools">
           <input
@@ -5807,6 +5921,7 @@ export function FilesView({
               path=${viewer.path}
               entry=${viewerEntry}
               siblings=${viewerSiblings}
+              moreSiblings=${viewerHasMore}
               link=${link}
               caps=${viewerCaps}
               capsStore=${capsStore}
@@ -6019,6 +6134,7 @@ export function FilesView({
                     window.dispatchEvent(new HashChangeEvent('hashchange'));
                   },
                 });
+                searchPathChangedRef.current?.(sheet.machine, sheet.entry.path, nextPath, sheet.entry.kind === 'dir');
                 setRecentFiles(readRecentFiles(storage));
                 returnTokenRef.current += 1;
                 setReturnTarget({
@@ -6235,7 +6351,7 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
         <input
           class="input plain"
           type="search"
-          placeholder=${`Search in ${label}`}
+          placeholder="Search"
           aria-label=${`Search in ${label}`}
           onKeyDown=${(e) => {
             if (e.key === 'Enter') {

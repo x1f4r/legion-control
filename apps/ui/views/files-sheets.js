@@ -172,6 +172,7 @@ export function SendToSheet({
   const [pickingFolder, setPickingFolder] = useState(false);
   const [browsePath, setBrowsePath] = useState('~');
   const [browseDirs, setBrowseDirs] = useState([]);
+  const [browsePartial, setBrowsePartial] = useState(false);
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browseError, setBrowseError] = useState(null);
   const [browseReads, setBrowseReads] = useState(0);
@@ -313,17 +314,21 @@ export function SendToSheet({
     let alive = true;
     setBrowseLoading(true);
     setBrowseError(null);
-    callOn(dest, 'fs.list', { path: browsePath, depth: 1, hidden: false })
+    callOn(dest, 'fs.list', { path: browsePath, depth: 1, hidden: false, limit: 5000 })
       .then((res) => {
         if (!alive) return;
         const resolved = res?.path || browsePath;
         if (resolved !== browsePath) setBrowsePath(resolved);
-        setBrowseDirs((res?.entries || []).filter((e) => e.kind === 'dir'));
+        const entries = res?.entries || [];
+        setBrowseDirs(entries.filter((e) => e.kind === 'dir'));
+        // Folders come first, so after a file there are no more of them.
+        setBrowsePartial(Boolean(res?.truncated) && entries[entries.length - 1]?.kind === 'dir');
         setBrowseLoading(false);
       })
       .catch((err) => {
         if (!alive) return;
         setBrowseDirs([]);
+        setBrowsePartial(false);
         setBrowseError(err);
         setBrowseLoading(false);
       });
@@ -657,6 +662,9 @@ export function SendToSheet({
                       `,
                     )}
             <//>
+            ${browsePartial && !browseLoading
+              ? html`<p class="sheet-note">Only the first ${browseDirs.length.toLocaleString()} folders are shown.</p>`
+              : null}
             <div class="actions">
               <button type="button" class="btn" onClick=${() => setPickingFolder(false)}>Back</button>
               <button
@@ -683,7 +691,7 @@ export function SendToSheet({
                       <span class="dot off" aria-hidden="true"></span>
                       <span class="body">
                         <span class="title">${m.name}</span>
-                        <span class="sub">${waking ? 'Waking…' : 'Off'}</span>
+                        <span class="sub">${waking ? 'Waking…' : m.asking ? 'Checking' : 'Off'}</span>
                       </span>
                       ${m.canWake && canWake && onEnsureAwake
                         ? html`
@@ -1263,7 +1271,8 @@ export function SearchFiltersSheet({ size, changed, onApply, onClose }) {
 /** The files `tool` lists for a synced folder, and one action at a time on one of them. */
 function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onChanged, onClose }, known, tool, field) {
   const { busy, error, close, commit } = useCommit(onClose);
-  const [files, setFiles] = useState(known || null);
+  // An empty list may only mean that it did not come with the folder.
+  const [files, setFiles] = useState(known?.length ? known : null);
   const [unread, setUnread] = useState(null);
   const [reads, setReads] = useState(0);
   const [busyPath, setBusyPath] = useState('');

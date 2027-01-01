@@ -354,6 +354,25 @@ manageTest('a search that was left goes on where it stopped', {}, async ({ page,
   await page.getByText('Searching…').waitFor({ state: 'detached' });
 });
 
+manageTest('a search that is asked again includes a machine that came on', {}, async ({ page, open, button }) => {
+  const check = async (on) => {
+    await page.evaluate((to) => window.__LEGION_MOCK__.setMachineReachable('pi', to), on);
+    await page.keyboard.press('Control+k');
+    await page.getByRole('option', { name: 'Check machines' }).click();
+  };
+  await open('text-search');
+  await check(false);
+  await page.locator('.manage option[value="pi"]').waitFor({ state: 'detached' });
+  await page.getByPlaceholder('Words in a file').fill('menu');
+  await button('Search', page.locator('.manage')).click();
+  await page.locator('.manage section', { hasText: 'tower' }).waitFor();
+  const asked = () => page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === 'fs.grep').map((c) => c.on));
+  assert.ok(!(await asked()).includes('pi'));
+  await check(true);
+  await page.waitForFunction(() => window.__LEGION_MOCK_CALLS__.some((c) => c.tool === 'fs.grep' && c.on === 'pi'));
+  await page.locator('.manage section', { hasText: 'pi' }).waitFor();
+});
+
 manageTest('what an add changes on one machine is not shown for another', {}, async ({ page, open, button }) => {
   await open('add-project');
   await holdAnswer(page, 'proj.add');

@@ -501,7 +501,7 @@ browserTest(
       });
       // Navigate into LiveCreated (now cached empty).
       await page.locator('main .list .row', { hasText: 'LiveCreated' }).click();
-      await tracker.waitForLocator(page.locator('text=This folder is empty.'), 'empty LiveCreated state', { state: 'visible' });
+      await tracker.waitForLocator(page.locator('text=Nothing here. Hidden files are not shown.'), 'empty LiveCreated state', { state: 'visible' });
       // Go back up to Documents -> Send README.md into LiveCreated (same-machine copy) -> open LiveCreated again!
       await page.locator('.where a', { hasText: 'Documents' }).click();
       await tracker.waitForLocator(page.locator('main .list .row', { hasText: 'README.md' }), 'README.md back in Documents', {

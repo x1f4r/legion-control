@@ -45,8 +45,9 @@ export const FILES_EXTRA_TOOLS = [
         modified_before: { type: 'string' },
         sort: { type: 'string', enum: ['name', 'modified', 'size'] },
         order: { type: 'string', enum: ['asc', 'desc'] },
-        hidden: { type: 'boolean', default: false },
-        ignore: { type: 'boolean', default: false },
+        hidden: { type: 'boolean' },
+        ignore: { type: 'boolean', default: true },
+        cross_filesystems: { type: 'boolean', default: false },
         limit: { type: 'integer', default: 200, minimum: 1, maximum: 5000 },
         budget_ms: { type: 'integer', default: 10000, minimum: 100, maximum: 60000 },
       },
@@ -161,6 +162,7 @@ export const FILES_EXTRA_TOOLS = [
       properties: {
         machine: { type: 'string' },
         path: { type: 'string' },
+        kind: { type: 'string', enum: ['file', 'dir'] },
         label: { type: 'string' },
         pinned: { type: 'boolean' },
       },
@@ -1838,7 +1840,7 @@ export function createMockFilesState({
       case 'fs.find': {
         const requested = normalizePath(args?.path || '~');
         const all = collectAllUnder(machineName, requested);
-        const includeHidden = Boolean(args?.hidden);
+        const includeHidden = args?.hidden ?? args?.ignore === false;
         let q = args?.name || '';
         if (!q && typeof args?.glob === 'string') {
           // Support both simple `*word*` globs and case-insensitive character-class globs like `*[nN][oO]*`.
@@ -2182,8 +2184,9 @@ export function createMockFilesState({
           if (args?.label) existing.label = args.label;
           return { entry: { ...existing } };
         }
-        const entry = findEntryOnMachine(mName, norm);
-        const kind = entry?.kind || 'file';
+        // Like the node, it looks at its own files only.
+        const entry = mName === machineName ? findEntryOnMachine(mName, norm) : null;
+        const kind = args?.kind || (entry?.kind === 'dir' ? 'dir' : 'file');
         const created = {
           id: `fav-${favCounter++}`,
           machine: mName,
@@ -2192,7 +2195,7 @@ export function createMockFilesState({
           category: kind === 'dir' ? null : categoryFromName(norm),
           label: args?.label || null,
           pinned: Boolean(args?.pinned),
-          exists: Boolean(entry),
+          exists: mName === machineName ? Boolean(entry) : undefined,
           added_at: new Date().toISOString(),
           added_by: 'phone',
         };

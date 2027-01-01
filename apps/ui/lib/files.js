@@ -569,10 +569,10 @@ export function filterEntries(
       }
     }
 
-    if (entry.kind !== 'dir') {
-      if (minSize != null && (entry.size ?? 0) < minSize) return false;
-      if (maxSize != null && (entry.size ?? 0) > maxSize) return false;
-    }
+    // How much is in a folder is not known, so no folder is of a chosen size.
+    if (entry.kind === 'dir' && (minSize != null || maxSize != null)) return false;
+    if (minSize != null && (entry.size ?? 0) < minSize) return false;
+    if (maxSize != null && (entry.size ?? 0) > maxSize) return false;
 
     if (Number.isFinite(afterMs)) {
       const ts = entry.mtime ? Date.parse(entry.mtime) : NaN;
@@ -649,6 +649,11 @@ export function formatFolderTotal(total, totalExact = true) {
     return `More than ${total.toLocaleString()} items`;
   }
   return total === 1 ? '1 item' : `${total.toLocaleString()} items`;
+}
+
+/** The button that picks every item of a folder, or as many of them as have been loaded. */
+export function selectAllLabel(loaded, partial = false) {
+  return partial ? `Select first ${loaded.toLocaleString()}` : 'Select all';
 }
 
 /**
@@ -1194,6 +1199,19 @@ export function sizePresetBounds(preset) {
     default:
       return { min_size: null, max_size: null };
   }
+}
+
+/**
+ * What to ask `fs.find` for the chosen kinds, one request each: it knows a folder by its `kind` and
+ * a file by its category, and takes only what fits both. It knows no size of a folder.
+ */
+export function findRequests(kinds = [], bySize = false) {
+  if (kinds.length === 0) return [{}];
+  const categories = kinds.filter((kind) => kind !== 'folder');
+  return [
+    ...(kinds.includes('folder') && !bySize ? [{ kind: 'dir' }] : []),
+    ...(categories.length > 0 ? [{ categories }] : []),
+  ];
 }
 
 /**

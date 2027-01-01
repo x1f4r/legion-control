@@ -22,6 +22,7 @@ import {
   folderDisplayName,
   parentFilePath,
   selectAllEntries,
+  selectAllLabel,
   selectionSummary,
   toggleSelection,
 } from './lib/files.js';
@@ -2817,7 +2818,7 @@ function App() {
             class="btn small quiet"
             onClick=${() => filesActions.toggleSelectAll(filesMeta.entries)}
           >
-            ${allPicked ? 'Deselect all' : 'Select all'}
+            ${allPicked ? 'Deselect all' : selectAllLabel(filesMeta.entries.length, filesMeta.partial)}
           </button>
         `,
       });
@@ -2830,13 +2831,13 @@ function App() {
       return subHeader(title, { after: inFolderTitle ? banner : null });
     }
     if (route.view === 'search') {
-      const { count, machineCount } = filesSearchSummary;
+      const { count, machineCount, more } = filesSearchSummary;
       const where = route.machine
         ? `in ${folderDisplayName(route.path, { homePath: folderChanges.getHome(route.machine) })}`
         : machineCount > 0
           ? `on ${machineCount} ${machineCount === 1 ? 'machine' : 'machines'}`
           : null;
-      return subHeader('Search', { fact: where && count > 0 ? `${count} found ${where}` : null });
+      return subHeader('Search', { fact: where && count > 0 ? `${count}${more ? '+' : ''} found ${where}` : null });
     }
     if (route.view === 'sync') {
       const folder = (filesMeta.syncFolders || []).find((f) => f.id === route.syncId);
