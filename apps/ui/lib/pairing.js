@@ -26,6 +26,88 @@ export function inviteTargetNode(text) {
   }
 }
 
+const INVITE_PREFIX = 'legion-invite-';
+
+/**
+ * Whether text typed or pasted as an invite can no longer become one. A half-typed start still can,
+ * so nothing is called wrong while the person is typing it.
+ */
+export function isNotAnInvite(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  return !clean.startsWith(INVITE_PREFIX) && !INVITE_PREFIX.startsWith(clean);
+}
+
+/** An invite as one line: a terminal that wraps it puts line breaks into what is copied. */
+export function cleanInvite(text) {
+  return String(text || '').replace(/\s+/g, '');
+}
+
+/**
+ * What to tell the person when pairing or scanning failed: `{ title, hint, retry }`. `retry` is
+ * false when the same invite can never work, so the screen offers a new one instead of trying the
+ * old one again. Returns `null` for an error that has no better words than its own.
+ */
+export function describePairFailure(err, { node = '', scanning = false } = {}) {
+  if (!err) return null;
+  const code = String(err.code || '').toLowerCase();
+  const reason = err.details?.reason || err.reason || '';
+  const message = String(err.message || '');
+  const target = node || err.machine || 'The machine';
+  const there = node || err.machine || 'that machine';
+
+  if (scanning) {
+    if (/permission/i.test(message) || code === 'denied') {
+      return {
+        title: "Legion can't use the camera",
+        hint: 'Allow it in the system settings, or paste the invite.',
+        retry: false,
+      };
+    }
+    return null;
+  }
+  if (reason === 'host_key_mismatch' || reason === 'node_mismatch') {
+    return {
+      title: `The machine that answered is not ${node || 'the one in this invite'}`,
+      hint: `Nothing was paired. Make a new invite on ${there} itself, and pair only if you know why it changed.`,
+      retry: false,
+    };
+  }
+  if (
+    reason === 'auth_failed' ||
+    /\b(expired|already been used|no longer valid)\b/i.test(message) ||
+    /closed the connection before answering/i.test(message)
+  ) {
+    return {
+      title: 'This invite has expired or was already used',
+      hint: `Make a new one on ${there}.`,
+      retry: false,
+    };
+  }
+  if (code === 'invalid_args' && /version/i.test(message)) {
+    return {
+      title: 'This invite is from a different version of Legion',
+      hint: `Update Legion here and on ${there}, then make a new invite.`,
+      retry: false,
+    };
+  }
+  if (code === 'invalid_args' && /invite/i.test(message)) {
+    return {
+      title: 'This invite is not complete',
+      hint: 'Copy the whole line again. It starts with legion-invite.',
+      retry: false,
+    };
+  }
+  if (code === 'unreachable' || code === 'timeout') {
+    return {
+      title: `${target} did not answer`,
+      hint: 'Check that it is on and that both are on the same network or tailnet.',
+      retry: true,
+    };
+  }
+  return null;
+}
+
 /**
  * Classifies a failed `link.pair` error into a structured pairing outcome.
  *
