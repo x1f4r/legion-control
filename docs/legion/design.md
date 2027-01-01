@@ -411,7 +411,9 @@ last use and takes no new sessions after ten.
   looks the same as a dead one.
 - A transfer only joins a connection over which `legion stream` greeted before, which is noted on
   the socket (`0o010`). A version from before the greeting waits for a header first, so waiting for
-  it to greet would take a minute instead of the refusal it gives at once.
+  it to greet would take a minute instead of the refusal it gives at once. Another `program` gets
+  another connection. Only if the program itself is replaced by such a version within the ten
+  minutes does the next transfer take that minute, once.
 - The one that lost is given up by putting an empty directory in the place of its socket: sessions
   over it go on, and it ends two minutes after them. `ssh` removes its socket by name when it ends and could
   remove that of its successor, so the directory keeps the name taken for a day.
@@ -428,8 +430,8 @@ last use and takes no new sessions after ten.
 - What a node relays for paired devices over `legion stream`, and the HTTP door's reads from other
   machines, keep connections of their own.
 
-`[ssh] reuse = false` in `node.toml` turns it off; an explicit `ControlMaster no` does not, since
-`ssh` reports it like the default. Windows' `ssh` cannot do it.
+`[ssh] reuse = false` in `node.toml` turns it off; an explicit `ControlMaster no`, or `ControlPath
+none` alone, does not, since `ssh -G` reports them like the default. Windows' `ssh` cannot do it.
 
 A call sent to a machine carries no target of its own: the machine that receives it runs it,
 whatever it calls itself, so two fleet files that disagree about names can never send a call to

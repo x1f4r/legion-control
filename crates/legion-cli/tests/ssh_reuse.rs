@@ -436,17 +436,22 @@ fn a_machine_that_is_slow_to_answer_keeps_its_connection() {
 #[test]
 fn a_machine_without_legion_does_not_collect_connections() {
     let Some(pair) = Pair::new() else { return };
+    let broken = pair.pi.home().join("broken");
+    let program = env!("CARGO_BIN_EXE_legion");
+    let install = |script: &str| {
+        std::fs::write(&broken, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    install(&format!("exec '{program}' \"$@\""));
+    pair.tower
+        .write_config("fleet.toml", &fleet_of(broken.to_str().unwrap()));
     pair.ask();
     pair.copy("hello");
     let holders = pair.holders();
     let from = pair.tower.home().join("hello.txt");
-    let broken = pair.pi.home().join("broken");
     // At once, after the next caller is warned, and after a new connection is tried beside it.
     for seconds in ["0", "0", "0", "0.8", "0.8", "0.8", "3"] {
-        std::fs::write(&broken, format!("#!/bin/sh\nsleep {seconds}\nexit 127\n")).unwrap();
-        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
-        pair.tower
-            .write_config("fleet.toml", &fleet_of(broken.to_str().unwrap()));
+        install(&format!("sleep {seconds}\nexit 127"));
         let run = pair.legion(&["meta.whoami", "--on", "pi"]);
         assert_ne!(run.code, 0, "{}", run.stdout);
         let run = pair.legion(&["cp", from.to_str().unwrap(), "pi:/nonexistent/hello"]);
@@ -463,8 +468,7 @@ fn a_machine_without_legion_does_not_collect_connections() {
     assert!(pair.given_up().is_empty());
 
     // It is installed again, and the connections are as good as before.
-    pair.tower
-        .write_config("fleet.toml", &fleet_of(env!("CARGO_BIN_EXE_legion")));
+    install(&format!("exec '{program}' \"$@\""));
     let before = pair.connections();
     pair.ask();
     pair.copy("hello again");
@@ -541,6 +545,7 @@ fn a_command_in_the_configuration_that_does_not_end_is_not_waited_for() {
 #[test]
 fn a_copy_waits_for_the_connection_that_answers_first() {
     let Some(pair) = Pair::new() else { return };
+    pair.start_slowly(0);
     pair.copy("hello");
     let holders = pair.holders();
     // Longer than a connection may take to be made, which this one was long ago.
@@ -567,6 +572,8 @@ fn a_legion_from_before_the_greeting_is_refused_as_soon_as_without_reuse() {
     );
     std::fs::write(&old, script).unwrap();
     std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Another program greets there, which says nothing about this one.
+    pair.copy("hello");
     pair.tower
         .write_config("fleet.toml", &fleet_of(old.to_str().unwrap()));
     let from = pair.tower.home().join("hello.txt");
@@ -596,12 +603,9 @@ fn a_legion_from_before_the_greeting_is_refused_as_soon_as_without_reuse() {
     // None is waited for, which would show as a second one beside it.
     assert_eq!(opened, [opened[0]; 3]);
     assert_eq!(said[0], said[1]);
-    let marked = pair
-        .sockets()
-        .iter()
-        .filter(|path| mode(path) != 0o600)
-        .count();
-    assert_eq!(marked, 0);
+    let sockets = pair.sockets();
+    let greeted = sockets.iter().filter(|path| mode(path) != 0o600).count();
+    assert_eq!(greeted, 1, "only where the other program did");
     assert!(pair.given_up().is_empty());
 
     // It is updated. What the old one left is not used, and the next one is.

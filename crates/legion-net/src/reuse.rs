@@ -12,7 +12,7 @@
 //! - **What `ssh -G` does not show, or what belongs to one login, is not shared**: another host on
 //!   the way, a forwarded agent, screen or port, delegated credentials, a command to run locally.
 //! - **The user's own setting wins.** If their configuration sets `ControlMaster` or `ControlPath`,
-//!   nothing is added.
+//!   nothing is added. `ssh -G` does not tell `ControlMaster no` or `ControlPath none` from nothing.
 //! - **A connection is not used for long.** It ends [`IDLE`] after its last session, and gets no
 //!   new ones after [`AGE`], so a key, an `authorized_keys` line or a host key that changed is
 //!   looked at again by then however busy the connection is.
@@ -360,11 +360,11 @@ pub(crate) async fn plan(
         return None;
     }
     let question = ["-vv", "-G"].map(str::to_owned).into_iter();
-    let args = question.chain(args.iter().cloned());
+    let question = question.chain(args.iter().cloned());
     let limit = head_start(timeout).min(LOCAL_LIMIT);
     // It holds nothing that it would have to put away first, so it is killed with what it started
     // by dropping it, and nothing waits until that is gone.
-    let question = run(RunOptions::new(CommandSpec::argv("ssh", args)));
+    let question = run(RunOptions::new(CommandSpec::argv("ssh", question)));
     let output = tokio::time::timeout(limit, question).await.ok()?.ok()?;
     let resolved = &output.stdout.text;
     // Two names that are not text read the same here.
@@ -385,8 +385,14 @@ pub(crate) async fn plan(
     if is_relative(&agent) || is_relative(ticket_file(&tickets)) || is_relative(&provider) {
         return None;
     }
+    // Whether `legion stream` greets is known of one program, and another can be older.
+    let command = match subcommand {
+        Subcommand::Rpc => "",
+        Subcommand::Stream => args.last()?.as_str(),
+    };
     let identity = [
         target.as_bytes(),
+        command.as_bytes(),
         &surroundings(),
         agent.as_encoded_bytes(),
         tickets.as_encoded_bytes(),
