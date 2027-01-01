@@ -2362,6 +2362,170 @@ button.row:active {
   }
 }
 
+/* ── Menu ───────────────────────────────────────────────────────────────────────────────────── */
+
+/* Beside its button in a wide window, a sheet from the bottom edge on a phone. */
+.menu {
+  position: fixed;
+  inset: auto;
+  left: var(--menu-x, 0);
+  top: var(--menu-y, 0);
+  width: max-content;
+  min-width: 200px;
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--line), var(--lift);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  outline: none;
+  transform-origin: var(--menu-ox, 100%) var(--menu-oy, 0);
+  animation: menu-in var(--quick) var(--ease);
+}
+
+/* The press outside lands here. Older web views give ::backdrop none of the tokens, so on a phone
+   the scrim is the sheet's own shadow. */
+.menu::backdrop {
+  background: none;
+}
+
+.menu-body {
+  padding: 4px;
+}
+
+.menu-title {
+  display: none;
+}
+
+.menu-heading {
+  margin: 8px 0 2px;
+  padding: 0 12px;
+  font: 500 var(--text-sub)/20px var(--sans);
+  color: var(--dim);
+}
+
+.menu-gap {
+  height: 8px;
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  color: inherit;
+  text-align: start;
+  text-decoration: none;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.menu-item:focus {
+  outline: none;
+}
+
+.menu-item:focus-visible {
+  background: var(--selection);
+}
+
+@media (hover: hover) {
+  .menu-item:hover:not([disabled]) {
+    background: var(--selection);
+  }
+}
+
+.menu-item:active:not([disabled]) {
+  background: var(--press-surface);
+}
+
+.menu-item.danger {
+  color: var(--bad);
+}
+
+.menu-item[disabled] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.menu-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.menu-text small {
+  display: block;
+  color: var(--dim);
+  font-size: var(--text-sub);
+  line-height: 1.35;
+}
+
+.menu-icon,
+.menu-check {
+  flex: none;
+  display: grid;
+  width: 20px;
+  height: 20px;
+}
+
+.menu-item svg {
+  width: 20px;
+  height: 20px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+@media (pointer: coarse) {
+  .menu-item {
+    min-height: var(--tap);
+  }
+}
+
+@container shell (max-width: 819px) {
+  .menu {
+    inset: auto 0 0;
+    width: 100%;
+    max-width: none;
+    max-height: 80dvh;
+    border-radius: var(--radius-l) var(--radius-l) 0 0;
+    box-shadow: 0 0 0 100vmax var(--scrim);
+    animation: sheet-in var(--move) var(--ease);
+  }
+
+  .menu-body {
+    padding: 18px 8px calc(var(--safe-bottom) + 12px);
+  }
+
+  .menu-title {
+    display: block;
+    margin: 0 0 8px;
+    padding: 0 12px;
+    font: 600 var(--text-heading)/1.3 var(--sans);
+    letter-spacing: -0.015em;
+  }
+
+  .menu-item {
+    min-height: 48px;
+  }
+}
+
+@keyframes menu-in {
+  from { transform: scale(0.96); opacity: 0; }
+}
+
 /* ── Shared bits ───────────────────────────────────────────────────────────────────────────────── */
 
 /* How far along something is, under a row's title. */

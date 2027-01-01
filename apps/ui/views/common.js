@@ -337,6 +337,271 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
   `;
 }
 
+// ── Menu ─────────────────────────────────────────────────────────────────────────────────────
+
+const MENU_GAP = 6;
+const MENU_EDGE = 8;
+
+// Puts an open menu beside its anchor: below it, or above where there is no room, never past an
+// edge. Only the wide popover reads these properties; on a phone the menu is a sheet.
+function placeMenu(dialog, anchor, align) {
+  const at =
+    typeof anchor?.getBoundingClientRect === 'function'
+      ? anchor.getBoundingClientRect()
+      : { left: anchor?.x ?? 0, right: anchor?.x ?? 0, top: anchor?.y ?? 0, bottom: anchor?.y ?? 0 };
+  const gap = at.top === at.bottom ? 0 : MENU_GAP;
+  const width = dialog.offsetWidth;
+  const height = dialog.offsetHeight;
+  const clamp = (v, size, room) => Math.max(MENU_EDGE, Math.min(v, room - size - MENU_EDGE));
+  const below = at.bottom + gap;
+  const above = at.top - gap - height;
+  const fitsBelow = below + height <= window.innerHeight - MENU_EDGE;
+  const up = !fitsBelow && above >= MENU_EDGE;
+  const x = clamp(align === 'start' ? at.left : at.right - width, width, window.innerWidth);
+  const y = clamp(up ? above : below, height, window.innerHeight);
+  const set = (name, value) => dialog.style.setProperty(name, `${Math.round(value)}px`);
+  set('--menu-x', x);
+  set('--menu-y', y);
+  set('--menu-ox', Math.max(0, Math.min(width, (at.left + at.right) / 2 - x)));
+  set('--menu-oy', up ? height : 0);
+}
+
+/**
+ * An open menu: a popover beside `anchor` (an element, or `{ x, y }` for a right click) in a wide
+ * window, and a sheet from the bottom edge on a phone. Arrow keys, Home, End, and typing a name move
+ * through it; Escape, Tab, Back, and a press outside close it and focus goes back where it was.
+ *
+ * `items` is a list of `{ label, onSelect }` or `{ label, href }`, each with an optional `icon`,
+ * `hint` (a second, quieter line), `checked` (true or false makes it one of a set of choices, or
+ * with `toggle` a setting of its own), `danger`, and `disabled`. `{ heading }` names the items after it, `'-'` leaves a gap, and a falsy
+ * entry is skipped, so a caller can write `canRemove && { … }`.
+ */
+export function MenuPopup({ anchor, label, items, align = 'end', onClose }) {
+  const ref = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const typed = useRef({ text: '', at: 0 });
+  // Android's Back gesture goes through the page's history, so an open menu takes one entry there.
+  const guard = useRef(false);
+
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    dialog.showModal();
+    placeMenu(dialog, anchor, align);
+    const first =
+      dialog.querySelector('[aria-checked="true"]:not([disabled])') ||
+      dialog.querySelector('.menu-item:not([disabled])');
+    (first || dialog).focus();
+    const close = () => onCloseRef.current();
+    const onBack = (e) => {
+      if (guard.current) {
+        guard.current = false;
+        e.stopImmediatePropagation();
+      }
+      close();
+    };
+    if (window.__LEGION_ANDROID__) {
+      window.history.pushState({ ...window.history.state, legionMenu: true }, '');
+      guard.current = true;
+    }
+    window.addEventListener('popstate', onBack, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('popstate', onBack, true);
+      window.removeEventListener('resize', close);
+      if (dialog.open) dialog.close();
+      const back = typeof anchor?.focus === 'function' ? anchor : null;
+      // `close()` gives focus back by itself, except where a press never focused the button.
+      if (back && (!document.activeElement || document.activeElement === document.body)) back.focus();
+    };
+  }, []);
+
+  // Takes the menu's history entry away again before anything else may navigate.
+  function leave(then) {
+    const finish = () => {
+      onCloseRef.current();
+      if (then) then();
+    };
+    if (!guard.current) {
+      finish();
+      return;
+    }
+    guard.current = false;
+    const onPop = (e) => {
+      window.removeEventListener('popstate', onPop, true);
+      e.stopImmediatePropagation();
+      finish();
+    };
+    window.addEventListener('popstate', onPop, true);
+    window.history.back();
+  }
+
+  function choices() {
+    return [...ref.current.querySelectorAll('.menu-item:not([disabled])')];
+  }
+
+  function onKeyDown(e) {
+    const list = choices();
+    const at = list.indexOf(document.activeElement);
+    let next = null;
+    if (e.key === 'ArrowDown') next = list[(at + 1) % list.length];
+    else if (e.key === 'ArrowUp') next = list[(at <= 0 ? list.length : at) - 1];
+    else if (e.key === 'Home') next = list[0];
+    else if (e.key === 'End') next = list.at(-1);
+    else if (e.key === 'Escape' || e.key === 'Tab') {
+      e.preventDefault();
+      e.stopPropagation();
+      leave();
+      return;
+    } else if (e.key.length === 1 && e.key !== ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const now = Date.now();
+      const text = (now - typed.current.at > 700 ? '' : typed.current.text) + e.key.toLowerCase();
+      typed.current = { text, at: now };
+      const from = text.length > 1 ? Math.max(0, at) : at + 1;
+      const order = [...list.slice(from), ...list.slice(0, from)];
+      next = order.find((el) => el.dataset.label.startsWith(text)) || null;
+      e.stopPropagation();
+      if (!next) return;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (next) next.focus();
+  }
+
+  const entries = (items || []).filter(Boolean);
+  const choosing = entries.some((item) => typeof item.checked === 'boolean');
+  const withIcons = entries.some((item) => item.icon);
+
+  return html`
+    <dialog
+      ref=${ref}
+      class="menu"
+      aria-label=${label}
+      data-no-swipe="true"
+      onKeyDown=${onKeyDown}
+      onCancel=${(e) => {
+        e.preventDefault();
+        leave();
+      }}
+      onClick=${(e) => {
+        e.stopPropagation();
+        if (e.target === ref.current) leave();
+      }}
+    >
+      <div class="menu-body" role="menu" aria-label=${label}>
+        ${label ? html`<p class="menu-title" aria-hidden="true">${label}</p>` : null}
+        ${entries.map((item, i) => {
+          if (item === '-') return html`<div key=${i} class="menu-gap" role="separator"></div>`;
+          if (item.heading) return html`<p key=${i} class="menu-heading">${item.heading}</p>`;
+          const isChoice = typeof item.checked === 'boolean';
+          const body = html`
+            ${withIcons
+              ? html`<span class="menu-icon">${item.icon ? html`<${Icon} name=${item.icon} />` : null}</span>`
+              : null}
+            <span class="menu-text">
+              <span>${item.label}</span>
+              ${item.hint ? html`<small>${item.hint}</small>` : null}
+            </span>
+            ${choosing
+              ? html`<span class="menu-check">${item.checked ? html`<${Icon} name="check" />` : null}</span>`
+              : null}
+          `;
+          const shared = {
+            key: item.key ?? item.label,
+            class: item.danger ? 'menu-item danger' : 'menu-item',
+            role: !isChoice ? 'menuitem' : item.toggle ? 'menuitemcheckbox' : 'menuitemradio',
+            'aria-checked': isChoice ? String(item.checked) : undefined,
+            'data-label': String(item.label).toLowerCase(),
+            tabIndex: -1,
+          };
+          if (item.href && !item.disabled) {
+            return html`
+              <a
+                ...${shared}
+                href=${item.href}
+                onClick=${(e) => {
+                  if (!guard.current) {
+                    onCloseRef.current();
+                    return;
+                  }
+                  e.preventDefault();
+                  leave(() => {
+                    window.location.href = item.href;
+                  });
+                }}
+              >
+                ${body}
+              </a>
+            `;
+          }
+          return html`
+            <button
+              ...${shared}
+              type="button"
+              disabled=${Boolean(item.disabled)}
+              onClick=${() => leave(item.onSelect)}
+            >
+              ${body}
+            </button>
+          `;
+        })}
+      </div>
+    </dialog>
+  `;
+}
+
+/**
+ * A button that opens a menu (see `MenuPopup` for `items`). By default it is the "more" icon; pass
+ * children for a worded button. `label` names both the button and the menu.
+ */
+export function Menu({
+  label,
+  items,
+  align = 'end',
+  icon = 'more',
+  className = '',
+  children = null,
+  onOpenChange = null,
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  const worded = children != null && !(Array.isArray(children) && children.length === 0);
+
+  function show(next) {
+    setOpen(next);
+    if (onOpenChange) onOpenChange(next);
+  }
+
+  return html`
+    <button
+      ref=${ref}
+      type="button"
+      class=${className || (worded ? 'btn' : 'btn icon')}
+      aria-label=${worded ? undefined : label}
+      title=${worded ? undefined : label}
+      aria-haspopup="menu"
+      aria-expanded=${open ? 'true' : 'false'}
+      onClick=${(e) => {
+        e.stopPropagation();
+        show(true);
+      }}
+      onKeyDown=${(e) => {
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+        e.preventDefault();
+        e.stopPropagation();
+        show(true);
+      }}
+    >
+      ${worded ? children : html`<${Icon} name=${icon} />`}
+    </button>
+    ${open
+      ? html`<${MenuPopup} anchor=${ref.current} label=${label} items=${items} align=${align} onClose=${() => show(false)} />`
+      : null}
+  `;
+}
+
 // Keep the distinguishing suffix visible when a host name needs an ellipsis.
 export function MachineName({ name }) {
   const chars = Array.from(name);
