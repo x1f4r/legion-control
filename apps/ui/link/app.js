@@ -7,6 +7,9 @@ import {
 } from '../lib/local-machine.js';
 import { isLocal, markLocal, marksContentUnsupported } from '../lib/errors.js';
 import { isFanOut } from '../lib/result.js';
+import { hasCamera } from '../lib/camera.js';
+import { connectDesktopShell, createJobWatch, startedJobs } from '../lib/desktop-shell.js';
+import { parseRoute } from '../lib/route.js';
 
 const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
 
@@ -146,6 +149,7 @@ export function createAppLink() {
   let selectedNode = '';
   const iosPlatform = isIosPlatform();
   const androidPlatform = isAndroidPlatform();
+  const desktopPlatform = !iosPlatform && !androidPlatform && Boolean(tauriCore());
   const unsupportedContentMachines = new Set();
   const contentSupportListeners = new Set();
   let hasLocalPipe = false;
@@ -1249,7 +1253,10 @@ export function createAppLink() {
 
   async function rawState() {
     try {
-      return await invoke('state');
+      const base = await invoke('state');
+      // The app has no scanner of its own on a computer, but the page can use a camera there.
+      if (desktopPlatform && base?.can_scan === false && (await hasCamera())) return { ...base, can_scan: true };
+      return base;
     } catch (err) {
       throw formatError(err);
     }
@@ -1321,6 +1328,7 @@ export function createAppLink() {
       const res = await invoke('call', payload);
       const rewritten = rewriteCallResult(tool, res, calledLocalPipe);
       noteCapabilityContact(tool, displayMachineFor(on), rewritten);
+      if (followJob) startedJobs(tool, payload.args, rewritten, displayMachineFor(on)).forEach(followJob);
       return rewritten;
     } catch (err) {
       throw formatError(err);
@@ -1727,6 +1735,17 @@ export function createAppLink() {
   }
 
   async function scanInvite() {
+    if (desktopPlatform && (await hasCamera())) {
+      const { scanWithCamera } = await import('../views/scan.js');
+      return scanWithCamera({
+        readFrame: (frame) => invoke('scan_invite_frame', frame),
+        openImage: scanNatively,
+      });
+    }
+    return scanNatively();
+  }
+
+  async function scanNatively() {
     try {
       const reply = await invoke('scan_invite');
       if (typeof reply === 'string') return reply;
@@ -2350,6 +2369,17 @@ export function createAppLink() {
     }
   }
 
+  // Says when a job started here ends while the person is elsewhere.
+  const followJob = desktopPlatform
+    ? createJobWatch({
+        status: (job) => call('job.status', { id: job.id }, { on: job.machine }),
+        notify: (news) => invoke('notify', news),
+      })
+    : null;
+  if (desktopPlatform && tauriEvent()) {
+    connectDesktopShell({ invoke, listen: (name, handler) => tauriEvent().listen(name, handler) });
+  }
+
   const link = {
     kind: 'app',
     supportsContent: true,
@@ -2644,14 +2674,22 @@ export function createAppLink() {
     };
   }
 
-  // On Android, other apps share files with Legion; the share screen takes them from here.
-  if (androidPlatform && Boolean(tauriCore())) {
+  // Files handed to Legion from outside: shared by another app on Android, dropped on the window or
+  // opened with Legion on a computer. The share screen takes them from here.
+  if ((androidPlatform || desktopPlatform) && Boolean(tauriCore())) {
     const shareCall = (command, args) =>
       invoke(command, args).catch((err) => {
         throw formatError(err);
       });
     link.share = {
-      pending: () => shareCall('share_pending'),
+      pending: async () => {
+        const held = await shareCall('share_pending');
+        if (!held || held.sent || !desktopPlatform) return held;
+        // Files dropped while a folder is open are most likely meant for it.
+        const open = parseRoute(window.location.hash);
+        const folder = open.section === 'files' && open.view === 'folder' && open.machine && open.path;
+        return folder ? { ...held, shortcutMachine: open.machine, shortcutDir: open.path } : held;
+      },
       send: ({ id, machine, dir } = {}) =>
         shareCall('share_send', { id: id || '', machine: wireTargetFor(machine) || '', dir: dir || '' }),
       discard: (id) => shareCall('share_discard', { id: id || '' }),

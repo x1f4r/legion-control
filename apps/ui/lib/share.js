@@ -404,7 +404,7 @@ export function shareView(screen, ctx = {}) {
         bar: [{ action: 'send', label: machine ? `Send to ${machine}` : 'Send', primary: true, disabled: !machine }],
       });
     case 'empty':
-      return problem('Nothing to send', "The app you shared from didn't give Legion access to that.", [
+      return problem('Nothing to send', noun === 'computer' ? 'Legion can send files, not folders.' : "The app you shared from didn't give Legion access to that.", [
         { action: 'close', label: 'Close', primary: true },
       ], final);
     case 'no_machines':
@@ -558,6 +558,9 @@ export function shareView(screen, ctx = {}) {
         { code: ctx.technical ? screen.error?.code || '' : '' },
       );
     case 'gone':
+      if (noun === 'computer') {
+        return problem('These files are no longer where they were', '', [{ action: 'close', label: 'Close', primary: true }], final);
+      }
       return problem('Android withdrew access to these files', 'Share them again from the app you were in.', [
         { action: 'close', label: 'Close', primary: true },
       ], final);
