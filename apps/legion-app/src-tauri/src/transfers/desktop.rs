@@ -207,13 +207,24 @@ impl TransferPlatform for DesktopTransferPlatform {
                 )
                 .with_hint("Download the file again if it was moved or removed."));
             }
-            open::that_detached(&path).map_err(|err| {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            return open::that_detached(&path).map_err(|err| {
                 AppError::new(
                     ErrorCode::Failed,
                     format!("Could not open {} in another app: {err}.", path.display()),
                 )
                 .with_hint("Download the file to save it instead.")
-            })
+            });
+            // Without the libraries of an AppImage, which would break the other app.
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            tokio::task::spawn_blocking(move || open_in_place_linux(&path))
+                .await
+                .map_err(|err| {
+                    AppError::new(
+                        ErrorCode::Internal,
+                        format!("The opener stopped unexpectedly: {err}."),
+                    )
+                })?
         })
     }
 
