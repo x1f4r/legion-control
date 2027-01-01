@@ -642,7 +642,7 @@ textarea {
     width: 0;
     flex: none;
     overflow: hidden;
-    font: 600 var(--text-heading)/28px var(--sans);
+    font: 600 var(--text-heading)/max(28px, 1.5em) var(--sans);
   }
 
   .split-fact {
@@ -650,7 +650,7 @@ textarea {
     margin-inline-start: auto;
     padding-inline-start: 12px;
     color: var(--dim);
-    font: 400 var(--text-sub)/20px var(--sans);
+    font: 400 var(--text-sub)/max(20px, 1.5em) var(--sans);
     white-space: nowrap;
   }
 
@@ -703,12 +703,12 @@ textarea {
     width: 0;
     flex: none;
     overflow: hidden;
-    font: 400 var(--text-sub)/20px var(--sans);
+    font: 400 var(--text-sub)/max(20px, 1.5em) var(--sans);
   }
 
   .split-label-text,
   .split-label-fact {
-    font: 500 var(--text-sub)/20px var(--sans);
+    font: 500 var(--text-sub)/max(20px, 1.5em) var(--sans);
     color: var(--dim);
     white-space: nowrap;
   }
@@ -748,7 +748,7 @@ textarea {
     margin: -2px 0;
     padding: 0;
     background: none;
-    font: 400 var(--text-sub)/20px var(--sans);
+    font: 400 var(--text-sub)/max(20px, 1.5em) var(--sans);
     color: var(--dim);
   }
 
@@ -768,7 +768,7 @@ textarea {
     margin-inline-start: auto;
     padding: 0;
     padding-inline-start: 12px;
-    font: 400 var(--text-sub)/20px var(--sans);
+    font: 400 var(--text-sub)/max(20px, 1.5em) var(--sans);
     color: var(--dim);
     white-space: nowrap;
     min-width: 0;
@@ -836,7 +836,7 @@ textarea {
   align-items: baseline;
   gap: 10px;
   margin: 0;
-  font: 600 var(--text-heading)/28px var(--sans);
+  font: 600 var(--text-heading)/max(28px, 1.5em) var(--sans);
   letter-spacing: -0.015em;
   color: var(--text);
 }
@@ -859,7 +859,7 @@ textarea {
 .label {
   margin: 28px 0 6px;
   padding: 0 var(--row-px);
-  font: 500 var(--text-sub)/20px var(--sans);
+  font: 500 var(--text-sub)/max(20px, 1.5em) var(--sans);
   color: var(--dim);
 }
 
@@ -1724,9 +1724,16 @@ button.row:active {
 }
 
 /* Beside a list in a narrow window the last one would be out of sight. */
-@container shell (min-width: 820px) and (max-width: 900px) {
+@container shell (min-width: 820px) and (max-width: 939px) {
   .tabs button {
-    padding-inline: 9px;
+    padding-inline: 8px;
+    font-size: var(--text-sub);
+  }
+}
+
+@container shell (min-width: 820px) and (max-width: 859px) {
+  .tabs button {
+    padding-inline: 6px;
   }
 }
 
@@ -2718,7 +2725,7 @@ input[type="search"]::-webkit-search-cancel-button {
   flex: 1;
   min-width: 0;
   margin: 0;
-  font: 500 var(--text-sub)/20px var(--sans);
+  font: 500 var(--text-sub)/max(20px, 1.5em) var(--sans);
   color: var(--dim);
 }
 
@@ -2807,7 +2814,7 @@ input[type="search"]::-webkit-search-cancel-button {
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   gap: 0;
-  font: 500 12px/15px var(--sans);
+  font: 500 12px/max(15px, 1.2em) var(--sans);
   padding-block: 2px;
 }
 @container shell (max-width: 379px) {
@@ -2897,7 +2904,7 @@ input[type="search"]::-webkit-search-cancel-button {
   border: 0;
   background: none;
   color: var(--dim);
-  font: 500 var(--text-small)/16px var(--sans);
+  font: 500 var(--text-small)/max(16px, 1.3em) var(--sans);
   text-decoration: none;
   cursor: pointer;
   touch-action: manipulation;
@@ -2984,7 +2991,7 @@ input[type="search"]::-webkit-search-cancel-button {
   }
 
   .shell .top:not(.sub) h1 {
-    font: 600 var(--text-heading)/22px var(--sans);
+    font: 600 var(--text-heading)/max(22px, 1.2em) var(--sans);
   }
 
   .shell .top:not(.sub) .btn.icon {

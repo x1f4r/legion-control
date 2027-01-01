@@ -434,7 +434,7 @@
   border-radius: var(--radius-s);
   background: none;
   color: var(--text);
-  font: 500 var(--text-sub)/20px var(--sans);
+  font: 500 var(--text-sub)/max(20px, 1.5em) var(--sans);
   cursor: pointer;
 }
 
@@ -1108,7 +1108,7 @@ a[data-entry-path] {
   background: var(--raised);
   box-shadow: var(--lift);
   color: var(--text);
-  font: 500 var(--text-sub)/20px var(--sans);
+  font: 500 var(--text-sub)/max(20px, 1.5em) var(--sans);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

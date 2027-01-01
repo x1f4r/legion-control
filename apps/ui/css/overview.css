@@ -613,7 +613,7 @@
     border: 0;
     background: none;
     color: var(--dim);
-    font: 400 var(--text-small)/16px var(--sans);
+    font: 400 var(--text-small)/max(16px, 1.3em) var(--sans);
     text-align: right;
     white-space: nowrap;
     cursor: pointer;
