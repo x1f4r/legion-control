@@ -5787,6 +5787,26 @@ mod tests {
                 assert_eq!(audit::redact(&recorded), logged);
             }
         }
+        // What is not a list stays as it is, and whether blocks were asked for with it.
+        let stat = json!({"op": "stat", "protocol": 1, "path": "~/a", "blocks": true});
+        let mut asked = stat.clone();
+        asked["as"] = json!("owner");
+        asked["x"] = json!(vec![0; 10_000]);
+        for (place, header) in [
+            ("", asked.clone()),
+            (
+                "/request",
+                json!({"op": "relay", "protocol": 1, "on": "b", "request": asked}),
+            ),
+        ] {
+            let mut logged = parsed(&header.to_string()).unwrap().1;
+            let request = logged.pointer_mut(place).unwrap();
+            assert_eq!(
+                request.as_object_mut().unwrap().remove("x"),
+                Some(json!(10_000))
+            );
+            assert_eq!(*request, stat);
+        }
     }
 
     /// Each of these takes some hundred times the memory of its text. What comes after the value too
@@ -5798,9 +5818,12 @@ mod tests {
             let most = MOST_VALUES / values;
             for (before, after) in [
                 (r#"{"op":"pack","protocol":1,"root":"a","names":["#, "]}"),
-                (r#"{"op":"stat","protocol":1,"path":"a","x":["#, "]}"),
                 (
-                    r#"{"op":"relay","protocol":1,"on":"b","request":{"op":"stat","x":["#,
+                    r#"{"op":"stat","protocol":1,"path":"a","blocks":true,"x":["#,
+                    "]}",
+                ),
+                (
+                    r#"{"op":"relay","protocol":1,"on":"b","request":{"blocks":true,"x":["#,
                     "]}}",
                 ),
             ] {
