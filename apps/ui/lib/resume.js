@@ -31,6 +31,15 @@ export function subscribeForegroundVisibility(link, listener) {
   };
 }
 
+/** After this long away, what each machine can do is asked again; sooner it is still known. */
+export const RECHECK_AFTER_HIDDEN_MS = 5 * 60_000;
+
+/**
+ * Coming back sets old connections aside (`invalidateSessions`) and refreshes once. `onInvalidate`
+ * drops what machines said they can do, about 100 KB each to ask again and a moment in which Files
+ * and the viewer have to assume the least, so a glance at another app keeps it. The refresh still
+ * notices a machine whose Legion changed meanwhile.
+ */
 export function createForegroundResumeController({
   getVisibilityState = () => (typeof document !== 'undefined' ? document.visibilityState : 'visible'),
   invalidateSessions = null,
@@ -40,9 +49,11 @@ export function createForegroundResumeController({
   onCheckUpdates = null,
   onResumingChange = null,
   dedupeMs = 1500,
+  recheckAfterMs = RECHECK_AFTER_HIDDEN_MS,
   now = () => Date.now(),
 } = {}) {
   let wasHidden = getVisibilityState() === 'hidden';
+  let hiddenAt = null;
   let resuming = false;
   let lastInvalidateAt = -Infinity;
   let lastRefreshAt = -Infinity;
@@ -62,6 +73,8 @@ export function createForegroundResumeController({
     const currentNow = now();
     const recentlyInvalidated = currentNow - lastInvalidateAt < dedupeMs;
     const recentlyRefreshed = currentNow - lastRefreshAt < dedupeMs;
+    const awayLong = hiddenAt === null || currentNow - hiddenAt >= recheckAfterMs;
+    hiddenAt = null;
 
     if (forceInvalidate) {
       wasHidden = false;
@@ -72,7 +85,7 @@ export function createForegroundResumeController({
         setResuming(true);
         try {
           await invalidateSessions();
-          if (typeof onInvalidate === 'function') onInvalidate();
+          if (awayLong && typeof onInvalidate === 'function') onInvalidate();
         } finally {
           setResuming(false);
         }
@@ -92,7 +105,7 @@ export function createForegroundResumeController({
       setResuming(true);
       try {
         await invalidateSessions();
-        if (typeof onInvalidate === 'function') onInvalidate();
+        if (awayLong && typeof onInvalidate === 'function') onInvalidate();
       } finally {
         setResuming(false);
       }
@@ -112,6 +125,7 @@ export function createForegroundResumeController({
     const state = getVisibilityState();
     if (state === 'hidden') {
       wasHidden = true;
+      hiddenAt ??= now();
       // Never trigger background auto-install while resume recovery is re-establishing sessions.
       if (!resuming && typeof onBackground === 'function') onBackground();
       return false;

@@ -1426,9 +1426,19 @@ test('createForegroundResumeController runs session invalidation on native resum
   visibility = 'visible';
   assert.equal(await ctrl.handleVisibilityChange(), true);
   assert.equal(invalidations, 2);
-  assert.equal(capsInvalidated, 2);
+  assert.equal(capsInvalidated, 1, 'what machines can do is still known after a short time away');
   assert.equal(refreshes, 2);
   assert.equal(updateChecks, 2);
+
+  clock += 2000;
+  visibility = 'hidden';
+  await ctrl.handleVisibilityChange();
+  clock += 4 * 60_000;
+  await ctrl.handleVisibilityChange();
+  clock += 2 * 60_000;
+  visibility = 'visible';
+  assert.equal(await ctrl.handleVisibilityChange(), true);
+  assert.equal(capsInvalidated, 2, 'after minutes away it is asked again');
 
   // 4) While resume recovery is mid-flight re-establishing sessions, background auto-install hook
   // must NOT fire and onResumingChange reflects the active window accurately.

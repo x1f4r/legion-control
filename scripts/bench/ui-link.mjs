@@ -208,6 +208,15 @@ const SCENES = {
   'machines hidden 5 min': { hash: '#/machines', act: async (e) => { await e.page.evaluate(() => window.__setHidden(true)); await run(MINUTES_5)(e); } },
   'overview hidden 5 min': { hash: '#/machines/tower', act: async (e) => { await e.page.evaluate(() => window.__setHidden(true)); await run(MINUTES_5)(e); } },
   'folder hidden 5 min': { hash: '#/files/tower/~', act: async (e) => { await e.page.evaluate(() => window.__setHidden(true)); await run(MINUTES_5)(e); } },
+  'folder glance away': {
+    hash: '#/files/tower/~',
+    act: async (e) => {
+      await e.page.evaluate(() => window.__setHidden(true));
+      await run(10_000)(e);
+      await e.page.evaluate(() => window.__setHidden(false));
+      await run(3000)(e);
+    },
+  },
   'switch machines x12': {
     hash: '#/machines/tower',
     act: async (e) => { for (let i = 0; i < 4; i += 1) for (const n of ['pi', 'studio', 'tower']) await go(e, `#/machines/${n}`); },
