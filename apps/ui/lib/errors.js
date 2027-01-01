@@ -317,6 +317,11 @@ export function formatErrorForDisplay({
       return { heading: `There is no machine called ${unlisted[1]}.`, detail: null, machinePrefix: '', canRepair: false };
     }
 
+    if (/no space left on device|not enough space on the disk/i.test(error.message || '')) {
+      // Of a download it is this device's disk, which the error does not say.
+      return { heading: 'There is no space left on the disk.', detail: null, machinePrefix: '', canRepair: false };
+    }
+
     if (reason === 'unknown_machine') {
       const target = error.details?.target || rawMachine || 'that machine';
       return {

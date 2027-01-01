@@ -280,7 +280,6 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     dir,
     deviceNoun,
     ownFiles: Boolean(share.ownFiles),
-    takesFolders: Boolean(share.takesFolders),
     technical,
     role: targetWhoami?.role || '',
     firstName,

@@ -73,13 +73,14 @@ test('sending again to the same place resumes what failed, and to another place 
 
 test('discard stops what is unfinished, and a later share is another one', async () => {
   const { uploads, offer, share } = setup();
-  offer([named('a.png')]);
+  offer([named('a.png'), named('trip')]);
   const { id } = await share.pending();
   await share.send({ id, machine: 'tower', dir: '~' });
+  Object.assign(uploads.items[1], { state: 'failed', unsent: { count: 1, total: 3 } });
   await share.discard('web-99');
   assert.ok(await share.pending());
   await share.discard(id);
-  assert.equal(uploads.items[0].state, 'cancelled');
+  assert.deepEqual(uploads.items.map((item) => item.state), ['cancelled', 'failed']);
   assert.equal(await share.pending(), null);
   await assert.rejects(share.send({ id, machine: 'tower', dir: '~' }), (err) => err.code === 'not_found');
 });

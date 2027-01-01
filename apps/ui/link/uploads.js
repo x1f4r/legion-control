@@ -162,6 +162,12 @@ function isLost(err) {
 const CANCELLED = Symbol('cancelled');
 const PAUSED = Symbol('paused');
 
+/** The name a disk in a format of Windows takes where another system runs: `CON` is fine there. */
+const diskName = (name) => (/[\\:*?"<>|\u0000-\u001f]| $/.test(name) ? windowsName(name) : name);
+
+/** Whether such a disk refuses a name in `path`. */
+const isOdd = (path) => path.split('/').some((name) => diskName(name) !== name);
+
 const stopsAll = (err) => err === CANCELLED || err === PAUSED || isLost(err);
 
 const notWhole = () => ({ code: 'conflict', message: 'The file did not arrive whole.', hint: 'Try again.' });
@@ -488,8 +494,8 @@ export function createUploads({
   async function makeNamesSafe(job) {
     const { group } = job;
     const paths = [...group.files.map((entry) => entry.parts), ...(group.dirs || [])];
-    let allowed = (name) => name;
-    if ([group.name, ...paths.flat()].some((name) => windowsName(name) !== name)) {
+    let { allowed } = job;
+    if (!allowed && [group.name, ...paths.flat()].some((name) => windowsName(name) !== name)) {
       try {
         const { os } = await ask(job, 'meta.version', {});
         if (!os || os === 'windows') allowed = windowsName;
@@ -500,6 +506,8 @@ export function createUploads({
       }
       checkpoint(job);
     }
+    job.allowed = allowed;
+    allowed ??= (name) => name;
     group.name = allowed(group.name);
     const pathTo = (parts, i, name = parts[i]) => [...parts.slice(0, i), name].join('/');
     const key = (path) => path.toLowerCase();
@@ -578,8 +586,9 @@ export function createUploads({
           return;
         }
         refused.push({ path: [source, ...path].join('/'), err });
-        // All files of a folder that was refused share its answer.
-        if (!reasons.has(err)) inARow += 1;
+        // A file this device cannot read says nothing about the machine, and all files of a folder
+        // that was refused share its answer.
+        if (!err?.named && !reasons.has(err)) inARow += 1;
         reasons.add(err);
       }
     };
@@ -620,14 +629,17 @@ export function createUploads({
     for (const entry of gone) sendAgain(job, entry);
     await sendAll(gone);
     if (refused.length === 0) return;
-    const [{ path, err }] = refused;
+    const byMachine = refused.filter((each) => !each.err?.named);
+    job.refused = byMachine.map((each) => each.path);
+    const gaveUp = inARow >= MAX_REFUSALS_IN_A_ROW;
+    const { path, err } = gaveUp ? byMachine.at(-1) : refused[0];
     const refusedDirs = dirs.filter((parts) => refused.some((each) => each.path === [source, ...parts].join('/')));
     const count = files.filter((entry) => !entry.done).length + refusedDirs.length;
     const total = files.length + dirs.length;
     // Nothing of it arrived, so the reason is not about this one file.
     if (count === total || (files.length > 0 && !files.some((entry) => entry.done))) throw err;
-    job.unsent = { names: refused.map((each) => each.path), count, total };
-    if (count === 1 && err?.named) throw err;
+    job.unsent = { names: gaveUp ? [] : refused.map((each) => each.path), count, total };
+    if (gaveUp || (count === 1 && err?.named)) throw err;
     const more = count > 1 ? ` and ${count - 1} more` : '';
     throw { code: 'failed', message: `${path}${more} could not be sent.`, hint: err?.message || null };
   }
@@ -669,17 +681,35 @@ export function createUploads({
     job.item.bytes_done = bytesSent(job);
   }
 
+  async function sendOnce(job) {
+    job.unsent = null;
+    job.refused = [job.group.name];
+    await makeNamesSafe(job);
+    if (job.group.folder) {
+      await sendFolder(job);
+    } else {
+      const name = await send(job, job.group.files[0], job.dir, job.group.name);
+      Object.assign(job.item, { name, path: joinFilePath(job.dir, name) });
+    }
+  }
+
+  /** Whether only names a disk in a format of Windows refuses were refused, and none was taken. */
+  function refusesOddNames({ allowed, refused, root, group }, err) {
+    if (allowed || err?.named || !['failed', 'invalid_args'].includes(err?.code)) return false;
+    if (refused.length === 0 || !refused.every(isOdd)) return false;
+    return !(root.path && isOdd(group.name)) && !group.files.some((entry) => entry.done && isOdd(entry.source.join('/')));
+  }
+
   async function run(job) {
     try {
       job.rateFrom = { at: now(), bytes: job.item.bytes_done };
-      job.unsent = null;
       setState(job, 'running');
-      await makeNamesSafe(job);
-      if (job.group.folder) {
-        await sendFolder(job);
-      } else {
-        const name = await send(job, job.group.files[0], job.dir, job.group.name);
-        Object.assign(job.item, { name, path: joinFilePath(job.dir, name) });
+      try {
+        await sendOnce(job);
+      } catch (err) {
+        if (!refusesOddNames(job, err)) throw err;
+        job.allowed = diskName;
+        await sendOnce(job);
       }
       // Also when it was cancelled during the last call: everything is there.
       job.started = false;
@@ -729,6 +759,7 @@ export function createUploads({
         started: false,
         waiting: [],
         rateFrom: null,
+        allowed: null,
         unsent: null,
         renamed: [],
         item: {

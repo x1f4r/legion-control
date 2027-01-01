@@ -468,6 +468,9 @@ test('a folder of which some files arrived says how many, and which did not', ()
   assert.equal(many.sentence, "trip/a, trip/b, trip/c and 37 more couldn't be sent.");
   const gone = { code: 'failed', message: 'a can no longer be read.', named: true };
   assert.equal(view([failed({ names: ['trip/a'], count: 1, total: 2 }, gone)]).sentence, 'a can no longer be read.');
+  const full = { code: 'failed', message: 'No space left.' };
+  const stopped = view([failed({ names: [], count: 90, total: 100 }, full)]);
+  assert.deepEqual([stopped.title, stopped.sentence], ['10 of 100 sent', 'No space left.']);
   const two = view([failed({ names: ['trip/a'], count: 1, total: 2 }), transfer('t1', { state: 'failed', error: { code: 'denied' } })], ['trip', 'b']);
   assert.deepEqual([two.title, two.sentence], ['Only partly sent to tower', "trip/a and b couldn't be sent."]);
 });

@@ -346,8 +346,8 @@ export function deriveSendState({ summary = null, send, transfers = [], targetSt
         kind: 'partial',
         failedNames: names,
         failedCount: count,
-        // Its error names the file and says what to do about it.
-        reason: count === 1 && errorOf(failed[0])?.named ? errorOf(failed[0]).message : '',
+        // It names the one file, or why the machine takes no more.
+        error: names.length === 0 || (count === 1 && errorOf(failed[0])?.named) ? errorOf(failed[0]) : null,
       };
     }
     const codes = failed.map((t) => String(errorOf(t)?.code || '').toLowerCase());
@@ -411,6 +411,12 @@ export function shareView(screen, ctx = {}) {
   const final = { back: 'close' };
   // Nothing went wrong: there is only nothing to do here.
   const nothing = { ...final, tone: 'neutral' };
+
+  const reason = () =>
+    plainErrorMessage(screen.error, 'Something went wrong on this machine.', {
+      technical: Boolean(ctx.technical),
+      deviceNoun: noun,
+    });
 
   switch (screen?.kind) {
     case 'reading':
@@ -574,10 +580,7 @@ export function shareView(screen, ctx = {}) {
     case 'failed':
       return problem(
         `Couldn't send to ${machine}`,
-        plainErrorMessage(screen.error, 'Something went wrong on this machine.', {
-          technical: Boolean(ctx.technical),
-          deviceNoun: noun,
-        }),
+        reason(),
         [
           { action: 'cancel', label: 'Cancel' },
           { action: 'retry', label: 'Try again', primary: true },
@@ -594,7 +597,7 @@ export function shareView(screen, ctx = {}) {
     case 'partial':
       return problem(
         screen.k > 0 ? `${screen.k} of ${screen.n} sent` : `Only partly sent to ${machine}`,
-        screen.reason || `${listNames(screen.failedNames || [], screen.failedCount)} couldn't be sent.`,
+        screen.error ? reason() : `${listNames(screen.failedNames || [], screen.failedCount)} couldn't be sent.`,
         [
           { action: 'done', label: 'Done' },
           { action: 'retry', label: 'Try again', primary: true },

@@ -748,6 +748,51 @@ test('a folder whose every file is refused stops soon, with the machine\'s own r
   assert.ok(machine.calls.length < 20);
 });
 
+test('a disk in a format of Windows gets names it takes, whatever the machine runs', async () => {
+  const machine = fakeMachine({
+    before(c) {
+      if (/[:?]/.test(c.args.to || (c.tool === 'fs.write' && c.args.path) || '')) throw { code: 'failed', message: 'Invalid argument.' };
+      if (c.tool === 'fs.mkdir' && /[:?]/.test(c.args.path)) throw { code: 'failed', message: 'Invalid argument.' };
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const names = ['a.txt', 'CON', 'end./c', 'day?/b.txt', ...Array.from({ length: 30 }, (_, i) => `Scan 10:${i}.pdf`)];
+  const files = names.map((name) => ({ file: fileOf(name, bytesOf(1)), path: `trip/${name}` }));
+  const loose = { file: fileOf('c:d.txt', bytesOf(1)) };
+  const { ids } = await uploads.upload({ machine: 'tower', dir: '~', files: [...files, loose, { file: fileOf('x', bytesOf(1)), path: 'e:f/x' }] });
+  const items = await Promise.all(ids.map((id) => settled(id)));
+  assert.deepEqual(items.map((item) => [item.name, item.state]), [['trip', 'done'], ['c_d.txt', 'done'], ['e_f', 'done']]);
+  assert.equal(items[0].renamed.length, 31);
+  assert.equal(machine.files.size, 36);
+  assert.ok(machine.files.has('~/trip/CON') && machine.files.has('~/trip/end./c'));
+  assert.ok(machine.files.has('~/trip/day_/b.txt') && machine.files.has('~/trip/Scan 10_29.pdf'));
+});
+
+test('a full disk stops a folder soon and is the reason given, and unreadable files stop nothing', async () => {
+  let full = false;
+  const machine = fakeMachine({
+    before(c) {
+      full ||= c.tool === 'fs.write' && c.number > 5;
+      if (full && c.tool === 'fs.write') throw { code: 'failed', message: 'No space left.' };
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const files = Array.from({ length: 300 }, (_, i) => ({ file: fileOf('x', bytesOf(1)), path: `trip/a:${i}` }));
+  const item = await settled((await uploads.upload({ machine: 'tower', dir: '~', files })).id);
+  assert.deepEqual([item.error.message, item.unsent], ['No space left.', { names: [], count: 295, total: 300 }]);
+  assert.ok(machine.calls.length < 30);
+
+  const gone = Array.from({ length: 40 }, (_, i) => {
+    const file = fileOf(`gone ${i}`, bytesOf(1));
+    return { file: Object.assign(file, { arrayBuffer: () => Promise.reject(new Error('gone')) }), path: `trip/gone ${i}` };
+  });
+  const other = fakeMachine();
+  const second = start(other);
+  const last = { file: fileOf('last', bytesOf(1)), path: 'trip/last' };
+  const partly = await second.settled((await second.uploads.upload({ machine: 'tower', dir: '~', files: [...gone, last] })).id);
+  assert.deepEqual([partly.unsent.count, [...other.files.keys()]], [40, ['~/trip/last']]);
+});
+
 test('after a pause the remaining files go first, and the sent ones are checked a folder at a time', async () => {
   let pauseAt = 200;
   const machine = fakeMachine({

@@ -52,7 +52,6 @@ export function createIncoming({
   const share = {
     // Their person's own, not what another app gave away.
     ownFiles: true,
-    takesFolders: true,
 
     async pending() {
       if (!held) return null;
@@ -104,7 +103,8 @@ export function createIncoming({
     async discard(id) {
       if (held?.id !== id) return;
       for (const item of await uploadsOf(letGo())) {
-        if (item.state !== 'done' && item.state !== 'cancelled') await uploads.transferControl(item.id, 'cancel');
+        // A folder that arrived in part stays listed as that, and can still be tried again.
+        if (!item.unsent && item.state !== 'done' && item.state !== 'cancelled') await uploads.transferControl(item.id, 'cancel');
       }
     },
 
