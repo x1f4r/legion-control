@@ -46,7 +46,14 @@ import {
   removePathFromRecents,
   writeFolderViewMode,
 } from '../lib/files-store.js';
-import { applyPathChange, applyPathRemoved, buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
+import {
+  applyPathChange,
+  applyPathRemoved,
+  buildFindItHref,
+  isFileNotFoundError,
+  pathMatchesTarget,
+  rewriteMatchedPath,
+} from '../lib/path-change.js';
 import { plainErrorMessage } from '../lib/errors.js';
 import { joinNames } from '../lib/manage.js';
 import { createCoalescedRefetch, STALE_AFTER_MS } from '../lib/folder-changes.js';
@@ -3530,6 +3537,7 @@ export function FilesSearchView({
   wide = false,
   onRegisterRefresh = null,
   onRefreshFleet = null,
+  pathChangedRef,
   onNavigateFolder,
   onOpenFile,
   onOpenItemSheet = null,
@@ -3715,7 +3723,13 @@ export function FilesSearchView({
     Promise.all(
       machineOrder.map(async (mName) => {
         const show = (hit) => {
-          if (!ctrl.signal.aborted) setHits((prev) => ({ ...prev, [mName]: { ...prev[mName], searching: false, ...hit } }));
+          if (ctrl.signal.aborted) return;
+          setHits((prev) => {
+            const next = { ...prev[mName], searching: false, ...hit };
+            // Half an answer does not take away what was found before.
+            if (hit.searching && prev[mName]?.entries?.length > 0) next.entries = prev[mName].entries;
+            return { ...prev, [mName]: next };
+          });
         };
         try {
           show(await searchMachine(mName, show));
@@ -3731,6 +3745,27 @@ export function FilesSearchView({
   }, [q, kindsKey, size, changed, showHidden, scopeMachine, scopePath, searchedKey, capsStore, link, searchRev]);
 
   useEffect(() => () => refreshResolversRef.current.splice(0).forEach((resolve) => resolve()), []);
+
+  // What was just deleted, renamed or moved here (`to` is its new path) changes at once, and the
+  // search is asked again, because an answer on its way may still have it.
+  useEffect(() => {
+    pathChangedRef.current = (machine, from, to, isDir) => {
+      const follow = (entry) => {
+        if (!pathMatchesTarget(entry.path, from, isDir)) return [entry];
+        const path = to && rewriteMatchedPath(entry.path, from, to, isDir);
+        return path ? [{ ...entry, path, name: baseFileName(path) }] : [];
+      };
+      setHits((prev) =>
+        prev[machine]?.entries
+          ? { ...prev, [machine]: { ...prev[machine], entries: prev[machine].entries.flatMap(follow) } }
+          : prev,
+      );
+      setSearchRev((n) => n + 1);
+    };
+    return () => {
+      pathChangedRef.current = null;
+    };
+  }, []);
 
   const failed = machineOrder.filter((mName) => hits[mName]?.error);
   const answered = machineOrder.filter((mName) => hits[mName]?.entries && !hits[mName].error);
@@ -3792,9 +3827,11 @@ export function FilesSearchView({
 
   // No machines at all means that the list of them is still on its way.
   const nothingYet = machineOrder.length > 0 ? !machineOrder.some((mName) => hits[mName]) : requests.length > 0 && machines.length === 0;
-  // A search that ran out of time without a match has not shown that there is none.
-  const cutShort = answered.filter((mName) => hits[mName].truncated && hits[mName].entries.length === 0);
-  const nothingFound = answered.length > 0 && totalMatches === 0 && cutShort.length === 0 && !isSearching;
+  // These may have more, and without a match they have not shown that there is none.
+  const unfinished = answered.filter(
+    (mName) => hits[mName].outOfTime || (hits[mName].truncated && hits[mName].entries.length === 0),
+  );
+  const nothingFound = answered.length > 0 && totalMatches === 0 && unfinished.length === 0 && !isSearching;
   const hasActiveFilters = kinds.length > 0 || Boolean(size) || Boolean(changed);
 
   return html`
@@ -3824,14 +3861,14 @@ export function FilesSearchView({
                   </a>
                 `}
               >
-                ${failed.length > 0 ? `Nothing found on ${joinNames(answered)}.` : 'Nothing found.'} Try a shorter word or fewer filters.${showHidden ? '' : ' Hidden files were not searched.'}
+                ${failed.length > 0 ? `Nothing found on ${joinNames(answered)}.` : 'Nothing found.'}${showHidden ? '' : ' Hidden files were not searched.'}
               <//>
             `
           : machineOrder.map((mName) => {
               const items = hits[mName]?.entries;
               if (!hits[mName]) {
                 return html`
-                  <div key=${mName}>
+                  <div key=${mName} class="search-group">
                     <p class="label">${mName}</p>
                     <p class="search-note late">Searching…</p>
                   </div>
@@ -3839,7 +3876,7 @@ export function FilesSearchView({
               }
               if (!items?.length) return null;
               return html`
-                <div key=${mName}>
+                <div key=${mName} class="search-group">
                   <p class="label">${mName}</p>
                   <${FileNameList} className="list" lines=${2} dim=${false}>
                     ${items.map((entry, idx) => {
@@ -3901,19 +3938,17 @@ export function FilesSearchView({
                   <//>
                   ${hits[mName].searching
                     ? html`<p class="search-note late">Searching…</p>`
-                    : hits[mName].outOfTime
-                      ? html`<p class="search-note">Not all of ${mName} was searched. Try a smaller folder.</p>`
-                      : hits[mName].truncated
-                        ? html`<p class="search-note">Showing the first ${items.length} matches on ${mName}. Narrow your search to see more.</p>`
-                        : null}
+                    : hits[mName].truncated && !hits[mName].outOfTime
+                      ? html`<p class="search-note">Showing the first ${items.length} matches on ${mName}. Narrow your search to see more.</p>`
+                      : null}
                 </div>
               `;
             })}
 
-      ${cutShort.length > 0
+      ${unfinished.length > 0
         ? html`
             <p class="search-note">
-              ${`Found nothing on ${joinNames(cutShort)}, but not all of it was searched. Try a smaller folder.`}
+              ${totalMatches === 0 && !isSearching ? 'Nothing found, but not' : 'Not'} all of ${joinNames(unfinished)} was searched. Try a smaller folder.
             </p>
           `
         : null}
@@ -4501,6 +4536,7 @@ export function FilesView({
   const favLoadSeqRef = useRef(0);
   const favBusyRef = useRef(new Set());
   const syncLoadSeqRef = useRef(0);
+  const searchPathChangedRef = useRef(null);
   const recentStatCacheRef = useRef(new Map());
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
@@ -4621,6 +4657,7 @@ export function FilesView({
     const byPath = new Map(peerEntries.map((e) => [e.path, e]));
     const matchedPeerIds = new Set();
     const updated = [];
+    let unmatched = false;
     for (const item of baseList) {
       if (item.machine !== peerMachine) {
         updated.push(item);
@@ -4637,11 +4674,13 @@ export function FilesView({
           gone: match.gone,
         });
       } else {
+        unmatched = true;
         updated.push(item);
       }
     }
-    // Include any entry the peer followed to a fresh id/path not yet merged back to localNode.
-    for (const peerItem of peerEntries) {
+    // Include any entry the peer followed to a fresh id/path not yet merged back to localNode. The
+    // old one is still listed here then. Otherwise the peer has not heard yet that it was removed.
+    for (const peerItem of unmatched ? peerEntries : []) {
       if (!matchedPeerIds.has(peerItem.id) && peerItem.machine === peerMachine) {
         updated.push(peerItem);
       }
@@ -4776,6 +4815,12 @@ export function FilesView({
     loadFavourites();
     loadSyncFolders();
   }, [loadFavourites, loadSyncFolders]);
+
+  // One that has come on since can say which of its favourites are gone.
+  const onNames = machines.filter((m) => m.reachable).map((m) => m.name).join('\n');
+  useEffect(() => {
+    if (favouritesLoaded) loadFavourites();
+  }, [onNames]);
 
   const shownReadErrors =
     !localCaps.known && localEntry?.error ? { favourites: localEntry.error, sync: localEntry.error } : readErrors;
@@ -5259,6 +5304,7 @@ export function FilesView({
               route: routeRef.current,
               closeViewer: filesActions.closeViewer,
             });
+            searchPathChangedRef.current?.(machine, item.path, null, item.kind === 'dir');
           }
           setRecentFiles(readRecentFiles(storage));
           if (!folderChanges) setReloadToken((n) => n + 1);
@@ -5325,6 +5371,7 @@ export function FilesView({
             window.dispatchEvent(new HashChangeEvent('hashchange'));
           },
         });
+        searchPathChangedRef.current?.(machine, moved.from, moved.to, moved.kind === 'dir');
       }
       setRecentFiles(readRecentFiles(storage));
       loadFavourites({ forcePeers: true });
@@ -5529,6 +5576,7 @@ export function FilesView({
           wide=${wide}
           onRegisterRefresh=${onRegisterRefresh}
           onRefreshFleet=${onRefreshFleet}
+          pathChangedRef=${searchPathChangedRef}
           onNavigateFolder=${navigateFolder}
           onOpenFile=${openFile}
           onOpenItemSheet=${openItemSheet}
@@ -6086,6 +6134,7 @@ export function FilesView({
                     window.dispatchEvent(new HashChangeEvent('hashchange'));
                   },
                 });
+                searchPathChangedRef.current?.(sheet.machine, sheet.entry.path, nextPath, sheet.entry.kind === 'dir');
                 setRecentFiles(readRecentFiles(storage));
                 returnTokenRef.current += 1;
                 setReturnTarget({

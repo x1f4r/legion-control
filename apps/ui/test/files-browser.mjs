@@ -416,7 +416,7 @@ filesTabTest(
 
     // 12b. Search with nothing found offers Clear filters when filters are active.
     await page.locator('.dock input[type="search"]').fill('zzzz_nonexistent_query');
-    await page.getByText('Nothing found. Try a shorter word or fewer filters.').waitFor();
+    await page.getByText('Nothing found. Hidden files were not searched.').waitFor();
     await page.getByRole('button', { name: 'Clear filters' }).click();
     assert.equal(await page.locator('.filters button[aria-pressed="true"]').count(), 0);
   },
@@ -2412,4 +2412,40 @@ browserTest('Files tab: a refresh waits for the new answers, and what failed is 
     await browser.close();
     await server.stop();
   }
+});
+
+filesTabTest('a file deleted or renamed in a search is not listed there any more', PHONE, async ({ server, page }) => {
+  await page.goto(`${server.url}/?mock#/files/@search?q=tickets`, { waitUntil: 'domcontentloaded' });
+  const rows = page.locator('main a.file-row', { hasText: 'Tickets.pdf' });
+  const count = async (n) => page.waitForFunction((want) => document.querySelectorAll('main a.file-row').length === want, n);
+  const choose = async (action) => {
+    await page.locator('main button[aria-label*="Tickets.pdf"]').first().click();
+    await page.locator('.sheet button', { hasText: action }).click();
+  };
+  await rows.nth(2).waitFor();
+  // No new answer comes, so what is on the screen is known here.
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool }) => (tool === 'fs.find' ? new Promise(() => {}) : null);
+  });
+  await choose('Delete');
+  await page.locator('[role="dialog"] button, [role="alertdialog"] button').filter({ hasText: /^Delete$/ }).last().click();
+  await count(2);
+  await choose('Rename');
+  await page.locator('.sheet input').first().fill('Journey.pdf');
+  await page.locator('.sheet button').filter({ hasText: /^Rename$/ }).last().click();
+  await page.locator('main a.file-row', { hasText: 'Journey.pdf' }).waitFor();
+  assert.equal(await rows.count(), 1);
+});
+
+filesTabTest('a favourite is called gone once its machine is on again', PHONE, async ({ server, page }) => {
+  const setOn = (on) => page.evaluate((to) => window.__LEGION_MOCK__.setMachineReachable('pi', to), on);
+  await page.goto(`${server.url}/?mock#/files/@favourites`, { waitUntil: 'domcontentloaded' });
+  await page.locator('main .row', { hasText: 'Passport.pdf' }).waitFor();
+  await setOn(false);
+  await pullDown(page);
+  await page.locator('main[data-pull-state="idle"]').waitFor();
+  await page.evaluate(() => window.__LEGION_MOCK__.vanishPath('pi', '/home/me/Documents/Passport.pdf'));
+  await setOn(true);
+  await pullDown(page);
+  await page.locator('main .row', { hasText: 'Passport.pdf' }).filter({ hasText: 'Moved or deleted' }).waitFor();
 });

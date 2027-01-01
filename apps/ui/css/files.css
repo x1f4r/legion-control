@@ -808,6 +808,10 @@ a[data-entry-path] {
   color: var(--dim);
 }
 
+.search-group + .search-group > .label {
+  margin-top: 28px;
+}
+
 .folder-retry {
   position: sticky;
   bottom: 0;
