@@ -942,6 +942,7 @@ browserTest(
     tracker.setStep('300-song library title before slow cover');
     // The gate is there before the page is: the list asks for covers as soon as it is shown.
     await page.addInitScript(() => {
+      if (!location.search.includes('slow-cover')) return;
       const promise = new Promise((release) => {
         window.__TEST_COVER_GATE_RELEASE__ = release;
       });
