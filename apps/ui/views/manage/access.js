@@ -4,9 +4,15 @@ import { principalRole, withPrincipalRole } from '../../lib/manage.js';
 
 const readPolicy = (link, machine) => link.call('config.read', { document: 'policy.toml' }, { on: machine });
 
-/** The role `principal` has on `machine`, or null when policy.toml does not name it. */
-export async function readPrincipalRole(link, machine, principal) {
-  return principalRole((await readPolicy(link, machine))?.content, principal);
+/**
+ * The role `principal` has by machine, where policy.toml names it and could be read. One machine
+ * asks another one under the same name, so what it may do there is up to that one's roles.
+ */
+export async function readPrincipalRoles(link, machines, principal) {
+  const roles = await Promise.all(
+    machines.map((m) => readPolicy(link, m).then((read) => principalRole(read?.content, principal), () => null)),
+  );
+  return new Map(machines.map((m, i) => [m, roles[i]]).filter(([, role]) => role !== null));
 }
 
 /**

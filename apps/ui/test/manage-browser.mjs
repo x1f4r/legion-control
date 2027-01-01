@@ -76,7 +76,9 @@ manageTest('shared settings: sends, gets, and asks which side to keep', {}, asyn
   await open('sync');
   await page.getByText('5 differences').waitFor();
   await button('Make the same').click();
-  await sheet.getByText('Every device paired with tower gets into pi. Machines from studio also go to pi. custom.free_the_gpu from tower can then run on studio.').waitFor();
+  for (const line of ['Every device paired with tower gets the same access to pi.', 'A device that was removed on one of them is removed on all.', 'Machines from studio also go to pi.', 'custom.free_the_gpu from tower can then run on studio.']) {
+    await sheet.getByText(line, { exact: true }).waitFor();
+  }
   await button('Make the same', sheet).click();
   await page.getByText('One difference').waitFor();
   await button(/^Choose/).click();
@@ -97,7 +99,7 @@ manageTest('shared settings: every machine a role or device reaches is named, an
   await open('sync', 'fleet,spread');
   await button('Make the same').click();
   const told = await sheet.locator('p').first().textContent();
-  for (const line of ['Every device paired with studio gets into tower and pi.', 'tower and pi follow the roles set on studio.', 'raspberrypi is renamed to pi, its name in your list.']) {
+  for (const line of ['Every device paired with studio gets the same access to tower and pi.', 'tower and pi follow the roles set on studio.', 'raspberrypi is renamed to pi, its name in your list.']) {
     assert.ok(told.includes(line), told);
   }
   await button('Make the same', sheet).click();
@@ -141,6 +143,7 @@ manageTest('an agent and a token each get a role of their own', {}, async ({ pag
   await button('Connect Codex on tower').click();
   await sheet.getByRole('radio', { name: /^Change files/ }).check();
   await sheet.getByText('So far: Look only.').waitFor();
+  await sheet.getByText('On pi and studio it has: Look only.').waitFor();
   await button('Connect', sheet).click();
   // While it works the sheet keeps its button's name and does not go, so an error has a place.
   await page.locator('.sheet .btn.primary[aria-busy="true"]', { hasText: 'Connect' }).waitFor();
@@ -173,7 +176,7 @@ manageTest('an agent and a token each get a role of their own', {}, async ({ pag
   await sheet.getByLabel('Name').fill('work-laptop');
   const before = (await changes(page, 'config.write', 'token.add')).length;
   await button('Make it', sheet).click();
-  await sheet.getByText('work-laptop was used on pi before, with other rights.').waitFor();
+  await sheet.getByText('work-laptop was used on tower before, with other rights.').waitFor();
   assert.equal((await changes(page, 'config.write', 'token.add')).length, before);
 
   // A role is taken back when nothing came of what it was for, and all rights are asked for twice.
@@ -185,6 +188,7 @@ manageTest('an agent and a token each get a role of their own', {}, async ({ pag
   assert.ok(given.content.includes('token:later'));
   assert.ok(!taken.content.includes('token:later'));
   await sheet.getByRole('radio', { name: /^Everything/ }).check();
+  await sheet.getByText('On every machine it may').waitFor();
   assert.ok(await button('Make it', sheet).isDisabled());
 });
 

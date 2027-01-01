@@ -5,7 +5,7 @@ import { describeTokenExpiry, describeTokenRights } from '../../lib/manage.js';
 import { formatRelativeTime } from '../../lib/format.js';
 import { CopyButton, Notice, QrCode, Sheet } from '../common.js';
 import { OwnerSwitch } from '../connection-parts.js';
-import { withAccess } from './access.js';
+import { readPrincipalRoles, withAccess } from './access.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, useRoles, Waiting } from './parts.js';
 
 const LASTS = [
@@ -78,7 +78,7 @@ export function TokensScreen(props) {
         : null}
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
       ${adding
-        ? html`<${TokenForm} link=${link} tools=${tools} places=${places} node=${nodeInfo?.node}
+        ? html`<${TokenForm} link=${link} tools=${tools} places=${places} many=${machines.length > 1} node=${nodeInfo?.node}
             taken=${Object.fromEntries(groups.map((g) => [g.machine, g.tokens.map((t) => t.name)]))}
             onClose=${() => setAdding(false)}
             onDone=${(machine, token) => {
@@ -92,7 +92,7 @@ export function TokensScreen(props) {
   `;
 }
 
-function TokenForm({ link, tools, places, node, taken, onClose, onDone }) {
+function TokenForm({ link, tools, places, many, node, taken, onClose, onDone }) {
   const [machine, setMachine] = useState(places.includes(node) ? node : places[0]);
   const [name, setName] = useState('');
   const [lasts, setLasts] = useState('30');
@@ -115,8 +115,9 @@ function TokenForm({ link, tools, places, node, taken, onClose, onDone }) {
         const args = { name, principal };
         if (lasts) args.expires_days = Number(lasts);
         if (strong) args.allow_owner = true;
-        const taken = { message: `${name} was used on ${machine} before, with other rights.`, hint: 'Choose another name.' };
-        const made = await withAccess({ link, machine, principal, role: chosen, taken }, () => link.call('token.add', args, { on: machine }));
+        const used = (m) => ({ code: 'conflict', message: `${name} was used on ${m} before, with other rights.`, hint: 'Choose another name.', machine: m });
+        for (const [m, has] of await readPrincipalRoles(link, chosen === 'owner' ? [] : places, principal)) if (has !== chosen) throw used(m);
+        const made = await withAccess({ link, machine, principal, role: chosen, taken: used(machine) }, () => link.call('token.add', args, { on: machine }));
         onDone(machine, made);
       }}
     >
@@ -140,7 +141,7 @@ function TokenForm({ link, tools, places, node, taken, onClose, onDone }) {
           ? html`<p>Only an owner can make a token.</p>`
           : roles
           ? html`
-              <${ChoiceList} label=${`On ${machine} it may`} options=${options} value=${chosen} onChange=${(next) => {
+              <${ChoiceList} label=${chosen === 'owner' && many ? 'On every machine it may' : `On ${machine} it may`} options=${options} value=${chosen} onChange=${(next) => {
                 setRole(next);
                 setAllowOwner(false);
               }} />
