@@ -290,7 +290,7 @@ export function MachineDetail({
         }}
       >
         ${stream}
-        ${machine.reachable || (machine.canWake && allowedSet?.has('power.wake'))
+        ${machine.reachable || (machine.canWake && (!allowedSet || allowedSet.has('power.wake')))
           ? html`
               <${CommandComposer}
                 machine=${machine}

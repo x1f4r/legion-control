@@ -516,7 +516,8 @@ textarea {
   padding-bottom: calc(10px + max(0px, var(--safe-bottom) - var(--ime-inset-bottom, 0px)));
 }
 
-/* On a phone the newest output sits right above the line to type on. */
+/* On a phone the newest output sits right above the line to type on. Without any, the words stand
+   where every other tab has them. */
 .main.command-stream {
   display: flex;
   flex-direction: column;
@@ -526,7 +527,7 @@ textarea {
   flex: none;
 }
 
-.main.command-stream > .pull-indicator + * {
+.main.command-stream > .pull-indicator + :not(.empty) {
   margin-top: auto;
 }
 

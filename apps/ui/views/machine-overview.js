@@ -4,7 +4,7 @@
 // after three quiet minutes, and nothing after fifteen until the next click, key or touch.
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace } from './common.js';
+import { canAskAgain, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace } from './common.js';
 import { ActivityRow, notStopped, useAction } from './activity.js';
 import { sayLate } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
@@ -1228,7 +1228,7 @@ export function OverviewTab({
         : sys
           ? null
           : infoError || capsError
-            ? html`<${Notice} error=${infoError || capsError} technical=${technical} onRetry=${() => pollerRef.current?.refreshNow({ full: true })} />`
+            ? html`<${Notice} error=${infoError || capsError} technical=${technical} onRetry=${canAskAgain(infoError || capsError) ? () => pollerRef.current?.refreshNow({ full: true }) : null} />`
             : html`<${ReadingsPlaceholder} machineName=${machine.name} />`}
   `;
 

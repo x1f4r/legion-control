@@ -1,7 +1,7 @@
 // Machines screen: every machine is one calm row. A machine that is on draws its recent load as the
 // floor of its row; a machine that is off has no line.
 
-import { html, useState } from '../vendor/preact-htm.js';
+import { html } from '../vendor/preact-htm.js';
 import { Empty, MachineName, Notice, PassingNote, Trace } from './common.js';
 import {
   formatMachineRowState,
@@ -14,6 +14,7 @@ import {
 import { machineRefused } from '../lib/activity.js';
 import { routeHref } from '../lib/route.js';
 import { formatPairSyncNotice } from '../lib/settings.js';
+import { keepState } from './kept.js';
 import { MachineDetail, MachineTabs } from './machine.js';
 import { MachineState, useNow } from './machine-overview.js';
 import { PowerButton } from './power.js';
@@ -23,6 +24,8 @@ import { SplitView } from './split-view.js';
 const ROW_CLOCK_MS = 10_000;
 /** As many machines are found faster by looking than by typing. */
 const SEEN_AT_A_GLANCE = 6;
+/** What is typed into the filter. */
+const view = keepState();
 
 function isAskingMachine(m) {
   return !m.reachable && (m.status === 'asking' || Boolean(m.asking));
@@ -256,14 +259,14 @@ export function MachinesView({
   onCommandRunsChange,
 }) {
   const machines = snapshot?.machines || [];
-  const canWake = allowedSet ? allowedSet.has('power.wake') : false;
+  const canWake = !allowedSet || allowedSet.has('power.wake');
   const showMetrics = settings?.showMetrics !== false;
   const showOffline = settings?.showOffline !== false;
   const syncBanner = formatPairSyncNotice(pairNotice, Boolean(settings?.technical));
   const justUpdated = updateState?.just_updated || null;
   const rolledBack = updateState?.rolled_back || null;
 
-  const [filter, setFilter] = useState('');
+  const { filter = '' } = view.use('list');
   const canFilter = wide && machines.length > SEEN_AT_A_GLANCE;
   const needle = canFilter ? filter.trim().toLowerCase() : '';
   const shown = needle ? machines.filter((m) => m.name.toLowerCase().includes(needle)) : machines;
@@ -280,7 +283,9 @@ export function MachinesView({
     : route.machine || null;
   const selectedMachine = machines.find((m) => m.name === selectedName) || null;
   const unknown =
-    route.machine && !selectedMachine && machines.length > 0 ? `There is no machine called ${route.machine}.` : null;
+    route.machine && !selectedMachine && machines.length > 0
+      ? html`<${Empty}>There is no machine called ${route.machine}.<//>`
+      : null;
   const hasTopBanner = Boolean(error || rolledBack || justUpdated || syncBanner);
 
   const onWords = answering > 0 ? `${answering} on` : 'Checking';
@@ -382,7 +387,7 @@ export function MachinesView({
         leftTitle="Machines"
         leftTools=${canFilter ? html`
           <input type="search" class="input plain" placeholder="Filter machines" aria-label="Filter machines"
-            value=${filter} onInput=${(e) => setFilter(e.currentTarget.value)}
+            value=${filter} onInput=${(e) => view.patch('list', { filter: e.currentTarget.value })}
             onKeyDown=${(e) => {
               if (e.key !== 'Enter' || e.isComposing || !filter.trim()) return;
               const first = onMachines[0] || shownOff[0];
@@ -410,7 +415,6 @@ export function MachinesView({
           : null}
         rightLabel=${selectedMachine && projects ? html`<h3 class="split-label-text over-rows">Add a project</h3>` : null}
         onRightRefresh=${onScreenRefresh}
-        rightEmpty=${unknown}
         rightBody=${selectedMachine
           ? html`
               <${MachineDetail}
@@ -436,7 +440,7 @@ export function MachinesView({
                 onCommandRunsChange=${onCommandRunsChange}
               />
             `
-          : null}
+          : unknown}
       />
     `;
   }
@@ -467,5 +471,5 @@ export function MachinesView({
     `;
   }
 
-  return unknown ? html`<${Empty}>${unknown}<//>` : listColumn;
+  return unknown || listColumn;
 }

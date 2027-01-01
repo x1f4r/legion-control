@@ -2,7 +2,7 @@
 
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Loading, Notice, UnreadNotice } from './common.js';
-import { sayLate } from './kept.js';
+import { keepState, sayLate } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
 
 const FILTER_FROM = 9;
@@ -26,8 +26,8 @@ const FOR_OTHER = ['svc.restart', 'svc.start', 'svc.stop'];
 
 /** The last list of each machine, so coming back to it shows something at once. */
 const seen = new Map();
-/** The log open on each machine: a phone that is turned builds this screen anew. */
-const openLogs = new Map();
+/** The filter and the open log: a phone that is turned builds this screen anew. */
+const view = keepState();
 
 const keyOf = (svc) => `${svc.scope}:${svc.name}`;
 
@@ -81,12 +81,8 @@ function ServiceLog({ machine, service, link, reloadRef }) {
 export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRefresh = null }) {
   const [list, setList] = useState(() => seen.get(machine.name) || null);
   const [answer, setAnswer] = useState(null); // what a search brought: { needle, services } or { needle, error }
-  const [filter, setFilter] = useState('');
-  const [openKey, showLog] = useState(openLogs.get(machine.name) || null);
-  const setOpenKey = (key) => {
-    openLogs.set(machine.name, key);
-    showLog(key);
-  };
+  const { filter = '', openKey = null } = view.use(machine.name);
+  const setOpenKey = (key) => view.patch(machine.name, { openKey: key });
   const [busy, setBusy] = useState(null);
   // Apart from each other: a list that loaded says nothing about the action that failed on a row.
   const [failure, setFailure] = useState(null);
@@ -188,10 +184,9 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
         ? html`
             <input
               class="input plain section-filter"
-              data-typed
               type="search"
               value=${filter}
-              onInput=${(e) => setFilter(e.target.value)}
+              onInput=${(e) => view.patch(machine.name, { filter: e.target.value })}
               placeholder="Filter services"
               aria-label="Filter services"
             />

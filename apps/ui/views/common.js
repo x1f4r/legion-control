@@ -118,37 +118,43 @@ export function Loading({ label = 'Loading', rows = 4 }) {
   `;
 }
 
-/** Asking again brings the same answer. */
-const FINAL = ['denied', 'not_found'];
+/** False where asking again brings the same answer. */
+export const canAskAgain = (error) => error.code !== 'denied' && error.code !== 'not_found';
 
 /**
  * While something could not be read, asks for it again, less and less often, so what was said about
- * it goes with its cause.
+ * it goes with its cause. Nothing is asked while nobody sees it.
  */
 export function useAskAgain(error, ask) {
-  const asking = Boolean(error) && !FINAL.includes(error.code);
+  const asking = Boolean(error) && canAskAgain(error);
   const askRef = useRef(ask);
   askRef.current = ask;
   useEffect(() => {
     if (!asking) return undefined;
-    let wait = 5000;
     let timer = null;
-    const later = () => {
+    const later = (wait) => {
       timer = window.setTimeout(() => {
-        if (!document.hidden) askRef.current();
-        wait = Math.min(wait * 2, 60_000);
-        later();
+        askRef.current();
+        later(Math.min(wait * 2, 60_000));
       }, wait);
     };
-    later();
-    return () => window.clearTimeout(timer);
+    const start = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) later(5000);
+    };
+    start();
+    document.addEventListener('visibilitychange', start);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', start);
+    };
   }, [asking]);
 }
 
 /** Stands for what could not be read. `onAsk` asks without a sign of it, where that differs. */
 export function UnreadNotice({ error, onRetry, onAsk = onRetry, ...rest }) {
   useAskAgain(error, onAsk);
-  return html`<${Notice} ...${rest} error=${error} onRetry=${FINAL.includes(error.code) ? null : onRetry} />`;
+  return html`<${Notice} ...${rest} error=${error} onRetry=${canAskAgain(error) ? onRetry : null} />`;
 }
 
 /** An empty screen or list: what belongs here, and what can be done about it, as `{ label, href | onClick, primary }`. */
@@ -193,7 +199,7 @@ export function MachineAway({ machine, allowedSet, wakePending, technical = fals
     const setUp = { label: 'Set up waking', href: routeHref({ section: 'actions', action: 'add-machine', item: name }) };
     return html`<${Empty} title=${title} action=${allowedSet?.has('fleet.add') && setUp}>Waking it from here is not set up.<//>`;
   }
-  if (!allowedSet?.has('power.wake')) {
+  if (allowedSet && !allowedSet.has('power.wake')) {
     return html`<${Empty} title=${title}>This device is not allowed to wake machines.<//>`;
   }
   const wake = () => onEnsureAwake?.(machine, { kind: 'wake', immediate: true, forgettable: true });

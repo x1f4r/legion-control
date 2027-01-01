@@ -2199,7 +2199,7 @@ function App() {
             const targetMachine = (snapshotRef.current?.machines || []).find(
               (m) => m.name === parsed.machine,
             );
-            const canWake = allowedSetRef.current ? allowedSetRef.current.has('power.wake') : false;
+            const canWake = !allowedSetRef.current || allowedSetRef.current.has('power.wake');
             if (targetMachine && !targetMachine.reachable && targetMachine.canWake && canWake) {
               wakeControllerRef.current?.ensureAwake(targetMachine, {
                 kind: 'files',
@@ -2447,7 +2447,7 @@ function App() {
     inMachinePhone &&
     route.tab === 'command' &&
     mayCommand(allowedSet) &&
-    Boolean(selectedMachine?.reachable || (selectedMachine?.canWake && allowedSet?.has('power.wake')));
+    Boolean(selectedMachine?.reachable || (selectedMachine?.canWake && (!allowedSet || allowedSet.has('power.wake'))));
   const filesRoute = useMemo(() => filesRouteOf(route), [route]);
   const isPhoneMachineFiles =
     inMachinePhone && route.tab === 'files' && Boolean(selectedMachine?.reachable);

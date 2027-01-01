@@ -68,7 +68,7 @@ import {
 import { routeHref } from '../lib/route.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { thumbCacheKey } from '../lib/thumb-cache.js';
-import { Empty, Loading, MachineAway, MachineName, Notice, OlderMachineNote, ProgressBar, SwipeRow, UnreadNotice, useAskAgain } from './common.js';
+import { canAskAgain, Empty, Loading, MachineAway, MachineName, Notice, OlderMachineNote, ProgressBar, SwipeRow, UnreadNotice, useAskAgain } from './common.js';
 import {
   FolderMoreSheet,
   GoToFolderSheet,
@@ -3521,6 +3521,9 @@ export function FilesSearchView({
   onOpenItemSheet = null,
   onResultCountChange,
   onClearFilters,
+  allowedSet,
+  wakePendingSet = null,
+  onEnsureAwake,
 }) {
   const scopeMachine = route.machine || null;
   const scopePath = route.path || null;
@@ -3601,8 +3604,10 @@ export function FilesSearchView({
   const refused = machines.filter((m) => !isAsked(m) && machineRefused(m)).map((m) => m.name);
   const off = machines.filter((m) => !isAsked(m) && !machineRefused(m)).map((m) => m.name);
   const requests = findRequests(kinds, Boolean(size));
+  const scope = machines.find((m) => m.name === scopeMachine);
+  const scopeAway = Boolean(scope) && !isAsked(scope);
   const machineOrder =
-    requests.length === 0 ? [] : scopeMachine ? [scopeMachine] : machines.filter(isAsked).map((m) => m.name);
+    requests.length === 0 || scopeAway ? [] : scopeMachine ? [scopeMachine] : machines.filter(isAsked).map((m) => m.name);
   const searchedKey = machineOrder.join(',');
   const hasCriteria = Boolean(q.trim() || kinds.length > 0 || size || changed);
 
@@ -3753,6 +3758,20 @@ export function FilesSearchView({
     onResultCountChange?.({ count: totalMatches, machineCount: withMatches.length, more });
   }, [totalMatches, withMatches.length, more]);
 
+  if (scopeMachine && !scope && machines.length > 0 && scopeMachine !== PENDING_LOCAL_MACHINE_NAME) {
+    return html`<${Empty}>There is no machine called ${scopeMachine}.<//>`;
+  }
+  if (scopeAway) {
+    return html`
+      <${MachineAway}
+        machine=${scope}
+        allowedSet=${allowedSet}
+        wakePending=${wakePendingSet?.has(scopeMachine)}
+        technical=${technical}
+        onEnsureAwake=${onEnsureAwake}
+      />
+    `;
+  }
   if (!hasCriteria) {
     return html`<${Empty} icon="search">Type a name or pick a kind.<//>`;
   }
@@ -3774,7 +3793,7 @@ export function FilesSearchView({
             title=${`Could not search ${joinNames(failed)}.`}
             hint=${failed.length === 1 ? plainErrorMessage(hits[failed[0]].error, '', { technical }) : null}
             technical=${technical}
-            onRetry=${failed.every((mName) => hits[mName].error.code === 'denied') ? null : () => setSearchRev((n) => n + 1)}
+            onRetry=${failed.some((mName) => canAskAgain(hits[mName].error)) ? () => setSearchRev((n) => n + 1) : null}
           />`
         : null}
       ${nothingYet
@@ -4574,9 +4593,6 @@ export function FilesView({
     setResolvedFolderPath(activeFolderPath || '~');
     setFolderSummary({ totalCount: null, totalExact: true, partial: false });
   }, [activeFolderMachine, activeFolderPath]);
-
-  useEffect(() => {
-  }, [route.query?.q, route.view]);
 
   useEffect(() => {
     setRecentFiles(readRecentFiles(safeStorage()));
@@ -5503,6 +5519,9 @@ export function FilesView({
             filesActions.setSearchSummary(summary);
           }}
           onClearFilters=${() => changeSearch(route, { kinds: [], size: '', changed: '' })}
+          allowedSet=${allowedSet}
+          wakePendingSet=${wakePendingSet}
+          onEnsureAwake=${onEnsureAwake}
         />
       `;
     }
