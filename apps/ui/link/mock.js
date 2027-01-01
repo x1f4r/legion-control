@@ -2174,7 +2174,7 @@ export function createMockLink(mode = '') {
     const target = on || (isPrimaryOffline && activeNode === 'tower' ? 'pi' : activeNode);
     try {
       const answer = await resolveOne(target, tool, args, onEvent);
-      if (mockFails('lost', tool)) throw { code: 'timeout', message: `${target} stopped answering.`, hint: null, machine: target };
+      if (mockFails('lost', tool)) throw { code: 'unreachable', message: `${target} stopped answering.`, hint: null, machine: target };
       return answer;
     } catch (err) {
       if (typeof window !== 'undefined') {

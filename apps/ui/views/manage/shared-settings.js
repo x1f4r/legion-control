@@ -47,7 +47,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
     });
     const results = settleCopies(copies, now);
     const why = broke || results.find((r) => r.bad)?.error;
-    if (why && id !== 'look' && !works.watched(node)) sayLate('The settings were not made the same.', why);
+    if (why && id !== 'look' && !works.watched(node)) sayLate(now ? 'The settings were not made the same.' : 'It is not known whether the settings are the same now.', why);
     // A look that was under way when something else began has nothing more to say.
     if (works.get(node).busy === id) put({ busy: null, error: broke, said: results });
     if (id !== 'look') onRefreshFleet?.();
@@ -80,7 +80,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
       const [from, on] = move === 'get' ? [machine, sum.here] : [sum.here, machine];
       const isHeld = (d) => d === 'devices.toml' && copies.some((c) => c.document === 'policy.toml' && c.on.includes(on));
       await copy(copies, machine, documents.filter((d) => d !== 'policy.toml' && !isHeld(d)), move);
-      copies.push(...documents.filter(isHeld).map((d) => failedCopy(d, from, on, { code: 'failed', message: 'They wait until the roles are there.' })));
+      copies.push(...documents.filter(isHeld).map((d) => failedCopy(d, from, on, { code: 'failed', message: 'The roles have to be there first.' })));
     }
   }
 

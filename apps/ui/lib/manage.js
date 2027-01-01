@@ -59,22 +59,19 @@ export const isLost = (error) => ['timeout', 'unreachable'].includes(error?.code
 
 /**
  * Does `work` on `machine`. When its answer is lost, `look` says what came of it: what it finds stands
- * for the answer, and false means it was not done. The error is `unsure` when nobody can say.
+ * for the answer, false means it was not done, and when it throws nobody can say: the error is `unsure`.
  */
 export async function makeSure(machine, work, look) {
   try {
     return await work();
   } catch (error) {
     if (!isLost(error)) throw error;
-    let unsure = false;
-    const found = await look().catch(() => {
-      unsure = true;
+    const found = await look(error).catch(() => {
+      const message = `${machine} stopped answering, so it is not known whether that worked.`;
+      throw { code: 'failed', message, hint: null, machine, unsure: true };
     });
     if (found) return found;
-    const message = unsure
-      ? `${machine} stopped answering, so it is not known whether this was done.`
-      : `${machine} stopped answering before this was done.`;
-    throw { code: 'failed', message, hint: null, machine, unsure };
+    throw error;
   }
 }
 
@@ -439,7 +436,7 @@ export function settleCopies(said, now) {
     if (!on.length) return [];
     const open = isLost(r.error) && ![r.from, ...on].every(isKnown);
     const what = `${documentTitle(r.document)} from ${r.from}`;
-    return [{ ...r, title: r.partly ? `Only the removals in ${what} reached ${joinNames(on)}` : `${what} ${open ? 'may not have reached' : 'did not reach'} ${joinNames(on)}` }];
+    return [{ ...r, title: `${what} ${open ? 'may not have reached' : r.partly ? 'did not all reach' : 'did not reach'} ${joinNames(on)}` }];
   });
 }
 

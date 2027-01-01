@@ -178,6 +178,11 @@ test('a copy that did not come is not sent on, and is named for everyone it was 
   const said = readCopies({ direction: 'pull', node: 'tower', results: { studio: { 'policy.toml': { status: 'error', error: { code: 'denied', message: 'No.' } } } } });
   assert.deepEqual(agreedSends(planSync(before), before, before, said), [{ machine: 'pi', documents: ['favorites.toml'] }]);
   assert.deepEqual(settleCopies(said, before).map((r) => r.title), ['Roles from studio did not reach tower and pi']);
+  // Of the devices only the removals came, and nothing went on to pi.
+  const devices = syncOf({ studio: { 'devices.toml': 'changed_there' }, pi: {} });
+  const some = readCopies({ direction: 'pull', node: 'tower', results: { studio: { 'devices.toml': { status: 'partial' } } } });
+  assert.deepEqual(agreedSends(planSync(devices), devices, devices, some), []);
+  assert.deepEqual(settleCopies(some, devices).map((r) => r.title), ['Paired devices from studio did not all reach tower and pi']);
 
   // Without an answer the next look decides, and where there is none, nobody knows.
   const lost = readCopies({ direction: 'push', node: 'tower', results: { pi: { 'favorites.toml': { status: 'error', error: { code: 'timeout' } } } } });
@@ -193,7 +198,8 @@ test('a lost answer is looked up, and only a refusal is believed at once', async
   assert.equal(await sure(async () => 'made', lost), 'made');
   assert.deepEqual(await sure(async () => Promise.reject({ code: 'denied' }), async () => true), { code: 'denied' });
   assert.equal(await sure(lost, async () => 'found'), 'found');
-  assert.equal((await sure(lost, async () => false)).unsure, false);
+  // The reason stays: it can also be the machine's own, about another one it did not reach.
+  assert.deepEqual(await sure(lost, async () => false), { code: 'timeout' });
   assert.equal((await sure(lost, lost)).unsure, true);
 });
 

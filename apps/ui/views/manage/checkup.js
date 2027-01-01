@@ -35,11 +35,11 @@ export function CheckupScreen(props) {
       repairs.patch(HERE, { fixing: { machine, id }, failed: null });
       let failure = null;
       try {
-        await makeSure(machine, () => link.call(action.tool, action.args, { on: machine }), async () => {
+        await makeSure(machine, () => link.call(action.tool, action.args, { on: machine }), async (error) => {
           const { checks } = await link.call('meta.doctor', { quick: true }, { on: machine });
           const left = checks.some((c) => `${machine}:${c.id || c.name}` === id && checkLevel(c) !== 'ok');
-          // The old version can still be the one that runs, and checks itself.
-          if (left && action.tool === 'meta.update') throw left;
+          // The old version can still be the one that runs, unless its download took too long.
+          if (left && action.tool === 'meta.update' && error.code !== 'timeout') throw left;
           return !left;
         });
       } catch (error) {

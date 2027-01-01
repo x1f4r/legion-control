@@ -15,11 +15,12 @@ async function update({ link, capsStore }, machine, next) {
   const put = (run) => updates.patch(HERE, { runs: { ...updates.get(HERE).runs, [machine]: run } });
   put({ state: 'busy' });
   try {
-    const result = await makeSure(machine, () => link.call('meta.update', {}, { on: machine }), async () => {
+    const result = await makeSure(machine, () => link.call('meta.update', {}, { on: machine }), async (error) => {
       const { version } = await link.call('meta.version', {}, { on: machine });
-      // What runs there can still be the old one, which says nothing about the one that starts next.
-      if (version !== next) throw version;
-      return { installed_version: next };
+      if (version === next) return { installed_version: next };
+      // What runs there can still be the old one. Only a download that took too long changed nothing.
+      if (error.code !== 'timeout') throw version;
+      return false;
     });
     put({ state: 'done', version: result?.installed_version, note: result?.note });
     capsStore.invalidate(machine);

@@ -558,7 +558,7 @@ manageTest('what was done without an answer keeps its role, and is not called un
   await button('Make a token').click();
   await sheet.getByLabel('Name').fill('work');
   await button('Make it', sheet).click();
-  await sheet.getByText(/work was made, but the token itself did not arrive/).waitFor();
+  await sheet.getByText(/work was made on tower, but the token itself did not arrive/).waitFor();
 
   await go(page, '#/settings/connections/incoming/Work%20laptop');
   await page.getByRole('radio', { name: /^Change files/ }).check();
@@ -575,7 +575,7 @@ manageTest('what was done without an answer keeps its role, and is not called un
   await page.getByLabel('Name for this device').fill('tablet');
   await fail(page, 'lost:device.invite');
   await button('Make invite').click();
-  await page.getByText('tower stopped answering before this was done.').waitFor();
+  await page.getByText("Can't reach tower right now.").waitFor();
   assert.equal((await changes(page, 'device.remove')).length, 2);
 });
 
