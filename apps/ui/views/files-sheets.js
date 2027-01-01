@@ -26,6 +26,7 @@ import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resum
 import { useMenu } from './files-menu.js';
 import { Notice, Sheet } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
+import { sayLate } from './kept.js';
 
 function safeStorage() {
   try {
@@ -33,6 +34,43 @@ function safeStorage() {
   } catch {
     return null;
   }
+}
+
+/**
+ * What a sheet sends to a machine, one thing at a time. The sheet stays until the machine has
+ * answered. Back closes it all the same, so then a failure is said at the edge of the window, and
+ * a sheet opened since is left alone.
+ */
+function useCommit(onClose) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const shown = useRef(true);
+  useLayoutEffect(() => () => {
+    shown.current = false;
+  }, []);
+  return {
+    busy,
+    error,
+    setError,
+    close: busy ? () => {} : onClose,
+    closeIfShown: () => shown.current && onClose(),
+    /** Whether `work` succeeded. `failed` says what did not happen, for when nobody sees the sheet. */
+    async commit(failed, work) {
+      if (busy) return false;
+      setBusy(true);
+      setError(null);
+      try {
+        await work();
+        return true;
+      } catch (err) {
+        if (shown.current) setError(err);
+        else sayLate(failed, err);
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    },
+  };
 }
 
 /** One action in a menu: what it does in words, with a mark to find it by. */
@@ -49,20 +87,28 @@ function SheetAction({ icon, label, fact = null, danger = false, onClick, shortc
 
 /** Copies, and says so in place: the sheet stays, so the name can still be read. */
 function CopyAction({ text, label }) {
-  const [copied, setCopied] = useState(false);
+  const [said, setSaid] = useState('');
   useEffect(() => {
-    if (!copied) return undefined;
-    const timer = window.setTimeout(() => setCopied(false), 1400);
+    if (!said) return undefined;
+    const timer = window.setTimeout(() => setSaid(''), 1400);
     return () => window.clearTimeout(timer);
-  }, [copied]);
+  }, [said]);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setSaid('Copied');
+    } catch {
+      // A page over plain http has no clipboard, and a browser may refuse it.
+      setSaid('Could not copy');
+    }
+  }
   return html`
-    <${SheetAction}
-      icon=${copied ? 'check' : 'copy'}
-      label=${copied ? 'Copied' : label}
-      onClick=${() => navigator.clipboard?.writeText(text).then(() => setCopied(true), () => {})}
-    />
+    <${SheetAction} icon=${said === 'Copied' ? 'check' : 'copy'} label=${said || label} onClick=${copy} />
   `;
 }
+
+/** Whether a machine refused a transfer because the other one is not in its list of machines. */
+const isStranger = (error) => error?.code === 'not_found' && /no machine called/i.test(error.message || '');
 
 function freeDiskPhrase(machine) {
   const disk = primaryDisk(machine?.sys?.disks);
@@ -133,6 +179,9 @@ export function SendToSheet({
   const [browseDirs, setBrowseDirs] = useState([]);
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browseError, setBrowseError] = useState(null);
+
+  const callOn = (on, tool, args) =>
+    capsStore ? capsStore.call(tool, args, { on }).then((r) => r.value) : link.call(tool, args, { on });
 
   const isSameMachine = dest === sourceMachine;
   const canMove = isSameMachine
@@ -211,11 +260,7 @@ export function SendToSheet({
       for (const dirPath of toCheck) {
         if (!alive) return;
         try {
-          if (capsStore) {
-            await capsStore.call('fs.stat', { path: dirPath }, { on: dest });
-          } else {
-            await link.call('fs.stat', { path: dirPath }, { on: dest });
-          }
+          await callOn(dest, 'fs.stat', { path: dirPath });
         } catch (err) {
           if (!alive) return;
           if (isFileNotFoundError(err)) {
@@ -234,37 +279,45 @@ export function SendToSheet({
     };
   }, [dest, machines, capsStore, link, recentDirsForDest.join('\0')]);
 
+  const [homes, setHomes] = useState({});
+  const home = homes[dest] || folderChanges?.getHome(dest) || null;
   const chosenDir = useMemo(() => {
     if (!dest || dest === '__device__') return '';
     if (destDirByMachine[dest]) return destDirByMachine[dest];
     if (pinnedDirsForDest.length > 0) return pinnedDirsForDest[0].path;
     if (recentDirsForDest.length > 0) return recentDirsForDest[0];
-    return '/home/me';
-  }, [dest, destDirByMachine, pinnedDirsForDest, recentDirsForDest]);
+    return home || '~';
+  }, [dest, destDirByMachine, pinnedDirsForDest, recentDirsForDest, home]);
+
+  // Every machine keeps its home folder somewhere else, and only it knows where. `~` means the same
+  // to it, so sending does not wait for this.
+  useEffect(() => {
+    if (chosenDir !== '~') return undefined;
+    let alive = true;
+    callOn(dest, 'fs.stat', { path: '~' }).then(
+      (res) => {
+        if (alive && res?.path) setHomes((prev) => ({ ...prev, [dest]: res.path }));
+      },
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [chosenDir, dest]);
 
   const chosenDirMeta = useMemo(() => {
-    const pinned = pinnedDirsForDest.find((p) => p.path === chosenDir);
-    if (pinned) {
-      return {
-        label: pinned.label || folderDisplayName(chosenDir, { technical }),
-        sub: formatPathForDisplay((!technical && parentFilePath(chosenDir)) || chosenDir, { technical }),
-      };
-    }
-    return {
-      label: folderDisplayName(chosenDir, { technical }),
-      sub: formatPathForDisplay((!technical && parentFilePath(chosenDir)) || chosenDir, { technical }),
-    };
-  }, [chosenDir, pinnedDirsForDest, recentDirsForDest, technical]);
+    const show = { technical, homePath: home };
+    const label = pinnedDirsForDest.find((p) => p.path === chosenDir)?.label || folderDisplayName(chosenDir, show);
+    const where = formatPathForDisplay((!technical && parentFilePath(chosenDir)) || chosenDir, show);
+    return { label, sub: label === 'Home' || where === label ? '' : where };
+  }, [chosenDir, pinnedDirsForDest, technical, home]);
 
   useEffect(() => {
     if (!pickingFolder || !dest || dest === '__device__') return;
     let alive = true;
     setBrowseLoading(true);
     setBrowseError(null);
-    const listCall = capsStore
-      ? capsStore.call('fs.list', { path: browsePath, depth: 1, hidden: false }, { on: dest }).then((r) => r.value)
-      : link.call('fs.list', { path: browsePath, depth: 1, hidden: false }, { on: dest });
-    listCall
+    callOn(dest, 'fs.list', { path: browsePath, depth: 1, hidden: false })
       .then((res) => {
         if (!alive) return;
         const resolved = res?.path || browsePath;
@@ -274,6 +327,7 @@ export function SendToSheet({
       })
       .catch((err) => {
         if (!alive) return;
+        setBrowseDirs([]);
         setBrowseError(err);
         setBrowseLoading(false);
       });
@@ -290,6 +344,17 @@ export function SendToSheet({
       ? items[0].name || baseFileName(items[0].path)
       : `${items.length} items`;
   const title = `Send ${what}`;
+  // Only files can be downloaded.
+  const files = items.filter((item) => item.kind !== 'dir');
+
+  // The sheet is closed by the time a machine refuses, so the edge of the window says it.
+  function sayNotSent(failed, asked, happened, error) {
+    if (!error || error.code === 'cancelled') return;
+    const which = asked.length === 1 ? asked[0].name || baseFileName(asked[0].path) : `${failed} of ${asked.length} items`;
+    // A machine that did not answer in time may have done it all the same.
+    const verb = error.code === 'timeout' ? 'may not have been' : failed === 1 ? 'was not' : 'were not';
+    sayLate(`${which} ${verb} ${happened}.`, error);
+  }
 
   const isDeviceDest = dest === '__device__';
   const effectiveMode = !isDeviceDest && canMove ? mode : 'copy';
@@ -308,33 +373,35 @@ export function SendToSheet({
     if (!onStarted) onClose();
 
     if (destMachine === '__device__') {
-      const downloadable = items.filter((item) => item.kind !== 'dir');
-      const startedNames = downloadable.map((item) => item.name || baseFileName(item.path));
-      const transferIdsPromise =
-        typeof link?.download === 'function'
-          ? Promise.all(
-              downloadable.map((item) =>
-                link
-                  .download({
-                    machine: sourceMachine,
-                    path: item.path,
-                    name: item.name || baseFileName(item.path),
-                    size: item.size,
-                    mime: item.mime,
-                  })
-                  .catch(() => null),
-              ),
-            ).then((results) => results.map((r) => r?.id).filter(Boolean))
-          : Promise.resolve([]);
+      let error = null;
+      const transferIdsPromise = Promise.all(
+        files.map((item) =>
+          link
+            .download({
+              machine: sourceMachine,
+              path: item.path,
+              name: item.name || baseFileName(item.path),
+              size: item.size,
+              mime: item.mime,
+            })
+            .catch((err) => {
+              error ||= err;
+              return null;
+            }),
+        ),
+      ).then((results) => {
+        sayNotSent(results.filter((r) => !r).length, files, 'downloaded', error);
+        return results.map((r) => r?.id).filter(Boolean);
+      });
       if (onStarted) {
         onStarted({
           kind: 'download',
           summary: 'Downloading',
           transferIdsPromise,
           message:
-            startedNames.length === 1
-              ? `Downloading ${startedNames[0]}.`
-              : `Downloading ${startedNames.length} items.`,
+            files.length === 1
+              ? `Downloading ${files[0].name || baseFileName(files[0].path)}.`
+              : `Downloading ${files.length} items.`,
         });
       }
       return;
@@ -354,6 +421,8 @@ export function SendToSheet({
 
     const runTransfers = async () => {
       const startedJobs = [];
+      let failed = 0;
+      let firstError = null;
       for (const item of items) {
         const destPath = buildTransferDestination(targetDir, item.path);
         const srcDir = parentFilePath(item.path) || '~';
@@ -384,14 +453,30 @@ export function SendToSheet({
         let res = null;
         try {
           res = await callTransfer(sourceMachine, baseArgs);
-        } catch {
+        } catch (sourceError) {
+          let error = sourceError;
           // Fall back to starting the transfer on the destination when the source cannot reach it.
-          const fallbackArgs = {
-            ...baseArgs,
-            from: `${sourceMachine}:${item.path}`,
-            to: destPath,
-          };
-          res = await callTransfer(destMachine, fallbackArgs).catch(() => null);
+          // A source that did not answer in time may have started it, and would then send it twice.
+          if (sourceError?.code !== 'timeout') {
+            const fallbackArgs = {
+              ...baseArgs,
+              from: `${sourceMachine}:${item.path}`,
+              to: destPath,
+            };
+            try {
+              res = await callTransfer(destMachine, fallbackArgs);
+            } catch (destError) {
+              if (isStranger(sourceError)) {
+                error = isStranger(destError)
+                  ? { code: 'failed', message: `${sourceMachine} and ${destMachine} do not know each other.` }
+                  : destError;
+              }
+            }
+          }
+          if (!res) {
+            failed += 1;
+            firstError ||= error;
+          }
         }
         if (res?.job?.id) {
           startedJobs.push({
@@ -418,6 +503,7 @@ export function SendToSheet({
           }
         }
       }
+      sayNotSent(failed, items, `${isMove ? 'moved' : 'copied'} to ${destMachine}`, firstError);
       return startedJobs;
     };
     const transferJobsPromise = runTransfers();
@@ -550,7 +636,7 @@ export function SendToSheet({
               ${browseLoading
                 ? html`<p class="sheet-note late">Loading folders…</p>`
                 : browseDirs.length === 0
-                  ? html`<p class="sheet-note">No folders in here.</p>`
+                  ? !browseError && html`<p class="sheet-note">No folders in here.</p>`
                   : browseDirs.map(
                       (d, idx) => html`
                         <button
@@ -581,6 +667,7 @@ export function SendToSheet({
               <button
                 type="button"
                 class="btn primary"
+                disabled=${Boolean(browseError)}
                 onClick=${() => {
                   setDestDirByMachine((prev) => ({ ...prev, [dest]: browsePath }));
                   setPickingFolder(false);
@@ -652,7 +739,7 @@ export function SendToSheet({
                   </button>
                 `;
               })}
-              ${caps?.hasDownload && effectiveMode !== 'move'
+              ${caps?.hasDownload && files.length > 0 && effectiveMode !== 'move'
                 ? html`
                     <button
                       type="button"
@@ -662,7 +749,10 @@ export function SendToSheet({
                       onClick=${() => setDest('__device__')}
                     >
                       <span class="place-icon" aria-hidden="true"><${Icon} name="download" /></span>
-                      <span class="body"><span class="title">This ${deviceNoun}</span></span>
+                      <span class="body">
+                        <span class="title">This ${deviceNoun}</span>
+                        ${files.length < items.length ? html`<span class="sub">Files only, not folders</span>` : null}
+                      </span>
                       <span class="check" aria-hidden="true"></span>
                     </button>
                   `
@@ -684,7 +774,7 @@ export function SendToSheet({
                       <span class="thumb folder"><${Icon} name="files" /></span>
                       <span class="body">
                         <${FileNameSingle} className="title fn-title" name=${chosenDirMeta.label} lines=${2} />
-                        <span class="sub">${chosenDirMeta.sub}</span>
+                        ${chosenDirMeta.sub ? html`<span class="sub">${chosenDirMeta.sub}</span>` : null}
                       </span>
                       <span class="chev word">Change</span>
                     </button>
@@ -988,8 +1078,7 @@ export function GoToFolderSheet({ machine, path, onGo, onClose }) {
 export function NewFolderSheet({ machine, parentPath, link, capsStore = null, folderChanges = null, onCreated, onClose }) {
   const field = useNameField();
   const [name, setName] = useState('');
-  const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, error, setError, close, closeIfShown, commit } = useCommit(onClose);
 
   async function submit(e) {
     e.preventDefault();
@@ -998,28 +1087,20 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
       setError({ message: 'Enter a folder name without slashes.' });
       return;
     }
-    setBusy(true);
-    setError(null);
-    try {
-      const target = joinFilePath(parentPath, trimmed);
-      if (capsStore) {
-        await capsStore.call('fs.mkdir', { path: target, parents: false }, { on: machine, optional: ['parents'] });
-      } else {
-        await link.call('fs.mkdir', { path: target, parents: false }, { on: machine });
-      }
-      if (folderChanges) {
-        folderChanges.changed(machine, parentPath, { reason: 'mkdir' });
-      }
-      onClose();
-      if (onCreated) onCreated(target);
-    } catch (err) {
-      setError(err);
-      setBusy(false);
-    }
+    const target = joinFilePath(parentPath, trimmed);
+    const made = await commit(`${trimmed} was not created on ${machine}.`, () =>
+      capsStore
+        ? capsStore.call('fs.mkdir', { path: target, parents: false }, { on: machine, optional: ['parents'] })
+        : link.call('fs.mkdir', { path: target, parents: false }, { on: machine }),
+    );
+    if (!made) return;
+    folderChanges?.changed(machine, parentPath, { reason: 'mkdir' });
+    closeIfShown();
+    if (onCreated) onCreated(target);
   }
 
   return html`
-    <${Sheet} entry=${false} className="files-sheet" title="New folder" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="New folder" onClose=${close}>
       <form onSubmit=${submit}>
         <label class="field">
           <span>Folder name</span>
@@ -1035,7 +1116,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
         </label>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
-          <button type="button" class="btn" onClick=${onClose}>Cancel</button>
+          <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
           <button type="submit" class="btn primary" disabled=${busy || !name.trim()} aria-busy=${busy ? 'true' : undefined}>
             Create
           </button>
@@ -1048,8 +1129,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
 export function RenameSheet({ machine, entry, link, capsStore = null, folderChanges = null, onRenamed, onClose }) {
   const field = useNameField(entry?.kind !== 'dir');
   const [name, setName] = useState(entry?.name || baseFileName(entry?.path || ''));
-  const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, error, setError, close, closeIfShown, commit } = useCommit(onClose);
 
   async function submit(e) {
     e.preventDefault();
@@ -1064,31 +1144,20 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
       onClose();
       return;
     }
-    setBusy(true);
-    setError(null);
-    try {
-      if (capsStore) {
-        await capsStore.call(
-          'fs.move',
-          { from: entry.path, to: nextPath, overwrite: false },
-          { on: machine, optional: ['overwrite'] },
-        );
-      } else {
-        await link.call('fs.move', { from: entry.path, to: nextPath, overwrite: false }, { on: machine });
-      }
-      if (folderChanges) {
-        folderChanges.changed(machine, parent || '~', { reason: 'rename' });
-      }
-      onClose();
-      if (onRenamed) onRenamed(nextPath, trimmed);
-    } catch (err) {
-      setError(err);
-      setBusy(false);
-    }
+    const args = { from: entry.path, to: nextPath, overwrite: false };
+    const renamed = await commit(`${entry.name || baseFileName(entry.path)} was not renamed.`, () =>
+      capsStore
+        ? capsStore.call('fs.move', args, { on: machine, optional: ['overwrite'] })
+        : link.call('fs.move', args, { on: machine }),
+    );
+    if (!renamed) return;
+    folderChanges?.changed(machine, parent || '~', { reason: 'rename' });
+    closeIfShown();
+    if (onRenamed) onRenamed(nextPath, trimmed);
   }
 
   return html`
-    <${Sheet} entry=${false} className="files-sheet" title="Rename" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Rename" onClose=${close}>
       <form onSubmit=${submit}>
         <label class="field">
           <span>New name</span>
@@ -1103,7 +1172,7 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
         </label>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
-          <button type="button" class="btn" onClick=${onClose}>Cancel</button>
+          <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
           <button type="submit" class="btn primary" disabled=${busy || !name.trim()} aria-busy=${busy ? 'true' : undefined}>
             Rename
           </button>
@@ -1197,61 +1266,84 @@ export function SearchFiltersSheet({ size, changed, onApply, onClose }) {
 
 // ── Sync folder action sheets ────────────────────────────────────────────────────────────────
 
-export function SyncConflictsSheet({ syncFolder, localNode, link, folderChanges = null, onChanged, onClose }) {
-  const [conflicts, setConflicts] = useState(syncFolder?.conflicts || []);
+/** The files `tool` lists for a synced folder, and one action at a time on one of them. */
+function useSyncFiles({ syncFolder, localNode, link, folderChanges = null, onChanged, onClose }, known, tool, field) {
+  const { busy, error, close, commit } = useCommit(onClose);
+  const [files, setFiles] = useState(known || null);
+  const [unread, setUnread] = useState(null);
+  const [reads, setReads] = useState(0);
   const [busyPath, setBusyPath] = useState('');
-  const [error, setError] = useState(null);
 
   useEffect(() => {
     let alive = true;
-    link
-      .call('sync.conflicts', { id: syncFolder.id }, { on: localNode })
-      .then((res) => {
-        if (alive && Array.isArray(res?.conflicts)) setConflicts(res.conflicts);
-      })
-      .catch(() => {});
+    link.call(tool, { id: syncFolder.id }, { on: localNode }).then(
+      (res) => {
+        if (!alive) return;
+        setFiles(res?.[field] || []);
+        setUnread(null);
+      },
+      (err) => alive && setUnread(err),
+    );
     return () => {
       alive = false;
     };
-  }, [syncFolder.id]);
+  }, [syncFolder.id, reads]);
 
-  async function resolve(c, keep) {
-    setBusyPath(c.path);
-    setError(null);
-    try {
-      await link.call('sync.resolve', { id: syncFolder.id, path: c.path, keep }, { on: localNode });
-      if (folderChanges) {
-        for (const mem of syncFolder?.members || []) {
-          if (!mem?.machine || !mem?.path) continue;
-          const full = joinFilePath(mem.path, c.path);
-          folderChanges.changed(mem.machine, parentFilePath(full) || mem.path, { reason: 'sync-resolve' });
-        }
-      }
-      setConflicts((prev) => prev.filter((item) => item.path !== c.path));
-      if (onChanged) onChanged();
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusyPath('');
+  async function act(file, failed, action, args = {}) {
+    setBusyPath(file.path);
+    const done = await commit(failed, () =>
+      link.call(action, { id: syncFolder.id, path: file.path, ...args }, { on: localNode }),
+    );
+    if (!done) return;
+    for (const mem of folderChanges ? syncFolder.members || [] : []) {
+      if (!mem?.machine || !mem?.path) continue;
+      const full = joinFilePath(mem.path, file.path);
+      folderChanges.changed(mem.machine, parentFilePath(full) || mem.path, { reason: 'sync' });
     }
+    setFiles((prev) => prev.filter((item) => item.path !== file.path));
+    // Reading again also drops an answer from before this, which would bring the file back.
+    setReads((n) => n + 1);
+    if (onChanged) onChanged();
   }
 
+  return {
+    files,
+    busy,
+    close,
+    act,
+    isBusy: (file) => (busy && busyPath === file.path ? 'true' : undefined),
+    notice: error
+      ? html`<${Notice} error=${error} />`
+      : unread
+        ? html`<${Notice} error=${unread} onRetry=${() => setReads((n) => n + 1)} />`
+        : files
+          ? null
+          : html`<p class="sheet-note late">Loading…</p>`,
+  };
+}
+
+export function SyncConflictsSheet(props) {
+  const { files, busy, close, act, notice } = useSyncFiles(
+    props, props.syncFolder.conflicts, 'sync.conflicts', 'conflicts',
+  );
+  const resolve = (c, keep) => act(c, `${c.path} still has two versions.`, 'sync.resolve', { keep });
+
   return html`
-    <${Sheet} entry=${false} className="files-sheet" title="Files with two versions" onClose=${onClose}>
-      ${error ? html`<${Notice} error=${error} />` : null}
-      ${conflicts.length === 0
-        ? html`<div class="empty">No files have two versions right now.</div>`
+    <${Sheet} entry=${false} className="files-sheet" title="Files with two versions" onClose=${close}>
+      ${notice}
+      ${!files?.length
+        ? files && html`<div class="empty">No files have two versions right now.</div>`
         : html`
             <${FileNameList} className="list" lines=${2}>
-              ${conflicts.map(
+              ${files.map(
                 (c, idx) => html`
                   <div class="row" key=${c.path} role="group" aria-label=${c.path}>
                     <div class="body">
                       <${FileName}
                         className="title fn-title"
                         name=${c.path}
-                        before=${idx > 0 ? conflicts[idx - 1].path : null}
-                        after=${idx + 1 < conflicts.length ? conflicts[idx + 1].path : null}
+                        before=${idx > 0 ? files[idx - 1].path : null}
+                        after=${idx + 1 < files.length ? files[idx + 1].path : null}
                         lines=${2}
                       />
                       <span class="sub wrap">${c.summary || 'Both versions are kept.'}</span>
@@ -1259,7 +1351,7 @@ export function SyncConflictsSheet({ syncFolder, localNode, link, folderChanges 
                         <button
                           type="button"
                           class="btn small"
-                          disabled=${busyPath === c.path}
+                          disabled=${busy}
                           onClick=${() => resolve(c, 'newer')}
                         >
                           Keep newer
@@ -1267,7 +1359,7 @@ export function SyncConflictsSheet({ syncFolder, localNode, link, folderChanges 
                         <button
                           type="button"
                           class="btn small"
-                          disabled=${busyPath === c.path}
+                          disabled=${busy}
                           onClick=${() => resolve(c, 'both')}
                         >
                           Keep both
@@ -1283,62 +1375,28 @@ export function SyncConflictsSheet({ syncFolder, localNode, link, folderChanges 
   `;
 }
 
-export function SyncBinSheet({ syncFolder, localNode, link, folderChanges = null, onChanged, onClose }) {
-  const [entries, setEntries] = useState(syncFolder?.bin || []);
-  const [busyPath, setBusyPath] = useState('');
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    let alive = true;
-    link
-      .call('sync.bin', { id: syncFolder.id }, { on: localNode })
-      .then((res) => {
-        if (alive && Array.isArray(res?.entries)) setEntries(res.entries);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [syncFolder.id]);
-
-  async function restore(item) {
-    setBusyPath(item.path);
-    setError(null);
-    try {
-      await link.call('sync.restore', { id: syncFolder.id, path: item.path }, { on: localNode });
-      if (folderChanges) {
-        for (const mem of syncFolder?.members || []) {
-          if (!mem?.machine || !mem?.path) continue;
-          const full = joinFilePath(mem.path, item.path);
-          folderChanges.changed(mem.machine, parentFilePath(full) || mem.path, { reason: 'sync-restore' });
-        }
-      }
-      setEntries((prev) => prev.filter((e) => e.path !== item.path));
-      if (onChanged) onChanged();
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusyPath('');
-    }
-  }
+export function SyncBinSheet(props) {
+  const { files, busy, close, act, isBusy, notice } = useSyncFiles(
+    props, props.syncFolder.bin, 'sync.bin', 'entries',
+  );
 
   return html`
-    <${Sheet} entry=${false} className="files-sheet" title="Bin" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Bin" onClose=${close}>
       <p class="sheet-sub">Deleted files stay here for 30 days.</p>
-      ${error ? html`<${Notice} error=${error} />` : null}
-      ${entries.length === 0
-        ? html`<div class="empty">The bin is empty.</div>`
+      ${notice}
+      ${!files?.length
+        ? files && html`<div class="empty">The bin is empty.</div>`
         : html`
             <${FileNameList} className="list" lines=${2}>
-              ${entries.map(
+              ${files.map(
                 (item, idx) => html`
                   <div class="row" key=${item.path} role="group" aria-label=${item.path}>
                     <span class="body">
                       <${FileName}
                         className="title fn-title"
                         name=${item.path}
-                        before=${idx > 0 ? entries[idx - 1].path : null}
-                        after=${idx + 1 < entries.length ? entries[idx + 1].path : null}
+                        before=${idx > 0 ? files[idx - 1].path : null}
+                        after=${idx + 1 < files.length ? files[idx + 1].path : null}
                         lines=${2}
                       />
                       <span class="sub">
@@ -1348,9 +1406,9 @@ export function SyncBinSheet({ syncFolder, localNode, link, folderChanges = null
                     <button
                       type="button"
                       class="btn small"
-                      disabled=${busyPath === item.path}
-                      aria-busy=${busyPath === item.path ? 'true' : undefined}
-                      onClick=${() => restore(item)}
+                      disabled=${busy}
+                      aria-busy=${isBusy(item)}
+                      onClick=${() => act(item, `${item.path} was not restored.`, 'sync.restore')}
                     >
                       Restore
                     </button>
@@ -1367,27 +1425,22 @@ export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onC
   const existing = new Set((syncFolder?.members || []).map((m) => m.machine));
   const candidates = (machines || []).filter((m) => !existing.has(m.name));
   const [machine, setMachine] = useState(candidates[0]?.name || '');
-  const [path, setPath] = useState(`/home/me/${syncFolder?.name || 'Synced'}`);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
+  const [path, setPath] = useState(`~/${syncFolder?.name || 'Synced'}`);
+  const { busy, error, close, closeIfShown, commit } = useCommit(onClose);
 
   async function submit(e) {
     e.preventDefault();
     if (!machine || !path.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await link.call('sync.add', { id: syncFolder.id, machine, path: path.trim() }, { on: localNode });
-      if (onChanged) onChanged();
-      onClose();
-    } catch (err) {
-      setError(err);
-      setBusy(false);
-    }
+    const added = await commit(`${machine} was not added to ${syncFolder.name}.`, () =>
+      link.call('sync.add', { id: syncFolder.id, machine, path: path.trim() }, { on: localNode }),
+    );
+    if (!added) return;
+    if (onChanged) onChanged();
+    closeIfShown();
   }
 
   return html`
-    <${Sheet} entry=${false} className="files-sheet" title="Add a machine" onClose=${onClose}>
+    <${Sheet} entry=${false} className="files-sheet" title="Add a machine" onClose=${close}>
       ${candidates.length === 0
         ? html`<div class="empty">Every machine in your fleet is already in ${syncFolder?.name}.</div>`
         : html`
@@ -1409,7 +1462,7 @@ export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onC
               </label>
               ${error ? html`<${Notice} error=${error} />` : null}
               <div class="actions">
-                <button type="button" class="btn" onClick=${onClose}>Cancel</button>
+                <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
                 <button type="submit" class="btn primary" disabled=${busy} aria-busy=${busy ? 'true' : undefined}>
                   Add ${machine}
                 </button>
