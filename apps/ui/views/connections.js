@@ -428,6 +428,8 @@ function DevicePage({
     try {
       await link.call('device.set', args, { on: node || undefined });
       await onChanged();
+      // One without an id is found by its name, which is another now.
+      if (args.rename && !device.id && shown.current) window.location.replace(subHref('incoming', args.rename));
     } catch (err) {
       if (shown.current) setError(err);
       else sayLate(`${device.name} was not changed.`, err);
