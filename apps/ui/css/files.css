@@ -578,7 +578,8 @@ a[data-entry-path] {
 
 .grid .cell {
   position: relative;
-  aspect-ratio: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
   border-radius: var(--radius-s);
   background: var(--surface);
@@ -587,16 +588,8 @@ a[data-entry-path] {
   cursor: pointer;
 }
 
-/* A square with words in it: a name that takes more lines makes it taller. */
-.grid .cell.folder,
-.grid .cell:has(> .cell-icon) {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  aspect-ratio: auto;
-}
-
-.grid .cell.folder::before,
-.grid .cell:has(> .cell-icon)::before {
+/* Holds the cell square; a name that takes more lines makes it taller. */
+.grid .cell::before {
   content: "";
   grid-area: 1 / 1 / -1 / -1;
   width: 100%;
@@ -608,7 +601,8 @@ a[data-entry-path] {
 .grid .cell-folder + .cell-name { grid-area: 3 / 1; }
 
 .grid .cell > img {
-  display: block;
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -617,7 +611,6 @@ a[data-entry-path] {
 .grid .cell-icon,
 .grid .cell.folder {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   align-content: center;
   min-width: 0;

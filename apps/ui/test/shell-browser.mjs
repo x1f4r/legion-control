@@ -81,12 +81,10 @@ browserTest('Shell: Jump to, keyboard and Back, filters and stable folder contro
       await toast.waitFor();
       const renamed = page.locator('.grid a.cell[aria-label="Arrival-cut.mp4"]');
       await renamed.waitFor();
-      // Its picture comes in meanwhile, and the square is then 1/64 px lower.
-      const place = async () => Object.values(await renamed.boundingBox()).map(Math.round);
-      const withToast = await place();
+      const withToast = await renamed.boundingBox();
       await toast.getByLabel('Dismiss').click();
       await waitForLayoutSettled(page);
-      assert.deepEqual(await place(), withToast, 'Dismissal must not move files at ' + width);
+      assert.deepEqual(await renamed.boundingBox(), withToast, 'Dismissal must not move files at ' + width);
       await page.close();
     }
   } finally {
