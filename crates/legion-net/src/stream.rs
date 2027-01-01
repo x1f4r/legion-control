@@ -65,8 +65,8 @@ use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_tools::device::registry::DevicesFile;
 use legion_tools::xfer::{error as xfer_error, manifest, resolve_root};
 use legion_xfer::blocks::{
-    ByteRange, FileBlocks, MIN_BLOCK_LEN, OldFile, PatchedReader, check_ranges, ranges_from,
-    ranges_len,
+    ByteRange, FileBlocks, MAX_BLOCKS, MIN_BLOCK_LEN, OldFile, PatchedReader, check_ranges,
+    ranges_from, ranges_len,
 };
 pub use legion_xfer::recover_pending_renames;
 use legion_xfer::{
@@ -1598,6 +1598,19 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
             )));
         }
     }
+    // Before the list is copied; what it says is checked against the file by whoever uses it.
+    for place in RANGES_AT {
+        if value
+            .pointer(place)
+            .and_then(Value::as_array)
+            .is_some_and(|ranges| ranges.len() as u64 > MAX_BLOCKS)
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidArgs,
+                format!("The stream's header has more than {MAX_BLOCKS} ranges."),
+            ));
+        }
+    }
     let header: Header = serde_json::from_value(value.clone()).map_err(|error| {
         ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -1617,10 +1630,13 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
     Ok((header, recorded))
 }
 
+/// Where a header can have `ranges`.
+const RANGES_AT: [&str; 2] = ["/ranges", "/request/ranges"];
+
 /// Leaves only how many `ranges` a header has, for the audit log: a long list would push out the
 /// path and everything else the line is there to say.
 pub(crate) fn shorten_ranges(recorded: &mut Value) {
-    for place in ["/ranges", "/request/ranges"] {
+    for place in RANGES_AT {
         if let Some(ranges) = recorded.pointer_mut(place)
             && let Some(list) = ranges.as_array()
         {

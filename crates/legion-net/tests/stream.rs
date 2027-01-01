@@ -623,6 +623,15 @@ fn put_with_ranges_is_refused_before_it_writes_anything() {
         node.run(None, &put_ranges(&old, &wrong), b"")
             .refused(ErrorCode::InvalidArgs);
     }
+    // Too many are refused for their number, before anyone copies the list to look into it: these
+    // would not even do as ranges.
+    let many = put_ranges(&old, &json!(vec!["x"; 65_537]));
+    let relayed = json!({"op": "relay", "target": "pi", "request": many});
+    for header in [many, relayed] {
+        let error = node.run(None, &header, b"").refused(ErrorCode::InvalidArgs);
+        let said = error["message"].as_str().unwrap();
+        assert!(said.contains("more than 65536 ranges"), "{said}");
+    }
     for mode in ["fail", "skip", "rename"] {
         let mut header = put_ranges(&old, &json!([]));
         header["if_exists"] = json!(mode);
