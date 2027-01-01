@@ -579,7 +579,8 @@ export function Choices({ options, value, onChange, onPick = onChange, ...group 
   const tabStop = open.find((o) => o.value === value) || open[0];
 
   function keyDown(e) {
-    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+    const right = getComputedStyle(e.currentTarget).direction === 'rtl' ? -1 : 1;
+    const step = { ArrowDown: 1, ArrowRight: right, ArrowUp: -1, ArrowLeft: -right }[e.key];
     if (!step || e.altKey || e.ctrlKey || e.metaKey || open.length === 0) return;
     e.preventDefault();
     const radios = [...e.currentTarget.children];
