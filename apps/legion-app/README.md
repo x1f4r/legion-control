@@ -107,9 +107,21 @@ fixed log line.
   `https://tauri.localhost`. Debug builds carry `.debug` as their `applicationIdSuffix` so they can
   coexist with a signed release install without sharing app data. System back walks the web view
   history before exiting.
+- **Android theme, start and bars:** The splash screen and the first window draw the mark on the
+  theme's own ground (`drawable/launch_background`, `values*/colors.xml`), and a cover with the same
+  picture stays over the web view until the page calls `__LEGION_ANDROID__.ready()` and has drawn.
+  The theme chosen in Appearance is kept by `AppTheme` and given to Android, so the next start is
+  already in it. The bridge reports what the page draws under the status and navigation bars, and
+  their icons follow that. A new text size or keyboard reaches the page where it is; a new display
+  size starts the activity again. The page of an ended activity is destroyed with it.
+- **Icons:** Android's icons are vector drawables in `gen/android/app/src/main/res`
+  (`ic_launcher_foreground`, `ic_launcher_monochrome`, `ic_notification`, `ic_splash`).
+  `node scripts/ios-icons.mjs` draws the iOS ones. Both follow `apps/ui/icons/legion.svg`.
 - **iOS and iPadOS safe areas, theme and back gesture:** The web view loads with `viewport-fit=cover`
   so CSS `env(safe-area-inset-*)` clears the Dynamic Island/notch and home indicator on iPhone and
-  status/home bars on iPad, and follows system light/dark appearance automatically. Both iPhone and
+  status/home bars on iPad. `ImmersiveBridge.swift` gives the window the theme chosen in Appearance,
+  so the keyboard, sheets and status bar follow it, and turns the status bar light over a picture on
+  black. The launch screen can only follow the system. Both iPhone and
   iPad are supported (`TARGETED_DEVICE_FAMILY = "1,2"`, deployment target iOS 15.0, all four
   orientations on iPad). Note that while `wry` `0.57.3` supports
   `WKWebView.allowsBackForwardNavigationGestures` (defaulting to `false`), `tauri` `2.12.7` does
