@@ -2379,6 +2379,7 @@ impl Transfer<'_> {
             return Ok(report);
         }
         let mut partial = partial;
+        let mut accepted = false;
         let mut outcome = self
             .send_file(
                 from,
@@ -2388,24 +2389,28 @@ impl Transfer<'_> {
                 ranges.as_deref(),
                 if_exists,
                 1,
+                &mut accepted,
             )
             .await;
         let tried = ranges.is_some();
+        let send_whole = |error: &ErrorBody| match error.code {
+            ErrorCode::Cancelled => false,
+            ErrorCode::Conflict
+            | ErrorCode::Denied
+            | ErrorCode::NotFound
+            | ErrorCode::InvalidArgs
+            | ErrorCode::Unsupported => true,
+            // The ranges did not get across, or took too long to.
+            _ => !accepted,
+        };
         if tried
             && let Err(error) = &outcome
-            && matches!(
-                error.code,
-                ErrorCode::Conflict
-                    | ErrorCode::Denied
-                    | ErrorCode::NotFound
-                    | ErrorCode::InvalidArgs
-                    | ErrorCode::Unsupported
-            )
+            && send_whole(error)
         {
             // The destination could not make the file out of its own old one (it changed or went
-            // away meanwhile, or may not be read after all), so send the file whole. What it may
-            // have left is continued like any other partial file, and like any other may turn out
-            // not to be the start of this one.
+            // away meanwhile, or may not be read after all), or did not get to it, so send the file
+            // whole. What it may have left is continued like any other partial file, and like any
+            // other may turn out not to be the start of this one.
             look["op"] = json!("stat");
             look["path"] = json!(target.path);
             partial = self
@@ -2415,7 +2420,16 @@ impl Transfer<'_> {
                 .and_then(|there| there.partial)
                 .filter(|len| *len <= size);
             outcome = self
-                .send_file(from, &target, source, partial, None, if_exists, 2)
+                .send_file(
+                    from,
+                    &target,
+                    source,
+                    partial,
+                    None,
+                    if_exists,
+                    2,
+                    &mut accepted,
+                )
                 .await;
         }
         let (resumed, mut sent, done) = match outcome {
@@ -2427,8 +2441,17 @@ impl Transfer<'_> {
                 if !tried {
                     self.sent.bytes.store(0, Ordering::Relaxed);
                 }
-                self.send_file(from, &target, source, None, None, if_exists, attempt)
-                    .await?
+                self.send_file(
+                    from,
+                    &target,
+                    source,
+                    None,
+                    None,
+                    if_exists,
+                    attempt,
+                    &mut accepted,
+                )
+                .await?
             }
             other => other?,
         };
@@ -2568,7 +2591,11 @@ impl Transfer<'_> {
                     conn.abort().await;
                     let of_blocks = matches!(
                         error.code,
-                        ErrorCode::Unsupported | ErrorCode::Timeout | ErrorCode::Failed
+                        // The last is what a relay says of a node that closed without an answer.
+                        ErrorCode::Unsupported
+                            | ErrorCode::Timeout
+                            | ErrorCode::Failed
+                            | ErrorCode::Unreachable
                     );
                     if !(greeted && of_blocks) {
                         return Err(error);
@@ -2610,7 +2637,7 @@ impl Transfer<'_> {
 
     /// Sends one file, or just `ranges` of it to a destination that holds the rest in its old
     /// version, returning the offset it continued from, the bytes it sent, and the destination's
-    /// `PutDone`.
+    /// `PutDone`. Sets `accepted` once both ends are ready for the first byte.
     #[allow(clippy::too_many_arguments)]
     async fn send_file(
         &self,
@@ -2621,6 +2648,7 @@ impl Transfer<'_> {
         ranges: Option<&[ByteRange]>,
         if_exists: IfExists,
         attempt: u32,
+        accepted: &mut bool,
     ) -> Result<(u64, u64, PutDone), ErrorBody> {
         let size = source_file.size;
         let Some(hash) = source_file.hash else {
@@ -2678,6 +2706,7 @@ impl Transfer<'_> {
             }
             source = again;
         }
+        *accepted = true;
         let to_send = left_to_send(size, offset, ranges);
         // What the destination takes from its own file is as good as sent, like what an earlier
         // attempt left there.

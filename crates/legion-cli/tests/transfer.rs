@@ -914,6 +914,20 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             print!("{{\"kind\":\"file\",\"size\":1");
             return ExitCode::from(1);
         }
+        // Closes without an answer, or fails the way `behaviour` ends with, as a relay would say it.
+        ("blocks-closed", "stat_blocks") | ("ranges-closed", "patch" | "get_ranges") => {
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            return ExitCode::from(1);
+        }
+        ("blocks-unreachable", "stat_blocks") | ("patch-timeout" | "patch-cancelled", "patch") => {
+            let code = behaviour.rsplit('-').next().unwrap();
+            println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
+            println!(
+                "{}",
+                json!({"error": {"code": code, "message": "It is gone."}})
+            );
+            return ExitCode::from(1);
+        }
         // Fails as soon as it is asked for an archive.
         ("fail-pack", "pack") => {
             let error =
@@ -1872,6 +1886,12 @@ fn changed_blocks_are_never_taken_on_a_peers_word() {
     for (behaviour, sent) in [
         ("blocks-denied", whole),
         ("blocks-cut-short", whole),
+        // Only the list that comes with the hash is missing, and is asked for by itself.
+        ("blocks-closed", BLOCK as u64),
+        ("blocks-unreachable", BLOCK as u64),
+        // The ranges do not get across.
+        ("ranges-closed", whole),
+        ("patch-timeout", whole),
         ("blocks-too-few", whole),
         ("blocks-garbled", whole),
         ("blocks-other-size", whole),
@@ -1906,8 +1926,19 @@ fn changed_blocks_are_never_taken_on_a_peers_word() {
         );
         assert_eq!(names_in(&pi.home().join("d")), ["f"], "{behaviour}");
     }
+    // A transfer that is stopped does not start over.
+    let (laptop, pi) = big_file_nodes("evil", vec!["patch-cancelled".to_owned()]);
+    fs::write(laptop.home().join("d/f"), &new).unwrap();
+    fs::write(pi.home().join("d/f"), &old).unwrap();
+    let run = transfer(&laptop, json!({"from": "~/d/f", "to": "pi:~/d/f"}), &[]);
+    assert_eq!(refused(&run)["code"], "cancelled");
+    assert!(fs::read(pi.home().join("d/f")).unwrap() == old);
     // A source that lies, or whose file changes, never gets a wrong file put in place.
-    for (behaviour, arrives) in [("blocks-all-equal", true), ("source-changes", false)] {
+    for (behaviour, arrives) in [
+        ("blocks-all-equal", true),
+        ("ranges-closed", true),
+        ("source-changes", false),
+    ] {
         let (laptop, pi) = big_file_nodes("evil", vec![behaviour.to_owned()]);
         fs::write(pi.home().join("lie.txt"), hashes(&old)).unwrap();
         fs::write(pi.home().join("d/f"), &new).unwrap();
