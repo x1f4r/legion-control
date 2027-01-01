@@ -1,0 +1,644 @@
+// Settings > Connections > Let a device in: choose who and what it may do, then show the code.
+
+import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
+import { Icon } from '../icons.js';
+import { CopyButton, Notice, QrCode } from './common.js';
+import { Facts, LIST_HREF, OwnerSwitch, RoleChoice } from './connection-parts.js';
+import { describeRolePlain } from '../lib/activity.js';
+import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
+import {
+  buildDeviceInviteArgs,
+  extractInviteRoles,
+  formatInvitedDeviceSyncNotice,
+  isInviteOwnerStrength,
+  normalizeNodeRoles,
+  parsePolicyForInvite,
+  splitRoleDescription,
+  summarizeInvitedDeviceFleet,
+} from '../lib/settings.js';
+
+function lowerFirst(text) {
+  const s = String(text || '');
+  return s.charAt(0).toLowerCase() + s.slice(1);
+}
+
+/** One identity for a device's list entry, whatever the machine sent for it. */
+function deviceKey(d) {
+  return d?.id || d?.fingerprint || `${d?.name || ''}:${d?.principal || ''}`;
+}
+
+export function InvitePage({
+  link,
+  capsStore = null,
+  linkState,
+  nodeInfo,
+  technical,
+  onDevicePaired,
+}) {
+  const availableNodes = useMemo(
+    () => (linkState?.nodes || []).map((n) => n?.node).filter(Boolean),
+    [linkState],
+  );
+  const initialTarget = nodeInfo?.node || availableNodes[0] || '';
+  const [targetNode, setTargetNode] = useState(initialTarget);
+
+  useEffect(() => {
+    if (!targetNode && initialTarget) {
+      setTargetNode(initialTarget);
+    } else if (targetNode && availableNodes.length > 0 && !availableNodes.includes(targetNode)) {
+      setTargetNode(initialTarget);
+    }
+  }, [targetNode, initialTarget, availableNodes]);
+
+  // Load tool catalogue, caller identity, and existing devices strictly from `targetNode`.
+  // Never fall back to another machine's tool catalogue, permissions, or device list.
+  const [catalog, setCatalog] = useState({
+    status: 'loading',
+    node: '',
+    tools: [],
+    error: null,
+  });
+  const [targetWhoami, setTargetWhoami] = useState(null);
+  const [targetDevices, setTargetDevices] = useState([]);
+
+  useEffect(() => {
+    if (!targetNode || (!capsStore && typeof link.tools !== 'function')) {
+      setCatalog({ status: 'error', node: targetNode, tools: [], error: null });
+      setTargetWhoami(null);
+      setTargetDevices([]);
+      return;
+    }
+    let alive = true;
+    setCatalog({ status: 'loading', node: targetNode, tools: [], error: null });
+    setTargetWhoami(null);
+    setTargetDevices([]);
+
+    const toolsPromise = capsStore
+      ? capsStore.ensure(targetNode).then(
+          (entry) => ({ ok: true, list: Array.isArray(entry?.tools) ? entry.tools : [] }),
+          (err) => ({ ok: false, error: err }),
+        )
+      : link.tools({ on: targetNode }).then(
+          (list) => ({ ok: true, list: Array.isArray(list) ? list : [] }),
+          (err) => ({ ok: false, error: err }),
+        );
+
+    Promise.all([
+      toolsPromise,
+      link
+        .call('meta.whoami', {}, { on: targetNode })
+        .catch(() => null),
+    ]).then(([toolsRes, whoamiRes]) => {
+      if (!alive) return;
+      if (whoamiRes && (!whoamiRes.node || whoamiRes.node === targetNode)) {
+        setTargetWhoami(whoamiRes);
+      }
+      if (toolsRes.ok && toolsRes.list.length > 0) {
+        setCatalog({ status: 'ready', node: targetNode, tools: toolsRes.list, error: null });
+      } else {
+        setCatalog({
+          status: 'error',
+          node: targetNode,
+          tools: [],
+          error: toolsRes.ok ? null : toolsRes.error,
+        });
+      }
+    });
+
+    return () => {
+      alive = false;
+    };
+  }, [link, capsStore, targetNode]);
+
+  const targetToolsReady = catalog.status === 'ready' && catalog.node === targetNode;
+  const activeTools = targetToolsReady ? catalog.tools : [];
+  const targetAllowedSet = useMemo(
+    () => (Array.isArray(targetWhoami?.tools) ? new Set(targetWhoami.tools) : null),
+    [targetWhoami],
+  );
+  const inviteSpec = useMemo(() => activeTools.find((t) => t.name === 'device.invite'), [activeTools]);
+  const inviteProps = inviteSpec?.input_schema?.properties || {};
+  const roleProp = inviteProps.role || null;
+  const hasNameProp = Boolean(inviteProps.name);
+  const hasAllowOwner = Boolean(inviteProps.allow_owner);
+  const defaultIdentity = targetWhoami?.principal || 'phone';
+  const hasDeviceRolesTool = Boolean(activeTools.find((t) => t.name === 'device.roles'));
+  const canReadPolicy =
+    Boolean(activeTools.find((t) => t.name === 'config.read')) &&
+    (!targetAllowedSet || targetAllowedSet.has('config.read'));
+  const canListDevices =
+    Boolean(activeTools.find((t) => t.name === 'device.list')) &&
+    (!targetAllowedSet || targetAllowedSet.has('device.list'));
+
+  useEffect(() => {
+    if (!targetToolsReady || !canListDevices || !targetNode) {
+      setTargetDevices([]);
+      return;
+    }
+    let alive = true;
+    link
+      .call('device.list', {}, { on: targetNode })
+      .then((res) => {
+        if (alive) setTargetDevices(Array.isArray(res?.devices) ? res.devices : []);
+      })
+      .catch(() => {
+        if (alive) setTargetDevices([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [link, targetNode, targetToolsReady, canListDevices]);
+
+  const [principal, setPrincipal] = useState(defaultIdentity);
+  const [deviceLabel, setDeviceLabel] = useState('');
+  const [validMinutes, setValidMinutes] = useState(15);
+  const [role, setRole] = useState(roleProp?.default || '');
+  const [roleTouched, setRoleTouched] = useState(false);
+  const [allowOwner, setAllowOwner] = useState(false);
+  const [nodeRoles, setNodeRoles] = useState(null);
+  const [policy, setPolicy] = useState(null);
+  const [rolesStatus, setRolesStatus] = useState('idle'); // 'idle' | 'loading' | 'ready' | 'refused'
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const [inviteRes, setInviteRes] = useState(null);
+  const [pairedDelivery, setPairedDelivery] = useState(null);
+  const [expired, setExpired] = useState(false);
+  const beforeDeviceKeysRef = useRef(new Set());
+
+  // Load roles from `device.roles` on the target machine when offered; otherwise fall back to
+  // reading `policy.toml` on that same named machine. Never guess if both are refused/unavailable.
+  useEffect(() => {
+    if (!targetToolsReady || !targetNode || (!hasAllowOwner && !roleProp)) {
+      setNodeRoles(null);
+      setPolicy(null);
+      setRolesStatus('idle');
+      return;
+    }
+    let alive = true;
+    setRolesStatus('loading');
+    setNodeRoles(null);
+    setPolicy(null);
+
+    async function loadRoles() {
+      if (hasDeviceRolesTool) {
+        try {
+          const res = await link.call('device.roles', {}, { on: targetNode });
+          if (!alive) return;
+          const parsed = normalizeNodeRoles(res);
+          if (parsed) {
+            setNodeRoles(parsed);
+            setRolesStatus('ready');
+            return;
+          }
+        } catch (err) {
+          if (!alive) return;
+          if (err?.code === 'denied') {
+            setRolesStatus('refused');
+            return;
+          }
+          // Fall through to policy.toml only when device.roles is not supported/unknown.
+        }
+      }
+
+      if (!canReadPolicy) {
+        if (alive) setRolesStatus(roleProp ? 'refused' : 'idle');
+        return;
+      }
+
+      try {
+        const res = await link.call('config.read', { document: 'policy.toml' }, { on: targetNode });
+        if (!alive) return;
+        if (res?.exists && typeof res.content === 'string') {
+          setPolicy(parsePolicyForInvite(res.content));
+          setRolesStatus('ready');
+        } else {
+          setPolicy(null);
+          setRolesStatus(roleProp ? 'refused' : 'idle');
+        }
+      } catch {
+        if (!alive) return;
+        setPolicy(null);
+        setRolesStatus(roleProp ? 'refused' : 'idle');
+      }
+    }
+
+    loadRoles();
+    return () => {
+      alive = false;
+    };
+  }, [link, targetNode, targetToolsReady, hasAllowOwner, roleProp, hasDeviceRolesTool, canReadPolicy]);
+
+  const roleOptions = useMemo(() => {
+    if (Array.isArray(nodeRoles)) return nodeRoles;
+    if (!policy && !(Array.isArray(roleProp?.enum) && roleProp.enum.length > 0)) return [];
+    return extractInviteRoles(policy, roleProp, {
+      allowOwner: hasAllowOwner,
+      tools: activeTools,
+      technical,
+    });
+  }, [nodeRoles, policy, roleProp, hasAllowOwner, activeTools, technical]);
+
+  useEffect(() => {
+    if (!roleTouched && hasNameProp && roleProp && !role && roleOptions.length > 0) {
+      const nonOwner = roleOptions.find((opt) => !opt.ownerStrength);
+      setRole((nonOwner || roleOptions[0]).name);
+    }
+  }, [roleTouched, hasNameProp, roleProp, role, roleOptions]);
+
+  const selectedRoleOption = useMemo(
+    () => roleOptions.find((opt) => opt.name === role.trim()) || null,
+    [roleOptions, role],
+  );
+  const usesRoleName = Boolean(hasNameProp && roleProp && role.trim());
+  const activeLabel = usesRoleName ? deviceLabel : principal;
+  const wantsOwner = Boolean(
+    hasAllowOwner &&
+      (usesRoleName && selectedRoleOption
+        ? selectedRoleOption.ownerStrength
+        : isInviteOwnerStrength({
+            label: activeLabel,
+            role,
+            usesRoleName,
+            policy,
+            whoami: targetWhoami,
+            incomingDevices: targetDevices,
+          })),
+  );
+
+  useEffect(() => {
+    if (!wantsOwner) setAllowOwner(false);
+  }, [wantsOwner]);
+
+  // Poll device.list on the exact same named target machine while an invite is open; once it is
+  // consumed, fan out device.list to show which machines received the new device.
+  useEffect(() => {
+    if (!inviteRes?.id || !canListDevices || !targetNode || pairedDelivery) return undefined;
+    let alive = true;
+    let checking = false;
+    const intervalMs = link?.mockFlags ? 250 : 1500;
+    const inviteNode = inviteRes.targetNode || targetNode;
+
+    async function poll() {
+      if (!alive || checking) return;
+      checking = true;
+      try {
+        const res = await link.call('device.list', {}, { on: inviteNode });
+        if (!alive || !res) return;
+        const invites = Array.isArray(res.invites) ? res.invites : [];
+        const stillPending = invites.some((inv) => inv?.id === inviteRes.id);
+        if (stillPending) return;
+
+        const devices = Array.isArray(res.devices) ? res.devices : [];
+        const before = beforeDeviceKeysRef.current;
+        const added =
+          devices.find((d) => !before.has(deviceKey(d))) ||
+          devices.find(
+            (d) =>
+              (inviteRes.principal && d?.principal === inviteRes.principal) ||
+              (inviteRes.requestedLabel && d?.name === inviteRes.requestedLabel),
+          ) ||
+          null;
+        if (!added) return;
+
+        let summary = null;
+        try {
+          const allRes = await link.call('device.list', {}, { on: 'all' });
+          if (alive && allRes?.results) {
+            summary = summarizeInvitedDeviceFleet(allRes, added);
+          }
+        } catch {
+          summary = { received: inviteNode ? [inviteNode] : [], pending: [] };
+        }
+        if (!alive) return;
+        setPairedDelivery({
+          deviceName: added.name || inviteRes.requestedLabel || 'New device',
+          summary: summary || { received: inviteNode ? [inviteNode] : [], pending: [] },
+        });
+        if (typeof onDevicePaired === 'function') onDevicePaired();
+      } catch {
+        // Ignore transient poll failures while waiting for the other device to pair.
+      } finally {
+        checking = false;
+      }
+    }
+
+    let timer = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (timer === null && alive && isForegroundVisible(link)) {
+        timer = window.setInterval(() => {
+          if (!isForegroundVisible(link)) {
+            stopTimer();
+            return;
+          }
+          poll();
+        }, intervalMs);
+      }
+    };
+
+    startTimer();
+    const unsubVis = subscribeForegroundVisibility(link, ({ visible }) => {
+      if (!alive) return;
+      if (!visible) {
+        stopTimer();
+      } else {
+        startTimer();
+        poll();
+      }
+    });
+    return () => {
+      alive = false;
+      unsubVis();
+      stopTimer();
+    };
+  }, [inviteRes, canListDevices, targetNode, pairedDelivery, link, onDevicePaired]);
+
+  useEffect(() => {
+    setExpired(false);
+    if (!inviteRes?.expiresAt) return undefined;
+    const check = () => setExpired(Date.now() >= inviteRes.expiresAt);
+    const timer = window.setInterval(check, 5000);
+    return () => window.clearInterval(timer);
+  }, [inviteRes]);
+
+  function startOver() {
+    setInviteRes(null);
+    setPairedDelivery(null);
+    setError(null);
+  }
+
+  async function onCreate(e) {
+    e.preventDefault();
+    const who = activeLabel.trim();
+    if (!who || !targetNode || !targetToolsReady || !inviteSpec) return;
+    setBusy(true);
+    setError(null);
+    setPairedDelivery(null);
+    try {
+      beforeDeviceKeysRef.current = new Set((targetDevices || []).map(deviceKey));
+      if (canListDevices) {
+        try {
+          const cur = await link.call('device.list', {}, { on: targetNode });
+          if (Array.isArray(cur?.devices)) {
+            setTargetDevices(cur.devices);
+            beforeDeviceKeysRef.current = new Set(cur.devices.map(deviceKey));
+          }
+        } catch {
+          // Keep target-scoped device snapshot.
+        }
+      }
+
+      const args = buildDeviceInviteArgs(inviteSpec, {
+        label: who,
+        role,
+        validMinutes,
+        allowOwner: wantsOwner && allowOwner,
+      });
+      const res = await link.call('device.invite', args, { on: targetNode });
+      setInviteRes({
+        ...res,
+        validMinutes,
+        requestedLabel: who,
+        targetNode,
+        expiresAt: Date.now() + validMinutes * 60_000,
+        roleDescription: selectedRoleOption?.description || null,
+      });
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const where = targetNode || 'this machine';
+  const rolesRefused = Boolean(roleProp && rolesStatus === 'refused' && roleOptions.length === 0);
+
+  if (pairedDelivery) {
+    const delivery = formatInvitedDeviceSyncNotice(
+      pairedDelivery.deviceName,
+      pairedDelivery.summary,
+      technical,
+    );
+    return html`
+      <div class="invite-done" role="status">
+        <span class="invite-tick" aria-hidden="true"><${Icon} name="check" /></span>
+        <strong>${delivery.title}</strong>
+        ${delivery.detail ? html`<p>${delivery.detail}</p>` : null}
+        <div class="page-actions">
+          <a class="btn primary" href=${LIST_HREF}>Done</a>
+          <button type="button" class="btn" onClick=${startOver}>Invite another</button>
+        </div>
+      </div>
+    `;
+  }
+
+  if (inviteRes?.invite) {
+    const access = splitRoleDescription(
+      inviteRes.roleDescription || describeRolePlain(inviteRes.role),
+      inviteRes.role,
+    );
+    const until = new Date(inviteRes.expiresAt);
+    const untilText =
+      until.toDateString() === new Date().toDateString()
+        ? until.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+        : until.toLocaleString([], { weekday: 'long', hour: 'numeric', minute: '2-digit' });
+    return html`
+      <div class="invite-code">
+        ${expired
+          ? html`
+              <div class="invite-expired" role="status">
+                <strong>This invite has expired</strong>
+                <span>Nobody used it, so nothing was let in.</span>
+              </div>
+            `
+          : html`
+              <p class="invite-how">Scan it with the Legion app on ${inviteRes.requestedLabel}</p>
+              <${QrCode} text=${inviteRes.invite} label="Pairing invite QR code" />
+              <p class="hint">Or paste this line there</p>
+              <div class="command-line invite-line">
+                <code>${inviteRes.invite}</code>
+                <${CopyButton} text=${inviteRes.invite} label="Copy invite" iconOnly=${true} />
+              </div>
+            `}
+        <${Facts}
+          rows=${[
+            !expired && ['Works', `Once, until ${untilText}`],
+            ['Access', access.detail ? `${access.title}: ${lowerFirst(access.detail)}` : access.title],
+            technical && ['Principal', inviteRes.principal],
+            technical && ['Role', inviteRes.role],
+          ]}
+        />
+        <div class="page-actions">
+          <button
+            type="button"
+            class=${expired ? 'btn primary' : 'btn'}
+            onClick=${startOver}
+          >
+            Make a new invite
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  function chooseRole(next) {
+    setRoleTouched(true);
+    setRole(next);
+    setAllowOwner(false);
+  }
+
+  const machineField =
+    availableNodes.length > 1
+      ? html`
+          <label class="field">
+            <span>Machine</span>
+            <select
+              value=${targetNode}
+              disabled=${busy}
+              onChange=${(e) => {
+                setTargetNode(e.target.value);
+                setRole('');
+                setRoleTouched(false);
+                setAllowOwner(false);
+                setError(null);
+              }}
+            >
+              ${availableNodes.map((name) => html`<option key=${name} value=${name}>${name}</option>`)}
+            </select>
+          </label>
+        `
+      : null;
+
+  if (catalog.status !== 'ready' || !inviteSpec) {
+    return html`
+      <div class="settings-page">
+        ${machineField}
+        ${catalog.status === 'loading'
+          ? html`<p class="hint" role="status">Asking ${where}…</p>`
+          : catalog.status === 'error'
+            ? html`
+                <${Notice}
+                  title=${`Could not read what ${where} supports right now.`}
+                  hint=${technical && catalog.error?.message ? catalog.error.message : null}
+                />
+              `
+            : html`<${Notice} title=${`${where} does not offer device invites for this account.`} />`}
+      </div>
+    `;
+  }
+
+  return html`
+    <form class="settings-page" onSubmit=${onCreate}>
+      ${machineField}
+
+      <label class="field">
+        <span>${usesRoleName || !hasNameProp ? 'Name for this device' : 'Use the identity'}</span>
+        <input
+          type="text"
+          value=${activeLabel}
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          disabled=${busy}
+          onInput=${(e) => {
+            if (usesRoleName) setDeviceLabel(e.target.value);
+            else setPrincipal(e.target.value);
+            setAllowOwner(false);
+          }}
+          placeholder=${usesRoleName ? 'tablet' : defaultIdentity}
+          required
+        />
+        ${usesRoleName
+          ? null
+          : html`<small>A name ${where} already knows. The device gets the same access.</small>`}
+      </label>
+
+      ${roleProp
+        ? html`
+            <p class="label">Access</p>
+            ${rolesRefused
+              ? html`
+                  <${Notice}
+                    title=${`This device may not see the roles on ${where}; ask the owner.`}
+                  />
+                `
+              : roleOptions.length > 0
+                ? html`
+                    <${RoleChoice}
+                      options=${hasNameProp
+                        ? [
+                            ...roleOptions,
+                            {
+                              name: '',
+                              description: 'Share an existing identity, same access as a device it already knows',
+                            },
+                          ]
+                        : roleOptions}
+                      value=${role}
+                      disabled=${busy}
+                      showNames=${technical}
+                      onChange=${chooseRole}
+                    />
+                  `
+                : rolesStatus === 'loading'
+                  ? html`<div class="list-wait" aria-hidden="true"></div>`
+                  : html`
+                      <label class="field">
+                        <span class="sr">Role</span>
+                        <input
+                          type="text"
+                          value=${role}
+                          disabled=${busy}
+                          onInput=${(e) => chooseRole(e.target.value)}
+                          placeholder="role name"
+                        />
+                        ${hasNameProp
+                          ? html`<small>Leave empty to share an existing identity instead.</small>`
+                          : null}
+                      </label>
+                    `}
+          `
+        : null}
+      ${wantsOwner ? html`<${OwnerSwitch} checked=${allowOwner} onChange=${setAllowOwner} />` : null}
+
+      <div class="setting">
+        <span class="title">Valid for</span>
+        <div class="seg" role="group" aria-label="Valid for">
+          ${[
+            [15, '15 min'],
+            [60, '1 hour'],
+            [1440, '1 day'],
+          ].map(
+            ([mins, label]) => html`
+              <button
+                type="button"
+                key=${mins}
+                aria-pressed=${validMinutes === mins ? 'true' : 'false'}
+                onClick=${() => setValidMinutes(mins)}
+              >
+                ${label}
+              </button>
+            `,
+          )}
+        </div>
+      </div>
+
+      ${error ? html`<${Notice} error=${error} />` : null}
+
+      <div class="page-actions">
+        <button
+          type="submit"
+          class="btn primary"
+          disabled=${busy || !activeLabel.trim() || !targetNode || (wantsOwner && !allowOwner)}
+        >
+          ${busy ? 'Making invite…' : 'Make invite'}
+        </button>
+      </div>
+    </form>
+  `;
+}

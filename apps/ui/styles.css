@@ -536,11 +536,6 @@ textarea {
   }
 }
 
-.start-column {
-  max-width: 480px;
-  margin: 0 auto;
-}
-
 .nav {
   grid-area: nav;
   position: relative;
@@ -1584,7 +1579,7 @@ button.row:active {
   text-align: center;
 }
 
-/* ── Settings controls (segmented control & colour swatches) ────────────────────────────────── */
+/* ── Segmented control ──────────────────────────────────────────────────────────────────────── */
 
 .seg {
   display: grid;
@@ -1626,42 +1621,6 @@ button.row:active {
 .seg button[aria-pressed="true"]:active:not([disabled]) {
   background-color: var(--press-surface);
 }
-
-.swatches {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 14px;
-}
-
-.swatch {
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: var(--c);
-  box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--line-strong);
-  cursor: pointer;
-  touch-action: manipulation;
-  transition: transform 120ms ease;
-}
-
-.swatch:active:not([disabled]) {
-  transform: scale(0.97);
-  transition-duration: 0ms;
-}
-
-.swatch[aria-pressed="true"] {
-  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--text);
-}
-
-.swatch.green { --c: var(--sw-green); }
-.swatch.blue { --c: var(--sw-blue); }
-.swatch.violet { --c: var(--sw-violet); }
-.swatch.amber { --c: var(--sw-amber); }
-.swatch.rose { --c: var(--sw-rose); }
-.swatch.neutral { --c: var(--sw-neutral); }
 
 /* ── Chips ──────────────────────────────────────────────────────────────────────────────────── */
 
@@ -2049,13 +2008,6 @@ button.row:active {
 
 .chip-btn[aria-pressed="true"]:active:not([disabled]) {
   background-color: color-mix(in srgb, var(--accent) 28%, var(--press-surface));
-}
-
-.start-heading {
-  font-size: 26px;
-  line-height: 1.15;
-  letter-spacing: -0.02em;
-  margin: 24px 2px 10px;
 }
 
 .spaced {
@@ -2551,8 +2503,7 @@ button.row:active {
 .nav .jump-trigger svg,
 .jump-search > svg,
 .jump-place svg,
-.action-library svg,
-.settings-index svg {
+.action-library svg {
   flex: none;
   width: 20px;
   height: 20px;
@@ -2683,8 +2634,7 @@ button.row:active {
   .bar4 button:active,
   .swipe-action:active,
   .update-note-dismiss:active,
-  .player-resume-btn:active,
-  .swatch:active {
+  .player-resume-btn:active {
     transform: none !important;
   }
 

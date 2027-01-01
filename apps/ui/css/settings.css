@@ -1,18 +1,451 @@
-/* ── QR code ────────────────────────────────────────────────────────────────────────────────── */
+/* Settings, first run and pairing: names on the left, their values or controls on the right. */
 
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ── Settings ───────────────────────────────────────────────────────────────────────────────── */
+
+.settings-pane,
+.settings-all {
+  max-width: 560px;
+}
+
+.settings-pane > .list:first-child,
+.settings-all > .list:first-child {
+  margin-top: 0;
+}
+
+/* The pane beside the list needs no label row: its title already says what it holds. */
+.split:has(.settings-index) .split-label {
+  padding-block: 0;
+}
+
+.split:has(.settings-index) .split-label::before {
+  content: none;
+}
+
+.settings-index .row {
+  margin-bottom: 2px;
+}
+
+/* Back sits on the title's own line; the area around it still takes a finger. */
+.split:has(.settings-index) .split-back {
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  margin: 0 0 0 -6px;
+}
+
+.split:has(.settings-index) .split-back::after {
+  content: "";
+  position: absolute;
+  inset: -9px;
+}
+
+.settings-index .row.selected {
+  background: var(--selection);
+  box-shadow: none;
+}
+
+.value-row .title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.value-row .value {
+  flex: none;
+  max-width: 62%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dim);
+  font-size: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+}
+
+.value-row .value.warn {
+  color: var(--warn-ink);
+  font-weight: 500;
+}
+
+/* A row whose end says what is behind it already reads as a link. */
+.settings-index .chev,
+.value-row .value + .chev {
+  margin-left: -4px;
+}
+
+.setting {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-height: calc(var(--tap) + 8px);
+  padding: 4px var(--row-px);
+}
+
+.setting > .title,
+.switch.row > .title {
+  font-weight: 500;
+  white-space: normal;
+}
+
+.setting > .title .dim {
+  margin-left: 4px;
+  font-weight: 400;
+}
+
+.setting .seg {
+  flex: 0 1 auto;
+  grid-auto-columns: auto;
+}
+
+.setting .seg button {
+  min-width: 52px;
+  padding: 0 11px;
+}
+
+.setting .body {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.setting .body .title {
+  display: block;
+  font-weight: 500;
+}
+
+.setting .body .sub {
+  display: block;
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+.setting-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-pane .row-switch,
+.settings-all .row-switch {
+  min-height: calc(var(--tap) + 8px);
+  margin-top: 0;
+  cursor: pointer;
+}
+
+.settings-pane .row-switch.owner-switch {
+  margin-top: 8px;
+}
+
+.settings-all > * + section {
+  margin-top: 32px;
+}
+
+.settings-pane .swipe-row {
+  border-top: 0;
+}
+
+.swatches {
+  display: flex;
+  margin-right: -10px;
+}
+
+.swatch {
+  position: relative;
+  width: 40px;
+  height: var(--tap);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.swatch::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 22px;
+  height: 22px;
+  margin: auto;
+  border-radius: 50%;
+  background: var(--c);
+  transition: transform var(--quick) ease;
+}
+
+.swatch:active::before {
+  transform: scale(0.9);
+}
+
+.swatch[aria-pressed="true"]::before {
+  box-shadow: 0 0 0 3px var(--bg), 0 0 0 5px var(--c);
+}
+
+.swatch.green { --c: var(--sw-green); }
+.swatch.blue { --c: var(--sw-blue); }
+.swatch.violet { --c: var(--sw-violet); }
+.swatch.amber { --c: var(--sw-amber); }
+.swatch.rose { --c: var(--sw-rose); }
+.swatch.neutral { --c: var(--sw-neutral); }
+
+.release-notes {
+  margin: 0;
+  padding: 0 var(--row-px);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.settings-pane .list > .command-line,
+.settings-all .list > .command-line {
+  margin: 4px var(--row-px);
+}
+
+/* ── Names and values ───────────────────────────────────────────────────────────────────────── */
+
+.facts {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+}
+
+.facts > div {
+  display: grid;
+  grid-template-columns: minmax(104px, 34%) minmax(0, 1fr);
+  gap: 2px 16px;
+  padding: 6px var(--row-px);
+}
+
+.facts dt {
+  color: var(--dim);
+}
+
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.facts dd.mono {
+  font-size: var(--text-sub);
+  line-height: 1.7;
+}
+
+.fact-line {
+  display: block;
+}
+
+.fact-line + .fact-line {
+  margin-top: 4px;
+}
+
+.fact-when {
+  margin-right: 8px;
+  color: var(--dim);
+  font-family: var(--sans);
+}
+
+/* ── Connections ────────────────────────────────────────────────────────────────────────────── */
+
+.settings-page > section + section {
+  margin-top: 36px;
+}
+
+.settings-page > :first-child,
+.settings-page > section:first-child > .label {
+  margin-top: 0;
+}
+
+.settings-page > * + .facts,
+.identity-change > .facts {
+  margin-top: 14px;
+}
+
+.identity-change {
+  margin-bottom: 28px;
+}
+
+.settings-page .notice .btn {
+  flex: none;
+}
+
+.settings-page > .field {
+  margin-inline: var(--row-px);
+}
+
+#device-form > .field {
+  margin: 0 var(--row-px);
+}
+
+.settings-page .field input[type="text"],
+.settings-page .field select,
+.pair-name input[type="text"] {
+  font-family: var(--sans);
+}
+
+.hint {
+  max-width: 60ch;
+  margin: 4px 0 0;
+  padding: 4px var(--row-px);
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+.hint .btn {
+  margin-left: 8px;
+}
+
+.page-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 14px var(--row-px) 0;
+}
+
+.btn.remove {
+  color: var(--bad);
+}
+
+/* A first look keeps the room its rows will take. */
+.list-wait {
+  min-height: calc(var(--tap) * 2);
+}
+
+.choices {
+  display: grid;
+  gap: 2px;
+}
+
+.choice {
+  cursor: pointer;
+}
+
+.choice:has(input:checked) {
+  background: var(--selection);
+}
+
+.choice:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.choice .title {
+  white-space: normal;
+}
+
+.choice .title .dim {
+  font-weight: 400;
+}
+
+.choice input {
+  appearance: none;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 50%;
+  outline: none;
+  cursor: pointer;
+}
+
+.choice input:checked {
+  border: 6px solid var(--accent);
+}
+
+.owner-switch {
+  background: color-mix(in srgb, var(--warn) 11%, var(--bg));
+}
+
+/* ── An invite to show ──────────────────────────────────────────────────────────────────────── */
+
+.invite-code {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+}
+
+.invite-code .hint,
+.invite-how {
+  margin: 0;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.invite-how {
+  font-weight: 500;
+}
+
+.invite-code .command-line,
+.invite-code .facts {
+  width: 100%;
+}
+
+.invite-expired,
+.invite-done {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 40px var(--row-px) 20px;
+  text-align: center;
+}
+
+.invite-expired strong,
+.invite-done strong {
+  font: 600 var(--text-heading)/1.3 var(--sans);
+}
+
+.invite-expired span,
+.invite-done p {
+  margin: 0;
+  max-width: 44ch;
+  color: var(--dim);
+}
+
+.invite-done .page-actions {
+  justify-content: center;
+}
+
+.invite-tick {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  margin-bottom: 6px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--live) 16%, var(--bg));
+  color: var(--live);
+}
+
+.invite-tick svg {
+  width: 26px;
+  height: 26px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Scanners need dark on white, so the code keeps its own paper in both themes. */
 .qr-box {
   display: inline-grid;
   justify-items: center;
   max-width: 100%;
   padding: 16px;
-  border: 1px solid var(--line);
   border-radius: var(--radius);
   background: #ffffff;
   color: #0d0e10;
 }
 
 .qr-box svg {
-  width: 220px;
+  width: 232px;
   max-width: 100%;
   height: auto;
   aspect-ratio: 1;
@@ -20,18 +453,241 @@
   shape-rendering: crispEdges;
 }
 
-.settings-pane {
-  max-width: 560px;
+.command-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 2px 2px 14px;
+  border-radius: var(--radius-s);
+  background: var(--surface);
 }
 
-.settings-index .row .title { white-space: normal; }
+.command-line code {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 0;
+  font: var(--text-sub)/1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
 
-.settings-index svg,
-.action-library svg {
+.invite-line code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── First run and pairing ──────────────────────────────────────────────────────────────────── */
+
+.start .main {
+  display: grid;
+  padding-top: calc(24px + var(--safe-top));
+}
+
+.start .top + .main {
+  padding-top: 4px;
+}
+
+.start-column {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 440px;
+  margin: 0 auto;
+}
+
+.start-mark {
+  display: block;
+  margin-bottom: 20px;
+}
+
+.start-column .start-heading {
+  margin: 0;
+  font: 600 var(--text-title)/1.15 var(--sans);
+  letter-spacing: -0.025em;
+  overflow-wrap: anywhere;
+}
+
+.start-lede {
+  margin: 8px 0 0;
   color: var(--dim);
 }
 
-.settings-index .selected svg,
-.action-library a:hover svg {
-  color: var(--accent);
+.start-path code {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.pair {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+
+.steps {
+  display: grid;
+  gap: 24px;
+  margin: 28px 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.settings-pane .steps {
+  margin-top: 4px;
+}
+
+.steps > li {
+  position: relative;
+  min-height: 26px;
+  padding-left: 40px;
+  counter-increment: step;
+}
+
+.steps > li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--raised);
+  font: 600 var(--text-sub)/1 var(--sans);
+}
+
+.steps p {
+  margin: 0;
+  line-height: 26px;
+  font-weight: 500;
+}
+
+.steps .command-line,
+.steps .start-token,
+.steps .field {
+  margin-top: 8px;
+}
+
+.steps .steps-or {
+  margin-top: 8px;
+  color: var(--dim);
+  font-size: var(--text-sub);
+  font-weight: 400;
+  line-height: 1.5;
+}
+
+.pair-name {
+  margin-top: 24px;
+}
+
+.access-note {
+  margin-top: 16px;
+  color: var(--dim);
+  font-size: var(--text-sub);
+}
+
+.access-note summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: var(--tap);
+  cursor: pointer;
+  list-style: none;
+}
+
+.access-note summary::-webkit-details-marker {
+  display: none;
+}
+
+.access-note summary::after {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-right: 4px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.access-note[open] summary::after {
+  transform: rotate(-135deg);
+}
+
+.access-note p {
+  margin: 0 0 8px;
+  max-width: 60ch;
+}
+
+.pair-actions {
+  display: grid;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.pair-wait {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  justify-items: center;
+  gap: 8px;
+  min-height: 320px;
+  text-align: center;
+}
+
+.pair-wait .pull-spinner {
+  margin-bottom: 8px;
+}
+
+.pair-wait strong {
+  max-width: 100%;
+  font: 600 var(--text-heading)/1.3 var(--sans);
+  overflow-wrap: anywhere;
+}
+
+.pair-wait p {
+  margin: 0 0 16px;
+  color: var(--dim);
+}
+
+/* On a phone the buttons sit under the thumb; in a window the whole column sits in the middle. */
+@container shell (max-width: 599px) {
+  .start .pair-actions {
+    margin-top: auto;
+    padding-top: 16px;
+  }
+}
+
+@container shell (min-width: 600px) {
+  .start .start-column {
+    margin: auto;
+  }
+
+  .start .pair-actions,
+  .settings-pane .pair-actions {
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+  }
+}
+
+/* A short screen keeps its height for the steps. */
+@media (max-height: 640px) {
+  .start .start-mark {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .setting .seg button {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .swatch:active::before {
+    transform: none;
+  }
 }

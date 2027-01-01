@@ -84,7 +84,7 @@ import { CommandComposer } from './views/machine.js';
 import { MachinesView } from './views/machines.js';
 import { MiniPlayer } from './views/music-mini.js';
 import { ScrollContainer } from './views/scroll-container.js';
-import { SettingsView } from './views/settings.js';
+import { settingsPageTitle, SettingsView } from './views/settings.js';
 import { ShareFlow } from './views/share.js';
 import { StartView } from './views/start.js';
 
@@ -2624,23 +2624,6 @@ function App() {
     `;
   }
 
-  function settingsHeaderTitle() {
-    if (!route.page) return 'Settings';
-    if (route.page === 'device') return `This ${deviceNoun}`;
-    if (route.page === 'connections') {
-      if (route.sub === 'pair') return 'Pair a machine';
-      if (route.sub === 'invite') return 'Let another device in';
-      if (route.sub === 'add') return 'Add a machine';
-      if (route.sub === 'node' && route.item) return route.item;
-      if (route.sub === 'incoming' && route.item) return route.item;
-      return 'Connections';
-    }
-    if (route.page === 'appearance') return 'Appearance';
-    if (route.page === 'refreshing') return 'Refreshing';
-    if (route.page === 'about') return 'About';
-    return 'Settings';
-  }
-
   function renderHeader() {
     if (isWideSplitHost) {
       return null;
@@ -2858,7 +2841,7 @@ function App() {
             <button type="button" class="btn icon back" aria-label="Back" onClick=${goBack}>
               <${Icon} name="back" />
             </button>
-            <h1>${settingsHeaderTitle()}</h1>
+            <h1>${settingsPageTitle(route)}</h1>
           </header>
         `;
       }
