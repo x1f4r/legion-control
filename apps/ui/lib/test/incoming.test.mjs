@@ -82,3 +82,43 @@ test('discard stops what is unfinished, and a later share is another one', async
   assert.equal(await share.pending(), null);
   await assert.rejects(share.send({ id, machine: 'tower', dir: '~' }), (err) => err.code === 'not_found');
 });
+
+test('a drop while another share is being sent changes nothing about that one', async () => {
+  const { uploads, offer, share } = setup();
+  offer([named('one')]);
+  const { id } = await share.pending();
+  const sending = share.send({ id, machine: 'tower', dir: '~' });
+  offer([named('two')]);
+  const sent = await sending;
+  assert.deepEqual(uploads.items.map((item) => item.name), ['one']);
+  assert.deepEqual(sent.ids, ['u0']);
+  const next = await share.pending();
+  assert.deepEqual([next.items[0].name, next.sent], ['two', null]);
+});
+
+test('a drop while the last share is put away stays', async () => {
+  const { offer, share } = setup();
+  offer([named('one')]);
+  const { id } = await share.pending();
+  const away = share.discard(id);
+  offer([named('two')]);
+  await away;
+  assert.equal((await share.pending())?.items[0].name, 'two');
+});
+
+for (const [name, letGo] of [
+  ['put away', ({ share }, id) => share.discard(id)],
+  ['let go at sign-out', ({ clear }) => clear()],
+]) {
+  test(`a share ${name} before its files were queued sends nothing`, async () => {
+    const all = setup();
+    const { uploads, offer, share } = all;
+    offer([named('one')]);
+    const { id } = await share.pending();
+    const sending = share.send({ id, machine: 'tower', dir: '~' });
+    const refused = assert.rejects(sending, { code: 'not_found' });
+    await letGo(all, id);
+    await refused;
+    assert.deepEqual(uploads.items, []);
+  });
+}

@@ -16,13 +16,23 @@ export function createIncoming({
   let held = null;
   let sequence = 0;
 
-  const mine = async () => (await uploads.transfers()).filter((item) => held?.sent?.ids.includes(item.id));
+  const uploadsOf = async ({ sent }) => (await uploads.transfers()).filter((item) => sent?.ids.includes(item.id));
+
+  const notHeld = () => ({ code: 'not_found', message: 'These files are no longer held.', hint: null });
+
+  /** Lets go of what is held, and returns it. Nothing more of it is sent. */
+  function letGo() {
+    const last = held;
+    held = null;
+    if (last) last.gone = true;
+    return last;
+  }
 
   /** Holds `files` and shows the share screen. A share already being sent goes on by itself. */
   function offer(files) {
     const groups = groupUploads(files);
     if (groups.length === 0) return;
-    held = { id: `web-${(sequence += 1)}`, files, groups, sent: null, open: parseRoute(hash()) };
+    held = { id: `web-${(sequence += 1)}`, files, groups, sent: null, gone: false, open: parseRoute(hash()) };
     for (const watcher of watchers) watcher();
   }
 
@@ -57,28 +67,27 @@ export function createIncoming({
     },
 
     async send({ id, machine, dir } = {}) {
-      if (held?.id !== id) throw { code: 'not_found', message: 'These files are no longer held.', hint: null };
-      const again = held.sent?.machine === machine && held.sent.dir === dir;
-      if (again) {
-        for (const item of await mine()) {
-          if (item.state === 'failed') await uploads.transferControl(item.id, 'resume');
-        }
-      } else {
-        for (const item of await mine()) {
-          if (item.state !== 'done') await uploads.transferControl(item.id, 'cancel');
-        }
-        const { ids, batch } = await uploads.upload({ machine, dir, files: held.files });
-        held.sent = { batch, machine, dir, ids };
+      if (held?.id !== id) throw notHeld();
+      // Another drop may take the place of this share while it waits below.
+      const sending = held;
+      const again = sending.sent?.machine === machine && sending.sent.dir === dir;
+      for (const item of await uploadsOf(sending)) {
+        if (sending.gone) break;
+        if (again && item.state === 'failed') await uploads.transferControl(item.id, 'resume');
+        if (!again && item.state !== 'done') await uploads.transferControl(item.id, 'cancel');
       }
-      const { ids, batch } = held.sent;
+      if (sending.gone) throw notHeld();
+      if (!again) {
+        const { ids, batch } = await uploads.upload({ machine, dir, files: sending.files });
+        sending.sent = { batch, machine, dir, ids };
+      }
+      const { ids, batch } = sending.sent;
       return { batch, ids, count: ids.length, notifications: mayNotify() };
     },
 
     async discard(id) {
       if (held?.id !== id) return;
-      const items = await mine();
-      held = null;
-      for (const item of items) {
+      for (const item of await uploadsOf(letGo())) {
         if (item.state !== 'done' && item.state !== 'cancelled') await uploads.transferControl(item.id, 'cancel');
       }
     },
@@ -89,8 +98,6 @@ export function createIncoming({
     },
   };
 
-  /** Lets go of what is held, when whoever handed it over is no longer signed in. */
-  const clear = () => (held = null);
-
-  return { share, offer, clear };
+  // `clear` is for when whoever handed the files over is no longer signed in.
+  return { share, offer, clear: letGo };
 }
