@@ -10,20 +10,45 @@ use std::io::Cursor;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 pub use legion_link::{RemoteOs, StderrTail, Subcommand, TransportHandle, remote_command};
 use legion_os::lock::FileLock;
 use legion_proto::{ErrorBody, ErrorCode};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, Chain};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, Chain, ReadBuf};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
 use crate::config::validate_ssh_target;
-use crate::reuse::Shared;
+use crate::reuse::{Shared, Socket};
 
 /// The output of a connector process, after what was read of it to see whether it greets.
-pub type PipeReader = Chain<Cursor<Vec<u8>>, ChildStdout>;
+pub struct PipeReader {
+    from: Chain<Cursor<Vec<u8>>, ChildStdout>,
+    /// Where to say that it greeted, until it did.
+    greets: Option<(Socket, Greeting)>,
+}
+
+impl AsyncRead for PipeReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let old = buf.filled().len();
+        ready!(Pin::new(&mut self.from).poll_read(cx, buf))?;
+        if let Some((socket, greeting)) = &mut self.greets
+            && let Some(greeted) = greeting.is_in(&buf.filled()[old..])
+        {
+            if greeted {
+                socket.greeted();
+            }
+            self.greets = None;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
 
 /// How long a process may take to end after its output did.
 const ENDS_WITHIN: Duration = Duration::from_millis(500);
@@ -114,6 +139,8 @@ pub struct Pipe {
     stdout: ChildStdout,
     /// What was read of `stdout` already.
     said: Vec<u8>,
+    /// The connection it has to itself, where a greeting is noted.
+    socket: Option<Socket>,
     handle: PipeHandle,
 }
 
@@ -152,8 +179,11 @@ impl Pipe {
         }
     }
 
-    /// Keeps `lane` until this process has ended.
-    pub(crate) fn hold(&mut self, lane: Option<FileLock>) {
+    /// Keeps others from the connection until this process has ended, and notes on it when the
+    /// other end greets.
+    pub(crate) fn hold(&mut self, shared: Shared) {
+        let (socket, lane) = shared.into_transfer();
+        self.socket = Some(socket);
         self.handle.lane = lane;
     }
 
@@ -173,7 +203,10 @@ impl Pipe {
 
     /// Splits the pipe into its raw stdin, stdout, and process lifecycle handle.
     pub fn into_parts(self) -> (ChildStdin, PipeReader, PipeHandle) {
-        let stdout = Cursor::new(self.said).chain(self.stdout);
+        let stdout = PipeReader {
+            from: Cursor::new(self.said).chain(self.stdout),
+            greets: self.socket.map(|socket| (socket, Greeting::default())),
+        };
         (self.stdin, stdout, self.handle)
     }
 
@@ -190,26 +223,45 @@ impl Pipe {
     }
 }
 
-/// Reads `from` into `said` until there is a line that says which stream protocol is spoken. A login
-/// script can print other lines before it, which say nothing about the node behind it.
+/// Reads `from` into `said` until the other end has greeted. `false` if it does not.
 async fn reads_greeting(from: &mut (impl AsyncRead + Unpin), said: &mut Vec<u8>) -> bool {
-    let mut line = 0;
-    while said.len() < MOST_BEFORE_GREETING {
-        let new = said.len();
+    let mut greeting = Greeting::default();
+    loop {
+        let old = said.len();
         if !matches!(from.read_buf(said).await, Ok(1..)) {
             return false;
         }
-        for end in new..said.len() {
-            if said[end] == b'\n' {
-                let value = serde_json::from_slice::<serde_json::Value>(&said[line..end]);
-                if value.is_ok_and(|value| value.get("protocol").is_some()) {
-                    return true;
-                }
-                line = end + 1;
-            }
+        if let Some(greeted) = greeting.is_in(&said[old..]) {
+            return greeted;
         }
     }
-    false
+}
+
+/// Looks for the line that says which stream protocol is spoken. A login script can print other
+/// lines before it, which say nothing about the node behind it.
+#[derive(Default)]
+struct Greeting {
+    /// What there is of a line that has not ended.
+    line: Vec<u8>,
+    seen: usize,
+}
+
+impl Greeting {
+    /// Whether the other end greeted, now that it said `more`. `None` if that is still open.
+    fn is_in(&mut self, more: &[u8]) -> Option<bool> {
+        self.seen += more.len();
+        for part in more.split_inclusive(|byte| *byte == b'\n') {
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                let value = serde_json::from_slice::<serde_json::Value>(&self.line);
+                if value.is_ok_and(|value| value.get("protocol").is_some()) {
+                    return Some(true);
+                }
+                self.line.clear();
+            }
+        }
+        (self.seen >= MOST_BEFORE_GREETING).then_some(false)
+    }
 }
 
 /// Owns the connector child process and its background stderr drain task after stdin/stdout have
@@ -356,6 +408,7 @@ fn spawn(cmd: &mut Command, program: &str) -> Result<Pipe, ErrorBody> {
         stdin,
         stdout,
         said: Vec::new(),
+        socket: None,
         handle: PipeHandle {
             child,
             stderr,

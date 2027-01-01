@@ -1033,7 +1033,7 @@ impl Fleet {
                     let args = ssh_args_for(target, os, subcommand, program, left)?;
                     Pipe::spawn_ssh_over(args, shared)
                 };
-                if let Some(mut found) = shared.take_if(|shared| shared.was_there()) {
+                if let Some(found) = shared.take_if(|shared| shared.was_there()) {
                     let silent_at = Instant::now() + STREAM_GREETING_TIMEOUT;
                     let greets = async |shared: Option<&Shared>| {
                         let mut pipe = spawn(shared)?;
@@ -1056,7 +1056,7 @@ impl Fleet {
                         First::Reused(opened) => {
                             return opened.map_err(|err| err.with_machine(machine)).map(
                                 |(mut pipe, _)| {
-                                    pipe.hold(found.take_lane());
+                                    pipe.hold(found);
                                     pipe
                                 },
                             );
@@ -1105,7 +1105,9 @@ impl Fleet {
                     }
                 }
                 spawn(shared.as_ref()).map(|mut pipe| {
-                    pipe.hold(shared.as_mut().and_then(Shared::take_lane));
+                    if let Some(shared) = shared {
+                        pipe.hold(shared);
+                    }
                     pipe
                 })
             }

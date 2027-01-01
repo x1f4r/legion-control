@@ -26,6 +26,9 @@
 //!   If that takes long, a new connection is tried beside it and the first to answer is used (see
 //!   [`first`]). Only one that lost is given up. A caller can be killed before that, so each one
 //!   leaves word on the socket that it waits, and the next tries a new connection at once.
+//! - **A transfer only joins a connection over which `legion stream` greeted before.** One older
+//!   than the greeting waits for a header instead, which cannot be sent before it is known which
+//!   connection is used, so it would look like a dead one.
 //! - **A transfer has a connection to itself**: neither the calls beside it nor another transfer
 //!   waits for its bytes. Only transfers that follow each other share one.
 
@@ -74,7 +77,7 @@ pub(crate) struct Shared {
 /// The socket of one connection: what it is for, and a number that grows with each that replaces
 /// another.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Socket {
+pub(crate) struct Socket {
     dir: PathBuf,
     stem: String,
     number: u64,
@@ -123,31 +126,49 @@ impl Socket {
     }
 
     /// Whether somebody waited for the connection and did not say that it answered.
-    #[cfg(unix)]
     fn is_doubted(&self) -> bool {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::symlink_metadata(self.path())
-            .is_ok_and(|meta| meta.permissions().mode() & DOUBTED != 0)
+        self.has(DOUBTED)
     }
 
-    /// Says on the socket whether the connection is in doubt. Its owner may execute it then, which
-    /// means nothing for a socket, and is gone with it.
-    #[cfg(unix)]
+    /// Says on the socket whether the connection is in doubt.
     fn doubt(&self, doubted: bool) {
+        self.mark(DOUBTED, doubted);
+    }
+
+    /// Says on the socket that `legion stream` greets at the other end.
+    pub(crate) fn greeted(&self) {
+        self.mark(GREETED, true);
+    }
+
+    #[cfg(unix)]
+    fn has(&self, mark: u32) -> bool {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = if doubted { 0o600 | DOUBTED } else { 0o600 };
-        if !self.is_given_up() {
+        std::fs::symlink_metadata(self.path())
+            .is_ok_and(|meta| meta.permissions().mode() & mark != 0)
+    }
+
+    /// Sets or removes a permission to execute the socket, which means nothing for one, lets nobody
+    /// in, and is gone with it.
+    #[cfg(unix)]
+    fn mark(&self, mark: u32, on: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(meta) = std::fs::symlink_metadata(self.path()) else {
+            return;
+        };
+        let old = meta.permissions().mode() & (DOUBTED | GREETED);
+        let mode = 0o600 | if on { old | mark } else { old & !mark };
+        if !meta.is_dir() {
             let _ = std::fs::set_permissions(self.path(), std::fs::Permissions::from_mode(mode));
         }
     }
 
     #[cfg(not(unix))]
-    fn is_doubted(&self) -> bool {
+    fn has(&self, _mark: u32) -> bool {
         false
     }
 
     #[cfg(not(unix))]
-    fn doubt(&self, _doubted: bool) {}
+    fn mark(&self, _mark: u32, _on: bool) {}
 
     /// Whether the connection was given up, so that only its name is left.
     fn is_given_up(&self) -> bool {
@@ -173,9 +194,11 @@ impl Socket {
     }
 }
 
-/// The permission that [`Socket::doubt`] sets.
-#[cfg(unix)]
+/// The permission that [`Socket::doubt`] sets, for the owner.
 const DOUBTED: u32 = 0o100;
+
+/// The permission that [`Socket::greeted`] sets, for a group that cannot enter the directory.
+const GREETED: u32 = 0o010;
 
 /// Every socket in `dir`.
 fn sockets(dir: &Path) -> Vec<Socket> {
@@ -239,9 +262,10 @@ impl Shared {
         self.socket.doubt(false);
     }
 
-    /// What to keep until the transfer over this connection is over.
-    pub(crate) fn take_lane(&mut self) -> Option<FileLock> {
-        self.lane.take()
+    /// What to keep until the transfer over this connection is over, and where to say that the
+    /// other end greeted.
+    pub(crate) fn into_transfer(self) -> (Socket, Option<FileLock>) {
+        (self.socket, self.lane)
     }
 
     /// Gives up the connection that was there. What comes back is where to make the next one, or
@@ -338,11 +362,10 @@ pub(crate) async fn plan(
     let question = ["-vv", "-G"].map(str::to_owned).into_iter();
     let args = question.chain(args.iter().cloned());
     let limit = head_start(timeout).min(LOCAL_LIMIT);
-    // It holds nothing that it would have to put away first.
-    let question = RunOptions::new(CommandSpec::argv("ssh", args))
-        .timeout(limit)
-        .kill_grace(Duration::ZERO);
-    let output = run(question).await.ok()?;
+    // It holds nothing that it would have to put away first, so it is killed with what it started
+    // by dropping it, and nothing waits until that is gone.
+    let question = run(RunOptions::new(CommandSpec::argv("ssh", args)));
+    let output = tokio::time::timeout(limit, question).await.ok()?.ok()?;
     let resolved = &output.stdout.text;
     // Two names that are not text read the same here.
     if resolved.contains(char::REPLACEMENT_CHARACTER) {
@@ -390,6 +413,10 @@ pub(crate) async fn plan(
     if let Some(socket) = newest_lives
         && socket.age().is_some_and(|age| age < AGE)
     {
+        // Nobody uses it now, so whoever made it got no greeting, or was stopped before.
+        if subcommand == Subcommand::Stream && !socket.has(GREETED) {
+            return None;
+        }
         return Some(Shared {
             socket: socket.clone(),
             found: true,

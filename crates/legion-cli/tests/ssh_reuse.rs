@@ -301,7 +301,8 @@ fn calls_and_copies_that_follow_each_other_connect_once_each() {
     assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
     assert_eq!(mode(&pair.tower.state().join("ssh")), 0o700);
     for socket in pair.sockets() {
-        assert_eq!(mode(&socket), 0o600, "{}", socket.display());
+        // Nobody is let in by the mark that `legion stream` greets there.
+        assert_eq!(mode(&socket) & !0o010, 0o600, "{}", socket.display());
     }
 
     // Ctrl-C in the terminal of whoever connected first reaches their process group only.
@@ -452,8 +453,8 @@ fn a_machine_without_legion_does_not_collect_connections() {
         assert_ne!(run.code, 0, "{}", run.stdout);
         for socket in pair.sockets() {
             assert_eq!(
-                mode(&socket),
-                0o600,
+                mode(&socket) & 0o100,
+                0,
                 "nobody is warned of a good connection"
             );
         }
@@ -505,6 +506,60 @@ fn a_copy_waits_for_the_connection_that_answers_first() {
     pair.start_slowly(0);
     pair.copy("and again");
     assert_eq!(pair.connections(), after, "{}", pair.sshd.logs());
+}
+
+#[test]
+fn a_legion_from_before_the_greeting_is_refused_as_soon_as_without_reuse() {
+    let Some(pair) = Pair::new() else { return };
+    // It waits for the header before it says anything, and then does not say what it speaks.
+    let old = pair.pi.home().join("old");
+    let program = env!("CARGO_BIN_EXE_legion");
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = stream ] || exec '{program}' \"$@\"\n\
+         read -r header\necho '{{\"ready\": true}}'\ncat > /dev/null\n"
+    );
+    std::fs::write(&old, script).unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    pair.tower
+        .write_config("fleet.toml", &fleet_of(old.to_str().unwrap()));
+    let from = pair.tower.home().join("hello.txt");
+    std::fs::write(&from, "hello").unwrap();
+    let to = format!("pi:{}", pair.pi.home().join("hello.txt").display());
+    let streams = || {
+        let calls = std::fs::read_to_string(&pair.calls).unwrap_or_default();
+        let is_stream = |line: &&str| line.contains(" stream") && !line.contains(" -G ");
+        calls.lines().filter(is_stream).count()
+    };
+    let said_by = |run: &Run| format!("{}{}", run.stdout, run.stderr);
+    let mut said = Vec::new();
+    let mut opened = Vec::new();
+    for _ in 0..3 {
+        let before = streams();
+        let run = pair.legion(&["cp", from.to_str().unwrap(), &to]);
+        assert_ne!(run.code, 0, "{}", run.stdout);
+        assert!(
+            said_by(&run).contains("which stream protocol it speaks"),
+            "{}{}",
+            run.stdout,
+            run.stderr
+        );
+        said.push(said_by(&run));
+        opened.push(streams() - before);
+    }
+    // None is waited for, which would show as a second one beside it.
+    assert_eq!(opened, [opened[0]; 3]);
+    assert_eq!(said[0], said[1]);
+    let marked = pair
+        .sockets()
+        .iter()
+        .filter(|path| mode(path) != 0o600)
+        .count();
+    assert_eq!(marked, 0);
+    assert!(pair.given_up().is_empty());
+
+    // It is updated. What the old one left is not used, and the next one is.
+    pair.tower.write_config("fleet.toml", &fleet_of(program));
+    pair.copy("hello");
 }
 
 #[test]

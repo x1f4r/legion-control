@@ -409,6 +409,9 @@ last use and takes no new sessions after ten.
   connection is kept, except when a signal ended it, which `ssh` reports like a lost connection. One
   over which `legion` started and then said nothing until the timeout is given up too, since that
   looks the same as a dead one.
+- A transfer only joins a connection over which `legion stream` greeted before, which is noted on
+  the socket (`0o010`). A version from before the greeting waits for a header first, so waiting for
+  it to greet would take a minute instead of the refusal it gives at once.
 - The one that lost is given up by putting an empty directory in the place of its socket: sessions
   over it go on, and it ends two minutes after them. `ssh` removes its socket by name when it ends and could
   remove that of its successor, so the directory keeps the name taken for a day.
