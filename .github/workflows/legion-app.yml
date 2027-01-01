@@ -2121,6 +2121,8 @@ jobs:
           $relStderr = Join-Path $env:RUNNER_TEMP 'legion-windows-release.err.log'
           Remove-Item -LiteralPath $readyFile, $relStdout, $relStderr, $mediaOut -Force -ErrorAction SilentlyContinue
 
+          $consolesBefore = @(Get-Process -Name legion, conhost, OpenConsole, WindowsTerminal -ErrorAction SilentlyContinue |
+              Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object Id)
           $appProc = Start-Process -FilePath $exe.FullName -RedirectStandardOutput $relStdout -RedirectStandardError $relStderr -PassThru
           $found = $false
           for ($i = 1; $i -le 60; $i++) {
@@ -2141,6 +2143,15 @@ jobs:
 
           $appProc.Refresh()
           Write-Host "MainWindowTitle='$($appProc.MainWindowTitle)' MainWindowHandle=$($appProc.MainWindowHandle)"
+
+          # The app talks to this computer's own node through a console program, which must not show.
+          for ($i = 1; $i -le 20 -and -not (Get-Process -Name legion -ErrorAction SilentlyContinue); $i++) {
+            Start-Sleep -Seconds 1
+          }
+          $node = @(Get-Process -Name legion -ErrorAction SilentlyContinue)
+          $consoles = @(Get-Process -Name legion, conhost, OpenConsole, WindowsTerminal -ErrorAction SilentlyContinue |
+              Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -notin $consolesBefore })
+          Write-Host "Node processes: $($node.Count), console windows: $($consoles.Count)"
 
           try {
             Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -2163,6 +2174,10 @@ jobs:
           if (Test-Path -LiteralPath $relStderr) { Get-Content -LiteralPath $relStderr }
           if (-not $found) {
             throw 'Timed out waiting for Windows release ready marker on stdout'
+          }
+          if ($node.Count -eq 0) { throw 'The app did not start the node of this computer' }
+          if ($consoles.Count -gt 0) {
+            throw "A console window opened beside the app: $($consoles | ForEach-Object { "$($_.Name) '$($_.MainWindowTitle)'" })"
           }
           if (Test-Path -LiteralPath $readyFile) {
             throw 'Windows release binary unexpectedly honored LEGION_APP_READY_FILE'
