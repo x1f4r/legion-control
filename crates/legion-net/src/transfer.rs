@@ -737,6 +737,7 @@ where
         state_dir.to_string_lossy().into_owned(),
         CONFIG_DIR_FLAG.to_owned(),
         config_dir.to_string_lossy().into_owned(),
+        transfer_job::MARKS_START_FLAG.to_owned(),
     ];
     if let Some(ref home) = home_dir {
         argv.push(HOME_DIR_FLAG.to_owned());
@@ -813,6 +814,10 @@ fn parse_supervise_args(rest: &[OsString]) -> Result<SuperviseArgs, String> {
                 return Err(format!("{HOME_DIR_FLAG} was given twice."));
             }
             index += 2;
+            continue;
+        }
+        if arg == OsStr::new(transfer_job::MARKS_START_FLAG) {
+            index += 1;
             continue;
         }
         let text = arg
@@ -6514,6 +6519,12 @@ mod tests {
                 let keep = Arc::clone(&held);
                 let answer = start_background_with_launcher(ctx, args, move |options| {
                     let id = options.name.unwrap();
+                    let CommandSpec::Argv { args, .. } = options.command else {
+                        panic!("the supervisor is not started through a shell");
+                    };
+                    assert_eq!(parse_supervise_args(&args[1..]).unwrap().id, id);
+                    let flag = transfer_job::MARKS_START_FLAG.into();
+                    assert!(args.contains(&flag), "{args:?}");
                     let dir = transfer_job::transfer_job_dir(&state_dir, &id).unwrap();
                     Box::pin(async move {
                         *keep.lock().unwrap() = leave(&dir);

@@ -32,6 +32,10 @@ pub(super) const SUBCOMMAND: &str = "job-supervise";
 /// Optional flag carrying the explicit state directory so callers using `Paths::under` (such as
 /// tests) do not need to mutate process environment variables.
 pub(super) const STATE_DIR_FLAG: &str = "--state-dir";
+/// Says that whoever launches the supervisor waits for it to mark the job as started. This one
+/// always does. Older ones, which do not, refuse the flag before they touch the job, so a job that
+/// reaches one, because the binary was replaced by an older one, is known not to run.
+pub const MARKS_START_FLAG: &str = "--marks-start";
 
 /// How often the supervisor checks for `<job_dir>/cancel`.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -102,7 +106,7 @@ fn run_cli(rest: &[OsString]) -> ExitCode {
     }
 }
 
-fn parse_args(rest: &[OsString]) -> Result<(String, Option<PathBuf>), String> {
+pub(super) fn parse_args(rest: &[OsString]) -> Result<(String, Option<PathBuf>), String> {
     let mut id: Option<String> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut index = 0usize;
@@ -128,6 +132,10 @@ fn parse_args(rest: &[OsString]) -> Result<(String, Option<PathBuf>), String> {
             if state_dir.replace(PathBuf::from(value)).is_some() {
                 return Err(format!("{STATE_DIR_FLAG} was given twice."));
             }
+            index += 1;
+            continue;
+        }
+        if arg == OsStr::new(MARKS_START_FLAG) {
             index += 1;
             continue;
         }

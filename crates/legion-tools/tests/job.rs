@@ -1008,6 +1008,13 @@ async fn forced_cancel_works_when_supervisor_was_killed_first() {
 }
 
 async fn forced_cancel_without_handle_keeps_running_while_lock_held() {
+    // Without the mark, a job of this version is not running yet, though its lock is held.
+    for (marks_start, state) in [(false, "running"), (true, "starting")] {
+        forced_cancel_while_lock_held(marks_start, state).await;
+    }
+}
+
+async fn forced_cancel_while_lock_held(marks_start: bool, state: &str) {
     let fixture = Fixture::new();
     let jobs_root = fixture.node.paths().state_dir().join("jobs");
     let id = "locked-no-handle";
@@ -1030,7 +1037,8 @@ async fn forced_cancel_without_handle_keeps_running_while_lock_held() {
             "principal": "owner",
             "created": created,
             "boot_id": boot,
-            "exclusive": false
+            "exclusive": false,
+            "marks_start": marks_start
         }))
         .unwrap(),
     )
@@ -1041,7 +1049,7 @@ async fn forced_cancel_without_handle_keeps_running_while_lock_held() {
         .call("job.cancel", json!({"id": id, "force": true}))
         .await
         .unwrap();
-    assert_eq!(res["state"], json!("running"), "{res:#}");
+    assert_eq!(res["state"], json!(state), "{res:#}");
     assert_eq!(res["survivors"], json!([]));
     assert!(
         !dir.join("exit.json").exists(),
@@ -1049,7 +1057,7 @@ async fn forced_cancel_without_handle_keeps_running_while_lock_held() {
     );
 
     let status = fixture.call("job.status", json!({"id": id})).await.unwrap();
-    assert_eq!(status["state"], json!("running"), "{status:#}");
+    assert_eq!(status["state"], json!(state), "{status:#}");
     let _ = guard.unlock();
 }
 

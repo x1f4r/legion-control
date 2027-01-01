@@ -892,7 +892,7 @@ fn inspect_local(
 
     // Before the lock: a job marked by then whose lock is free has lost its supervisor.
     let ran = job_ran(dir, record);
-    if probe_lock(dir).1 {
+    if ran && probe_lock(dir).1 {
         let duration_s = created_ts.map(|started| elapsed_seconds(started, now));
         return LocalInspect::Ready(DerivedStatus {
             state: JobState::Running,
@@ -1463,7 +1463,19 @@ mod tests {
         assert_eq!(starting.state, JobState::Starting);
         assert!(!dir.join(LOCK_FILE).exists());
 
+        // Whoever holds the lock has not run the job before it has marked it.
         let guard = FileLock::try_lock_exclusive(dir.join(LOCK_FILE)).unwrap();
+        let held = derive_status(&dir, &rec, Some("same-boot"), now);
+        assert_eq!(held.state, JobState::Starting);
+        // The lock is all there is of a job of an older version.
+        let old = JobRecord {
+            marks_start: false,
+            ..rec.clone()
+        };
+        let running = derive_status(&dir, &old, Some("same-boot"), now);
+        assert_eq!(running.state, JobState::Running);
+
+        mark_started(&dir).unwrap();
         let running = derive_status(&dir, &rec, Some("same-boot"), now);
         assert_eq!(running.state, JobState::Running);
         drop(guard);

@@ -36,15 +36,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use store::{ExclusiveJob, JobKind, JobProgress, JobState};
-pub use supervise::try_supervise_cli;
+pub use supervise::{MARKS_START_FLAG, try_supervise_cli};
 
 use logs::{DEFAULT_LOG_LIMIT, DEFAULT_TAIL_LINES, MAX_LOG_LIMIT, MAX_TAIL_LINES};
 use store::{
     ExitOutcome, ExitRecord, JobRecord, LOCK_FILE, LOG_FILE, LaunchingState, ProgressFile,
     STARTED_FILE, StartOutcome, cancel_requested, command_summary, compare_newest_first,
-    create_exit_reserve, default_job_name, derive_status_async, find_by_key, generate_job_id,
-    is_decided, job_dir, jobs_dir, jobs_lock_path, load_all_records, mark_started, not_found_job,
-    now_rfc3339, probe_lock, prune_retention, read_exit_record, read_job_record,
+    create_exit_reserve, default_job_name, derive_status, derive_status_async, find_by_key,
+    generate_job_id, is_decided, job_dir, jobs_dir, jobs_lock_path, load_all_records, mark_started,
+    not_found_job, now_rfc3339, probe_lock, prune_retention, read_exit_record, read_job_record,
     read_progress_file, remove_exit_reserve, settle_start, start_unknown, validate_job_id,
     write_cancel_request, write_env_file, write_exit_record, write_job_record, write_progress_file,
 };
@@ -72,7 +72,7 @@ const CANCEL_GRACE: Duration = Duration::from_secs(6);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// Settle window waiting for the kernel to release `lock` after `stop_detached`.
 const LOCK_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a supervisor that holds the job's lock may take to mark the job.
+/// How long settling a start waits for whoever holds the job's lock to mark the job or let go.
 const MARK_TIMEOUT: Duration = Duration::from_secs(1);
 /// Initial and maximum poll interval for `job.wait`.
 const WAIT_INITIAL_POLL: Duration = Duration::from_millis(25);
@@ -83,7 +83,7 @@ pub fn register(registry: &mut Registry) {
     registry.add_fn(
         "job.start",
         Effect::Exec,
-        "Start a command as a detached background job that outlives this call, this legion process, and any ssh session. Give `argv` to run a program with exact arguments or `cmd` for the platform shell (sh on Linux and macOS, PowerShell on Windows). Returns as soon as the job supervisor holds its lock; afterwards poll `job.logs` with `next_offset` to read output as it arrives, call `job.wait` to wait for completion, or inspect `job.status`. Pass `key` to make retries after a dropped connection idempotent: a key matches an active job or one that ran (succeeded, failed, cancelled, or interrupted mid-run); a failed start whose supervisor never took the lock, or never got to run the command, does not match and is replaced. When the launch goes wrong, `details.started` of the error is false if the job never ran and never will, and null if that is unknown: look at the job `details.id` before you start it again. Set `exclusive: true` when the job should mark this machine busy.",
+        "Start a command as a detached background job that outlives this call, this legion process, and any ssh session. Give `argv` to run a program with exact arguments or `cmd` for the platform shell (sh on Linux and macOS, PowerShell on Windows). Returns as soon as the job supervisor has the job; afterwards poll `job.logs` with `next_offset` to read output as it arrives, call `job.wait` to wait for completion, or inspect `job.status`. Pass `key` to make retries after a dropped connection idempotent: a key matches an active job or one that ran (succeeded, failed, cancelled, or interrupted mid-run); a failed start whose supervisor never took the lock, or never got to run the command, does not match and is replaced. When the launch goes wrong, `details.started` of the error is false if the job never ran and never will, and null if that is unknown: look at the job `details.id` before you start it again. Set `exclusive: true` when the job should mark this machine busy.",
         start,
     );
     registry.add_fn(
@@ -1297,6 +1297,7 @@ where
             record.id.clone(),
             supervise::STATE_DIR_FLAG.to_owned(),
             state_dir.to_string_lossy().into_owned(),
+            MARKS_START_FLAG.to_owned(),
         ],
     );
 
@@ -1447,7 +1448,6 @@ async fn wait_for_supervisor(
     patience: Duration,
 ) -> Option<Trouble> {
     let deadline = Instant::now() + patience;
-    let mut held_since = None;
     loop {
         match probe_start(dir, handle.process).await {
             StartProbe::Ready => return None,
@@ -1458,20 +1458,11 @@ async fn wait_for_supervisor(
                     survivors: Vec::new(),
                 });
             }
-            StartProbe::Held => {
-                // Whoever holds the lock marks the job or gives up soon. Supervisors of older
-                // versions never mark it.
-                if held_since.get_or_insert_with(Instant::now).elapsed() >= MARK_TIMEOUT {
-                    return None;
-                }
+            StartProbe::Pending if Instant::now() >= deadline => {
+                let stopped = stop_detached(handle, Duration::from_secs(1)).await;
+                return Some(startup_timeout(stopped));
             }
-            StartProbe::Pending => {
-                held_since = None;
-                if Instant::now() >= deadline {
-                    let stopped = stop_detached(handle, Duration::from_secs(1)).await;
-                    return Some(startup_timeout(stopped));
-                }
-            }
+            StartProbe::Pending => {}
         }
         tokio::time::sleep(STARTUP_POLL).await;
     }
@@ -1482,8 +1473,7 @@ enum StartProbe {
     Ready,
     /// The supervisor is gone, or has refused the job.
     Gone,
-    /// The lock is held, but the job is not marked.
-    Held,
+    /// Neither. It may hold the lock already, which by itself is no start.
     Pending,
 }
 
@@ -1492,13 +1482,11 @@ async fn probe_start(dir: &Path, supervisor: procid::ProcessId) -> StartProbe {
     tokio::task::spawn_blocking(move || {
         // In the opposite order of what a supervisor does, so that nothing it did is missed.
         let alive = procid::is_alive(&supervisor);
-        let held = probe_lock(&dir).1;
         let marked = dir.join(STARTED_FILE).exists();
         match read_exit_record(&dir) {
             Some(exit) if exit.startup_failed => StartProbe::Gone,
             Some(_) => StartProbe::Ready,
-            None if held && marked => StartProbe::Ready,
-            None if held => StartProbe::Held,
+            None if marked => StartProbe::Ready,
             None if alive => StartProbe::Pending,
             None => StartProbe::Gone,
         }
@@ -1949,15 +1937,15 @@ async fn cancel_job_internal(
         };
         if !tree_still_active {
             let dir_for_finalize = dir.clone();
-            let final_state = blocking("job.cancel", move || {
-                if let Some(exit) = read_exit_record(&dir_for_finalize) {
-                    return Ok(Some(JobState::from(exit.outcome)));
-                }
+            let record = record.clone();
+            let state = blocking("job.cancel", move || {
                 if probe_lock(&dir_for_finalize).1 {
-                    return Ok(None);
+                    let now = jiff::Timestamp::now();
+                    let boot = current_boot.as_deref();
+                    return Ok(derive_status(&dir_for_finalize, &record, boot, now).state);
                 }
                 if let Some(exit) = read_exit_record(&dir_for_finalize) {
-                    return Ok(Some(JobState::from(exit.outcome)));
+                    return Ok(JobState::from(exit.outcome));
                 }
                 let exit = ExitRecord {
                     outcome: ExitOutcome::Cancelled,
@@ -1973,16 +1961,14 @@ async fn cancel_job_internal(
                     error: None,
                 };
                 write_exit_record(&dir_for_finalize, &exit)?;
-                Ok(Some(JobState::Cancelled))
+                Ok(JobState::Cancelled)
             })
             .await?;
-            if let Some(state) = final_state {
-                return Ok(CancelledJob {
-                    id,
-                    state,
-                    survivors,
-                });
-            }
+            return Ok(CancelledJob {
+                id,
+                state,
+                survivors,
+            });
         }
     }
 
@@ -2294,25 +2280,31 @@ mod tests {
 
     #[tokio::test]
     async fn a_supervisor_that_never_gets_ready_is_given_up_and_kept_from_running_the_job() {
-        let tmp = tempfile::tempdir().unwrap();
         let sleep = if cfg!(windows) {
             "Start-Sleep 30"
         } else {
             "sleep 30"
         };
-        let handle =
-            spawn_detached(DetachOptions::new(CommandSpec::shell(sleep)).name("never-ready"))
-                .await
-                .unwrap();
-        let trouble = wait_for_supervisor(tmp.path(), &handle, Duration::from_millis(200))
-            .await
-            .unwrap();
-        assert_eq!(trouble.code, ErrorCode::Timeout);
-        let err = after_trouble(tmp.path(), "job-1", trouble)
-            .await
-            .unwrap_err();
-        assert_eq!(err.details.unwrap()["started"], json!(false));
-        assert!(read_exit_record(tmp.path()).unwrap().startup_failed);
+        // A lock that is held but not followed by the mark is no start, however long it is held.
+        for held in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let lock = held.then(|| FileLock::try_lock_exclusive(dir.join(LOCK_FILE)).unwrap());
+            let handle =
+                spawn_detached(DetachOptions::new(CommandSpec::shell(sleep)).name("never-ready"))
+                    .await
+                    .unwrap();
+            let patience = MARK_TIMEOUT + Duration::from_millis(500);
+            let begun = Instant::now();
+            let trouble = wait_for_supervisor(dir, &handle, patience).await.unwrap();
+            assert!(begun.elapsed() >= patience);
+            assert_eq!(trouble.code, ErrorCode::Timeout);
+            let err = after_trouble(dir, "job-1", trouble).await.unwrap_err();
+            let started = if held { Value::Null } else { json!(false) };
+            assert_eq!(err.details.unwrap()["started"], started);
+            assert_eq!(read_exit_record(dir).is_some(), !held);
+            drop(lock);
+        }
     }
 
     #[tokio::test]
@@ -2484,7 +2476,13 @@ mod tests {
                 let state_dir = ctx.paths().state_dir().to_path_buf();
                 let launch = std::sync::Arc::clone(&self.launch);
                 let started = start_with_launcher(ctx, args, move |options| {
-                    let dir = job_dir(&state_dir, &options.name.unwrap());
+                    let id = options.name.unwrap();
+                    let CommandSpec::Argv { args, .. } = options.command else {
+                        panic!("the supervisor is not started through a shell");
+                    };
+                    assert_eq!(supervise::parse_args(&args[1..]).unwrap().0, id);
+                    assert!(args.contains(&MARKS_START_FLAG.into()), "{args:?}");
+                    let dir = job_dir(&state_dir, &id);
                     Box::pin(async move { launch(&dir) })
                 })
                 .await?;
@@ -2826,7 +2824,7 @@ mod tests {
                 }
                 Err(err) => {
                     let details = err.details.unwrap();
-                    // On a slow machine the supervisor may hold the lock for a second unmarked.
+                    // On a slow machine the supervisor may need more than a second to mark it.
                     if details["started"] == json!(false) {
                         assert!(!ran.exists(), "{delay:?}: ran all the same");
                         refused += 1;
@@ -2864,24 +2862,10 @@ mod tests {
         let err = start_once(&node).await.unwrap_err();
         assert!(err.message.contains("was not run"), "{err:?}");
         assert_eq!(err.details.unwrap()["started"], json!(false));
-
-        // Supervisors of older versions never mark it.
-        let tmp = tempfile::tempdir().unwrap();
-        let held = std::sync::Mutex::new(None);
-        let node = node_launching(tmp.path(), move |dir| {
-            let lock = FileLock::try_lock_exclusive(dir.join(LOCK_FILE)).unwrap();
-            *held.lock().unwrap() = Some(lock);
-            Ok(current_process())
-        });
-        let begun = Instant::now();
-        let started = start_once(&node).await.unwrap();
-        assert_eq!(started["state"], json!("running"), "{started:#}");
-        assert_eq!(started["warnings"], json!([]), "{started:#}");
-        assert!(begun.elapsed() < STARTUP_TIMEOUT / 2);
     }
 
     /// A job of which nobody knows whether it started has not ended, however long ago that was,
-    /// and only `job.cancel` or a new start with its key ends it.
+    /// and reading it does not end it.
     #[tokio::test]
     async fn an_unknown_start_ends_only_when_it_is_settled() {
         #[derive(Debug, PartialEq)]
