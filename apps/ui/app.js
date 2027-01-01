@@ -118,6 +118,7 @@ function safeSessionStorage() {
 }
 
 const WAKE_TTL_MS = 120_000;
+const ASK_BEFORE_DRAWING_MS = 30;
 const PASSIVE_REFRESH_TOOLS = new Set([
   'fleet.list',
   'fleet.ping',
@@ -389,7 +390,15 @@ function App() {
   const [booting, setBooting] = useState(true);
   const [linkState, setLinkState] = useState(null);
   const [tools, setTools] = useState([]);
-  const [snapshot, setSnapshot] = useState(null);
+  // Until the link answers, the Machines screen shows the machines this device knew last.
+  const [remembered] = useState(() =>
+    typeof link.initialFleetCache === 'function' || extractHashToken(window.location.hash).token
+      ? null
+      : hydrateFleetCache(persistentCache.get('fleet')?.value),
+  );
+  const [showRemembered, setShowRemembered] = useState(false);
+  const [answered, setSnapshot] = useState(null);
+  const snapshot = !booting ? answered : showRemembered ? remembered : null;
   const [fleetError, setFleetError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState(null);
@@ -1712,7 +1721,10 @@ function App() {
           return;
         }
       }
-      const st = await link.state();
+      const answer = link.state();
+      // Drawing a screen of machines holds up the calls that ask for the real ones. They go first.
+      const show = window.setTimeout(() => setShowRemembered(true), ASK_BEFORE_DRAWING_MS);
+      const st = await answer.finally(() => window.clearTimeout(show));
       if (alive) await hydrate(st);
     })();
     return () => {
@@ -3217,14 +3229,16 @@ function App() {
       <${IconSprite} />
       ${startupUpdating
         ? html`<div class="startup-update" role="status" aria-live="polite">Updating…</div>`
-        : booting
+        : booting && !(snapshot && route.section === 'machines')
         ? html`
             <div class="app standalone">
               <header class="top"><h1>Machines</h1></header>
-              <main class="main"><div class="empty">Connecting…</div></main>
+              <main class="main">
+                ${remembered && !showRemembered ? null : html`<div class="empty">Connecting…</div>`}
+              </main>
             </div>
           `
-        : !linkState?.ready || pairingOpen
+        : (!booting && !linkState?.ready) || pairingOpen
           ? html`
               <${StartView}
                 link=${link}
