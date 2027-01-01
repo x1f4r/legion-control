@@ -289,6 +289,7 @@ def move_checks(network, name):
 
 def sleep_checks(network, name):
     network.start("laptop", *PROBE, "tick", "tower", WEB, "sleeping")
+    network.start("laptop", *PROBE, "beat", "/run/me/beats")
     network.serve("laptop", WEB)
     time.sleep(0.5)
     before = network.probe("tower", "connect", "laptop", WEB)
@@ -302,13 +303,14 @@ def sleep_checks(network, name):
     need(NET, "wake", name, "laptop")
     awake = time.monotonic()
     time.sleep(1)
-    times = [at for at, _ in ticks(network, "sleeping")]
-    # Packets that were on their way still arrive.
-    still = [at for at in times if asleep + 0.2 < at < awake]
-    again = [at - awake for at in times if at >= awake - 0.05]
     check(before.get("open") and during.get("open") is False and " 0 received" in answer, f"{name}: a machine that sleeps does not answer")
-    check(not still, f"{name}: its programs stand still for {awake - asleep:.1f} s{f', but {len(still)} packets came' if still else ''}")
-    check(again and again[0] < 1, f"{name}: they go on {again[0] * 1000:.0f} ms after it wakes" if again else f"{name}: they do not go on")
+    beats = [float(line) for line in need(NET, "exec", name, "laptop", "cat", "beats").split()]
+    for what, times in (("packets", [at for at, _ in ticks(network, "sleeping")]), ("programs", beats)):
+        # Packets that were on their way still arrive, and to wake it takes some of the time up to `awake`.
+        still = [at for at in times if asleep + 0.2 < at < awake - 0.2]
+        again = [at - awake for at in times if at >= awake - 0.2]
+        check(not still, f"{name}: its {what} stand still for {awake - asleep:.1f} s{f', but there were {len(still)}' if still else ''}")
+        check(again and again[0] < 1, f"{name}: its {what} go on within {max(0, again[0]) * 1000:.0f} ms of waking" if again else f"{name}: its {what} do not go on")
     after = need(NET, "exec", name, "laptop", "pgrep", "-f", "probe.py")
     check(processes == after, f"{name}: they are the same processes as before")
     check(network.probe("tower", "connect", "laptop", WEB).get("open"), f"{name}: and it answers again")

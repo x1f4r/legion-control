@@ -10,8 +10,9 @@ probe.py punch <relay> <port> <other port> <name> <peer>
                                        try to reach the peer by UDP through the routers of both
 probe.py tick <host> <port> <label>    send a UDP packet every 20 ms until killed
 probe.py ticks <host> <port> <label>   when those arrived there, and from which address
+probe.py beat <file>                   write the time into a file every 20 ms until killed
 
-All but `serve` and `tick` print one line of JSON. Times are those of the monotonic clock, which all
+All but `serve`, `tick` and `beat` print one line of JSON. Times are those of the monotonic clock, which all
 machines of a network share with the host.
 """
 
@@ -306,12 +307,19 @@ def tick(host, port, label):
         time.sleep(0.02)
 
 
+def beat(path):
+    with open(path, "w", encoding="ascii") as file:
+        while True:
+            print(time.monotonic(), file=file, flush=True)
+            time.sleep(0.02)
+
+
 def main(command, *arguments):
     if command == "serve":
         Server([int(port) for port in arguments])
         threading.Event().wait()
-    elif command == "tick":
-        tick(*arguments)
+    elif command in ("tick", "beat"):
+        {"tick": tick, "beat": beat}[command](*arguments)
     elif command == "ticks":
         host, port, label = arguments
         print(json.dumps(simple_request(host, int(port), {"do": "ticks", "label": label})))
