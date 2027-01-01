@@ -116,7 +116,7 @@ function installShell() {
         const key = command === 'call' ? payload.tool : command;
         count.calls[key] = (count.calls[key] || 0) + 1;
         count.out += JSON.stringify(payload).length;
-        await wait(local.has(command) ? 1 : 20);
+        await wait(local.has(command) ? 1 : key === 'fs.thumb' ? 200 : 20);
         const reply = handlers[command] ? await handlers[command](payload) : null;
         const text = JSON.stringify(reply ?? null);
         count.in += text.length;
@@ -199,6 +199,13 @@ const scrollToEnd = async ({ page }) => {
   }
 };
 
+const session = async (e) => {
+  for (let i = 0; i < 20; i += 1) {
+    for (const h of ['#/machines', '#/machines/tower', '#/machines/pi', '#/files/tower/~', '#/activity', '#/settings', '#/machines']) await go(e, h, 20_000);
+    await e.page.clock.runFor(40_000);
+  }
+};
+
 const SCENES = {
   'boot': { hash: '#/machines', boot: true },
   'machines 5 min': { hash: '#/machines', act: run(MINUTES_5) },
@@ -223,15 +230,8 @@ const SCENES = {
   },
   'open 5000 items': { hash: '#/files/tower/~', act: (e) => go(e, '#/files/tower//home/me/Archive5000') },
   'scroll 5000 items': { hash: '#/files/tower//home/me/Archive5000', act: scrollToEnd },
-  'session 1 h': {
-    hash: '#/machines',
-    act: async (e) => {
-      for (let i = 0; i < 20; i += 1) {
-        for (const h of ['#/machines', '#/machines/tower', '#/machines/pi', '#/files/tower/~', '#/activity', '#/settings', '#/machines']) await go(e, h, 20_000);
-        await e.page.clock.runFor(40_000);
-      }
-    },
-  },
+  // The first hour fills caches; what the second adds is what a long session leaks.
+  'session hour 2': { hash: '#/machines', warm: session, act: session },
 };
 
 const median = (list) => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)];
@@ -246,6 +246,7 @@ for (const [name, scene] of Object.entries(SCENES)) {
       const r = await read(env);
       list.push({ requests: total(r.calls), ...r, calls: r.calls });
     } else {
+      await scene.warm?.(env);
       list.push(await measure(env, scene.act));
     }
     if (process.env.SHOT) await env.page.screenshot({ path: path.join(process.env.SHOT, `${name.replaceAll(' ', '-')}.png`) });
