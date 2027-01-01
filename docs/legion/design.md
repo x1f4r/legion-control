@@ -148,6 +148,13 @@ read may have no link between the two, as in a `pack`, and what is written none 
 tree, as in an `unpack`. It looks when it opens the file, and for a `put` or `patch` again right before
 the file is put in place. Only nodes with the capability `blocks` know `root`, so no other is sent it.
 
+A header is at most 64 MiB long and holds at most 262144 values, the names of its fields counted
+too, because a short value takes some hundred times the memory of its text. A node and a relay stop
+reading at the first value too many and answer `invalid_args`. A transfer stays below both: it sends
+at most 20000 names or entries at once, of about 4 MiB of names, and refuses more `exclude` patterns
+than that itself before it opens anything. Of a header longer than 16 KiB, which is more than the
+audit log keeps of any call, the log is given the length of each list and not the list.
+
 A `put` or `patch` replaces nothing once its sender has gone away, which can be long after the last
 byte arrived: what is left is to copy the rest of an old file, to sync and to hash. The node stops
 when it sees its output closed or cannot write a `busy` line, and asks once more right before it

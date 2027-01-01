@@ -541,18 +541,7 @@ async fn spawn_via_wmi(
     };
     resolved.disarm_temp_script();
 
-    // Prefer querying Win32 GetProcessTimes directly in UTC for the target PID (and capture its
-    // monotonic kernel ProcessStartKey at launch time), accepting the queried identity only when
-    // it matches `reported` exactly or differs by exactly +/- 1 hour (DST ambiguity in .NET's
-    // Process.StartTime); reject any other mismatch as a recycled PID.
-    let (process, root_start_key) =
-        match win_proc::query_process_identity_with_start_key(reported.pid, true) {
-            Ok(Some((queried, start_key))) => {
-                (reconcile_wmi_identity(reported, Some(queried))?, start_key)
-            }
-            Ok(None) | Err(_) => (reported, None),
-        };
-
+    let (process, root_start_key) = confirm_wmi_target(reported);
     Ok(DetachHandle {
         process,
         root_start_key,
@@ -561,6 +550,12 @@ async fn spawn_via_wmi(
         marker: Some(marker),
         warnings: Vec::new(),
     })
+}
+
+/// Look the target up by its number for its exact UTC creation time and its kernel start key.
+fn confirm_wmi_target(reported: ProcessId) -> (ProcessId, Option<u64>) {
+    let queried = win_proc::query_process_identity_with_start_key(reported.pid, true);
+    reconcile_wmi_identity(reported, queried.unwrap_or(None))
 }
 
 enum WmiCreateOutcome {
@@ -822,4 +817,60 @@ fn absolutize(path: &Path) -> Result<PathBuf> {
     let cwd = std::env::current_dir()
         .map_err(|err| OsError::from_io("cannot determine current directory", err))?;
     Ok(cwd.join(path))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn cmd(line: &str) -> std::process::Child {
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", line])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_process_that_took_over_the_number_of_a_target_is_left_alone() {
+        // Windows decides when a number is used again, so put the case together from two real
+        // processes: the start time of one that has ended, and the number of one that runs.
+        let mut ended = cmd("exit 7");
+        ended.wait().unwrap();
+        let (ended_id, _) = win_proc::query_process_identity_with_start_key(ended.id(), true)
+            .unwrap()
+            .unwrap();
+        let mut stranger = cmd("ping -n 60 127.0.0.1 >nul");
+        let (stranger_id, stranger_key) =
+            win_proc::query_process_identity_with_start_key(stranger.id(), true)
+                .unwrap()
+                .unwrap();
+        assert_ne!(ended_id.start_time, stranger_id.start_time);
+
+        let reported = ProcessId::new(stranger_id.pid, ended_id.start_time);
+        let confirmed = confirm_wmi_target(reported);
+        let handle = DetachHandle {
+            process: confirmed.0,
+            root_start_key: confirmed.1,
+            systemd_unit: None,
+            windows_job: None,
+            marker: Some(generate_detach_marker()),
+            warnings: Vec::new(),
+        };
+        let active = detached_active(&handle).await;
+        let stopped = stop_detached(&handle, Duration::ZERO).await;
+        let stranger_ended = stranger.try_wait().unwrap();
+        let confirmed_itself = confirm_wmi_target(stranger_id);
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+
+        assert_eq!(confirmed, (reported, None));
+        assert!(!active.unwrap(), "the target has ended");
+        stopped.unwrap();
+        assert_eq!(stranger_ended, None, "stopping the target ended a stranger");
+        // A target that still runs is confirmed, with its start key.
+        assert_eq!(confirmed_itself, (stranger_id, stranger_key));
+    }
 }
