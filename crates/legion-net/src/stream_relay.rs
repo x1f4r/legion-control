@@ -1396,7 +1396,7 @@ enum ReplyLine {
 /// for [`StreamServeOptions::most_busy`], while nothing is written to it either, is given up on.
 #[allow(clippy::too_many_arguments)]
 async fn read_downstream_reply_forwarding_busy<W: Write>(
-    stdout: &mut AsyncBufReader<PipeReader>,
+    stdout: &mut (impl AsyncBufRead + Unpin),
     host: &Host,
     target: &str,
     options: &StreamServeOptions,
@@ -3729,6 +3729,42 @@ mod tests {
             RelayAuthTarget::Tool(("fs.read", Effect::Read), None),
         );
         (host, check)
+    }
+
+    /// Whoever waits hears nothing of a line before it is whole, and would take that for a stall.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_says_that_a_long_line_is_on_its_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, auth_check) = unchanging_auth_check(dir.path());
+        let (reader, mut writer) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let line = format!("{{\"hashes\":\"{}\"}}\n", "0".repeat(300));
+            for piece in line.as_bytes().chunks(1) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                writer.write_all(piece).await.unwrap();
+            }
+        });
+        let mut output = BufWriter::new(Vec::new());
+        let started = tokio::time::Instant::now();
+        let reply = read_downstream_reply_forwarding_busy(
+            &mut AsyncBufReader::new(reader),
+            &host,
+            "studio",
+            &StreamServeOptions::default(),
+            MAX_REPLY_LINE,
+            &auth_check,
+            None,
+            None,
+            None,
+            &mut output,
+        )
+        .await;
+        assert!(matches!(reply, Ok(ReplyLine::Json(..))));
+        let took = started.elapsed().as_secs();
+        assert!(took > 300, "{took}");
+        let said = String::from_utf8(output.into_inner().unwrap()).unwrap();
+        let times = said.matches("{\"busy\":true}\n").count() as u64;
+        assert_eq!(times, took / HEARTBEAT.as_secs(), "{said}");
     }
 
     #[tokio::test(start_paused = true)]
