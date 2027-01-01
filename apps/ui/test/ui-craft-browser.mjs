@@ -22,7 +22,9 @@ function buildButtonFixtureHtml() {
   <meta charset="utf-8" />
   <title>UI Craft Button Fixture</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/styles.css" />
+${['styles', 'css/command', 'css/files', 'css/machines', 'css/overview', 'css/player', 'css/settings', 'css/viewer']
+  .map((name) => `  <link rel="stylesheet" href="/${name}.css" />`)
+  .join('\n')}
 </head>
 <body style="padding:24px;display:grid;gap:14px;align-content:start;">
   <svg class="sprite" aria-hidden="true">
@@ -61,7 +63,7 @@ function buildButtonFixtureHtml() {
     <button type="button" data-kind="bar4-btn">${icon('download')}Download</button>
     <button type="button" disabled data-disabled-kind="bar4-disabled">${icon('download')}Disabled</button>
   </div>
-  <div class="swipe-row" style="width:260px;height:46px;border-radius:10px;overflow:hidden;">
+  <div class="swipe-row" style="width:260px;height:46px;--swipe:-100%;">
     <div class="swipe-actions">
       <button type="button" class="swipe-action" data-kind="swipe-danger">Delete</button>
       <button type="button" class="swipe-action neutral" data-kind="swipe-neutral">Rename</button>

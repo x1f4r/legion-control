@@ -96,14 +96,16 @@ screen.
 
 There is one stroke weight and two kinds of glyph:
 
-- **Outline icons:** `2 px` stroke with round caps and round joins everywhere (navigation bar,
-  toolbar icon buttons, list and grid thumbnails, action bars, and fallback cards).
-- **Solid transport glyphs:** filled (`fill: currentColor`, no outline) everywhere they appear —
+- **Outline icons:** `1.75 px` stroke with round caps and round joins everywhere (navigation bar,
+  toolbar icon buttons, list and grid thumbnails, action bars, and fallback cards). Each symbol
+  carries the width itself, so a stylesheet neither sets nor changes it.
+- **Solid glyphs:** filled (`fill: currentColor`, no outline) everywhere they appear —
   video player and music screen alike:
   - `play`: a filled triangle centred by ink;
   - `pause`: two filled bars, `4 px` wide and `14 px` tall, with a `4 px` gap;
   - `prev` and `next`: a filled triangle paired with a `2.5 px` bar;
-  - `fast-forward`: two filled triangles.
+  - `fast-forward`: two filled triangles;
+  - `stop`: one filled square with rounded corners, for ending what runs.
 
 ### Player centre row
 
@@ -125,7 +127,7 @@ Every tappable control answers **within one frame** of the finger or pointer lan
 - **Motion:** scales to **0.97** immediately on `:active` (0 ms press latency) and returns smoothly
   over **120 ms** on release.
 - **Surface step:** changes by a clear, theme-appropriate step while pressed:
-  - primary and danger buttons darken;
+  - primary buttons step toward the page, and danger buttons darken;
   - outline and quiet buttons fill with the raised surface step;
   - icon buttons show a **40 px round highlight** centred behind the icon;
   - chips, segmented controls, tabs, filter pills, action bar buttons, swipe actions, and player
@@ -147,6 +149,18 @@ own border radius, and are never clipped by an ancestor scroll container:
 - Adjacent swipe actions draw an inset focus ring with their own radius so the ring is never cut to
   a hairline.
 
+### Working
+
+A button that waits for an answer carries `aria-busy="true"`: it keeps its size and place, turns a
+small ring where its word was, and takes no second press. Under reduced motion the word stays.
+
+### Asking first
+
+Something that cannot be taken back asks once, in place. `ConfirmButton` is an icon button whose
+first press turns it into a red button with the word on it, and whose second press acts. Escape, a
+press anywhere else, or four seconds turn it back. A double tap never counts as both. On a page or
+sheet that is about that one thing, a worded button is clear enough by itself.
+
 ### Unavailable controls
 
 A control that cannot act is either **absent** or looks unmistakably **unavailable** — never
@@ -159,6 +173,27 @@ identical to a working control:
   `.viewer-bar .bar4 button`, where `"Open in…"` disables while staging). Every disabled control
   shares the common unavailable look: **45 percent opacity**, `cursor: default`, and no press
   response.
+
+## Shared pieces
+
+Every screen draws these with the components in `views/common.js`, so they look and answer alike:
+
+- **`Menu`** holds the actions of an object that do not deserve a button of their own. It is a
+  popover beside its button in a wide window and a sheet from the bottom edge on a phone. Arrow
+  keys, Home, End and typing move through it. `MenuPopup` opens the same menu at a pointer.
+- **`Sheet`** hangs on its handle on a phone: pull it down and it goes. In a wide window it is a
+  dialog. Escape and a press beside it close it.
+- **`SwipeRow`** follows the finger and rests open or closed. A swipe is only ever a shortcut: what
+  it offers is also reachable without one.
+- **`Loading`** holds still bars where rows will be. They appear after a moment, and a screen reader
+  hears words only after 400 ms.
+- **`Empty`** says what belongs on the screen and offers the one action that fills it.
+- **`Notice`** says what went wrong in one sentence that names the machine, and offers "Try again"
+  where trying again can help. The code, the reason and the hint are for Technical details.
+- **`Output`** shows what a program printed, newest at the end. It follows new lines until the
+  person scrolls up to read, and keeps their place when earlier lines come in above.
+
+A list row says what happened in a word only when it did not simply finish.
 
 ## Traces and bars
 

@@ -55,34 +55,34 @@ export function containsTechnicalText(text) {
  */
 export function plainMessageForCode(code, { machine = null, deviceNoun = 'device' } = {}) {
   const target = machine || 'This machine';
+  const named = machine || 'this machine';
   switch (String(code || '').toLowerCase()) {
     case 'needs_newer_legion':
-      return `${target} needs a newer Legion for this.`;
-    case 'invalid_args':
-      return 'This machine did not understand the request. It may be running an older Legion.';
     case 'unknown_tool':
       return `${target} needs a newer Legion for this.`;
+    case 'invalid_args':
+      return `${target} did not understand that. Updating its Legion may help.`;
     case 'unsupported':
-      return `${target} does not support this yet. It may be running an older Legion.`;
+      return `${target} can't do this yet. Updating its Legion may help.`;
     case 'denied':
-      return `This ${deviceNoun} is not allowed to do that here.`;
+      return `${target} doesn't let this ${deviceNoun} do that.`;
     case 'not_found':
-      return 'That could not be found.';
+      return 'Not found. It may have been moved or deleted.';
     case 'exists':
       return 'Something with that name already exists.';
     case 'conflict':
-      return 'That changed while you were working. Try again.';
+      return 'It changed in the meantime. Try again.';
     case 'unreachable':
     case 'timeout':
-      return machine ? `Can't reach ${machine} right now.` : "Can't reach this machine right now.";
+      return `Can't reach ${named} right now.`;
     case 'cancelled':
-      return 'That was stopped.';
+      return 'Stopped.';
     case 'busy':
-      return machine ? `${machine} is busy right now.` : 'This machine is busy right now.';
+      return `${target} is busy. Try again in a moment.`;
     case 'failed':
     case 'internal':
     default:
-      return 'Something went wrong on this machine.';
+      return `Something went wrong on ${named}.`;
   }
 }
 
@@ -184,7 +184,7 @@ export function sealRefusalFileCard(
 ) {
   if (!isSealRefusal(error)) return null;
   const target = error.details?.target || machine || sealRefusalTarget(error);
-  const body = plainErrorMessage(error, `Can't reach ${target} over a sealed connection right now.`, {
+  const body = plainErrorMessage(error, `Can't reach ${target} right now.`, {
     technical,
     deviceNoun,
   });
@@ -203,12 +203,12 @@ function sealRefusalHeading(error) {
   switch (error?.details?.cause) {
     case 'relay_too_old':
       return relay
-        ? `${relay} needs an update before it can pass a sealed connection along to ${target}.`
-        : `The machine in between needs an update before it can pass a sealed connection along to ${target}.`;
+        ? `${relay} needs a newer Legion to reach ${target} for you.`
+        : `The machine on the way to ${target} needs a newer Legion.`;
     case 'target_too_old':
-      return `${target} needs an update before it can be reached through another machine.`;
+      return `${target} needs a newer Legion to be reached through another machine.`;
     default:
-      return `${target} only takes sealed connections now, and no machine that could pass this along can open one yet.`;
+      return `${target} only takes sealed connections, and no machine on the way can pass one along yet.`;
   }
 }
 
@@ -263,8 +263,27 @@ export function formatErrorForDisplay({
   if (!title && error) {
     if (code === 'denied' && reason === 'device_removed_or_unknown') {
       return {
-        heading: `${rawMachine || 'This machine'} no longer lets this ${deviceNoun} in. It may have been removed there.`,
+        heading: `${rawMachine || 'This machine'} no longer lets this ${deviceNoun} in.`,
         detail: null,
+        machinePrefix: '',
+        canRepair,
+      };
+    }
+
+    if (code === 'denied' && reason === 'auth_failed') {
+      return {
+        heading: `${rawMachine || 'This machine'} did not accept this ${deviceNoun}.`,
+        detail: null,
+        machinePrefix: '',
+        canRepair,
+      };
+    }
+
+    // The one error where pressing on can be the wrong thing to do, so it says when it is right.
+    if (code === 'denied' && reason === 'host_key_mismatch') {
+      return {
+        heading: `This may not be ${rawMachine || 'the machine you paired with'}.`,
+        detail: 'Its identity changed since you paired. Pair again only if it was set up anew.',
         machinePrefix: '',
         canRepair,
       };
@@ -282,7 +301,7 @@ export function formatErrorForDisplay({
     if (reason === 'unknown_machine') {
       const target = error.details?.target || rawMachine || 'that machine';
       return {
-        heading: `This device doesn't know a machine called ${target}.`,
+        heading: `This ${deviceNoun} doesn't know a machine called ${target}.`,
         detail: null,
         machinePrefix: '',
         canRepair: false,
@@ -292,7 +311,7 @@ export function formatErrorForDisplay({
     if (code === 'unreachable' || code === 'timeout') {
       const target = error.details?.target || rawMachine || null;
       return {
-        heading: target ? `Can't reach ${target} right now.` : "Can't reach this machine right now.",
+        heading: plainMessageForCode(code, { machine: target }),
         detail: null,
         machinePrefix: '',
         canRepair: false,
@@ -318,7 +337,7 @@ export function formatErrorForDisplay({
   } else if (containsTechnicalText(rawHeading)) {
     heading = error?.code
       ? plainMessageForCode(code, { machine: rawMachine || null, deviceNoun })
-      : 'Something went wrong on this machine.';
+      : 'Something went wrong.';
     suppressHint = true;
   } else if (
     rawMachine &&

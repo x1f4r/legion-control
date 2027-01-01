@@ -18,6 +18,13 @@ import {
   waitForMediaReady,
 } from './browser-helpers.mjs';
 
+// A past row that went well carries no bar and no word; one that did not says so in `.state`.
+async function simplyFinished(row) {
+  const text = await row.innerText();
+  const marks = await row.locator('[role="progressbar"], .state').count();
+  return marks === 0 && /\d+:\d\d/.test(text);
+}
+
 const PIP_SHOTS_DIR = process.env.LEGION_PIP_SHOTS_DIR || '';
 
 function makeWorkRoot() {
@@ -599,7 +606,7 @@ browserTest(
       await calls.settled();
       const countTransferHiddenStart = readAuditEntries(fleet.auditPath).length;
 
-      // While hidden, Activity must continue polling until the transfer reports Finished.
+      // While hidden, Activity must continue polling until the transfer is finished.
       let lastRowText = initialRowText;
       try {
         await tracker.waitForCondition(
@@ -622,7 +629,7 @@ browserTest(
             if (/\b(?:Stopped|Failed)\b/.test(lastRowText)) {
               throw new Error(`Transfer job failed while hidden: ${JSON.stringify(lastRowText)}`);
             }
-            return /\bFinished\b/.test(lastRowText);
+            return simplyFinished(transferRow);
           },
           { timeoutMs: 20_000, intervalMs: 20, page },
         );
@@ -774,8 +781,8 @@ browserTest(
       console.log(`Activity transfer row shows: ${JSON.stringify(await transferRow.innerText())}`);
       fleet.letTransferFinish();
       await tracker.waitForCondition(
-        'transfer row reports Finished',
-        async () => /\bFinished\b/.test(await transferRow.innerText()),
+        'transfer row is finished',
+        () => simplyFinished(transferRow),
         { timeoutMs: 20_000, intervalMs: 200, page },
       );
 
@@ -890,8 +897,8 @@ browserTest(
       await tracker.waitForLocator(transferRow, "transfer row in tower's Activity tab after the job registered");
       fleet.letTransferFinish();
       await tracker.waitForCondition(
-        'transfer row reports Finished',
-        async () => /\bFinished\b/.test(await transferRow.innerText()),
+        'transfer row is finished',
+        () => simplyFinished(transferRow),
         { timeoutMs: 20_000, intervalMs: 200, page },
       );
 

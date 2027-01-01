@@ -188,11 +188,11 @@ test('capabilities store and folder changes store move local/pending entries ont
 test('formatMachineStatusPhrase prefixes This computer for desktop local machine without repeating when pending', () => {
   assert.equal(
     formatMachineStatusPhrase({ name: 'studio', isLocalComputer: true, reachable: true, busy: false, runningJobs: 0 }),
-    'This computer · Idle',
+    'This computer, idle',
   );
   assert.equal(
     formatMachineStatusPhrase({ name: 'studio', isLocalComputer: true, reachable: true, busy: true, runningJobs: 2 }),
-    'This computer · Busy · 2 things running',
+    'This computer, busy, 2 things running',
   );
   assert.equal(
     formatMachineStatusPhrase({ name: 'This computer', isLocalComputer: true, reachable: false, status: 'asking', asking: true }),

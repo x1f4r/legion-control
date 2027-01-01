@@ -256,7 +256,7 @@ browserTest(
 
       const sheet = page.locator('.sheet');
       await sheet.waitFor();
-      await sheet.getByRole('heading', { name: 'laptop is off.' }).waitFor();
+      await sheet.getByRole('heading', { name: 'laptop is off' }).waitFor();
       await sheet.getByText('Then: open laptop').waitFor();
       await captureShot(page, 'phone-wake-prompt');
 
@@ -284,7 +284,7 @@ browserTest(
       await page.evaluate(() => window.__LEGION_TEST_WAKE_CLOCK__.advance(180_000));
       await sheet.getByRole('heading', { name: 'laptop did not answer' }).waitFor({ timeout: 5_000 });
       await sheet
-        .getByText('It has been 3 minutes. It may need longer to start, or waking it may not be working.')
+        .getByText('It may need longer than 3 minutes, or waking it may not work.')
         .waitFor({ timeout: 5_000 });
       await sheet.getByRole('button', { name: 'Try again' }).waitFor();
       await captureShot(page, 'phone-wake-timeout');
@@ -313,7 +313,7 @@ browserTest(
       await sheet.getByRole('heading', { name: 'Waking laptop…' }).waitFor();
       await sheet.getByRole('button', { name: 'Stop waiting' }).click();
       await sheet.waitFor({ state: 'hidden' });
-      await page.locator('.machine.off', { hasText: 'laptop' }).getByText('Wake sent · waiting for it to answer').waitFor();
+      await page.locator('.machine.off', { hasText: 'laptop' }).getByText('Wake sent, waiting for it to answer').waitFor();
 
       await ctx.close();
     }

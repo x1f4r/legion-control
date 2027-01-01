@@ -331,7 +331,7 @@ test('errors.js hides CLI hints, backticks, config paths, and dotted tool names 
 
   // Plain mode: no CLI hint, no backticks, no dotted tool name.
   const plain = formatErrorForDisplay({ error: realBugErr, technical: false });
-  assert.equal(plain.heading, 'This machine did not understand the request. It may be running an older Legion.');
+  assert.equal(plain.heading, 'studio did not understand that. Updating its Legion may help.');
   assert.equal(plain.detail, null);
   assert.equal(plain.machinePrefix, '');
   assert.ok(!plain.heading.includes('fs.'));
@@ -356,14 +356,14 @@ test('errors.js hides CLI hints, backticks, config paths, and dotted tool names 
   // plainErrorMessage sanitizes toasts in plain mode.
   assert.equal(
     plainErrorMessage(realBugErr, 'Fallback.', { technical: false }),
-    plainMessageForCode('invalid_args'),
+    plainMessageForCode('invalid_args', { machine: 'studio' }),
   );
   assert.equal(
     plainErrorMessage({ code: 'denied', message: 'Principal "phone" (role "observer") may not call fs.remove' }, 'Fallback.', {
       technical: false,
       deviceNoun: 'phone',
     }),
-    'This phone is not allowed to do that here.',
+    "This machine doesn't let this phone do that.",
   );
 });
 

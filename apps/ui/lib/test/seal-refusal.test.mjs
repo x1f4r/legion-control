@@ -166,7 +166,7 @@ test('a seal refusal names its target, never the relay, in plain and technical t
   }
   assert.match(
     plainErrorMessage(own(RELAY_TOO_OLD)),
-    /^tower needs an update before it can pass a sealed connection along to studio\.$/,
+    /^tower needs a newer Legion to reach studio for you\.$/,
   );
   for (const refusal of REFUSALS.map(own)) {
     // Nothing was sent, so nothing may have run: the text never says otherwise.

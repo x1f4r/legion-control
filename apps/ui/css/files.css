@@ -541,13 +541,6 @@
   color: var(--dim);
 }
 
-.transfer-ctl {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-
 .folder-pager {
   display: grid;
   justify-items: center;

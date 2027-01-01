@@ -152,7 +152,7 @@ export function friendlyJobState(job, technical = false) {
 }
 
 /**
- * Formats a duration in plain English ("took 3 seconds", "took 2 minutes") or concise technical form.
+ * How long something took: "took 3 s", or just the exact figure in technical mode.
  */
 export function formatActivityDuration(seconds, technical = false) {
   if (!Number.isFinite(seconds) || seconds < 0) return '';
@@ -165,15 +165,7 @@ export function formatActivityDuration(seconds, technical = false) {
     if (mins < 60) return rem > 0 ? `${mins} min ${rem} s` : `${mins} min`;
     return formatDuration(seconds);
   }
-  const rounded = Math.round(seconds);
-  if (rounded < 1) return 'took under a second';
-  if (rounded < 60) return `took ${rounded} ${rounded === 1 ? 'second' : 'seconds'}`;
-  const mins = Math.round(seconds / 60);
-  if (mins < 60) return `took ${mins} ${mins === 1 ? 'minute' : 'minutes'}`;
-  const hours = Math.round(seconds / 3600);
-  if (hours < 24) return `took ${hours} ${hours === 1 ? 'hour' : 'hours'}`;
-  const days = Math.round(seconds / 86400);
-  return `took ${days} ${days === 1 ? 'day' : 'days'}`;
+  return seconds < 1 ? 'took under 1 s' : `took ${formatDuration(Math.round(seconds))}`;
 }
 
 export function formatFriendlyRelativeTime(value, nowMs = Date.now()) {
@@ -208,34 +200,26 @@ export function jobDurationSeconds(job) {
   return null;
 }
 
-export function formatActivitySubtitle(job, { includeMachine = true, technical = false, nowMs = Date.now() } = {}) {
-  const parts = [];
-  if (includeMachine && job.machine) parts.push(job.machine);
+/** Whether a job is still going. */
+export function isActiveJob(job) {
+  return job?.state === 'running' || job?.state === 'starting';
+}
 
-  const active = job.state === 'running' || job.state === 'starting';
-  if (active) {
-    if (job.created) {
-      const ago = formatFriendlyRelativeTime(job.created, nowMs);
-      if (ago) parts.push(includeMachine ? `started ${ago}` : `Started ${ago}`);
-    }
-  } else {
-    const when = job.finished || job.created;
-    if (when) {
-      const ago = formatFriendlyRelativeTime(when, nowMs);
-      if (ago) parts.push(includeMachine ? ago : capitalize(ago));
-    }
-    if (job.actor && !jobDurationSeconds(job)) {
-      parts.push(`by ${job.actor}`);
-    } else if (job.state !== 'cancelled' && job.state !== 'interrupted') {
-      const dur = jobDurationSeconds(job);
-      if (dur != null) {
-        const durText = formatActivityDuration(dur, technical);
-        if (durText) parts.push(durText);
-      }
-    }
-  }
-
-  return parts.join(' · ');
+/**
+ * The line under a past row: when, where, and how long it took when that was long enough to be news
+ * (always, in technical mode). "14:05 on tower, took 2 min", or "14:05 from tower" for a transfer.
+ */
+export function formatPastLine(job, { includeMachine = true, technical = false } = {}) {
+  const place = includeMachine && job?.machine ? `${job.kind === 'transfer' ? 'from' : 'on'} ${job.machine}` : '';
+  const dur = jobDurationSeconds(job);
+  const cutShort = job?.state === 'cancelled' || job?.state === 'interrupted';
+  let more = '';
+  if (job?.actor && !dur) more = `by ${job.actor}`;
+  else if (dur != null && !cutShort && (technical || dur >= 60)) more = formatActivityDuration(dur, technical);
+  const route = technical && job?.from && job?.to ? `${job.from} -> ${job.to}` : '';
+  return [[formatClock(job?.finished || job?.created), place].filter(Boolean).join(' '), more, route]
+    .filter(Boolean)
+    .join(', ');
 }
 
 function startOfLocalDay(ms) {
@@ -244,51 +228,100 @@ function startOfLocalDay(ms) {
   return d.getTime();
 }
 
+const DAY_MS = 86_400_000;
+
+// Whole days between two local dates. Rounding takes up the hour a clock change adds or removes.
+function daysBefore(ts, nowMs) {
+  return Math.round((startOfLocalDay(nowMs) - startOfLocalDay(ts)) / DAY_MS);
+}
+
+/** The day something happened: "Today", "Yesterday", "Tuesday", "3 June", or "3 June 2024". */
+export function formatDay(ts, nowMs = Date.now()) {
+  const days = daysBefore(ts, nowMs);
+  if (days <= 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  const date = new Date(ts);
+  if (days < 7) return date.toLocaleDateString('en-GB', { weekday: 'long' });
+  const sameYear = date.getFullYear() === new Date(nowMs).getFullYear();
+  return date.toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'long',
+    ...(sameYear ? {} : { year: 'numeric' }),
+  });
+}
+
+/** The time of day, in the clock this device uses (14:05 or 2:05 PM). */
+export function formatClock(value) {
+  const ts = typeof value === 'number' ? value : Date.parse(value || '');
+  if (!Number.isFinite(ts)) return '';
+  return new Date(ts).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+}
+
+/** A moment in a sentence: "14:05", "yesterday 14:05", "Tuesday 14:05", "3 June, 14:05". */
+export function formatMoment(value, nowMs = Date.now()) {
+  const ts = typeof value === 'number' ? value : Date.parse(value || '');
+  if (!Number.isFinite(ts)) return '';
+  const clock = formatClock(ts);
+  const days = daysBefore(ts, nowMs);
+  if (days <= 0) return clock;
+  const day = formatDay(ts, nowMs);
+  if (days === 1) return `yesterday ${clock}`;
+  return days < 7 ? `${day} ${clock}` : `${day}, ${clock}`;
+}
+
+const ACTIVE_TRANSFER_STATES = new Set(['running', 'queued', 'paused', 'cancelling']);
+
 /**
- * Groups activity entries into Running now, Today, Yesterday, and Earlier.
+ * One list out of the machines' jobs and this device's own transfers. A device transfer is wrapped
+ * as `{ _transfer, state, created, finished }`, with its state in a job's words.
+ */
+export function combineActivity(jobs, deviceTransfers = []) {
+  const out = [...(jobs || [])];
+  for (const t of deviceTransfers || []) {
+    const state = ACTIVE_TRANSFER_STATES.has(t.state)
+      ? 'running'
+      : t.state === 'done'
+        ? 'succeeded'
+        : t.state === 'failed'
+          ? 'failed'
+          : 'cancelled';
+    out.push({ _transfer: t, id: t.id, state, created: t.created, finished: t.finished });
+  }
+  return out;
+}
+
+/**
+ * Groups activity: what is running now, then one group for each day, newest first.
  */
 export function groupActivity(items, nowMs = Date.now()) {
   const running = [];
-  const today = [];
-  const yesterday = [];
-  const earlier = [];
-
-  const todayStart = startOfLocalDay(nowMs);
-  const yesterdayStart = todayStart - 86_400_000;
+  const days = new Map();
 
   for (const item of items || []) {
-    const active = item.state === 'running' || item.state === 'starting';
-    if (active) {
+    if (isActiveJob(item)) {
       running.push(item);
       continue;
     }
     const ts = Date.parse(item.finished || item.created || '');
-    if (!Number.isFinite(ts) || ts >= todayStart) {
-      today.push(item);
-    } else if (ts >= yesterdayStart) {
-      yesterday.push(item);
-    } else {
-      earlier.push(item);
-    }
+    const at = Number.isFinite(ts) ? Math.min(ts, nowMs) : nowMs;
+    const key = startOfLocalDay(at);
+    if (!days.has(key)) days.set(key, { key: String(key), label: formatDay(at, nowMs), items: [] });
+    days.get(key).items.push(item);
   }
 
   const byRecent = (a, b) =>
     String(b.finished || b.created || '').localeCompare(String(a.finished || a.created || ''));
+  // What runs keeps its place while it runs: the order is when each thing started.
   running.sort((a, b) => String(b.created || '').localeCompare(String(a.created || '')));
-  today.sort(byRecent);
-  yesterday.sort(byRecent);
-  earlier.sort(byRecent);
 
-  const groups = [];
-  if (running.length > 0) groups.push({ key: 'running', label: 'Running now', items: running });
-  if (today.length > 0) groups.push({ key: 'today', label: 'Today', items: today });
-  if (yesterday.length > 0) groups.push({ key: 'yesterday', label: 'Yesterday', items: yesterday });
-  if (earlier.length > 0) groups.push({ key: 'earlier', label: 'Earlier', items: earlier });
+  const groups = [...days.values()].sort((a, b) => Number(b.key) - Number(a.key));
+  for (const group of groups) group.items.sort(byRecent);
+  if (running.length > 0) groups.unshift({ key: 'running', label: 'Running now', items: running });
   return groups;
 }
 
 /**
- * Plain-word status phrase for a machine card header ("Idle", "Busy · 2 things running", "Busy · agents").
+ * Plain-word status phrase for a machine card header ("Idle", "Busy, 2 things running", "Busy, agents").
  */
 export function formatMachineStatusPhrase(machine, nowMs = Date.now(), { wakePending = false } = {}) {
   if (!machine) return '';
@@ -297,7 +330,7 @@ export function formatMachineStatusPhrase(machine, nowMs = Date.now(), { wakePen
     phrase = 'Checking…';
   } else if (!machine.reachable) {
     if (wakePending) {
-      phrase = 'Wake sent · waiting for it to answer';
+      phrase = 'Wake sent, waiting for it to answer';
     } else if (machine.lastSeenAt) {
       const seen = formatRelativeTime(machine.lastSeenAt, nowMs);
       phrase = seen ? `Last on ${seen}` : 'Off';
@@ -305,11 +338,11 @@ export function formatMachineStatusPhrase(machine, nowMs = Date.now(), { wakePen
       phrase = 'Off';
     }
   } else if (machine.runningJobs > 0) {
-    phrase = `Busy · ${machine.runningJobs} ${machine.runningJobs === 1 ? 'thing' : 'things'} running`;
+    phrase = `Busy, ${machine.runningJobs} ${machine.runningJobs === 1 ? 'thing' : 'things'} running`;
   } else if (machine.busy && Array.isArray(machine.busyReasons) && machine.busyReasons.length > 0) {
     const labels = machine.busyReasons.map(busyReasonLabel).filter(Boolean);
-    if (labels.length === 1) phrase = `Busy · ${labels[0]}`;
-    else if (labels.length > 1) phrase = `Busy · ${labels[0]} +${labels.length - 1}`;
+    if (labels.length === 1) phrase = `Busy, ${labels[0]}`;
+    else if (labels.length > 1) phrase = `Busy, ${labels[0]} +${labels.length - 1}`;
     else phrase = 'Busy';
   } else if (machine.busy) {
     phrase = 'Busy';
@@ -318,29 +351,29 @@ export function formatMachineStatusPhrase(machine, nowMs = Date.now(), { wakePen
   }
 
   if (machine.isLocalComputer && machine.name !== 'This computer') {
-    return phrase ? `This computer · ${phrase}` : 'This computer';
+    return phrase ? `This computer, ${phrase.charAt(0).toLowerCase()}${phrase.slice(1)}` : 'This computer';
   }
   return phrase;
 }
 
 /**
- * Plain-word subtitle for a machine's own detail header ("Busy · on for 11 hours", "Idle · on for 41 days").
+ * Plain-word subtitle for a machine's own detail header ("Busy, on for 11 hours", "Idle, on for 41 days").
  */
 export function formatMachineDetailSubtitle(machine, nowMs = Date.now(), { wakePending = false } = {}) {
   if (!machine) return '';
   if (machine.status === 'asking' || machine.asking) return 'Checking…';
   if (!machine.reachable) {
-    if (wakePending) return 'Wake sent · waiting for it to answer';
+    if (wakePending) return 'Wake sent, waiting for it to answer';
     if (machine.lastSeenAt) {
       const seen = formatRelativeTime(machine.lastSeenAt, nowMs);
-      if (seen) return `Off · last on ${seen}`;
+      if (seen) return `Off, last on ${seen}`;
     }
     return 'Off';
   }
   const lead = machine.busy ? 'Busy' : 'Idle';
   if (machine.sys?.uptime_s != null) {
     const up = formatFriendlyUptime(machine.sys.uptime_s);
-    if (up) return `${lead} · on for ${up}`;
+    if (up) return `${lead}, on for ${up}`;
   }
   return lead;
 }
@@ -376,7 +409,7 @@ export function formatMachinesHeaderSubtitle(machines, { cachedAt = null, nowMs 
   let text = parts.join(', ');
   if (cachedAt) {
     const asOf = formatRelativeTime(cachedAt, nowMs);
-    if (asOf) text = text ? `${text} · as of ${asOf}` : `As of ${asOf}`;
+    if (asOf) text = text ? `${text}, as of ${asOf}` : `As of ${asOf}`;
   }
   return text;
 }
@@ -426,7 +459,7 @@ export function formatCommandMeta(entry, technical = false) {
   const dur = entry.durationMs != null ? formatDurationMs(entry.durationMs) : '';
   if (technical) {
     const code = entry.exitCode != null ? `exit ${entry.exitCode}` : entry.status || '';
-    return [code, dur].filter(Boolean).join(' · ');
+    return [code, dur].filter(Boolean).join(', ');
   }
   const word =
     entry.status === 'running'
@@ -438,7 +471,7 @@ export function formatCommandMeta(entry, technical = false) {
           : entry.status === 'cancelled'
             ? 'Stopped'
             : 'Finished';
-  return [word, dur].filter(Boolean).join(' · ');
+  return [word, dur].filter(Boolean).join(', ');
 }
 
 /**
@@ -524,7 +557,7 @@ export function transferProgressPct(progressOrTransfer) {
 }
 
 /**
- * Plain-English remaining time estimate for an active transfer ("about 1 minute left").
+ * Time left in a transfer, coarse enough to hold still: "25 s left", "4 min left", "1 h 20 min left".
  */
 export function formatTransferEta(bytesDone, bytesTotal, rate) {
   if (!Number.isFinite(bytesDone) || !Number.isFinite(bytesTotal) || !Number.isFinite(rate) || rate <= 0) {
@@ -532,61 +565,30 @@ export function formatTransferEta(bytesDone, bytesTotal, rate) {
   }
   const remaining = Math.max(0, bytesTotal - bytesDone);
   if (remaining <= 0) return '';
-  const sec = Math.ceil(remaining / rate);
-  if (sec < 45) return `about ${Math.max(1, sec)} seconds left`;
-  const mins = Math.round(sec / 60);
-  if (mins < 60) return `about ${mins} ${mins === 1 ? 'minute' : 'minutes'} left`;
-  const hours = Math.round(sec / 3600);
-  return `about ${hours} ${hours === 1 ? 'hour' : 'hours'} left`;
+  const sec = remaining / rate;
+  if (sec < 5) return 'Almost done';
+  if (sec < 55) return `${Math.ceil(sec / 5) * 5} s left`;
+  return `${formatDuration(Math.max(1, Math.round(sec / 60)) * 60)} left`;
+}
+
+/** How much of a transfer is through: "244 of 840 MB", or the exact bytes in technical mode. */
+export function formatTransferAmount(progress, technical = false) {
+  const done = progress?.bytes_done || 0;
+  const total = progress?.bytes_total;
+  if (!Number.isFinite(total) || total <= 0) return done > 0 ? formatBytes(done) : '';
+  return technical ? `${done} of ${total} B` : formatBytePair(done, total);
+}
+
+/** "2 of 6 files" for a transfer of more than one file. */
+export function formatTransferFiles(progress) {
+  const total = progress?.files_total;
+  if (!Number.isFinite(total) || total <= 1) return '';
+  return `${progress.files_done || 0} of ${total} files`;
 }
 
 /**
- * Formats the subtitle for a machine-side transfer job (`kind === 'transfer'`).
- */
-export function formatTransferJobSubtitle(job, { includeMachine = true, technical = false, nowMs = Date.now() } = {}) {
-  if (!job) return '';
-  const active = job.state === 'running' || job.state === 'starting';
-  const p = job.progress;
-
-  if (active && p && Number.isFinite(p.bytes_total) && p.bytes_total > 0) {
-    const parts = [];
-    if (includeMachine && job.machine) parts.push(job.machine);
-    parts.push(
-      technical
-        ? `${formatBytes(p.bytes_done || 0)} / ${formatBytes(p.bytes_total)} (${p.bytes_done || 0} / ${p.bytes_total} B)`
-        : formatBytePair(p.bytes_done || 0, p.bytes_total),
-    );
-    const eta = formatTransferEta(p.bytes_done || 0, p.bytes_total, p.rate);
-    if (eta) parts.push(eta);
-    return parts.join(' · ');
-  }
-
-  if (job.state === 'failed' && job.error_summary && !technical) {
-    return job.error_summary;
-  }
-
-  const parts = [];
-  if (includeMachine && job.machine) {
-    parts.push(technical ? job.machine : `From ${job.machine}`);
-  }
-  const when = job.finished || job.created;
-  if (when) {
-    const ago = formatFriendlyRelativeTime(when, nowMs);
-    if (ago) parts.push(ago);
-  }
-  const dur = jobDurationSeconds(job);
-  if (dur != null && job.state !== 'cancelled' && job.state !== 'failed') {
-    const durText = formatActivityDuration(dur, technical);
-    if (durText) parts.push(durText);
-  }
-  if (technical && job.from && job.to) {
-    parts.push(`${job.from} -> ${job.to}`);
-  }
-  return parts.join(' · ');
-}
-
-/**
- * Plain title for a device-side transfer ("Downloading Beach.mp4", "Downloaded Tickets.pdf", "Uploading Photo.jpg").
+ * Plain title for a device-side transfer ("Downloading Beach.mp4", "Downloaded Tickets.pdf",
+ * "Uploading Photo.jpg to tower"). One that stopped is named for what it was meant to do.
  */
 export function formatDeviceTransferTitle(transfer, technical = false) {
   if (!transfer) return 'Transfer';
@@ -595,101 +597,66 @@ export function formatDeviceTransferTitle(transfer, technical = false) {
   if (technical) {
     return isUp ? `upload ${name} -> ${transfer.machine}:${transfer.path}` : `download ${transfer.machine}:${transfer.path}`;
   }
-  if (transfer.state === 'done') {
-    return isUp ? `Uploaded ${name}` : `Downloaded ${name}`;
+  const where = isUp && transfer.machine ? ` to ${transfer.machine}` : '';
+  switch (transfer.state) {
+    case 'done':
+      return `${isUp ? 'Uploaded' : 'Downloaded'} ${name}${where}`;
+    case 'running':
+    case 'queued':
+    case 'paused':
+      return `${isUp ? 'Uploading' : 'Downloading'} ${name}${where}`;
+    default:
+      return `${isUp ? 'Upload' : 'Download'} ${name}${where}`;
   }
-  if (transfer.state === 'cancelling') {
-    return `Cancelling ${name}`;
-  }
-  if (transfer.state === 'queued') {
-    return isUp ? `Waiting to upload ${name}` : `Waiting to download ${name}`;
-  }
-  return isUp ? `Uploading ${name} to ${transfer.machine}` : `Downloading ${name}`;
+}
+
+/** Why a device-side transfer stopped, in a sentence, or an empty string where nothing went wrong. */
+export function deviceTransferProblem(transfer, { deviceNoun = 'phone', technical = false } = {}) {
+  const st = transfer?.state;
+  if (st !== 'failed' && st !== 'cancelling') return '';
+  const fallback = st === 'failed' ? 'It stopped before it was done.' : 'Removing what was copied.';
+  const { error } = transfer;
+  if (!error) return fallback;
+  const named =
+    typeof error === 'object' ? { ...error, machine: error.machine || transfer.machine || null } : error;
+  return plainErrorMessage(named, fallback, { technical, deviceNoun });
+}
+
+/** The line under a past device-side transfer: "14:16 from tower, 310 KB". */
+export function formatPastTransferLine(transfer, technical = false) {
+  const place = transfer?.direction !== 'upload' && transfer?.machine ? `from ${transfer.machine}` : '';
+  const when = [formatClock(transfer?.finished || transfer?.created), place].filter(Boolean).join(' ');
+  if (transfer?.state !== 'done') return when;
+  const size = transfer.bytes_total;
+  return [
+    when,
+    technical ? transfer.localPath : '',
+    size ? (technical ? `${size} B` : formatBytes(size)) : '',
+    technical && transfer.hash ? transfer.hash.slice(0, 22) : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
 }
 
 /**
- * Plain or technical subtitle for a device-side transfer row.
- */
-export function formatDeviceTransferSubtitle(transfer, { deviceNoun = 'phone', technical = false, nowMs = Date.now() } = {}) {
-  if (!transfer) return '';
-  const isUp = transfer.direction === 'upload';
-  const destLabel = isUp ? `From this ${deviceNoun} to ${transfer.machine}` : `To this ${deviceNoun}`;
-
-  if (transfer.state === 'cancelling') {
-    const fallback = 'Removing partial files…';
-    if (!transfer.error) return fallback;
-    const errObj =
-      typeof transfer.error === 'object'
-        ? { ...transfer.error, machine: transfer.error.machine || transfer.machine || null }
-        : transfer.error;
-    return plainErrorMessage(errObj, fallback, { technical, deviceNoun });
-  }
-
-  if (transfer.state === 'running' || transfer.state === 'paused' || transfer.state === 'queued') {
-    const parts = [transfer.state === 'paused' ? 'Paused' : destLabel];
-    if (Number.isFinite(transfer.bytes_total) && transfer.bytes_total > 0) {
-      parts.push(
-        technical
-          ? `${transfer.bytes_done || 0} / ${transfer.bytes_total} B`
-          : formatBytePair(transfer.bytes_done || 0, transfer.bytes_total),
-      );
-    }
-    if (transfer.state === 'running') {
-      const eta = formatTransferEta(transfer.bytes_done || 0, transfer.bytes_total, transfer.rate);
-      if (eta) parts.push(eta);
-    }
-    return parts.join(' · ');
-  }
-
-  if (transfer.state === 'failed') {
-    const fallback = 'Stopped before finishing. Tap Resume to continue from where it stopped.';
-    const errObj =
-      transfer.error && typeof transfer.error === 'object'
-        ? { ...transfer.error, machine: transfer.error.machine || transfer.machine || null }
-        : transfer.error;
-    return plainErrorMessage(errObj, fallback, { technical, deviceNoun });
-  }
-
-  if (transfer.state === 'done') {
-    if (technical) {
-      return [
-        transfer.localPath || destLabel,
-        transfer.bytes_total ? `${transfer.bytes_total} B` : null,
-        transfer.hash ? transfer.hash.slice(0, 22) : null,
-      ]
-        .filter(Boolean)
-        .join(' · ');
-    }
-    if (!isUp && transfer.canOpen) {
-      return `${destLabel} · tap to open`;
-    }
-    const when = transfer.finished ? formatFriendlyRelativeTime(transfer.finished, nowMs) : '';
-    return [destLabel, when].filter(Boolean).join(' · ');
-  }
-
-  const when = transfer.finished || transfer.created;
-  return [destLabel, when ? formatFriendlyRelativeTime(when, nowMs) : null].filter(Boolean).join(' · ');
-}
-
-/**
- * State badge for a device-side transfer row.
+ * The word at the end of a device-side transfer's row, or an empty label where nothing is left to
+ * say: time left while it runs, and nothing once it is simply finished.
  */
 export function friendlyDeviceTransferState(transfer, technical = false) {
   const st = transfer?.state || '';
-  if (st === 'running') {
-    const pct = transferProgressPct(transfer);
-    return { label: pct != null ? `${pct}%` : 'Running', cls: 'running' };
-  }
-  if (st === 'queued') return { label: 'Queued', cls: 'running' };
+  if (st === 'running') return { label: transferProgressWord(transfer) || 'Starting', cls: 'running' };
+  if (st === 'queued') return { label: 'Waiting', cls: '' };
   if (st === 'paused') return { label: 'Paused', cls: '' };
-  if (st === 'cancelling') {
-    return {
-      label: technical ? 'cancelling' : 'Cancelling',
-      cls: transfer?.error ? 'failed' : '',
-    };
-  }
-  if (st === 'done') return { label: technical ? 'done' : 'Finished', cls: 'done' };
-  if (st === 'failed') return { label: technical ? 'failed' : 'Stopped', cls: 'failed' };
-  if (st === 'cancelled') return { label: technical ? 'cancelled' : 'Stopped', cls: '' };
-  return { label: st || 'Finished', cls: 'done' };
+  if (st === 'cancelling') return { label: 'Cancelling', cls: transfer?.error ? 'failed' : '' };
+  if (st === 'failed') return { label: technical ? 'Failed' : 'Stopped', cls: 'failed' };
+  if (st === 'cancelled') return { label: 'Cancelled', cls: '' };
+  return { label: '', cls: 'done' };
+}
+
+/** What is left of a running transfer, or how far it is while the speed is not known. */
+export function transferProgressWord(progress) {
+  const eta = formatTransferEta(progress?.bytes_done || 0, progress?.bytes_total, progress?.rate);
+  if (eta) return eta;
+  const pct = transferProgressPct(progress);
+  return pct != null ? `${pct}%` : '';
 }
