@@ -646,7 +646,7 @@ for (const [label, viewport] of mockViewports) {
     await maybeShot(p, `mock-${label}-dark-connections`);
 
     await p.getByRole('link', { name: 'Let a device in' }).click();
-    await p.getByText('Use the identity').waitFor();
+    await p.getByText('Same access as').waitFor();
     const inviteFormText = await p.locator('main.main').innerText();
     assert.ok(!inviteFormText.includes('policy.toml'), `Jargon leaked in plain invite screen: ${inviteFormText}`);
     await p.getByRole('button', { name: 'Make invite' }).click();

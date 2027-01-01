@@ -262,6 +262,7 @@
   margin-top: 0;
 }
 
+.settings-page > .field + .setting,
 .settings-page > * + .facts,
 .identity-change > .facts {
   margin-top: 14px;

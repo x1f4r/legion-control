@@ -537,7 +537,7 @@ export function InvitePage({
       ${machineField}
 
       <label class="field">
-        <span>${usesRoleName || !hasNameProp ? 'Name for this device' : 'Use the identity'}</span>
+        <span>${usesRoleName || role.trim() ? 'Name for this device' : 'Same access as'}</span>
         <input
           type="text"
           value=${activeLabel}
@@ -553,9 +553,7 @@ export function InvitePage({
           placeholder=${usesRoleName ? 'tablet' : defaultIdentity}
           required
         />
-        ${usesRoleName
-          ? null
-          : html`<small>A name ${where} already knows. The device gets the same access.</small>`}
+        ${usesRoleName || role.trim() ? null : html`<small>A name ${where} already knows.</small>`}
       </label>
 
       ${roleProp
