@@ -1033,9 +1033,9 @@ impl Fleet {
                         Ok::<_, ErrorBody>((pipe, speaks))
                     };
                     let first = reuse::first(
-                        speaks(Some(&found)),
+                        Box::pin(speaks(Some(&found))),
                         reuse::head_start(SINGLE_SYSTEM_TIMEOUT),
-                        speaks(None),
+                        Box::pin(speaks(None)),
                         |opened| matches!(opened, Ok((_, true))),
                     );
                     match unless_cancelled(&cancel, machine, first).await? {
@@ -2275,18 +2275,18 @@ impl Fleet {
                 };
                 let mut last_err = None;
                 for (index, candidate_os) in attempts.iter().copied().enumerate() {
-                    match self
-                        .open_over_ssh(
-                            machine,
-                            sys,
-                            target,
-                            program.as_deref(),
-                            candidate_os,
-                            timeout,
-                            &cancel,
-                        )
-                        .await
-                    {
+                    // On the heap, since it may hold two sessions that are opening at once, and the
+                    // main thread has 1 MiB of stack on Windows.
+                    let opened = Box::pin(self.open_over_ssh(
+                        machine,
+                        sys,
+                        target,
+                        program.as_deref(),
+                        candidate_os,
+                        timeout,
+                        &cancel,
+                    ));
+                    match opened.await {
                         Ok(session) => {
                             let learned_os = if session.info().hello.os == "windows" {
                                 RemoteOs::Windows
@@ -2363,9 +2363,9 @@ impl Fleet {
         };
         if let Some(found) = shared.take_if(|shared| shared.was_there()) {
             let first = reuse::first(
-                open(Some(&found)),
+                Box::pin(open(Some(&found))),
                 reuse::head_start(timeout),
-                open(None),
+                Box::pin(open(None)),
                 |opened| !matches!(opened, Err(OpenError::Unreachable { .. })),
             );
             let opened = match first.await {
@@ -2382,7 +2382,7 @@ impl Fleet {
                 return opened;
             }
         }
-        open(shared.as_ref()).await
+        Box::pin(open(shared.as_ref())).await
     }
 
     /// The connection `ssh` to `target` should share with other processes, if it may.
