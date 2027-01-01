@@ -333,17 +333,12 @@ impl TransferPlatform for IosTransferPlatform {
             let saved = if open_after_done {
                 // A folder for each, so the other app sees the file's own name.
                 let dir = self.cache_dir.join(sanitize_file_name(id));
-                let others = fs::read_dir(&self.cache_dir).into_iter().flatten();
-                for other in others.flatten() {
-                    prune_cache_dir(
-                        &other.path(),
-                        MAX_OPEN_EXTERNALLY_CACHE_FILES,
-                        MAX_OPEN_EXTERNALLY_CACHE_AGE,
-                        MAX_OPEN_EXTERNALLY_CACHE_BYTES,
-                    );
-                    // Only succeeds on an empty one.
-                    let _ = fs::remove_dir(other.path());
-                }
+                prune_cache_dir(
+                    &self.cache_dir,
+                    MAX_OPEN_EXTERNALLY_CACHE_FILES.saturating_sub(1),
+                    MAX_OPEN_EXTERNALLY_CACHE_AGE,
+                    MAX_OPEN_EXTERNALLY_CACHE_BYTES,
+                );
                 place_file_without_overwrite(part_path, &dir, file_name, true).await?
             } else {
                 place_file_without_overwrite(part_path, &self.downloads_dir, file_name, false)
