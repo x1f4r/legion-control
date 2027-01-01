@@ -385,13 +385,16 @@ On Linux and macOS, `legion` processes that follow each other share the SSH conn
 second command line, hook or script pays only for starting `legion` at the other end. The first
 `ssh` leaves its connection behind (`ControlMaster`, in `state/ssh/`), calls and bulk data each with
 one of their own. It ends two minutes after its last use and takes no new sessions after ten. Its
-name is a hash of the target and everything `ssh -G` resolves for it, so another alias or a changed
-configuration never ends up on it. One that was already there has to answer within a quarter of the
-connect timeout, at most 2.5 s, before anything is asked over it; otherwise it takes no more sessions
-and a new one is made, within the same call. Where the SSH configuration sets `ControlMaster`,
-`ControlPath` or a forwarding for the target, nothing is added. What a node relays for paired devices
-over `legion stream`, and the HTTP door's reads from other machines, keep connections of their own.
-`[ssh] reuse = false` in `node.toml` turns it off. Windows' `ssh` cannot do it.
+name is a hash of the target, everything `ssh -G` resolves for the call and the authentication agent,
+so another alias, another agent or a changed configuration never ends up on it. One that was already
+there has to answer within a quarter of the connect timeout, at most 2.5 s, before anything is asked
+over it; otherwise it takes no more sessions and a new one is made, within the same call and the same
+timeout. Nothing is added where the SSH configuration for the target sets `ControlMaster` or
+`ControlPath`, goes through a `ProxyJump` or `ProxyCommand`, or asks for something that belongs to one
+login: forwarding of ports, the agent, X11 or credentials, or a `LocalCommand`. What a node relays for
+paired devices over `legion stream`, and the HTTP door's reads from other machines, keep connections
+of their own. `[ssh] reuse = false` in `node.toml` turns it off; an explicit `ControlMaster no` does
+not, since `ssh` reports it like the default. Windows' `ssh` cannot do it.
 
 A call sent to a machine carries no target of its own: the machine that receives it runs it,
 whatever it calls itself, so two fleet files that disagree about names can never send a call to

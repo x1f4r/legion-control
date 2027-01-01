@@ -9,7 +9,6 @@ mod common;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use common::{Home, Run};
 use legion_tools::testing::sshd::{TestSshd, generate_ed25519_keypair, write_known_hosts};
@@ -98,15 +97,19 @@ impl Pair {
     }
 
     fn legion(&self, args: &[&str]) -> Run {
-        let bin = self.tower.home().join("bin");
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        self.tower
-            .run_command(self.tower.command(args).env("PATH", path), "")
+        self.legion_with_agent(args, "")
     }
 
-    /// Calls a tool on `pi` and says how long that took.
-    fn ask(&self) -> Duration {
-        let started = Instant::now();
+    fn legion_with_agent(&self, args: &[&str], agent: &str) -> Run {
+        let bin = self.tower.home().join("bin");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let mut command = self.tower.command(args);
+        command.env("PATH", path).env("SSH_AUTH_SOCK", agent);
+        self.tower.run_command(&mut command, "")
+    }
+
+    /// Calls a tool on `pi`.
+    fn ask(&self) {
         let run = self.legion(&["meta.whoami", "--on", "pi", "--json"]);
         assert_eq!(
             run.code,
@@ -117,7 +120,6 @@ impl Pair {
             self.sshd.logs()
         );
         assert_eq!(run.json()["node"], "pi");
-        started.elapsed()
     }
 
     /// How many connections `sshd` has let in.
@@ -127,8 +129,24 @@ impl Pair {
 
     fn sockets(&self) -> Vec<PathBuf> {
         std::fs::read_dir(self.tower.state().join("ssh"))
-            .map(|dir| dir.map(|entry| entry.unwrap().path()).collect())
+            .map(|dir| {
+                dir.map(|entry| entry.unwrap().path())
+                    .filter(|path| path.file_name().is_some_and(|name| name != "lock"))
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    /// Makes the connections look as old as the century.
+    fn age(&self) {
+        for socket in self.sockets() {
+            let touched = Command::new("touch")
+                .args(["-t", "200001010000"])
+                .arg(&socket)
+                .status()
+                .unwrap();
+            assert!(touched.success());
+        }
     }
 
     /// The processes that hold a connection of this test open.
@@ -179,6 +197,13 @@ fn calls_and_copies_that_follow_each_other_connect_once_each() {
         pair.ask();
     }
     assert_eq!(pair.connections(), 1, "{}", pair.sshd.logs());
+    // A configuration can depend on the command, so it is part of the question.
+    let calls = std::fs::read_to_string(&pair.calls).unwrap();
+    let question = calls.lines().next().unwrap();
+    assert!(
+        question.starts_with("-G ") && question.contains("legion rpc"),
+        "{calls}"
+    );
 
     // Bulk data has a connection of its own.
     let from = pair.tower.home().join("hello.txt");
@@ -204,13 +229,21 @@ fn calls_and_copies_that_follow_each_other_connect_once_each() {
 }
 
 #[test]
-fn two_names_for_one_machine_do_not_share() {
+fn other_names_keys_and_settings_do_not_share() {
     let Some(pair) = Pair::new() else { return };
     pair.ask();
     // `other` resolves to the same address, but what `ssh` was asked for is not the same.
     let run = pair.legion(&["meta.whoami", "--on", "other", "--json"]);
     assert!(run.stdout.contains("pi"), "{}{}", run.stdout, run.stderr);
     assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
+
+    // Another agent may hold other keys.
+    let whoami = ["meta.whoami", "--on", "pi", "--json"];
+    for _ in 0..2 {
+        let run = pair.legion_with_agent(&whoami, "/nonexistent/agent");
+        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+        assert_eq!(pair.connections(), 3, "{}", pair.sshd.logs());
+    }
 
     // The name again, after its configuration changed.
     let config = std::fs::read_to_string(&pair.ssh_config).unwrap();
@@ -219,7 +252,7 @@ fn two_names_for_one_machine_do_not_share() {
         format!("{config}  HostKeyAlias renamed\n"),
     )
     .unwrap();
-    let run = pair.legion(&["meta.whoami", "--on", "pi", "--json"]);
+    let run = pair.legion(&whoami);
     assert_ne!(
         run.code, 0,
         "the host key is not known under that name: {}",
@@ -245,10 +278,10 @@ fn a_dead_connection_is_replaced_within_the_call() {
     let silent = sessions(&pair);
     assert!(!silent.is_empty());
     Pair::signal("-STOP", &silent);
-    let took = pair.ask();
+    // All of it has to fit the time there is to reach a machine, so waiting too long fails here.
+    pair.ask();
     Pair::signal("-CONT", &silent);
     assert_eq!(pair.connections(), 3, "{}", pair.sshd.logs());
-    assert!(took < common::PATIENCE, "{took:?}");
     pair.ask();
     assert_eq!(pair.connections(), 3, "{}", pair.sshd.logs());
 
@@ -258,6 +291,40 @@ fn a_dead_connection_is_replaced_within_the_call() {
     pair.ask();
     pair.ask();
     assert_eq!(pair.connections(), 4, "{}", pair.sshd.logs());
+}
+
+#[test]
+fn callers_that_find_the_same_dead_connection_all_get_through() {
+    let Some(pair) = Pair::new() else { return };
+    pair.ask();
+    let silent = processes_of(&pair.sshd.pid().to_string());
+    assert!(!silent.is_empty());
+    Pair::signal("-STOP", &silent);
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| pair.ask());
+        }
+    });
+    Pair::signal("-CONT", &silent);
+    // One of them left a connection that is still good.
+    let made = pair.connections();
+    pair.ask();
+    assert_eq!(pair.connections(), made, "{}", pair.sshd.logs());
+}
+
+#[test]
+fn a_key_that_was_removed_is_noticed_once_the_connection_is_old() {
+    let Some(pair) = Pair::new() else { return };
+    pair.ask();
+    pair.age();
+    pair.ask();
+    assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
+
+    std::fs::write(pair.pi.home().join("authorized_keys"), "").unwrap();
+    pair.age();
+    let run = pair.legion(&["meta.whoami", "--on", "pi", "--json"]);
+    assert_ne!(run.code, 0, "{}", run.stdout);
+    assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
 }
 
 /// The children of `parent` and theirs.
@@ -299,6 +366,8 @@ fn nothing_is_shared_where_it_was_switched_off_or_set_up_already() {
         "ControlPath ~/mine-%C",
         "ControlMaster auto\n  ControlPath none",
         "LocalForward 127.0.0.1:1 127.0.0.1:1",
+        "ForwardAgent yes",
+        "PermitLocalCommand yes\n  LocalCommand true",
     ] {
         std::fs::write(&pair.ssh_config, format!("{config}  {own}\n")).unwrap();
         std::fs::write(&pair.calls, "").unwrap();

@@ -53,6 +53,18 @@ pub fn ssh_args(
     ])
 }
 
+/// The arguments of the `ssh` that runs `legion <subcommand>` on `target`.
+pub(crate) fn ssh_args_for(
+    target: &str,
+    os: RemoteOs,
+    subcommand: Subcommand,
+    program: Option<&str>,
+    connect_timeout: Duration,
+) -> Result<Vec<String>, ErrorBody> {
+    let remote_cmd = remote_command(os, subcommand, program)?;
+    ssh_args(target, connect_timeout.as_secs(), &remote_cmd)
+}
+
 /// Derives the command argv for `subcommand` from a `fleet.toml` `command` entry.
 ///
 /// For [`Subcommand::Rpc`] the argv is returned untouched. For [`Subcommand::Stream`], a trailing
@@ -111,21 +123,15 @@ impl Pipe {
         program: Option<&str>,
         connect_timeout: Duration,
     ) -> Result<Pipe, ErrorBody> {
-        Pipe::spawn_ssh_over(target, os, subcommand, program, connect_timeout, None)
+        let args = ssh_args_for(target, os, subcommand, program, connect_timeout)?;
+        Pipe::spawn_ssh_over(args, None)
     }
 
-    /// Like [`Pipe::spawn_ssh`], over the connection `shared` names when there is one.
+    /// Runs `ssh` with `args`, over the connection `shared` names when there is one.
     pub(crate) fn spawn_ssh_over(
-        target: &str,
-        os: RemoteOs,
-        subcommand: Subcommand,
-        program: Option<&str>,
-        connect_timeout: Duration,
+        args: Vec<String>,
         shared: Option<&Shared>,
     ) -> Result<Pipe, ErrorBody> {
-        let remote_cmd = remote_command(os, subcommand, program)?;
-        let timeout_secs = connect_timeout.as_secs().max(1);
-        let args = ssh_args(target, timeout_secs, &remote_cmd)?;
         match shared {
             // The connection outlives this process, so Ctrl-C in its terminal must not end it
             // under the sessions of others.

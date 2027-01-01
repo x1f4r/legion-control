@@ -24,7 +24,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::config::{FleetFile, MachineEntry, RemoteOs, ResolvedSystem, Transport};
-use crate::connector::{Pipe, Subcommand};
+use crate::connector::{Pipe, Subcommand, ssh_args_for};
 use crate::reuse::{self, Shared};
 use crate::session::{self, CallError, OpenError, Session};
 use crate::state::{ReportedNode, StateStore};
@@ -1010,42 +1010,34 @@ impl Fleet {
                 target, program, ..
             } => {
                 let os = resolved_os.unwrap_or(RemoteOs::Unix);
+                let program = program.as_deref();
+                let deadline = Instant::now() + SINGLE_SYSTEM_TIMEOUT;
                 let spawn = |shared: Option<&Shared>| {
+                    let left = deadline.saturating_duration_since(Instant::now());
                     Pipe::spawn_ssh_over(
-                        target,
-                        os,
-                        subcommand,
-                        program.as_deref(),
-                        SINGLE_SYSTEM_TIMEOUT,
+                        ssh_args_for(target, os, subcommand, program, left)?,
                         shared,
                     )
                 };
                 // `legion stream` speaks before it is asked; `legion rpc` does not, so a raw pipe
                 // to it could not tell a dead connection from a live one.
-                let shared = match (reuse, subcommand) {
-                    (true, Subcommand::Stream) => self.shared(target, subcommand).await,
-                    _ => None,
-                };
-                match shared {
-                    Some(shared) if shared.found => {
-                        let mut pipe =
-                            spawn(Some(&shared)).map_err(|err| err.with_machine(machine))?;
-                        let limit = reuse::first_answer_within(SINGLE_SYSTEM_TIMEOUT);
-                        let speaks = tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => return Err(connect_cancelled(machine)),
-                            speaks = pipe.speaks_within(limit) => speaks,
-                        };
-                        if speaks {
-                            Ok(pipe)
-                        } else {
-                            drop(pipe);
-                            shared.retire(target).await;
-                            spawn(Some(&shared))
-                        }
-                    }
-                    shared => spawn(shared.as_ref()),
+                let mut shared = None;
+                if reuse && subcommand == Subcommand::Stream {
+                    let args = ssh_args_for(target, os, subcommand, program, SINGLE_SYSTEM_TIMEOUT)
+                        .map_err(|err| err.with_machine(machine))?;
+                    let plan = self.shared(target, &args, subcommand);
+                    shared = unless_cancelled(&cancel, machine, plan).await?;
                 }
+                if let Some(found) = shared.take_if(|shared| shared.was_there()) {
+                    let mut pipe = spawn(Some(&found)).map_err(|err| err.with_machine(machine))?;
+                    let limit = reuse::first_answer_within(SINGLE_SYSTEM_TIMEOUT);
+                    if unless_cancelled(&cancel, machine, pipe.speaks_within(limit)).await? {
+                        return Ok(pipe);
+                    }
+                    drop(pipe);
+                    shared = unless_cancelled(&cancel, machine, found.retire(target)).await?;
+                }
+                spawn(shared.as_ref())
             }
         }
         .map_err(|err| err.with_machine(machine))
@@ -2256,123 +2248,120 @@ impl Fleet {
                         vec![first, first.other()]
                     }
                 };
-                let program = program.as_deref();
-                let mut shared = self.shared(target, Subcommand::Rpc).await;
-                if let Some(found) = shared.as_mut().filter(|shared| shared.found) {
-                    let limit = reuse::first_answer_within(timeout);
-                    let opened = Self::open_over_ssh(
-                        machine,
-                        sys,
-                        target,
-                        program,
-                        &attempts,
-                        Some(found),
-                        limit,
-                        &cancel,
-                    )
-                    .await;
-                    if !matches!(opened, Err(OpenError::Unreachable { .. })) {
-                        return opened;
+                let mut last_err = None;
+                for (index, candidate_os) in attempts.iter().copied().enumerate() {
+                    match self
+                        .open_over_ssh(
+                            machine,
+                            sys,
+                            target,
+                            program.as_deref(),
+                            candidate_os,
+                            timeout,
+                            &cancel,
+                        )
+                        .await
+                    {
+                        Ok(session) => {
+                            let learned_os = if session.info().hello.os == "windows" {
+                                RemoteOs::Windows
+                            } else {
+                                candidate_os
+                            };
+                            return Ok((session, Some(learned_os)));
+                        }
+                        Err(err @ OpenError::Unsupported(_))
+                        | Err(err @ OpenError::Cancelled(_)) => return Err(err),
+                        Err(OpenError::Unreachable {
+                            error,
+                            retry_other_os,
+                        }) => {
+                            let has_more = index + 1 < attempts.len();
+                            if !retry_other_os || !has_more {
+                                return Err(OpenError::Unreachable {
+                                    error,
+                                    retry_other_os,
+                                });
+                            }
+                            last_err = Some(error);
+                        }
                     }
-                    // The connection may be dead, or older than what was installed or changed on
-                    // the machine since. Nothing was asked over it yet, so a new one may.
-                    found.retire(target).await;
                 }
-                Self::open_over_ssh(
-                    machine,
-                    sys,
-                    target,
-                    program,
-                    &attempts,
-                    shared.as_ref(),
-                    timeout,
-                    &cancel,
-                )
-                .await
+                Err(OpenError::Unreachable {
+                    error: last_err.unwrap_or_else(|| {
+                        ErrorBody::new(
+                            ErrorCode::Unreachable,
+                            format!("Could not reach {machine} over ssh."),
+                        )
+                        .with_machine(machine)
+                    }),
+                    retry_other_os: false,
+                })
             }
         }
     }
 
-    /// Opens a session on `target` with the first of the `attempts` at its operating system that
-    /// works, over the connection `shared` names when there is one.
+    /// Opens a session on `target` as `os` within `timeout`: over the connection another process
+    /// left behind if there is one and it answers, or else over a new one.
     #[allow(clippy::too_many_arguments)]
     async fn open_over_ssh(
+        &self,
         machine: &str,
         sys: &ResolvedSystem,
         target: &str,
         program: Option<&str>,
-        attempts: &[RemoteOs],
-        shared: Option<&Shared>,
+        os: RemoteOs,
         timeout: Duration,
         cancel: &CancellationToken,
-    ) -> Result<(Session, Option<RemoteOs>), OpenError> {
-        let mut last_err = None;
-        for (index, candidate_os) in attempts.iter().copied().enumerate() {
-            let pipe = Pipe::spawn_ssh_over(
-                target,
-                candidate_os,
-                Subcommand::Rpc,
-                program,
-                timeout,
-                shared,
-            )
-            .map_err(|err| OpenError::Unreachable {
-                error: err.with_machine(machine),
-                retry_other_os: false,
-            })?;
-            match session::open_pipe(
-                pipe,
-                machine,
-                sys.explicit.then(|| sys.name.clone()),
-                timeout,
-                cancel.clone(),
-            )
-            .await
-            {
-                Ok(session) => {
-                    let learned_os = if session.info().hello.os == "windows" {
-                        RemoteOs::Windows
-                    } else {
-                        candidate_os
-                    };
-                    return Ok((session, Some(learned_os)));
-                }
-                Err(err @ OpenError::Unsupported(_)) | Err(err @ OpenError::Cancelled(_)) => {
-                    return Err(err);
-                }
-                Err(OpenError::Unreachable {
-                    error,
-                    retry_other_os,
-                }) => {
-                    let has_more = index + 1 < attempts.len();
-                    if !retry_other_os || !has_more {
-                        return Err(OpenError::Unreachable {
-                            error,
-                            retry_other_os,
-                        });
-                    }
-                    last_err = Some(error);
-                }
+    ) -> Result<Session, OpenError> {
+        let deadline = Instant::now() + timeout;
+        let open = async |shared: Option<&Shared>, limit: Duration| {
+            let pipe = ssh_args_for(target, os, Subcommand::Rpc, program, limit)
+                .and_then(|args| Pipe::spawn_ssh_over(args, shared))
+                .map_err(|err| OpenError::Unreachable {
+                    error: err.with_machine(machine),
+                    retry_other_os: false,
+                })?;
+            let system = sys.explicit.then(|| sys.name.clone());
+            session::open_pipe(pipe, machine, system, limit, cancel.clone()).await
+        };
+        let mut shared = match ssh_args_for(target, os, Subcommand::Rpc, program, timeout) {
+            Ok(args) => {
+                let plan = self.shared(target, &args, Subcommand::Rpc);
+                unless_cancelled(cancel, machine, plan)
+                    .await
+                    .map_err(OpenError::Cancelled)?
             }
+            // Said when it is spawned.
+            Err(_) => None,
+        };
+        if let Some(found) = shared.take_if(|shared| shared.was_there()) {
+            let opened = open(Some(&found), reuse::first_answer_within(timeout)).await;
+            if !matches!(opened, Err(OpenError::Unreachable { .. })) {
+                return opened;
+            }
+            // The connection may be dead, or older than what was installed or changed on the
+            // machine since. Nothing was asked over it yet, so a new one may.
+            shared = unless_cancelled(cancel, machine, found.retire(target))
+                .await
+                .map_err(OpenError::Cancelled)?;
         }
-        Err(OpenError::Unreachable {
-            error: last_err.unwrap_or_else(|| {
-                ErrorBody::new(
-                    ErrorCode::Unreachable,
-                    format!("Could not reach {machine} over ssh."),
-                )
-                .with_machine(machine)
-            }),
-            retry_other_os: false,
-        })
+        let left = deadline.saturating_duration_since(Instant::now());
+        open(shared.as_ref(), left).await
     }
 
     /// The connection `ssh` to `target` should share with other processes, if it may.
-    async fn shared(&self, target: &str, subcommand: Subcommand) -> Option<Shared> {
+    async fn shared(
+        &self,
+        target: &str,
+        args: &[String],
+        subcommand: Subcommand,
+    ) -> Option<Shared> {
         reuse::plan(
             &self.inner.config,
             &self.inner.state_dir,
             target,
+            args,
             subcommand,
         )
         .await
@@ -3818,6 +3807,19 @@ impl Fleet {
         }
         self.query_remote_effect(direct_machine, direct_entry, tool, cancel)
             .await
+    }
+}
+
+/// Waits for `work` on a connection to `machine`, or gives it up when the caller does.
+async fn unless_cancelled<T>(
+    cancel: &CancellationToken,
+    machine: &str,
+    work: impl Future<Output = T>,
+) -> Result<T, ErrorBody> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(connect_cancelled(machine)),
+        done = work => Ok(done),
     }
 }
 
