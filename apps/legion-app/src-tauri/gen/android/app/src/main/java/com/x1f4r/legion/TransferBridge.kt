@@ -408,7 +408,7 @@ object TransferBridge {
     if (!cacheDir.exists() && !cacheDir.mkdirs()) {
       throw IllegalStateException("Could not create open-externally cache directory.")
     }
-    TransferPathPolicy.pruneCacheDirectory(cacheDir)
+    TransferPathPolicy.pruneCacheDirectory(cacheDir, incomingBytes = partFile.length())
 
     val destFile = TransferPathPolicy.createUniqueCacheFile(cacheDir, transferId, fileName)
     try {

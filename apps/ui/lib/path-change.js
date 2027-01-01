@@ -1,7 +1,7 @@
 // Unified device-local path-change and path-removal updates across Files stores, resume positions,
 // live audio playback, and active routes.
 
-import { baseFileName, parentFilePath } from './files.js';
+import { baseFileName, isUnixPath, parentFilePath } from './files.js';
 import {
   renamePathInRecents,
   removePathFromRecents,
@@ -25,7 +25,7 @@ function isWindowsUncPath(p) {
 function trimTrailingSeps(p) {
   if (!p || p === '/' || p === '~') return p;
   if (isWindowsDrivePath(p) && p.length === 3) return p;
-  const trimmed = p.replace(/[\\/]+$/, '');
+  const trimmed = p.replace(isUnixPath(p) ? /\/+$/ : /[\\/]+$/, '');
   if (!trimmed) return '/';
   if (isWindowsDrivePath(p) && trimmed.length === 2) return p.slice(0, 3);
   return trimmed;
@@ -143,7 +143,7 @@ export function rewriteMatchedPath(candidate, from, to, isDir = false) {
     (isWindowsDrivePath(cleanTo) || isWindowsUncPath(cleanTo) || cleanTo.startsWith('~\\')) &&
     (cleanTo.includes('\\') || String(candidate).includes('\\'));
   const sep = useBackslash ? '\\' : '/';
-  const base = cleanTo.endsWith('/') || cleanTo.endsWith('\\') ? cleanTo : `${cleanTo}${sep}`;
+  const base = (isUnixPath(cleanTo) ? /\/$/ : /[\\/]$/).test(cleanTo) ? cleanTo : `${cleanTo}${sep}`;
   return `${base}${remaining.join(sep)}`;
 }
 

@@ -985,6 +985,11 @@ export function isWindowsPath(filePath) {
   return typeof filePath === 'string' && (/^[A-Za-z]:[\\/]/.test(filePath) || /^[A-Za-z]:$/.test(filePath) || filePath.startsWith('\\\\'));
 }
 
+/** Whether only `/` parts the folders of a path. To Unix a backslash is a character like any other. */
+export function isUnixPath(filePath) {
+  return typeof filePath === 'string' && /^~?\//.test(filePath);
+}
+
 /** The share a UNC path lies on, such as `\\nas\media`. The server above it is no folder. */
 function uncShare(filePath) {
   return filePath.match(/^\\\\[^\\]+\\+[^\\]+/)?.[0] || null;
@@ -994,8 +999,7 @@ export function baseFileName(filePath) {
   if (!filePath || typeof filePath !== 'string') return '';
   if (filePath === '/' || filePath === '~') return filePath;
   if (/^[A-Za-z]:\\?$/.test(filePath)) return filePath.slice(0, 2);
-  // To Unix a backslash is a character like any other.
-  if (/^~?\//.test(filePath)) return filePath.replace(/\/+$/, '').split('/').pop();
+  if (isUnixPath(filePath)) return filePath.replace(/\/+$/, '').split('/').pop();
   const cleaned = filePath.replace(/[/\\]+$/, '');
   const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
   return idx === -1 ? cleaned : cleaned.slice(idx + 1);

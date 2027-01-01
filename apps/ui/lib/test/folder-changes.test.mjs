@@ -52,6 +52,8 @@ test('normalizeFolderPath preserves Unix, tilde, and Windows drive roots', () =>
   assert.equal(normalizeFolderPath('~'), '~');
   assert.equal(normalizeFolderPath('/'), '/');
   assert.equal(normalizeFolderPath('/home/me/Photos///'), '/home/me/Photos');
+  assert.equal(normalizeFolderPath('/home/me/odd\\'), '/home/me/odd\\');
+  assert.equal(normalizeFolderPath('~\\Docs\\'), '~\\Docs');
   assert.equal(normalizeFolderPath('C:\\'), 'C:\\');
   assert.equal(normalizeFolderPath('C:\\Users\\me\\Docs\\'), 'C:\\Users\\me\\Docs');
 });

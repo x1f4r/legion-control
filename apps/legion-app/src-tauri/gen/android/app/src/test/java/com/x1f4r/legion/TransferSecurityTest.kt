@@ -257,6 +257,19 @@ class TransferSecurityTest {
     assertFalse(files[2].exists())
     assertTrue(files[3].exists())
     assertTrue(files[4].exists())
+
+    // A file about to join them counts as well, and one over the limit is opened alone.
+    fun prune(incoming: Long) = TransferPathPolicy.pruneCacheDirectory(
+      dir = cacheDir,
+      nowMs = now,
+      maxCount = 3,
+      maxTotalBytes = 2500L,
+      incomingBytes = incoming,
+    )
+    assertEquals(0, prune(500L))
+    assertEquals(1, prune(600L))
+    assertTrue(files[4].exists())
+    assertEquals(1, prune(9000L))
   }
 
   @Test

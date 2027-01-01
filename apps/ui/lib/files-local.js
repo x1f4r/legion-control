@@ -1,6 +1,6 @@
 // Move and copy within one machine: the machine does it itself, at once, with no transfer.
 
-import { buildTransferDestination, folderDisplayName, localSendResultToast, parentFilePath } from './files.js';
+import { baseFileName, buildTransferDestination, folderDisplayName, isUnixPath, localSendResultToast, parentFilePath } from './files.js';
 
 /**
  * Moves or copies `items` into `targetDir` on `machine`, one after another, and tells the folders
@@ -33,7 +33,7 @@ export async function sendWithinMachine({
   for (let idx = 0; idx < items.length; idx += 1) {
     const item = items[idx];
     const to = buildTransferDestination(targetDir, item.path);
-    const name = item.name || to.split(/[\\/]/).pop();
+    const name = item.name || baseFileName(to);
     if (to === item.path) {
       skipped.push(name);
       continue;
@@ -86,7 +86,8 @@ export async function sendWithinMachine({
 export function canDropInto(target, items) {
   if (!target || !items?.length) return false;
   return items.every((item) => {
-    const inside = target === item.path || target.startsWith(`${item.path}/`) || target.startsWith(`${item.path}\\`);
+    const inside = target === item.path || target.startsWith(`${item.path}/`)
+      || (!isUnixPath(item.path) && target.startsWith(`${item.path}\\`));
     return !inside && parentFilePath(item.path) !== target;
   });
 }

@@ -40,5 +40,7 @@ test('a folder takes a drop only when that would change something', () => {
   assert.equal(canDropInto('/home/me/Films 2', [folder]), true);
   assert.equal(canDropInto('/home/me', [folder]), false);
   assert.equal(canDropInto('C:\\Users\\me\\Films\\Old', [{ path: 'C:\\Users\\me\\Films', kind: 'dir' }]), false);
+  // To Unix this is another folder beside Films, not one inside it.
+  assert.equal(canDropInto('/home/me/Films\\Old', [folder]), true);
   assert.equal(canDropInto('/home/me/Docs', []), false);
 });
