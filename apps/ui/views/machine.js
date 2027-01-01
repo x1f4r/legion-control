@@ -268,15 +268,20 @@ export function MachineDetail({
 
   if (current === 'command') {
     const runs = commandRuns?.byMachine?.[machine.name] || [];
-    const stream = away && runs.length === 0 ? away : html`
-      <${CommandStream}
-        machine=${machine}
-        runs=${runs}
-        technical=${technical}
-        allowedSet=${allowedSet}
-        nodeInfo=${nodeInfo}
-        onOpenJob=${openJob}
-      />
+    const stream = html`
+      ${away && runs.length === 0
+        ? null
+        : html`
+            <${CommandStream}
+              machine=${machine}
+              runs=${runs}
+              technical=${technical}
+              allowedSet=${allowedSet}
+              nodeInfo=${nodeInfo}
+              onOpenJob=${openJob}
+            />
+          `}
+      ${away}
     `;
     // On a phone the line is docked above the navigation (see `app.js`).
     if (!wide) return stream;

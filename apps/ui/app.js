@@ -968,6 +968,8 @@ function App() {
     watchDialogHistory();
     window.addEventListener('hashchange', syncRoute);
     window.addEventListener('popstate', onPopState);
+    // A link followed while this was starting.
+    if (window.location.hash !== lastHashRef.current) syncRoute();
     return () => {
       window.removeEventListener('hashchange', syncRoute);
       window.removeEventListener('popstate', onPopState);
