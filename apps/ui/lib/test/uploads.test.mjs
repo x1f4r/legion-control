@@ -159,12 +159,14 @@ test('groupUploads makes one row per loose file and per folder, and refuses path
     { path: 'alone/' },
     { file: a, path: '../evil/a.txt' },
     { file: a, path: 'trip/../../evil.txt' },
+    // As Chrome gives a file "a\\b.txt" of a chosen folder.
+    Object.assign(fileOf('a\\b.txt', bytesOf(1)), { webkitRelativePath: 'trip/day 2/a/b.txt' }),
   ]);
   assert.deepEqual(
     groups.map((g) => [g.name, g.folder, g.files.map((f) => f.parts.join('/')), g.dirs?.map((d) => d.join('/'))]),
     [
       ['a.txt', false, [''], undefined],
-      ['trip', true, ['day 1/a.txt', 'b.txt'], ['empty']],
+      ['trip', true, ['day 1/a.txt', 'b.txt', 'day 2/a\\b.txt'], ['empty']],
       ['alone', true, [], []],
     ],
   );

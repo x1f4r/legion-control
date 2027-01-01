@@ -271,10 +271,13 @@ function listNames(names, count = names.length) {
   return `${shown.slice(0, -1).join(', ')} and ${shown.at(-1)}`;
 }
 
-/** Whether `saved` is `original` with the number a taken name gets, as "a (2).txt" is of "a.txt". */
+/**
+ * Whether `saved` is `original` with the number a taken name gets, as "a (2).txt" is of "a.txt". A
+ * long name is cut to make room for the number.
+ */
 function isNumbered({ original, saved }) {
-  const parts = /^(.*) \(\d+\)(.*)$/s.exec(saved);
-  return Boolean(parts) && parts[1] + parts[2] === original;
+  const [, start, end] = /^(.*) \(\d+\)(.*)$/s.exec(saved) || [];
+  return start !== undefined && start.length + end.length <= original.length && original.startsWith(start) && original.endsWith(end);
 }
 
 /**

@@ -382,6 +382,10 @@ doorTest('sends a chosen folder with its tree', async ({ page, server, machine }
   fs.mkdirSync(path.join(trip, 'day 1'), { recursive: true });
   fs.writeFileSync(path.join(trip, 'day 1', 'a.txt'), 'one');
   fs.writeFileSync(path.join(trip, 'b.txt'), 'two');
+  // Names that are hard for some system on the way, the longest included.
+  const odd = ['.env', `${'x'.repeat(251)}.txt`, `${'日'.repeat(83)}.txt`];
+  if (process.platform !== 'win32') odd.push('Scan 10:20.pdf', 'c\\d.txt', 'CON', 'end.');
+  for (const name of odd) fs.writeFileSync(path.join(trip, name), name);
   await signIn(page, server.url, machine.token);
   await makeLink(page);
   const choosing = page.waitForEvent('filechooser');
@@ -394,4 +398,6 @@ doorTest('sends a chosen folder with its tree', async ({ page, server, machine }
   const arrived = path.join(machine.user, 'inbox', 'trip');
   assert.equal(fs.readFileSync(path.join(arrived, 'day 1', 'a.txt'), 'utf8'), 'one');
   assert.equal(fs.readFileSync(path.join(arrived, 'b.txt'), 'utf8'), 'two');
+  for (const name of odd) assert.equal(fs.readFileSync(path.join(arrived, name), 'utf8'), name);
+  assert.equal(fs.readdirSync(arrived).length, odd.length + 2);
 });

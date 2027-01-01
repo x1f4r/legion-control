@@ -153,6 +153,7 @@ test('what cannot be read of a drop is named, and the rest is offered', async ()
   offer(some.files, some.unread);
   const held = await share.pending();
   assert.deepEqual([held.count, held.totalBytes, held.skipped, held.unread], [1, 2, 2, ['trip/locked', 'trip/b']]);
+  assert.equal(held.items[0].folder, true);
   const none = await readFiles(drop(folder('locked')));
   offer(none.files, none.unread);
   assert.equal(shown(), 2);

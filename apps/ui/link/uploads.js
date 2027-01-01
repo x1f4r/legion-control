@@ -88,6 +88,17 @@ const notSent = () => ({ sent: 0, done: false, part: null, unsure: false, maybe:
 const entryOf = (file, parts) => ({ file, parts, source: [...parts], ...notSent() });
 
 /**
+ * Where a file lies in the folder that was chosen. Chrome turns each backslash of that path into a
+ * "/", and only the file's own name still has it.
+ */
+function pathOf(file) {
+  const name = file?.name || '';
+  const path = file?.webkitRelativePath || name;
+  const last = `/${name.replaceAll('\\', '/')}`;
+  return path.endsWith(last) ? path.slice(0, 1 - last.length) + name : path;
+}
+
+/**
  * Sorts what a person chose into what becomes one row each: a loose file, or a whole folder.
  * Takes `File`s, `{ file, path }` with a path relative to the folder dropped, and `{ path }` alone
  * for an empty folder.
@@ -97,7 +108,7 @@ export function groupUploads(files) {
   const folders = new Map();
   for (const item of files || []) {
     const file = item?.file || (typeof item?.slice === 'function' ? item : null);
-    const relative = item?.path || file?.webkitRelativePath || file?.name || '';
+    const relative = item?.path || pathOf(file);
     const parts = String(relative).split('/').filter((part) => part && part !== '.');
     if (parts.length === 0 || parts.includes('..')) continue;
     if (file && parts.length === 1) {

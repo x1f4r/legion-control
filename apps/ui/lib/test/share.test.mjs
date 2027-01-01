@@ -448,6 +448,7 @@ test('a name the machine could not take is not said to have been taken', () => {
   };
   assert.deepEqual(done(['c\\d.txt'], ['c_d.txt']), ['c\\d.txt in Downloads', 'Saved as c_d.txt.']);
   assert.deepEqual(done(['a (1).txt'], ['a (1) (2).txt']), ['a (1) (2).txt in Downloads', 'a (1).txt already existed there.']);
+  assert.equal(done(['abcdef.txt'], ['abc (2).txt'])[1], 'abcdef.txt already existed there.');
   assert.equal(done(['a', 'x?', '.env'], ['a (2)', 'x_', '.env'])[1], 'a already existed there and was saved as a (2). x? was saved as x_.');
   assert.equal(done(['a?', 'x?'], ['a_', 'x_'])[1], "2 names can't be used on winbox and were changed.");
   // What a folder holds is not the folder.

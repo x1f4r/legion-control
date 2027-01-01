@@ -283,6 +283,10 @@ test('observeDeviceTransfers and observeTransferJobs announce nothing on cancell
   stepTransfers([{ ...baseUp, state: 'cancelling' }]);
   stepTransfers([{ ...baseUp, state: 'cancelled' }]);
   assert.equal(events.length, 0, 'Cancelling and cancelled uploads must announce nothing');
+  // A folder of which some files were refused: the rest is there.
+  stepTransfers([{ ...baseUp, id: 'up-part', state: 'running' }]);
+  stepTransfers([{ ...baseUp, id: 'up-part', state: 'failed', unsent: { count: 1, total: 3 } }]);
+  assert.equal(events.splice(0).length, 1);
 
   // Background transfer job: running -> cancelling -> cancelled announces nothing.
   const seenJobs = new Map();
