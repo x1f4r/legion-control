@@ -121,8 +121,6 @@ export function detectDeviceNoun(linkKind, userAgent = '', width = 0) {
     return /Mobile/i.test(ua) || (width > 0 && width < 720) ? 'phone' : 'tablet';
   }
   if (/iPhone|iPod|Mobile/i.test(ua)) return 'phone';
-  // A small window does not make a phone of a computer.
-  if (/Windows|Macintosh|X11/i.test(ua) && !/Touch/i.test(ua)) return 'computer';
   if (width > 0 && width < 600) return 'phone';
   if (width >= 600 && width < 1024 && /Touch/i.test(ua)) return 'tablet';
   return 'computer';

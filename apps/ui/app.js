@@ -467,8 +467,9 @@ function App() {
   const wakeControllerRef = useRef(null);
 
   const deviceNoun = useMemo(
-    () => detectDeviceNoun(link.kind, typeof navigator !== 'undefined' ? navigator.userAgent : '', viewportWidth),
-    [link.kind, viewportWidth],
+    () => link.deviceNoun
+      || detectDeviceNoun(link.kind, typeof navigator !== 'undefined' ? navigator.userAgent : '', viewportWidth),
+    [link, viewportWidth],
   );
 
   const updateSettings = useCallback((patch) => {
