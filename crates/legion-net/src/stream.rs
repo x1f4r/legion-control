@@ -2761,13 +2761,14 @@ fn stat<W: Write>(
 /// A file's blocks, and the hash of the whole from the same reading.
 type ReadWhole = (FileBlocks, Hash);
 
-/// What a manifest says of the file at `path`, and what `read` found in it if both are of the same
-/// state of the file. One that could not be read in blocks, or changed meanwhile, if only its time,
-/// is hashed without them.
+/// What a manifest says of the file at `path`, and what `read` found in it, both of the same state of
+/// the file. When it changed meanwhile, if only its time, it is read once more. One that changes
+/// again, or cannot be read in blocks, is hashed as it is without them, and then a file that is being
+/// written to shows only in the transfer, which checks its size and the hash of what arrived.
 fn look_at_file(
     path: &Path,
     hash: bool,
-    read: impl FnOnce() -> Option<ReadWhole>,
+    mut read: impl FnMut() -> Option<ReadWhole>,
 ) -> legion_xfer::Result<(Option<Entry>, Option<ReadWhole>)> {
     let list = |checksum| {
         let options = ManifestOptions {
@@ -2776,7 +2777,10 @@ fn look_at_file(
         };
         legion_xfer::manifest::build(path, &options).map(|listed| listed.entries.into_iter().next())
     };
-    if hash && let Some(read) = read() {
+    for _ in 0..2 {
+        let Some(read) = hash.then(&mut read).flatten() else {
+            break;
+        };
         let entry = list(false)?;
         if entry
             .as_ref()
@@ -5571,34 +5575,47 @@ mod tests {
         unicode_normalizing: true,
     };
 
-    /// Hashing a big file takes a while. When only its time changes meanwhile it still has the hash it
-    /// has without blocks, and when it is written to, the one of what it holds then.
+    /// Hashing a big file takes a while. When it changes meanwhile, if only its time, what is said of
+    /// it is what it holds afterwards, with its blocks unless it changes each time it is read.
     #[test]
     fn a_file_that_changes_while_its_blocks_are_read_is_still_hashed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.bin");
         let block = MIN_BLOCK_LEN;
         let old = vec![1; 3 * usize::try_from(block).unwrap()];
-        let new = vec![2; old.len()];
-        for (after, meanwhile) in [(&old, None), (&old, Some(&old)), (&new, Some(&new))] {
+        let touch = |minutes: u64| {
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            let time = SystemTime::now() + Duration::from_secs(60 * minutes);
+            file.set_modified(time).unwrap();
+        };
+        for (changes, appended) in [(0, ""), (1, ""), (1, "more"), (2, ""), (2, "more")] {
             fs::write(&path, &old).unwrap();
+            let mut reads = 0u64;
             let (entry, read) = look_at_file(&path, true, || {
                 let read = FileBlocks::read_whole(&path, block).unwrap();
-                if let Some(data) = meanwhile {
-                    fs::write(&path, data).unwrap();
-                    let time = SystemTime::now() + Duration::from_secs(60);
-                    let file = fs::File::options().write(true).open(&path).unwrap();
-                    file.set_modified(time).unwrap();
+                reads += 1;
+                if reads <= changes {
+                    let mut file = fs::File::options().append(true).open(&path).unwrap();
+                    file.write_all(appended.as_bytes()).unwrap();
+                    drop(file);
+                    touch(reads);
                 }
                 read
             })
             .unwrap();
-            assert_eq!(read.is_some(), meanwhile.is_none());
+            let what = format!("{changes} changes, {appended:?} appended");
+            assert_eq!(read.is_some(), changes < 2, "{what}");
+            let now = fs::read(&path).unwrap();
             let entry = entry.unwrap();
+            assert_eq!(entry.size, now.len() as u64, "{what}");
+            let (after, _) = look_at_file(&path, false, || None).unwrap();
+            assert_eq!(entry.mtime, after.unwrap().mtime, "{what}");
+            if let Some((blocks, _)) = &read {
+                let whole = FileBlocks::read(&path, block, u64::MAX).unwrap();
+                assert_eq!(blocks.hashes, whole.hashes, "{what}");
+            }
             let hash = read.map(|(_, hash)| hash).or(entry.hash);
-            assert_eq!(hash, Some(legion_xfer::hash::hash_bytes(after)));
-            let (now, _) = look_at_file(&path, false, || None).unwrap();
-            assert_eq!(entry.mtime, now.unwrap().mtime);
+            assert_eq!(hash, Some(legion_xfer::hash::hash_bytes(&now)), "{what}");
         }
     }
 
