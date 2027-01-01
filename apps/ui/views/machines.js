@@ -89,12 +89,15 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now 
 
 function OffRow({ machine, selected, canWake, wakePending, now, onEnsureAwake }) {
   const href = routeHref({ section: 'machines', machine: machine.name, tab: 'overview' });
-  const showWake = !wakePending && machine.canWake && canWake;
+  const refused = machineRefused(machine);
+  const mayWake = machine.canWake && canWake && !refused;
+  // An open machine offers it in its own pane.
+  const showWake = mayWake && !wakePending && !selected;
   // The group says "No access" for all of them.
-  const state = machineRefused(machine) && !wakePending ? null : formatMachineRowState(machine, now, { wakePending });
+  const state = refused && !wakePending ? null : formatMachineRowState(machine, now, { wakePending });
 
   function handleOpen(e) {
-    if (machine.canWake && canWake && onEnsureAwake) {
+    if (mayWake && onEnsureAwake) {
       e.preventDefault();
       onEnsureAwake(machine, {
         kind: 'screen',
@@ -110,7 +113,7 @@ function OffRow({ machine, selected, canWake, wakePending, now, onEnsureAwake })
     <div class=${['machine off', wakePending ? 'waking' : '', selected ? 'selected' : ''].filter(Boolean).join(' ')}>
       <a class="machine-link" href=${href} aria-current=${selected ? 'true' : undefined} onClick=${handleOpen}>
         <strong class="machine-name"><${MachineName} name=${machine.name} /></strong>
-        <span class="machine-aside">Off </span>
+        <span class="machine-aside">${refused ? 'No access ' : 'Off '}</span>
         ${state ? html`<span class="machine-word">${state}</span>` : null}
       </a>
       ${showWake
@@ -242,6 +245,8 @@ export function MachinesView({
   allowedSet,
   settings,
   files,
+  projects = null,
+  onScreenRefresh = null,
   wakePendingSet,
   onEnsureAwake,
   onRefresh,
@@ -381,7 +386,9 @@ export function MachinesView({
 
     let rightLabel = null;
     if (selectedMachine) {
-      if (effectiveTab === 'overview') {
+      if (projects) {
+        rightLabel = html`<h3 class="split-label-text over-rows">Add a project</h3>`;
+      } else if (effectiveTab === 'overview') {
         // A machine that does not answer has an Overview that says so itself, with what to do about it.
         rightLabel = selectedMachine.reachable
           ? html`
@@ -424,6 +431,7 @@ export function MachinesView({
           ? html`<${MachineTabs} machineName=${selectedMachine.name} tab=${route.tab} />`
           : null}
         rightLabel=${rightLabel}
+        onRightRefresh=${onScreenRefresh}
         rightEmpty=${selectedMachine
           ? null
           : route.machine && !loading && machines.length > 0
@@ -445,6 +453,7 @@ export function MachinesView({
                 allowedSet=${allowedSet}
                 settings=${settings}
                 files=${files}
+                projects=${projects}
                 wakePending=${selectedWakePending}
                 onEnsureAwake=${onEnsureAwake}
                 onRefreshFleet=${onRefresh}

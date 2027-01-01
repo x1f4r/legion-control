@@ -3,7 +3,7 @@
 
 import { html, useCallback, useEffect, useLayoutEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { describeGaps, unexplainedFailures } from '../../lib/manage.js';
-import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite } from '../../lib/settings.js';
+import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { Notice, Sheet } from '../common.js';
 
 const AT_ONCE = 6;
@@ -102,12 +102,13 @@ export function Waiting({ rows = 3, children }) {
 }
 
 /** Which machines are not part of what is shown, and why. */
-export function Gaps({ machines, reads, pending = [], children = null }) {
+export function Gaps({ machines, reads, pending = [], onRetry = null, children = null }) {
   const lines = describeGaps(machines, reads);
   const failed = unexplainedFailures(machines, reads);
   return html`
     ${failed.map(
-      ({ machine, error }) => html`<${Notice} key=${machine} error=${{ machine, ...error }} />`,
+      ({ machine, error }) =>
+        html`<${Notice} key=${machine} error=${{ machine, ...error }} onRetry=${onRetry && (() => onRetry([machine]))} />`,
     )}
     ${lines.length || pending.length || children
       ? html`
@@ -132,7 +133,7 @@ export function Headline({ level = 'ok', busy = false, children, action = null }
 }
 
 /** A sheet with a form: Enter sends it, and it stays open with the reason when it fails. */
-export function FormSheet({ title, submit, busyLabel, onSubmit, onClose, children, ready = true, danger = false }) {
+export function FormSheet({ title, submit, onSubmit, onClose, children, ready = true, danger = false }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const alive = useRef(true);
@@ -158,14 +159,15 @@ export function FormSheet({ title, submit, busyLabel, onSubmit, onClose, childre
     }
   }
   return html`
-    <${Sheet} title=${title} onClose=${onClose} className="manage-sheet">
+    <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet">
       <form ref=${form} onSubmit=${send} noValidate>
         ${children}
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
-          <button type="button" class="btn" onClick=${onClose}>Cancel</button>
-          <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || !ready}>
-            ${busy ? busyLabel || 'Saving…' : submit}
+          <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
+          <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || !ready}
+            aria-busy=${busy ? 'true' : undefined}>
+            ${submit}
           </button>
         </div>
       </form>
@@ -233,8 +235,6 @@ export function ChoiceList({ label, options, value, onChange }) {
   `;
 }
 
-const capital = (text) => (text ? text.charAt(0).toUpperCase() + text.slice(1) : '');
-
 /** The roles this device may hand out on `machine`, weakest first as the node lists them. */
 export function useRoles({ link, machine, tools }) {
   const [state, setState] = useState({ machine: null, roles: null, error: null });
@@ -263,10 +263,10 @@ export function useRoles({ link, machine, tools }) {
   return {
     error: current.error,
     roles: current.roles,
-    options: (current.roles || []).map((r) => ({
-      value: r.name,
-      label: capital(r.name),
-      detail: capital(r.description),
-    })),
+    // The same words as where a paired device gets its access.
+    options: (current.roles || []).map((r) => {
+      const { title, detail } = splitRoleDescription(r.description, r.name);
+      return { value: r.name, label: title, detail };
+    }),
   };
 }

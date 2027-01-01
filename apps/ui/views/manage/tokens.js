@@ -73,7 +73,7 @@ export function TokensScreen(props) {
             <button type="button" class="btn primary" onClick=${() => setAdding(true)}>Make a token</button>
           </div>`
         : null}
-      <${Gaps} machines=${machines} reads=${reads} pending=${pending} />
+      <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
       ${adding
         ? html`<${TokenForm} link=${link} tools=${tools} places=${places} node=${nodeInfo?.node}
             taken=${Object.fromEntries(groups.map((g) => [g.machine, g.tokens.map((t) => t.name)]))}
@@ -102,7 +102,6 @@ function TokenForm({ link, tools, places, node, taken, onClose, onDone }) {
     <${FormSheet}
       title="Make a token"
       submit="Make it"
-      busyLabel="Making it…"
       ready=${Boolean(name && chosen && !problem)}
       onClose=${onClose}
       onSubmit=${async () => {

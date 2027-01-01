@@ -145,11 +145,15 @@ const PASSIVE_REFRESH_TOOLS = new Set([
   'sync.list',
 ]);
 
-function ConfirmSheet({ request, technical, onClose }) {
+function ConfirmSheet({ request, technical, onClose, onLateError }) {
   const [dryResult, setDryResult] = useState(null);
   const [dryError, setDryError] = useState(null);
   const [realError, setRealError] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(null);
+  const shown = useRef(true);
+  useEffect(() => () => {
+    shown.current = false;
+  }, []);
 
   const resultRef = useRef(null);
   useLayoutEffect(() => {
@@ -159,7 +163,7 @@ function ConfirmSheet({ request, technical, onClose }) {
 
   async function runDry() {
     if (!request.onDryRun) return;
-    setBusy(true);
+    setBusy('dry');
     setDryError(null);
     try {
       const res = await request.onDryRun();
@@ -167,7 +171,7 @@ function ConfirmSheet({ request, technical, onClose }) {
     } catch (err) {
       setDryError(err);
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
 
@@ -183,15 +187,17 @@ function ConfirmSheet({ request, technical, onClose }) {
   }, [realError]);
 
   async function runReal(run) {
-    setBusy(true);
+    setBusy('real');
     setRealError(null);
     try {
       const then = await run();
-      onClose(typeof then === 'function' ? then : null);
+      // Closed while it ran: another sheet may be open by now.
+      if (shown.current) onClose(typeof then === 'function' ? then : null);
     } catch (err) {
-      setRealError(err);
+      if (shown.current) setRealError(err);
+      else onLateError(err);
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
 
@@ -259,21 +265,23 @@ function ConfirmSheet({ request, technical, onClose }) {
         : null}
 
       <div class="actions">
-        <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
+        <button type="button" class="btn" disabled=${Boolean(busy)} onClick=${onClose}>Cancel</button>
         ${technical && request.canDryRun && !dryResult
           ? html`
-              <button type="button" class="btn" disabled=${busy} onClick=${runDry}>
-                ${busy ? 'Checking…' : 'Dry run'}
+              <button type="button" class="btn" disabled=${Boolean(busy)}
+                aria-busy=${busy === 'dry' ? 'true' : undefined} onClick=${runDry}>
+                Dry run
               </button>
             `
           : null}
         <button
           type="button"
           class=${request.danger === false ? 'btn primary full' : 'btn danger full'}
-          disabled=${busy || (force && !forceReady)}
+          disabled=${Boolean(busy) || (force && !forceReady)}
+          aria-busy=${busy === 'real' ? 'true' : undefined}
           onClick=${() => runReal(force || request.onConfirm)}
         >
-          ${busy ? 'Running…' : force ? request.forceLabel : request.confirmLabel || 'Confirm'}
+          ${force ? request.forceLabel : request.confirmLabel || 'Confirm'}
         </button>
       </div>
     <//>
@@ -1813,9 +1821,7 @@ function App() {
         : () => {};
 
     const onFocus = () => {
-      if (settings.refreshSeconds > 0 && checkVisible()) {
-        resumeController.handleFocus();
-      }
+      if (checkVisible()) resumeController.handleFocus();
     };
 
     restartPollTimer();
@@ -2415,15 +2421,28 @@ function App() {
   const filesRoute = useMemo(() => filesRouteOf(route), [route]);
   const isPhoneMachineFiles =
     inMachinePhone && route.tab === 'files' && Boolean(selectedMachine?.reachable);
+  // On a wide window adding a project to a machine happens in that machine's own pane.
+  const projectsFor =
+    wide && route.section === 'actions' && route.action === 'add-project'
+      ? machines.find((m) => m.name === route.item)?.name || null
+      : null;
+  const place = projectsFor ? 'machines' : route.section;
   const isWideSplitHost =
     wide &&
-    (route.section === 'machines' ||
+    (place === 'machines' ||
       route.section === 'files' ||
       route.section === 'activity' ||
       route.section === 'settings' ||
       (route.section === 'actions' && Boolean(route.allTools)));
+  // Nothing to search or sort in a folder that cannot be reached.
+  const folderMachine = isFilesFolder ? machines.find((m) => m.name === route.machine) : null;
+  const folderAway =
+    isFilesFolder &&
+    (folderMachine
+      ? !folderMachine.reachable && !folderMachine.asking && folderMachine.status !== 'asking'
+      : machines.length > 0 && route.machine !== PENDING_LOCAL_MACHINE_NAME);
   const hasFilesDock =
-    (route.section === 'files' &&
+    (route.section === 'files' && !folderAway &&
       !wide && (filesSelecting || isFilesRoot || isFilesFolder || isFilesSearch)) ||
     isPhoneMachineFiles;
   const hasDock = isPhoneCommand || hasFilesDock;
@@ -2903,11 +2922,11 @@ function App() {
 
   function renderNav() {
     if (!showBottomNav) return null;
-    const place = (section, icon, label, className) => html`
+    const link = (section, icon, label, className) => html`
       <a
         class=${className}
         href=${routeHref({ section })}
-        aria-current=${route.section === section ? 'page' : undefined}
+        aria-current=${place === section ? 'page' : undefined}
       >
         <span class="nav-icon"><${Icon} name=${icon} /></span>${label}
       </a>
@@ -2929,10 +2948,10 @@ function App() {
               </button>
             `
           : null}
-        ${place('machines', 'machines', 'Machines')}
-        ${place('files', 'files', 'Files')}
-        ${place('activity', 'activity', 'Activity')}
-        ${wide ? place('settings', 'gear', 'Settings', 'last') : null}
+        ${link('machines', 'machines', 'Machines')}
+        ${link('files', 'files', 'Files')}
+        ${link('activity', 'activity', 'Activity')}
+        ${wide ? link('settings', 'gear', 'Settings', 'last') : null}
       </nav>
     `;
   }
@@ -3077,6 +3096,7 @@ function App() {
     .filter(Boolean)
     .join(' ');
 
+  const refreshPane = pullDisabled ? null : handlePullRefresh;
   // The same screen in its own place and in the Files tab of a machine.
   const filesView = filesRoute && html`
     <${FilesView}
@@ -3090,6 +3110,7 @@ function App() {
       capsStore=${capsStore}
       folderChanges=${folderChanges}
       onRegisterRefresh=${registerScreenRefresh}
+      onScreenRefresh=${refreshPane}
       onRegisterPopState=${registerPopStateInterceptor}
       nodeInfo=${nodeInfo}
       tools=${tools}
@@ -3115,6 +3136,25 @@ function App() {
       onEnsureAwake=${ensureAwakeMachine}
       onRequestConfirm=${openConfirm}
       onToast=${showToast}
+    />
+  `;
+
+  const manageView = route.section === 'actions' && html`
+    <${ManageScreen}
+      action=${route.action}
+      item=${route.item}
+      inMachine=${Boolean(projectsFor)}
+      link=${link}
+      capsStore=${capsStore}
+      snapshot=${snapshot}
+      nodeInfo=${nodeInfo}
+      tools=${tools}
+      allowedSet=${allowedSet}
+      technical=${Boolean(settings.technical)}
+      onRequestConfirm=${openConfirm}
+      onRegisterRefresh=${registerScreenRefresh}
+      onRefreshFleet=${() => refreshFleet(nodeInfo)}
+      onEnsureAwake=${ensureAwakeMachine}
     />
   `;
 
@@ -3168,7 +3208,7 @@ function App() {
                   onPointerUp=${onMainPointerUp}
                   onPointerCancel=${onMainPointerCancel}
                 >
-                  ${route.section === 'machines'
+                  ${place === 'machines'
                     ? html`
                         <${MachinesView}
                           snapshot=${snapshot}
@@ -3180,7 +3220,9 @@ function App() {
                           onDismissUpdateNotice=${handleDismissUpdateNotice}
                           loading=${refreshing}
                           wide=${wide}
-                          route=${route}
+                          route=${projectsFor ? { section: 'machines', machine: projectsFor, tab: 'projects' } : route}
+                          projects=${projectsFor ? manageView : null}
+                          onScreenRefresh=${refreshPane}
                           link=${link}
                           capsStore=${capsStore}
                           onObserveTransferJobs=${observeTransferJobs}
@@ -3219,6 +3261,7 @@ function App() {
                               onObserveTransferJobs=${observeTransferJobs}
                               transferStartSeq=${transferStartSeq}
                               onRegisterRefresh=${registerScreenRefresh}
+                              onScreenRefresh=${refreshPane}
                               onOpenTransfer=${handleOpenDeviceTransfer}
                               onShowTransferInFolder=${
                                 typeof link?.showTransferInFolder === 'function'
@@ -3229,23 +3272,7 @@ function App() {
                             />
                           `
                         : route.section === 'actions' && hasManageScreen(findActionById(route.action, tools, allowedSet), snapshot?.machines)
-                          ? html`
-                              <${ManageScreen}
-                                action=${route.action}
-                                item=${route.item}
-                                link=${link}
-                                capsStore=${capsStore}
-                                snapshot=${snapshot}
-                                nodeInfo=${nodeInfo}
-                                tools=${tools}
-                                allowedSet=${allowedSet}
-                                technical=${Boolean(settings.technical)}
-                                onRequestConfirm=${openConfirm}
-                                onRegisterRefresh=${registerScreenRefresh}
-                                onRefreshFleet=${() => refreshFleet(nodeInfo)}
-                                onEnsureAwake=${ensureAwakeMachine}
-                              />
-                            `
+                          ? manageView
                         : route.section === 'actions'
                           ? html`
                               <${ActionsView}
@@ -3256,7 +3283,6 @@ function App() {
                                 snapshot=${snapshot}
                                 link=${link}
                                 folderChanges=${folderChanges}
-                                onRegisterRefresh=${registerScreenRefresh}
                                 settings=${settings}
                                 wide=${wide}
                                 jumpSource=${jumpSource}
@@ -3274,6 +3300,7 @@ function App() {
                                 link=${link}
                                 capsStore=${capsStore}
                                 onRegisterRefresh=${registerScreenRefresh}
+                                onScreenRefresh=${refreshPane}
                                 linkState=${linkState}
                                 pairingController=${pairingController}
                                 pairingState=${pairingState}
@@ -3476,6 +3503,7 @@ function App() {
               request=${confirmRequest}
               technical=${Boolean(settings.technical)}
               onClose=${(then) => { if (confirmRequestRef.current === confirmRequest) closeConfirm(then); }}
+              onLateError=${(err) => showToast(plainErrorMessage(err, undefined, { technical: Boolean(settings.technical), deviceNoun }), { tone: 'error' })}
             />
           `
         : null}

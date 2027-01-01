@@ -334,9 +334,10 @@ function ProgramSheet({
             type="button"
             class="btn danger full"
             disabled=${sending}
+            aria-busy=${sending ? 'true' : undefined}
             onClick=${() => sendStop(asked.targets, false)}
           >
-            ${sending ? 'Stopping…' : confirm.button}
+            ${confirm.button}
           </button>
         </div>
       <//>
@@ -458,9 +459,10 @@ function ProgramSheet({
                     type="button"
                     class="btn danger full"
                     disabled=${sending}
+                    aria-busy=${sending ? 'true' : undefined}
                     onClick=${() => sendStop(stillTargets, true)}
                   >
-                    ${sending ? 'Stopping…' : 'Force stop'}
+                    Force stop
                   </button>
                 </div>
               `
@@ -1151,7 +1153,7 @@ export function OverviewTab({
               ? html`<a class="btn" href=${routeHref({ section: 'actions', action: 'add-machine', item: machine.name })}>Set up waking</a>`
               : null}
         </div>
-        ${refused ? html`<${Notice} error=${machine.error} technical=${technical} />` : null}
+        ${refused && technical ? html`<${Notice} error=${machine.error} technical=${true} />` : null}
         <${AboutSection} facts=${facts} technical=${technical} />
       </div>
     `;

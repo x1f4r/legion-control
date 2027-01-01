@@ -1,5 +1,6 @@
 // One machine's screen: its sections, and the strip that switches between them.
 
+import { machineRefused } from '../lib/activity.js';
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
 import { ActivityDetail, ActivityGroups, useLiveTransferPolling } from './activity.js';
@@ -105,6 +106,7 @@ export function openTab(machine, tab) {
 }
 
 function OffState({ machine, canWake, wakePending, onEnsureAwake }) {
+  if (machineRefused(machine)) return html`<div class="empty">${machine.name} refused this device.</div>`;
   return html`
     <div class="empty">
       <span>${wakePending ? `${machine.name} is waking up.` : `${machine.name} is off.`}</span>
@@ -234,6 +236,7 @@ export function MachineDetail({
   allowedSet,
   settings,
   files,
+  projects = null,
   wakePending,
   onEnsureAwake,
   onRefreshFleet,
@@ -358,6 +361,7 @@ export function MachineDetail({
   }
 
   if (current === 'projects') {
+    if (projects) return projects;
     return html`
       <${ProjectsTab}
         key=${machine.name}

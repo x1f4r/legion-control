@@ -2,7 +2,7 @@
 // focus goes, where Back leads and what still fits.
 
 import assert from 'node:assert/strict';
-import { browserTest, launchBrowser, startStaticUiServer } from './browser-helpers.mjs';
+import { browserTest, holdAnswer, launchBrowser, letAnswer, startStaticUiServer } from './browser-helpers.mjs';
 
 const PHONE = { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true };
 const DESK = { viewport: { width: 1180, height: 760 } };
@@ -228,4 +228,78 @@ accessTest('Back in the header returns to the folder it left', PHONE, async (pag
     await settled(page, hash);
     await page.waitForFunction(() => document.activeElement?.dataset.entryPath?.endsWith('/docs'));
   }
+});
+
+accessTest('a list with nothing above it stays under its title', DESK, async (page, open) => {
+  for (const [hash, mock] of [['@favourites', 'multi'], ['@recent', 'multi'], ['pi/~', 'none'], ['ghost/~', 'multi']]) {
+    await open(`#/files/${hash}`, mock);
+    await page.locator('.split-right .split-body :is(.list, .empty)').first().waitFor();
+    const [title, body] = await page.evaluate(() =>
+      ['.split-title', '.split-body'].map((s) => document.querySelector(`.split-right ${s}`).getBoundingClientRect().left),
+    );
+    assert.equal(body, title, hash);
+  }
+});
+
+accessTest('a machine that refuses this device is never called off', PHONE, async (page, open) => {
+  await open('#/machines/pi', 'none');
+  await page.locator('.top small', { hasText: 'No access' }).waitFor();
+  for (const hash of ['#/machines/pi/services', '#/machines/pi/files', '#/files/pi/~']) {
+    await open(hash, 'none');
+    await page.getByText('pi refused this device.').waitFor();
+    assert.equal(await page.getByText(/ is off/).count(), 0, hash);
+    assert.equal(await page.locator('.power-button, .dock').count(), 0, hash);
+  }
+  await open('#/files/ghost/~', 'multi');
+  await page.getByText('There is no machine called ghost.').waitFor();
+});
+
+accessTest('a pull goes on while the person looks elsewhere', DESK, async (page, open) => {
+  await open('#/machines/tower/projects', 'multi');
+  await page.getByRole('button', { name: /^Pull/ }).first().waitFor();
+  await holdAnswer(page, 'proj.pull');
+  await page.getByRole('button', { name: /^Pull/ }).first().click();
+  await page.getByText('Pulling…').waitFor();
+  await page.getByRole('tab', { name: 'Services' }).click();
+  await page.locator('.split-right .list').first().waitFor();
+  await page.getByRole('tab', { name: 'Projects' }).click();
+  await page.getByText('Pulling…').waitFor();
+  await letAnswer(page);
+  await page.getByText('Already up to date.').waitFor();
+});
+
+accessTest('a question closed while it runs still says what went wrong', DESK, async (page, open) => {
+  await open('#/machines/tower', 'multi');
+  await page.locator('.power-button').click();
+  await page.getByRole('button', { name: 'Sleep', exact: true }).click();
+  await holdAnswer(page, 'power.sleep');
+  await page.locator('.sheet .btn.danger').click();
+  await page.locator('.sheet .btn.danger[aria-busy="true"]', { hasText: 'Sleep' }).waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('.sheet').waitFor({ state: 'detached' });
+  await letAnswer(page);
+  await page.locator('.toast-banner.error', { hasText: 'tower is busy: Build' }).waitFor();
+});
+
+accessTest('a sheet opened while another one leaves stays', DESK, async (page, open) => {
+  await open('#/machines');
+  await page.locator('.machine').first().waitFor();
+  const result = await page.evaluate(async () => {
+    const { openDialog } = await import('/lib/history.js');
+    let closed = 0;
+    const gone = openDialog(() => {});
+    gone();
+    await new Promise((r) => setTimeout(r));
+    const leave = openDialog(() => {
+      closed += 1;
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    const entry = Boolean(window.history.state?.legionDialog);
+    window.history.back();
+    await new Promise((r) => setTimeout(r, 300));
+    const byBack = closed;
+    leave();
+    return { entry, byBack };
+  });
+  assert.deepEqual(result, { entry: true, byBack: 1 });
 });

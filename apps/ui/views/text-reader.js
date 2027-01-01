@@ -294,8 +294,8 @@ export function TextReader({ first, positionKey, read, storage, prose, toolsOpen
         style=${{ fontSize: size + 'px' }}>${total ? pages.map((page) => html`<span
           key=${page.offset} data-offset=${page.offset}>${page.content}</span>`) : 'Empty file'}</pre>
       ${hasMore ? html`<div class="viewer-text-foot">
-        <button type="button" class="btn" disabled=${busy} onClick=${() => load('after')}>
-          ${busy ? 'Loading…' : 'Load more'}
+        <button type="button" class="btn" disabled=${busy} aria-busy=${busy ? 'true' : undefined} onClick=${() => load('after')}>
+          Load more
         </button>
       </div>` : null}
     </div>

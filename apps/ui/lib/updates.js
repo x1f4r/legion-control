@@ -351,7 +351,7 @@ export function formatUpdateTechnicalRows(updateState) {
   if (avail) {
     rows.push({
       key: 'next',
-      value: `${avail.version} · ${avail.channel} · seq ${avail.sequence} (${avail.build})`,
+      value: `${avail.version}, ${avail.channel}, seq ${avail.sequence} (${avail.build})`,
     });
     rows.push({
       key: 'signed by',
@@ -381,7 +381,7 @@ export function formatUpdateTechnicalRows(updateState) {
     }
     rows.push({
       key: 'failed',
-      value: `${f.version} · seq ${f.sequence}${suffix}`,
+      value: `${f.version}, seq ${f.sequence}${suffix}`,
     });
   }
   if (Array.isArray(updateState.checked_nodes) && updateState.checked_nodes.length > 0) {

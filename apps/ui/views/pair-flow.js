@@ -60,8 +60,8 @@ function PairingProgress({ node, cancelling, onCancel }) {
       <span class="pull-spinner" aria-hidden="true"></span>
       <strong>${title}</strong>
       <p>${cancelling ? 'It may have finished just now.' : 'This can take up to 45 seconds.'}</p>
-      <button type="button" class="btn" disabled=${cancelling} onClick=${onCancel}>
-        ${cancelling ? 'Stopping…' : 'Cancel'}
+      <button type="button" class="btn" disabled=${cancelling} aria-busy=${cancelling ? 'true' : undefined} onClick=${onCancel}>
+        Cancel
       </button>
     </div>
   `;

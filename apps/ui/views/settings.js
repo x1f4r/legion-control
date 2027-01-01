@@ -220,9 +220,10 @@ function UpdateSettings({
                         type="button"
                         class="btn small primary"
                         disabled=${Boolean(busy)}
+                        aria-busy=${busy === 'install' ? 'true' : undefined}
                         onClick=${() => run('install', onInstallUpdate)}
                       >
-                        ${busy === 'install' ? 'Working…' : summary.actionLabel}
+                        ${summary.actionLabel}
                       </button>
                     `
                   : null}
@@ -232,9 +233,10 @@ function UpdateSettings({
                         type="button"
                         class="btn small"
                         disabled=${Boolean(busy)}
+                        aria-busy=${busy === 'check' ? 'true' : undefined}
                         onClick=${() => run('check', onCheckUpdates)}
                       >
-                        ${busy === 'check' ? 'Checking…' : 'Check now'}
+                        Check now
                       </button>
                     `
                   : null}
@@ -422,6 +424,7 @@ export function SettingsView(props) {
               <span class="pane-title-text" dir="auto">${title}</span>
             `
           : title}
+        onRightRefresh=${props.onScreenRefresh}
         rightBody=${html`<div class="settings-pane" key=${page}>${renderPage(page)}</div>`}
       />
     `;

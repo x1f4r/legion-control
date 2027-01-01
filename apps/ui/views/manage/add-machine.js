@@ -3,7 +3,7 @@
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
 import { canJoinFleet, machineProblems, nameFromAddress, readMachineEntry, toMachineName } from '../../lib/manage.js';
-import { goUp } from '../../lib/history.js';
+import { leaveScreen } from '../../lib/history.js';
 import { routeHref } from '../../lib/route.js';
 import { Notice, Sheet } from '../common.js';
 import { FormSheet, TextField, Waiting } from './parts.js';
@@ -66,9 +66,11 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
     load();
   }
 
+  // A link straight to one machine is done once its form is gone.
+  const LIST = routeHref({ section: 'settings', page: MACHINE_ACTION });
   function closeForm() {
     setForm(null);
-    if (item) goUp(routeHref({ section: 'settings', page: MACHINE_ACTION }));
+    if (item) leaveScreen(LIST);
   }
 
   function remove(name) {
@@ -78,9 +80,10 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
       confirmLabel: 'Remove',
       async onConfirm() {
         await link.call('fleet.remove', { name }, { on: node });
-        closeForm();
-        await load();
+        setForm(null);
+        load();
         onRefreshFleet?.();
+        return item ? () => window.location.replace(LIST) : null;
       },
     });
   }
@@ -153,7 +156,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
         ? html`<${JoinSheet} key=${joining} name=${joining} link=${link} node=${node} mayInstall=${may('fleet.install')} maySync=${may('fleet.sync')}
             onClose=${() => {
               setJoining(null);
-              if (item) goUp(routeHref({ section: 'settings', page: MACHINE_ACTION }));
+              if (item) leaveScreen(LIST);
               onRefreshFleet?.();
             }} />`
         : null}
@@ -203,7 +206,7 @@ function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
     await onSave(args);
   }
   return html`
-    <${FormSheet} title=${machine ? machine.name : 'Add a machine'} submit=${machine ? 'Save' : 'Add'} busyLabel=${machine ? 'Saving…' : 'Adding…'}
+    <${FormSheet} title=${machine ? machine.name : 'Add a machine'} submit=${machine ? 'Save' : 'Add'}
       onSubmit=${save} onClose=${onClose}>
       <${TextField} label="Address" value=${address} placeholder="me@studio.example" inputmode="url" problem=${show.address}
         onInput=${(v) => {

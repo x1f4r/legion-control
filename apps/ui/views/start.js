@@ -239,8 +239,8 @@ function TokenScreen({ link, linkState, onConnected }) {
           </p>
         </details>
         <div class="pair-actions">
-          <button type="submit" class="btn primary" disabled=${busy || !token.trim()}>
-            ${busy ? 'Connecting…' : 'Connect'}
+          <button type="submit" class="btn primary" disabled=${busy || !token.trim()} aria-busy=${busy ? 'true' : undefined}>
+            Connect
           </button>
         </div>
       </form>

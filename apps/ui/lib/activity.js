@@ -7,7 +7,6 @@ import {
   formatBytePair,
   formatBytes,
   formatDuration,
-  formatDurationMs,
   formatRelativeTime,
 } from './format.js';
 
@@ -363,6 +362,7 @@ export function formatMachineDetailSubtitle(machine, nowMs = Date.now(), { wakeP
   if (machine.status === 'asking' || machine.asking) return 'Checking…';
   if (!machine.reachable) {
     if (wakePending) return 'Wake sent, waiting for it to answer';
+    if (machineRefused(machine)) return 'No access';
     if (machine.lastSeenAt) {
       const seen = formatRelativeTime(machine.lastSeenAt, nowMs);
       if (seen) return `Off, last on ${seen}`;
@@ -461,25 +461,6 @@ export function describePlainPermissions(whoami, tools = []) {
   return `May ${caps.slice(0, -1).join(', ')} and ${caps[caps.length - 1]}`;
 }
 
-export function formatCommandMeta(entry, technical = false) {
-  const dur = entry.durationMs != null ? formatDurationMs(entry.durationMs) : '';
-  if (technical) {
-    const code = entry.exitCode != null ? `exit ${entry.exitCode}` : entry.status || '';
-    return [code, dur].filter(Boolean).join(', ');
-  }
-  const word =
-    entry.status === 'running'
-      ? 'Running…'
-      : entry.exitCode === 0
-        ? 'Finished'
-        : entry.exitCode != null
-          ? 'Failed'
-          : entry.status === 'cancelled'
-            ? 'Stopped'
-            : 'Finished';
-  return [word, dur].filter(Boolean).join(', ');
-}
-
 /**
  * Plain-English description of what a named role is allowed to do (for invite confirmations).
  */
@@ -490,16 +471,6 @@ export function describeRolePlain(role) {
   if (lower === 'editor') return 'look at machines and edit files';
   if (lower === 'observer') return 'look only';
   return 'use this machine with that identity';
-}
-
-export function formatInviteValidity(minutes) {
-  const m = Number(minutes);
-  if (!Number.isFinite(m) || m <= 0) return '15 minutes';
-  if (m === 60) return '1 hour';
-  if (m === 1440) return '1 day';
-  if (m % 1440 === 0) return `${m / 1440} days`;
-  if (m % 60 === 0) return `${m / 60} hours`;
-  return m === 1 ? '1 minute' : `${m} minutes`;
 }
 
 /**

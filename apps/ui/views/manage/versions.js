@@ -58,8 +58,9 @@ export function VersionsScreen(props) {
         busy=${checking}
         action=${ready.length > 1 || all
           ? html`
-              <button type="button" class="btn primary" disabled=${all || updating} onClick=${updateAll}>
-                ${all ? 'Updating…' : 'Update all'}
+              <button type="button" class="btn primary" disabled=${all || updating}
+                aria-busy=${all ? 'true' : undefined} onClick=${updateAll}>
+                Update all
               </button>
             `
           : null}
@@ -74,7 +75,7 @@ export function VersionsScreen(props) {
             onRefreshFleet?.();
           }} />`)}
       </div>
-      <${Gaps} machines=${machines} reads=${versions.reads} pending=${versions.pending} />
+      <${Gaps} machines=${machines} reads=${versions.reads} pending=${versions.pending} onRetry=${versions.reload} />
     </div>
   `;
 }
@@ -101,8 +102,9 @@ function VersionRow({ row, can, locked, only, technical, onUpdate }) {
       ${state === 'new' && can && run?.state !== 'done'
         ? html`
             <button type="button" class=${only ? 'btn small primary' : 'btn small'} disabled=${locked}
+              aria-busy=${run?.state === 'busy' ? 'true' : undefined}
               aria-label=${`Update ${machine}`} onClick=${onUpdate}>
-              ${run?.state === 'busy' ? 'Updating…' : run?.state === 'failed' ? 'Try again' : 'Update'}
+              ${run?.state === 'failed' ? 'Try again' : 'Update'}
             </button>
           `
         : null}

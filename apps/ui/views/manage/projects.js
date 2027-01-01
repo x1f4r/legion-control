@@ -6,7 +6,7 @@ import { Notice } from '../common.js';
 import { FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
 
 export function AddProjectScreen(props) {
-  const { item = null, link, capsStore, snapshot, nodeInfo, onRequestConfirm, onRegisterRefresh } = props;
+  const { item = null, inMachine = false, link, capsStore, snapshot, nodeInfo, onRequestConfirm, onRegisterRefresh } = props;
   const machines = snapshot?.machines || [];
   const on = machines.filter((m) => m.reachable);
   const [picked, setPicked] = useState(item);
@@ -80,14 +80,14 @@ export function AddProjectScreen(props) {
         e.preventDefault();
         look();
       }}>
-        ${on.length > 1
+        ${on.length > 1 && !inMachine
           ? html`<select class="input plain" aria-label="Machine" value=${machine} onChange=${(e) => setPicked(e.currentTarget.value)}>
               ${on.map((m) => html`<option key=${m.name} value=${m.name}>${m.name}</option>`)}
             </select>`
           : null}
         <input class="input" aria-label="Folder to look in" value=${folder} autocapitalize="off" autocomplete="off" spellcheck=${false}
           enterkeyhint="search" onInput=${(e) => setFolder(e.currentTarget.value)} />
-        <button type="submit" class="btn" disabled=${busy !== null}>${busy === 'look' ? 'Looking…' : 'Look'}</button>
+        <button type="submit" class="btn" disabled=${busy !== null} aria-busy=${busy === 'look' ? 'true' : undefined}>Look</button>
       </form>
       ${error ? html`<${Notice} error=${error} />` : null}
       ${!found
@@ -104,8 +104,8 @@ export function AddProjectScreen(props) {
                         <span class="sub"><bdi>${p.path}</bdi></span>
                       </span>
                       ${mayAdd
-                        ? html`<button type="button" class="btn small" disabled=${busy !== null} aria-label=${`Add ${p.name}`} onClick=${() => add([p])}>
-                            ${busy === p.path ? 'Adding…' : 'Add'}
+                        ? html`<button type="button" class="btn small" disabled=${busy !== null} aria-busy=${busy === p.path ? 'true' : undefined} aria-label=${`Add ${p.name}`} onClick=${() => add([p])}>
+                            Add
                           </button>`
                         : null}
                     </div>
@@ -119,7 +119,7 @@ export function AddProjectScreen(props) {
       ${mayAdd
         ? html`<div class="manage-actions">
             ${fresh.length > 1
-              ? html`<button type="button" class="btn primary" disabled=${busy !== null} onClick=${() => add(fresh)}>${busy === 'all' ? 'Adding…' : `Add all ${fresh.length}`}</button>`
+              ? html`<button type="button" class="btn primary" disabled=${busy !== null} aria-busy=${busy === 'all' ? 'true' : undefined} onClick=${() => add(fresh)}>Add all ${fresh.length}</button>`
               : null}
             <button type="button" class="btn" onClick=${() => setCloning(true)}>Clone from an address</button>
           </div>`
@@ -162,7 +162,7 @@ function CloneForm({ machine: first, places, link, onClose, onDone }) {
   const [named, setNamed] = useState(false);
   const clean = (text) => text.replace(/[^\w.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '');
   return html`
-    <${FormSheet} title="Clone a project" submit="Clone" busyLabel="Cloning…" ready=${Boolean(repo.trim() && name)} onClose=${onClose}
+    <${FormSheet} title="Clone a project" submit="Clone" ready=${Boolean(repo.trim() && name)} onClose=${onClose}
       onSubmit=${async () => {
         await link.call('proj.add', { name, repo: repo.trim() }, { on: machine });
         await link.call('proj.clone', { project: name }, { on: machine });

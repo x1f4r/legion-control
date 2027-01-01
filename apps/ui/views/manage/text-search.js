@@ -120,7 +120,7 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
         ? html`<div class="empty">No file there says “${results.needle}”.</div>`
         : null}
       ${!results ? html`<div class="empty manage-empty"><${Icon} name="search" />Looks inside text files, not at their names.</div>` : null}
-      ${results ? html`<${Gaps} machines=${machine ? machines.filter((m) => m.name === machine) : machines} reads=${reads} />` : null}
+      ${results ? html`<${Gaps} machines=${machine ? machines.filter((m) => m.name === machine) : machines} reads=${reads} onRetry=${search} />` : null}
     </div>
   `;
 }

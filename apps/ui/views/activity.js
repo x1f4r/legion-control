@@ -718,6 +718,7 @@ export function ActivityView({
   onObserveTransferJobs = null,
   transferStartSeq = 0,
   onRegisterRefresh = null,
+  onScreenRefresh = null,
   onOpenTransfer,
   onShowTransferInFolder = null,
   onRefreshFleet,
@@ -948,7 +949,8 @@ export function ActivityView({
       leftBody=${listPane}
       onLeftRefresh=${refreshActivityList}
       rightTitle=${hasSelected ? (selectedJob ? friendlyJobName(selectedJob) : 'Activity') : null}
-      rightLabel=${hasSelected ? route.machine : null}
+      rightLabel=${hasSelected ? html`<span class="split-label-text over-rows">${route.machine}</span>` : null}
+      onRightRefresh=${onScreenRefresh}
       rightEmpty=${!hasSelected ? 'Choose an item on the left.' : null}
       rightBody=${hasSelected ? detail(false) : null}
     />

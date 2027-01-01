@@ -65,6 +65,23 @@ after(async () => {
   await Promise.all(browsers.map((browser) => browser.close()));
 });
 
+/** Holds what `tool` answers in the mock until `letAnswer`. */
+export const holdAnswer = (page, tool) =>
+  page.evaluate((name) => {
+    window.__LEGION_MOCK_CALL_GATE__ = (call) =>
+      call.tool === name
+        ? new Promise((done) => {
+            window.letAnswer = done;
+          })
+        : null;
+  }, tool);
+
+export const letAnswer = (page) =>
+  page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = null;
+    window.letAnswer?.();
+  });
+
 export async function launchBrowser({ autoplay = false, extraArgs = [] } = {}) {
   const args = ['--no-sandbox', '--disable-gpu'];
   if (autoplay) args.push('--autoplay-policy=no-user-gesture-required');

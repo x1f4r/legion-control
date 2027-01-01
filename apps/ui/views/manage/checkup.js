@@ -57,8 +57,8 @@ export function CheckupScreen(props) {
               level=${sum.bad ? 'bad' : sum.warn ? 'warn' : 'ok'}
               busy=${busy}
               action=${html`
-                <button type="button" class="btn small" disabled=${busy} onClick=${() => reload()}>
-                  ${busy ? 'Checking…' : 'Check again'}
+                <button type="button" class="btn small" disabled=${busy} aria-busy=${busy ? 'true' : undefined} onClick=${() => reload()}>
+                  Check again
                 </button>
               `}
             >
@@ -98,9 +98,10 @@ export function CheckupScreen(props) {
                     ${action?.tool
                       ? html`
                           <button type="button" class="btn small" disabled=${fixing !== null}
+                            aria-busy=${fixing === id ? 'true' : undefined}
                             aria-label=${`${action.label}: ${checkTitle(check)} on ${machine}`}
                             onClick=${() => repair(machine, check, action)}>
-                            ${fixing === id ? 'Working…' : action.label}
+                            ${action.label}
                           </button>
                         `
                       : action
@@ -140,7 +141,7 @@ export function CheckupScreen(props) {
           `
         : null}
 
-      <${Gaps} machines=${machines} reads=${reads} pending=${pending} />
+      <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
       ${checked === 0 && machines.every((m) => !m.reachable)
         ? html`<div class="empty">${machines.length ? `${joinNames(machines.slice(0, 3).map((m) => m.name))} must be on to be checked.` : 'There is no machine to check yet.'}</div>`
         : null}

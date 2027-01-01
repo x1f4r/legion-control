@@ -620,7 +620,9 @@ textarea {
     padding-inline: 28px;
   }
 
+  /* A body may reach over empty rows, so the rows name their column and never sit beside it. */
   .split-row {
+    grid-column: 1;
     min-width: 0;
     scrollbar-gutter: stable;
     scrollbar-width: thin;
@@ -1055,13 +1057,6 @@ button.row:active {
   :root:not([data-theme="dark"]) .fn-match {
     background: color-mix(in srgb, var(--accent) 20%, transparent);
   }
-}
-
-.sheet-name-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 0 0 12px;
 }
 
 .row .title:has(> .chip) {
@@ -1825,6 +1820,10 @@ button.row:active {
 }
 
 /* Working on it: the button keeps its size and place, and turns in place of its word. */
+.btn[aria-busy="true"][disabled] {
+  opacity: 1;
+}
+
 .btn[aria-busy="true"] {
   color: transparent;
   pointer-events: none;
@@ -2219,14 +2218,6 @@ button.row:active {
 
 .spaced {
   margin-top: 14px;
-}
-
-.spaced-lg {
-  margin-top: 28px;
-}
-
-.search-row {
-  margin-top: 4px;
 }
 
 .result-head {
@@ -2806,12 +2797,6 @@ button.row:active {
   display: grid;
   gap: 8px;
   margin: 18px 0 0;
-}
-
-.sheet-btn-stack {
-  display: grid;
-  gap: 8px;
-  margin: 12px 0 0;
 }
 
 .older-note {

@@ -3,6 +3,7 @@
 import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { powerChoices } from '../lib/actions.js';
+import { machineRefused } from '../lib/activity.js';
 import { formatBusyReasonLines } from '../lib/format.js';
 import { formatPendingPower } from '../lib/machine-monitor.js';
 import { describePowerConfirm } from '../lib/schema.js';
@@ -19,7 +20,7 @@ export function onOpenPower(open) {
 }
 
 export function PowerButton({ machine }) {
-  if (!machine) return null;
+  if (!machine || machineRefused(machine)) return null;
   const pending = machine.reachable && Boolean(machine.power?.pending);
   return html`
     <button

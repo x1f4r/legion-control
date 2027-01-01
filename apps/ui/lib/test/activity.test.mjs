@@ -7,10 +7,8 @@ import {
   deviceTransferProblem,
   formatActivityDuration,
   formatClock,
-  formatCommandMeta,
   formatDay,
   formatDeviceTransferTitle,
-  formatInviteValidity,
   formatMachineDetailSubtitle,
   formatMachineStatusPhrase,
   formatMachinesHeaderSubtitle,
@@ -160,7 +158,7 @@ test('machine status phrases and header subtitle read in plain words', () => {
   );
 });
 
-test('describePlainPermissions and formatCommandMeta summarize cleanly', () => {
+test('describePlainPermissions summarizes cleanly', () => {
   const tools = [
     { name: 'sys.info', effect: 'read' },
     { name: 'fs.write', effect: 'write' },
@@ -186,11 +184,9 @@ test('describePlainPermissions and formatCommandMeta summarize cleanly', () => {
     ),
     'May do everything',
   );
-  assert.equal(formatCommandMeta({ exitCode: 0, durationMs: 38 }, false), 'Finished, 38 ms');
-  assert.equal(formatCommandMeta({ exitCode: 0, durationMs: 38 }, true), 'exit 0, 38 ms');
 });
 
-test('wakePending phrases, dry-run summaries, refusal splitting, and invite copy read plainly', () => {
+test('wakePending phrases, dry-run summaries, refusal splitting, and roles read plainly', () => {
   assert.equal(
     formatMachineStatusPhrase({ reachable: false, lastSeenAt: null }, Date.now(), { wakePending: true }),
     'Wake sent, waiting for it to answer',
@@ -207,9 +203,6 @@ test('wakePending phrases, dry-run summaries, refusal splitting, and invite copy
   assert.equal(describeRolePlain('owner'), 'do everything on this machine');
   assert.equal(describeRolePlain('operator'), 'do everything except change permissions');
   assert.equal(describeRolePlain('observer'), 'look only');
-  assert.equal(formatInviteValidity(15), '15 minutes');
-  assert.equal(formatInviteValidity(60), '1 hour');
-  assert.equal(formatInviteValidity(1440), '1 day');
 });
 
 test('transfer job and device transfer formatting uses plain words by default and paths in technical mode', () => {

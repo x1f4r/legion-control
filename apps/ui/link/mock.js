@@ -2082,7 +2082,8 @@ export function createMockLink(mode = '') {
           !args?.force && m.power.busy.state === 'busy'
             ? {
                 code: 'busy',
-                message: `Refused to ${action} ${name}: ${formatBusyReasonLines(m.power.busy.reasons).join('; ')}.`,
+                message: `Refused to ${action}: the machine is busy (${formatBusyReasonLines(m.power.busy.reasons).join('; ')}).`,
+                details: { state: 'busy', reasons: m.power.busy.reasons },
                 hint: 'Pass force: true to go ahead anyway.',
               }
             : undefined;

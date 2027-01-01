@@ -2,6 +2,7 @@
 // thumbnails, 5 000-entry paging, swipe actions, long-press selection), Search, Favourites, Recent,
 // and Kept-in-sync folder detail.
 
+import { machineRefused } from '../lib/activity.js';
 import {
   html,
   useCallback,
@@ -1255,6 +1256,7 @@ function freeSpace(machine) {
 }
 
 function offlineMachineSub(machine) {
+  if (machineRefused(machine)) return 'No access';
   const ago = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt) : '';
   return ago && ago !== 'just now' ? `Last on ${ago}` : 'Off';
 }
@@ -1890,9 +1892,6 @@ export function FilesHome({
   );
   const hasPinned = Boolean(caps?.hasFav && pinned.length > 0);
   const hasSync = Boolean(caps?.hasSync && syncFolders.length > 0);
-  // On wide the first heading is the pane's own label, level with the one on the right.
-  const firstSection = hasPinned ? 'pinned' : hasSync ? 'sync' : 'machines';
-  const headed = (section) => !(wide && firstSection === section);
 
   const allowPinnedAudio = Boolean(capsStore || caps?.hasAudioThumb);
   const pinnedByMachine = useMemo(() => {
@@ -1923,7 +1922,7 @@ export function FilesHome({
     <div class="files-home">
       ${hasPinned
         ? html`
-            ${headed('pinned') ? html`<p class="label">Pinned</p>` : null}
+            <p class="label">Pinned</p>
             <${FileNameList} className="tiles pins" lines=${2}>
               ${pinned.map((item, idx) => {
                 const label = item.label || baseFileName(item.path);
@@ -1992,7 +1991,7 @@ export function FilesHome({
 
       ${hasSync
         ? html`
-            ${headed('sync') ? html`<p class="label">Kept in sync</p>` : null}
+            <p class="label">Kept in sync</p>
             <${FileNameList} className="list" lines=${2}>
               ${syncFolders.map((sf, idx) => {
                 const href = routeHref({ section: 'files', view: 'sync', syncId: sf.id });
@@ -2030,16 +2029,12 @@ export function FilesHome({
           `
         : null}
 
-      ${headed('machines')
-        ? html`
-            <p class="label label-row">
-              <span>Machines</span>
-              ${wide && machines.length > 0
-                ? html`<span class="label-fact">${machines.filter((m) => m.reachable).length} on</span>`
-                : null}
-            </p>
-          `
-        : null}
+      <p class="label label-row">
+        <span>Machines</span>
+        ${wide && machines.length > 0
+          ? html`<span class="label-fact">${machines.filter((m) => m.reachable).length} on</span>`
+          : null}
+      </p>
       <div class="list">
         ${machines.map((m) => {
           const href = routeHref({ section: 'files', view: 'folder', machine: m.name, path: '~' });
@@ -2108,6 +2103,7 @@ export function FilesHome({
 function FolderBrowser({
   machine,
   machineObj,
+  unknown = false,
   path,
   link,
   caps,
@@ -3039,6 +3035,8 @@ function FolderBrowser({
     scrollKey: wide ? 'w' : 'n',
   });
 
+  if (unknown) return html`<${FilesBlank}>There is no machine called ${machine}.<//>`;
+  if (machineRefused(machineObj)) return html`<${FilesBlank}>${machine} refused this device.<//>`;
   if (!reachable || error?.code === 'unreachable') {
     return html`
       <${FilesBlank}
@@ -3363,10 +3361,7 @@ function FolderBrowser({
             })()
           : error
             ? html`
-                <${Notice} error=${error} technical=${technical} deviceNoun=${deviceNoun} />
-                <div class="actions files-retry">
-                  <button type="button" class="btn" onClick=${() => runDirectoryFetch()}>Try again</button>
-                </div>
+                <${Notice} error=${error} technical=${technical} deviceNoun=${deviceNoun} onRetry=${() => runDirectoryFetch()} />
               `
             : null}
 
@@ -4194,10 +4189,7 @@ function SyncFolderView({
   }, [onRegisterRefresh, load]);
 
   if (error && !detail) {
-    return html`
-      <${Notice} error=${error} />
-      <div class="actions files-retry"><button type="button" class="btn" onClick=${load}>Try again</button></div>
-    `;
+    return html`<${Notice} error=${error} onRetry=${load} />`;
   }
   if (!detail) return html`<${FilesBlank} late=${true}>Loading synced folder…<//>`;
 
@@ -4362,6 +4354,7 @@ export function FilesView({
   capsStore = null,
   folderChanges = null,
   onRegisterRefresh = null,
+  onScreenRefresh = null,
   onRegisterPopState = null,
   nodeInfo,
   tools,
@@ -4394,6 +4387,8 @@ export function FilesView({
   const activeMachineObj = activeFolderMachine
     ? machines.find((m) => m.name === activeFolderMachine) || null
     : null;
+  const noSuchMachine =
+    !activeMachineObj && machines.length > 0 && activeFolderMachine !== PENDING_LOCAL_MACHINE_NAME;
   const viewerMachine = route.viewer?.machine || null;
   const searchMachine = route.view === 'search' ? route.machine || null : null;
 
@@ -5317,6 +5312,7 @@ export function FilesView({
           key=${`${activeFolderMachine}\0${activeFolderPath}`}
           machine=${activeFolderMachine}
           machineObj=${activeMachineObj}
+          unknown=${noSuchMachine}
           path=${activeFolderPath}
           link=${link}
           caps=${folderCaps}
@@ -5543,7 +5539,7 @@ export function FilesView({
   function folderBar() {
     const homePath = folderChanges?.getHome?.(activeFolderMachine) || null;
     const name = folderDisplayName(resolvedFolderPath, { technical, homePath });
-    if (activeMachineObj && !activeMachineObj.reachable) return { name };
+    if (activeMachineObj ? !activeMachineObj.reachable : noSuchMachine) return { name };
 
     const hasEntries = folderEntries.length > 0;
     const bar = {
@@ -5606,13 +5602,6 @@ export function FilesView({
   }
 
   function renderWideSplit() {
-    const onlineCount = machines.filter((m) => m.reachable).length;
-    const hasPinned = Boolean(localCaps.hasFav && favourites.some((f) => f.pinned));
-    const hasSync = Boolean(localCaps.hasSync && syncFolders.length > 0);
-    const firstSection = hasPinned ? 'pinned' : hasSync ? 'sync' : 'machines';
-    const leftLabel = hasPinned ? 'Pinned' : hasSync ? 'Kept in sync' : 'Machines';
-    const leftLabelFact = firstSection === 'machines' && machines.length > 0 ? `${onlineCount} on` : null;
-
     const leftTools = html`
       <input
         class="input plain"
@@ -5744,10 +5733,9 @@ export function FilesView({
       <${SplitView}
         leftTitle="Files"
         leftTools=${leftTools}
-        leftLabel=${leftLabel}
-        leftLabelFact=${leftLabelFact}
         leftBody=${leftBody}
         onLeftRefresh=${refreshFilesHome}
+        onRightRefresh=${onScreenRefresh}
         rightTitle=${rightTitle}
         rightFact=${folderNote || rightFact}
         rightTools=${rightTools}

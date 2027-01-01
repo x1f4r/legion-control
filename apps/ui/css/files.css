@@ -737,13 +737,14 @@ a[data-entry-path] {
   .split-left .pins .tile :is(strong, .tile-where) { align-self: center; }
 
   .split-left .pins .tile.missing .tile-where { grid-column: 2; }
-
-  .split-left:has(.files-home) .split-label { padding-left: calc(28px + var(--row-px)); }
 }
 
 /* A place with no tools or no heads starts right under what it does have. */
 @container shell (min-width: 820px) {
   .split:has(.files-home) .split-label:empty + .split-body:not(.split-body-empty) { grid-row: label / -1; }
+  /* Its first heading is level with the heads of the folder beside it. */
+  .split-left:has(.files-home) .split-body { padding-top: 6px; }
+  .split-left .files-home .label:first-child { margin-bottom: 10px; }
   .split:has(.files-home) .split-tools:empty + .split-label:empty + .split-body:not(.split-body-empty) { grid-row: tools / -1; }
 }
 
@@ -786,8 +787,6 @@ a[data-entry-path] {
 .files-blank p { margin: 4px 0 0; }
 .files-blank .empty-actions { margin-top: 20px; }
 .files-blank a.btn { color: var(--text); }
-.files-retry { justify-content: center; }
-.files-retry .btn { flex: none; }
 
 /* A short wait says nothing. */
 .search-note,

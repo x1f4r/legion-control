@@ -101,7 +101,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConf
 
   return html`
     <div class="manage">
-      ${error ? html`<${Notice} error=${error} />` : null}
+      ${error ? html`<${Notice} error=${error} onRetry=${refresh} />` : null}
       ${failures.map(
         (f) => html`<${Notice} key=${`${f.machine}:${f.document}`}
           title=${`${documentTitle(f.document)} on ${f.machine} stayed as it was`} message=${f.error.message} hint=${f.error.hint} />`,
@@ -114,8 +114,9 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConf
                 level=${open || broken ? 'warn' : 'ok'}
                 busy=${busy !== null}
                 action=${maySettle && sum.movable > 0
-                  ? html`<button type="button" class="btn primary" disabled=${busy !== null} onClick=${onSettleAll}>
-                      ${busy === 'all' ? 'Copying…' : 'Make the same'}
+                  ? html`<button type="button" class="btn primary" disabled=${busy !== null}
+                      aria-busy=${busy === 'all' ? 'true' : undefined} onClick=${onSettleAll}>
+                      Make the same
                     </button>`
                   : null}
               >
@@ -149,9 +150,10 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConf
                     ${maySettle && row.move !== 'failed'
                       ? html`
                           <button type="button" class="btn small" disabled=${busy !== null}
+                            aria-busy=${busy === id ? 'true' : undefined}
                             aria-label=${`${label} ${row.title}, ${machine}`}
                             onClick=${() => (row.move === 'choose' ? setChoosing({ machine, row }) : settle(machine, row, row.move))}>
-                            ${busy === id ? 'Copying…' : label}
+                            ${label}
                           </button>
                         `
                       : null}

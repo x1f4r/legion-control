@@ -27,6 +27,7 @@ function leaveStale() {
 
 function onPop(event) {
   const id = shownId();
+  const wasLeaving = leaving;
   leaving = false;
   if (id && !isOpen(id)) {
     event.stopImmediatePropagation();
@@ -36,6 +37,11 @@ function onPop(event) {
   const above = open.filter((d) => d.id > id && d.hash === window.location.hash);
   if (above.length === 0) return;
   event.stopImmediatePropagation();
+  if (wasLeaving) {
+    // This step was the one over a closed sheet. Sheets opened meanwhile stay and get theirs again.
+    for (const dialog of above) enter(dialog);
+    return;
+  }
   for (const dialog of above.reverse()) dialog.close();
   // A sheet that stays, because it is busy or has something to say once, gets its entry back.
   window.setTimeout(() => {
@@ -62,13 +68,28 @@ export function watchDialogHistory() {
   leaveStale();
 }
 
+/**
+ * Leaves a screen that was only there for its sheet: back to where the person came from, or to
+ * `href` when that is not part of Legion. The entry of the sheet goes first.
+ */
+export function leaveScreen(href, tries = 40) {
+  if (tries > 0 && (leaving || open.length > 0 || shownId())) {
+    window.setTimeout(() => leaveScreen(href, tries - 1), 25);
+  } else if ((window.navigation?.currentEntry?.index ?? 0) > 0) {
+    window.history.back();
+  } else {
+    window.location.replace(href);
+  }
+}
+
 /** One level up. A parent the person came from is gone back to, so Back never leads down again. */
 export function goUp(href) {
   const entries = window.navigation?.entries?.() || [];
   let at = (window.navigation?.currentEntry?.index ?? 0) - 1;
-  const hashOf = (entry) => (entry?.url ? new URL(entry.url).hash : null);
+  // Legion opened without an address shows the machines.
+  const hashOf = (entry) => (entry?.url ? new URL(entry.url).hash || '#/machines' : null);
   // A sheet's entry has the address of the screen below it.
-  while (at >= 0 && hashOf(entries[at]) === window.location.hash) at -= 1;
+  while (at >= 0 && hashOf(entries[at]) === (window.location.hash || '#/machines')) at -= 1;
   if (at >= 0 && hashOf(entries[at]) === href) window.history.go(at - window.navigation.currentEntry.index);
   else window.location.replace(href);
 }

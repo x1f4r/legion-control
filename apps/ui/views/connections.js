@@ -289,9 +289,10 @@ function MachinePage({
                         type="button"
                         class="btn primary small"
                         disabled=${busy}
+                        aria-busy=${busy ? 'true' : undefined}
                         onClick=${() => onSync(introducer, name)}
                       >
-                        ${busy ? 'Sharing…' : 'Share device list'}
+                        Share device list
                       </button>
                     </div>
                   `
@@ -459,9 +460,10 @@ function DevicePage({
                         type="button"
                         class="btn primary small"
                         disabled=${Boolean(busy)}
+                        aria-busy=${busy === 'confirm' ? 'true' : undefined}
                         onClick=${() => run('confirm', { ...buildDeviceRemoveArgs(device), confirm: true })}
                       >
-                        ${busy === 'confirm' ? 'Allowing…' : 'Allow'}
+                        Allow
                       </button>
                     </div>
                   `
@@ -540,8 +542,9 @@ function DevicePage({
                 form="device-form"
                 class="btn primary"
                 disabled=${Boolean(busy) || (ownerStrength && !allowOwner)}
+                aria-busy=${busy === 'save' ? 'true' : undefined}
               >
-                ${busy === 'save' ? 'Saving…' : 'Save'}
+                Save
               </button>
             `
           : null}
@@ -834,7 +837,7 @@ export function ConnectionsPage({
       <${DevicePage}
         key=${route.item}
         device=${findIncomingDevice(incoming?.devices, route.item)}
-        loaded=${Boolean(incoming) || listError}
+        loaded=${!canList || Boolean(incoming) || listError}
         node=${node}
         tools=${tools}
         allowedSet=${allowedSet}

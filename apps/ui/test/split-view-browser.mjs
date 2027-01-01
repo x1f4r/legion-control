@@ -150,8 +150,12 @@ async function measureSplitGeometry(page) {
     const rightH = rightTitleRow?.querySelector('.pane-title');
     const leftFactEl = leftTitleRow?.querySelector('.split-fact');
     const rightFactEl = rightTitleRow?.querySelector('.split-fact');
-    const leftLabelTextEl = leftLabelRow?.querySelector('.split-label-text') || leftLabelRow;
-    const leftLabelFactEl = leftLabelRow?.querySelector('.split-label-fact');
+    // The headings of Files scroll with their rows; the first one starts where a pane's label would.
+    const scrolling = leftBody?.querySelector('.files-home .label') || null;
+    const leftLabelTextEl = scrolling || leftLabelRow?.querySelector('.split-label-text') || leftLabelRow;
+    const leftLabelFactEl = (scrolling || leftLabelRow)?.querySelector('.label-fact, .split-label-fact');
+    const leftBodyBox = box(leftBody);
+    if (scrolling) leftBodyBox.top = box(scrolling.nextElementSibling).top;
     const rightLabelPrimaryEl =
       rightLabelRow?.querySelector('.where, .split-label-text') || rightLabelRow;
     const rightLabelFactEl = rightLabelRow?.querySelector('.split-label-fact, .machine-state');
@@ -196,7 +200,7 @@ async function measureSplitGeometry(page) {
       rightToolsRow: box(rightToolsRow),
       leftLabelRow: box(leftLabelRow),
       rightLabelRow: box(rightLabelRow),
-      leftBody: box(leftBody),
+      leftBody: leftBodyBox,
       rightBody: box(rightBody),
       leftBodyGutter: leftBody ? getComputedStyle(leftBody).scrollbarGutter : '',
       rightBodyGutter: rightBody ? getComputedStyle(rightBody).scrollbarGutter : '',
@@ -413,8 +417,8 @@ const TABS = [
       await page.locator('.split-right .split-fact', { hasText: /items/ }).waitFor();
       await page.locator('.split-right .split-body .list .row').first().waitFor();
       // When Pinned is first, its label has no machines fact; "3 on" sits on the Machines label.
-      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'Pinned');
-      assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
+      assert.equal(await page.locator('.split-left .label').first().innerText(), 'Pinned');
+      assert.equal(await page.locator('.split-left .label').first().locator('.label-fact').count(), 0);
       assert.equal(
         await page.locator('.split-left .label-row', { hasText: 'Machines' }).locator('.label-fact').innerText(),
         '3 on',
@@ -637,8 +641,8 @@ edgeCaseTest(
   async ({ server, tracker, edgePage }) => {
     tracker.setStep('files machines-first @ 1440x900');
     await edgePage.goto(`${server.url}/?mock=old#/files`, { waitUntil: 'domcontentloaded' });
-    await tracker.waitForLocator(edgePage.locator('.split-left .split-label-text', { hasText: /^MACHINES$/i }), 'MACHINES label');
-    await tracker.waitForLocator(edgePage.locator('.split-left .split-label-fact', { hasText: /^3 ON$/i }), '3 ON label fact');
+    await tracker.waitForLocator(edgePage.locator('.split-left .files-home .label', { hasText: /^\s*Machines/i }).first(), 'MACHINES label');
+    await tracker.waitForLocator(edgePage.locator('.split-left .label-fact', { hasText: /^3 ON$/i }), '3 ON label fact');
     await tracker.waitForLocator(edgePage.locator('.split-right .pane-title', { hasText: 'Home' }), 'Home pane title');
     await waitForLayoutSettled(edgePage, 2);
     const oldFilesMetrics = await measureSplitGeometry(edgePage);

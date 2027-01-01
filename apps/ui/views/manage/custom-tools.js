@@ -94,7 +94,7 @@ export function CustomToolsScreen(props) {
             <button type="button" class="btn primary" onClick=${() => setEditing({ machine: places.includes(nodeInfo?.node) ? nodeInfo.node : places[0], shown: null })}>New tool</button>
           </div>`
         : null}
-      <${Gaps} machines=${machines} reads=${reads} pending=${pending} />
+      <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
 
       ${running
         ? html`

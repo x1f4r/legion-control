@@ -1,12 +1,24 @@
 // The Projects section: the repositories a machine works on, pulling them and running their tasks.
 
-import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useState } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
 import { Menu, MoreButton } from './menu.js';
 import { routeHref } from '../lib/route.js';
 
 /** The last list of each machine, so coming back to it shows something at once. */
 const seen = new Map();
+
+/**
+ * What runs on each machine and what came of it: `{ busy, output, failure, ctrl }`. It lives here
+ * and not in the tab, because a pull or a task goes on while the person looks at something else.
+ */
+const works = new Map();
+const watchers = new Set();
+
+function changed(on, patch = null) {
+  if (patch) works.set(on, { ...works.get(on), ...patch });
+  for (const redraw of watchers) redraw();
+}
 
 /** One line about a project: where it is, its branch, and what is not committed. */
 export function projectFacts(project) {
@@ -26,14 +38,12 @@ export function projectFacts(project) {
 }
 
 export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRefresh = null }) {
-  const [projects, setProjects] = useState(() => seen.get(machine.name) || null);
-  const [failure, setFailure] = useState(null);
-  const [busy, setBusy] = useState(null);
-  const [output, setOutput] = useState(null);
+  const [loadError, setLoadError] = useState(null);
   const [menu, setMenu] = useState(null);
-  const abortRef = useRef(null);
-  const aliveRef = useRef(true);
+  const [, redraw] = useState(0);
   const on = machine.name;
+  const projects = seen.get(on) || null;
+  const { busy = null, output = null, failure = null } = works.get(on) || {};
   const may = (tool) => (allowedSet ? allowedSet.has(tool) : true);
 
   async function load() {
@@ -45,20 +55,21 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
       const byName = new Map((statuses?.projects || []).map((p) => [p.name, p]));
       const next = (listed?.projects || []).map((p) => ({ ...p, status: byName.get(p.name) || null }));
       seen.set(on, next);
-      if (!aliveRef.current) return;
-      setProjects(next);
-      setFailure(null);
+      setLoadError(null);
+      changed(on);
     } catch (error) {
-      if (aliveRef.current) setFailure({ name: null, error });
+      setLoadError(error);
     }
   }
 
   useEffect(() => {
-    aliveRef.current = true;
+    const watcher = () => redraw((n) => n + 1);
+    watchers.add(watcher);
     load();
     return () => {
-      aliveRef.current = false;
-      abortRef.current?.abort();
+      watchers.delete(watcher);
+      // What came of the last one was read. What still runs is shown again on the way back.
+      if (!works.get(on)?.busy) works.delete(on);
     };
   }, [on]);
 
@@ -69,18 +80,14 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
 
   async function work(project, doing, run) {
     const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    setBusy({ name: project.name, doing });
-    setFailure(null);
-    setOutput({ name: project.name, text: '' });
+    changed(on, { ctrl, busy: { name: project.name, doing }, failure: null, output: null });
     try {
-      setOutput({ name: project.name, ...(await run(ctrl.signal)) });
+      changed(on, { output: { name: project.name, ...(await run(ctrl.signal)) } });
       await load();
     } catch (error) {
-      if (error?.code !== 'cancelled') setFailure({ name: project.name, error });
+      if (error?.code !== 'cancelled') changed(on, { failure: { name: project.name, error } });
     } finally {
-      abortRef.current = null;
-      setBusy(null);
+      changed(on, { ctrl: null, busy: null });
     }
   }
 
@@ -108,7 +115,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
           onEvent(evt) {
             if (evt?.kind !== 'stdout' && evt?.kind !== 'stderr') return;
             text += String(evt.data ?? '');
-            setOutput({ name: project.name, text });
+            changed(on, { output: { name: project.name, text } });
           },
         },
       );
@@ -154,11 +161,9 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
 
   return html`
     <div class="section">
-      ${failure && failure.name === null
-        ? html`<${Notice} error=${failure.error} onRetry=${projects === null ? load : null} />`
-        : null}
+      ${loadError ? html`<${Notice} error=${loadError} onRetry=${load} />` : null}
       ${projects === null
-        ? failure
+        ? loadError
           ? null
           : html`<div class="empty late" role="status">Loading projects</div>`
         : projects.length === 0
@@ -185,7 +190,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                                   type="button"
                                   class="btn small"
                                   aria-label=${`Stop ${p.name}`}
-                                  onClick=${() => abortRef.current?.abort()}
+                                  onClick=${() => works.get(on)?.ctrl?.abort()}
                                 >
                                   Stop
                                 </button>

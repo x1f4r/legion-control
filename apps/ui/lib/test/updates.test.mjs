@@ -355,7 +355,7 @@ test('formatUpdateTechnicalRows includes channel, build, sequence (including seq
   assert.equal(byKey.sequence, '202611250200');
   assert.equal(byKey['signed by'], 'preview (SHA256:testkey)');
   assert.equal(byKey.from, 'tower');
-  assert.equal(byKey.failed, '0.2.0 · seq 202611250205');
+  assert.equal(byKey.failed, '0.2.0, seq 202611250205');
   assert.equal(byKey.checked, 'tower, pi');
   assert.equal(byKey['last error'], 'tower: connection reset by peer');
 
@@ -387,7 +387,7 @@ test('formatUpdateTechnicalRows includes channel, build, sequence (including seq
   assert.equal(skippedSummary.actionLabel, 'Try again');
   assert.ok(!skippedSummary.line.includes('libfoo.so'));
   const skippedRows = Object.fromEntries(formatUpdateTechnicalRows(skippedState).map((r) => [r.key, r.value]));
-  assert.equal(skippedRows.failed, '0.2.0 · seq 202611250205 (2 attempts, skipped)');
+  assert.equal(skippedRows.failed, '0.2.0, seq 202611250205 (2 attempts, skipped)');
   assert.equal(skippedRows['last error'], 'new_pid=42 exited with rc=127: missing libfoo.so');
 
   // First rollback (not yet skipped) indicates retry-once status in Technical details.
@@ -403,5 +403,5 @@ test('formatUpdateTechnicalRows includes channel, build, sequence (including seq
       },
     }).map((r) => [r.key, r.value]),
   );
-  assert.equal(firstRollbackRows.failed, '0.2.0 · seq 202611250205 (attempt 1, will retry once)');
+  assert.equal(firstRollbackRows.failed, '0.2.0, seq 202611250205 (attempt 1, will retry once)');
 });

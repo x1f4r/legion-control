@@ -19,7 +19,7 @@ export function HistoryScreen({ item = null, capsStore, snapshot, tools, technic
   const [show, setShow] = useState('changes');
   const [limit, setLimit] = useState(PAGE);
   const [open, setOpen] = useState(null);
-  const { reads, waiting, pending } = useFleetRead({
+  const { reads, reload, waiting, pending } = useFleetRead({
     capsStore,
     machines: all,
     tool: 'audit.tail',
@@ -77,7 +77,7 @@ export function HistoryScreen({ item = null, capsStore, snapshot, tools, technic
       ${rows.length > limit
         ? html`<div class="manage-actions centred"><button type="button" class="btn" onClick=${() => setLimit(limit + PAGE)}>Show more</button></div>`
         : null}
-      <${Gaps} machines=${machine ? all.filter((m) => m.name === machine) : all} reads=${reads} pending=${pending} />
+      <${Gaps} machines=${machine ? all.filter((m) => m.name === machine) : all} reads=${reads} pending=${pending} onRetry=${reload} />
     </div>
   `;
 }

@@ -1036,8 +1036,8 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
           <button type="button" class="btn" onClick=${onClose}>Cancel</button>
-          <button type="submit" class="btn primary" disabled=${busy || !name.trim()}>
-            ${busy ? 'Creating…' : 'Create'}
+          <button type="submit" class="btn primary" disabled=${busy || !name.trim()} aria-busy=${busy ? 'true' : undefined}>
+            Create
           </button>
         </div>
       </form>
@@ -1104,8 +1104,8 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
           <button type="button" class="btn" onClick=${onClose}>Cancel</button>
-          <button type="submit" class="btn primary" disabled=${busy || !name.trim()}>
-            ${busy ? 'Renaming…' : 'Rename'}
+          <button type="submit" class="btn primary" disabled=${busy || !name.trim()} aria-busy=${busy ? 'true' : undefined}>
+            Rename
           </button>
         </div>
       </form>
@@ -1349,9 +1349,10 @@ export function SyncBinSheet({ syncFolder, link, folderChanges = null, onChanged
                       type="button"
                       class="btn small"
                       disabled=${busyPath === item.path}
+                      aria-busy=${busyPath === item.path ? 'true' : undefined}
                       onClick=${() => restore(item)}
                     >
-                      ${busyPath === item.path ? 'Restoring…' : 'Restore'}
+                      Restore
                     </button>
                   </div>
                 `,
@@ -1409,8 +1410,8 @@ export function SyncAddMachineSheet({ syncFolder, machines, link, onChanged, onC
               ${error ? html`<${Notice} error=${error} />` : null}
               <div class="actions">
                 <button type="button" class="btn" onClick=${onClose}>Cancel</button>
-                <button type="submit" class="btn primary" disabled=${busy}>
-                  ${busy ? 'Adding…' : `Add ${machine}`}
+                <button type="submit" class="btn primary" disabled=${busy} aria-busy=${busy ? 'true' : undefined}>
+                  Add ${machine}
                 </button>
               </div>
             </form>

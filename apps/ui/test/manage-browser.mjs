@@ -2,7 +2,7 @@
 // finger, and each does what it is for.
 
 import assert from 'node:assert/strict';
-import { browserTest, launchBrowser, startStaticUiServer } from './browser-helpers.mjs';
+import { browserTest, holdAnswer, launchBrowser, letAnswer, startStaticUiServer } from './browser-helpers.mjs';
 
 const SCREENS = ['checkup', 'update', 'add-machine', 'sync', 'agents', 'tokens', 'history', 'custom-tools', 'add-project', 'text-search'];
 
@@ -104,9 +104,17 @@ manageTest('a machine is added, gets Legion over SSH, and can be removed', {}, a
 
 manageTest('an agent and a token each get a role of their own', {}, async ({ page, open, button, sheet }) => {
   await open('agents');
+  await holdAnswer(page, 'agent.add');
   await button('Connect Codex on tower').click();
-  await sheet.getByRole('radio', { name: /^Editor/ }).check();
+  await sheet.getByRole('radio', { name: /^Change files/ }).check();
   await button('Connect', sheet).click();
+  // While it works the sheet keeps its button's name and does not go, so an error has a place.
+  await page.locator('.sheet .btn.primary[aria-busy="true"]', { hasText: 'Connect' }).waitFor();
+  await page.keyboard.press('Escape');
+  await page.goBack();
+  await page.waitForTimeout(150);
+  assert.equal(await button('Cancel', sheet).isDisabled(), true);
+  await letAnswer(page);
   await button('Disconnect Codex on tower').waitFor();
 
   await open('tokens');
@@ -163,4 +171,45 @@ manageTest('a machine that refuses does not close the screen for the others', {}
   await page.getByText('Codex').first().waitFor();
   await open('tokens', 'multi,limited');
   await page.getByText('This device may not see this on tower, pi and studio.').waitFor();
+});
+
+manageTest('a page that could not load offers to try again', {}, async ({ page, open, button }) => {
+  await open('history');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = ['tower:agent.list'];
+    window.location.hash = '#/settings/agents';
+  });
+  await button('Try again').click();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = [];
+  });
+  await button('Try again').click();
+  await button('Connect Codex on tower').waitFor();
+  assert.equal(await button('Try again').count(), 0);
+});
+
+manageTest('a link to one machine leads back to where it was opened', {}, async ({ page, open, sheet }) => {
+  await open('history');
+  await page.evaluate(() => {
+    window.location.hash = '#/machines/tower';
+  });
+  await page.locator('.overview').waitFor();
+  await page.evaluate(() => {
+    window.location.hash = '#/actions/add-machine/studio';
+  });
+  await sheet.waitFor();
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => window.location.hash === '#/machines/tower' && !document.querySelector('.sheet'));
+  await page.waitForTimeout(200);
+  assert.equal(await page.locator('.sheet').count(), 0);
+});
+
+manageTest('adding a project stays with its machine in a wide window', {}, async ({ page, open, button }) => {
+  await open('add-project/tower');
+  await page.locator('.split-right .pane-title', { hasText: 'tower' }).waitFor();
+  assert.equal(await page.locator('.machine.selected').count(), 1);
+  assert.equal(await page.getByLabel('Machine', { exact: true }).count(), 0);
+  await page.getByRole('tab', { name: 'Projects' }).click();
+  await page.getByRole('link', { name: 'Add a project' }).waitFor();
+  assert.ok(await button(/^Pull/).first().isVisible());
 });

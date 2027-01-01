@@ -2730,7 +2730,7 @@ export function FilesViewer({
                                   onClick=${handleOpenExternally}
                                 >
                                   <${Icon} name="open-external" />
-                                  Open in…
+                                  <span>Open in…</span>
                                 </button>
                               `
                             : null}

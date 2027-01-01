@@ -1,6 +1,7 @@
 // What a person can do and where they can go: the actions behind `#/actions/<id>`, a machine's
 // power choices, and the index "Jump to" searches.
 
+import { machineRefused } from './activity.js';
 import { osLabel } from './format.js';
 import { FLEET_PAGES, routeHref } from './route.js';
 import { unavailableReason } from './schema.js';
@@ -94,6 +95,8 @@ export function powerChoices(machine, { allowedSet = null, whoami = null, techni
   if (!machine || machine.status === 'asking' || machine.asking) {
     return { state: 'asking', items: [], pending: null };
   }
+  // It answered, so it is on, and it takes nothing from this device.
+  if (machineRefused(machine)) return { state: 'refused', items: [], pending: null };
   if (!machine.reachable) {
     if (wakePending) return { state: 'waking', items: [], pending: null };
     const wake = choice('power.wake', 'Wake', { machine: machine.name });
@@ -152,7 +155,7 @@ export function jumpIndex({
     go(`m:${m.name}`, m.name, 'machines', { section: 'machines', machine: m.name }, {
       group: 'Machines',
       home: true,
-      detail: m.reachable ? '' : asking ? 'Checking' : 'Off',
+      detail: m.reachable ? '' : asking ? 'Checking' : machineRefused(m) ? 'No access' : 'Off',
       aliases: 'machine overview',
       dot: m.reachable ? (m.busy ? 'dot busy' : 'dot') : asking ? 'dot asking' : 'dot off',
     });

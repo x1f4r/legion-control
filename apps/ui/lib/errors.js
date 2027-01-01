@@ -3,6 +3,8 @@
 // CLI commands, backticks, config file paths, and dotted tool names only appear when
 // Technical details is on.
 
+import { busyReasonLabel } from './format.js';
+
 const TOOL_NAME_RE =
   /\b(?:agent|audit|config|device|env|exec|ext|fav|fleet|fs|job|meta|net|power|proj|svc|sync|sys|token|update)\.[a-z_]+\b/;
 
@@ -292,6 +294,18 @@ export function formatErrorForDisplay({
     if (isSealRefusal(error)) {
       return {
         heading: sealRefusalHeading(error),
+        detail: null,
+        machinePrefix: '',
+        canRepair: false,
+      };
+    }
+
+    // Names only: what each of them is doing is for Technical details.
+    if (code === 'busy' && (error.details?.state || error.details?.reasons)) {
+      const names = (error.details.reasons || []).map(busyReasonLabel).filter(Boolean);
+      const who = rawMachine || 'This machine';
+      return {
+        heading: names.length > 0 ? `${who} is busy: ${names.join(', ')}.` : `Nothing says whether ${who} is busy.`,
         detail: null,
         machinePrefix: '',
         canRepair: false,

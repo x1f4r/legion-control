@@ -68,7 +68,7 @@ export function AgentsScreen(props) {
       ${withAgents.length === 0 && without.length > 0
         ? html`<div class="empty">No Claude Code, Codex, Antigravity or OpenCode on ${without.length === 1 ? without[0] : 'these machines'}.</div>`
         : null}
-      <${Gaps} machines=${machines} reads=${reads} pending=${pending}>
+      <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload}>
         ${withAgents.length > 0 && without.length > 0 ? html`<p>No agent on ${without.join(', ')}.</p>` : null}
       <//>
       ${connecting
@@ -90,7 +90,6 @@ function ConnectSheet({ machine, agent, link, tools, onClose, onDone }) {
     <${FormSheet}
       title=${`What may ${agentTitle(agent)} do?`}
       submit="Connect"
-      busyLabel="Connecting…"
       ready=${Boolean(chosen)}
       onClose=${onClose}
       onSubmit=${async () => {
