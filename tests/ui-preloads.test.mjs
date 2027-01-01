@@ -23,3 +23,8 @@ test('writing the list again replaces it', () => {
   assert.equal(withPreloads(one, ['/c.js']), '<head>\n  <title>x</title>\n  <link rel="modulepreload" href="/c.js">\n</head>\n');
   assert.equal(withPreloads(one, []), head);
 });
+
+test('a page with the line ends of Windows keeps them', () => {
+  const page = '<head>\r\n  <link rel="modulepreload" href="/old.js">\r\n</head>\r\n';
+  assert.equal(withPreloads(page, ['/a.js']), '<head>\r\n  <link rel="modulepreload" href="/a.js">\r\n</head>\r\n');
+});

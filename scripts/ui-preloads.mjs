@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const UI_ROOT = fileURLToPath(new URL('../apps/ui/', import.meta.url));
 const STATIC_IMPORT = /^(?:import|export)\s(?:[^'";]*?\sfrom\s*)?['"](\.[^'"]+)['"]/gm;
-const LINKS = /(?:^ *<link rel="modulepreload" [^>]*>\n)*(?=<\/head>)/m;
+const LINKS = /(?:^ *<link rel="modulepreload" [^>]*>\r?\n)*(?=<\/head>)/m;
 
 /** The modules `/app.js` needs before it can run, nearest first. */
 export function startModules(root = UI_ROOT) {
@@ -28,7 +28,9 @@ export function startModules(root = UI_ROOT) {
 
 /** `page` with one link for each of `modules` at the end of its head. */
 export function withPreloads(page, modules) {
-  const links = modules.map((href) => `  <link rel="modulepreload" href="${href}">\n`).join('');
+  // A checkout on Windows may have its own line ends.
+  const end = page.includes('\r\n') ? '\r\n' : '\n';
+  const links = modules.map((href) => `  <link rel="modulepreload" href="${href}">${end}`).join('');
   return page.replace(LINKS, () => links);
 }
 

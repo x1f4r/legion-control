@@ -252,11 +252,12 @@ pub(super) mod probe {
 
     use windows::Wdk::Graphics::Direct3D::{
         D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTERINFO, D3DKMT_ADAPTERREGISTRYINFO,
-        D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2, D3DKMT_QUERY_DEVICE_IDS,
-        D3DKMT_QUERYADAPTERINFO, D3DKMT_SEGMENTSIZEINFO, D3DKMTCloseAdapter, D3DKMTEnumAdapters2,
-        D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_ADAPTERREGISTRYINFO,
-        KMTQAITYPE_ADAPTERTYPE, KMTQAITYPE_GETSEGMENTSIZE, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS,
-        KMTQUERYADAPTERINFOTYPE,
+        D3DKMT_CLOSEADAPTER, D3DKMT_DRIVER_DESCRIPTION, D3DKMT_ENUMADAPTERS2,
+        D3DKMT_QUERY_DEVICE_IDS, D3DKMT_QUERYADAPTERINFO, D3DKMT_SEGMENTSIZEINFO,
+        D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTQueryAdapterInfo,
+        KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_ADAPTERREGISTRYINFO, KMTQAITYPE_ADAPTERTYPE,
+        KMTQAITYPE_DRIVER_DESCRIPTION, KMTQAITYPE_GETSEGMENTSIZE,
+        KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, KMTQUERYADAPTERINFOTYPE,
     };
     use windows::Win32::System::Performance::{
         PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
@@ -320,11 +321,15 @@ pub(super) mod probe {
         fn describe(&self, luid: u64) -> WindowsAdapter {
             let named: Option<D3DKMT_ADAPTERREGISTRYINFO> =
                 self.ask(KMTQAITYPE_ADAPTERREGISTRYINFO);
-            let name = named.map_or_else(String::new, |named| {
-                let units = named.AdapterString;
-                let end = units.iter().position(|&unit| unit == 0);
-                String::from_utf16_lossy(&units[..end.unwrap_or(units.len())])
-            });
+            // The driver's own words where the registry has none, as for Windows' own renderer.
+            let name = named
+                .map(|named| text(&named.AdapterString))
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| {
+                    self.ask::<D3DKMT_DRIVER_DESCRIPTION>(KMTQAITYPE_DRIVER_DESCRIPTION)
+                        .map(|driver| text(&driver.DriverDescription))
+                })
+                .unwrap_or_default();
             let ids: Option<D3DKMT_QUERY_DEVICE_IDS> =
                 self.ask(KMTQAITYPE_PHYSICALADAPTERDEVICEIDS);
             let size: Option<D3DKMT_SEGMENTSIZEINFO> = self.ask(KMTQAITYPE_GETSEGMENTSIZE);
@@ -358,6 +363,12 @@ pub(super) mod probe {
                 .is_ok()
                 .then_some(answer)
         }
+    }
+
+    /// What comes before the NUL.
+    fn text(units: &[u16]) -> String {
+        let end = units.iter().position(|&unit| unit == 0);
+        String::from_utf16_lossy(&units[..end.unwrap_or(units.len())])
     }
 
     impl Drop for Adapter {
