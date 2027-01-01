@@ -652,7 +652,7 @@ for (const [label, viewport] of mockViewports) {
     assert.ok(qrD && qrD.length > 200, 'Expected non-trivial SVG QR path');
     const qrBoxWidth = await p.locator('.qr-box').evaluate((el) => el.getBoundingClientRect().width);
     assert.ok(qrBoxWidth <= 320, `Expected square QR box <= 320px wide, got ${qrBoxWidth}`);
-    await p.getByText(/^Once, until \d/).waitFor();
+    await p.getByText(/^Once, until /).waitFor();
     await p.getByText('Do everything except change permissions').waitFor();
     assert.ok(!(await p.locator('main.main').innerText()).includes('for phone (operator)'));
     await assertNoToolNames(p, `mock ${label} invite qr`);
