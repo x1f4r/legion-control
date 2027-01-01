@@ -5,8 +5,10 @@
 //! command shapes built from a fixed [`Subcommand`] and, optionally, a strictly validated program
 //! name or path.
 
+use std::ffi::OsStr;
 use std::future::Future;
 use std::io::Cursor;
+use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -272,6 +274,7 @@ pub struct PipeHandle {
     stderr_task: Option<JoinHandle<()>>,
     /// Kept from others for as long as this process runs.
     lane: Option<FileLock>,
+    is_ssh: bool,
 }
 
 impl PipeHandle {
@@ -301,6 +304,17 @@ impl PipeHandle {
             task.abort();
         }
         (exit_code, self.stderr.text())
+    }
+
+    /// How long it may take to end once the file it is sent is not wanted any more: `grace`, or no
+    /// time at all for `ssh`.
+    ///
+    /// The node at the other end asks by writing a line, which `ssh` takes until it writes itself
+    /// and learns that nobody reads any more. What it ran outlives it and cleans up on its own, and
+    /// a connection it shares goes on. Any other command may be that node, which sees its output
+    /// closed at once.
+    pub(crate) fn grace_when_unwanted(&self, grace: Duration) -> Duration {
+        if self.is_ssh { Duration::ZERO } else { grace }
     }
 
     /// Waits up to `grace` for the child to exit cleanly (after stdin has been closed), then kills
@@ -414,6 +428,7 @@ fn spawn(cmd: &mut Command, program: &str) -> Result<Pipe, ErrorBody> {
             stderr,
             stderr_task: Some(stderr_task),
             lane: None,
+            is_ssh: Path::new(program).file_stem() == Some(OsStr::new("ssh")),
         },
     })
 }

@@ -7,9 +7,11 @@
 //! exactly what a remote one is.
 //!
 //! A file is hashed at the source, the destination says where an earlier attempt stopped, only the
-//! rest is sent, and the destination renames it into place once the whole file's hash matches. A
-//! tree is listed at both ends, [`legion_xfer::plan::plan`] decides what differs, and only that is
-//! packed at the source and unpacked at the destination, so a second run sends nothing.
+//! rest is sent, and the destination renames it into place once the whole file's hash matches. When
+//! the destination holds another version of a big file, only the blocks that differ are sent and the
+//! destination takes the others from its own file. A tree is listed at both ends,
+//! [`legion_xfer::plan::plan`] decides what differs, and only that is packed at the source and
+//! unpacked at the destination, so a second run sends nothing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -30,6 +32,9 @@ use legion_os::detach::{DetachOptions, spawn_detached};
 use legion_os::shell::CommandSpec;
 use legion_proto::{Effect, ErrorBody, ErrorCode, EventKind, ToolSpec};
 use legion_tools::job::{self as transfer_job, JobProgress, TransferJobSpec};
+use legion_xfer::blocks::{
+    ByteRange, block_len, changed_ranges, hashes_cover, ranges_from, ranges_len,
+};
 use legion_xfer::{
     CaseCollision, Entry, EntryKind, Hash, IfExists, Manifest, Plan, PlanConflict, PlanOptions,
     RenamedEntry, SkippedEntry, Timestamp,
@@ -49,10 +54,10 @@ use crate::config::{FleetFile, validate_machine_name};
 use crate::connector::PipeHandle;
 use crate::pool::Fleet;
 use crate::stream::{
-    self, CAP_IF_EXISTS, CAP_LOCK, CAP_MOVE, CAP_PROBE, CAP_RENAME, DeleteDone, FsNameBehavior,
-    GetReady, Host, LockEntry, LockReady, LockRenewReply, ManifestDone, PackReady, Planned,
-    ProbeConfirm, ProbeFsLocality, ProbeReply, PutDone, PutReady, RenameDone, SameEntryDecision,
-    StatReply, UnpackDone, UnpackReady, classify_same_entry,
+    self, BlocksReply, CAP_BLOCKS, CAP_IF_EXISTS, CAP_LOCK, CAP_MOVE, CAP_PROBE, CAP_RENAME,
+    DeleteDone, FsNameBehavior, GetReady, Host, LockEntry, LockReady, LockRenewReply, ManifestDone,
+    PackReady, Planned, ProbeConfirm, ProbeFsLocality, ProbeReply, PutDone, PutReady, RenameDone,
+    SameEntryDecision, StatReply, UnpackDone, UnpackReady, classify_same_entry,
 };
 
 /// How many bytes the relay and the in-process pipes hold at once: memory stays bounded however
@@ -85,18 +90,23 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a stream may go without moving a byte in either direction while bytes are relayed,
-/// or without a line while a reply is awaited. A node that is busy says so every
+/// or without a byte while a line is awaited. A node that is busy says so every
 /// [`stream::HEARTBEAT`], well inside this, so only a stall runs it out.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long one line may take to arrive or to be taken, as long as some of it keeps moving. The
+/// longest lists of blocks are about 4 MiB, which even 20 kbit/s carry in this time.
+pub(crate) const MOST_LINE: Duration = Duration::from_secs(30 * 60);
+
 /// How long an end whose input was cut off is given to clean up (an unpack removes the temporary
-/// file it was writing) and exit before it is killed.
+/// file it was writing) and exit before it is killed. See [`PipeHandle::grace_when_unwanted`] for the
+/// one that gets none.
 const ABORT_GRACE: Duration = Duration::from_secs(2);
 
 /// The longest `busy` lines may put off one reply. A node hashing or listing something very large
 /// says it is busy every few seconds for as long as that takes; past this, a node that only ever
 /// says so is taken to be stuck.
-const MOST_BUSY: Duration = Duration::from_secs(6 * 60 * 60);
+pub(crate) const MOST_BUSY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// How long an ended stream is given to exit and say why on stderr.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
@@ -121,6 +131,10 @@ const MOST_LISTING_BYTES: usize = 512 * 1024 * 1024;
 /// How many paths a result lists in each of its lists; the counts are always whole.
 const MOST_LISTED: usize = 100;
 
+/// The least that has to be left to send of a file for its blocks to be compared first: less is
+/// sent sooner than it is hashed at both ends.
+const LEAST_COMPARED: u64 = 8 * 1024 * 1024;
+
 /// Message returned when `fs.transfer` is called with `move: true` while moving between places is
 /// disabled.
 #[cfg(not(feature = "move-between-places"))]
@@ -140,9 +154,9 @@ fn transfer_input_schema() -> Value {
 /// Adds `fs.transfer`, which holds the fleet's session pool to reach the other ends.
 pub fn register(registry: &mut Registry, fleet: Fleet) {
     #[cfg(feature = "move-between-places")]
-    let description = "Copy or move a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); move removes each source file only after its destination copy is verified by hash (refused up front unless the caller may fs.remove the source); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent, deleted and removed without changing anything.";
+    let description = "Copy or move a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); move removes each source file only after its destination copy is verified by hash (refused up front unless the caller may fs.remove the source); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent, deleted and removed without changing anything.";
     #[cfg(not(feature = "move-between-places"))]
-    let description = "Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.";
+    let description = "Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.";
     registry.add(TransferTool {
         spec: LazySpec::new(
             "fs.transfer",
@@ -474,16 +488,16 @@ struct Sent {
 
 impl Sent {
     /// Gives every end left behind time to clean up and stop, together, and waits for them: a
-    /// remote end has its input closed and is killed only if it is still there after
-    /// [`ABORT_GRACE`]. Says whether all of them stopped; an end on this node runs on a thread,
+    /// remote end has its input closed and is killed only if it is still there after the time it
+    /// has for that. Says whether all of them stopped; an end on this node runs on a thread,
     /// which cannot be killed.
     async fn settle(&self) -> bool {
         let mut stopping = JoinSet::new();
         for process in self.ends.take() {
             stopping.spawn(async move {
                 match process {
-                    Process::Remote(handle) => {
-                        handle.close(ABORT_GRACE).await;
+                    Process::Remote(handle, grace) => {
+                        handle.close(grace).await;
                         true
                     }
                     Process::Local(Some(task)) => {
@@ -1297,13 +1311,10 @@ impl Transfer<'_> {
         to: &End,
         args: &TransferArgs,
     ) -> Result<TransferReport, ErrorBody> {
-        let (source, from_caps): (StatReply, HashSet<String>) = self
-            .request_with_caps(
-                from,
-                json!({"op": "stat", "path": from.path, "checksum": true}),
-                &[],
-            )
-            .await?;
+        // A file is read for its hash here. What its blocks hold comes with that, before it is known
+        // whether there is anything to compare them with, as reading it again costs far more.
+        let compare = may_compare(from, to, args.if_exists.into());
+        let (source, from_caps) = self.look(from, json!({}), compare).await?;
         match source.kind.as_str() {
             "file" => self.file(from, to, &source, &from_caps, args).await,
             "dir" => self.tree(from, to, &source, &from_caps, args).await,
@@ -2137,21 +2148,13 @@ impl Transfer<'_> {
         let size = source.size;
         let if_exists = IfExists::from(args.if_exists);
         let mut target = to.clone();
-        let (mut there, to_caps): (StatReply, HashSet<String>) = self
-            .request_with_caps(
-                to,
-                json!({"op": "stat", "path": to.path, "checksum": true, "if_size": size, "if_hash": hash}),
-                &[],
-            )
-            .await?;
+        let mut look = json!({"if_size": size, "if_hash": hash});
+        // A file of the same size is hashed there now, and what its blocks hold comes with it.
+        let compare = may_compare(from, to, if_exists) && size >= LEAST_COMPARED;
+        let (mut there, to_caps) = self.look(to, look.clone(), compare).await?;
         if there.kind == "dir" || ends_in_separator(&to.path) {
             target = to.with_path(join(&to.path, file_name(&from.path)));
-            there = self
-                .request(
-                    &target,
-                    json!({"op": "stat", "path": target.path, "checksum": true, "if_size": size, "if_hash": hash}),
-                )
-                .await?;
+            (there, _) = self.look(&target, look.clone(), compare).await?;
         }
         Self::check_peer_capabilities(from, from_caps, &target, &to_caps, if_exists, args)?;
         let mut proof_cache: HashMap<(String, String), DirPairProof> = HashMap::new();
@@ -2355,9 +2358,18 @@ impl Transfer<'_> {
             IfExists::Fail | IfExists::Skip | IfExists::Rename => {}
         }
         let partial = there.partial.filter(|len| *len <= size);
+        let ranges = if may_compare(from, &target, if_exists)
+            && from_caps.contains(CAP_BLOCKS)
+            && to_caps.contains(CAP_BLOCKS)
+        {
+            self.changed_blocks(source, &target, &there, partial.unwrap_or(0))
+                .await
+        } else {
+            None
+        };
         if args.dry_run {
             report.files_sent = 1;
-            report.bytes_sent = size - partial.unwrap_or(0);
+            report.bytes_sent = left_to_send(size, partial.unwrap_or(0), ranges.as_deref());
             report.resumed_from = partial;
             report.would_send = Some(vec![target.path.clone()]);
             if args.move_source {
@@ -2366,20 +2378,87 @@ impl Transfer<'_> {
             }
             return Ok(report);
         }
-        let (resumed, sent, done) = match self
-            .send_file(from, &target, source, partial, if_exists, 1)
-            .await
+        let mut partial = partial;
+        let mut accepted = false;
+        let mut outcome = self
+            .send_file(
+                from,
+                &target,
+                source,
+                partial,
+                ranges.as_deref(),
+                if_exists,
+                1,
+                &mut accepted,
+            )
+            .await;
+        let tried = ranges.is_some();
+        let send_whole = |error: &ErrorBody| match error.code {
+            ErrorCode::Cancelled => false,
+            ErrorCode::Conflict
+            | ErrorCode::Denied
+            | ErrorCode::NotFound
+            | ErrorCode::InvalidArgs
+            | ErrorCode::Unsupported => true,
+            // The ranges did not get across, or took too long to.
+            _ => !accepted,
+        };
+        if tried
+            && let Err(error) = &outcome
+            && send_whole(error)
         {
+            // The destination could not make the file out of its own old one (it changed or went
+            // away meanwhile, or may not be read after all), or did not get to it, so send the file
+            // whole. What it may have left is continued like any other partial file, and like any
+            // other may turn out not to be the start of this one.
+            look["op"] = json!("stat");
+            look["path"] = json!(target.path);
+            partial = self
+                .request::<StatReply>(&target, look)
+                .await
+                .ok()
+                .and_then(|there| there.partial)
+                .filter(|len| *len <= size);
+            outcome = self
+                .send_file(
+                    from,
+                    &target,
+                    source,
+                    partial,
+                    None,
+                    if_exists,
+                    2,
+                    &mut accepted,
+                )
+                .await;
+        }
+        let (resumed, mut sent, done) = match outcome {
             Err(error) if partial.is_some() && error.code == ErrorCode::Conflict => {
                 // What an earlier attempt left was not a prefix of this file (it changed since):
-                // the destination dropped it when the hash did not match, so start over once on
-                // attempt 2 with honest per-attempt byte progress.
-                self.sent.bytes.store(0, Ordering::Relaxed);
-                self.send_file(from, &target, source, None, if_exists, 2)
-                    .await?
+                // the destination dropped it when the hash did not match, so start over once,
+                // as one more attempt with honest per-attempt byte progress.
+                let attempt = if tried { 3 } else { 2 };
+                if !tried {
+                    self.sent.bytes.store(0, Ordering::Relaxed);
+                }
+                self.send_file(
+                    from,
+                    &target,
+                    source,
+                    None,
+                    None,
+                    if_exists,
+                    attempt,
+                    &mut accepted,
+                )
+                .await?
             }
             other => other?,
         };
+        if tried {
+            // What was sent in vain was sent all the same.
+            sent = self.sent.bytes.load(Ordering::Relaxed);
+        }
         if done.skipped {
             report.files_skipped = 1;
             return Ok(report);
@@ -2447,16 +2526,127 @@ impl Transfer<'_> {
         Ok(report)
     }
 
-    /// Sends one file, returning the offset it continued from, the bytes it sent, and the
-    /// destination's `PutDone`.
+    /// The ranges of a file that differ from the version the destination holds, or nothing when
+    /// the file is better sent as it is: when little is left to send from `offset` on, when the two
+    /// have little in common, or when either end will not say. Finding that out is only an attempt
+    /// to send less, so nothing that goes wrong here fails the transfer.
+    async fn changed_blocks(
+        &self,
+        source: &StatReply,
+        to: &End,
+        there: &StatReply,
+        offset: u64,
+    ) -> Option<Vec<ByteRange>> {
+        let (size, old_size) = (source.size, there.size);
+        let left = size - offset;
+        if there.kind != "file"
+            || there.is_symlink
+            // Comparing reads the whole file at both ends, whatever is already there.
+            || left < LEAST_COMPARED.max(size / 4)
+            || old_size.saturating_sub(offset) < left / 4
+        {
+            return None;
+        }
+        let block = block_len(size);
+        let listed = |file: &StatReply| {
+            file.blocks.clone().filter(|hashes| {
+                file.size == size && file.block == Some(block) && hashes_cover(hashes, size, block)
+            })
+        };
+        let new = listed(source)?;
+        // A file of the same size was read for its hash as well. Of a longer one only the part the
+        // new file can share is read.
+        let old = match listed(there) {
+            Some(hashes) => hashes,
+            None => self.hashes(to, there, block, size).await.ok()?,
+        };
+        let ranges = changed_ranges(&new, &old, size, block);
+        let sent = left_to_send(size, offset, Some(&ranges));
+        (left - sent >= left / 4).then_some(ranges)
+    }
+
+    /// What is at `end`, with the hash of a file, and with its blocks too if they are to be compared.
+    /// They only serve to send less: an older node says nothing of them, and one that does not get
+    /// its answer across is asked without.
+    async fn look(
+        &self,
+        end: &End,
+        mut header: Value,
+        compare: bool,
+    ) -> Result<(StatReply, HashSet<String>), ErrorBody> {
+        header["op"] = json!("stat");
+        header["path"] = json!(end.path);
+        header["checksum"] = json!(true);
+        if compare {
+            header["blocks"] = json!(true);
+            let mut conn = self.open(end, header.clone()).await?;
+            let answer = conn.first().await;
+            let caps = conn.capabilities.clone();
+            // One that never said anything would not answer the second time either.
+            let greeted = conn.greeted;
+            match answer {
+                Ok(reply) => {
+                    conn.close().await;
+                    return Ok((reply, caps));
+                }
+                Err(error) => {
+                    conn.abort().await;
+                    let of_blocks = matches!(
+                        error.code,
+                        // The last is what a relay says of a node that closed without an answer.
+                        ErrorCode::Timeout | ErrorCode::Failed | ErrorCode::Unreachable
+                    );
+                    if !(greeted && of_blocks) {
+                        return Err(error);
+                    }
+                }
+            }
+            header["blocks"] = json!(false);
+        }
+        self.request_with_caps(end, header, &[]).await
+    }
+
+    /// What the blocks of the first `length` bytes of `file` at `end` hold. The list must be of the
+    /// file `stat` described, and whole: nothing else a peer could say there is taken on trust,
+    /// since the destination checks the hash of the whole file.
+    async fn hashes(
+        &self,
+        end: &End,
+        file: &StatReply,
+        block: u64,
+        length: u64,
+    ) -> Result<String, ErrorBody> {
+        let reply: BlocksReply = self
+            .request(
+                end,
+                json!({"op": "blocks", "path": end.path, "block": block, "length": length}),
+            )
+            .await?;
+        if reply.size == file.size
+            && Some(reply.mtime) == file.mtime
+            && reply.block == block
+            && hashes_cover(&reply.hashes, file.size.min(length), block)
+        {
+            Ok(reply.hashes)
+        } else {
+            Err(changed(end))
+        }
+    }
+
+    /// Sends one file, or just `ranges` of it to a destination that holds the rest in its old
+    /// version, returning the offset it continued from, the bytes it sent, and the destination's
+    /// `PutDone`. Sets `accepted` once both ends are ready for the first byte.
+    #[allow(clippy::too_many_arguments)]
     async fn send_file(
         &self,
         from: &End,
         to: &End,
         source_file: &StatReply,
         hint: Option<u64>,
+        ranges: Option<&[ByteRange]>,
         if_exists: IfExists,
         attempt: u32,
+        accepted: &mut bool,
     ) -> Result<(u64, u64, PutDone), ErrorBody> {
         let size = source_file.size;
         let Some(hash) = source_file.hash else {
@@ -2464,20 +2654,25 @@ impl Transfer<'_> {
         };
         let mut offset = hint.unwrap_or(0);
         // The source first: a source that refuses leaves nothing behind at the destination.
-        let (mut source, ready) = self.get(from, offset).await?;
+        let (mut source, ready) = self.get(from, offset, ranges).await?;
         if ready.size != size {
             source.abort().await;
             return Err(changed(from));
         }
         let mut header =
             json!({"op": "put", "path": to.path, "size": size, "hash": hash, "offset": offset});
+        let mut req_caps: Vec<&str> = Vec::new();
+        if let Some(ranges) = ranges {
+            header["op"] = json!("patch");
+            header["ranges"] = json!(ranges);
+            req_caps.push(CAP_BLOCKS);
+        }
         if let Some(mode) = source_file.mode {
             header["mode"] = json!(mode);
         }
         if let Some(mtime) = source_file.mtime {
             header["mtime"] = json!(mtime);
         }
-        let mut req_caps: Vec<&str> = Vec::new();
         if if_exists != IfExists::Replace {
             header["if_exists"] = json!(if_exists);
             req_caps.push(CAP_IF_EXISTS);
@@ -2495,7 +2690,7 @@ impl Transfer<'_> {
             // The destination knows better where to start; ask the source again from there.
             source.abort().await;
             offset = started.offset;
-            let (again, ready) = match self.get(from, offset).await {
+            let (again, ready) = match self.get(from, offset, ranges).await {
                 Ok(opened) => opened,
                 Err(error) => {
                     dest.abort().await;
@@ -2509,11 +2704,15 @@ impl Transfer<'_> {
             }
             source = again;
         }
+        *accepted = true;
+        let to_send = left_to_send(size, offset, ranges);
+        // What the destination takes from its own file is as good as sent, like what an earlier
+        // attempt left there.
         let mut meter = Meter::new(
             self.ctx,
             self.sent,
             size,
-            offset,
+            size - to_send,
             1,
             Some(file_name(&from.path).to_owned()),
             false,
@@ -2522,7 +2721,10 @@ impl Transfer<'_> {
         let relayed = relay(
             &mut source,
             &mut dest,
-            Amount::Exactly(size - offset),
+            match ranges {
+                Some(_) => Amount::Patch(to_send),
+                None => Amount::Exactly(to_send),
+            },
             &mut meter,
         )
         .await;
@@ -2540,16 +2742,27 @@ impl Transfer<'_> {
             self.sent.files.fetch_add(1, Ordering::Relaxed);
         }
         meter.emit(true);
-        Ok((offset, size - offset, done))
+        Ok((offset, to_send, done))
     }
 
-    async fn get(&self, from: &End, offset: u64) -> Result<(Conn, GetReady), ErrorBody> {
-        let mut source = self
-            .open(
-                from,
+    /// Opens the source from `offset` on, or for what `ranges` hold from there.
+    async fn get(
+        &self,
+        from: &End,
+        offset: u64,
+        ranges: Option<&[ByteRange]>,
+    ) -> Result<(Conn, GetReady), ErrorBody> {
+        let (header, req_caps): (Value, &[&str]) = match ranges {
+            Some(ranges) => (
+                json!({"op": "get_ranges", "path": from.path, "ranges": ranges_from(ranges, offset)}),
+                &[CAP_BLOCKS],
+            ),
+            None => (
                 json!({"op": "get", "path": from.path, "offset": offset}),
-            )
-            .await?;
+                &[],
+            ),
+        };
+        let mut source = self.open_with_caps(from, header, req_caps).await?;
         match source.first::<GetReady>().await {
             Ok(ready) => Ok((source, ready)),
             Err(error) => {
@@ -3650,6 +3863,20 @@ fn changed(from: &End) -> ErrorBody {
     .with_machine(from.machine.clone())
 }
 
+/// Whether an older version of a file at the destination may be used to send less of it. Within one
+/// node sending costs no more than comparing does, and only `replace` has a file to take parts from.
+fn may_compare(from: &End, to: &End, if_exists: IfExists) -> bool {
+    if_exists == IfExists::Replace && (from.remote || to.remote)
+}
+
+/// How many bytes are sent of a file of `size` from `offset` on: all, or what `ranges` hold.
+fn left_to_send(size: u64, offset: u64, ranges: Option<&[ByteRange]>) -> u64 {
+    match ranges {
+        Some(ranges) => ranges_len(&ranges_from(ranges, offset)),
+        None => size - offset,
+    }
+}
+
 /// Names a machine in each reason, since a result gathers what both ends left out.
 fn on(machine: &str, entries: Vec<SkippedEntry>) -> impl Iterator<Item = SkippedEntry> + '_ {
     entries.into_iter().map(move |entry| SkippedEntry {
@@ -3796,7 +4023,8 @@ struct Conn {
     longest: usize,
     /// How many bytes of lines have been read, which bounds a listing as a whole.
     received: usize,
-    /// When the pipe was opened, which the first reply's time limit counts from.
+    /// When the pipe was opened, or last took some of the header, which the first reply's time limit
+    /// counts from.
     opened: tokio::time::Instant,
     /// Cancelled by a local in-process stream's auth watchdog if permissions/device are revoked
     /// while the stream is stalled.
@@ -3828,8 +4056,9 @@ enum Listed {
 // differs by platform, costs nothing worth an allocation.
 #[allow(clippy::large_enum_variant)]
 enum Process {
-    /// `legion stream` on another machine, through its connector.
-    Remote(PipeHandle),
+    /// `legion stream` on another machine, through its connector, and how long it gets to end when
+    /// it is cut off.
+    Remote(PipeHandle, Duration),
     /// The stream server run on this node for an end that is here.
     Local(Option<JoinHandle<Result<(), ErrorBody>>>),
 }
@@ -3858,32 +4087,32 @@ impl Conn {
                         .with_machine(ctx.node_name())
                 })?
                 .to_owned();
-            let (underlying_tool, underlying_effect) = stream::op_tool(&op).ok_or_else(|| {
+            let underlying = stream::op_tool(&op).ok_or_else(|| {
                 ErrorBody::new(
                     ErrorCode::Internal,
                     format!("Stream header has unknown op {op:?}."),
                 )
                 .with_machine(ctx.node_name())
             })?;
-            let recorded = header.clone();
+            let mut needed = vec![underlying];
+            needed.extend(stream::op_also_needs(&op));
+            let mut recorded = header.clone();
+            stream::shorten_ranges(&mut recorded);
             // The other node decides whether the caller may act as this principal, as it does
             // for a forwarded call.
             header["as"] = json!(ctx.principal());
             let pipe = fleet
-                .open_stream_pipe(
-                    ctx,
-                    &end.machine,
-                    &op,
-                    underlying_tool,
-                    underlying_effect,
-                    &recorded,
-                )
+                .open_stream_pipe(ctx, &end.machine, &op, &needed, &recorded)
                 .await?;
             let (stdin, stdout, handle) = pipe.into_parts();
+            let grace = match op.as_str() {
+                "put" | "patch" => handle.grace_when_unwanted(ABORT_GRACE),
+                _ => ABORT_GRACE,
+            };
             (
                 Box::new(stdout),
                 Box::new(stdin),
-                Process::Remote(handle),
+                Process::Remote(handle, grace),
                 None,
             )
         } else {
@@ -3940,22 +4169,42 @@ impl Conn {
         };
         let mut line = header.to_string().into_bytes();
         line.push(b'\n');
-        let written = match tokio::time::timeout(FIRST_REPLY_TIMEOUT, conn.write(&line)).await {
-            Ok(written) => written,
-            Err(_) => {
-                let error = conn.stalled(FIRST_REPLY_TIMEOUT);
+        match conn.send_header(&line).await {
+            Ok(()) => Ok(conn),
+            Err(error) => {
                 conn.abort().await;
-                return Err(error);
+                Err(error)
             }
-        };
-        if let Err(error) = written {
-            let error = conn
-                .ended(&format!("before it took its header ({error})"))
-                .await;
-            conn.abort().await;
-            return Err(error);
         }
-        Ok(conn)
+    }
+
+    /// Writes the header, which can list so many ranges that a slow link takes minutes for it.
+    async fn send_header(&mut self, line: &[u8]) -> Result<(), ErrorBody> {
+        let opened = &mut self.opened;
+        let written = match self.writer.as_mut() {
+            Some(writer) => {
+                write_line(writer, line, FIRST_REPLY_TIMEOUT, || {
+                    *opened = tokio::time::Instant::now();
+                })
+                .await
+            }
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the input was already closed",
+            )),
+        };
+        match written {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(ErrorBody::new(
+                ErrorCode::Timeout,
+                format!("{} did not take its header: {error}.", self.machine),
+            )
+            .with_hint(format!("Check that {} is reachable.", self.machine))
+            .with_machine(self.machine.clone())),
+            Err(error) => Err(self
+                .ended(&format!("before it took its header ({error})"))
+                .await),
+        }
     }
 
     async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -4090,8 +4339,10 @@ impl Conn {
         };
         let mut line = std::mem::take(&mut self.partial_line);
         let binary_is_foreign = !self.answered;
+        // Once it has greeted, a slow line is waited for as long as some of it arrives.
+        let most = if self.answered { MOST_LINE } else { wait };
         let read = tokio::time::timeout(
-            wait,
+            most,
             read_line(
                 &mut self.reader,
                 &mut line,
@@ -4100,11 +4351,23 @@ impl Conn {
                     noise,
                 },
                 binary_is_foreign,
+                wait,
             ),
         )
         .await;
         match read {
-            Err(_) => Err(self.stalled(if self.answered {
+            Err(_) if self.answered => Err(ErrorBody::new(
+                ErrorCode::Timeout,
+                format!(
+                    "{} did not finish one line of a stream within {} minutes.",
+                    self.machine,
+                    MOST_LINE.as_secs() / 60
+                ),
+            )
+            .with_hint("The connection is too slow for this; check it and run the transfer again.")
+            .with_machine(self.machine.clone())),
+            Err(_) => Err(self.stalled(FIRST_REPLY_TIMEOUT)),
+            Ok(Ok(Read::Silent)) => Err(self.stalled(if self.answered {
                 IDLE_TIMEOUT
             } else {
                 FIRST_REPLY_TIMEOUT
@@ -4271,7 +4534,7 @@ impl Conn {
                 format!("The stream on {machine} ended {when}."),
             )
             .with_machine(machine),
-            Some(Process::Remote(handle)) => {
+            Some(Process::Remote(handle, _)) => {
                 let (code, stderr) = handle.collect_exit_info(EXIT_WAIT).await;
                 let status = code
                     .map(|code| format!(" (exit status {code})"))
@@ -4316,7 +4579,7 @@ impl Conn {
                 },
                 None => Ok(()),
             },
-            Some(Process::Remote(handle)) => match handle.collect_exit_info(FINISH_WAIT).await {
+            Some(Process::Remote(handle, _)) => match handle.collect_exit_info(FINISH_WAIT).await {
                 (Some(0), _) => Ok(()),
                 _ => Err(self.ended("before it finished").await),
             },
@@ -4336,7 +4599,7 @@ impl Conn {
     async fn close(mut self) {
         self.end_input().await;
         match self.process.process.take() {
-            Some(Process::Remote(handle)) => handle.close(EXIT_WAIT).await,
+            Some(Process::Remote(handle, _)) => handle.close(EXIT_WAIT).await,
             Some(Process::Local(Some(task))) => {
                 drop(self.reader);
                 let _ = tokio::time::timeout(EXIT_WAIT, task).await;
@@ -4346,14 +4609,14 @@ impl Conn {
     }
 
     /// Stops the server. Its input ends without the rest of what it expected, so nothing it was
-    /// writing is renamed into place, and it is given [`ABORT_GRACE`] to remove what it was
+    /// writing is renamed into place, and it usually gets [`ABORT_GRACE`] to remove what it was
     /// writing and exit before it is killed.
     async fn abort(mut self) {
         let process = self.process.process.take();
         drop(self.writer);
         drop(self.reader);
         match process {
-            Some(Process::Remote(handle)) => handle.close(ABORT_GRACE).await,
+            Some(Process::Remote(handle, grace)) => handle.close(grace).await,
             Some(Process::Local(Some(task))) => {
                 let _ = tokio::time::timeout(EXIT_WAIT, task).await;
             }
@@ -4381,6 +4644,8 @@ enum Read {
     TooLong { reply: bool },
     /// A NUL byte, which no line of text holds.
     Binary,
+    /// Nothing more for as long as that may take.
+    Silent,
 }
 
 /// How long a line may grow: one that begins as a JSON object is a reply, anything else noise.
@@ -4389,16 +4654,51 @@ struct Longest {
     noise: usize,
 }
 
+/// Writes `line` whole, and calls `taken` whenever some of it was taken. Nothing may be for `idle`,
+/// nor may all of it take longer than [`MOST_LINE`].
+pub(crate) async fn write_line(
+    writer: &mut (impl AsyncWrite + Unpin),
+    line: &[u8],
+    idle: Duration,
+    mut taken: impl FnMut(),
+) -> std::io::Result<()> {
+    let late = |limit: Duration, what: &str| {
+        let message = format!("{what} within {} seconds", limit.as_secs_f32());
+        std::io::Error::new(std::io::ErrorKind::TimedOut, message)
+    };
+    let all = async {
+        let mut rest = line;
+        while !rest.is_empty() {
+            let written = tokio::time::timeout(idle, writer.write(rest)).await;
+            match written.map_err(|_| late(idle, "nothing of it was taken"))?? {
+                0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                written => rest = &rest[written..],
+            }
+            taken();
+        }
+        let flushed = tokio::time::timeout(idle, writer.flush()).await;
+        flushed.map_err(|_| late(idle, "the last of it was not taken"))?
+    };
+    tokio::time::timeout(MOST_LINE, all)
+        .await
+        .unwrap_or_else(|_| Err(late(MOST_LINE, "not all of it was taken")))
+}
+
 /// Reads one line into `line`, newline included, without taking more than `longest` allows, and
-/// stopping at the first NUL byte when `stop_at_binary` says to, without waiting for a newline.
+/// stopping at the first NUL byte when `stop_at_binary` says to, without waiting for a newline, and
+/// once nothing arrives for `idle`.
 async fn read_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut Vec<u8>,
     longest: Longest,
     stop_at_binary: bool,
+    idle: Duration,
 ) -> std::io::Result<Read> {
     loop {
-        let available = reader.fill_buf().await?;
+        let Ok(available) = tokio::time::timeout(idle, reader.fill_buf()).await else {
+            return Ok(Read::Silent);
+        };
+        let available = available?;
         if available.is_empty() {
             return Ok(if line.is_empty() {
                 Read::End
@@ -4509,6 +4809,9 @@ impl Broken {
 enum Amount {
     /// A file's bytes from the offset on, exactly as many as its source announced.
     Exactly(u64),
+    /// Exactly the ranges of a file that changed. Between two of them the destination may copy any
+    /// amount of its old file, so one that takes nothing but says it is busy has not stalled.
+    Patch(u64),
     /// An archive, which ends when its source ends it and is cut off once it passes this many
     /// bytes: what the planned entries can take, headers included.
     AtMost(u64),
@@ -4548,7 +4851,10 @@ async fn flush_opt(writer: &mut Option<BoxWrite>) -> std::io::Result<()> {
 ///   the relay immediately with [`Broken::Destination`].
 /// - Any other JSON reply (e.g. an early `{"ok": true, ...}\n`) is queued on `dest.pending_lines`
 ///   and sets `*dest_replied_ok = true` so [`Conn::first`] reads it intact once the relay ends.
-fn drain_dest_control(dest: &mut Conn, dest_replied_ok: &mut bool) -> Result<(), Broken> {
+///
+/// Says whether there was a heartbeat.
+fn drain_dest_control(dest: &mut Conn, dest_replied_ok: &mut bool) -> Result<bool, Broken> {
+    let mut busy = false;
     while !*dest_replied_ok {
         let avail = dest.reader.buffer();
         if avail.is_empty() {
@@ -4569,7 +4875,10 @@ fn drain_dest_control(dest: &mut Conn, dest_replied_ok: &mut bool) -> Result<(),
         let line = std::mem::take(&mut dest.partial_line);
         match serde_json::from_slice::<Value>(&line) {
             Ok(Value::Object(ref fields))
-                if fields.len() == 1 && fields.get("busy") == Some(&Value::Bool(true)) => {}
+                if fields.len() == 1 && fields.get("busy") == Some(&Value::Bool(true)) =>
+            {
+                busy = true;
+            }
             Ok(Value::Object(ref fields)) if fields.contains_key("error") => {
                 dest.pending_lines.push_back(line);
                 return Err(Broken::Destination("while it received".to_owned()));
@@ -4584,7 +4893,7 @@ fn drain_dest_control(dest: &mut Conn, dest_replied_ok: &mut bool) -> Result<(),
             }
         }
     }
-    Ok(())
+    Ok(busy)
 }
 
 /// Copies the source's output to the destination's input in fixed chunks, never more than
@@ -4614,8 +4923,9 @@ async fn relay_with_timeout(
     let mut buf = vec![0u8; CHUNK];
     let mut copied = 0u64;
     let limit = match amount {
-        Amount::Exactly(total) | Amount::AtMost(total) => total,
+        Amount::Exactly(total) | Amount::Patch(total) | Amount::AtMost(total) => total,
     };
+    let waits_while_busy = matches!(amount, Amount::Patch(_));
     let source_revoke = source.revoke_token.clone();
     let dest_revoke = dest.revoke_token.clone();
     // Once `dest` sends a non-error, non-busy reply (e.g. `UnpackDone` right before `source` sends
@@ -4628,7 +4938,7 @@ async fn relay_with_timeout(
         // An archive is read one byte past its limit, to tell an archive that ends there from one
         // that goes on.
         let room = match amount {
-            Amount::Exactly(_) => limit - copied,
+            Amount::Exactly(_) | Amount::Patch(_) => limit - copied,
             Amount::AtMost(_) => limit - copied + 1,
         };
         let want = usize::try_from(room).unwrap_or(CHUNK).min(CHUNK);
@@ -4651,7 +4961,9 @@ async fn relay_with_timeout(
                         Ok([]) | Err(_) => {
                             return Err(Broken::Destination("while it received".to_owned()));
                         }
-                        Ok(_) => drain_dest_control(dest, &mut dest_replied_ok)?,
+                        Ok(_) => {
+                            drain_dest_control(dest, &mut dest_replied_ok)?;
+                        }
                     },
                     () = wait_revoked(&source_revoke) => {
                         return Err(Broken::Source("because access was revoked".to_owned()));
@@ -4666,7 +4978,7 @@ async fn relay_with_timeout(
             }
         };
         if read == 0 {
-            if let Amount::Exactly(_) = amount {
+            if let Amount::Exactly(_) | Amount::Patch(_) = amount {
                 return Err(Broken::Source(format!(
                     "after {copied} bytes, before the rest"
                 )));
@@ -4680,6 +4992,7 @@ async fn relay_with_timeout(
         // Write `buf[..read]` with an explicit offset owned outside `select!`: each `select!` only
         // polls a single cancellation-safe `write(&buf[written..read])`, never `write_all`.
         let mut written = 0usize;
+        let since = tokio::time::Instant::now();
         {
             let idle = tokio::time::sleep(idle_timeout);
             tokio::pin!(idle);
@@ -4707,7 +5020,15 @@ async fn relay_with_timeout(
                         Ok([]) | Err(_) => {
                             return Err(Broken::Destination("while it received".to_owned()));
                         }
-                        Ok(_) => drain_dest_control(dest, &mut dest_replied_ok)?,
+                        Ok(_) => {
+                            if drain_dest_control(dest, &mut dest_replied_ok)?
+                                && waits_while_busy
+                                && since.elapsed() < MOST_BUSY
+                            {
+                                idle.as_mut()
+                                    .reset(tokio::time::Instant::now() + idle_timeout);
+                            }
+                        }
                     },
                     () = wait_revoked(&source_revoke) => {
                         return Err(Broken::Source("because access was revoked".to_owned()));
@@ -4739,7 +5060,15 @@ async fn relay_with_timeout(
                         Ok([]) | Err(_) => {
                             return Err(Broken::Destination("while it received".to_owned()));
                         }
-                        Ok(_) => drain_dest_control(dest, &mut dest_replied_ok)?,
+                        Ok(_) => {
+                            if drain_dest_control(dest, &mut dest_replied_ok)?
+                                && waits_while_busy
+                                && since.elapsed() < MOST_BUSY
+                            {
+                                idle.as_mut()
+                                    .reset(tokio::time::Instant::now() + idle_timeout);
+                            }
+                        }
                     },
                     () = wait_revoked(&source_revoke) => {
                         return Err(Broken::Source("because access was revoked".to_owned()));
@@ -4756,7 +5085,7 @@ async fn relay_with_timeout(
         copied += read as u64;
         meter.add(&buf[..read]);
     }
-    if let Amount::Exactly(_) = amount {
+    if let Amount::Exactly(_) | Amount::Patch(_) = amount {
         // All that was announced has passed; a source that has more is not behaving.
         let mut more = [0u8; 1];
         if let Ok(Ok(read)) = tokio::time::timeout(EXIT_WAIT, source.reader.read(&mut more)).await
@@ -5268,6 +5597,82 @@ mod tests {
         let error = conn.first::<StatReply>().await.unwrap_err();
         assert_eq!(error.code, ErrorCode::Timeout, "{error:?}");
         assert!(error.message.contains("middle of a stream"), "{error:?}");
+    }
+
+    /// The blocks of a big file make a line that a slow link takes longer for than a silence may last.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_line_has_as_long_as_it_keeps_arriving() {
+        // 256 kbit/s, and as little as keeps it from being a silence.
+        for (piece, whole) in [(32 * 1024, true), (1, false)] {
+            let (mut conn, mut out, _in) = conn("pi");
+            let started = tokio::time::Instant::now();
+            tokio::spawn(async move {
+                out.write_all(HELLO).await.unwrap();
+                let line = json!({
+                    "kind": "file", "size": 1_u64 << 32, "block": 65_536,
+                    "blocks": "0".repeat(4 * 1024 * 1024),
+                });
+                let pause = if whole { 1 } else { 119 };
+                for bytes in format!("{line}\n").as_bytes().chunks(piece) {
+                    tokio::time::sleep(Duration::from_secs(pause)).await;
+                    if out.write_all(bytes).await.is_err() {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+            let answer = conn.first::<StatReply>().await;
+            if whole {
+                assert_eq!(answer.unwrap().blocks.unwrap().len(), 4 * 1024 * 1024);
+                assert!(started.elapsed() > IDLE_TIMEOUT);
+            } else {
+                let error = answer.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Timeout, "{error:?}");
+                assert!(error.message.contains("one line"), "{error:?}");
+                assert_eq!(started.elapsed(), MOST_LINE);
+            }
+        }
+    }
+
+    /// So do the ranges of a big file: these are every other block of 4 GiB.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_header_has_as_long_as_it_keeps_being_taken() {
+        let ranges: Vec<[u64; 2]> = (0..32_768).map(|at| [at * 131_072, 65_536]).collect();
+        let header = json!({"op": "patch", "ranges": ranges}).to_string() + "\n";
+        // 64 kbit/s, as little as keeps it from being a silence, and nothing at all.
+        for (piece, pause, limit) in [
+            (8 * 1024, 1, None),
+            (1, 59, Some(MOST_LINE)),
+            (0, 1, Some(FIRST_REPLY_TIMEOUT)),
+        ] {
+            let (mut conn, mut out, mut header_in) = conn("pi");
+            let length = header.len();
+            tokio::spawn(async move {
+                let mut left = length;
+                while left > 0 && piece > 0 {
+                    tokio::time::sleep(Duration::from_secs(pause)).await;
+                    let mut taken = vec![0; left.min(piece)];
+                    header_in.read_exact(&mut taken).await.unwrap();
+                    left -= taken.len();
+                }
+                // The time for the first answer starts when it was sent.
+                tokio::time::sleep(FIRST_REPLY_TIMEOUT - Duration::from_secs(10)).await;
+                out.write_all(HELLO).await.unwrap();
+                out.write_all(b"{\"ready\":true}\n").await.unwrap();
+                std::future::pending::<()>().await;
+            });
+            let started = tokio::time::Instant::now();
+            let sent = conn.send_header(header.as_bytes()).await;
+            let Some(limit) = limit else {
+                sent.unwrap();
+                assert!(started.elapsed() > FIRST_REPLY_TIMEOUT);
+                assert!(conn.first::<UnpackReady>().await.unwrap().ready);
+                continue;
+            };
+            let error = sent.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Timeout, "{error:?}");
+            assert_eq!(started.elapsed().as_secs(), limit.as_secs(), "{error:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -6027,5 +6432,51 @@ mod tests {
         );
         assert_eq!(started.elapsed(), Duration::from_secs(4));
         hb_task.abort();
+    }
+
+    /// A destination that puts a file together from its own old one takes nothing for as long as it
+    /// copies. Saying it is busy is enough there, and silence is still a stall.
+    #[tokio::test(start_paused = true)]
+    async fn a_destination_that_copies_its_old_file_is_waited_for() {
+        for busy in [true, false] {
+            let payload = make_payload(5, 100);
+            let (dest_ctrl_in, mut dest_ctrl_out) = tokio::io::duplex(4096);
+            let (_src_sink, src_writer) = tokio::io::duplex(64);
+            let (dest_sink, dest_writer) = tokio::io::duplex(1);
+            let mut source = custom_conn(
+                "src",
+                Box::new(std::io::Cursor::new(payload.clone())),
+                Box::new(src_writer),
+            );
+            let mut dest = custom_conn("dst", Box::new(dest_ctrl_in), Box::new(dest_writer));
+            let copying = tokio::spawn(async move {
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if busy && dest_ctrl_out.write_all(b"{\"busy\":true}\n").await.is_err() {
+                        break;
+                    }
+                }
+                let mut taken = vec![0; 100];
+                let mut dest_sink = dest_sink;
+                let _ = dest_sink.read_exact(&mut taken).await;
+                (taken, dest_ctrl_out)
+            });
+            let sent = Sent::default();
+            let mut meter = Meter::quiet(&sent);
+            let relayed = relay_with_timeout(
+                &mut source,
+                &mut dest,
+                Amount::Patch(100),
+                &mut meter,
+                Duration::from_secs(5),
+            )
+            .await;
+            if busy {
+                relayed.unwrap();
+                assert_eq!(copying.await.unwrap().0, payload);
+            } else {
+                assert!(matches!(relayed, Err(Broken::Stalled { source: false })));
+            }
+        }
     }
 }

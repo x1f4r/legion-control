@@ -189,6 +189,10 @@ dry_run          false
   its partial file beside the target. Re-running `legion cp` asks the destination where it stopped,
   streams only the remaining bytes, verifies the whole-file BLAKE3 digest, and atomically renames
   the file into place.
+- **Changed blocks only**: when the destination already holds an older version of a big file (8 MiB
+  or more), `legion cp` sends only the blocks that changed, so a disk image, a database or a log
+  costs what was edited or added and not its whole size. It happens by itself between machines that
+  both support it; `bytes_sent` says what was sent, and `--dry-run` what would be.
 
 ```sh
 legion cp ~/src pi:~/dst --delete --checksum
@@ -210,7 +214,7 @@ dry_run          false
 
 Progress is rendered on one line of `stderr` when `stderr` is a terminal. Bytes move over a
 dedicated `legion stream` pipe (never inside JSON), relayed through the calling node. Both ends
-exchange a `{"protocol": 1, "capabilities": ["stream.relay"]}` greeting first (older nodes emit
+exchange a `{"protocol": 1, "capabilities": ["blocks", "stream.relay"]}` greeting first (older nodes emit
 `{"protocol": 1}`; 60 s handshake/first-reply timeout, 120 s idle timeout, with `{"busy": true}`
 heartbeats every 10 s during long work); directory `unpack` receives the planned `entries` (`path`,
 `kind`, `size`, `hash`, `target`) and refuses anything else in the tar stream. Every operation is

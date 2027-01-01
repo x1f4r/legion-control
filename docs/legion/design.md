@@ -113,30 +113,84 @@ JSON carries control, never bulk bytes. File content beyond what `fs.read` allow
 (1 MiB) moves over a second pipe, `legion stream`. Its first line on stdin is one JSON object
 carrying `protocol` (starting at 1), `op`, optional `as`, and the operation's fields; raw bytes
 follow in the direction the operation needs. The node's first line on stdout, before any reply or
-refusal, is `{"protocol": 1, "capabilities": ["if_exists", "rename", "stream.relay", "stream.tunnel", "stream.relay.tunnel"]}` (older nodes
+refusal, is `{"protocol": 1, "capabilities": ["blocks", "if_exists", "rename", "stream.relay", "stream.tunnel", "stream.relay.tunnel"]}` (older nodes
 emit `{"protocol": 1}` without `capabilities`) so both ends agree on the protocol version and
 optional stream capabilities before bulk bytes move (waiting up to 60 seconds for the handshake and
-first reply, and 120 seconds between messages or chunks, except active `tunnel` pipes which have no
-idle timeout). While an operation works on something long
-it writes `{"busy": true}` every 10 seconds where a reply line is awaited:
+first reply, and 120 seconds without a byte after that, except active `tunnel` pipes which have no
+idle timeout). A long line, such as a list of blocks or a header with many ranges, may take longer
+than that as long as some of it keeps moving, up to 30 minutes; a relay, which passes on whole
+lines, meanwhile writes the `busy` lines itself. For a header that is what the program that carries
+it takes, and `ssh` takes even the longest (about 600 kB) at once. Over `ssh` it so has to arrive
+within those 120 seconds, which takes 5 kB/s; if it does not, the file is sent whole. While an
+operation works on something long it writes `{"busy": true}` every 10 seconds (every second during a
+`patch`, and every 11 during a `put`, which asks with one more) where a reply line is awaited. A
+transfer and a relay give up on a node that said nothing but that for 6 hours, a relay counting from
+the last byte that node took:
 
 | `op` | Header | Then |
 | --- | --- | --- |
 | `manifest` | `{protocol, op, root, checksum?, exclude?}` | one JSON line per entry on stdout, then `{done, entries, skipped}` |
-| `stat` | `{protocol, op, path, checksum?, if_size?}` | one JSON line `{kind, size, mode?, hash?, mtime?, partial?, case_insensitive?}` on stdout |
+| `stat` | `{protocol, op, path, checksum?, if_size?, if_hash?, blocks?}` | one JSON line `{kind, size, mode?, hash?, mtime?, partial?, case_insensitive?}` on stdout. With `blocks: true` it also has `{block, blocks}` for a file of more than one block that was hashed and does not have the hash `if_hash`: the `hashes` that `blocks` would give of the whole file, from the same reading. `block` is the smallest length `blocks` allows for a file of that size. They can be missing: from a node without the capability `blocks`, and when the file could not be read in blocks or kept changing |
+| `blocks` | `{protocol, op, path, block, length?}` | one JSON line `{size, mtime, block, hashes}` on stdout: for every `block` bytes of a regular file, or of its first `length` bytes, the BLAKE3 chaining value of that subtree of the file (not the hash of the bytes alone), 64 hex digits each with nothing between them. `block` is a power of two, at least 64 KiB, and large enough that there are at most 65536 blocks, so the line stays under about 4 MiB (capability `blocks`) |
 | `get` | `{protocol, op, path, offset?, length?, keep_open?}` | one JSON line `{size, offset, length, mtime, keep_open?}` on stdout, then `length` bytes from `offset` (to the end when `length` is absent; followed by `{"done": true}` when `keep_open` is true) |
+| `get_ranges` | `{protocol, op, path, ranges: [[offset, length], …]}` | the same line, then just the bytes of those ranges, one after the other. They are in order and apart from each other, at most 65536 of them (capability `blocks`) |
 | `put` | `{protocol, op, path, size, hash, mode?, mtime?, if_exists?}` | `{offset}` on stdout (what is on disk decides where it starts; `if_exists` accepts `"replace"`, `"fail"`, `"skip"` or `"rename"`, refusing existing files atomically with `exists` under `"fail"`); bytes on stdin; `{ok, size, hash}` when verified and renamed |
+| `patch` | `{protocol, op, path, size, hash, ranges, mode?, mtime?}` | like `put`, except that stdin carries only what `ranges` hold from `offset` on, and the rest is read from the file being replaced (capability `blocks`; only when that is a regular file, and only to replace it) |
 | `pack` | `{protocol, op, root, names: […]}` | `{ready, skipped}` on stdout, then a tar stream of those names |
 | `unpack` | `{protocol, op, root, entries: [{path, kind, size?, hash?, target?}]}` | `{ready}` on stdout; a tar stream on stdin (only the planned `entries` are accepted, verified before replacing the destination); `{ok, files, …}` when done |
 | `delete` | `{protocol, op, root, names: […]}` | `{removed, skipped}` on stdout |
 | `relay` | `{protocol, op, on, request, as?, hops?}` | forwards the inner direct stream `request` to fleet machine `on` (serving locally when `on` names this node); the relay checks the caller's principal against its own policy without checking paths, then passes that principal on so the target enforces its own policy and path confinement; bounded buffers, hop cap, heartbeat pass-through, and audit logs on both nodes |
 | `tunnel` | `{protocol, op, as}` | accepts no destination fields; connects only to this node's own `sshd` (see below), replies `{"tunnel": true}` on stdout, then copies raw bytes bidirectionally with bounded buffers, live revocation checks, and no idle timeout |
 
+A `put` or `patch` replaces nothing once its sender has gone away, which can be long after the last
+byte arrived: what is left is to copy the rest of an old file, to sync and to hash. The node stops
+when it sees its output closed or cannot write a `busy` line, and asks once more right before it
+places the file, by writing one. Then it makes sure that the partial file is still the one it
+hashed, gives it its mode and renames it. If anything about the file changed meanwhile, its mode or
+a link to it as well as its content, it is hashed once more, and only refused (`conflict`) when it
+holds something else or has another file's place. What had arrived stays as the partial file, which
+only its owner can read and write, so the next one of the same file continues from it, and only
+places it when it was complete.
+
+The question is only as good as the connection: a line that something on the way still takes counts
+as an answer. So the file can still be replaced when it comes to be placed
+
+- after a cancel, within the time the other node takes to hear of it. A transfer kills the `ssh` that
+  sends the file at once, which leaves the way to the other node, about 0.1 seconds on a local
+  network; the SSH connection it shares goes on. A file for the node that runs the transfer has no
+  such gap. Another connector program than `ssh` is given 2 seconds to end, and one that passes
+  lines on may take the question for that long.
+- through a relay, up to a second later than that: it looks every 0.1 seconds whether its caller is
+  there, and then gives the connection to the next node up to 0.6 seconds to end. One on Windows
+  cannot look and learns it when it passes on a line: after up to a second of a `patch` or 11 of a
+  `put`, or not before the file is placed.
+- when whoever runs the transfer is killed itself, so that it cannot stop its `ssh`: until the next
+  line is due, which is a second for a `patch` and 11 for a `put`.
+- when the connection is lost without the other node being told, until its system gives up on it.
+- when somebody touches the partial file while the question is open: for as long as it then takes to
+  hash it once more, after which nobody is asked again.
+
+What was hashed is what is placed, except when somebody who can write to the partial file does so in
+the moment between that check and the rename, or within the same tick of the file system's clock as
+the last write before it was hashed (a few milliseconds on Linux). Nor does it show when somebody
+writes through a shared memory mapping that they had already written through, since the file's times
+need not change again then. Only processes that may write to the partial file, which is private to
+the node's user, can do any of this. On Windows nobody can write to it from before it is hashed
+until it is placed, unless they had it open for writing already; then a write that puts the time of
+the last one back is not noticed.
+
 The file operations are the same permission-checked operations as the `fs.*` tools (`fs.read` for
-`manifest`, `stat`, `get` and `pack`; `fs.write` for `put` and `unpack`; `fs.remove` for `delete`),
-audited with door `stream`. A `tunnel` grants no access on its own, as everything inside the pipe
-is authenticated by the target's `sshd` against the caller's own key and forced command; the rules
-below decide only who may open one and where it may lead:
+`manifest`, `stat`, `blocks`, `get`, `get_ranges` and `pack`; `fs.write` for `put`,
+`patch` and `unpack`; `fs.remove` for `delete`), audited with door `stream`. A `patch` needs
+`fs.read` on its path as well, because its sender learns whether the old content has the hash they named: here, at every relay it
+passes, and until the end. It is looked at again once the result is hashed, before the file is
+placed or anything is said of the hash, and when it is gone the partial file goes too. The audit log
+keeps the number of ranges, not the list. Every check that is repeated while bytes
+move, at a relay too, starts over from whom the caller acts as: when the caller may no longer act as
+the principal the operation was started for, it ends, whatever that principal or the caller itself
+may do. A `tunnel` grants no access on its own, as everything
+inside the pipe is authenticated by the target's `sshd` against the caller's own key and forced
+command; the rules below decide only who may open one and where it may lead:
 
 - **Who may open one.** A tunnel is always wrapped in `relay`, and which rule applies follows from
   how the session reached the machine, never from the request's own fields such as `hops`. A
@@ -162,6 +216,13 @@ below decide only who may open one and where it may lead:
   127.0.0.2` works; unspecified, multicast, broadcast and IPv4-compatible IPv6 addresses never
   count. Neither a caller nor a name that resolves elsewhere can point it at another machine. When
   nothing answers it refuses with `unreachable` and `details.reason = "own_sshd_unreachable"`.
+
+What only newer nodes can do has operations of its own, not fields in an old one. A node takes no
+notice of a field it does not know: it would answer a few ranges with the whole file, take them for
+the whole file, or, as a relay, pass them on for a caller that may only write. An operation it does
+not know it refuses with `unsupported`, as a relay or as a target, and a transfer then does without.
+For the same reason `ranges` in any other operation is refused with `invalid_args`.
+Only `blocks` of `stat` is a field: an answer without it is as good, and an older node is asked once.
 
 Using distinct `relay` and `tunnel` operations and greeting capabilities (`stream.relay`,
 `stream.tunnel`, `stream.relay.tunnel`) ensures older nodes fail cleanly with `unsupported` rather
@@ -326,6 +387,40 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
 
 - One file: resumable. The destination keeps a partial file, the transfer continues from its
   length, and the result is renamed into place only after the whole-file hash matches.
+- One file whose destination already holds another version of it: only the blocks that changed are
+  sent. Both ends hash their file in blocks of one size, which follows from the size of the new one.
+  The source does so in the same reading that gives the hash of the whole file (`stat` with `blocks`), so
+  it reads its file once, and after that only what it sends. The destination does the same when the
+  old file has the size of the new one; otherwise it reads its old file for the comparison alone
+  (`blocks`), and of a longer one only the part the new one can share. Either way it reads the old
+  file once more to copy what stays. Blocks at the same place are compared, and the destination puts
+  the new file together in its partial file from the ranges that arrive and its own old file, which
+  it opens once. So an edit in place or an append costs what it touched, while content that moved
+  within the file is sent again. Everything after that is the same: the whole-file hash, the rename,
+  and what an interrupted transfer leaves to continue from, which the next one again does with the
+  changed blocks only. This is an attempt to send less and never decides whether the transfer works.
+  It is made when one end is another machine, both advertise `blocks`, `if_exists` is `replace`, the
+  destination is a regular file (not a link), and at least 8 MiB and a quarter of the file are left
+  to send; when less than a quarter of that is shared, or an end refuses or does not get its list
+  across, the file is sent whole. So it is, too, when the ranges to send do not get across, or the
+  old file changed meanwhile and the result has the wrong hash. `bytes_sent` counts the bytes of the
+  file that were sent. Once the changed blocks alone were tried, those of every attempt count;
+  without that, when what an earlier copy had left turns out not to be the file's start, only those
+  of the last attempt do, as before. Progress counts what the destination had already as done. Not in
+  it are the lists the ends exchange: 1 MiB of hashes for each GiB from each end that is another
+  machine, at most 4 MiB, and less than 1 MiB of `ranges` to each when changes are scattered all
+  over the file. A source on another machine sends its list with the hash, before it is known
+  whether there is anything to compare it with.
+  The comparison is not free. An old file of the same size was read for its hash before, too, but
+  one of another size is now read where it was not, and where little is shared that gains nothing.
+  With 1 GiB, a link of 50 MB/s and a fast disk that is lost in the rest (22.2 and 22.3 s with
+  nothing shared); 8 MiB in place of an unrelated 4 GiB took 0.29 s instead of 0.25 s. It shows when
+  the destination has the old file on a slow disk and not in memory: an append of 4 MiB to 1 GiB on
+  a disk of 150 MB/s took 15.6 s instead of 13.6 s over 110 MB/s, and 29.2 s instead of 27.7 s where
+  memory holds less than the file. Over a link faster than that disk (280 MB/s) it took 15.3 s
+  instead of 12.2 s, for far fewer bytes sent: the old bytes come from the slower of the two. With a
+  source that is larger than memory too, on a disk as slow, the append took 35.0 s instead of 34.2 s
+  over 110 MB/s. An edit in place was faster in each of these cases.
 - A directory: both sides list their tree (size and modification time, or hash with
   `checksum: true`), only what differs is packed, and a second run sends nothing. When
   `checksum: true`, each unpacked file is verified against its planned hash before replacing the
@@ -541,7 +636,9 @@ replaced by their size.
   (`fs_read`), every tool gains the optional `on` argument, and effects become the standard
   annotations (`readOnlyHint` for `read`, `destructiveHint` for every other effect). A failed
   call is a result with `isError` and the same error object as text, so the agent can read the
-  code and the hint. `--compact` serves four tools instead (`legion_tools`, `legion_describe`,
+  code and the hint. Long lists leave this door as tables that say how to read them
+  ([AI agents](agents.md#long-lists-come-as-tables)), so the tools and the other doors keep one
+  form. `--compact` serves four tools instead (`legion_tools`, `legion_describe`,
   `legion_read` and `legion_call`) for agents that should not carry dozens of schemas in their
   context; `legion_read` runs only tools whose effect is `read` and is annotated read-only, so a
   client that approves read-only tools by itself can use it, while `legion_call` runs any. Two

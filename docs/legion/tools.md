@@ -2,7 +2,8 @@
 
 Every operation Legion performs is a tool with a name, an effect, and a JSON Schema for its
 arguments. The command line, MCP, HTTP, and RPC doors expose the same registry, so a tool listed
-here behaves identically through every door.
+here behaves identically through every door. Only MCP gives long lists another form, as
+[tables](agents.md#long-lists-come-as-tables).
 
 Run `legion tools` on any machine to see its live registry (including any local extensions in
 `tools.d/`), or `legion help <tool>` for one tool's schema.
@@ -652,7 +653,7 @@ Generate thumbnails for 1 to 32 image, audio or video paths on this node (size 9
 
 Effect: `write`
 
-Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.
+Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |

@@ -25,8 +25,8 @@ use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::mpsc as async_mpsc;
 
 use crate::stream::{
-    Host, OUTPUT_BUFFER, QUEUED_CHUNKS, StreamServeOptions, check_pairing_not_revoked, gone, line,
-    machine_or, record, reply_error,
+    ActsAs, Host, OUTPUT_BUFFER, QUEUED_CHUNKS, StreamServeOptions, check_pairing_not_revoked,
+    gone, line, machine_or, record, reply_error,
 };
 use crate::stream_relay::{
     RelayAuthCheck, RelayAuthTarget, RelayRevokeWatchdog, RuntimeChoice, client_gone_error,
@@ -312,8 +312,7 @@ pub(crate) fn serve_tunnel<R: Read + Send + 'static, W: Write>(
     let auth_check = RelayAuthCheck::new(
         host,
         Arc::clone(&config),
-        pinned,
-        as_principal.as_deref(),
+        ActsAs::new(pinned, as_principal.as_deref(), &principal),
         options,
         RelayAuthTarget::Tunnel,
     );
@@ -1243,8 +1242,7 @@ mod tests {
         let auth_check = RelayAuthCheck::new(
             &host,
             Arc::clone(&config),
-            None,
-            Some("minimal"),
+            ActsAs::new(None, Some("minimal"), "minimal"),
             &options,
             RelayAuthTarget::Tunnel,
         );
