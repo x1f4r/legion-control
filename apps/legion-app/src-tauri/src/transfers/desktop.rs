@@ -32,7 +32,7 @@ use crate::transfers::file_policy::{
     MAX_OPEN_EXTERNALLY_CACHE_AGE, MAX_OPEN_EXTERNALLY_CACHE_BYTES,
     MAX_OPEN_EXTERNALLY_CACHE_FILES, REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name,
     make_room_in_open_cache, mime_for_file_name, place_file_without_overwrite, prune_cache_dir,
-    sanitize_file_name, validate_child_in_dir,
+    sanitize_file_name, upload_file_name, validate_child_in_dir,
 };
 #[cfg(any(windows, test))]
 use crate::transfers::local::shell_path_from_canonical;
@@ -305,9 +305,8 @@ impl TransferPlatform for DesktopTransferPlatform {
             for path in paths {
                 let name = path
                     .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(sanitize_file_name)
-                    .unwrap_or_else(|| "download".to_owned());
+                    .map(|s| upload_file_name(&s.to_string_lossy()))
+                    .unwrap_or_default();
                 let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 let mime = Some(mime_for_file_name(&name).to_owned());
                 out.push(PickedUploadFile {

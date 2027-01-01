@@ -143,7 +143,7 @@ fn cap_filename_bytes(name: &str, max_bytes: usize) -> String {
         return format!("file.{ext}");
     }
     truncate_utf8_bytes(name, max_bytes)
-        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
         .to_owned()
 }
 
@@ -207,6 +207,44 @@ pub fn sanitize_file_name(raw: &str) -> String {
     } else {
         bounded
     }
+}
+
+/// Longest name an upload takes, leaving room for the `.legion-part` the machine adds while the file
+/// arrives.
+const MAX_UPLOAD_FILENAME_BYTES: usize = 240;
+
+/// The name a file from this device keeps on a machine: its own, as one path component.
+pub fn upload_file_name(raw: &str) -> String {
+    let name = cap_filename_bytes(&raw.replace(['/', '\0'], "_"), MAX_UPLOAD_FILENAME_BYTES);
+    if name.trim().is_empty() || name == "." || name == ".." {
+        "file".to_owned()
+    } else {
+        name
+    }
+}
+
+/// The name Windows takes instead of `name`, which is `name` itself unless something in it is
+/// forbidden there.
+pub fn windows_file_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| match c {
+            '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'..='\u{1f}' => '_',
+            c => c,
+        })
+        .collect();
+    if out.ends_with(['.', ' ']) {
+        out.pop();
+        out.push('_');
+    }
+    let stem = out.split('.').next().unwrap_or("").trim_end();
+    if is_reserved_windows_device_name(&out)
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+    {
+        out.insert(0, '_');
+    }
+    out
 }
 
 /// Validates that `candidate_name` is a single normal path component and that joining it onto `dir`
@@ -1094,6 +1132,44 @@ mod tests {
                     assert_strictly_safe_filename(&candidate, &sanitized, dir.path());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_upload_keeps_its_own_name_as_one_path_component() {
+        for own in [
+            ".env",
+            "Scan 10:20.pdf",
+            r"a\b.txt",
+            "what?.txt",
+            "ends with dot.",
+            " spaced ",
+            "zażółć 日本.txt",
+        ] {
+            assert_eq!(upload_file_name(own), own);
+        }
+        assert_eq!(upload_file_name("../../etc/passwd"), ".._.._etc_passwd");
+        for nothing in ["", "  ", ".", ".."] {
+            assert_eq!(upload_file_name(nothing), "file");
+        }
+        let long = upload_file_name(&format!("{}.pdf", "日".repeat(200)));
+        assert!(long.len() <= MAX_UPLOAD_FILENAME_BYTES && long.ends_with("日.pdf"));
+        assert!(upload_file_name(&format!(".{}", "a".repeat(300))).starts_with(".a"));
+    }
+
+    #[test]
+    fn a_name_windows_forbids_is_replaced_and_not_cut() {
+        for (own, there) in [
+            (".env", ".env"),
+            ("Scan 10:20.pdf", "Scan 10_20.pdf"),
+            (r"a\b.txt", "a_b.txt"),
+            ("what?.txt", "what_.txt"),
+            ("dot.", "dot_"),
+            ("con.txt", "_con.txt"),
+            ("CONIN$", "_CONIN$"),
+            ("console.txt", "console.txt"),
+        ] {
+            assert_eq!(windows_file_name(own), there);
         }
     }
 

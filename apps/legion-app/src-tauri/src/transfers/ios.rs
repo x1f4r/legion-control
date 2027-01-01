@@ -395,12 +395,12 @@ impl TransferPlatform for IosTransferPlatform {
     }
 
     fn on_transfer_completed(&self, transfer: &DeviceTransfer) {
-        let name = sanitize_file_name(&transfer.name);
+        let name = &transfer.name;
         let (title, text) = match transfer.direction {
             TransferDirection::Upload => (format!("Uploaded {name}"), "Finished uploading"),
             TransferDirection::Download => (
                 format!("Downloaded {name}"),
-                if can_open_file_name(&name) {
+                if can_open_file_name(name) {
                     "Saved in Downloads"
                 } else {
                     "Saved in Downloads. Open it from Files."

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::share::{MAX_SHARE_ITEMS, NativeShare, NativeShareItem, SHARE_SOURCE_GONE, ShareKind};
-use super::{mime_for_file_name, sanitize_file_name};
+use super::{mime_for_file_name, upload_file_name};
 use crate::backend::{AppError, ErrorCode};
 
 const FILENAME: &str = "shares.json";
@@ -87,8 +87,14 @@ impl DesktopShares {
         let mut kept = Vec::new();
         let mut items = Vec::new();
         let mut skipped: u32 = 0;
+        let mut folders: u32 = 0;
         for path in paths {
-            let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file());
+            let meta = std::fs::metadata(path).ok();
+            if meta.as_ref().is_some_and(|meta| meta.is_dir()) {
+                folders = folders.saturating_add(1);
+                continue;
+            }
+            let meta = meta.filter(|meta| meta.is_file());
             let (Some(meta), Ok(path)) = (meta, std::path::absolute(path)) else {
                 skipped = skipped.saturating_add(1);
                 continue;
@@ -98,7 +104,7 @@ impl DesktopShares {
             }
             let name = path
                 .file_name()
-                .map(|name| sanitize_file_name(&name.to_string_lossy()))
+                .map(|name| upload_file_name(&name.to_string_lossy()))
                 .unwrap_or_default();
             items.push(NativeShareItem {
                 n: kept.len() as u32,
@@ -108,7 +114,7 @@ impl DesktopShares {
             });
             kept.push(path);
         }
-        let truncated = paths.len() - skipped as usize > kept.len();
+        let truncated = paths.len() - (skipped + folders) as usize > kept.len();
 
         let mut held = lock(&self.held);
         held.next += 1;
@@ -131,6 +137,7 @@ impl DesktopShares {
             share_id: share_id(id),
             kind: ShareKind::Files,
             skipped,
+            folders,
             truncated,
             items,
             ..NativeShare::default()
@@ -206,7 +213,7 @@ mod tests {
 
         let share = shares.take().ok_or("no share waiting")?;
         assert!(shares.take().is_none(), "a share is handed over once");
-        assert_eq!(share.skipped, 2);
+        assert_eq!((share.skipped, share.folders), (1, 1));
         assert!(!share.truncated);
         let [item] = share.items.as_slice() else {
             return Err("one file expected".into());

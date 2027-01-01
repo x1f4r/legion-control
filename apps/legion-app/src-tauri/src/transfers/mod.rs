@@ -46,7 +46,8 @@ use tokio_util::sync::CancellationToken;
 use crate::backend::{AppError, Backend, BoxFuture, ContentTarget, ErrorCode};
 pub use crate::transfers::file_policy::{
     REFUSED_OPEN_HINT, REFUSED_OPEN_MESSAGE, can_open_file_name, is_refused_open_file_name,
-    mime_for_file_name, place_file_without_overwrite, sanitize_file_name, validate_child_in_dir,
+    mime_for_file_name, place_file_without_overwrite, sanitize_file_name, upload_file_name,
+    validate_child_in_dir, windows_file_name,
 };
 pub use crate::transfers::share::{
     BatchNotice, NativeShare, NativeShareItem, ShareKind, ShareSendResult, ShareSummary,
@@ -1005,7 +1006,10 @@ impl TransferManager {
         let mut live_download_ids = std::collections::HashSet::new();
         for rec in &mut loaded.items {
             rec.open_after_done = false;
-            let safe_name = sanitize_file_name(&rec.transfer.name);
+            let safe_name = match rec.transfer.direction {
+                TransferDirection::Upload => upload_file_name(&rec.transfer.name),
+                TransferDirection::Download => sanitize_file_name(&rec.transfer.name),
+            };
             if rec.transfer.name != safe_name {
                 rec.transfer.name = safe_name;
                 changed = true;
@@ -1817,7 +1821,7 @@ impl TransferManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for mut file in chosen {
-                file.name = sanitize_file_name(&file.name);
+                file.name = upload_file_name(&file.name);
                 let mime = mime_for_file_name(&file.name).to_owned();
                 file.mime = Some(mime.clone());
                 let token = random_opaque_handle()?;
@@ -1920,7 +1924,7 @@ impl TransferManager {
                         "Supplied upload file is missing a local path or URI.",
                     )
                 })?;
-            let safe_name = sanitize_file_name(&item.name);
+            let safe_name = upload_file_name(&item.name);
             let size = item
                 .size
                 .unwrap_or_else(|| fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0));
@@ -3606,6 +3610,66 @@ impl TransferManager {
         }
     }
 
+    /// The name `name` gets on `machine`: itself, unless Windows forbids it and runs there. A machine
+    /// that does not say what it runs is taken for Windows.
+    async fn name_on_machine(
+        &self,
+        machine: &str,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, WorkerStop> {
+        let on_windows = windows_file_name(name);
+        if on_windows == name {
+            return Ok(on_windows);
+        }
+        let mut retry_started: Option<Instant> = None;
+        let mut attempt: u32 = 0;
+        loop {
+            let target = self
+                .backend
+                .content_target(machine)
+                .map_err(WorkerStop::Failed)?;
+            let call_fut =
+                target
+                    .link
+                    .call_machine(&target.link_node, "meta.version", json!({}), |_| {});
+            let res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(WorkerStop::Interrupted),
+                timed = tokio::time::timeout(self.stall_timeout, call_fut) => timed,
+            };
+            let Ok(res) = res else {
+                return Err(WorkerStop::Stalled(
+                    AppError::new(
+                        ErrorCode::Timeout,
+                        "Upload paused: the machine stopped responding.",
+                    )
+                    .with_hint("Resume the upload once the connection recovers."),
+                ));
+            };
+            match res {
+                Ok(routed) => {
+                    return Ok(match routed.value.get("os").and_then(Value::as_str) {
+                        Some(os) if os != "windows" => name.to_owned(),
+                        _ => on_windows,
+                    });
+                }
+                Err(err) => {
+                    let app_err = AppError::from(err);
+                    if !is_transient_error(&app_err) {
+                        return Ok(on_windows);
+                    }
+                    if !self
+                        .should_retry(&app_err, &mut retry_started, &mut attempt, cancel)
+                        .await?
+                    {
+                        return Err(WorkerStop::Failed(app_err));
+                    }
+                }
+            }
+        }
+    }
+
     async fn resolve_unique_remote_path(
         &self,
         machine: &str,
@@ -3614,13 +3678,12 @@ impl TransferManager {
         cancel: &CancellationToken,
     ) -> Result<(String, String, u32), WorkerStop> {
         let (dir_prefix, sep) = split_remote_dir(requested_path);
-        let safe_base = sanitize_file_name(requested_name);
-        let path_ref = Path::new(&safe_base);
+        let path_ref = Path::new(requested_name);
         let stem = path_ref
             .file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(&safe_base)
+            .unwrap_or(requested_name)
             .to_owned();
         let ext = path_ref
             .extension()
@@ -3632,7 +3695,7 @@ impl TransferManager {
         let mut attempt: u32 = 0;
 
         for n in 1..=9999u32 {
-            let candidate_name = file_policy::numbered_candidate_name(&safe_base, n);
+            let candidate_name = file_policy::numbered_candidate_name(requested_name, n);
             let candidate_path = join_remote_with_sep(&dir_prefix, sep, &candidate_name);
 
             loop {
@@ -3773,7 +3836,12 @@ impl TransferManager {
         }
 
         let (dir_prefix, sep) = split_remote_dir(&initial.transfer.path);
-        let base_name = sanitize_file_name(&initial.transfer.name);
+        let mut base_name = if initial.remote_path_resolved {
+            initial.transfer.name.clone()
+        } else {
+            self.name_on_machine(&initial.transfer.machine, &initial.transfer.name, cancel)
+                .await?
+        };
 
         // Choose the remote destination path without overwriting existing files:
         // - When the machine is already known to support `if_exists`, skip `fs.stat` and rely on
@@ -3804,7 +3872,7 @@ impl TransferManager {
                 .resolve_unique_remote_path(
                     &initial.transfer.machine,
                     &initial.transfer.path,
-                    &initial.transfer.name,
+                    &base_name,
                     cancel,
                 )
                 .await?;
@@ -3899,6 +3967,26 @@ impl TransferManager {
                         attempt = 0;
                         highest_ack_offset = 0;
                         consecutive_cancelled_no_progress = 0;
+                        continue;
+                    }
+                    // Older versions refuse a colon in the name on every system.
+                    let safe_name = windows_file_name(&base_name);
+                    if err.code == legion_link::proto::ErrorCode::InvalidArgs
+                        && safe_name != base_name
+                    {
+                        let (next_path, next_name, next_n) = self
+                            .resolve_unique_remote_path(
+                                &initial.transfer.machine,
+                                &initial.transfer.path,
+                                &safe_name,
+                                cancel,
+                            )
+                            .await?;
+                        remote_path = next_path;
+                        candidate_n = next_n;
+                        base_name = safe_name;
+                        sent_any_bytes = false;
+                        self.lock_resolved_upload_path(id, &remote_path, &next_name);
                         continue;
                     }
                     let app_err = AppError::from(err);
@@ -4426,7 +4514,10 @@ fn new_upload_record(
     wait_for_wifi: bool,
     batch: Option<String>,
 ) -> TransferRecord {
-    let safe_name = sanitize_file_name(&file.name);
+    let mut safe_name = upload_file_name(&file.name);
+    if remote_separators(dir).contains(&'\\') {
+        safe_name = windows_file_name(&safe_name);
+    }
     let remote_path = join_remote_path(dir, &safe_name);
     let mime = Some(mime_for_file_name(&safe_name).to_owned());
     TransferRecord {
@@ -5091,6 +5182,9 @@ mod tests {
         stall_get: bool,
         stall_put: bool,
         pub(super) advertise_cap_if_exists: bool,
+        /// What `meta.version` names as the system; Linux when empty.
+        os: &'static str,
+        refuses_colons: bool,
         race_create_after_stat: std::collections::HashSet<String>,
         race_create_on_put_finish: std::collections::HashSet<String>,
         cancel_after_put_commit: bool,
@@ -5312,6 +5406,14 @@ mod tests {
                                 exists,
                             )
                         };
+                        if path.contains(':') && remote.lock().unwrap().refuses_colons {
+                            let err = json!({
+                                "error": ErrorBody::new(ProtoCode::InvalidArgs, "colon")
+                            });
+                            let _ = server_out.write_all(format!("{err}\n").as_bytes()).await;
+                            let _ = server_out.shutdown().await;
+                            return;
+                        }
                         if fail_if_exists && already_exists {
                             let err = json!({
                                 "error": ErrorBody::new(
@@ -5550,7 +5652,10 @@ mod tests {
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
                                 let mut st = remote.lock().unwrap();
-                                if tool == "fs.stat" {
+                                if tool == "meta.version" {
+                                    let os = if st.os.is_empty() { "linux" } else { st.os };
+                                    ProtoResp::ok(req.id, json!({ "os": os }))
+                                } else if tool == "fs.stat" {
                                     st.stat_calls.fetch_add(1, Ordering::SeqCst);
                                     if let Some(data) =
                                         st.files.get(path).or_else(|| st.uploaded.get(path))
@@ -7095,6 +7200,68 @@ mod tests {
             &new_bytes
         );
         mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_upload_keeps_its_name_unless_the_machine_runs_windows() {
+        let own = [".env", "Scan 10:20.pdf", r"a\b.txt"];
+        for (os, dir, expected) in [
+            ("linux", "/home/me/in", own),
+            (
+                "older linux",
+                "/home/me/in",
+                [".env", "Scan 10_20.pdf", r"a\b.txt"],
+            ),
+            ("windows", "~/in", [".env", "Scan 10_20.pdf", "a_b.txt"]),
+            (
+                "windows",
+                r"C:\Users\me\in",
+                [".env", "Scan 10_20.pdf", "a_b.txt"],
+            ),
+        ] {
+            let local = tempfile::tempdir().unwrap();
+            let src = local.path().join("source");
+            fs::write(&src, b"bytes").unwrap();
+            let remote = Arc::new(Mutex::new(MockRemoteState::default()));
+            remote.lock().unwrap().os = os;
+            remote.lock().unwrap().refuses_colons = os.starts_with("older");
+            let backend: Arc<dyn Backend> = Arc::new(MockBackend::new(Arc::clone(&remote)));
+            let platform = Arc::new(MockPlatform::new(local.path()));
+            *platform.picked_files.lock().unwrap() = own
+                .map(|name| PickedUploadFile {
+                    local_path: src.to_string_lossy().into_owned(),
+                    name: name.into(),
+                    size: 5,
+                    mime: None,
+                })
+                .into();
+            let mgr = TransferManager::with_options(
+                local.path(),
+                backend,
+                platform,
+                2,
+                Duration::from_secs(2),
+            );
+            let picked = mgr.pick_uploads().await.unwrap();
+            assert_eq!(picked.iter().map(|p| &p.name).collect::<Vec<_>>(), own);
+            for (handle, name) in picked.iter().zip(expected) {
+                let up = mgr
+                    .enqueue_upload(
+                        "tower".into(),
+                        dir.into(),
+                        Some(vec![handle.handle.clone()]),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let done = wait_for_state(&mgr, &up.id, |s| s == TransferState::Done).await;
+                let sep = if dir.contains('\\') { '\\' } else { '/' };
+                assert_eq!(done.name, name);
+                assert_eq!(done.path, format!("{dir}{sep}{name}"));
+                assert!(remote.lock().unwrap().uploaded.contains_key(&done.path));
+            }
+            mgr.shutdown();
+        }
     }
 
     #[tokio::test]
@@ -10599,6 +10766,56 @@ mod tests {
                 fs::read(uploads_a.join("second (2).txt")).unwrap(),
                 b"new-direct-upload-2"
             );
+
+            // The real machine takes every name this system can have, the longest too.
+            let long = upload_file_name(&format!("{}.txt", "日".repeat(85)));
+            for name in [
+                ".env",
+                "Scan 10:20.pdf",
+                r"a\b.txt",
+                "line\nbreak.",
+                " spaced ",
+                "e\u{301}.txt",
+                long.as_str(),
+            ] {
+                for machine in ["tower", "pi"] {
+                    *platform.picked_files.lock().unwrap() = vec![PickedUploadFile {
+                        local_path: src2.to_string_lossy().into_owned(),
+                        name: name.to_owned(),
+                        size: 19,
+                        mime: None,
+                    }];
+                    let uploads = if machine == "tower" {
+                        &uploads_a
+                    } else {
+                        &uploads_b
+                    };
+                    let armed = machine == "pi" && trigger_b.exists();
+                    if armed {
+                        fs::remove_file(&trigger_b).unwrap();
+                    }
+                    let picked = mgr.pick_uploads().await.unwrap();
+                    let up = mgr
+                        .enqueue_upload(
+                            machine.into(),
+                            uploads.to_string_lossy().into_owned(),
+                            Some(vec![picked[0].handle.clone()]),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let done = wait_for_state(&mgr, &up.id, |s| s.is_terminal()).await;
+                    assert_eq!(done.state, TransferState::Done, "err={:?}", done.error);
+                    assert_eq!(done.name, name);
+                    assert_eq!(
+                        fs::read(uploads.join(name)).unwrap(),
+                        b"new-direct-upload-2"
+                    );
+                    if armed {
+                        fs::write(&trigger_b, b"arm").unwrap();
+                    }
+                }
+            }
 
             // Relayed upload to `pi` via `tower`: `fs.stat` sees NotFound, then `pi.sh` creates
             // `raced-relayed.txt` right as `legion stream` opens on `pi` -> atomic `if_exists: "fail"`.

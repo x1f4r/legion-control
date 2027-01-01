@@ -20,8 +20,7 @@ use serde_json::json;
 use super::{
     DeviceTransfer, PickedUploadFile, QueueState, TransferControlAction, TransferDirection,
     TransferError, TransferManager, TransferRecord, TransferState, new_upload_record,
-    now_rfc3339_utc, prune_terminal_locked, remote_separators, sanitize_file_name,
-    split_remote_dir,
+    now_rfc3339_utc, prune_terminal_locked, remote_separators, split_remote_dir, upload_file_name,
 };
 use crate::backend::{AppError, ErrorCode};
 
@@ -84,6 +83,9 @@ pub struct NativeShare {
     /// Items that could not be opened and will not be sent.
     #[serde(default)]
     pub skipped: u32,
+    /// Folders, which are not sent.
+    #[serde(default)]
+    pub folders: u32,
     /// True when the share carried more than [`MAX_SHARE_ITEMS`] items and only the first were kept.
     #[serde(default)]
     pub truncated: bool,
@@ -146,6 +148,8 @@ pub struct ShareSummary {
     pub save_name: Option<String>,
     /// Items that could not be read.
     pub skipped: u32,
+    /// Folders, which are not sent.
+    pub folders: u32,
     /// True when only the first [`MAX_SHARE_ITEMS`] items were kept.
     pub truncated: bool,
     /// Machine named by a direct-share shortcut.
@@ -203,6 +207,7 @@ struct HeldShare {
     kind: ShareKind,
     items: Vec<HeldItem>,
     skipped: u32,
+    folders: u32,
     truncated: bool,
     shortcut_machine: Option<String>,
     text: Option<String>,
@@ -309,7 +314,7 @@ impl HeldShare {
             }
             items.push(HeldItem {
                 n: item.n,
-                name: sanitize_file_name(&item.name),
+                name: upload_file_name(&item.name),
                 size: item.size,
                 mime: item.mime.filter(|m| !m.trim().is_empty() && m.len() <= 255),
                 transfer_id: None,
@@ -331,6 +336,7 @@ impl HeldShare {
                 Vec::new()
             },
             skipped: native.skipped,
+            folders: native.folders,
             truncated,
             shortcut_machine: native
                 .shortcut_machine
@@ -363,6 +369,7 @@ impl HeldShare {
                 .map(|t| t.chars().take(TEXT_PREVIEW_CHARS).collect()),
             save_name: None,
             skipped: self.skipped,
+            folders: self.folders,
             truncated: self.truncated,
             shortcut_machine: self.shortcut_machine.clone(),
             sent: self.sent.as_ref().map(|s| ShareSent {
@@ -488,6 +495,7 @@ impl TransferManager {
                 kind: ShareKind::Files,
                 items,
                 skipped: 0,
+                folders: 0,
                 truncated: false,
                 shortcut_machine: None,
                 text: None,
