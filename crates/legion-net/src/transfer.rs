@@ -101,7 +101,7 @@ const ABORT_GRACE: Duration = Duration::from_secs(2);
 /// The longest `busy` lines may put off one reply. A node hashing or listing something very large
 /// says it is busy every few seconds for as long as that takes; past this, a node that only ever
 /// says so is taken to be stuck.
-const MOST_BUSY: Duration = Duration::from_secs(6 * 60 * 60);
+pub(crate) const MOST_BUSY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// How long an ended stream is given to exit and say why on stderr.
 const EXIT_WAIT: Duration = Duration::from_secs(2);

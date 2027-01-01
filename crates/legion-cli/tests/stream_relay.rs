@@ -65,6 +65,10 @@ fn main() -> ExitCode {
             losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed,
         ),
         (
+            "a_relay_waits_for_a_target_that_is_busy_between_ranges",
+            a_relay_waits_for_a_target_that_is_busy_between_ranges,
+        ),
+        (
             "relayed_stat_manifest_pack_unpack_delete_and_local_self",
             relayed_stat_manifest_pack_unpack_delete_and_local_self,
         ),
@@ -249,6 +253,30 @@ fn helper(args: &[String]) -> ExitCode {
             std::thread::sleep(PACED_BY);
             writeln!(out, "{}", json!({ "kind": "file", "size": 456 })).unwrap();
             out.flush().unwrap();
+            ExitCode::SUCCESS
+        }
+        Some("slow-copier") => {
+            // Args: slow-copier <whether it says it is busy> <how many bytes it then takes>
+            // Takes a put, and copies for longer than the relay waits before it reads any of it.
+            let busy = args[1] == "busy";
+            let length: u64 = args[2].parse().unwrap();
+            let mut out = std::io::stdout().lock();
+            let mut say = |line: Value| {
+                writeln!(out, "{line}").unwrap();
+                out.flush().unwrap();
+            };
+            say(json!({ "protocol": 1, "capabilities": ["blocks", "stream.relay"] }));
+            let mut stdin = BufReader::with_capacity(1024, std::io::stdin());
+            stdin.read_line(&mut String::new()).unwrap();
+            say(json!({ "offset": 0 }));
+            for _ in 0..8 {
+                std::thread::sleep(PACED_BY);
+                if busy {
+                    say(json!({ "busy": true }));
+                }
+            }
+            let taken = std::io::copy(&mut stdin.take(length), &mut std::io::sink()).unwrap();
+            say(json!({ "ok": taken == length, "size": length, "hash": "" }));
             ExitCode::SUCCESS
         }
         Some("paced-get") => {
@@ -979,6 +1007,68 @@ fn losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed() {
         assert!(fs::read(&target).unwrap() == old, "{relayed}");
         if !relayed {
             assert_eq!(files_in(target.parent().unwrap()), ["f.bin"]);
+        }
+    });
+}
+
+fn a_relay_waits_for_a_target_that_is_busy_between_ranges() {
+    let length = 1024 * 1024;
+    let tower = node("tower");
+    let helper = |alias: &str, busy: &str| {
+        fleet_entry_for_helper(alias, "slow-copier", &[busy, &length.to_string()])
+    };
+    tower.write_config(
+        "fleet.toml",
+        &format!("{}{}", helper("studio", "busy"), helper("attic", "silent")),
+    );
+    write_device_policy(&tower, "allow = [\"fs.read\", \"fs.write\"]\n");
+    let timeout_ms = 1200;
+    assert!(PACED_BY * 6 > Duration::from_millis(timeout_ms));
+    let put = |on: &str, ranges: bool| -> String {
+        let mut request = json!({
+            "protocol": 1, "op": "put", "path": "~/f.bin", "size": length,
+            "hash": legion_xfer::hash::hash_bytes(b""),
+        });
+        if ranges {
+            request["ranges"] = json!([[0, length]]);
+        }
+        let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(timeout_ms));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({"protocol": 1, "op": "relay", "on": on, "request": request}),
+        );
+        // More than any pipe on the way holds, so the relay cannot get rid of it.
+        let writing = std::thread::spawn(move || {
+            let _ = stdin.write_all(&vec![7; length]);
+        });
+        let mut said = String::new();
+        stdout.read_to_string(&mut said).unwrap();
+        child.wait().unwrap();
+        writing.join().unwrap();
+        said
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // A slow machine may put more than the timeout between two heartbeats.
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                let said = put("studio", true);
+                if said.contains("\"ok\":true") {
+                    break;
+                }
+                assert!(said.contains("stopped responding"), "{said}");
+                assert!(Instant::now() < deadline, "{said}");
+            }
+        });
+        // Silence is a stall, and for a whole file so is taking none of it.
+        for (on, ranges) in [("attic", true), ("studio", false)] {
+            scope.spawn(move || {
+                let said = put(on, ranges);
+                assert!(said.contains("stopped responding"), "{on}: {said}");
+            });
         }
     });
 }

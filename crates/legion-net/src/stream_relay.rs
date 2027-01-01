@@ -34,6 +34,7 @@ use crate::stream::{
     unsupported, validate_op_enabled,
 };
 use crate::stream_tunnel::{authorise_tunnel_relay, validate_tunnel_fields};
+use crate::transfer::MOST_BUSY;
 
 /// Maximum time to wait for a downstream node's opening `{"protocol": 1}` greeting line.
 const DOWNSTREAM_GREETING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1320,6 +1321,7 @@ async fn read_downstream_reply_forwarding_busy<W: Write>(
     auth_check: &RelayAuthCheck,
     progress: Option<&Notify>,
     external_timeout: Option<&CancellationToken>,
+    heartbeat: Option<&Notify>,
     output: &mut BufWriter<W>,
 ) -> Result<ReplyLine, ErrorBody> {
     let mut buf = Vec::new();
@@ -1378,6 +1380,9 @@ async fn read_downstream_reply_forwarding_busy<W: Write>(
             .with_machine(target));
         };
         if fields.len() == 1 && fields.get("busy") == Some(&Value::Bool(true)) {
+            if let Some(heartbeat) = heartbeat {
+                heartbeat.notify_one();
+            }
             output
                 .write_all(&buf)
                 .and_then(|()| output.flush())
@@ -1546,6 +1551,7 @@ async fn relay_read_or_control<W: Write>(
         options,
         longest_reply,
         auth_check,
+        None,
         None,
         None,
         output,
@@ -2304,6 +2310,7 @@ async fn relay_keep_open_gets<W: Write>(
             auth_check,
             None,
             None,
+            None,
             output,
         )
         .await;
@@ -2698,6 +2705,7 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
         auth_check,
         None,
         None,
+        None,
         output,
     )
     .await;
@@ -2857,6 +2865,11 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
     let write_timeout = options.downstream_read_timeout;
     let write_progress = Arc::new(Notify::new());
     let writer_progress = Arc::clone(&write_progress);
+    // Between two ranges the target may copy any amount of its old file, and takes nothing then.
+    // As long as it says it is busy, that is no stall, as for a transfer without a relay.
+    let waits_while_busy = matches!(declared, Some((_, Some(_))));
+    let heartbeat = Arc::new(Notify::new());
+    let writer_heartbeat = Arc::clone(&heartbeat);
     let write_timed_out = CancellationToken::new();
     let writer_timed_out = write_timed_out.clone();
     let reader_revoke = auth_check.revoke_token().clone();
@@ -2920,17 +2933,21 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
                         break;
                     }
                     let chunk_len = bytes.len() as u64;
-                    match wait_downstream(
-                        stdin.write_all(&bytes),
-                        write_timeout,
-                        writer_shutdown.as_ref(),
-                        writer_client_gone.as_ref(),
-                        Some(&writer_revoke),
-                        None,
-                        Some(&writer_stop),
+                    let written = tokio::time::timeout(
+                        MOST_BUSY,
+                        wait_downstream(
+                            stdin.write_all(&bytes),
+                            write_timeout,
+                            writer_shutdown.as_ref(),
+                            writer_client_gone.as_ref(),
+                            Some(&writer_revoke),
+                            waits_while_busy.then_some(writer_heartbeat.as_ref()),
+                            Some(&writer_stop),
+                        ),
                     )
                     .await
-                    {
+                    .unwrap_or(DownstreamWait::TimedOut);
+                    match written {
                         DownstreamWait::Ready(Ok(())) => {
                             writer_progress.notify_one();
                             since_check = since_check.saturating_add(chunk_len);
@@ -2978,6 +2995,7 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
         auth_check,
         Some(write_progress.as_ref()),
         Some(&write_timed_out),
+        Some(heartbeat.as_ref()),
         output,
     )
     .await;
@@ -3211,6 +3229,7 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
         setup,
         MAX_REPLY_LINE,
         auth_check,
+        None,
         None,
         None,
         output,
