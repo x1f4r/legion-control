@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 #[cfg(not(target_os = "ios"))]
 use tauri::Manager;
 use tauri::State;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, JavaScriptChannelId};
 
 use crate::audio::SharedAudio;
 use crate::backend::{
@@ -511,23 +511,29 @@ pub async fn tools(
     backend.0.tools(on).await
 }
 
-/// Invokes a Legion tool and streams live events to `on_event`.
+/// Invokes a Legion tool and streams live events to `on_event`, when the caller wants any.
+///
+/// Only a call that shows events brings a channel: a phone keeps every channel it was ever handed
+/// (Tauri registers them for its plugins), and a call with one does not count as a background
+/// refresh.
 #[tauri::command]
 pub async fn call(
+    webview: tauri::Webview,
     backend: State<'_, SharedBackend>,
     id: Option<CallId>,
     tool: String,
     args: Option<Value>,
     on: Option<Value>,
-    on_event: Channel<Value>,
+    on_event: Option<JavaScriptChannelId>,
 ) -> Result<Value, AppError> {
+    let on_event = on_event.map(|id| id.channel_on(webview));
     let request = CallRequest {
         id,
         tool,
         args: args.unwrap_or_else(|| Value::Object(Map::new())),
         on,
     };
-    backend.0.call(request, Some(on_event)).await
+    backend.0.call(request, on_event).await
 }
 
 /// Cancels an in-flight tool call by identifier.

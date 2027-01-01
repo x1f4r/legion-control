@@ -47,6 +47,43 @@ test('createAppLink uses a distinct random call ID prefix per page load', async 
   }
 });
 
+test('createAppLink opens an event channel only for a call that shows events', async () => {
+  const calls = [];
+  const prevWindow = globalThis.window;
+  let channels = 0;
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke(command, payload) {
+          calls.push(payload);
+          payload.onEvent?.onmessage?.({ event: 'stdout', text: 'hello' });
+          return Promise.resolve({ ok: true });
+        },
+        Channel: class FakeChannel {
+          constructor() {
+            channels += 1;
+            this.onmessage = null;
+          }
+        },
+      },
+    },
+  };
+  try {
+    const link = createAppLink();
+    for (let i = 0; i < 3; i += 1) await link.call('sys.info', {}, { on: 'tower' });
+    assert.equal(channels, 0);
+    assert.ok(calls.every((payload) => !('onEvent' in payload)));
+
+    const events = [];
+    await link.call('sh.exec', { command: 'true' }, { on: 'tower', onEvent: (evt) => events.push(evt.text) });
+    assert.equal(channels, 1);
+    assert.deepEqual(events, ['hello']);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
 test('createAppLink uses origin-scoped Android bridge for deviceModel and local network permission', async () => {
   const prevWindow = globalThis.window;
   let requested = 0;
