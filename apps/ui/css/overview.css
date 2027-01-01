@@ -192,7 +192,7 @@
 
 @container overview (max-width: 290px) {
   .ov-capacity {
-    grid-template-columns: 0 minmax(0, 1fr) auto;
+    grid-template-columns: 0 minmax(min-content, 1fr) auto;
     column-gap: 0;
   }
 
@@ -336,7 +336,7 @@
 }
 
 .ov-unreported-term {
-  flex: none;
+  width: min-content;
   min-width: var(--facts-term);
 }
 
@@ -488,13 +488,15 @@
 
 .ov-facts {
   display: grid;
-  grid-template-columns: minmax(var(--facts-term), max-content) minmax(0, 1fr);
+  grid-template-columns: fit-content(50%) minmax(0, 1fr);
   gap: 8px 12px;
   margin: 0;
   padding: 6px var(--row-px);
 }
 
 .ov-facts dt {
+  min-width: var(--facts-term);
+  overflow-wrap: anywhere;
   color: var(--dim);
 }
 
@@ -660,10 +662,8 @@
   }
 }
 
-/* The state of a machine beside its name, in a wide window. The name keeps its width as long as it
-   can; the state gives way and is cut. */
+/* The state of a machine beside its name, in a wide window. */
 .pane-title .machine-state {
-  flex: 1 1 auto;
   color: var(--dim);
   font: 400 var(--text-sub)/1.5 var(--sans);
   font-variant-numeric: tabular-nums;

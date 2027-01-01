@@ -393,10 +393,12 @@ export function MachinesView({
         rightTitle=${selectedMachine
           ? html`
               <span class=${dotClass} aria-hidden="true"></span>
-              <span class="pane-title-text" data-tauri-drag-region><${MachineName} name=${selectedMachine.name} /></span>
-              ${selectedMachine.reachable
-                ? html`<${MachineState} key=${selectedMachine.name} machine=${selectedMachine} link=${link} />`
-                : null}
+              <span class="pane-title-words" data-tauri-drag-region>
+                <span class="pane-title-text" data-tauri-drag-region><${MachineName} name=${selectedMachine.name} /></span>
+                ${selectedMachine.reachable
+                  ? html`<${MachineState} key=${selectedMachine.name} machine=${selectedMachine} link=${link} />`
+                  : null}
+              </span>
             `
           : null}
         rightActions=${selectedMachine ? html`<${PowerButton} machine=${selectedMachine} />` : null}

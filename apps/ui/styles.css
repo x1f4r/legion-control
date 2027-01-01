@@ -382,9 +382,15 @@ textarea {
   white-space: normal;
 }
 
-/* A screen's own name stays whole beside its buttons on the smallest phone with the largest text. */
+/* A place's own name stays whole: on the smallest phone with the largest text its buttons go below. */
+.top:not(.sub) {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 .top:not(.sub) h1 {
-  font-size: min(var(--text-title), 12.5cqi - 14px);
+  flex: 1 0 auto;
+  max-width: 100%;
 }
 
 .top .btn.icon {
@@ -394,8 +400,14 @@ textarea {
 }
 
 /* The glyph, not its press area, lines up with the edge of the content. */
-.top > .btn.icon:not(:has(~ .btn.icon)) {
+.top > .btn.icon:last-of-type,
+.top-actions {
   margin-inline-end: -11px;
+}
+
+.top-actions {
+  display: flex;
+  gap: 4px;
 }
 
 .top.sub {
@@ -410,19 +422,21 @@ textarea {
   letter-spacing: -0.015em;
   overflow-wrap: anywhere;
   white-space: normal;
+  text-wrap: balance;
 }
 
 .top.sub h1 small {
   margin-top: 0;
 }
 
+/* Two lines are as high as the buttons, so a long name and a note beside it move nothing. */
 .top.sub h1:not(:has(small)) {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+  line-height: max(22px, 1.2em);
 }
 
-/* A note beside the name comes and goes, and moves nothing. */
 .top.sub:has(> .file-note) h1 {
   -webkit-line-clamp: 1;
 }
@@ -869,18 +883,37 @@ textarea {
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-wrap: wrap;
   align-items: baseline;
-  gap: 0 10px;
+  gap: 10px;
   margin: 0;
   font: 600 var(--text-heading)/max(28px, 1.5em) var(--sans);
   letter-spacing: -0.015em;
   color: var(--text);
 }
 
+/* A name and what is said about it, which goes below where both do not fit. */
+.pane-title-words {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+}
+
 .pane-title-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
   min-width: 0;
   overflow: hidden;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+/* A folder's name keeps to one line, so that no folder and no note moves the list. */
+.split-title:has(> .split-fact, > .file-note) .pane-title-text {
+  display: block;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1712,16 +1745,14 @@ button.row:active {
 /* ── Tabs (a machine's sections) ────────────────────────────────────────────────────────────── */
 
 .tabs {
-  flex: 1 1 auto;
-  display: flex;
   /* Every section stays in sight: first the words and the space around them give way, then they
-     take a second line. The six words are 23.1 times as wide as their letters are high. */
-  flex-wrap: wrap;
-  row-gap: 2px;
+     stand in two even lines. The six words are 23.1 times as wide as their letters are high. */
+  --tab-text: clamp(var(--text-small), (100cqi - 64px) / 23.1, var(--text-base));
+  flex: 1 1 auto;
   min-width: 0;
-  min-height: var(--tap);
   margin: 0 -5px;
-  padding: 5px;
+  padding: 4px 5px;
+  text-wrap: balance;
 }
 
 .top,
@@ -1732,35 +1763,26 @@ button.row:active {
 .top > .tabs {
   flex: 1 0 100%;
   margin: 0 calc(-1 * var(--pad));
-  padding: 5px calc(var(--pad) - 12px);
+  padding-inline: calc(var(--pad) - 12px);
 }
 
 .tabs button {
   position: relative;
-  flex: 1 1 auto;
-  display: grid;
-  grid-template-columns: minmax(5px, 12px) auto minmax(5px, 12px);
-  place-content: center;
-  width: min-content;
   min-width: 44px;
-  max-width: max-content;
   min-height: calc(var(--tap) - 10px);
-  padding: 0;
+  margin-block: 1px;
+  padding: 0 clamp(5px, (100cqi - 4px - 23.1 * var(--tab-text)) / 12, 12px);
   border: 0;
   border-radius: var(--radius-s);
   background: none;
   color: var(--dim);
-  font-size: clamp(var(--text-small), (100cqi - 60px) / 23.1, var(--text-base));
+  font-size: var(--tab-text);
   font-weight: 500;
+  vertical-align: top;
   white-space: nowrap;
   cursor: pointer;
   touch-action: manipulation;
   transition: color var(--quick) var(--ease), background-color var(--quick) var(--ease), transform var(--quick) var(--ease);
-}
-
-/* Holds the first of the three columns. */
-.tabs button::before {
-  content: "";
 }
 
 /* The whole height of the strip takes the press, not only the shape one sees. */
@@ -2835,7 +2857,7 @@ input[type="search"]::-webkit-search-cancel-button {
   height: 1px;
   clip-path: inset(50%);
 }
-.file-note .host-name {
+:is(.file-note, .pane-title) .host-name {
   display: inline;
   white-space: normal;
 }

@@ -207,7 +207,7 @@
 
 .facts {
   display: grid;
-  grid-template-columns: minmax(max(104px, 34%), auto) minmax(0, 1fr);
+  grid-template-columns: minmax(max(104px, 34%), min-content) minmax(0, 1fr);
   gap: 2px 16px;
   margin: 0;
 }

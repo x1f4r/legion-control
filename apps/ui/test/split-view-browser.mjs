@@ -740,5 +740,23 @@ edgeCaseTest(
       });
       assert.deepEqual(cut, { tabs: [], label: [] }, `cut @ ${width}`);
     }
+
+    tracker.setStep('long machine name @ 820');
+    await edgePage.setViewportSize({ width: 820, height: 800 });
+    await edgePage.goto(`${server.url}/?mock=longnames#/machines/${LONG_MACHINE_NAME}`, { waitUntil: 'domcontentloaded' });
+    await edgePage.locator('.pane-title .machine-state').waitFor();
+    const beside = await edgePage.evaluate(() => {
+      const box = (sel) => document.querySelector(`.split-right .pane-title ${sel}`).getBoundingClientRect();
+      return box('.dot').right < box('.pane-title-text').left && box('.dot').top < box('.pane-title-text').bottom;
+    });
+    assert.ok(beside, 'the dot stands beside the name, also when the state goes below it');
+
+    tracker.setStep('title beside the back button @ 390');
+    await edgePage.setViewportSize({ width: 390, height: 800 });
+    await edgePage.goto(`${server.url}/?mock=multi#/settings`, { waitUntil: 'domcontentloaded' });
+    await edgePage.locator('.top.sub h1').waitFor();
+    const gap = await edgePage.evaluate(() =>
+      document.querySelector('.top h1').getBoundingClientRect().left - document.querySelector('.top .back').getBoundingClientRect().right);
+    assert.ok(gap >= 0, `the title starts ${-gap}px inside the back button`);
   },
 );

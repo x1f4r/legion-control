@@ -215,7 +215,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                   const facts = [state, svc.description, technical ? svc.scope : null].filter(Boolean);
                   return html`
                     <div class="item" key=${key}>
-                      <div class="row item-row item-fold">
+                      <div class="row item-row">
                         <button
                           type="button"
                           class="item-open"

@@ -2782,8 +2782,10 @@ function App() {
         ${wide
           ? null
           : html`
-              <${JumpButton} onOpen=${openJump} />
-              <a class="btn icon" href="#/settings" aria-label="Settings"><${Icon} name="gear" /></a>
+              <span class="top-actions">
+                <${JumpButton} onOpen=${openJump} />
+                <a class="btn icon" href="#/settings" aria-label="Settings"><${Icon} name="gear" /></a>
+              </span>
             `}
       </header>
     `;
