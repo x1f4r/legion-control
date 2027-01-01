@@ -893,7 +893,7 @@ fn relayed_put_cancel_leaves_same_partial_as_direct_and_resumes() {
         stdin.write_all(&payload[offset..]).unwrap();
         stdin.flush().unwrap();
         drop(stdin);
-        let done = read_json_line(&mut stdout);
+        let done = read_answer(&mut stdout);
         assert_eq!(done["ok"], json!(true));
         assert_eq!(done["size"], json!(payload.len()));
         assert_eq!(done["hash"], json!(digest));

@@ -65,6 +65,11 @@ fn main() -> ExitCode {
             "a_cancelled_transfer_leaves_nothing_half_written_under_a_final_name",
             a_cancelled_transfer_leaves_nothing_half_written_under_a_final_name,
         ),
+        #[cfg(unix)]
+        (
+            "a_cancelled_download_leaves_the_old_file",
+            a_cancelled_download_leaves_the_old_file,
+        ),
         (
             "each_end_applies_its_own_policy_and_says_which_machine_refused",
             each_end_applies_its_own_policy_and_says_which_machine_refused,
@@ -2062,6 +2067,61 @@ allow = ["effect:read"]
 [roles.keeper]
 allow = ["effect:read", "effect:write"]
 "#;
+
+/// However short ago this node, which is the destination, last said something to itself.
+#[cfg(unix)]
+fn a_cancelled_download_leaves_the_old_file() {
+    let old = data(BIG, 7);
+    let mut new = old.clone();
+    new[5_000_000] ^= 1;
+    std::thread::scope(|scope| {
+        // With nothing of the old file in common it is sent whole.
+        for (what, old, delay) in [
+            ("whole", data(BIG, 9), "150"),
+            ("whole", data(BIG, 9), "500"),
+            ("blocks", old, "500"),
+        ] {
+            let new = &new;
+            scope.spawn(move || {
+                let (laptop, pi) = big_file_nodes("node", vec![]);
+                let (here, there) = (laptop.home().join("d/f"), pi.home().join("d/f"));
+                let partial = laptop.home().join("d/f.legion-part");
+                fs::write(&there, new).unwrap();
+                // On a slow machine the signal can come too late, and is then sent again. Where the
+                // old file is replaced all the same, that never helps.
+                let deadline = Instant::now() + PATIENCE;
+                loop {
+                    let _ = fs::remove_file(&partial);
+                    fs::write(&here, &old).unwrap();
+                    let args = ["fs.transfer", "from=pi:~/d/f", "to=~/d/f", "--json"];
+                    let mut command = laptop.command(&args);
+                    command.env("LEGION_TEST_PUT_PLACE_DELAY_MS", delay);
+                    let mut copy = command.stdout(Stdio::null()).spawn().unwrap();
+                    wait_until("everything has arrived", || {
+                        fs::metadata(&partial).is_ok_and(|meta| meta.len() == BIG as u64)
+                            || fs::read(&here).unwrap() == *new
+                    });
+                    let _ = Command::new("kill")
+                        .args(["-INT", &copy.id().to_string()])
+                        .status();
+                    let cancelled = !copy.wait().unwrap().success();
+                    if cancelled && fs::read(&here).unwrap() == old {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "{what}, {delay} ms");
+                }
+
+                let report = ok(&transfer(
+                    &laptop,
+                    json!({"from": "pi:~/d/f", "to": "~/d/f"}),
+                    &[],
+                ));
+                assert_eq!(report["resumed_from"], BIG, "{what}, {delay} ms: {report}");
+                assert!(fs::read(&here).unwrap() == *new, "{what}, {delay} ms");
+            });
+        }
+    });
+}
 
 fn each_end_applies_its_own_policy_and_says_which_machine_refused() {
     let laptop = node("laptop");

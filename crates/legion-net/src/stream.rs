@@ -151,10 +151,6 @@ pub const HEARTBEAT: Duration = Duration::from_secs(10);
 /// line that cannot be written is how it learns that nobody waits for it any more.
 const PATCH_HEARTBEAT: Duration = Duration::from_secs(1);
 
-/// A `put` of a whole file that said nothing for this long asks before it places the file whether
-/// anybody still listens. A shorter one answers with just the lines it always did.
-const QUIET_PUT: Duration = Duration::from_secs(1);
-
 /// Maximum time a relayed stream waits between messages or data chunks from its downstream target.
 pub const DEFAULT_RELAY_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -3100,20 +3096,18 @@ fn put<R: Read + Send + 'static, W: Write>(
         Some(ranges) => ranges_len(&ranges_from(ranges, offset)),
         None => size - offset,
     };
-    let (every, quiet) = match ranges {
-        Some(_) => (PATCH_HEARTBEAT, Duration::ZERO),
-        None => (HEARTBEAT, QUIET_PUT),
+    // Released apps take at most 60 of these while they wait for a whole file to be placed.
+    let every = match ranges {
+        Some(_) => PATCH_HEARTBEAT,
+        None => HEARTBEAT,
     };
     let outcome = feed_while_wanted(
         input,
         Some(expected),
         output,
         Some(check.clone()),
-        Listening {
-            every,
-            quiet,
-            client_gone: options.client_gone.clone(),
-        },
+        every,
+        options.client_gone.clone(),
         move |fed, listener| {
             let patched = patch.is_some();
             let whole: Box<dyn Read> = match patch {
@@ -5199,22 +5193,9 @@ fn feed<R: Read + Send + 'static, W: Write, T: Send>(
     check: Option<StreamAuthCheck>,
     work: impl FnOnce(Fed) -> T + Send,
 ) -> Result<T, Failure> {
-    let listening = Listening {
-        every: HEARTBEAT,
-        quiet: QUIET_PUT,
-        client_gone: None,
-    };
-    feed_while_wanted(input, limit, output, check, listening, |fed, _| work(fed))
-}
-
-/// How [`feed_while_wanted`] finds out whether the other end still listens.
-struct Listening {
-    /// How often it is told that the work goes on.
-    every: Duration,
-    /// How long ago it may have been told something for [`Listener::ask`] to take its word for it.
-    quiet: Duration,
-    /// Cancelled when the other end is seen to close the stream.
-    client_gone: Option<CancellationToken>,
+    feed_while_wanted(input, limit, output, check, HEARTBEAT, None, |fed, _| {
+        work(fed)
+    })
 }
 
 /// What work that [`feed_while_wanted`] runs knows about the end that waits for its answer.
@@ -5222,6 +5203,7 @@ struct Listening {
 struct Listener {
     /// Set when a line could not be written.
     lost: Arc<AtomicBool>,
+    /// Cancelled when the other end is seen to close the stream.
     client_gone: Option<CancellationToken>,
     /// Asks the thread that writes to say something now, and to answer whether that went well.
     asks: mpsc::Sender<mpsc::Sender<()>>,
@@ -5243,7 +5225,8 @@ impl Listener {
         Ok(())
     }
 
-    /// Like [`Self::check`], but finds out.
+    /// Like [`Self::check`], but finds out, by writing a line: that the last one could be written
+    /// says nothing about now, however short ago that was.
     fn ask(&self) -> io::Result<()> {
         let (answer, answered) = mpsc::channel();
         // No answer means that the thread stopped writing, which it notes before it does.
@@ -5269,13 +5252,15 @@ impl<R: Read> Read for WhileWanted<'_, R> {
 }
 
 /// [`feed`] for work that is to stop, and can ask, when nobody listens for its result any more.
-/// The thread scope waits for the work whatever happens to the stream, so it has to know itself.
+/// The thread scope waits for the work whatever happens to the stream, so it has to know itself. The
+/// other end is told `every` so often that it goes on.
 fn feed_while_wanted<R: Read + Send + 'static, W: Write, T: Send>(
     input: &mut Option<BufReader<R>>,
     limit: Option<u64>,
     output: &mut W,
     check: Option<StreamAuthCheck>,
-    listening: Listening,
+    every: Duration,
+    client_gone: Option<CancellationToken>,
     work: impl FnOnce(Fed, Listener) -> T + Send,
 ) -> Result<T, Failure> {
     let Some(mut reader) = input.take() else {
@@ -5326,7 +5311,7 @@ fn feed_while_wanted<R: Read + Send + 'static, W: Write, T: Send>(
     let (asks, asked) = mpsc::channel();
     let listener = Listener {
         lost: Arc::new(AtomicBool::new(false)),
-        client_gone: listening.client_gone,
+        client_gone,
         asks,
     };
     let lost = Arc::clone(&listener.lost);
@@ -5341,7 +5326,7 @@ fn feed_while_wanted<R: Read + Send + 'static, W: Write, T: Send>(
             };
             work(fed, listener)
         });
-        let listened = listen(asked, listening.every, listening.quiet, &lost, output);
+        let listened = listen(asked, every, &lost, output);
         let done = worker.join();
         listened?;
         done.map_err(|_| Failure::Reply(stopped_without_an_answer()))
@@ -5353,17 +5338,12 @@ fn feed_while_wanted<R: Read + Send + 'static, W: Write, T: Send>(
 fn listen<W: Write>(
     asked: Receiver<mpsc::Sender<()>>,
     every: Duration,
-    quiet: Duration,
     lost: &AtomicBool,
     output: &mut W,
 ) -> Result<(), Failure> {
     let mut said = Instant::now();
     loop {
         let answer = match asked.recv_timeout(every.saturating_sub(said.elapsed())) {
-            Ok(answer) if said.elapsed() < quiet => {
-                let _ = answer.send(());
-                continue;
-            }
             Ok(answer) => Some(answer),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -6509,8 +6489,10 @@ mod tests {
                 tick_check: None,
             };
             serve(&host, Some("owner"), put_in, &mut put_out).unwrap();
-            let (put_lines, _) = split_header_lines(&put_out.out, 3);
-            assert_eq!(put_lines[2]["ok"], Value::Bool(true), "put on seed {seed}");
+            // Before the last line it asks with another whether it is still listened to.
+            let (put_lines, _) = split_header_lines(&put_out.out, 4);
+            assert_eq!(put_lines[2], json!({"busy": true}), "put on seed {seed}");
+            assert_eq!(put_lines[3]["ok"], Value::Bool(true), "put on seed {seed}");
             assert_eq!(
                 fs::read(&dst_file).unwrap(),
                 payload,

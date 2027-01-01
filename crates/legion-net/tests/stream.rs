@@ -840,8 +840,16 @@ impl io::Write for HangsUp {
 #[test]
 fn a_put_that_nobody_waits_for_any_more_leaves_the_old_file() {
     std::thread::scope(|scope| {
-        // With and without ranges, and learnt from a line that cannot be written or from the door.
-        for (ranges, told) in [(true, false), (true, true), (false, false), (false, true)] {
+        // With and without ranges, and learnt from the door or from a line that cannot be written,
+        // which is so at once and not only when the next one is due.
+        let ways = [
+            (true, Duration::ZERO),
+            (false, Duration::ZERO),
+            (false, Duration::from_millis(500)),
+            (false, Duration::from_millis(1100)),
+        ];
+        for (ranges, (told, pause)) in [true, false].into_iter().flat_map(|r| ways.map(|w| (r, w)))
+        {
             scope.spawn(move || {
                 let node = Node::new();
                 let old = blocky();
@@ -873,13 +881,12 @@ fn a_put_that_nobody_waits_for_any_more_leaves_the_old_file() {
                             door.cancel();
                         } else {
                             gone.store(true, std::sync::atomic::Ordering::SeqCst);
-                            // Longer than a put of a whole file may be silent before it asks.
-                            std::thread::sleep(Duration::from_millis(1100));
+                            std::thread::sleep(pause);
                         }
                     }),
                     rest: Cursor::new(body.clone()),
                 };
-                let what = format!("ranges {ranges}, told {told}");
+                let what = format!("ranges {ranges}, told {told}, after {pause:?}");
                 let served = serve_with_options(
                     &node.host,
                     None,
