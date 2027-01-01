@@ -2700,3 +2700,14 @@ button.row:active {
     display: none;
   }
 }
+
+/* A phone on its side: its cutout and Android's three buttons lie over the ends of the screen. */
+.app {
+  padding-right: var(--safe-right);
+}
+
+@container shell (max-width: 819.98px) {
+  .app {
+    padding-left: var(--safe-left);
+  }
+}
