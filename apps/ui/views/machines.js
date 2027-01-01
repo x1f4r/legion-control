@@ -90,7 +90,8 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now 
 function OffRow({ machine, selected, canWake, wakePending, now, onEnsureAwake }) {
   const href = routeHref({ section: 'machines', machine: machine.name, tab: 'overview' });
   const showWake = !wakePending && machine.canWake && canWake;
-  const state = formatMachineRowState(machine, now, { wakePending });
+  // The group says "No access" for all of them.
+  const state = machineRefused(machine) && !wakePending ? null : formatMachineRowState(machine, now, { wakePending });
 
   function handleOpen(e) {
     if (machine.canWake && canWake && onEnsureAwake) {
@@ -393,7 +394,11 @@ export function MachinesView({
             `
           : null;
       } else {
-        rightLabel = formatMachineStateLine(selectedMachine, Date.now(), { wakePending: selectedWakePending });
+        rightLabel = html`
+          <span class="split-label-text over-rows">
+            ${formatMachineStateLine(selectedMachine, Date.now(), { wakePending: selectedWakePending })}
+          </span>
+        `;
       }
     }
 

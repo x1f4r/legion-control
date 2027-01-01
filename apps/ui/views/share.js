@@ -623,7 +623,7 @@ function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick })
             class=${['share-machine', checked ? 'checked' : '', row.available ? '' : 'unavailable'].filter(Boolean).join(' ')}
             aria-checked=${checked ? 'true' : 'false'}
             aria-disabled=${row.available ? undefined : 'true'}
-            aria-label=${row.available ? undefined : `${row.name}, ${sub.toLowerCase()}`}
+            aria-label=${`${row.name}, ${sub.toLowerCase()}`}
             tabindex=${checked ? '0' : '-1'}
             data-machine=${row.name}
             onClick=${() => row.available && onPick(row.name)}
@@ -631,7 +631,9 @@ function MachinePicker({ rows, selected, settled, loading, deviceNoun, onPick })
             <span class="share-machine-lead" aria-hidden="true"><span class=${`share-machine-dot ${dot}`}></span></span>
             <span class="share-machine-text">
               <span class="share-machine-name">${row.name}</span>
-              <span class="share-machine-sub">${sub}</span>
+              ${/* The dot says on and off. */ row.status === 'on' || row.status === 'off'
+                ? null
+                : html`<span class="share-machine-sub">${sub}</span>`}
             </span>
             ${row.available ? html`<span class="share-radio" aria-hidden="true"></span>` : null}
           </button>

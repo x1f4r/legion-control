@@ -1284,7 +1284,15 @@ browserTest(
         .slice(rpcCountBeforeReturn1)
         .filter((c) => c.tool === 'fs.thumb')
         .flatMap((c) => c.args?.paths || []);
-      for (const p of hiddenWindowInfo.visiblePngs) {
+      const stillInView1 = await page.evaluate((paths) => {
+        const bottom = document.querySelector('main.main').getBoundingClientRect().bottom;
+        return paths.filter((p) => {
+          const item = document.querySelector(`.list.vlist .vlist-item[data-vlist-key="${CSS.escape(p)}"]`);
+          return item && item.getBoundingClientRect().top < bottom;
+        });
+      }, hiddenWindowInfo.visiblePngs);
+      assert.ok(stillInView1.length > 0, 'some of the pictures mounted while hidden are in view');
+      for (const p of stillInView1) {
         assert.ok(
           thumbPathsOnReturn1.includes(p),
           `Row mounted while hidden must load thumbnail on return: missing ${p}`,

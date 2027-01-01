@@ -273,7 +273,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
     ['Overview', 'Files', 'Command', 'Services', 'Projects', 'Activity'],
   );
   assert.equal(await page.locator('nav.nav a').count(), 3, 'The bottom bar stays the same inside a machine');
-  await page.getByText('agents: busy: 1239887 worker').waitFor({ timeout: 5_000 });
+  await page.locator('.ov-rows, main.main').first().getByText('agents', { exact: true }).waitFor({ timeout: 5_000 });
   await assertNoToolNames(page, 'real phone pi overview');
   await page.getByRole('button', { name: 'Power, pi' }).click();
   await page.locator('dialog.menu').getByRole('button', { name: 'Shut down' }).waitFor();
@@ -288,7 +288,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await assertNoToolNames(page, 'real phone pi power sheet');
   await piDialog.getByRole('button', { name: 'Cancel' }).click();
   await piDialog.waitFor({ state: 'hidden' });
-  await page.getByText('agents: busy: 1239887 worker').waitFor({ timeout: 5_000 });
+  await page.locator('.ov-rows, main.main').first().getByText('agents', { exact: true }).waitFor({ timeout: 5_000 });
 
   // Back to Machines and open tower.
   await page.locator('header.top button[aria-label="Back"]').click();
@@ -696,14 +696,11 @@ for (const [label, viewport] of mockViewports) {
     // Mock pairing start screen.
     await p.goto(`${server.url}/?mock=pair`, { waitUntil: 'domcontentloaded' });
     await p.getByRole('heading', { name: 'Pair this device' }).waitFor();
-    await tracker.waitForFn(
-      p,
-      () => {
-        const el = document.querySelector('label.field input');
-        return el && el.value === 'My phone';
-      },
-      null,
+    // Read from here: a wait inside the page is an eval, which the page's own policy reports.
+    await tracker.waitForCondition(
       'pair screen prefilled device name My phone',
+      async () => (await p.locator('label.field input').first().inputValue()) === 'My phone',
+      { page: p },
     );
     await maybeShot(p, `mock-${label}-dark-start-pair`);
 

@@ -1770,8 +1770,10 @@ function App() {
       },
       onRefresh: () => {
         refreshFleet(nodeInfo, { background: true });
-        // A machine's lists are read once when they open, so coming back reads them again.
-        if (routeRef.current?.section === 'machines') screenRefreshRef.current?.();
+        // A machine's lists are read once when they open, so coming back reads them again. Its
+        // Overview reads by itself as soon as it is seen.
+        const at = routeRef.current;
+        if (at?.section === 'machines' && at.machine && at.tab && at.tab !== 'overview') screenRefreshRef.current?.();
         restartPollTimer();
       },
       onCheckUpdates: () => {
@@ -1852,7 +1854,9 @@ function App() {
   }, []);
 
   /** `then` may go to another screen, which has to wait until the sheet's entry is gone. */
-  const closeConfirm = useCallback((then = null) => {
+  const closeConfirm = useCallback((next = null) => {
+    // Buttons hand over their click event.
+    const then = typeof next === 'function' ? next : null;
     setConfirmRequest(null);
     if (sheetHistoryRef.current) {
       sheetHistoryRef.current = false;
@@ -2808,10 +2812,10 @@ function App() {
       return subHeader(route.machine, {
         className: 'with-tabs',
         fact: m ? formatMachineDetailSubtitle(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }) : null,
-        before: html`<span class=${`dot ${dot}`.trim()} aria-hidden="true"></span>`,
+        before: m || !snapshot ? html`<span class=${`dot ${dot}`.trim()} aria-hidden="true"></span>` : null,
         after: html`
           <${PowerButton} machine=${m} />
-          <${MachineTabs} machineName=${route.machine} tab=${route.tab} />
+          ${m || !snapshot ? html`<${MachineTabs} machineName=${route.machine} tab=${route.tab} />` : null}
         `,
       });
     }

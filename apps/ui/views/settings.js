@@ -304,7 +304,7 @@ function connectionsValue(linkState, link) {
     (linkState?.disagreements || []).length > 0;
   if (review) return { value: 'Needs review', warn: true };
   if (link?.kind !== 'app') return { value: nodes[0]?.node || '', warn: false };
-  return { value: `${nodes.length} ${nodes.length === 1 ? 'machine' : 'machines'}`, warn: false };
+  return { value: nodes.length === 1 ? nodes[0].node : '', warn: false };
 }
 
 function updatesValue(link, updateState) {

@@ -1,6 +1,6 @@
 // Pure JSON Schema form helpers and tool catalog grouping.
 
-import { firstSentence, formatBusyReasonLines } from './format.js';
+import { firstSentence, formatBusyReasonLines, osLabel } from './format.js';
 
 function baseType(prop) {
   if (!prop || typeof prop !== 'object') return 'json';
@@ -392,8 +392,8 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
     case 'power.restart':
       return args?.into
         ? {
-            title: `Restart ${target} into ${args.into}?`,
-            confirmLabel: `Restart into ${args.into}`,
+            title: `Restart ${target} into ${osLabel(args.into)}?`,
+            confirmLabel: `Restart into ${osLabel(args.into)}`,
             buttonLabel: `Restart ${target}`,
             summary: interruptionSummary(),
           }

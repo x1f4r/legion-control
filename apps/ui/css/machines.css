@@ -103,11 +103,6 @@ a.machine:active {
   font-weight: 400;
 }
 
-/* The pane's own label row lines up with the rows under it. */
-.split-label .fleet-count {
-  padding-inline-start: var(--row-px);
-}
-
 .split-label .fleet-legend {
   padding-inline-end: var(--row-px);
   font-weight: 400;

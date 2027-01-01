@@ -723,6 +723,16 @@ textarea {
     padding-inline-start: 12px;
   }
 
+  /* A list's label lines up with the rows under it. */
+  .split-left .split-label-text,
+  .split-label-text.over-rows {
+    padding-inline-start: var(--row-px);
+  }
+
+  .split-left .split-label-fact {
+    padding-inline-end: var(--row-px);
+  }
+
   .split-label .where {
     align-self: center;
     position: static;
@@ -2481,6 +2491,10 @@ button.row:active {
 .empty p {
   max-width: 36ch;
   margin: 0;
+}
+
+.empty .btn {
+  margin-top: 14px;
 }
 
 /* Where rows will be, before there are any. Still, and only once the wait is long enough to see. */

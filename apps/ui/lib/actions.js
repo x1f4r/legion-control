@@ -184,7 +184,7 @@ export function jumpIndex({
       if (c.reason) continue;
       add({
         id: `p:${m.name}:${c.key}`,
-        title: c.args.into ? `Restart ${m.name} into ${c.args.into}` : `${c.label} ${m.name}`,
+        title: c.args.into ? `Restart ${m.name} into ${osLabel(c.args.into)}` : `${c.label} ${m.name}`,
         icon: 'power',
         power: { machine: m.name, choice: c },
         aliases: POWER_ALIASES[c.tool],

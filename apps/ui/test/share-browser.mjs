@@ -185,7 +185,7 @@ for (const size of SIZES) {
       assert.equal((await page.locator('.share-bar .btn').innerText()).trim(), 'Send to pi');
       for (const row of await page.locator('.share-machine').all()) {
         const h = (await row.boundingBox()).height;
-        assert.ok(h >= 56, `${label}: machine rows are at least 56 high (${h})`);
+        assert.ok(h >= 48, `${label}: machine rows are at least 48 high (${h})`);
       }
       // Each status dot is centred on the first line of its machine's name.
       const dotOff = await page.evaluate(() =>

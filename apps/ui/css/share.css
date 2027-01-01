@@ -186,6 +186,8 @@
 }
 
 .share-machine {
+  align-content: center;
+  min-height: 48px;
   cursor: pointer;
   touch-action: manipulation;
   transition: transform var(--quick) ease, background-color var(--quick) ease;
