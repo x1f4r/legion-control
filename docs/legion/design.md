@@ -396,13 +396,13 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   The comparison is not free. An old file of the same size was read for its hash before, too, but
   one of another size is now read where it was not, and where little is shared that gains nothing.
   With 1 GiB, a link of 50 MB/s and a fast disk that is lost in the rest (22.2 and 22.3 s with
-  nothing shared); 8 MiB in place of an unrelated 4 GiB took 0.20 s instead of 0.14 s. It shows when
+  nothing shared); 8 MiB in place of an unrelated 4 GiB took 0.29 s instead of 0.25 s. It shows when
   the destination has the old file on a slow disk and not in memory: an append of 4 MiB to 1 GiB on
-  a disk of 150 MB/s took 15.5 s instead of 14.8 s over 110 MB/s, and 28.8 s instead of 26.8 s where
-  memory holds less than the file. Over a link faster than that disk (280 MB/s) it took 17.2 s
-  instead of 10.7 s, for far fewer bytes sent: the old bytes come from the slower of the two. With
-  a source that is larger than memory too, on a disk as slow, the append took 35.0 s instead of
-  34.2 s over 110 MB/s. An edit in place was faster in each of these cases.
+  a disk of 150 MB/s took 15.6 s instead of 13.6 s over 110 MB/s, and 29.2 s instead of 27.7 s where
+  memory holds less than the file. Over a link faster than that disk (280 MB/s) it took 15.3 s
+  instead of 12.2 s, for far fewer bytes sent: the old bytes come from the slower of the two. With a
+  source that is larger than memory too, on a disk as slow, the append took 35.0 s instead of 34.2 s
+  over 110 MB/s. An edit in place was faster in each of these cases.
 - A directory: both sides list their tree (size and modification time, or hash with
   `checksum: true`), only what differs is packed, and a second run sends nothing. When
   `checksum: true`, each unpacked file is verified against its planned hash before replacing the
