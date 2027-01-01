@@ -921,7 +921,6 @@ export function ActivityView({
     <input
       type="search"
       class="input"
-      data-typed
       placeholder="Filter"
       aria-label="Filter activity"
       value=${filter}

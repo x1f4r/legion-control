@@ -381,7 +381,7 @@ export function MachinesView({
       <${SplitView}
         leftTitle="Machines"
         leftTools=${canFilter ? html`
-          <input type="search" class="input plain" data-typed placeholder="Filter machines" aria-label="Filter machines"
+          <input type="search" class="input plain" placeholder="Filter machines" aria-label="Filter machines"
             value=${filter} onInput=${(e) => setFilter(e.currentTarget.value)}
             onKeyDown=${(e) => {
               if (e.key !== 'Enter' || e.isComposing || !filter.trim()) return;
