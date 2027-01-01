@@ -231,9 +231,14 @@ def packet_sizes(network, name, server):
         device = network.on("laptop", "ip", "-j", "-s", "link", "show", "eth0")[0]
         return [device["stats64"]["tx"][what] for what in ("bytes", "packets")]
 
+    # In the middle of it, as the packets that open and end a connection are small ones.
+    stream = network.start("laptop", *PROBE, "tcp", "up", server, WEB, "3", "1")
+    time.sleep(1.5)
     before = sent()
-    network.probe("laptop", "tcp", "up", server, WEB, "1", "0.5")
-    size = (sent()[0] - before[0]) / max(1, sent()[1] - before[1])
+    time.sleep(1)
+    after = sent()
+    stream.wait(20)
+    size = (after[0] - before[0]) / max(1, after[1] - before[1])
     check(1400 < size <= 1514, f"{name}: a full stream is sent in packets of {size:.0f} bytes")
 
 
