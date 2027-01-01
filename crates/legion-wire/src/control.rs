@@ -56,8 +56,8 @@ pub struct HelloMsg {
 
 impl HelloMsg {
     /// Reads the HELLO of a peer. Its account goes into ssh configurations and command lines, so
-    /// one that is not a plain name becomes `None`. Control characters are taken out of every text
-    /// that people get to see.
+    /// one that is not a plain name becomes `None`. Control characters are taken out of every other
+    /// text. Whether an address or the relay is one is for those to check who use it.
     pub fn read(frame: &Frame) -> Result<HelloMsg, WireError> {
         if frame.tag != tag::HELLO {
             return Err(WireError::Bad("a connection did not begin with a HELLO"));
@@ -66,21 +66,31 @@ impl HelloMsg {
         let sent = hello.account.is_some();
         hello.account = hello.account.filter(|account| valid_account(account));
         hello.account_refused = sent && hello.account.is_none();
-        hello.label = hello.label.map(|label| clean(&label));
+        clean_all(
+            [&mut hello.instance]
+                .into_iter()
+                .chain(&mut hello.tools)
+                .chain(&mut hello.caps)
+                .chain(&mut hello.addrs)
+                .chain(&mut hello.relay)
+                .chain(&mut hello.peers_rev)
+                .chain(&mut hello.label),
+        );
         if let Some(result) = &mut hello.hello {
-            for text in [
-                &mut result.node,
-                &mut result.version,
-                &mut result.os,
-                &mut result.arch,
-            ]
-            .into_iter()
-            .chain(&mut result.systems)
-            .chain(&mut result.system)
-            .chain(&mut result.build)
-            {
-                *text = clean(text);
-            }
+            clean_all(
+                [
+                    &mut result.node,
+                    &mut result.version,
+                    &mut result.os,
+                    &mut result.arch,
+                ]
+                .into_iter()
+                .chain(&mut result.node_id)
+                .chain(&mut result.build)
+                .chain(&mut result.systems)
+                .chain(&mut result.system)
+                .chain(&mut result.boot_id),
+            );
         }
         Ok(hello)
     }
@@ -88,6 +98,12 @@ impl HelloMsg {
     /// The frame that carries it.
     pub fn frame(&self) -> Frame {
         Frame::json(tag::HELLO, self)
+    }
+}
+
+fn clean_all<'a>(texts: impl Iterator<Item = &'a mut String>) {
+    for text in texts {
+        *text = clean(text);
     }
 }
 
@@ -126,7 +142,7 @@ pub struct ByeOk {
     pub opened: u64,
 }
 
-/// The body of NOTE: what changed since HELLO.
+/// The body of NOTE: what changed since HELLO. That of a peer is read with [`Note::read`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
     /// Where this side may be reached directly now.
@@ -141,6 +157,26 @@ pub struct Note {
     /// The hash of its tool list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<String>,
+}
+
+impl Note {
+    /// Reads the NOTE of a peer, and takes control characters out of its texts as
+    /// [`HelloMsg::read`] does.
+    pub fn read(frame: &Frame) -> Result<Note, WireError> {
+        if frame.tag != tag::NOTE {
+            return Err(WireError::Bad("this frame is no NOTE"));
+        }
+        let mut note: Note = frame.parse()?;
+        clean_all(
+            note.addrs
+                .iter_mut()
+                .flatten()
+                .chain(&mut note.relay)
+                .chain(&mut note.peers_rev)
+                .chain(&mut note.tools),
+        );
+        Ok(note)
+    }
 }
 
 /// A question whether the other side is there, or the answer.
@@ -220,6 +256,66 @@ mod tests {
             assert_eq!(hello.account.as_deref(), Some(account));
             assert!(!hello.account_refused);
         }
+    }
+
+    #[test]
+    fn no_text_of_a_hello_or_a_note_keeps_a_control_character() {
+        let text = || "a\u{1b}[2J\u{9b}b\n".to_owned();
+        // Every field by its name, so that one that is added has to be thought of here as well.
+        let hello = HelloMsg {
+            v: 1,
+            hello: Some(HelloResult {
+                node: text(),
+                node_explicit: Some(true),
+                node_id: Some(text()),
+                version: text(),
+                build: Some(text()),
+                protocol: 1,
+                os: text(),
+                arch: text(),
+                systems: vec![text(), text()],
+                system: Some(text()),
+                boot_id: Some(text()),
+            }),
+            account: Some(text()),
+            tools: Some(text()),
+            caps: vec![text()],
+            instance: text(),
+            addrs: vec![text(), text()],
+            relay: Some(text()),
+            peers_rev: Some(text()),
+            elevated: false,
+            single: false,
+            label: Some(text()),
+            account_refused: false,
+        };
+        let read = HelloMsg::read(&hello.frame()).unwrap();
+        assert!(read.account_refused);
+        // All are still there but the account, which is refused and not repaired.
+        let sent = serde_json::to_string(&hello).unwrap();
+        let kept = serde_json::to_string(&read).unwrap();
+        assert_eq!(
+            kept.matches("\"a[2Jb\"").count(),
+            sent.matches("\"a\\u001b[2J\u{9b}b\\n\"").count() - 1,
+            "{kept}"
+        );
+
+        let note = Note {
+            addrs: Some(vec![text(), text()]),
+            relay: Some(text()),
+            peers_rev: Some(text()),
+            tools: Some(text()),
+        };
+        let read = Note::read(&Frame::json(tag::NOTE, &note)).unwrap();
+        let clean = || "a[2Jb".to_owned();
+        let expected = Note {
+            addrs: Some(vec![clean(), clean()]),
+            relay: Some(clean()),
+            peers_rev: Some(clean()),
+            tools: Some(clean()),
+        };
+        assert_eq!(read, expected);
+        assert!(Note::read(&hello.frame()).is_err());
     }
 
     #[test]
