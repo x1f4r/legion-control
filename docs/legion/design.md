@@ -34,7 +34,7 @@ This page is the design the Rust workspace is built to.
 | tool | a named operation with a schema and an effect |
 | principal | who is calling: `owner`, `agent:claude`, `agent:gemini`, `phone`, … |
 | role | a named set of allow and deny rules a principal is given |
-| door | how a call arrives: `cli`, `mcp`, `http`, `rpc`, `stream`, `ssh` |
+| door | how a call arrives: `cli`, `mcp`, `http`, `rpc`, `stream`, `ssh`, `mesh` |
 | job | a command that outlives the call that started it |
 
 ## Workspace
@@ -42,6 +42,8 @@ This page is the design the Rust workspace is built to.
     Cargo.toml                 workspace, shared dependency versions and lints
     crates/
       legion-proto/            wire types only: requests, replies, errors, tool specs (serde)
+      legion-wire/             what machines say to each other over the mesh: frames, opening messages,
+                               resumable streams, and the seam to dial through; opens no socket
       legion-link/             client side of the wire: sessions over any pipe, shared ssh commands,
                                invites, device keys, and optional in-process ssh / local pipes
       legion-content/          ticket-authenticated, single-range HTTP file streaming with safe
@@ -53,17 +55,24 @@ This page is the design the Rust workspace is built to.
       legion-update/           signed update sets: manifest, SHA256SUMS + Ed25519 verification,
                                trusted release and optional build-time preview keys, sequence floor
       legion-core/             node: registry, context, policy, audit, config, paths
+      legion-mesh/             encrypted connections between machines that know each other's keys
+      legion-term/             terminals and programs that outlive the connection they came from
       legion-tools/            the built-in tool families, one module per family
       legion-net/              reaching other nodes: connectors, sessions, router, transfer, updates
       legion-doors/            MCP (stdio and HTTP) and the JSON HTTP API
+      legion-ssh/              an ssh server at the caller, which turns channels into our streams
+      legion-relay/            the relay server, for machines that cannot reach each other directly
+      legion-node/             the process that answers other machines, and its guard
       legion-cli/              the `legion` binary: argument parsing and wiring
 
-Dependencies point one way: `proto ← link`, `proto ← content`, `proto ← update`,
-`proto, os, xfer ← core ← tools`, `link, tools, update ← net`, and `content, core ← doors` with
-`legion-cli` wiring them together. `legion-os`, `legion-xfer`, `legion-content` and
-`legion-update` know nothing about tools or policy, and `legion-tools` never knows a call came
-from another machine; `legion-net` wraps a local registry and adds the tools that only make sense
-across machines.
+Dependencies point one way: `proto ← wire`, `proto ← link`, `proto ← content`, `proto ← update`,
+`wire ← mesh`, `os, wire ← term ← ssh`, `os, wire ← core`, `core, term, xfer ← tools`,
+`link, tools, update ← net`, `content, core ← doors`, `core, mesh ← relay`, and
+`doors, mesh, net ← node`, with `legion-cli` wiring them together. Only `legion-mesh` and
+`legion-relay` use iroh, and none of its types shows outside them. `legion-os`, `legion-xfer`,
+`legion-content` and `legion-update` know nothing about tools or policy, and `legion-tools` never
+knows a call came from another machine; `legion-net` wraps a local registry and adds the tools that
+only make sense across machines.
 
 Never name a source directory `bin`: the repository ignores `**/bin/`.
 

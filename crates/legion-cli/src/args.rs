@@ -9,6 +9,132 @@ use legion_core::policy::Principal;
 use legion_core::proto::{Target, ToolFilter};
 use serde_json::{Map, Value};
 
+use crate::verb::{self, Verb};
+
+/// The commands that are not tools and have a file of their own in `verb/`.
+pub const VERBS: &[(&str, Verb)] = &[
+    (
+        "node",
+        Verb {
+            help: verb::node::HELP,
+            run: |args, paths| Box::pin(verb::node::run(args, paths)),
+        },
+    ),
+    (
+        "guard",
+        Verb {
+            help: verb::guard::HELP,
+            run: |args, paths| Box::pin(verb::guard::run(args, paths)),
+        },
+    ),
+    (
+        "hold",
+        Verb {
+            help: verb::hold::HELP,
+            run: |args, paths| Box::pin(verb::hold::run(args, paths)),
+        },
+    ),
+    (
+        "relay",
+        Verb {
+            help: verb::relay::HELP,
+            run: |args, paths| Box::pin(verb::relay::run(args, paths)),
+        },
+    ),
+    (
+        "term",
+        Verb {
+            help: verb::term::HELP,
+            run: |args, paths| Box::pin(verb::term::run(args, paths)),
+        },
+    ),
+    (
+        "exec",
+        Verb {
+            help: verb::exec::HELP,
+            run: |args, paths| Box::pin(verb::exec::run(args, paths)),
+        },
+    ),
+    (
+        "connect",
+        Verb {
+            help: verb::connect::HELP,
+            run: |args, paths| Box::pin(verb::connect::run(args, paths)),
+        },
+    ),
+    (
+        "ssh-config",
+        Verb {
+            help: verb::ssh_config::HELP,
+            run: |args, paths| Box::pin(verb::ssh_config::run(args, paths)),
+        },
+    ),
+    (
+        "fwd",
+        Verb {
+            help: verb::fwd::HELP,
+            run: |args, paths| Box::pin(verb::fwd::run(args, paths)),
+        },
+    ),
+    (
+        "service",
+        Verb {
+            help: verb::service::HELP,
+            run: |args, paths| Box::pin(verb::service::run(args, paths)),
+        },
+    ),
+    (
+        "proxy",
+        Verb {
+            help: verb::proxy::HELP,
+            run: |args, paths| Box::pin(verb::proxy::run(args, paths)),
+        },
+    ),
+    (
+        "web",
+        Verb {
+            help: verb::web::HELP,
+            run: |args, paths| Box::pin(verb::web::run(args, paths)),
+        },
+    ),
+    (
+        "guest",
+        Verb {
+            help: verb::guest::HELP,
+            run: |args, paths| Box::pin(verb::guest::run(args, paths)),
+        },
+    ),
+    (
+        "join",
+        Verb {
+            help: verb::join::HELP,
+            run: |args, paths| Box::pin(verb::join::run(args, paths)),
+        },
+    ),
+    (
+        "bridge",
+        Verb {
+            help: verb::bridge::HELP,
+            run: |args, paths| Box::pin(verb::bridge::run(args, paths)),
+        },
+    ),
+    (
+        "sftp",
+        Verb {
+            help: verb::sftp::HELP,
+            run: |args, paths| Box::pin(verb::sftp::run(args, paths)),
+        },
+    ),
+];
+
+/// The command of this name, if [`VERBS`] has it.
+pub fn verb(name: &str) -> Option<&'static Verb> {
+    VERBS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, verb)| verb)
+}
+
 /// What the program was asked to do.
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -57,6 +183,13 @@ pub enum Command {
         listen: Option<String>,
         /// `--help`: say how, rather than serve.
         help: bool,
+    },
+    /// A command of [`VERBS`], with the words behind its name as they were typed.
+    Verb {
+        /// Its name.
+        name: String,
+        /// The words behind it.
+        args: Vec<String>,
     },
     /// `legion --version`.
     Version,
@@ -210,10 +343,25 @@ Usage:
   legion token add NAME PRINCIPAL [expires_days=N] [allow_owner=true] | list | remove NAME
   legion --version
 
+Between the machines of a fleet, without ssh:
+  legion node install | status | restart | stop | start | remove | run
+  legion join [--merge]
+  legion term [MACHINE [NAME] [--watch] [--new] [-- COMMAND...]]
+  legion exec MACHINE [-t] [--cwd DIR] [--argv] [--json] [--] COMMAND...
+  legion connect [--sshd] [--as PRINCIPAL] MACHINE
+  legion ssh-config [--sshd] [--remove]
+  legion fwd MACHINE/SERVICE [PORT] | MACHINE:PORT [PORT] | list | remove ID
+  legion service list | add NAME ADDRESS [--http] | remove NAME | allow PRINCIPAL MACHINE/NAME | deny PRINCIPAL MACHINE/NAME
+  legion proxy [PORT]
+  legion web [open SERVICE [--print]]
+  legion guest [invite name=NAME service=SERVICE | list | remove NAME]
+  legion relay [status]
+
 A value that parses as JSON is JSON (n=3, ok=true, tags=[\"a\"]); anything else is a string.
 --args takes the arguments as one JSON object instead, or reads it from stdin when given -.
 Output is readable on a terminal and JSON otherwise; --json asks for JSON anywhere.
-`legion help cp`, `legion help init`, `legion help pair`, `legion help agents`, `legion help stream` and `legion help gate` describe those commands.";
+`legion help cp`, `legion help init`, `legion help pair`, `legion help agents`, `legion help stream`, `legion help gate` and
+`legion help` with one of the commands between machines describe those commands.";
 
 /// `legion help init`.
 pub const INIT_HELP: &str = "\
@@ -409,6 +557,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
         "init" => init(rest),
         "agents" => agents(rest),
         "token" => token(rest),
+        name if verb(name).is_some() => Ok(match rest.first().map(String::as_str) {
+            // Only right behind the name: further on it can belong to a command for another machine.
+            Some("--help" | "-h") => Command::Help {
+                tool: Some(first.clone()),
+                json: false,
+            },
+            _ => Command::Verb {
+                name: first.clone(),
+                args: rest.to_vec(),
+            },
+        }),
         tool if tool.starts_with('-') => Err(UsageError(format!(
             "{tool} is not an option here; options come after the tool's name."
         ))),
@@ -518,7 +677,7 @@ pub fn command_help(name: &str) -> Option<&'static str> {
         "agents" => Some(AGENTS_HELP),
         "stream" => Some(STREAM_HELP),
         "gate" => Some(GATE_HELP),
-        _ => None,
+        _ => verb(name).map(|verb| verb.help),
     }
 }
 
@@ -1491,6 +1650,47 @@ mod tests {
             Ok(Command::Call(call)) => call,
             other => panic!("{line:?} gave {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_summary_names_every_command_that_a_person_types() {
+        // Legion starts these itself.
+        let own = ["guard", "hold", "bridge", "sftp"];
+        for (name, verb) in VERBS {
+            let listed = USAGE
+                .lines()
+                .any(|line| line.starts_with(&format!("  legion {name} ")));
+            assert_eq!(listed, !own.contains(name), "{name}");
+            assert_eq!(command_help(name), Some(verb.help));
+            assert!(
+                verb.help.starts_with("Usage:") && verb.help.contains(&format!("legion {name}")),
+                "{name}: {}",
+                verb.help
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_gets_the_words_behind_its_name_as_they_were_typed() {
+        let typed = |line: &[&str]| match run(line) {
+            Ok(Command::Verb { name, args }) => (name, args),
+            other => panic!("{line:?} gave {other:?}"),
+        };
+        let (name, args) = typed(&["exec", "tower", "--", "ls", "--help", "a=1", "--json"]);
+        assert_eq!(name, "exec");
+        assert_eq!(args, ["tower", "--", "ls", "--help", "a=1", "--json"]);
+        assert_eq!(typed(&["ssh-config"]), ("ssh-config".to_owned(), vec![]));
+        for line in [["term", "--help"], ["term", "-h"], ["help", "term"]] {
+            assert_eq!(
+                run(&line),
+                Ok(Command::Help {
+                    tool: Some("term".to_owned()),
+                    json: false
+                })
+            );
+        }
+        // No command hides a tool, since every tool has a dot in its name.
+        assert!(VERBS.iter().all(|(name, _)| !name.contains('.')));
     }
 
     #[test]

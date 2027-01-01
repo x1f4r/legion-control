@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use legion_core::config::ConfigStore;
-use legion_core::policy::{NOBODY, Policy};
+use legion_core::policy::Policy;
 use legion_core::{CancellationToken, Door, Paths};
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_xfer::blocks::{ByteRange, MAX_BLOCKS, check_ranges, ranges_from, ranges_len};
@@ -455,13 +455,10 @@ impl RelayAuthCheck {
                         .with_machine(&self.host_name));
                     }
                 }
-                let (role_name, _) = policy.role_of(principal);
-                if role_name == NOBODY {
+                if let Some(role) = policy.refused_role(principal) {
                     return Err(ErrorBody::new(
                         ErrorCode::Denied,
-                        format!(
-                            "{principal} has the {NOBODY} role and may not hold an open stream tunnel."
-                        ),
+                        format!("{principal} has {role} and may not hold an open stream tunnel."),
                     )
                     .with_hint(
                         "Assign a role other than nobody in policy.toml to allow sealed sessions.",

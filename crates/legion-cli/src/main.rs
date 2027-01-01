@@ -10,7 +10,9 @@ mod pair;
 mod render;
 mod rpc;
 mod serve;
+mod verb;
 
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -45,6 +47,11 @@ static ALLOCATOR: legion_os::capped_alloc::CappedAlloc =
 fn main() -> ExitCode {
     legion_core::record_current_exe();
     legion_core::record_build(option_env!("LEGION_BUILD_ID"));
+    // First, so that a holder, of which there is one for each open terminal, costs little.
+    let words: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = legion_term::holder::try_hold_cli(&words) {
+        return code;
+    }
     if let Some(code) = legion_tools::job::try_supervise_cli(std::env::args_os().skip(1)) {
         return code;
     }
@@ -100,7 +107,13 @@ fn main() -> ExitCode {
 }
 
 fn runtime_for(command: &Command) -> tokio::runtime::Builder {
-    if matches!(command, Command::Help { .. } | Command::Tools { .. }) {
+    let one_thread = match command {
+        Command::Help { .. } | Command::Tools { .. } => true,
+        // The guard does everything on the thread it is called on.
+        Command::Verb { name, .. } => name == "guard",
+        _ => false,
+    };
+    if one_thread {
         return tokio::runtime::Builder::new_current_thread();
     }
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -124,6 +137,10 @@ fn runtime_for(command: &Command) -> tokio::runtime::Builder {
 }
 
 async fn run(command: Command) -> ExitCode {
+    let command = match command {
+        Command::Verb { name, args } => return run_verb(&name, args).await,
+        command => command,
+    };
     let json = match &command {
         Command::Call(call) => call.json,
         Command::Cp(cp) => cp.json,
@@ -216,7 +233,7 @@ async fn run(command: Command) -> ExitCode {
             let mut tools = node.tool_specs();
             tools.retain(|spec| filter.matches(spec));
             if wants_json(json) {
-                print_json(&ToolList { tools }, json);
+                print_json(&ToolList::from(tools), json);
             } else {
                 out(&render::tools(&tools));
             }
@@ -315,9 +332,24 @@ async fn run(command: Command) -> ExitCode {
             let shutdown = install_shutdown_token();
             serve::run(node, router, listen, help, shutdown).await
         }
-        Command::Help { tool: None, .. } | Command::Version => {
+        Command::Help { tool: None, .. } | Command::Version | Command::Verb { .. } => {
             out(&format!("{USAGE}\n"));
             ExitCode::SUCCESS
+        }
+    }
+}
+
+/// A command of [`args::VERBS`]. It makes for itself what it needs of a node, and none of them needs
+/// all of it.
+async fn run_verb(name: &str, args: Vec<String>) -> ExitCode {
+    let Some(verb) = args::verb(name) else {
+        return usage_error(&UsageError(format!("{name} is not a command.")));
+    };
+    match Paths::from_env() {
+        Ok(paths) => (verb.run)(args, paths).await,
+        Err(error) => {
+            err(&render::error(&error));
+            ExitCode::from(FAILED)
         }
     }
 }

@@ -7959,6 +7959,8 @@ mod tests {
                                     effect: Effect::Read,
                                     input_schema: json!({"type": "object"}),
                                 }],
+                                hash: None,
+                                same: false,
                             })
                             .unwrap(),
                         );

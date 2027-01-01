@@ -1,0 +1,44 @@
+[package]
+name = "legion-wire"
+description = "What Legion machines say to each other over the mesh: frames, opening messages, resumable streams and the seams to dial through. Opens no socket and reads no file."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# A far side in memory that can be cut, delayed and refused (`legion_wire::testing`), for the tests
+# of every crate that dials. Never enabled in a shipped build.
+testing = []
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+ed25519-dalek = { workspace = true, features = ["zeroize"] }
+getrandom.workspace = true
+legion-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+zeroize.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+# Its counting allocator, for the test that a length is checked before memory is taken for it.
+legion-os.workspace = true
+legion-testkit.workspace = true
+legion-wire = { path = ".", features = ["testing"] }
+proptest.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[[test]]
+name = "limits"
+path = "tests/limits.rs"
+harness = false
+
+[lints]
+workspace = true

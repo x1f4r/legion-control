@@ -4,6 +4,7 @@ use std::fmt;
 
 pub use legion_proto::{Event, EventSink};
 use legion_proto::{EventKind, ToolSpec};
+use legion_wire::PeerKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -33,6 +34,8 @@ pub enum Door {
     /// `legion gate --as` and `legion gate --enrol`, calls arriving through a restricted SSH
     /// forced command (paired devices and hand-written restricted SSH keys).
     Ssh,
+    /// The node of this machine, for another machine, a paired device or a guest on the mesh.
+    Mesh,
 }
 
 impl Door {
@@ -45,6 +48,7 @@ impl Door {
             Door::Rpc => "rpc",
             Door::Stream => "stream",
             Door::Ssh => "ssh",
+            Door::Mesh => "mesh",
         }
     }
 }
@@ -53,6 +57,17 @@ impl fmt::Display for Door {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Who a call came from over the mesh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallPeer {
+    /// Its name in our list.
+    pub name: String,
+    /// Its key: of the machine, or of the paired device.
+    pub key: PeerKey,
+    /// The number of the connection, by which the lines of the audit log belong together.
+    pub conn: u64,
 }
 
 /// The context a tool runs in: which node, for whom, through which door, what it is allowed, and
@@ -68,6 +83,8 @@ pub struct Ctx {
     pub(crate) events: EventSink,
     pub(crate) hops: u32,
     pub(crate) credential_expires: Option<jiff::Timestamp>,
+    pub(crate) peer: Option<CallPeer>,
+    pub(crate) behalf: Vec<PeerKey>,
 }
 
 impl Ctx {
@@ -139,6 +156,17 @@ impl Ctx {
     /// `legion gate --as ... --pairing <id>`.
     pub fn pairing_id(&self) -> Option<&str> {
         self.pairing_id.as_deref()
+    }
+
+    /// Who the call came from, when it came over the mesh.
+    pub fn peer(&self) -> Option<&CallPeer> {
+        self.peer.as_ref()
+    }
+
+    /// For whom the call is made; see [`Call::behalf`](crate::Call::behalf). A tool writes it down
+    /// with whatever it creates that outlives the call.
+    pub fn behalf(&self) -> &[PeerKey] {
+        &self.behalf
     }
 
     /// How many nodes have already forwarded the call this tool is running for; `0` when the call

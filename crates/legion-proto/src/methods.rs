@@ -60,9 +60,14 @@ pub struct HelloResult {
     pub boot_id: Option<String>,
 }
 
-/// `tools` params: none yet.
+/// `tools` params.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ToolsParams {}
+pub struct ToolsParams {
+    /// The hash of the list the caller still has. A node whose list has the same hash answers with
+    /// [`ToolList::same`] and no tools; an older node does not read this and sends its list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_hash: Option<String>,
+}
 
 /// Owned `tools` result.
 pub type ToolsResult = ToolList<ToolSpec>;
@@ -70,8 +75,26 @@ pub type ToolsResult = ToolList<ToolSpec>;
 /// The same result can be written directly from borrowed specs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolList<T> {
-    /// Every tool the node offers, sorted by name.
+    /// Every tool the node offers, sorted by name; empty when [`ToolList::same`] is set.
     pub tools: Vec<T>,
+    /// The hash of the list, when the node works one out. The caller never believes it, but works
+    /// it out again from what it received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// Whether the list is the one whose hash the caller sent, so that it was left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same: bool,
+}
+
+impl<T> From<Vec<T>> for ToolList<T> {
+    /// The whole list, without a hash.
+    fn from(tools: Vec<T>) -> ToolList<T> {
+        ToolList {
+            tools,
+            hash: None,
+            same: false,
+        }
+    }
 }
 
 /// `call` params: which tool, with what, as whom and where.
@@ -91,6 +114,39 @@ pub struct CallParams {
     /// How many nodes have already forwarded this call; absent is 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub hops: u32,
+}
+
+/// The field of a `call` request that says for whom the call is made, beside [`CallParams`].
+const BEHALF: &str = "behalf";
+
+/// The most ids a `call` request carries in its field `behalf`; more are not read.
+pub const MAX_BEHALF: usize = 8;
+
+/// Adds to the params of a `call` the ids of the machines and devices it is made for, so that the
+/// next machine can write them down with what the call creates. Without any the params stay as they
+/// are, and only the first [`MAX_BEHALF`] are sent.
+pub fn with_behalf(mut params: Value, ids: &[String]) -> Value {
+    if let Value::Object(fields) = &mut params
+        && !ids.is_empty()
+    {
+        let ids = &ids[..ids.len().min(MAX_BEHALF)];
+        fields.insert(BEHALF.to_owned(), ids.into());
+    }
+    params
+}
+
+/// The ids in the field `behalf` of the params of a `call`: the first [`MAX_BEHALF`] strings of the
+/// list. Empty when there is no such list, as from every older node.
+pub fn behalf_of(params: &Value) -> Vec<String> {
+    params
+        .get(BEHALF)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MAX_BEHALF)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn empty_object() -> Value {

@@ -7,11 +7,9 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -225,7 +223,8 @@ pub fn is_alive(identity: &ProcessId) -> bool {
 /// Return an identifier string that stays constant for the current boot and changes on every reboot.
 ///
 /// - **Linux:** `/proc/sys/kernel/random/boot_id` (kernel UUID, unaffected by clock steps).
-/// - **macOS:** `sysctl -n kern.bootsessionuuid` (kernel UUID, unaffected by clock steps).
+/// - **macOS:** the kernel setting `kern.bootsessionuuid` (kernel UUID, unaffected by clock steps),
+///   spelled as `sysctl -n` prints it.
 /// - **Windows:** `boot-win-<unbiased_ticks>` computed from
 ///   `NtQuerySystemInformation(SystemTimeOfDayInformation)` as `BootTime - BootTimeBias`, which
 ///   stays invariant across NTP and dual-boot wall-clock steps of any size. Note that Windows Fast
@@ -1188,13 +1187,13 @@ pub(crate) fn parse_macos_proc_path(buf: &[u8], written: i32) -> Option<PathBuf>
     Some(PathBuf::from(OsStr::from_bytes(trimmed)))
 }
 
-/// Parse stdout from macOS `/usr/sbin/sysctl -n kern.bootsessionuuid`.
+/// The boot id in the value of the macOS kernel setting `kern.bootsessionuuid`.
 #[allow(dead_code)]
 pub(crate) fn parse_macos_boot_id(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(OsError::Platform {
-            detail: "sysctl kern.bootsessionuuid returned empty output".into(),
+            detail: "the kernel setting kern.bootsessionuuid is empty".into(),
         });
     }
     Ok(trimmed.to_owned())
@@ -1281,72 +1280,6 @@ where
         }
     }
     false
-}
-
-/// Run a short helper command synchronously with a hard timeout and return its stdout.
-///
-/// Used by macOS and Windows `boot_id` lookups so a stalled WMI/sysctl call cannot block a caller
-/// indefinitely.
-#[allow(dead_code)]
-pub(crate) fn run_command_stdout_with_timeout(
-    mut cmd: Command,
-    timeout: Duration,
-    label: &str,
-) -> Result<String> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| OsError::from_spawn_io(label, err))?;
-
-    let stdout_pipe = child.stdout.take();
-    let reader = std::thread::spawn(move || -> String {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(OsError::TimedOut {
-                        detail: format!(
-                            "`{label}` did not respond within {} ms",
-                            timeout.as_millis()
-                        ),
-                    });
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(Duration::from_millis(20).min(remaining));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(OsError::from_io(
-                    format!("failed waiting for `{label}`"),
-                    err,
-                ));
-            }
-        }
-    };
-
-    let stdout = reader.join().unwrap_or_default();
-    if !status.success() {
-        return Err(OsError::Platform {
-            detail: format!("`{label}` exited with status {status}"),
-        });
-    }
-    Ok(stdout)
 }
 
 #[cfg(test)]
@@ -1477,6 +1410,24 @@ mod tests {
         );
     }
 
+    /// Jobs and pending power actions of an older version hold the boot id as the `sysctl` program
+    /// printed it. Spelled any other way, all of them would look as if the machine had restarted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_boot_id_is_the_one_the_sysctl_program_prints() {
+        let printed = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.bootsessionuuid"])
+            .output()
+            .unwrap();
+        assert!(printed.status.success());
+        let printed = String::from_utf8(printed.stdout).unwrap();
+        assert!(printed.len() > 1, "sysctl printed {printed:?}");
+
+        let read = read_boot_id_impl().unwrap();
+        assert_eq!(read, printed.trim_end());
+        assert!(same_boot(&read, &printed));
+    }
+
     #[test]
     fn macos_helpers_parse_bsd_comm_proc_path_boot_id_and_walk_ancestors() {
         // `pbi_name` is preferred when non-empty; otherwise falls back to `pbi_comm`.
@@ -1502,7 +1453,7 @@ mod tests {
             assert_eq!(parse_macos_proc_path(b"\0\0\0", 3), None);
         }
 
-        // `sysctl -n kern.bootsessionuuid` output trimming and empty rejection.
+        // The value of `kern.bootsessionuuid`, trimmed, and an empty one refused.
         assert_eq!(
             parse_macos_boot_id("A1B2C3D4-E5F6-7890-ABCD-EF0123456789\n").unwrap(),
             "A1B2C3D4-E5F6-7890-ABCD-EF0123456789"

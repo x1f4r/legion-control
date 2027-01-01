@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use legion_core::config::{Document, NodeFile, NodeName, parse, write_atomically};
+use legion_core::config::{ConfigStore, Document, NodeFile, NodeName, parse, write_atomically};
 use legion_core::policy::{NOBODY, OWNER, Policy, Principal};
 use legion_core::proto::{ErrorBody, ErrorCode};
 use legion_core::tokens::Tokens;
@@ -3990,6 +3990,65 @@ pub fn parse_fleet_push_outcomes(sync_result: &Value) -> BTreeMap<String, FleetP
     out
 }
 
+/// Whether the device paired as `pairing_id` may go on using a session it has open, asked for each of
+/// its calls (see [`legion_core::Registry::set_pairing_check`]).
+///
+/// It may not once `devices.toml` has it as removed or no longer has it, except for a device that
+/// was never in there and that [`verify_gate_device`] lets in because of its `authorized_keys` line:
+/// it is checked by that line here too. Without a `devices.toml` nothing was ever removed.
+pub(crate) fn check_pairing(
+    paths: &Paths,
+    config: &ConfigStore,
+    pairing_id: &str,
+) -> Result<(), ErrorBody> {
+    let devices = config.get::<DevicesFile>()?;
+    if devices.devices.contains_key(pairing_id) {
+        return Ok(());
+    }
+    if !devices.removed.contains_key(pairing_id) {
+        let no_file = matches!(config.path_of::<DevicesFile>().try_exists(), Ok(false));
+        if no_file || has_local_only_line(paths, config, pairing_id)? {
+            return Ok(());
+        }
+    }
+    Err(ErrorBody::new(
+        ErrorCode::Denied,
+        "This paired device has been removed, so it may not use this machine any more.",
+    )
+    .with_hint("Pair the device again if it should still have access."))
+}
+
+/// Whether `authorized_keys` has a line of this home and account for a pairing that `devices.toml`
+/// does not know.
+fn has_local_only_line(
+    paths: &Paths,
+    config: &ConfigStore,
+    pairing_id: &str,
+) -> Result<bool, ErrorBody> {
+    let node_file = config.get::<NodeFile>()?;
+    let target = resolve_target(paths, &node_file)?;
+    let write_path = resolve_safe_write_path(&target, paths.home())?;
+    let caller_account = caller_account_for_target(&target)?;
+    Ok(read_auth_keys(&write_path)?.lines.iter().any(|line| {
+        matches!(
+            &line.kind,
+            LineKind::Device {
+                pairing_id: line_pid,
+                home,
+                account,
+                ..
+            } if line_pid == pairing_id
+                && line_matches_home(home.as_ref(), paths)
+                && line_matches_account(
+                    account.as_deref(),
+                    caller_account.as_deref(),
+                    target.windows_admin_acl,
+                    cfg!(windows),
+                )
+        )
+    }))
+}
+
 fn caller_account_for_target(target: &AuthKeysTarget) -> Result<Option<String>, ErrorBody> {
     match legion_os::user::current_username() {
         Ok(name) => Ok(Some(name)),
@@ -5130,6 +5189,73 @@ role = \"observer\"
             "observer",
             "unmarked pre-existing device:legacy principal must not be raised to owner"
         );
+    }
+
+    #[test]
+    fn a_pairing_counts_for_as_long_as_the_gate_would_let_it_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let auth_keys = dir.path().join("authorized_keys");
+        let paths = Paths::under(dir.path().join("legion")).with_home(&home);
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let auth_escaped = auth_keys.display().to_string().replace('\\', "\\\\");
+        std::fs::write(
+            paths.config_file("node.toml"),
+            format!("name = \"tower\"\n[devices]\nauthorized_keys = \"{auth_escaped}\"\n"),
+        )
+        .unwrap();
+        let config = ConfigStore::new(paths.config_dir());
+        let check = |id: u8| check_pairing(&paths, &config, &sample_id(id)).map_err(|err| err.code);
+        let (live, removed, only_here, elsewhere, unknown) = (1, 2, 3, 4, 5);
+
+        // Nothing was ever paired through the list, so nothing was removed from it.
+        assert_eq!(check(unknown), Ok(()));
+
+        let line = |id: u8, home: &PinnedHome| {
+            format_device_line(
+                &legion_core::current_exe().unwrap(),
+                "owner",
+                &sample_key(id),
+                "handset",
+                &sample_id(id),
+                home,
+                None,
+                ForcedCommandShell::host().unwrap(),
+            )
+            .unwrap()
+        };
+        let here = PinnedHome::from_paths(&paths);
+        let other = PinnedHome::from_paths(&Paths::under(dir.path().join("other")));
+        std::fs::write(
+            &auth_keys,
+            format!(
+                "{}\n{}\n{}\n",
+                line(removed, &here),
+                line(only_here, &here),
+                line(elsewhere, &other)
+            ),
+        )
+        .unwrap();
+        let at = "2026-11-24T10:00:00Z";
+        let mut devices = DevicesFile::default();
+        devices.devices.insert(
+            sample_id(live),
+            sample_device(live, "tablet", None, at, "tower"),
+        );
+        devices
+            .removed
+            .insert(sample_id(removed), sample_tombstone("handset", at, "tower"));
+        std::fs::write(paths.config_file("devices.toml"), devices.to_toml_string()).unwrap();
+
+        assert_eq!(check(live), Ok(()));
+        assert_eq!(check(removed), Err(ErrorCode::Denied), "its line is left");
+        assert_eq!(check(only_here), Ok(()));
+        assert_eq!(check(elsewhere), Err(ErrorCode::Denied));
+        assert_eq!(check(unknown), Err(ErrorCode::Denied));
+
+        std::fs::write(paths.config_file("devices.toml"), "version = ").unwrap();
+        assert!(check(live).is_err(), "nobody can tell who was removed");
     }
 
     #[test]

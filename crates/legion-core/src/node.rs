@@ -3,23 +3,34 @@
 
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
+use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use legion_os::lock::{FileLock, LockMode};
 pub use legion_proto::{CANCEL_GRACE, VERSION};
-use legion_proto::{ErrorBody, ErrorCode, HelloParams, HelloResult, PROTOCOL, ToolSpec};
+use legion_proto::{
+    ErrorBody, ErrorCode, HelloParams, HelloResult, MAX_BEHALF, PROTOCOL, ToolSpec,
+};
+use legion_wire::PeerKey;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::audit::{self, AuditLog, Entry, Outcome};
+use crate::audit::{self, AuditLog, AuditPeer, Entry, Outcome};
 use crate::config::{ConfigStore, NodeFile, NodeName, write_atomically};
-use crate::ctx::{Ctx, Door, EventSink};
+use crate::ctx::{CallPeer, Ctx, Door, EventSink};
 use crate::paths::Paths;
 use crate::policy::Policy;
 use crate::registry::{Registry, SourceCheck};
 use crate::tool::Tool;
+
+/// How often a running call looks whether its paired device was removed, which is as often as a
+/// running stream does.
+const PAIRING_RECHECK: Duration = Duration::from_secs(2);
+/// A removal is confirmed this many times, this far apart, before it ends a running call, so a file
+/// caught half written by an editor does not.
+const PAIRING_CONFIRM: (usize, Duration) = (2, Duration::from_millis(200));
 
 static BUILD: OnceLock<&'static str> = OnceLock::new();
 
@@ -76,6 +87,10 @@ pub struct Call {
     /// HTTP token with an expiry. Whatever the call makes on the caller's behalf, such as another
     /// token, may last no longer.
     pub credential_expires: Option<jiff::Timestamp>,
+    /// Who it came from, when it came over the mesh.
+    pub peer: Option<CallPeer>,
+    /// For whom that one made it: the ids in the field `behalf` of the request.
+    pub carried: Vec<PeerKey>,
 }
 
 impl Call {
@@ -94,7 +109,30 @@ impl Call {
             events: EventSink::discard(),
             hops: 0,
             credential_expires: None,
+            peer: None,
+            carried: Vec::new(),
         }
+    }
+
+    /// The machines and devices this call is made for: the one it came from, and then those its own
+    /// call came from, each once and at most [`MAX_BEHALF`]. Empty for a person or a program on this
+    /// machine, and for one that came by ssh.
+    ///
+    /// What a call creates may outlive it, so this is stored with it, and it goes along when the
+    /// call is passed on to a further machine.
+    pub fn behalf(&self) -> Vec<PeerKey> {
+        let mut ids = Vec::new();
+        for id in self
+            .peer
+            .iter()
+            .map(|peer| peer.key)
+            .chain(self.carried.iter().copied())
+        {
+            if ids.len() < MAX_BEHALF && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
     }
 }
 
@@ -329,7 +367,9 @@ impl Node {
     /// the tool, and appends the call to the audit log, whatever came of it.
     ///
     /// `policy.toml` is read for every call, so an edit applies to the next one. A file that does
-    /// not parse fails the call; nothing falls back to a default that could allow more.
+    /// not parse fails the call; nothing falls back to a default that could allow more. So is the
+    /// list of paired devices, for a call that came from one: a removed device is refused, and a
+    /// call it has running is stopped.
     ///
     /// Cancelling `call.cancel` cancels the tool's context, and the call ends with what the tool
     /// returns within [`CANCEL_GRACE`], or as `cancelled` when it has not returned by then.
@@ -340,6 +380,7 @@ impl Node {
         let tool = call.tool.clone();
         let door = call.door;
         let device = call.device.clone();
+        let peer = call.peer.as_ref().map(AuditPeer::from);
 
         let (principal, result) = self.run(&name, call).await;
         let result = result.map_err(|error| match error.machine {
@@ -352,6 +393,7 @@ impl Node {
             principal,
             door,
             device,
+            peer,
             tool,
             target: name,
             outcome: match &result {
@@ -404,6 +446,7 @@ impl Node {
             principal,
             door,
             device,
+            peer: None,
             tool,
             target,
             outcome: match result {
@@ -440,6 +483,7 @@ impl Node {
             principal,
             door,
             device,
+            peer: None,
             tool,
             target,
             outcome: match result {
@@ -480,8 +524,83 @@ impl Node {
         }
     }
 
+    /// Whether the paired device a session belongs to may still ask for anything, `Ok` for a session
+    /// without one.
+    ///
+    /// Removing a device ends its sessions, but one can outlive that: its process could not be
+    /// ended, or the removal came from another machine. So each request asks, as it asks the
+    /// policy. [`Node::call`] does so itself; a door asks before answering anything else, and a
+    /// router before forwarding a call.
+    pub fn check_pairing(&self, pairing_id: Option<&str>) -> Result<(), ErrorBody> {
+        let Some(pairing_id) = pairing_id else {
+            return Ok(());
+        };
+        let checked = match self.inner.registry.pairing_check() {
+            Some(check) => check(&self.inner.paths, &self.inner.config, pairing_id),
+            None => Err(ErrorBody::new(
+                ErrorCode::Internal,
+                "This node has no way to tell whether the paired device was removed, so its call is refused.",
+            )),
+        };
+        checked.map_err(|error| error.with_machine(self.name()))
+    }
+
+    /// Does `work`, which is a call of `tool`, and ends it when the paired device it came from is
+    /// removed before it is done: `cancel` is cancelled, and after [`CANCEL_GRACE`] at the latest the
+    /// call fails as `denied`, whatever it has come to by then.
+    pub async fn while_paired<T>(
+        &self,
+        tool: &str,
+        pairing_id: Option<&str>,
+        cancel: &CancellationToken,
+        work: impl Future<Output = Result<T, ErrorBody>>,
+    ) -> Result<T, ErrorBody> {
+        let Some(pairing_id) = pairing_id else {
+            return work.await;
+        };
+        if self.inner.registry.finishes_unpaired(tool) {
+            return work.await;
+        }
+        tokio::pin!(work);
+        let mut error = tokio::select! {
+            biased;
+            result = &mut work => return result,
+            error = self.unpaired(pairing_id) => error,
+        };
+        cancel.cancel();
+        let _ = tokio::time::timeout(CANCEL_GRACE, &mut work).await;
+        if error.code == ErrorCode::Denied {
+            error.message = format!(
+                "The paired device this call to {tool} came from has been removed, so the call was stopped."
+            );
+        }
+        Err(error)
+    }
+
+    /// Waits until the paired device may no longer use its session, and returns why.
+    async fn unpaired(&self, pairing_id: &str) -> ErrorBody {
+        let (confirmations, pause) = PAIRING_CONFIRM;
+        loop {
+            tokio::time::sleep(PAIRING_RECHECK).await;
+            let mut checked = self.check_pairing(Some(pairing_id));
+            for _ in 0..confirmations {
+                if checked.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(pause).await;
+                checked = self.check_pairing(Some(pairing_id));
+            }
+            if let Err(error) = checked {
+                return error;
+            }
+        }
+    }
+
     /// Everything [`Node::call`] does but the audit: the principal, once known, and the outcome.
     async fn run(&self, name: &str, call: Call) -> (Option<String>, Result<Value, ErrorBody>) {
+        if let Err(error) = self.check_pairing(call.pairing_id.as_deref()) {
+            return (call.pinned, Err(error));
+        }
         let policy = match self.inner.config.get::<Policy>() {
             Ok(policy) => policy,
             Err(error) => return (call.pinned, Err(error)),
@@ -513,6 +632,7 @@ impl Node {
             return (Some(principal), Err(cancelled(&call.tool)));
         }
 
+        let behalf = call.behalf();
         let ctx = Ctx {
             node: self.clone(),
             name: name.to_owned(),
@@ -524,20 +644,27 @@ impl Node {
             events: call.events,
             hops: call.hops,
             credential_expires: call.credential_expires,
+            peer: call.peer,
+            behalf,
         };
-        let work = tool.call(&ctx, call.args);
-        tokio::pin!(work);
-        let result = tokio::select! {
-            result = &mut work => result,
-            () = call.cancel.cancelled() => {
-                // The tool sees the same token through its context. A result it had ready when the
-                // cancel came, or returns after cleaning up, is the call's result.
-                match tokio::time::timeout(CANCEL_GRACE, &mut work).await {
-                    Ok(result) => result,
-                    Err(_) => Err(cancelled(&call.tool)),
+        let work = async {
+            let work = tool.call(&ctx, call.args);
+            tokio::pin!(work);
+            tokio::select! {
+                result = &mut work => result,
+                () = call.cancel.cancelled() => {
+                    // The tool sees the same token through its context. A result it had ready when
+                    // the cancel came, or returns after cleaning up, is the call's result.
+                    match tokio::time::timeout(CANCEL_GRACE, &mut work).await {
+                        Ok(result) => result,
+                        Err(_) => Err(cancelled(&call.tool)),
+                    }
                 }
             }
         };
+        let result = self
+            .while_paired(&call.tool, ctx.pairing_id.as_deref(), &call.cancel, work)
+            .await;
         (Some(principal), result)
     }
 

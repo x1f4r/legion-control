@@ -90,6 +90,13 @@ pub enum OsError {
 }
 
 impl OsError {
+    /// The answer of a part that is not built yet.
+    pub(crate) fn not_yet(what: &str) -> Self {
+        Self::Unsupported {
+            detail: format!("{what} is not built yet"),
+        }
+    }
+
     /// Classify an I/O error returned while spawning a process.
     pub(crate) fn from_spawn_io(program: impl Into<String>, source: io::Error) -> Self {
         let program = program.into();

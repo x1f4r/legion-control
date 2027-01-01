@@ -14,6 +14,11 @@ publish = false
 [workspace.dependencies]
 legion-proto = { path = "crates/legion-proto" }
 legion-link = { path = "crates/legion-link" }
+legion-mesh = { path = "crates/legion-mesh" }
+legion-node = { path = "crates/legion-node" }
+legion-relay = { path = "crates/legion-relay" }
+legion-ssh = { path = "crates/legion-ssh" }
+legion-term = { path = "crates/legion-term" }
 legion-content = { path = "crates/legion-content" }
 legion-core = { path = "crates/legion-core" }
 legion-net = { path = "crates/legion-net" }
@@ -21,6 +26,7 @@ legion-pixels = { path = "crates/legion-pixels" }
 legion-testkit = { path = "crates/legion-testkit" }
 legion-tools = { path = "crates/legion-tools" }
 legion-update = { path = "crates/legion-update" }
+legion-wire = { path = "crates/legion-wire" }
 legion-xfer = { path = "crates/legion-xfer" }
 bytes = "1.12.2"
 http = "1.5.0"
@@ -61,6 +67,20 @@ windows = { version = "0.101.0", default-features = false }
 # The same API without the types that make `windows` slow to compile; it is in the tree anyway.
 windows-sys = "0.61.2"
 zeroize = "1.9.2"
+# Encrypted connections between machines by their keys, through any NAT. Exactly these versions:
+# three parts of them that legion uses are marked as unstable, so an update is a decision and a test.
+# Only legion-mesh and legion-relay may depend on them. Cryptography comes from `ring`, as for russh.
+iroh = { version = "=1.7.0", default-features = false }
+iroh-relay = { version = "=1.7.0", default-features = false }
+noq-proto = { version = "=1.7.0", default-features = false }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
+# The screen of a terminal as its program painted it.
+alacritty_terminal = { version = "0.26.0", default-features = false }
+# Reads the head of an HTTP request, and nothing else.
+httparse = "1.10.1"
+# Compresses single frames between machines at level 1. Without the reader of old zstd formats and
+# the dictionary builder, which nothing here needs.
+zstd = { version = "0.14.6", default-features = false }
 legion-os = { path = "crates/legion-os" }
 nix = { version = "0.32.0", default-features = false, features = ["signal"] }
 # Only what sys.info and sys.procs read: CPUs, memory and processes, disks, and user names.

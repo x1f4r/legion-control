@@ -1,0 +1,40 @@
+[package]
+name = "legion-node"
+description = "The node: the process that is there as long as the machine runs, answers its peers and lends local programs its connections, and the guard that keeps it running."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+httparse.workspace = true
+jiff.workspace = true
+legion-core.workspace = true
+legion-doors.workspace = true
+legion-mesh.workspace = true
+legion-net.workspace = true
+legion-os.workspace = true
+legion-proto.workspace = true
+legion-term.workspace = true
+legion-tools.workspace = true
+legion-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+legion-core = { workspace = true, features = ["testing"] }
+legion-mesh = { workspace = true, features = ["testing"] }
+legion-wire = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
