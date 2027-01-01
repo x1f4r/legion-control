@@ -19,7 +19,8 @@ def percentile(ordered, percent):
 
 
 def number(value):
-    value = round(value, 3)
+    """Three places after the point, and small ones with three digits: one lost packet of a million shows."""
+    value = round(value, 3) if abs(value) >= 1 else float(f"{value:.3g}")
     return int(value) if value == int(value) else value
 
 

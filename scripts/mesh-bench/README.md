@@ -46,7 +46,8 @@ the network came up, also after a move. There is no name server.
 
 What a network is not: there is no IPv6 in it, so nothing can take a way the profile does not know. And
 a machine that sleeps is silent and its programs stand still, but its clocks go on. On a real laptop
-the monotonic clock stops, so a test of waking up by the clock needs a real one.
+the monotonic clock stops, so a test of waking up by the clock needs a real one. Of 100,000 packets one
+or two may come out of order, when the kernel goes on with its work on another processor.
 
 ## Writing a case
 
@@ -87,6 +88,8 @@ settings; `MACHINES=4` makes a network of four.
   that hides the machine. Both follow a move.
 - `report <metric> <unit>...` reads rows of numbers, one column for each metric, and prints the results.
 - `lib/measure.py` times a command and counts its bytes, or times Ctrl-C on a terminal.
+- `udp_serve` and `udp_run <host> <port>` from `lib/udp.sh` are the stream of the case `udp`: a server on
+  tower, and the measurement on laptop. A case that forwards `$UDP_PORT` measures the same through the mesh.
 - `$PROFILE`, `$RTT` (ms), `$RATE` (Mbit/s), `$LOSS` (%), `$WAY` and `${MACHINES[@]}` describe the network.
 
 Only what goes through `report` reaches the output, and only when the whole case has succeeded. A command
@@ -104,8 +107,9 @@ alone, as Legion counts them.
 
 `budgets.json` holds the budgets of the mesh. An entry names a case, its profiles and a metric, which
 value of the result counts (`stat`), and the limit: `max`; or `round_trips` of the profile `plus` some
-milliseconds; or `times` the value `of` another case in the same profile. `runs` is the least number of
-runs that says anything. `elsewhere` lists the budgets that take something else than this bench.
+milliseconds; or `times` the value `of` another metric in the same profile, `plus` some more. `runs` is
+the least number of runs that says anything. `elsewhere` lists the budgets that take something else than
+this bench.
 `compare.py` fails on a miss, and on a case that ran without a metric it has a budget for. With `--all`
 it also fails on a budget that was not measured.
 
@@ -116,13 +120,16 @@ The cases the budgets name, for the programs that come with the mesh:
 | `mesh-call` | `open`, a call from a new process on an open connection; `first`, the first call |
 | `mesh-terminal` | `echo` of a key; `attach`, the time and `attach-in`, the bytes until the screen is there |
 | `mesh-ctrl-c` | `prompt`, and `prompt-beside-copy` while a file is sent |
+| `mesh-udp` | `down-lost`, `up-lost`, `down-delay-p99` and `up-delay-p99`, as in `udp` |
 | `mesh-back` | `terminal` and `pipe`: from the network being up again to the first new byte |
 | `mesh-idle` | `closed`, from the end of the last stream to the end of the connection |
 | `mesh-bytes` | `sys-info-in` and `listing-in` |
 | `mesh-copy` | `tiny-out`, `tiny-in`, `tree`, `big` and `video-growth`, with the files of `lib/data.py` |
 
-The base line is ssh as it is: `ssh-cold`, `ssh-shared`, `ssh-ctrl-c`, `rsync` and `tar`, each described
-at the top of its file.
+The base line is what there is without the mesh, each described at the top of its file: `ssh-cold`,
+`ssh-shared`, `ssh-ctrl-c`, `rsync`, `tar`, and `udp`, a plain stream of 20 Mbit/s for 5 minutes in each
+direction. Of that, `down-delay` and `down-delay-p99` are the median and the 99th percentile of the delay
+of all packets of a run, one way, and `down-disordered` counts those that a later one overtook.
 
 ## What it does to the host
 

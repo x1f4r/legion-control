@@ -50,7 +50,7 @@ def limit(budget, profile, rtts, results):
     if "of" in budget:
         others = [row[budget["stat"]] for row in matching(results, budget["of"]["case"], profile, budget["of"]["metric"])]
         # The best of several runs is what has to be reached.
-        return min(others) * budget["times"] if others else None
+        return min(others) * budget["times"] + budget.get("plus", 0) if others else None
     return budget.get("max", 0) + budget.get("round_trips", 0) * rtts[profile] + budget.get("plus", 0)
 
 

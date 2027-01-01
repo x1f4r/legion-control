@@ -4,11 +4,12 @@
     sudo scripts/mesh-bench/selftest.py [profile...]      these profiles, or all of them
     sudo scripts/mesh-bench/selftest.py sizes cases       four machines; what a case can rely on
     sudo scripts/mesh-bench/selftest.py first             the first packets through a new network
+    sudo scripts/mesh-bench/selftest.py udp               the case that measures without ssh
     sudo scripts/mesh-bench/selftest.py kill              ends of runs and networks by force
     sudo scripts/mesh-bench/selftest.py together refused  several at the same time; a host that says no
     sudo scripts/mesh-bench/selftest.py baseline          ssh, for comparison with the mesh
 
-Without an argument it does all of this, in about ten minutes. Rate, delay and loss have to be within
+Without an argument it does all of this, in about 12 minutes. Rate, delay and loss have to be within
 10 % of the wanted value. It compares the network settings of the host before and after as well.
 Not for a machine that is busy: what it finds then is the other work.
 """
@@ -532,6 +533,29 @@ def check_cases():
             check(result.returncode in (1, 2) and not result.stdout and result.stderr, f"cases: run.sh {' '.join(wrong)} is refused")
 
 
+def check_udp():
+    """The stream of the case `udp` finds the loss and the delay of a line, and none where there is none."""
+    for name, wanted in profiles().items():
+        if name not in ("wan", "loss"):
+            continue
+        # Small packets, so that there are enough of them for the 10 %.
+        result = run(RUN, name, "udp", "TIME=12", "SIZE=200")
+        rows = {row["metric"]: row["max"] for row in map(json.loads, result.stdout.splitlines())}
+        check(result.returncode == 0 and len(rows) == 8, f"udp: it ran in the profile {name}{'' if len(rows) == 8 else ': ' + result.stderr}")
+        for way in ("down", "up"):
+            lost, disordered = rows.get(f"{way}-lost"), rows.get(f"{way}-disordered")
+            if wanted["loss"]:
+                near(lost, wanted["loss"], f"udp: {name}, {way}, lost", "%")
+            else:
+                check(lost == 0, f"udp: {name}, {way}, lost: {lost} %, wanted none")
+            check(disordered is not None and disordered <= 15, f"udp: {name}, {way}: {disordered} of 150,000 packets came out of order")
+            middle, most = rows.get(f"{way}-delay"), rows.get(f"{way}-delay-p99")
+            near(middle, wanted["rtt"] / 2, f"udp: {name}, {way}, delay", "ms")
+            check(middle and middle <= most < middle + 10, f"udp: {name}, {way}, 99 % of the packets take at most {most} ms")
+    result = run(RUN, "dsl", "udp")
+    check(result.returncode == 3, "udp: it does not run where 20 Mbit/s do not fit")
+
+
 # --- Several at the same time, and a host that says no -----------------------------------------------
 
 
@@ -722,6 +746,7 @@ def main(names):
         "sizes": check_sizes,
         "first": check_first,
         "cases": check_cases,
+        "udp": check_udp,
         "together": check_together,
         "refused": check_refused,
         "kill": check_kills,
