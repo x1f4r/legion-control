@@ -394,13 +394,15 @@ last use and takes no new sessions after ten.
   one of the processes there and keeps the directory it was started in busy.
 - Calls share one connection. A transfer has one to itself that later transfers use again; transfers
   at the same time each make their own, since two over one connection take longer.
-- One that was already there is waited for alone for a quarter of the connect timeout, at most 2.5 s.
-  Then a new connection is tried beside it, and the first that answers is used. So a dead one costs
-  that moment once, or twice that if the machine is gone. A machine that takes longer than that to
-  start `legion` keeps its connection and loses no time, but gains little, and starts a second one
-  for most calls. Nothing is asked before one has answered, so no call runs twice, and all of it has
-  to fit the connect timeout; a transfer waits up to 60 seconds for the first to answer, as it did
-  for the only one.
+- One that was already there is waited for alone for a quarter of the connect timeout, at most 2.5
+  s. Then a new connection is tried beside it, and the first that answers is used. So a dead one
+  costs that moment once, or twice that if the machine is gone. A caller that waits for more than
+  half a second says so on the socket (its mode becomes `0o700`) until it has an answer. If it is
+  killed before that, as by the time limit of a hook, the next caller tries a new connection at
+  once. A machine that takes longer than 2.5 s to start `legion` keeps its connection and loses no
+  time, but gains little, and starts a second one for most calls. Nothing is asked before one has
+  answered, so no call runs twice, and all of it has to fit the connect timeout; a transfer waits up
+  to 60 seconds for the first to answer, as it did for the only one.
 - The one that lost is given up by putting an empty directory in the place of its socket: sessions
   over it go on, and it ends after them. `ssh` removes its socket by name when it ends and could
   remove that of its successor, so the directory keeps the name taken for a day.
@@ -409,8 +411,8 @@ last use and takes no new sessions after ten.
   forwarding of ports, the agent, X11 or credentials, or a `LocalCommand`. The same goes for a key,
   certificate, agent, ticket cache or known hosts file named by a variable or a relative path, which
   can be another one for the next caller, for a `KnownHostsCommand` or `PKCS11Provider`, and for a
-  state directory that takes no sockets. `ssh -G` evaluates the
-  configuration, so a `Match exec` in it runs once more per call.
+  state directory that takes no sockets. `ssh -G` evaluates the configuration, so a `Match exec` in
+  it runs once more per call.
 - What a node relays for paired devices over `legion stream`, and the HTTP door's reads from other
   machines, keep connections of their own.
 

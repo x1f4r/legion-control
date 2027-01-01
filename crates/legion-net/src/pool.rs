@@ -1039,13 +1039,13 @@ impl Fleet {
                         let speaks = pipe.speaks_within(limit).await;
                         Ok::<_, ErrorBody>((pipe, speaks))
                     };
-                    let first = reuse::first(
+                    let first = found.first(
                         Box::pin(speaks(Some(&found))),
-                        reuse::head_start(SINGLE_SYSTEM_TIMEOUT),
                         Box::pin(speaks(None)),
+                        SINGLE_SYSTEM_TIMEOUT,
                         |opened| matches!(opened, Ok((_, true))),
                     );
-                    match unless_cancelled(&cancel, machine, first).await? {
+                    match unless_cancelled(&cancel, machine, Box::pin(first)).await? {
                         First::Reused(opened) => {
                             return opened.map_err(|err| err.with_machine(machine)).map(
                                 |(mut pipe, _)| {
@@ -2378,13 +2378,13 @@ impl Fleet {
             Err(_) => None,
         };
         if let Some(found) = shared.take_if(|shared| shared.was_there()) {
-            let first = reuse::first(
+            let first = found.first(
                 Box::pin(open(Some(&found))),
-                reuse::head_start(timeout),
                 Box::pin(open(None)),
+                timeout,
                 |opened| !matches!(opened, Err(OpenError::Unreachable { .. })),
             );
-            let opened = match first.await {
+            let opened = match Box::pin(first).await {
                 First::Reused(opened) => return opened,
                 First::Fresh(opened) => Some(opened),
                 First::Dead => None,

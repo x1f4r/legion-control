@@ -101,11 +101,15 @@ impl Pair {
     }
 
     fn legion_with_agent(&self, args: &[&str], agent: &str) -> Run {
+        self.tower.run_command(&mut self.command(args, agent), "")
+    }
+
+    fn command(&self, args: &[&str], agent: &str) -> Command {
         let bin = self.tower.home().join("bin");
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         let mut command = self.tower.command(args);
         command.env("PATH", path).env("SSH_AUTH_SOCK", agent);
-        self.tower.run_command(&mut command, "")
+        command
     }
 
     /// Lets `legion` on `pi` start only after so many seconds.
@@ -339,6 +343,40 @@ fn a_dead_connection_is_replaced_within_the_call() {
         work(&pair);
         assert_eq!(made(), 4, "{}", pair.sshd.logs());
     }
+}
+
+#[test]
+fn a_caller_that_is_killed_while_it_waits_warns_the_next() {
+    let Some(pair) = Pair::new() else { return };
+    pair.ask();
+    let silent = processes_of(&pair.sshd.pid().to_string());
+    assert!(!silent.is_empty());
+    Pair::signal("-STOP", &silent);
+    // A hook with a time limit, which is shorter than a dead connection is waited for.
+    let mut caller = pair
+        .command(&["meta.whoami", "--on", "pi"], "")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let [socket] = &pair.sockets()[..] else {
+        panic!("{:?}", pair.sockets())
+    };
+    let started = std::time::Instant::now();
+    while mode(socket) == 0o600 && started.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    caller.kill().unwrap();
+    caller.wait().unwrap();
+    // Nobody else may open it all the same.
+    assert_eq!(mode(socket), 0o700);
+    pair.ask();
+    assert!(
+        std::fs::symlink_metadata(socket).unwrap().is_dir(),
+        "it was given up"
+    );
+    Pair::signal("-CONT", &silent);
 }
 
 #[test]

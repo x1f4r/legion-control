@@ -24,7 +24,8 @@
 //! - **A dead connection costs a moment, not the call, and a slow machine costs nothing.** What is
 //!   opened over a connection that was already there has to answer before anything is asked of it.
 //!   If that takes long, a new connection is tried beside it and the first to answer is used (see
-//!   [`first`]). Only one that lost is given up.
+//!   [`first`]). Only one that lost is given up. A caller can be killed before that, so each one
+//!   leaves word on the socket that it waits, and the next tries a new connection at once.
 //! - **A transfer has a connection to itself**: neither the calls beside it nor another transfer
 //!   waits for its bytes. Only transfers that follow each other share one.
 
@@ -50,6 +51,9 @@ const LOCAL_LIMIT: Duration = Duration::from_secs(2);
 
 /// The longest socket path: macOS takes 103 bytes, and ssh first binds the path with 17 more.
 const LONGEST_SOCKET: usize = 103 - 17;
+
+/// How long a connection that was there may be silent before the next caller is told.
+const DOUBT: Duration = Duration::from_millis(500);
 
 /// How long after [`AGE`] the socket of a connection is removed, so that whoever chose it just
 /// before still finds it.
@@ -118,6 +122,33 @@ impl Socket {
         made.elapsed().ok()
     }
 
+    /// Whether somebody waited for the connection and did not say that it answered.
+    #[cfg(unix)]
+    fn is_doubted(&self) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::symlink_metadata(self.path())
+            .is_ok_and(|meta| meta.permissions().mode() & DOUBTED != 0)
+    }
+
+    /// Says on the socket whether the connection is in doubt. Its owner may execute it then, which
+    /// means nothing for a socket, and is gone with it.
+    #[cfg(unix)]
+    fn doubt(&self, doubted: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if doubted { 0o600 | DOUBTED } else { 0o600 };
+        if !self.is_given_up() {
+            let _ = std::fs::set_permissions(self.path(), std::fs::Permissions::from_mode(mode));
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn is_doubted(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(unix))]
+    fn doubt(&self, _doubted: bool) {}
+
     /// Whether the connection was given up, so that only its name is left.
     fn is_given_up(&self) -> bool {
         std::fs::symlink_metadata(self.path()).is_ok_and(|meta| meta.is_dir())
@@ -141,6 +172,10 @@ impl Socket {
         false
     }
 }
+
+/// The permission that [`Socket::doubt`] sets.
+#[cfg(unix)]
+const DOUBTED: u32 = 0o100;
 
 /// Every socket in `dir`.
 fn sockets(dir: &Path) -> Vec<Socket> {
@@ -170,6 +205,35 @@ impl Shared {
         ]
     }
 
+    /// Opens something over this connection, which was there, or over a new one: see [`first`].
+    /// `timeout` is that for reaching the machine.
+    pub(crate) async fn first<T>(
+        &self,
+        reused: impl Future<Output = T>,
+        fresh: impl Future<Output = T>,
+        timeout: Duration,
+        reached: impl Fn(&T) -> bool,
+    ) -> First<T> {
+        let patience = head_start(timeout);
+        let doubted = self.socket.is_doubted();
+        let alone = if doubted { Duration::ZERO } else { patience };
+        let watched = async {
+            let mut reused = pin!(reused);
+            if !doubted {
+                if let Ok(answer) = tokio::time::timeout(DOUBT, &mut reused).await {
+                    return answer;
+                }
+                self.socket.doubt(true);
+            }
+            let answer = reused.await;
+            if reached(&answer) {
+                self.socket.doubt(false);
+            }
+            answer
+        };
+        first(watched, alone, patience, fresh, &reached).await
+    }
+
     /// What to keep until the transfer over this connection is over.
     pub(crate) fn take_lane(&mut self) -> Option<FileLock> {
         self.lane.take()
@@ -192,7 +256,7 @@ impl Shared {
 
 /// How long a session over a connection that was already there is waited for alone, out of the
 /// `timeout` for reaching the machine.
-pub(crate) fn head_start(timeout: Duration) -> Duration {
+fn head_start(timeout: Duration) -> Duration {
     (timeout / 4).min(Duration::from_millis(2500))
 }
 
@@ -207,19 +271,19 @@ pub(crate) enum First<T> {
     Dead,
 }
 
-/// Opens something over the connection that was there and, when that takes longer than
-/// `head_start`, over a new one as well. Gives the first that `reached` the machine and drops the
-/// other. Silence can mean a dead connection or a machine that is slow to start `legion`, and this
+/// Opens something over the connection that was there and, when that takes longer than `alone`,
+/// over a new one as well. Gives the first that `reached` the machine and drops the other. Silence can mean a dead connection or a machine that is slow to start `legion`, and this
 /// way neither has to be told from the other. If the new one fails, the machine is most likely gone,
-/// so the silent one gets no more than another `head_start`.
-pub(crate) async fn first<T>(
+/// so the silent one gets no more than `patience`.
+async fn first<T>(
     reused: impl Future<Output = T>,
-    head_start: Duration,
+    alone: Duration,
+    patience: Duration,
     fresh: impl Future<Output = T>,
     reached: impl Fn(&T) -> bool,
 ) -> First<T> {
     let mut reused = pin!(reused);
-    if let Ok(answer) = tokio::time::timeout(head_start, &mut reused).await {
+    if let Ok(answer) = tokio::time::timeout(alone, &mut reused).await {
         return if reached(&answer) {
             First::Reused(answer)
         } else {
@@ -236,7 +300,7 @@ pub(crate) async fn first<T>(
         },
         answer = &mut fresh => {
             if !reached(&answer)
-                && let Ok(late) = tokio::time::timeout(head_start, reused).await
+                && let Ok(late) = tokio::time::timeout(patience, reused).await
                 && reached(&late)
             {
                 return First::Reused(late);
@@ -277,7 +341,8 @@ pub(crate) async fn plan(
     private_dir(&dir).ok()?;
     let agent = std::env::var_os("SSH_AUTH_SOCK").unwrap_or_default();
     let tickets = std::env::var_os("KRB5CCNAME").unwrap_or_default();
-    if is_relative(&agent) || is_relative(ticket_file(&tickets)) {
+    let provider = std::env::var_os("SSH_SK_PROVIDER").unwrap_or_default();
+    if is_relative(&agent) || is_relative(ticket_file(&tickets)) || is_relative(&provider) {
         return None;
     }
     let identity = [
@@ -285,6 +350,7 @@ pub(crate) async fn plan(
         &surroundings(),
         agent.as_encoded_bytes(),
         tickets.as_encoded_bytes(),
+        provider.as_encoded_bytes(),
         // How long one call may take to connect does not make it another connection.
         &resolved
             .lines()
@@ -402,11 +468,13 @@ fn may_share(resolved: &str) -> bool {
                 return false;
             }
             "localforward" | "remoteforward" | "dynamicforward" => return false,
-            // The agent that the environment names, which is part of the socket's name.
+            // What the environment names here is part of the socket's name.
             "identityagent" if value == "SSH_AUTH_SOCK" => {}
+            "securitykeyprovider" if matches!(value, "internal" | "$SSH_SK_PROVIDER") => {}
             "identityfile"
             | "certificatefile"
             | "identityagent"
+            | "securitykeyprovider"
             | "userknownhostsfile"
             | "globalknownhostsfile"
             | "revokedhostkeys"
@@ -529,6 +597,7 @@ mod tests {
             "controlpath none",
             "identityfile ~/.ssh/id_ed25519",
             "identityagent SSH_AUTH_SOCK",
+            "securitykeyprovider $SSH_SK_PROVIDER",
             "userknownhostsfile /home/me/.ssh/known_hosts /home/me/.ssh/known_hosts2",
         ] {
             assert!(may_share(&format!("{PLAIN}{usual}\n")), "{usual}");
@@ -553,6 +622,8 @@ mod tests {
             "certificatefile ~/.ssh/${USER}-cert.pub",
             "identityagent $AGENT",
             "identityfile SSH_AUTH_SOCK",
+            "securitykeyprovider $TOKEN",
+            "securitykeyprovider token.so",
             "pkcs11provider /usr/lib/token.so",
             "knownhostscommand /usr/bin/keys %H",
             "userknownhostsfile /home/me/known known",
@@ -703,9 +774,13 @@ mod tests {
         };
         let started = tokio::time::Instant::now();
         let head_start = Duration::from_secs(2);
-        let won = first(answer(reused), head_start, answer(fresh), |reached| {
-            *reached
-        })
+        let won = first(
+            answer(reused),
+            head_start,
+            head_start,
+            answer(fresh),
+            |reached| *reached,
+        )
         .await;
         (won, started.elapsed().as_secs())
     }
@@ -724,6 +799,47 @@ mod tests {
         assert_eq!(race(Err(4), Err(1)).await, (First::Fresh(false), 4));
         // Nor is there an answer: the machine is gone, which is not waited for until the end.
         assert_eq!(race(Ok(99), Err(1)).await, (First::Fresh(false), 5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_did_not_answer_somebody_is_not_waited_for_alone() {
+        use std::os::unix::net::UnixListener;
+        let home = tempfile::tempdir().unwrap();
+        let socket = Socket::next(home.path(), &stem(&[], Subcommand::Rpc), None);
+        let _listener = UnixListener::bind(socket.path()).unwrap();
+        let shared = Shared {
+            socket: socket.clone(),
+            found: true,
+            lane: None,
+        };
+        let answer = async |after: u64| {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            after
+        };
+        let limit = Duration::from_secs(8);
+        // A quick answer leaves no trace, and neither does a slow one.
+        for after in [100, 1900] {
+            let won = shared.first(answer(after), answer(100), limit, |_| true);
+            assert_eq!(won.await, First::Reused(after));
+            assert!(!socket.is_doubted());
+        }
+        // The caller is killed while it waits.
+        let opening = shared.first(answer(99_000), answer(100), limit, |_| true);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), opening)
+                .await
+                .is_err()
+        );
+        assert!(socket.is_doubted());
+        // The next one does not wait for the same.
+        let started = tokio::time::Instant::now();
+        let won = shared.first(answer(99_000), answer(100), limit, |_| true);
+        assert_eq!(won.await, First::Fresh(100));
+        assert!(started.elapsed() < Duration::from_millis(200));
+        // It was only slow.
+        let won = shared.first(answer(50), answer(100), limit, |_| true);
+        assert_eq!(won.await, First::Reused(50));
+        assert!(!socket.is_doubted());
     }
 
     #[test]

@@ -63,13 +63,10 @@ pub(crate) fn ssh_args_for(
     connect_timeout: Duration,
 ) -> Result<Vec<String>, ErrorBody> {
     let remote_cmd = remote_command(os, subcommand, program)?;
-    // ssh takes whole seconds. What is left of 10 s a moment later is still 10.
-    let seconds = connect_timeout.as_millis().div_ceil(1000);
-    ssh_args(
-        target,
-        u64::try_from(seconds).unwrap_or(u64::MAX),
-        &remote_cmd,
-    )
+    // ssh takes whole seconds. What is left of 10 s a moment later is still 10, but ssh should not
+    // get much more than there is, since it says more about what went wrong than whoever stops it.
+    let seconds = (connect_timeout + Duration::from_millis(250)).as_secs();
+    ssh_args(target, seconds, &remote_cmd)
 }
 
 /// Derives the command argv for `subcommand` from a `fleet.toml` `command` entry.
@@ -353,8 +350,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_is_left_of_a_second_to_connect_counts_as_one() {
-        for (left, seconds) in [(10_000, 10), (9990, 10), (1, 1), (0, 1)] {
+    fn ssh_gets_the_whole_seconds_that_are_left_to_connect() {
+        for (left, seconds) in [(10_000, 10), (9990, 10), (7490, 7), (1, 1), (0, 1)] {
             let left = Duration::from_millis(left);
             let args = ssh_args_for("pi", RemoteOs::Unix, Subcommand::Rpc, None, left).unwrap();
             assert!(
