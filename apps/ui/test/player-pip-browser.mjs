@@ -1309,7 +1309,9 @@ browserTest(
       //    list after a hidden/visible cycle.
       tracker.setStep('bullet (c): loadNextPage gated while hidden and fires on return');
       // First advance incremental renderLimit from 120 -> 200 while visible (still only page 1).
+      // The rows scrolled to above may have been near enough to the end to do that already.
       await page.evaluate(() => {
+        if (/200 of 500/.test(document.querySelector('.folder-pager')?.textContent || '')) return;
         const scroller = document.querySelector('main.main');
         scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight - 40);
       });
@@ -1465,11 +1467,14 @@ browserTest(
       );
       await tracker.waitForFn(
         page,
-        (targetPaths) =>
-          targetPaths.every((p) => {
-            const item = document.querySelector(`.list.vlist .vlist-item[data-vlist-key="${CSS.escape(p)}"]`);
-            return Boolean(item?.querySelector('.thumb img[src^="data:"]'));
-          }),
+        (targetPaths) => {
+          const bottom = document.querySelector('main.main').getBoundingClientRect().bottom;
+          const items = targetPaths
+            .map((p) => document.querySelector(`.list.vlist .vlist-item[data-vlist-key="${CSS.escape(p)}"]`))
+            // Names that took two lines pushed it out of view: then it waits until it is scrolled to.
+            .filter((item) => item && item.getBoundingClientRect().top <= bottom);
+          return items.length > 0 && items.every((item) => item.querySelector('.thumb img[src^="data:"]'));
+        },
         farDownBeforeReturn.visiblePngs,
         'far-down in-view thumbnails loaded after stale return',
       );
@@ -1485,7 +1490,15 @@ browserTest(
       const staleThumbPaths = callsAfterStaleReturn
         .filter((c) => c.tool === 'fs.thumb')
         .flatMap((c) => c.args?.paths || []);
-      for (const p of farDownBeforeReturn.visiblePngs) {
+      const stillInView2 = await page.evaluate((paths) => {
+        const bottom = document.querySelector('main.main').getBoundingClientRect().bottom;
+        return paths.filter((p) => {
+          const item = document.querySelector(`.list.vlist .vlist-item[data-vlist-key="${CSS.escape(p)}"]`);
+          return item && item.getBoundingClientRect().top < bottom;
+        });
+      }, farDownBeforeReturn.visiblePngs);
+      assert.ok(stillInView2.length > 0, 'some of the pictures far down are in view');
+      for (const p of stillInView2) {
         assert.ok(
           staleThumbPaths.includes(p),
           `In-view row at ~88% scroll must load thumbnail on return: missing ${p}`,

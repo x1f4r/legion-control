@@ -24,7 +24,7 @@ mod ios_paths;
 mod local;
 pub mod share;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1607,7 +1607,7 @@ impl TransferManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.items.push(record);
-            prune_terminal_locked(&mut guard.items)
+            self.prune_finished_locked(&mut guard.items)
         };
         self.cleanup_pruned_records(pruned).await;
 
@@ -1994,7 +1994,7 @@ impl TransferManager {
                 ));
                 ids.push(id);
             }
-            prune_terminal_locked(&mut guard.items)
+            self.prune_finished_locked(&mut guard.items)
         };
         self.cleanup_pruned_records(pruned).await;
 
@@ -2282,7 +2282,7 @@ impl TransferManager {
                 guard.items[pos].transfer.finished = Some(now_rfc3339_utc());
                 let snap = guard.items[pos].transfer.clone();
                 guard.cancelled_since_start += 1;
-                let pruned = prune_terminal_locked(&mut guard.items);
+                let pruned = self.prune_finished_locked(&mut guard.items);
                 (snap, pruned)
             };
             self.cleanup_pruned_records(pruned).await;
@@ -2857,7 +2857,7 @@ impl TransferManager {
                             rec.pending_cleanup_paths.clear();
                             rec.cleanup_part = false;
                             let done = rec.transfer.clone();
-                            let pruned = prune_terminal_locked(&mut guard.items);
+                            let pruned = self.prune_finished_locked(&mut guard.items);
                             PostFinalize::Completed {
                                 done: Box::new(done),
                                 open_after_done,
@@ -3084,7 +3084,7 @@ impl TransferManager {
                                     .filter(|p| !share::is_share_path(p));
                             }
                             guard.failed_since_start += 1;
-                            pruned = prune_terminal_locked(&mut guard.items);
+                            pruned = self.prune_finished_locked(&mut guard.items);
                         }
                     }
                 }
@@ -4672,11 +4672,17 @@ fn snapshot_transfers(items: &[TransferRecord]) -> Vec<DeviceTransfer> {
         .collect()
 }
 
-fn prune_terminal_locked(items: &mut Vec<TransferRecord>) -> Vec<TransferRecord> {
-    let terminal_count = items
-        .iter()
-        .filter(|r| r.transfer.state.is_terminal())
-        .count();
+/// Drops the oldest finished transfers past the limit. A batch in `open` still owes its notice,
+/// which counts every member, so those stay until it is given.
+fn prune_terminal_locked(
+    items: &mut Vec<TransferRecord>,
+    open: &HashSet<String>,
+) -> Vec<TransferRecord> {
+    let droppable = |r: &TransferRecord| {
+        r.transfer.state.is_terminal()
+            && r.transfer.batch.as_ref().is_none_or(|b| !open.contains(b))
+    };
+    let terminal_count = items.iter().filter(|r| droppable(r)).count();
     if terminal_count <= MAX_RETAINED_TERMINAL {
         return Vec::new();
     }
@@ -4684,7 +4690,7 @@ fn prune_terminal_locked(items: &mut Vec<TransferRecord>) -> Vec<TransferRecord>
     let mut pruned = Vec::with_capacity(to_drop);
     let mut kept = Vec::with_capacity(items.len() - to_drop);
     for rec in items.drain(..) {
-        if to_drop > 0 && rec.transfer.state.is_terminal() {
+        if to_drop > 0 && droppable(&rec) {
             to_drop -= 1;
             pruned.push(rec);
         } else {
@@ -7182,7 +7188,7 @@ mod tests {
                     cached_open: false,
                 });
             }
-            prune_terminal_locked(&mut guard.items)
+            mgr.prune_finished_locked(&mut guard.items)
         };
         assert_eq!(pruned_records.len(), 2);
         mgr.cleanup_pruned_records(pruned_records).await;

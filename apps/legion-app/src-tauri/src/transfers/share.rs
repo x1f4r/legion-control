@@ -624,7 +624,7 @@ impl TransferManager {
                 reg.open_batches.insert(batch.clone());
             }
             drop(reg);
-            let pruned = prune_terminal_locked(&mut guard.items);
+            let pruned = self.prune_finished_locked(&mut guard.items);
             ((batch, ids, count), pruned)
         };
         self.cleanup_pruned_records(pruned).await;
@@ -708,6 +708,15 @@ impl TransferManager {
         for id in failed {
             let _ = self.control(&id, TransferControlAction::Resume).await;
         }
+    }
+
+    /// [`prune_terminal_locked`] for the batches open now. Called with the queue state locked.
+    pub(super) fn prune_finished_locked(
+        &self,
+        items: &mut Vec<TransferRecord>,
+    ) -> Vec<TransferRecord> {
+        let open = lock(&self.shares).open_batches.clone();
+        prune_terminal_locked(items, &open)
     }
 
     /// Notes which batches are running and returns the notice of each batch whose last member
@@ -1776,6 +1785,39 @@ mod tests {
         assert_eq!(
             build_notification_summary(&lone).title,
             "Uploading a.jpg to tower"
+        );
+    }
+
+    #[test]
+    fn an_early_failure_in_a_long_share_is_still_counted() {
+        let member = |i: usize, state: TransferState| {
+            let mut r = new_upload_record(
+                format!("t{i}"),
+                "tower",
+                "~/Downloads",
+                PickedUploadFile {
+                    local_path: share_item_path("s-long", i),
+                    name: format!("{i}.jpg"),
+                    size: 1,
+                    mime: None,
+                },
+                "2026-12-04T00:00:00Z",
+                false,
+                Some("long".into()),
+            );
+            r.transfer.state = state;
+            r
+        };
+        let mut items = vec![member(0, TransferState::Failed)];
+        items.extend((1..500).map(|i| member(i, TransferState::Done)));
+        let open = HashSet::from(["long".to_owned()]);
+        assert!(prune_terminal_locked(&mut items, &open).is_empty());
+        let members: Vec<&DeviceTransfer> = items.iter().map(|r| &r.transfer).collect();
+        let notice = batch_notice("long", &members, "phone").unwrap();
+        assert_eq!(notice.title, "499 of 500 sent to tower");
+        assert_eq!(
+            prune_terminal_locked(&mut items, &HashSet::new()).len(),
+            300
         );
     }
 
