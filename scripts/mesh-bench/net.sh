@@ -37,6 +37,10 @@ needs() {
   done
   ((${#missing[@]} == 0)) || die "not installed: ${missing[*]}"
   [[ -f /sys/fs/cgroup/cgroup.controllers ]] || die "this needs the unified control groups (cgroup v2)"
+  local place
+  for place in /run /sys/fs/cgroup; do
+    [[ -w "$place" ]] || die "$place cannot be written here; a network needs a place in it for as long as it is up"
+  done
   # The kernel loads its modules by itself, but the kernels of some clouds come without this one.
   if [[ ! -d /sys/module/sch_netem ]] && command -v modprobe >/dev/null && ! modprobe -qn sch_netem; then
     die "this kernel has no module sch_netem; on Ubuntu it is in the package linux-modules-extra-$(uname -r)"
@@ -49,18 +53,22 @@ known() {
   profile_line "$1" >/dev/null || die "there is no profile '$1'; there are: $(awk '!/^#/ && NF { printf "%s%s", sep, $1; sep = ", " }' "$HERE/profiles.conf")"
 }
 
-# Hold the directory of a bench, made if need be, for as long as descriptor 8 stays open. Whoever
-# holds it is its supervisor. The one before may just have removed the directory under this name. To
-# ask who holds it takes the lock for a moment as well, so a supervisor gives it a second.
-hold_directory() {
-  while :; do
-    mkdir -p "$1"
+# Take the directory of a bench, made if need be. Who holds it on descriptor 8 is the only one to
+# build that bench or to clear up after it. If somebody else does, this fails at once.
+take() {
+  local _ problem=""
+  for _ in {1..50}; do
+    # Somebody may be removing the directory above it.
+    if ! problem="$(mkdir -p "$1" 2>&1)"; then sleep 0.02; continue; fi
     { exec 8<"$1"; } 2>/dev/null || continue
-    flock -w "$2" 8 || return 1
+    flock -n 8 || { exec 8<&-; return 1; }
+    # The one before may just have removed the directory under this name.
     [[ "$(stat -Lc %i /proc/self/fd/8)" == "$(stat -c %i "$1" 2>/dev/null)" ]] && return 0
   done
+  die "$1 cannot be made${problem:+: $problem}"
 }
-# Opened here, because flock would make a file under a name that has just gone.
+# Whether somebody has taken it. To ask takes the lock for a moment as well, but only with others who
+# ask. Opened here, because flock would make a file under a name that has just gone.
 held() { (exec 2>/dev/null; [[ -d "$1" ]] && exec 9<"$1" && ! flock -n -s 9); }
 
 # The control groups of a bench, with every program that may still be in them. Each bench has a name of
@@ -82,7 +90,7 @@ sweep() {
   for directory in "$STATE"/*/; do
     [[ -d "$directory" ]] || continue
     name="$(basename "$directory")"
-    (hold_directory "$STATE/$name" 0 || exit 0; remove_groups "$name"; rm -rf "${STATE:?}/$name")
+    (take "$STATE/$name" || exit 0; remove_groups "$name"; rm -rf "${STATE:?}/$name")
   done
   rmdir "$STATE" 2>/dev/null || true
 }
@@ -96,35 +104,52 @@ process_of() {
 # The process to enter a bench by, once it is built.
 keeper() { [[ -s "$STATE/$1/ready" ]] && held "$STATE/$1" && process_of "$1" keeper __keep; }
 
-# Wait for a bench that a supervisor is building.
+# Build a bench in the directory this process has just taken. A supervisor does it, and has the
+# directory from here on: with that it is decided who builds before anybody can wait for it or take it
+# down. What the supervisor has to complain about goes into the log.
+begin() {
+  local name="$1" start=(setsid)
+  # One that has an owner hears of its end from the kernel.
+  if (($# == 4)); then start=(setpriv --pdeathsig TERM setsid); fi
+  remove_groups "$name"
+  rm -rf "${STATE:?}/$name"/*
+  # Its own session, so that closing the terminal or Ctrl-C in it leaves the network alone.
+  "${start[@]}" bash "$HERE/net.sh" __supervise "$@" </dev/null >"$STATE/$name/log" 2>&1 &
+  exec 8<&-
+}
+
+# Wait for a bench while somebody builds it, and say why if it does not come up.
 await() {
-  local directory="$STATE/$1" gone=0
+  local directory="$STATE/$1" _
   for _ in {1..1200}; do
-    keeper "$1" >/dev/null && return 0
-    if [[ -s "$directory/failed" ]]; then break; fi
-    if held "$directory"; then gone=0; else gone=$((gone + 1)); fi
-    ((gone < 80)) || break
+    if keeper "$1" >/dev/null; then return 0; fi
+    if [[ -s "$directory/failed" ]] || ! held "$directory"; then break; fi
     sleep 0.025
   done
   echo "net.sh: the network '$1' did not come up:" >&2
-  cat "$directory/log" >&2 2>/dev/null || true
+  if [[ -s "$directory/log" ]]; then cat "$directory/log" >&2; else echo "it was taken down or killed meanwhile" >&2; fi
   down "$1"
   return 1
 }
 
 up() {
-  local profile="$1" machines="${2:-2}"
+  local profile="$1" machines="${2:-2}" _
   known "$profile"
   [[ "$machines" =~ ^[2-4]$ ]] || die "a network has 2 to 4 machines, not '$machines'"
-  if held "$STATE/$profile"; then
-    await "$profile" || exit 1
-    [[ "$(cat "$STATE/$profile/machines")" == "$machines" ]] || die "'$profile' is up with another number of machines; take it down first"
-    return 0
-  fi
   sweep
-  # Its own session, so that closing the terminal or Ctrl-C in it leaves the network alone.
-  setsid bash "$HERE/net.sh" __supervise "$profile" "$profile" "$machines" </dev/null >/dev/null 2>&1 &
-  await "$profile"
+  # Whoever takes the directory builds, and everybody else waits for that.
+  for _ in {1..1200}; do
+    if keeper "$profile" >/dev/null; then break; fi
+    if take "$STATE/$profile"; then
+      begin "$profile" "$profile" "$machines"
+      await "$profile" || exit 1
+      break
+    fi
+    if [[ -s "$STATE/$profile/failed" ]]; then await "$profile" || exit 1; fi
+    sleep 0.025
+  done
+  keeper "$profile" >/dev/null || die "the network '$profile' is not up"
+  [[ "$(cat "$STATE/$profile/machines")" == "$machines" ]] || die "'$profile' is up with another number of machines; take it down first"
 }
 
 down() {
@@ -149,13 +174,14 @@ enter() {
     setpriv --pdeathsig TERM bash /run/bench/lib/inside.sh "$@"
 }
 
-# The supervisor: starts the keeper, and clears up after it. With an owner it ends with that process,
-# which may be gone before this line.
+# The supervisor: starts the keeper, and clears up after it. It has got the directory from `begin`.
+# With an owner it ends with that process, which may be gone before this line.
 supervise() {
-  local name="$1" profile="$2" machines="$3" owner="${4:-}" directory="$STATE/$1" parent=""
-  [[ -z "$owner" || "$PPID" == "$owner" ]] || exit 1
+  # Not local: when a command fails, the trap runs after this function has ended.
+  name="$1" profile="$2" machines="$3" owner="${4:-}" directory="$STATE/$1" parent="" told=""
   clear_up() {
     trap '' TERM INT HUP
+    if [[ -z "$told" && ! -s "$directory/ready" ]]; then echo failed >"$directory/failed" || true; fi
     remove_groups "$name"
     if [[ -n "$parent" ]]; then wait "$parent" 2>/dev/null || true; fi
     # A network that failed to build stays readable until somebody has asked why.
@@ -163,11 +189,9 @@ supervise() {
     rm -rf "${directory:?}"
     rmdir "$STATE" 2>/dev/null || true
   }
-  hold_directory "$directory" 1 || exit 1
   trap clear_up EXIT
-  trap 'exit 143' TERM INT HUP
-  remove_groups "$name"
-  rm -rf "${directory:?}"/*
+  trap 'told=yes; exit 143' TERM INT HUP
+  [[ -z "$owner" || "$PPID" == "$owner" ]] || { told=yes; exit 1; }
   echo "$$" >"$directory/supervisor"
   echo "$machines" >"$directory/machines"
   local machine outside groups="$CGROUPS.${name}_$$_$RANDOM"
@@ -179,8 +203,7 @@ supervise() {
   setpriv --pdeathsig KILL bash -c '[[ "$PPID" == "$1" ]] && echo 0 >"$2/cgroup.procs" && shift 2 && exec "$@"' - \
     "$$" "$groups/keeper" \
     unshare --net --mount --uts --pid --fork --kill-child=KILL --mount-proc --propagation private \
-    bash "$HERE/net.sh" __keep "$groups" "$profile" "$machines" "$outside" \
-    8<&- 7>"$directory/ready" >"$directory/log" 2>&1 &
+    bash "$HERE/net.sh" __keep "$groups" "$profile" "$machines" "$outside" 8<&- 7>"$directory/ready" &
   parent=$!
   until pgrep -P "$parent" -f -- __keep >"$directory/keeper.new"; do
     kill -0 "$parent" 2>/dev/null || break
@@ -188,7 +211,6 @@ supervise() {
   done
   mv "$directory/keeper.new" "$directory/keeper"
   wait "$parent" || true
-  [[ -s "$directory/ready" ]] || echo failed >"$directory/failed"
 }
 
 # --- Inside the namespaces: the keeper builds the network ------------------------------------------

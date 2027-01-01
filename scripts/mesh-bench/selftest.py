@@ -4,6 +4,7 @@
     sudo scripts/mesh-bench/selftest.py [profile...]      these profiles, or all of them
     sudo scripts/mesh-bench/selftest.py sizes cases       four machines; what a case can rely on
     sudo scripts/mesh-bench/selftest.py kill              ends of runs and networks by force
+    sudo scripts/mesh-bench/selftest.py together refused  several at the same time; a host that says no
     sudo scripts/mesh-bench/selftest.py baseline          ssh, for comparison with the mesh
 
 Without an argument it does all of this, in about ten minutes. Rate, delay and loss have to be within
@@ -111,8 +112,10 @@ def busy(name):
 
 def leftovers(name):
     mounts = [line for line in Path("/proc/self/mountinfo").read_text().splitlines() if "legion-bench" in line or "/run/bench" in line]
-    # Somebody else may be at work with a run of their own.
-    empty = [STATE] if STATE.exists() and not any(STATE.iterdir()) else []
+    empty = []
+    with contextlib.suppress(FileNotFoundError):
+        # Somebody else may be at work with a run of their own.
+        empty = [] if any(STATE.iterdir()) else [STATE]
     return [str(path) for path in [STATE / name, *groups(name)] if path.exists()] + empty + mounts
 
 
@@ -442,6 +445,84 @@ def check_cases():
             check(result.returncode in (1, 2) and not result.stdout and result.stderr, f"cases: run.sh {' '.join(wrong)} is refused")
 
 
+# --- Several at the same time, and a host that says no -----------------------------------------------
+
+
+def all_at_once(*commands):
+    processes = [subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for command in commands]
+    return [(process.communicate(timeout=60)[1], process.returncode) for process in processes]
+
+
+def supervisors():
+    found = []
+    for process in Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            if b"__supervise" in (process / "cmdline").read_bytes():
+                found.append(process.name)
+    return found
+
+
+def check_together():
+    for profile in ("wan", "lan", "wan", "lan"):
+        ended = all_at_once(*[[NET, "up", profile]] * 3)
+        check([code for _, code in ended] == [0, 0, 0], f"together: {profile}: `up` three times at once is well each time{'' if not any(code for _, code in ended) else f': {ended}'}")
+        check(len(supervisors()) == 1, f"together: {profile}: and builds one network")
+        need(NET, "down", profile)
+        time.sleep(1.5)
+        up = need(NET, "list").split()
+        check(not up and not supervisors(), f"together: {profile}: after `down` it stays away{f', but there is {up}' if up else ''}")
+    for _ in range(3):
+        ended = all_at_once([NET, "up", "wan", "2"], [NET, "up", "wan", "3"])
+        third = run(NET, "exec", "wan", "pi", "true").returncode == 0
+        refused = [text for text, code in ended if code]
+        check(
+            len(refused) == 1 and "another number of machines" in refused[0] and (ended[1][1] == 0) == third,
+            f"together: of two sizes at once one is refused: {[code for _, code in ended]}",
+        )
+        need(NET, "down", "wan")
+        time.sleep(0.5)
+    up = subprocess.Popen([NET, "up", "wan"], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    wait_until(lambda: (STATE / "wan" / "supervisor").exists())
+    need(NET, "down", "wan")
+    told = up.communicate(timeout=60)[1]
+    check(up.returncode == 1 and "taken down" in told, f"together: who waits for a network that is taken down meanwhile is told: {told.strip()!r}")
+    # Nobody gets a network that is on its way out.
+    for _ in range(5):
+        all_at_once([NET, "up", "lan"], [NET, "down", "lan"], [NET, "up", "lan"], [NET, "list"])
+        need(NET, "up", "lan")
+        need(NET, "exec", "lan", "laptop", "true")
+        need(NET, "down", "lan")
+    check(not need(NET, "list").split() and wait_until(lambda: not supervisors()) and not leftovers("lan"), "together: up and down at once leave nothing behind in the end")
+
+
+def check_refused():
+    """A network that cannot be built ends soon, says why, and leaves nothing that goes on trying."""
+    with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="legion-probe-bench-") as directory:
+        tool = Path(directory, "mkdir")
+        tool.write_text(f"""#!/bin/sh
+case "$*" in *{GROUPS}/*) echo "mkdir: there are too many groups" >&2; exit 1 ;; esac
+exec {shutil.which("mkdir")} "$@"
+""")
+        tool.chmod(0o755)
+        full = ["env", f"PATH={directory}:{os.environ['PATH']}"]
+        # In a view of the system of their own, where a part cannot be written.
+        run_only = ["unshare", "--mount", "sh", "-c", 'mount -t tmpfs -o ro legion-probe /run && exec "$@"', "-"]
+        groups_only = ["unshare", "--mount", "sh", "-c", f'mount --bind -o ro {GROUPS} {GROUPS} && exec "$@"', "-"]
+        for what, before, text in (
+            ("/run cannot be written", run_only, "/run cannot be written"),
+            ("the control groups cannot be written", groups_only, f"{GROUPS} cannot be written"),
+            ("there can be no more control groups", full, "there are too many groups"),
+        ):
+            for command in ([NET, "up", "wan"], [RUN, "wan", "ssh-shared", "RUNS=1"]):
+                start = time.monotonic()
+                result = run(*before, *command)
+                took = time.monotonic() - start
+                last = result.stderr.strip().rpartition("\n")[2]
+                check(result.returncode == 1 and text in last and took < 10, f"refused: {what}: {Path(command[0]).name} says so after {took:.1f} s: {result.stderr.strip()!r}")
+                check(wait_until(lambda: not supervisors()), f"refused: {what}: and nothing goes on trying")
+    check(not leftovers("wan"), "refused: and nothing is left")
+
+
 # --- Ends by force ----------------------------------------------------------------------------------
 
 
@@ -534,7 +615,14 @@ def main(names):
     if os.geteuid() != 0:
         sys.exit("selftest.py: this needs root: sudo scripts/mesh-bench/selftest.py")
     wanted = profiles()
-    extra = {"sizes": check_sizes, "cases": check_cases, "kill": check_kills, "baseline": baseline}
+    extra = {
+        "sizes": check_sizes,
+        "cases": check_cases,
+        "together": check_together,
+        "refused": check_refused,
+        "kill": check_kills,
+        "baseline": baseline,
+    }
     names = names or [*wanted, *extra]
     if unknown := [name for name in names if name not in wanted and name not in extra]:
         sys.exit(f"selftest.py: unknown: {', '.join(unknown)}; there are: {', '.join([*wanted, *extra])}")

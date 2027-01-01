@@ -38,12 +38,14 @@ for name in "${cases[@]}"; do
 done
 sweep
 
-# The supervisor hears of the end of this process from the kernel, so the network goes even when
-# nobody here is left to take it away.
+# The supervisor ends with this process, so the network goes even when nobody here is left to take it
+# away.
 name="$profile.$$"
-trap 'down "$name"' EXIT
+trap 'exec 8<&-; down "$name"' EXIT
 trap 'exit 143' TERM INT HUP
-setpriv --pdeathsig TERM setsid bash "$HERE/net.sh" __supervise "$name" "$profile" "$count" "$$" </dev/null >/dev/null 2>&1 &
+# Nobody else has this name, but somebody may be looking for what others have left.
+until take "$STATE/$name"; do sleep 0.02; done
+begin "$name" "$profile" "$count" "$$"
 await "$name"
 
 status=0
