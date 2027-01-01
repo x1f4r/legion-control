@@ -23,8 +23,7 @@
 //! | `op` | Header | Reply |
 //! | --- | --- | --- |
 //! | `manifest` | `{root, checksum?, exclude?}` | one line per entry, then `{done, entries, skipped}` |
-//! | `stat` | `{path, checksum?, if_size?, if_hash?}` | `{kind, size, mode?, hash?, mtime?, partial?, …}` |
-//! | `stat_blocks` | `{path, if_size?, if_hash?}` | as `stat` with `checksum`, and `{block, blocks}` from the same reading |
+//! | `stat` | `{path, checksum?, if_size?, if_hash?, blocks?}` | `{kind, size, mode?, hash?, mtime?, partial?, …}`; with `blocks`, `{block, blocks}` from the reading that gives the hash |
 //! | `blocks` | `{path, block, length?}` | `{size, mtime, block, hashes}`: the hash of every `block` bytes of a file, or of its start |
 //! | `get` | `{path, offset?, length?}` | `{size, offset, length, mtime}`, then `length` bytes starting at `offset` |
 //! | `get_ranges` | `{path, ranges}` | as `get`, then just what the `ranges` hold |
@@ -36,7 +35,8 @@
 //!
 //! What a node may not know has an operation of its own rather than a field of an old one. A field it
 //! does not know is ignored, which would take a few ranges for the whole file, or let a relay pass
-//! on what it would have to refuse; an operation it does not know is refused.
+//! on what it would have to refuse; an operation it does not know is refused. `blocks` is a field of
+//! `stat` because an answer without them is as good: it saves asking an older node twice.
 //!
 //! Each operation is authorised as the file tool it amounts to would be (`fs.read` for what only
 //! reads, `fs.write` for `put`, `patch` and `unpack`, `fs.remove` for `delete`; a `patch`, which
@@ -97,7 +97,7 @@ use serde_json::{Value, json};
 /// The version of this exchange: a header names it, and a node refuses one it does not speak.
 pub const STREAM_PROTOCOL: u32 = 1;
 
-/// Stream capability: node knows `stat_blocks`, `blocks`, `get_ranges` and `patch`, with which a
+/// Stream capability: node knows `blocks`, `get_ranges` and `patch`, with which a
 /// file is sent as the blocks that differ from the version the destination holds.
 pub const CAP_BLOCKS: &str = "blocks";
 /// Stream capability: destination honours `if_exists` (`fail`, `skip`, `replace`, `rename`).
@@ -188,10 +188,9 @@ static STREAM_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The operations this node knows, as `unsupported` names them.
 #[cfg(feature = "move-between-places")]
-pub(crate) const OPS: [&str; 17] = [
+pub(crate) const OPS: [&str; 16] = [
     "manifest",
     "stat",
-    "stat_blocks",
     "blocks",
     "get",
     "get_ranges",
@@ -209,10 +208,9 @@ pub(crate) const OPS: [&str; 17] = [
 ];
 /// The operations this node knows, as `unsupported` names them.
 #[cfg(not(feature = "move-between-places"))]
-pub(crate) const OPS: [&str; 14] = [
+pub(crate) const OPS: [&str; 13] = [
     "manifest",
     "stat",
-    "stat_blocks",
     "blocks",
     "get",
     "get_ranges",
@@ -329,17 +327,11 @@ pub(crate) enum Op {
         if_size: Option<u64>,
         #[serde(default)]
         if_hash: Option<String>,
-    },
-    /// A `stat` with `checksum` that also says what `blocks` would of a file it hashes, which saves
-    /// reading the file once more for it. The block length is the one for the file's own size, and
-    /// a file whose hash is `if_hash` has nothing to compare.
-    #[serde(rename = "stat_blocks")]
-    StatBlocks {
-        path: String,
+        /// Also say what `blocks` would of a file that is hashed, which saves reading the file once
+        /// more for it. The block length is the one for the file's own size, and a file whose hash
+        /// is `if_hash` has nothing to compare.
         #[serde(default)]
-        if_size: Option<u64>,
-        #[serde(default)]
-        if_hash: Option<String>,
+        blocks: bool,
     },
     /// The hash of every `block` bytes of a regular file, or of its first `length` bytes.
     Blocks {
@@ -507,7 +499,6 @@ impl Op {
         match self {
             Op::Manifest { .. } => "manifest",
             Op::Stat { .. } => "stat",
-            Op::StatBlocks { .. } => "stat_blocks",
             Op::Blocks { .. } => "blocks",
             Op::Get { .. } => "get",
             Op::GetRanges { .. } => "get_ranges",
@@ -545,8 +536,9 @@ pub(crate) fn op_also_needs(op: &str) -> Option<(&'static str, Effect)> {
 /// Maps a stream header's `op` name to the file tool and effect it corresponds to.
 pub(crate) fn op_tool(op: &str) -> Option<(&'static str, Effect)> {
     match op {
-        "manifest" | "stat" | "stat_blocks" | "blocks" | "get" | "get_ranges" | "pack"
-        | "probe_read" => Some(("fs.read", Effect::Read)),
+        "manifest" | "stat" | "blocks" | "get" | "get_ranges" | "pack" | "probe_read" => {
+            Some(("fs.read", Effect::Read))
+        }
         "put" | "patch" | "unpack" | "probe_write" | "lock" => Some(("fs.write", Effect::Write)),
         "rename" => Some(("fs.move", Effect::Write)),
         "delete" => Some(("fs.remove", Effect::Destroy)),
@@ -619,7 +611,7 @@ pub(crate) struct StatReply {
     /// Whether the path as given (before following the final link) is a symbolic link.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_symlink: bool,
-    /// With `stat_blocks`, the file's blocks as [`BlocksReply::hashes`] has them, when it was hashed
+    /// With `blocks`, the file's blocks as [`BlocksReply::hashes`] has them, when it was hashed
     /// and has another hash than the request named, and how long each of them is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<String>,
@@ -1683,7 +1675,7 @@ fn parse_header_bytes(line: &[u8]) -> Result<(Header, Value), ErrorBody> {
             ErrorCode::InvalidArgs,
             format!("The stream's header does not name an operation it can do: {error}."),
         )
-        .with_hint("op is one of manifest, stat, stat_blocks, blocks, get, get_ranges, put, patch, pack, unpack, delete, relay and tunnel.")
+        .with_hint("op is one of manifest, stat, blocks, get, get_ranges, put, patch, pack, unpack, delete, relay and tunnel.")
     })?;
     validate_op_enabled(&header.op)?;
     let mut recorded = value;
@@ -2333,6 +2325,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             checksum,
             if_size,
             if_hash,
+            blocks,
         } => stat(
             host,
             config,
@@ -2343,24 +2336,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             checksum,
             if_size,
             if_hash.as_deref(),
-            false,
-            output,
-        ),
-        Op::StatBlocks {
-            path,
-            if_size,
-            if_hash,
-        } => stat(
-            host,
-            config,
-            acts_as,
-            options,
-            grant,
-            &path,
-            true,
-            if_size,
-            if_hash.as_deref(),
-            true,
+            blocks,
             output,
         ),
         Op::Blocks {
@@ -2726,29 +2702,16 @@ fn stat<W: Write>(
         let hash = checksum && if_size.is_none_or(|size| size == found.len());
         // Derived here, so that whoever asks need not know the size first.
         let block = block_len(found.len());
-        let (listed, read) = busy(output, || {
-            // A file of one block, and one that cannot be read in blocks, is hashed as it is without
-            // them.
-            let read = (with_blocks && hash && found.len() > block)
-                .then(|| FileBlocks::read_whole(&path, block).ok().flatten())
-                .flatten();
-            let options = ManifestOptions {
-                checksum: hash && read.is_none(),
-                exclude: Vec::new(),
-            };
-            legion_xfer::manifest::build(&path, &options).map(|listed| (listed, read))
+        let (entry, read) = busy(output, || {
+            // A file of one block is hashed as it is without them.
+            look_at_file(&path, hash, || {
+                (with_blocks && found.len() > block)
+                    .then(|| FileBlocks::read_whole(&path, block).ok().flatten())
+                    .flatten()
+            })
         })?
         .map_err(xfer_error)?;
-        let entry = listed.entries.into_iter().next();
-        // Both must be of the same state of the file, or it goes without a hash, as one that
-        // cannot be read does.
-        let (blocks, whole) = read
-            .filter(|(blocks, _)| {
-                entry
-                    .as_ref()
-                    .is_some_and(|entry| (entry.size, entry.mtime) == (blocks.size, blocks.mtime))
-            })
-            .unzip();
+        let (blocks, whole) = read.unzip();
         let blocks = blocks.filter(|_| whole != expected_hash);
         StatReply {
             kind: "file".to_owned(),
@@ -2793,6 +2756,36 @@ fn stat<W: Write>(
     } else {
         reply(output, &answer)
     }
+}
+
+/// A file's blocks, and the hash of the whole from the same reading.
+type ReadWhole = (FileBlocks, Hash);
+
+/// What a manifest says of the file at `path`, and what `read` found in it if both are of the same
+/// state of the file. One that could not be read in blocks, or changed meanwhile, if only its time,
+/// is hashed without them.
+fn look_at_file(
+    path: &Path,
+    hash: bool,
+    read: impl FnOnce() -> Option<ReadWhole>,
+) -> legion_xfer::Result<(Option<Entry>, Option<ReadWhole>)> {
+    let list = |checksum| {
+        let options = ManifestOptions {
+            checksum,
+            exclude: Vec::new(),
+        };
+        legion_xfer::manifest::build(path, &options).map(|listed| listed.entries.into_iter().next())
+    };
+    if hash && let Some(read) = read() {
+        let entry = list(false)?;
+        if entry
+            .as_ref()
+            .is_some_and(|entry| (entry.size, entry.mtime) == (read.0.size, read.0.mtime))
+        {
+            return Ok((entry, Some(read)));
+        }
+    }
+    Ok((list(hash)?, None))
 }
 
 /// Refuses a block length that no list of hashes is made for.
@@ -5577,6 +5570,37 @@ mod tests {
         case_insensitive: true,
         unicode_normalizing: true,
     };
+
+    /// Hashing a big file takes a while. When only its time changes meanwhile it still has the hash it
+    /// has without blocks, and when it is written to, the one of what it holds then.
+    #[test]
+    fn a_file_that_changes_while_its_blocks_are_read_is_still_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        let block = MIN_BLOCK_LEN;
+        let old = vec![1; 3 * usize::try_from(block).unwrap()];
+        let new = vec![2; old.len()];
+        for (after, meanwhile) in [(&old, None), (&old, Some(&old)), (&new, Some(&new))] {
+            fs::write(&path, &old).unwrap();
+            let (entry, read) = look_at_file(&path, true, || {
+                let read = FileBlocks::read_whole(&path, block).unwrap();
+                if let Some(data) = meanwhile {
+                    fs::write(&path, data).unwrap();
+                    let time = SystemTime::now() + Duration::from_secs(60);
+                    let file = fs::File::options().write(true).open(&path).unwrap();
+                    file.set_modified(time).unwrap();
+                }
+                read
+            })
+            .unwrap();
+            assert_eq!(read.is_some(), meanwhile.is_none());
+            let entry = entry.unwrap();
+            let hash = read.map(|(_, hash)| hash).or(entry.hash);
+            assert_eq!(hash, Some(legion_xfer::hash::hash_bytes(after)));
+            let (now, _) = look_at_file(&path, false, || None).unwrap();
+            assert_eq!(entry.mtime, now.unwrap().mtime);
+        }
+    }
 
     /// Released apps count these lines over all of a `put`, its upload included, and give up at the
     /// 61st. A node that wrote one every 10 seconds, and did not ask, set the measure.
