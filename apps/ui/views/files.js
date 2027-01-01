@@ -1709,8 +1709,11 @@ function changeSearch(route, patch) {
 /** When the first letter opened the results. Their own field goes on from there. */
 let searchOpenedAt = 0;
 
-/** The search of a folder, or of every machine: it asks while it is typed, wherever it stands. */
-function SearchField({ route, machine = null, path = null, name = null, label = null, onNavigate }) {
+/**
+ * The search of a folder, or of every machine: it asks while it is typed, wherever it stands.
+ * `leaves`: the results are another screen with a field of its own.
+ */
+function SearchField({ route, machine = null, path = null, name = null, label = null, leaves = false, onNavigate }) {
   const open = route.view === 'search' && (route.machine || null) === machine;
   const asked = (open && route.query?.q) || '';
   const ref = useRef(null);
@@ -1736,7 +1739,11 @@ function SearchField({ route, machine = null, path = null, name = null, label = 
       onInput=${(e) => {
         const q = e.target.value;
         if (open) changeSearch(route, { q });
-        else if (q.trim()) search(q);
+        // Another field cannot go on with a letter that a keyboard is still putting together.
+        else if (q.trim() && !(leaves && e.isComposing && window.matchMedia('(pointer: fine)').matches)) search(q);
+      }}
+      oncompositionend=${(e) => {
+        if (leaves && e.target.value.trim()) search(e.target.value);
       }}
       onKeyDown=${(e) => {
         if (e.key !== 'Enter' || open) return;
@@ -1784,6 +1791,8 @@ function SearchChips({ route, caps, onMore }) {
 
 /** In a wide window: where this is, a search of it, list or grid, and the folder's menu. */
 function FolderTools({ machine, path, crumbs, mode, search, onNavigate, onMode, onMore }) {
+  // Its results go on in the same field. A new one would break off a word still being composed.
+  if (!crumbs) return html`<div class="files-wide-tools">${search}</div>`;
   return html`
     <div class="files-wide-tools">
       <${FolderPath} machine=${machine} path=${path} crumbs=${crumbs} onNavigate=${onNavigate} withSelect=${false} />
@@ -3547,6 +3556,8 @@ export function FilesSearchView({
   const [hits, setHits] = useState({});
   const [searchRev, setSearchRev] = useState(0);
   const lastSearchRef = useRef('');
+  /** Runs the open search on the machines named. */
+  const searchRef = useRef(null);
   const refreshResolversRef = useRef([]);
 
   const checkOffRef = useRef(null);
@@ -3701,24 +3712,26 @@ export function FilesSearchView({
       return { ...rest, entries: [...first.entries, ...rest.entries.filter((entry) => !seen.has(entry.path))] };
     };
 
-    Promise.all(
-      machineOrder.map(async (mName) => {
-        const show = (hit) => {
-          if (ctrl.signal.aborted) return;
-          setHits((prev) => {
-            const next = { ...prev[mName], searching: false, ...hit };
-            // Half an answer does not take away what was found before.
-            if (hit.searching && prev[mName]?.entries?.length > 0) next.entries = prev[mName].entries;
-            return { ...prev, [mName]: next };
-          });
-        };
-        try {
-          show(await searchMachine(mName, show));
-        } catch (error) {
-          show({ error });
-        }
-      }),
-    ).then(() => {
+    searchRef.current = (names) =>
+      Promise.all(
+        names.map(async (mName) => {
+          const show = (hit) => {
+            if (ctrl.signal.aborted) return;
+            setHits((prev) => {
+              const next = { ...prev[mName], searching: false, error: null, ...hit };
+              // Half an answer does not take away what was found before.
+              if (hit.searching && prev[mName]?.entries?.length > 0) next.entries = prev[mName].entries;
+              return { ...prev, [mName]: next };
+            });
+          };
+          try {
+            show(await searchMachine(mName, show));
+          } catch (error) {
+            show({ error });
+          }
+        }),
+      );
+    searchRef.current(machineOrder).then(() => {
       if (!ctrl.signal.aborted) settle();
     });
 
@@ -3749,6 +3762,7 @@ export function FilesSearchView({
   }, []);
 
   const failed = machineOrder.filter((mName) => hits[mName]?.error);
+  const again = failed.filter((mName) => canAskAgain(hits[mName].error));
   const answered = machineOrder.filter((mName) => hits[mName]?.entries && !hits[mName].error);
   const withMatches = machineOrder.filter((mName) => hits[mName]?.entries?.length > 0);
   const totalMatches = withMatches.reduce((sum, mName) => sum + hits[mName].entries.length, 0);
@@ -3788,12 +3802,13 @@ export function FilesSearchView({
   return html`
     <div>
       ${failed.length > 0
-        ? html`<${Notice}
-            error=${hits[failed[0]].error}
+        ? html`<${UnreadNotice}
+            error=${hits[again[0] || failed[0]].error}
             title=${`Could not search ${joinNames(failed)}.`}
             hint=${failed.length === 1 ? plainErrorMessage(hits[failed[0]].error, '', { technical }) : null}
             technical=${technical}
-            onRetry=${failed.some((mName) => canAskAgain(hits[mName].error)) ? () => setSearchRev((n) => n + 1) : null}
+            onRetry=${() => setSearchRev((n) => n + 1)}
+            onAsk=${() => searchRef.current(again)}
           />`
         : null}
       ${nothingYet
@@ -5686,6 +5701,7 @@ export function FilesView({
             path=${resolvedFolderPath}
             name=${name}
             label="Search"
+            leaves=${inMachine}
             onNavigate=${navigateHref}
           />
         `}
@@ -5756,14 +5772,16 @@ export function FilesView({
       // A search of every machine is typed on the left, where it began.
       rightTools = route.machine
         ? html`
-            <div class="files-wide-tools">
-              <${SearchField}
-                route=${route}
-                machine=${route.machine}
-                name=${folderDisplayName(route.path, { technical })}
-                onNavigate=${navigateHref}
-              />
-            </div>
+            <${FolderTools}
+              search=${html`
+                <${SearchField}
+                  route=${route}
+                  machine=${route.machine}
+                  name=${folderDisplayName(route.path, { technical })}
+                  onNavigate=${navigateHref}
+                />
+              `}
+            />
           `
         : null;
       rightLabel = route.machine

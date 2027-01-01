@@ -14,6 +14,7 @@ import {
 import { machineRefused } from '../lib/activity.js';
 import { routeHref } from '../lib/route.js';
 import { formatPairSyncNotice } from '../lib/settings.js';
+import { mayWake } from '../lib/wake.js';
 import { keepState } from './kept.js';
 import { MachineDetail, MachineTabs } from './machine.js';
 import { MachineState, useNow } from './machine-overview.js';
@@ -91,17 +92,17 @@ function OnRow({ machine, selected, showMetrics, samples, windowMs, stepMs, now 
   `;
 }
 
-function OffRow({ machine, selected, canWake, wakePending, now, onEnsureAwake }) {
+function OffRow({ machine, selected, allowedSet, wakePending, now, onEnsureAwake }) {
   const href = routeHref({ section: 'machines', machine: machine.name, tab: 'overview' });
   const refused = machineRefused(machine);
-  const mayWake = machine.canWake && canWake && !refused;
+  const wakeable = mayWake(machine, allowedSet);
   // An open machine offers it in its own pane.
-  const showWake = mayWake && !wakePending && !selected;
+  const showWake = wakeable && !wakePending && !selected;
   // The group says "No access" for all of them.
   const state = refused && !wakePending ? null : formatMachineRowState(machine, now, { wakePending });
 
   function handleOpen(e) {
-    if (mayWake && onEnsureAwake) {
+    if (wakeable && onEnsureAwake) {
       e.preventDefault();
       onEnsureAwake(machine, {
         kind: 'screen',
@@ -151,7 +152,7 @@ function FleetRows({
   selectedName,
   showMetrics,
   refreshMs,
-  canWake,
+  allowedSet,
   wakePendingSet,
   onEnsureAwake,
   link,
@@ -197,7 +198,7 @@ function FleetRows({
                     key=${m.name}
                     machine=${m}
                     selected=${m.name === selectedName}
-                    canWake=${canWake}
+                    allowedSet=${allowedSet}
                     wakePending=${Boolean(wakePendingSet?.has(m.name))}
                     now=${now}
                     onEnsureAwake=${onEnsureAwake}
@@ -259,7 +260,6 @@ export function MachinesView({
   onCommandRunsChange,
 }) {
   const machines = snapshot?.machines || [];
-  const canWake = !allowedSet || allowedSet.has('power.wake');
   const showMetrics = settings?.showMetrics !== false;
   const showOffline = settings?.showOffline !== false;
   const syncBanner = formatPairSyncNotice(pairNotice, Boolean(settings?.technical));
@@ -359,7 +359,7 @@ export function MachinesView({
                 selectedName=${wide ? selectedName : null}
                 showMetrics=${showMetrics}
                 refreshMs=${(settings?.refreshSeconds || 0) * 1000}
-                canWake=${canWake}
+                allowedSet=${allowedSet}
                 wakePendingSet=${wakePendingSet}
                 onEnsureAwake=${onEnsureAwake}
                 link=${link}

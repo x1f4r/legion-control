@@ -4,11 +4,17 @@
 // files, sending or moving a file to or from it, running an action or a command on it).
 // Two waiters for the same machine share one wake and one sheet.
 
+import { machineRefused } from './activity.js';
+
 export const WAKE_POLL_INTERVAL_MS = 3_000;
 export const WAKE_TIMEOUT_MS = 180_000;
 export const WAKE_ELAPSED_TICK_MS = 1_000;
 
 const FORGETTABLE_KINDS = new Set(['screen', 'files', 'wake']);
+
+/** Whether this device can wake `machine`. One that refuses this device is on already. */
+export const mayWake = (machine, allowedSet) =>
+  Boolean(machine?.canWake) && !machineRefused(machine) && (!allowedSet || allowedSet.has('power.wake'));
 
 /**
  * Formats the plain "Then: ..." line for the wake prompt sheet from the first waiter.
@@ -105,13 +111,6 @@ export function createWakeController({
       return list.find((m) => m.name === machineOrName.name) || machineOrName;
     }
     return null;
-  }
-
-  function canUseWake(machine) {
-    if (!machine?.canWake) return false;
-    const allowed = getAllowedSet();
-    if (allowed && !allowed.has('power.wake')) return false;
-    return true;
   }
 
   function pickWakeRunner(targetName) {
@@ -363,7 +362,7 @@ export function createWakeController({
       return { awake: true, woke: false };
     }
 
-    if (!canUseWake(machine)) {
+    if (!mayWake(machine, getAllowedSet())) {
       return { awake: false, canWake: false };
     }
 

@@ -295,6 +295,19 @@ accessTest('files are searched as they are typed in a wide window, and the field
     await page.goBack();
     await page.waitForFunction((h) => decodeURIComponent(window.location.hash) === h, hash);
   }
+
+  // A word that the keyboard is still putting together goes on in the results.
+  const keyboard = await page.context().newCDPSession(page);
+  for (const hash of ['#/files/tower/~', '#/machines/tower/files']) {
+    await open(hash, 'multi');
+    await page.getByLabel('Search in Home').click();
+    for (const text of ['b', 'be', 'beach']) {
+      await keyboard.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+    }
+    await keyboard.send('Input.insertText', { text: 'beach' });
+    await page.getByRole('link', { name: /Beach\.mp4/ }).first().waitFor();
+    assert.match(page.url(), /q=beach$/, hash);
+  }
 });
 
 accessTest('a phone that is turned keeps the search, the place in a list and the open log', PHONE, async (page, open) => {
@@ -355,6 +368,16 @@ accessTest('what could not be read comes by itself once it can', PHONE, async (p
     await page.locator('main .list').waitFor();
     assert.equal(await page.locator('.notice').count(), 0);
   }
+
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = ['pi:fs.find'];
+  });
+  await open('#/files/@search?q=beach', 'multi');
+  await page.getByText('Could not search pi.').waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = [];
+  });
+  await page.getByText('Could not search pi.').waitFor({ state: 'detached', timeout: 9000 });
 
   // One that refuses is not asked again, and does not keep the others from it.
   await page.evaluate(() => {

@@ -79,7 +79,7 @@ import {
   isSafeForAutoInstall,
   shouldCheckOnResume,
 } from './lib/updates.js';
-import { createWakeController, setDefaultWakeController } from './lib/wake.js';
+import { createWakeController, mayWake, setDefaultWakeController } from './lib/wake.js';
 import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageScreen, SettingsView } from './lazy.js';
 import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
@@ -2199,8 +2199,7 @@ function App() {
             const targetMachine = (snapshotRef.current?.machines || []).find(
               (m) => m.name === parsed.machine,
             );
-            const canWake = !allowedSetRef.current || allowedSetRef.current.has('power.wake');
-            if (targetMachine && !targetMachine.reachable && targetMachine.canWake && canWake) {
+            if (targetMachine && !targetMachine.reachable && mayWake(targetMachine, allowedSetRef.current)) {
               wakeControllerRef.current?.ensureAwake(targetMachine, {
                 kind: 'files',
                 label: 'open its files',
@@ -2447,7 +2446,7 @@ function App() {
     inMachinePhone &&
     route.tab === 'command' &&
     mayCommand(allowedSet) &&
-    Boolean(selectedMachine?.reachable || (selectedMachine?.canWake && (!allowedSet || allowedSet.has('power.wake'))));
+    Boolean(selectedMachine?.reachable || mayWake(selectedMachine, allowedSet));
   const filesRoute = useMemo(() => filesRouteOf(route), [route]);
   const isPhoneMachineFiles =
     inMachinePhone && route.tab === 'files' && Boolean(selectedMachine?.reachable);
