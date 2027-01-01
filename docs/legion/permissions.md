@@ -59,8 +59,10 @@ role = "editor"
 - **A rule this version cannot read never widens access.** A newer version can add effects or kinds of
   rules, and a synced `policy.toml` can hold them before every machine is updated. Under `allow` such
   a rule grants nothing. Under `deny` it refuses the whole role, since nobody can say here what it was
-  meant to keep out. A misspelt rule is treated the same way. `legion meta.doctor` lists each of them
-  (`policy.unread`).
+  meant to keep out. A misspelt rule is treated the same way, so `config.write` refuses a
+  `policy.toml` that gains such a rule and names it, unless `accept_unread=true` says that it is
+  meant. `fleet.sync` carries it on, since another machine can be a version ahead, and warns of what
+  it costs. `legion meta.doctor` lists each of them (`policy.unread`).
 
 ## Effects and what each promises
 

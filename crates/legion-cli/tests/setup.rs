@@ -55,6 +55,10 @@ fn main() -> ExitCode {
             config_write_and_sync_validate_tools_d_strictly,
         ),
         (
+            "a_misspelt_policy_rule_is_refused_when_written_and_said_when_synced",
+            a_misspelt_policy_rule_is_refused_when_written_and_said_when_synced,
+        ),
+        (
             "fleet_sync_expect_absent_race_directional_status_and_only_one_side",
             fleet_sync_expect_absent_race_directional_status_and_only_one_side,
         ),
@@ -1458,6 +1462,95 @@ fn config_write_and_sync_validate_tools_d_strictly() {
             .join("demo.greet.toml")
             .exists()
     );
+}
+
+fn a_misspelt_policy_rule_is_refused_when_written_and_said_when_synced() {
+    const KNOWN: &str = "[principals.phone]\nrole = \"ops\"\n\n\
+         [roles.ops]\nallow = [\"*\"]\ndeny = [\"effect:destroy\"]\n";
+    let misspelt = KNOWN.replace("destroy", "destory");
+
+    let laptop = Home::new();
+    let pi = Home::new();
+    laptop.write_config("node.toml", "name = \"laptop\"\n");
+    pi.write_config("node.toml", "name = \"pi\"\n");
+    laptop.write_config(
+        "fleet.toml",
+        &format!("[machines.pi]\ncommand = {}\n", toml_argv(&run_argv(&pi))),
+    );
+    for home in [&laptop, &pi] {
+        home.write_config("policy.toml", KNOWN);
+    }
+    let policy_of = |home: &Home| fs::read_to_string(config_dir(home).join("policy.toml")).unwrap();
+    let mut rpc = laptop.caller();
+    let mut write = |content: &str, more: &[&str]| {
+        let content = format!("content={content}");
+        let mut args = vec!["config.write", "document=policy.toml", &content];
+        args.extend_from_slice(more);
+        let run = rpc.run(&args);
+        (run.code, run.json())
+    };
+    let says_what_it_costs = |reply: &Value| {
+        let warnings = reply["warnings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"));
+        assert_eq!(warnings.len(), 1, "{reply}");
+        let text = warnings[0].as_str().unwrap();
+        for part in ["\"effect:destory\"", "the role ops is refused as a whole"] {
+            assert!(text.contains(part), "{part}: {reply}");
+        }
+    };
+
+    // Written here or on another machine: refused before anything is replaced, and by name.
+    for (on, home) in [(&[][..], &laptop), (&["--on", "pi"][..], &pi)] {
+        let (code, error) = write(&misspelt, on);
+        assert_eq!(code, 1, "{error}");
+        assert_eq!(error["code"], json!("invalid_args"), "{error}");
+        let message = error["message"].as_str().unwrap();
+        for part in ["\"effect:destory\"", "ops", "deny", "read, write"] {
+            assert!(message.contains(part), "{part}: {error}");
+        }
+        assert!(error["hint"].as_str().unwrap().contains("accept_unread"));
+        assert_eq!(policy_of(home), KNOWN);
+    }
+    assert_eq!(laptop.run(&["meta.version", "--as", "phone"]).code, 0);
+    let (code, reply) = write(KNOWN, &[]);
+    assert_eq!((code, reply.get("warnings")), (0, None), "{reply}");
+
+    // Whoever means it can say so, and is told what it costs. From then on the rule is part of
+    // the file, which does not get in the way of another change.
+    let (code, reply) = write(&misspelt, &["accept_unread=true"]);
+    assert_eq!(code, 0, "{reply}");
+    says_what_it_costs(&reply);
+    let changed = format!("{misspelt}\n[roles.observer]\nallow = [\"effect:read\"]\n");
+    let (code, reply) = write(&changed, &[]);
+    assert_eq!(code, 0, "{reply}");
+    says_what_it_costs(&reply);
+    let (code, error) = write(&changed.replace("effect:read", "effect:raed"), &[]);
+    assert_eq!(code, 1, "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("raed"), "{error}");
+    assert!(!message.contains("destory"), "only the new one: {error}");
+
+    // A sync carries it on, since it can come from a machine that is a version ahead, and says so.
+    let mut sync = |args: &[&str]| {
+        let mut full = vec!["fleet.sync", "documents=[\"policy.toml\"]", "force=true"];
+        full.extend_from_slice(args);
+        let run = rpc.run(&full);
+        assert_eq!(run.code, 0, "{}", run.stdout);
+        run.json()["results"]["pi"]["policy.toml"].clone()
+    };
+    let pushed = sync(&["direction=push"]);
+    assert_eq!(pushed["status"], json!("pushed"), "{pushed}");
+    says_what_it_costs(&pushed);
+    assert_eq!(policy_of(&pi), changed);
+
+    laptop.write_config("policy.toml", KNOWN);
+    for (dry_run, left) in [("dry_run=true", KNOWN), ("dry_run=false", &changed)] {
+        let pulled = sync(&["direction=pull", "from=pi", dry_run]);
+        assert_eq!(pulled["status"], json!("pulled"), "{pulled}");
+        says_what_it_costs(&pulled);
+        assert_eq!(policy_of(&laptop), left);
+    }
 }
 
 fn fleet_sync_expect_absent_race_directional_status_and_only_one_side() {

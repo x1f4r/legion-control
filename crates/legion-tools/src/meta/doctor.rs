@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use legion_core::Ctx;
 use legion_core::config::NodeFile;
-use legion_core::policy::{OWNER, Policy, Role};
+use legion_core::policy::{OWNER, Policy, Role, describe_unread_rules};
 use legion_core::proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_os::run::{RunOptions, run};
 use legion_os::sandbox::{SandboxReport, dev_unsandboxed_override_active};
@@ -30,9 +30,6 @@ const FLEET_PING_TIMEOUT_S: f64 = 5.0;
 
 /// Maximum number of matching `exec` tool names shown per role in `meta.doctor`.
 const MAX_NAMED_EXEC_TOOLS: usize = 5;
-
-/// Maximum number of policy rules that cannot be read shown in `meta.doctor`.
-const MAX_NAMED_UNREAD_RULES: usize = 8;
 
 /// Unique sentinel wrapping `$PATH` in login-shell probe output so profile banners are ignored.
 const PATH_MARKER: &str = "__LEGION_LOGIN_PATH__";
@@ -582,34 +579,13 @@ pub fn check_policy_unread_rules(policy: &Policy) -> Option<Check> {
     if unread.is_empty() {
         return None;
     }
-    let mut found: Vec<String> = unread
-        .iter()
-        .take(MAX_NAMED_UNREAD_RULES)
-        .map(|(role, list, unread)| {
-            let cost = if *list == "deny" {
-                format!("the role {role} is refused as a whole")
-            } else {
-                "it grants nothing".to_owned()
-            };
-            format!(
-                "{list} rule {:?} of the role {role}, so {cost} ({})",
-                unread.rule, unread.reason
-            )
-        })
-        .collect();
-    if unread.len() > found.len() {
-        found.push(format!("and {} more", unread.len() - found.len()));
-    }
     Some(Check {
         id: "policy.unread".to_owned(),
         group: CheckGroup::Health,
         name: "policy rules".to_owned(),
         ok: true,
         warning: true,
-        detail: format!(
-            "policy.toml has rules this version of legion cannot read: {}.",
-            found.join("; ")
-        ),
+        detail: describe_unread_rules(&unread),
         hint: Some(
             "Update legion on this machine if a newer version wrote the rule. Otherwise correct it in policy.toml."
                 .to_owned(),

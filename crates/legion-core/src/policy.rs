@@ -273,6 +273,33 @@ impl From<RoleEntry> for Role {
     }
 }
 
+/// How many rules [`describe_unread_rules`] names before it only counts them.
+const MAX_NAMED_UNREAD_RULES: usize = 8;
+
+/// Says of rules out of [`Policy::unread_rules`] which they are, what each costs and why it cannot
+/// be read: one under `allow` grants nothing, and one under `deny` refuses its role.
+pub fn describe_unread_rules(rules: &[(&str, &'static str, &UnreadRule)]) -> String {
+    let mut named: Vec<String> = rules
+        .iter()
+        .take(MAX_NAMED_UNREAD_RULES)
+        .map(|(role, list, UnreadRule { rule, reason })| {
+            let cost = if *list == "deny" {
+                format!("the role {role} is refused as a whole")
+            } else {
+                "it grants nothing".to_owned()
+            };
+            format!("{list} rule {rule:?} of the role {role}, so {cost} ({reason})")
+        })
+        .collect();
+    if rules.len() > named.len() {
+        named.push(format!("and {} more", rules.len() - named.len()));
+    }
+    format!(
+        "policy.toml has rules this version of legion cannot read: {}.",
+        named.join("; ")
+    )
+}
+
 /// Why a principal may do nothing at all, see [`Policy::refused_role`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusedRole {
