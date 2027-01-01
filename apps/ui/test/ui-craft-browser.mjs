@@ -55,8 +55,8 @@ function buildButtonFixtureHtml() {
     <button type="button" class="update-note-dismiss" data-kind="update-note-dismiss" data-uses-before="1" aria-label="Dismiss">×</button>
   </div>
   <div class="seg" style="width:180px;">
-    <button type="button" aria-pressed="false" data-kind="seg-btn">List</button>
-    <button type="button" aria-pressed="true" data-kind="seg-btn-pressed">Grid</button>
+    <button type="button" role="radio" aria-checked="false" data-kind="seg-btn">List</button>
+    <button type="button" role="radio" aria-checked="true" data-kind="seg-btn-pressed">Grid</button>
   </div>
   <div class="tabs" id="fixture-tabs" style="width:260px;">
     <button type="button" aria-selected="false" data-kind="tabs-btn">Overview</button>

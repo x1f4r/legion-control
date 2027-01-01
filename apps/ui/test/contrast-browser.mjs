@@ -25,11 +25,11 @@ browserTest('a contrast theme still shows what is chosen, on and full', async ()
       await page.goto(`${server.url}/?mock=multi#/settings/appearance`);
       await page.locator('.seg button').first().waitFor();
       const canvas = (await look('body')).ground;
-      const chosen = await look('.seg button[aria-pressed="true"]');
-      assert.notEqual(chosen.ground, (await look('.seg button[aria-pressed="false"]')).ground, colorScheme);
+      const chosen = await look('.seg button[aria-checked="true"]');
+      assert.notEqual(chosen.ground, (await look('.seg button[aria-checked="false"]')).ground, colorScheme);
       assert.notEqual(chosen.ground, chosen.ink, colorScheme);
       assert.equal(
-        await page.locator('.seg button[aria-pressed="true"]').first()
+        await page.locator('.seg button[aria-checked="true"]').first()
           .evaluate((node) => getComputedStyle(node).getPropertyValue('forced-color-adjust')),
         'none',
         'the system would paint a plate behind the text',
@@ -43,7 +43,7 @@ browserTest('a contrast theme still shows what is chosen, on and full', async ()
       const swatches = await page.locator('.swatch').evaluateAll((nodes) =>
         nodes.map((node) => getComputedStyle(node).backgroundColor));
       assert.equal(new Set(swatches).size, swatches.length, 'every accent shows its own colour');
-      assert.notEqual((await look('.swatch[aria-pressed="true"]')).outline, 'none');
+      assert.notEqual((await look('.swatch[aria-checked="true"]')).outline, 'none');
 
       await page.goto(`${server.url}/?mock=multi#/machines/tower`);
       await page.locator('.meter i').first().waitFor();

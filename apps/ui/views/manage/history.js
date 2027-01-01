@@ -3,6 +3,7 @@
 import { html, useMemo, useState } from '../../vendor/preact-htm.js';
 import { describeCaller, groupByDay, mergeHistory, timeOfDay } from '../../lib/manage.js';
 import { formatDurationMs } from '../../lib/format.js';
+import { Choices } from '../common.js';
 import { Gaps, MachineSelect, useFleetRead, Waiting } from './parts.js';
 
 const SHOWS = [
@@ -42,15 +43,10 @@ export function HistoryScreen({ item = null, capsStore, snapshot, tools, technic
   return html`
     <div class="manage">
       <div class="manage-filter">
-        <div class="seg" role="group" aria-label="Show">
-          ${SHOWS.map(
-            (o) => html`<button key=${o.value} type="button" aria-pressed=${String(show === o.value)}
-              onClick=${() => {
-                setShow(o.value);
-                setLimit(PAGE);
-              }}>${o.label}</button>`,
-          )}
-        </div>
+        <${Choices} className="seg" aria-label="Show" options=${SHOWS} value=${show} onChange=${(next) => {
+          setShow(next);
+          setLimit(PAGE);
+        }} />
         <${MachineSelect} names=${[...reads.keys()]} value=${machine} every=${true} onChange=${setMachine} />
       </div>
       ${groupByDay(rows.slice(0, limit)).map(

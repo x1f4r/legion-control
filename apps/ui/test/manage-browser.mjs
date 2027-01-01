@@ -210,7 +210,7 @@ manageTest('a command is saved as a tool and runs', {}, async ({ page, open, but
 manageTest('history, projects and words in files', {}, async ({ page, open, button }) => {
   await open('history');
   await page.getByText('7 times').waitFor();
-  await page.getByRole('button', { name: 'Failed', exact: true }).click();
+  await page.getByRole('radio', { name: 'Failed', exact: true }).click();
   await page.getByText('Ran a command').waitFor({ state: 'detached' });
   await button(/^Deleted/).click();
   await page.getByText(/its role editor does not allow/).waitFor();
@@ -430,9 +430,9 @@ manageTest('the buttons of a long form stay in view', { viewport: { width: 320, 
   // save failed takes room of its own. Of a tall one that is the line with the caret.
   const hidden = () =>
     sheet.evaluate((el) => {
-      const from = el.querySelector('.manage-fields').getBoundingClientRect().top;
+      const from = el.getBoundingClientRect().top;
       const to = el.querySelector('form > .actions').getBoundingClientRect().top;
-      return [...el.querySelectorAll('.manage-fields :is(input, textarea)')].filter((field) => {
+      return [...el.querySelectorAll('form :is(input, textarea)')].filter((field) => {
         field.focus();
         const box = field.getBoundingClientRect();
         return box.top < from || Math.min(box.bottom, box.top + 40) > to;

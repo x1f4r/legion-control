@@ -6,7 +6,7 @@
 @media (forced-colors: active) {
   /* Chosen, pressed or open, whatever it looks like otherwise. Left to itself the system would lay
      a plate in the colour of the page behind the text, so here every colour is named. */
-  :root :is(button, a, [role="option"], [role="tab"], [role="menuitemradio"]):is([aria-pressed="true"], [aria-selected="true"], [aria-current="page"]):not(.swatch),
+  :root :is(button, a, [role="option"], [role="tab"], [role="menuitemradio"]):is([aria-pressed="true"], [role="radio"][aria-checked="true"]:not(.row, .share-machine), [aria-selected="true"], [aria-current="page"]):not(.swatch),
   :root .video-setting[aria-checked="true"],
   :root .bar4 button.active,
   :root .music-mode-btn.active {
@@ -15,7 +15,7 @@
     forced-color-adjust: none !important;
   }
 
-  :root :is(button, a, [role="option"], [role="tab"], [role="menuitemradio"]):is([aria-pressed="true"], [aria-selected="true"], [aria-current="page"]):not(.swatch) *,
+  :root :is(button, a, [role="option"], [role="tab"], [role="menuitemradio"]):is([aria-pressed="true"], [role="radio"][aria-checked="true"]:not(.row, .share-machine), [aria-selected="true"], [aria-current="page"]):not(.swatch) *,
   :root .video-setting[aria-checked="true"] *,
   :root .bar4 button.active svg {
     color: inherit !important;
@@ -92,7 +92,7 @@
     forced-color-adjust: none !important;
   }
 
-  :root .swatch[aria-pressed="true"] {
+  :root .swatch[aria-checked="true"] {
     outline: 3px solid Highlight !important;
   }
 }

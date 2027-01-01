@@ -4,7 +4,7 @@
 // after three quiet minutes, and nothing after fifteen until the next click, key or touch.
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
-import { Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace } from './common.js';
+import { Choices, Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace } from './common.js';
 import { ActivityRow, notStopped, useAction } from './activity.js';
 import { sayLate } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
@@ -300,7 +300,7 @@ function ProgramSheet({
   if (step === 'confirm' && stoppable && asked) {
     const confirm = stopConfirmText(asked, machine.name);
     return html`
-      <${Sheet} title=${title} onClose=${sending ? () => {} : onClose}>
+      <${Sheet} step="confirm" title=${title} onClose=${sending ? () => {} : onClose}>
         <p>${confirm.question}</p>
         ${error ? html`<${Notice} error=${error} />` : null}
         <div class="actions">
@@ -463,6 +463,7 @@ function ProgramSheet({
                     <button
                       type="button"
                       class="btn danger full"
+                      data-step="confirm"
                       disabled=${!stoppable}
                       onClick=${askToStop}
                     >
@@ -496,20 +497,13 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
     <${Sheet} title="All programs" className="tall ov-all-sheet" onClose=${onClose}>
       ${sorts.length > 1
         ? html`
-            <div class="seg ov-sort" role="group" aria-label="Sort by">
-              ${sorts.map(
-                (s) => html`
-                  <button
-                    type="button"
-                    key=${s.id}
-                    aria-pressed=${sort === s.id ? 'true' : 'false'}
-                    onClick=${() => onSort(s.id)}
-                  >
-                    ${s.label}
-                  </button>
-                `,
-              )}
-            </div>
+            <${Choices}
+              className="seg ov-sort"
+              aria-label="Sort by"
+              value=${sort}
+              onChange=${onSort}
+              options=${sorts.map((s) => ({ value: s.id, label: s.label }))}
+            />
           `
         : null}
       <div class="list ov-all-list">

@@ -355,13 +355,13 @@ filesTabTest(
 
     // Send to sheet offers only Copy when sending to another machine (no Move button).
     assert.equal(
-      await sendSheet.getByRole('button', { name: 'Move', exact: true }).count(),
+      await sendSheet.getByRole('radio', { name: 'Move', exact: true }).count(),
       0,
       'Cross-machine Send to must offer only Copy when move capability is absent',
     );
     await sendSheet.locator('button[role="radio"]', { hasText: 'pi' }).click();
     assert.equal(
-      await sendSheet.getByRole('button', { name: 'Move', exact: true }).count(),
+      await sendSheet.getByRole('radio', { name: 'Move', exact: true }).count(),
       0,
       'Cross-machine Send to must offer only Copy when move capability is absent',
     );
@@ -872,7 +872,7 @@ browserTest(
         await page.locator(`.swipe-row:has-text("${name}") .swipe-action`, { hasText: 'Send to' }).click();
         const sheet = page.locator('.sheet');
         await sheet.locator('button[role="radio"]', { hasText: 'tower' }).click();
-        await sheet.getByRole('button', { name: 'Move', exact: true }).click();
+        await sheet.getByRole('radio', { name: 'Move', exact: true }).click();
         await sheet.getByRole('button', { name: 'Move here' }).click();
         await sheet.waitFor({ state: 'hidden' });
         await page.waitForFunction(() => window.__heldMoves.length === 1);

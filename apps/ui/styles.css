@@ -1788,7 +1788,7 @@ button.row:active {
   }
 }
 
-.seg button[aria-pressed="true"] {
+.seg button[aria-checked="true"] {
   background: var(--seg-on);
   color: var(--text);
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
@@ -2155,6 +2155,13 @@ button.row:active {
 
 /* ── Forms ──────────────────────────────────────────────────────────────────────────────────── */
 
+fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
 .field {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -2402,12 +2409,12 @@ input[type="search"]::-webkit-search-cancel-button {
   transition-duration: 0ms;
 }
 
-.chip-btn[aria-pressed="true"] {
+.chip-btn:is([aria-pressed="true"], [aria-checked="true"]) {
   background: var(--text);
   color: var(--bg);
 }
 
-.chip-btn[aria-pressed="true"]:active:not([disabled]) {
+.chip-btn:is([aria-pressed="true"], [aria-checked="true"]):active:not([disabled]) {
   background-color: color-mix(in srgb, var(--text) 76%, var(--bg));
 }
 
@@ -2801,6 +2808,24 @@ input[type="search"]::-webkit-search-cancel-button {
   }
 }
 
+/* The buttons a sheet ends with stay in view and the rest scrolls behind them. Where a keyboard
+   leaves no room for that, they come at the end. */
+@media (min-height: 300px) {
+  .sheet:has(> .actions:last-child, > form > .actions:last-child) {
+    scroll-padding-bottom: 148px;
+  }
+
+  .sheet > .actions:last-child,
+  .sheet > form > .actions:last-child {
+    position: sticky;
+    z-index: 1;
+    bottom: calc(var(--sheet-end) * -1);
+    margin: 4px calc(var(--row-px) * -1) calc(var(--sheet-end) * -1);
+    padding: 12px var(--row-px) var(--sheet-end);
+    background: var(--surface);
+  }
+}
+
 @keyframes scrim-in {
   from { opacity: 0; }
 }
@@ -3006,12 +3031,6 @@ input[type="search"]::-webkit-search-cancel-button {
 
 .sheet .seg + .label {
   margin-top: 16px;
-}
-
-.sheet-cta {
-  display: grid;
-  gap: 8px;
-  margin: 18px 0 0;
 }
 
 .older-note {

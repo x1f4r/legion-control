@@ -180,7 +180,7 @@
   transform: scale(0.9);
 }
 
-.swatch[aria-pressed="true"]::before {
+.swatch[aria-checked="true"]::before {
   box-shadow: 0 0 0 3px var(--bg), 0 0 0 5px var(--c);
 }
 

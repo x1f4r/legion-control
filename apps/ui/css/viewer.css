@@ -576,7 +576,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.viewer-menu-speed .seg button[aria-pressed="true"] {
+.viewer-menu-speed .seg button[aria-checked="true"] {
   background: var(--accent);
   color: var(--accent-ink);
 }

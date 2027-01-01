@@ -337,7 +337,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   );
   await realSendSheet.getByRole('button', { name: 'Copy to pi' }).waitFor();
   assert.equal(
-    await realSendSheet.getByRole('button', { name: 'Move', exact: true }).count(),
+    await realSendSheet.getByRole('radio', { name: 'Move', exact: true }).count(),
     0,
     'Real node without move capability must offer only Copy when sending to another machine',
   );
@@ -433,7 +433,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await page.locator('header.top a[aria-label="Settings"]').click();
   await page.getByRole('button', { name: 'Blue' }).click();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.accent), 'blue');
-  await page.getByRole('button', { name: 'Large' }).click();
+  await page.getByRole('radio', { name: 'Large' }).click();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.text), 'large');
   await maybeShot(page, 'real-phone-dark-appearance');
   await page.getByRole('button', { name: 'Green' }).click();

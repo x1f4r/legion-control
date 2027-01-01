@@ -35,7 +35,7 @@ import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { TEXT_CHUNK_BYTES, textPage } from '../lib/text-reader.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
-import { Meter, Sheet, writeClipboard } from './common.js';
+import { Choices, Meter, Sheet, writeClipboard } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import { sayLate } from './kept.js';
 import { MusicPlayer, VideoPlayer } from './player.js';
@@ -2850,20 +2850,13 @@ export function FilesViewer({
                 ? html`
                     <div class="viewer-menu-speed">
                       <span id="viewer-speed-label">Speed</span>
-                      <div class="seg music-speed-chips" role="group" aria-labelledby="viewer-speed-label">
-                        ${PLAYBACK_SPEEDS.map(
-                          (rate) => html`
-                            <button
-                              key=${rate}
-                              type="button"
-                              aria-pressed=${rate === (musicState?.playbackRate ?? 1) ? 'true' : 'false'}
-                              onClick=${() => musicController?.setPlaybackRate?.(rate)}
-                            >
-                              ${formatSpeed(rate)}
-                            </button>
-                          `,
-                        )}
-                      </div>
+                      <${Choices}
+                        className="seg music-speed-chips"
+                        aria-labelledby="viewer-speed-label"
+                        value=${musicState?.playbackRate ?? 1}
+                        onChange=${(rate) => musicController?.setPlaybackRate?.(rate)}
+                        options=${PLAYBACK_SPEEDS.map((rate) => ({ value: rate, label: formatSpeed(rate) }))}
+                      />
                     </div>
                   `
                 : null}

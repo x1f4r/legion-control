@@ -75,10 +75,12 @@ export function CommandComposer({
   const asJob = Boolean(state?.asJob) || !canExec;
   const jobName = state?.jobName || '';
   const running = Boolean(state?.running);
+  // A background task cannot be stopped before its machine has said which one it is.
+  const starting = Boolean(state?.starting);
 
   /** Whether it started. Someone who went on while the machine woke up hears why it did not. */
   async function startJob(trimmed, name) {
-    onStateChange({ running: true, error: null });
+    onStateChange({ running: true, starting: true, error: null });
     try {
       const args = { cmd: trimmed };
       if (name.trim()) args.name = name.trim();
@@ -95,11 +97,12 @@ export function CommandComposer({
         cmd: now.cmd?.trim() === trimmed ? '' : now.cmd,
         jobName: now.jobName === name ? '' : now.jobName,
         running: false,
+        starting: false,
         error: null,
       }));
       return true;
     } catch (err) {
-      onStateChange({ running: false, error: err });
+      onStateChange({ running: false, starting: false, error: err });
       if (hereRef.current !== on) sayLate(`The command did not start on ${on}.`, err);
       return false;
     }
@@ -253,10 +256,11 @@ export function CommandComposer({
           ? html`
               <button
                 type=${running ? 'button' : 'submit'}
-                class=${running ? 'btn small danger' : 'btn small primary'}
+                class=${running && !starting ? 'btn small danger' : 'btn small primary'}
+                aria-busy=${starting ? 'true' : undefined}
                 onClick=${running ? stop : undefined}
               >
-                ${running ? 'Stop' : 'Run'}
+                ${starting ? 'Starting' : running ? 'Stop' : 'Run'}
               </button>
             `
           : null}
@@ -268,6 +272,7 @@ export function CommandComposer({
                 <input
                   type="checkbox"
                   checked=${asJob}
+                  disabled=${running || !canExec}
                   onChange=${(e) => onStateChange({ asJob: e.target.checked })}
                 />
                 <span>Keep running after I leave</span>
@@ -278,6 +283,7 @@ export function CommandComposer({
                       class="input plain"
                       type="text"
                       value=${jobName}
+                      disabled=${running}
                       onInput=${(e) => onStateChange({ jobName: e.target.value })}
                       placeholder="Name, optional"
                       aria-label="Name for background task"
@@ -296,6 +302,7 @@ function Run({ entry, machine, technical, onOpenJob }) {
   const chunks = entry.chunks || [];
   const running = entry.status === 'running';
   const meta = entry.jobId ? '' : runMeta(entry, technical);
+  const jobName = technical ? entry.jobName || entry.jobId : friendlyJobName({ name: entry.jobName, command: entry.cmd });
   return html`
     <div class="run">
       <div class="run-head">
@@ -310,12 +317,8 @@ function Run({ entry, machine, technical, onOpenJob }) {
       ${entry.jobId
         ? html`
             <div class="run-job">
-              <span>
-                Started ${technical
-                  ? entry.jobName || entry.jobId
-                  : friendlyJobName({ name: entry.jobName, command: entry.cmd })}
-              </span>
-              <button type="button" class="btn small" onClick=${() => onOpenJob(entry.jobId)}>
+              <span>Started ${jobName}</span>
+              <button type="button" class="btn small" aria-label=${`Follow output of ${jobName}`} onClick=${() => onOpenJob(entry.jobId)}>
                 Follow output
               </button>
             </div>

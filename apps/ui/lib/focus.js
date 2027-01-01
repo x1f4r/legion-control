@@ -23,6 +23,7 @@ function describe(el) {
     key: keyOf(el),
     className: el.className,
     dialog: el.closest(DIALOG),
+    list: el.closest('.list'),
     trail,
     near: trail[0]?.beside.filter((other) => other?.className === el.className).map(keyOf) || [],
   };
@@ -45,7 +46,7 @@ function controlsIn(box, className) {
 function neighbour({ trail, className }) {
   for (const { parent, beside } of trail) {
     if (!parent.isConnected) continue;
-    if (parent.matches(SCREEN)) return null;
+    if (parent.matches(`${SCREEN}, ${DIALOG}`)) return null;
     for (const box of [...beside, parent]) {
       const controls = box?.isConnected ? controlsIn(box, className) : [];
       if (controls.length > 0) return controls.find((el) => el.className === className) || controls[0];
@@ -58,10 +59,16 @@ function twin(key, root) {
   return [...root.querySelectorAll(CONTROLS)].find((el) => usable(el) && keyOf(el) === key) || null;
 }
 
+const inDialog = (place) => Boolean(place.dialog && visible(place.dialog));
+
 /** Where the focus belongs now, or null while its control only waits for an answer. */
 function nextPlace(seen, root) {
   const lost = seen.at(-1);
-  if (lost.dialog && visible(lost.dialog)) return lost.dialog;
+  if (inDialog(lost)) {
+    if (visible(lost.el)) return null;
+    // Beside a row that went, but never on what a dialog asks next.
+    return (lost.list?.isConnected && neighbour(lost)) || lost.dialog;
+  }
   const outside = seen.filter((place) => !place.dialog).reverse();
   const from = outside[0];
   if (from && usable(from.el)) return from.el;
@@ -77,7 +84,7 @@ function nextPlace(seen, root) {
   return (from && (twin(from.key, root) || neighbour(from))) || cameBy() || screen;
 }
 
-/** Keeps the focus off the page's body inside `root`. `skip()` is true where a screen does so itself. */
+/** Keeps the focus off the page's body inside `root`. `skip()` is true where a screen does so itself, apart from its dialogs. */
 export function keepFocus(root, skip = () => false) {
   let seen = [];
   let timer = 0;
@@ -89,14 +96,19 @@ export function keepFocus(root, skip = () => false) {
 
   function check() {
     timer = 0;
-    if (!isLost() || seen.length === 0 || skip()) return;
-    // A press beside everything lets go of the focus on purpose.
-    if (usable(seen.at(-1).el)) {
-      seen = [];
+    const last = seen.at(-1);
+    if (!isLost() || !last || (skip() && !inDialog(last))) return;
+    if (usable(last.el)) {
+      // It only waited for an answer. Otherwise a press beside everything let go of the focus on purpose.
+      if (last.waited) last.el.focus({ preventScroll: true });
+      else seen = [];
       return;
     }
     const place = nextPlace(seen, root);
-    if (!place) return;
+    if (!place) {
+      last.waited = true;
+      return;
+    }
     if (!place.matches(CONTROLS) && !place.hasAttribute('tabindex')) place.tabIndex = -1;
     resting = place.matches(SCREEN) ? { screen: place, hash: window.location.hash } : null;
     place.focus({ preventScroll: true });

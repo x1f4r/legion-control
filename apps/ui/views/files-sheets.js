@@ -24,7 +24,7 @@ import { sendWithinMachine } from '../lib/files-local.js';
 import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { useMenu } from './files-menu.js';
-import { Notice, Sheet, writeClipboard } from './common.js';
+import { Choices, Notice, Sheet, writeClipboard } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
 import { sayLate } from './kept.js';
 
@@ -147,26 +147,16 @@ export function SendToSheet({
     [capsStore, sourceMachine, allowedSet, caps, capsStore ? capsStore.getRevision() : 0],
   );
 
-  // Order machines: online other machines first, then off machines, then source machine last.
-  const orderedMachines = useMemo(() => {
-    const onlineOthers = machines.filter((m) => m.reachable && m.name !== sourceMachine);
-    const offline = machines.filter((m) => !m.reachable);
-    const sourceOnline = machines.filter((m) => m.reachable && m.name === sourceMachine);
-    return [...onlineOthers, ...offline, ...sourceOnline];
-  }, [machines, sourceMachine]);
+  // What can be chosen now, the machine it comes from last. The ones to wake first are listed below.
+  const ready = machines
+    .filter((m) => m.reachable)
+    .sort((a, b) => Number(a.name === sourceMachine) - Number(b.name === sourceMachine));
+  const off = machines.filter((m) => !m.reachable);
 
   // Only files can be downloaded.
   const files = items.filter((item) => item.kind !== 'dir');
 
-  const defaultDest = useMemo(() => {
-    const firstOnlineOther = orderedMachines.find((m) => m.reachable && m.name !== sourceMachine);
-    if (firstOnlineOther) return firstOnlineOther.name;
-    const firstOnline = orderedMachines.find((m) => m.reachable);
-    if (firstOnline) return firstOnline.name;
-    if (caps?.hasDownload && files.length > 0) return '__device__';
-    return '';
-  }, [orderedMachines, sourceMachine, caps?.hasDownload, files.length]);
-
+  const defaultDest = ready[0]?.name || (caps?.hasDownload && files.length > 0 ? '__device__' : '');
   const [dest, setDest] = useState(initialDest || defaultDest);
   const [destDirByMachine, setDestDirByMachine] = useState(() => (initialDest && initialDir ? { [initialDest]: initialDir } : {}));
   const [pickingFolder, setPickingFolder] = useState(false);
@@ -519,102 +509,83 @@ export function SendToSheet({
     }
   }
 
+  const picking = pickingFolder && dest && !isDeviceDest;
+  const chooseFolder = (path) => {
+    setDestDirByMachine((prev) => ({ ...prev, [dest]: path }));
+    setPickingFolder(false);
+  };
+  const folderRows = (folders) =>
+    folders.length > 0
+      ? html`
+          <${FileNameList} className="list" lines=${2}>
+            ${folders.map(
+              ({ path, name }, idx) => html`
+                <button
+                  key=${path}
+                  type="button"
+                  class=${chosenDir === path ? 'row picked' : 'row'}
+                  aria-label=${name}
+                  aria-current=${chosenDir === path ? 'true' : undefined}
+                  title=${name}
+                  onClick=${() => chooseFolder(path)}
+                >
+                  <span class="thumb folder"><${Icon} name="files" /></span>
+                  <span class="body">
+                    <${FileName} className="title fn-title" name=${name} before=${folders[idx - 1]?.name || null} after=${folders[idx + 1]?.name || null} lines=${2} />
+                    <span class="sub">${formatPathForDisplay(technical ? path : parentFilePath(path) || path, { technical })}</span>
+                  </span>
+                  <span class="check" aria-hidden="true"></span>
+                </button>
+              `,
+            )}
+          <//>
+        `
+      : null;
+  const destination = (value, { lead, title: name, sub = '', fact = null }) => ({
+    value,
+    class: dest === value ? 'row picked' : 'row',
+    label: html`
+      ${lead}
+      <span class="body">
+        <span class="title">${name}</span>
+        ${sub ? html`<span class="sub">${sub}</span>` : null}
+      </span>
+      ${fact ? html`<span class="row-fact">${fact}</span>` : null}
+      <span class="check" aria-hidden="true"></span>
+    `,
+  });
+  const destinations = ready.map((m) =>
+    destination(m.name, {
+      lead: html`<span class="dot" aria-hidden="true"></span>`,
+      title: m.name,
+      sub:
+        m.name === sourceMachine
+          ? 'Another folder on this machine'
+          : m.isLocalComputer && m.name !== 'This computer'
+            ? 'This computer'
+            : '',
+      fact: freeDiskPhrase(m),
+    }),
+  );
+  if (caps?.hasDownload && files.length > 0 && effectiveMode !== 'move') {
+    destinations.push(
+      destination('__device__', {
+        lead: html`<span class="place-icon" aria-hidden="true"><${Icon} name="download" /></span>`,
+        title: `This ${deviceNoun}`,
+        sub: files.length < items.length ? 'Files only, not folders' : '',
+      }),
+    );
+  }
+
   return html`
-    <${Sheet} entry=${false} className="files-sheet" title=${title} onClose=${onClose}>
-      <p class="sheet-sub">${allSizesKnown ? `${formatBytes(totalBytes)} from ${sourceMachine}` : `From ${sourceMachine}`}</p>
-
-      ${!isDeviceDest && canMove
+    <${Sheet} entry=${false} className="files-sheet" title=${picking ? `Folder on ${dest}` : title} step=${picking ? 'folder' : ''} onClose=${onClose}>
+      ${picking
         ? html`
-            <div class="seg" role="group" aria-label="Copy or move">
-              <button
-                type="button"
-                aria-pressed=${effectiveMode === 'copy' ? 'true' : 'false'}
-                onClick=${() => setMode('copy')}
-              >
-                Copy
-              </button>
-              <button
-                type="button"
-                aria-pressed=${effectiveMode === 'move' ? 'true' : 'false'}
-                onClick=${() => setMode('move')}
-              >
-                Move
-              </button>
-            </div>
-          `
-        : null}
-
-      ${pickingFolder && dest && !isDeviceDest
-        ? html`
-            <p class="label">Choose folder on ${dest}</p>
-            ${pinnedDirsForDest.length > 0
-              ? html`
-                  <${FileNameList} className="list" lines=${2}>
-                    ${pinnedDirsForDest.map((p, idx) => {
-                      const label = p.label || baseFileName(p.path);
-                      const prev = idx > 0 ? pinnedDirsForDest[idx - 1].label || baseFileName(pinnedDirsForDest[idx - 1].path) : null;
-                      const next =
-                        idx + 1 < pinnedDirsForDest.length
-                          ? pinnedDirsForDest[idx + 1].label || baseFileName(pinnedDirsForDest[idx + 1].path)
-                          : null;
-                      return html`
-                        <button
-                          key=${p.id}
-                          type="button"
-                          class=${chosenDir === p.path ? 'row picked' : 'row'}
-                          aria-label=${label}
-                          title=${label}
-                          onClick=${() => {
-                            setDestDirByMachine((prevMap) => ({ ...prevMap, [dest]: p.path }));
-                            setPickingFolder(false);
-                          }}
-                        >
-                          <span class="thumb folder"><${Icon} name="files" /></span>
-                          <span class="body">
-                            <${FileName} className="title fn-title" name=${label} before=${prev} after=${next} lines=${2} />
-                            <span class="sub">${formatPathForDisplay(technical ? p.path : parentFilePath(p.path) || p.path, { technical })}</span>
-                          </span>
-                          <span class="check" aria-hidden="true"></span>
-                        </button>
-                      `;
-                    })}
-                  <//>
-                `
-              : null}
-
+            ${folderRows(pinnedDirsForDest.map((p) => ({ path: p.path, name: p.label || baseFileName(p.path) })))}
             ${recentDirsForDest.length > 0
               ? html`
                   <p class="label">Last used on ${dest}</p>
-                  <${FileNameList} className="list" lines=${2}>
-                    ${recentDirsForDest.map((dir, idx) => {
-                      const label = folderDisplayName(dir, { technical });
-                      const prev = idx > 0 ? folderDisplayName(recentDirsForDest[idx - 1], { technical }) : null;
-                      const next =
-                        idx + 1 < recentDirsForDest.length
-                          ? folderDisplayName(recentDirsForDest[idx + 1], { technical })
-                          : null;
-                      return html`
-                        <button
-                          key=${dir}
-                          type="button"
-                          class=${chosenDir === dir ? 'row picked' : 'row'}
-                          aria-label=${label}
-                          title=${label}
-                          onClick=${() => {
-                            setDestDirByMachine((prevMap) => ({ ...prevMap, [dest]: dir }));
-                            setPickingFolder(false);
-                          }}
-                        >
-                          <span class="thumb folder"><${Icon} name="files" /></span>
-                          <span class="body">
-                            <${FileName} className="title fn-title" name=${label} before=${prev} after=${next} lines=${2} />
-                            <span class="sub">${formatPathForDisplay(technical ? dir : parentFilePath(dir) || dir, { technical })}</span>
-                          </span>
-                          <span class="check" aria-hidden="true"></span>
-                        </button>
-                      `;
-                    })}
-                  <//>
+                  ${folderRows(recentDirsForDest.map((path) => ({ path, name: folderDisplayName(path, { technical }) })))}
                 `
               : null}
 
@@ -671,95 +642,69 @@ export function SendToSheet({
                 type="button"
                 class="btn primary"
                 disabled=${Boolean(browseError)}
-                onClick=${() => {
-                  setDestDirByMachine((prev) => ({ ...prev, [dest]: browsePath }));
-                  setPickingFolder(false);
-                }}
+                onClick=${() => chooseFolder(browsePath)}
               >
                 Use ${folderDisplayName(browsePath, { technical })}
               </button>
             </div>
           `
         : html`
+            <p class="sheet-sub">${allSizesKnown ? `${formatBytes(totalBytes)} from ${sourceMachine}` : `From ${sourceMachine}`}</p>
+            ${!isDeviceDest && canMove
+              ? html`
+                  <${Choices}
+                    className="seg"
+                    aria-label="Copy or move"
+                    value=${effectiveMode}
+                    onChange=${setMode}
+                    options=${[
+                      { value: 'copy', label: 'Copy' },
+                      { value: 'move', label: 'Move' },
+                    ]}
+                  />
+                `
+              : null}
             <p class="label">To</p>
-            <div class="list" role="radiogroup" aria-label="Destination">
-              ${orderedMachines.map((m) => {
-                if (!m.reachable) {
-                  const waking = Boolean(wakePendingSet?.has(m.name));
-                  return html`
-                    <div key=${m.name} class="row off">
-                      <span class="dot off" aria-hidden="true"></span>
-                      <span class="body">
-                        <span class="title">${m.name}</span>
-                        <span class="sub">${waking ? 'Waking…' : m.asking ? 'Checking' : 'Off'}</span>
-                      </span>
-                      ${m.canWake && canWake && onEnsureAwake
-                        ? html`
-                            <button
-                              type="button"
-                              class="btn small"
-                              disabled=${waking}
-                              onClick=${() =>
-                                onEnsureAwake(m, {
-                                  kind: 'transfer',
-                                  label: `send ${what} to ${m.name}`,
-                                  forgettable: true,
-                                  // Waking takes minutes. Another machine picked meanwhile stays picked.
-                                  onContinue: () => setDest((now) => (now === dest ? m.name : now)),
-                                })}
-                            >
-                              ${waking ? 'Waking…' : 'Wake'}
-                            </button>
-                          `
-                        : null}
-                    </div>
-                  `;
-                }
-                const picked = dest === m.name;
-                const isSelf = m.name === sourceMachine;
-                const sub = isSelf
-                  ? 'Another folder on this machine'
-                  : m.isLocalComputer && m.name !== 'This computer'
-                    ? 'This computer'
-                    : '';
-                return html`
-                  <button
-                    key=${m.name}
-                    type="button"
-                    role="radio"
-                    aria-checked=${picked ? 'true' : 'false'}
-                    class=${picked ? 'row picked' : 'row'}
-                    onClick=${() => setDest(m.name)}
-                  >
-                    <span class="dot" aria-hidden="true"></span>
-                    <span class="body">
-                      <span class="title">${m.name}</span>
-                      ${sub ? html`<span class="sub">${sub}</span>` : null}
-                    </span>
-                    <span class="row-fact">${freeDiskPhrase(m)}</span>
-                    <span class="check" aria-hidden="true"></span>
-                  </button>
-                `;
-              })}
-              ${caps?.hasDownload && files.length > 0 && effectiveMode !== 'move'
-                ? html`
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked=${isDeviceDest ? 'true' : 'false'}
-                      class=${isDeviceDest ? 'row picked' : 'row'}
-                      onClick=${() => setDest('__device__')}
-                    >
-                      <span class="place-icon" aria-hidden="true"><${Icon} name="download" /></span>
-                      <span class="body">
-                        <span class="title">This ${deviceNoun}</span>
-                        ${files.length < items.length ? html`<span class="sub">Files only, not folders</span>` : null}
-                      </span>
-                      <span class="check" aria-hidden="true"></span>
-                    </button>
-                  `
-                : null}
-            </div>
+            ${destinations.length > 0
+              ? html`<${Choices} className="list" aria-label="Destination" value=${dest} onChange=${setDest} options=${destinations} />`
+              : null}
+            ${off.length > 0
+              ? html`
+                  <div class="list">
+                    ${off.map((m) => {
+                      const waking = Boolean(wakePendingSet?.has(m.name));
+                      return html`
+                        <div key=${m.name} class="row off">
+                          <span class="dot off" aria-hidden="true"></span>
+                          <span class="body">
+                            <span class="title">${m.name}</span>
+                            <span class="sub" role="status">${waking ? 'Waking…' : m.asking ? 'Checking' : 'Off'}</span>
+                          </span>
+                          ${m.canWake && canWake && onEnsureAwake && !waking
+                            ? html`
+                                <button
+                                  type="button"
+                                  class="btn small"
+                                  aria-label=${`Wake ${m.name}`}
+                                  onClick=${() =>
+                                    onEnsureAwake(m, {
+                                      kind: 'transfer',
+                                      label: `send ${what} to ${m.name}`,
+                                      forgettable: true,
+                                      // Waking takes minutes. Another machine picked meanwhile stays picked.
+                                      onContinue: () => setDest((now) => (now === dest ? m.name : now)),
+                                    })}
+                                >
+                                  Wake
+                                </button>
+                              `
+                            : null}
+                        </div>
+                      `;
+                    })}
+                  </div>
+                `
+              : null}
 
             ${dest && !isDeviceDest
               ? html`
@@ -768,6 +713,7 @@ export function SendToSheet({
                     <button
                       type="button"
                       class="row"
+                      data-step="folder"
                       onClick=${() => {
                         setBrowsePath(chosenDir || '~');
                         setPickingFolder(true);
@@ -784,7 +730,7 @@ export function SendToSheet({
                 `
               : null}
 
-            <div class="sheet-cta">
+            <div class="actions">
               <button
                 type="button"
                 class="btn primary"
@@ -802,71 +748,70 @@ export function SendToSheet({
 // ── Sort sheet ───────────────────────────────────────────────────────────────────────────────
 
 export function SortSheet({ sortPref, kindFilter = '', onChange, onChangeKind = null, onClose }) {
-  const options = [
-    { sort: 'name', order: 'asc', label: 'Name, A to Z' },
-    { sort: 'name', order: 'desc', label: 'Name, Z to A' },
-    { sort: 'modified', order: 'desc', label: 'Newest first' },
-    { sort: 'modified', order: 'asc', label: 'Oldest first' },
-    { sort: 'size', order: 'desc', label: 'Largest first' },
-    { sort: 'size', order: 'asc', label: 'Smallest first' },
+  const orders = [
+    ['name asc', 'Name, A to Z'],
+    ['name desc', 'Name, Z to A'],
+    ['modified desc', 'Newest first'],
+    ['modified asc', 'Oldest first'],
+    ['size desc', 'Largest first'],
+    ['size asc', 'Smallest first'],
   ];
-  const kindOptions = [
-    { id: '', label: 'Everything' },
-    { id: 'image', label: 'Pictures' },
-    { id: 'video', label: 'Videos' },
-    { id: 'audio', label: 'Music' },
-    { id: 'document', label: 'Documents' },
-    { id: 'text', label: 'Text' },
-    { id: 'archive', label: 'Archives' },
+  const kinds = [
+    ['', 'Everything'],
+    ['image', 'Pictures'],
+    ['video', 'Videos'],
+    ['audio', 'Music'],
+    ['document', 'Documents'],
+    ['text', 'Text'],
+    ['archive', 'Archives'],
   ];
+  const picked = `${sortPref.sort} ${sortPref.order}`;
+  const sortBy = (value) => {
+    const [sort, order] = value.split(' ');
+    onChange({ sort, order });
+  };
+  // A press also closes the sheet. The arrow keys do not, so they can go on.
+  const last = (choose) => (value) => {
+    choose(value);
+    onClose();
+  };
 
   return html`
     <${Sheet} entry=${false} className="files-sheet" title=${onChangeKind ? 'Sort and filter' : 'Sort'} onClose=${onClose}>
-      <div class="list" role="radiogroup" aria-label="Sort order">
-        ${options.map((opt) => {
-          const picked = sortPref.sort === opt.sort && sortPref.order === opt.order;
-          return html`
-            <button
-              key=${`${opt.sort}-${opt.order}`}
-              type="button"
-              role="radio"
-              aria-checked=${picked ? 'true' : 'false'}
-              class=${picked ? 'row picked' : 'row'}
-              onClick=${() => {
-                onChange({ sort: opt.sort, order: opt.order });
-                onClose();
-              }}
-            >
-              <span class="body"><span class="title">${opt.label}</span></span>
-              <span class="check" aria-hidden="true"></span>
-            </button>
-          `;
-        })}
-      </div>
+      <${Choices}
+        className="list"
+        aria-label="Sort order"
+        value=${picked}
+        onChange=${sortBy}
+        onPick=${last(sortBy)}
+        options=${orders.map(([value, label]) => ({
+          value,
+          class: value === picked ? 'row picked' : 'row',
+          label: html`
+            <span class="body"><span class="title">${label}</span></span>
+            <span class="check" aria-hidden="true"></span>
+          `,
+        }))}
+      />
       ${onChangeKind
         ? html`
             <p class="label">Show</p>
-            <div class="chips file-chips" role="group" aria-label="Filter by kind">
-              ${kindOptions.map(
-                (opt) => html`
-                  <button
-                    key=${opt.id || 'all'}
-                    type="button"
-                    class="chip-btn"
-                    aria-pressed=${(kindFilter || '') === opt.id ? 'true' : 'false'}
-                    onClick=${() => {
-                      onChangeKind(opt.id);
-                      onClose();
-                    }}
-                  >
-                    ${opt.label}
-                  </button>
-                `,
-              )}
-            </div>
+            <${ChipChoices} label="Filter by kind" value=${kindFilter || ''} onChange=${onChangeKind} onPick=${last(onChangeKind)} options=${kinds} />
           `
         : null}
     <//>
+  `;
+}
+
+/** One of a few short words. `options` are `[value, word]`. */
+function ChipChoices({ label, options, ...rest }) {
+  return html`
+    <${Choices}
+      className="chips file-chips"
+      aria-label=${label}
+      options=${options.map(([value, word]) => ({ value, label: word, class: 'chip-btn' }))}
+      ...${rest}
+    />
   `;
 }
 
@@ -1111,6 +1056,7 @@ export function NewFolderSheet({ machine, parentPath, link, capsStore = null, fo
             class="input plain"
             type="text"
             value=${name}
+            readonly=${busy}
             onInput=${(e) => setName(e.target.value)}
             placeholder="Holiday 2026"
             autocomplete="off"
@@ -1168,6 +1114,7 @@ export function RenameSheet({ machine, entry, link, capsStore = null, folderChan
             class="input plain"
             type="text"
             value=${name}
+            readonly=${busy}
             onInput=${(e) => setName(e.target.value)}
             autocomplete="off"
           />
@@ -1190,56 +1137,26 @@ export function SearchFiltersSheet({ size, changed, onApply, onClose }) {
   const [nextSize, setNextSize] = useState(size || '');
   const [nextChanged, setNextChanged] = useState(changed || '');
 
-  const sizeOptions = [
-    { id: '', label: 'Any size' },
-    { id: 'small', label: 'Under 1 MB' },
-    { id: 'medium', label: '1 MB – 100 MB' },
-    { id: 'large', label: 'Over 100 MB' },
+  const sizes = [
+    ['', 'Any size'],
+    ['small', 'Under 1 MB'],
+    ['medium', '1 MB – 100 MB'],
+    ['large', 'Over 100 MB'],
   ];
-  const changedOptions = [
-    { id: '', label: 'Any time' },
-    { id: 'day', label: 'Past 24 hours' },
-    { id: 'week', label: 'Past week' },
-    { id: 'month', label: 'Past month' },
-    { id: 'year', label: 'Past year' },
+  const times = [
+    ['', 'Any time'],
+    ['day', 'Past 24 hours'],
+    ['week', 'Past week'],
+    ['month', 'Past month'],
+    ['year', 'Past year'],
   ];
 
   return html`
     <${Sheet} entry=${false} className="files-sheet" title="More filters" onClose=${onClose}>
       <p class="label">Size</p>
-      <div class="chips file-chips" role="group" aria-label="File size">
-        ${sizeOptions.map(
-          (opt) => html`
-            <button
-              key=${opt.id || 'any'}
-              type="button"
-              class="chip-btn"
-              aria-pressed=${nextSize === opt.id ? 'true' : 'false'}
-              onClick=${() => setNextSize(opt.id)}
-            >
-              ${opt.label}
-            </button>
-          `,
-        )}
-      </div>
-
+      <${ChipChoices} label="File size" value=${nextSize} onChange=${setNextSize} options=${sizes} />
       <p class="label">Changed</p>
-      <div class="chips file-chips" role="group" aria-label="Changed date">
-        ${changedOptions.map(
-          (opt) => html`
-            <button
-              key=${opt.id || 'any'}
-              type="button"
-              class="chip-btn"
-              aria-pressed=${nextChanged === opt.id ? 'true' : 'false'}
-              onClick=${() => setNextChanged(opt.id)}
-            >
-              ${opt.label}
-            </button>
-          `,
-        )}
-      </div>
-
+      <${ChipChoices} label="Changed date" value=${nextChanged} onChange=${setNextChanged} options=${times} />
       <div class="actions">
         <button
           type="button"
@@ -1340,7 +1257,7 @@ export function SyncConflictsSheet(props) {
             <${FileNameList} className="list" lines=${2}>
               ${files.map(
                 (c, idx) => html`
-                  <div class="row" key=${c.path} role="group" aria-label=${c.path}>
+                  <div class="row" key=${c.path}>
                     <div class="body">
                       <${FileName}
                         className="title fn-title"
@@ -1354,6 +1271,7 @@ export function SyncConflictsSheet(props) {
                         <button
                           type="button"
                           class="btn small"
+                          aria-label=${`Keep newer, ${c.path}`}
                           disabled=${busy}
                           onClick=${() => resolve(c, 'newer')}
                         >
@@ -1362,6 +1280,7 @@ export function SyncConflictsSheet(props) {
                         <button
                           type="button"
                           class="btn small"
+                          aria-label=${`Keep both, ${c.path}`}
                           disabled=${busy}
                           onClick=${() => resolve(c, 'both')}
                         >
@@ -1393,7 +1312,7 @@ export function SyncBinSheet(props) {
             <${FileNameList} className="list" lines=${2}>
               ${files.map(
                 (item, idx) => html`
-                  <div class="row" key=${item.path} role="group" aria-label=${item.path}>
+                  <div class="row" key=${item.path}>
                     <span class="body">
                       <${FileName}
                         className="title fn-title"
@@ -1409,6 +1328,7 @@ export function SyncBinSheet(props) {
                     <button
                       type="button"
                       class="btn small"
+                      aria-label=${`Restore ${item.path}`}
                       disabled=${busy}
                       aria-busy=${isBusy(item)}
                       onClick=${() => act(item, `${item.path} was not restored.`, 'sync.restore')}
@@ -1450,17 +1370,19 @@ export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onC
             <form onSubmit=${submit}>
               <label class="field">
                 <span>Machine</span>
-                <select value=${machine} onChange=${(e) => setMachine(e.target.value)}>
+                <select value=${machine} disabled=${busy} onChange=${(e) => setMachine(e.target.value)}>
                   ${candidates.map((m) => html`<option key=${m.name} value=${m.name}>${m.name}</option>`)}
                 </select>
               </label>
               <label class="field">
                 <span>Folder path on ${machine}</span>
                 <input
-                  class="input"
+                  class="input plain"
                   type="text"
                   value=${path}
+                  readonly=${busy}
                   onInput=${(e) => setPath(e.target.value)}
+                  autocomplete="off" autocapitalize="off" spellcheck=${false}
                 />
               </label>
               ${error ? html`<${Notice} error=${error} />` : null}

@@ -248,7 +248,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                         ? html`
                             <div class="item-more run-job" role="status">
                               <span>${said.text}</span>
-                              <button type="button" class="btn small" onClick=${() => onOpenJob(said.job)}>
+                              <button type="button" class="btn small" aria-label=${`Follow output of ${p.name}`} onClick=${() => onOpenJob(said.job)}>
                                 Follow output
                               </button>
                             </div>

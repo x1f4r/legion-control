@@ -455,134 +455,135 @@ export function ToolDetail({
           `
         : null}
 
-      ${!hideTargetPicker
-        ? html`
-            <label class="field" htmlFor="tool-target-on">
-              <span>Run on</span>
-              <select
-                id="tool-target-on"
-                value=${targetMode}
-                disabled=${running}
-                onChange=${(e) => {
-                  setTargetMode(e.target.value);
-                  setError(null);
-                  setResult(null);
-                }}
-              >
-                <option value="local">
-                  ${localNode === 'This computer' ? 'This computer' : `${localNode} (this machine)`}
-                </option>
-                ${remoteMachines.map((m) => {
-                  const suffix =
-                    m.status === 'asking' || m.asking
-                      ? ' (checking)'
-                      : !m.reachable
-                        ? ' (off)'
-                        : '';
-                  return html`<option key=${m.name} value=${m.name}>${m.name}${suffix}</option>`;
-                })}
-                ${machineNames.length > 1
-                  ? html`
-                      <option value="all">
-                        ${skippedNames.length > 0
-                          ? `All on machines (${answeringNames.length} of ${machineNames.length})`
-                          : 'All machines'}
-                      </option>
-                    `
-                  : null}
-                ${machineNames.length > 1
-                  ? html`<option value="multi">Several machines</option>`
-                  : null}
-              </select>
-              ${isSingleRemote
-                ? html`
-                    <small>
-                      ${`${targetMode} checks its own tools and permissions.`}
-                    </small>
-                  `
-                : targetMode === 'all' && skippedNames.length > 0
-                  ? html`
-                      <small>
-                        ${`Skips ${skippedNames.join(', ')}.`}
-                      </small>
-                    `
-                  : null}
-            </label>
-          `
-        : null}
-
-      ${!hideTargetPicker && targetMode === 'multi'
-        ? html`
-            <div class="chips" role="group" aria-label="Select target machines">
-              ${machineList.map((m) => {
-                const active = multiTargets.includes(m.name);
-                const stateHint =
-                  m.name === localNode || m.reachable
-                    ? ''
-                    : m.status === 'asking' || m.asking
-                      ? ' (checking)'
-                      : ' (off)';
-                return html`
-                  <button
-                    type="button"
-                    key=${m.name}
-                    class="chip-btn"
-                    aria-pressed=${active ? 'true' : 'false'}
-                    onClick=${() => toggleMulti(m.name)}
-                  >
-                    ${m.name}${stateHint}
-                  </button>
-                `;
-              })}
-            </div>
-          `
-        : null}
-
-      ${technical
-        ? html`
-            <label class="switch">
-              <span>Edit arguments as raw JSON</span>
-              <input
-                type="checkbox"
-                checked=${rawMode}
-                onChange=${(e) => toggleRaw(e.target.checked)}
-              />
-            </label>
-          `
-        : null}
-
       <form
         onSubmit=${(e) => {
           e.preventDefault();
           handleRun(false);
         }}
       >
-        ${rawMode
-          ? html`
-              <label class="field" htmlFor="tool-raw-json">
-                <span>arguments <em>JSON object</em></span>
-                <textarea
-                  id="tool-raw-json"
-                  value=${rawText}
-                  onInput=${(e) => setRawText(e.target.value)}
-                  spellcheck="false"
-                ></textarea>
-              </label>
-            `
-          : visibleFields.map(
-              (field) => html`
-                <${FieldInput}
-                  key=${field.name}
-                  field=${field}
-                  value=${values[field.name]}
-                  error=${fieldErrors[field.name]}
-                  idPrefix="arg"
-                  technical=${technical}
-                  onChange=${(nextVal) =>
-                    setValues((prev) => ({ ...prev, [field.name]: nextVal }))}
-                />
-              `,
-            )}
+        <fieldset disabled=${running}>
+          ${!hideTargetPicker
+            ? html`
+                <label class="field" htmlFor="tool-target-on">
+                  <span>Run on</span>
+                  <select
+                    id="tool-target-on"
+                    value=${targetMode}
+                    onChange=${(e) => {
+                      setTargetMode(e.target.value);
+                      setError(null);
+                      setResult(null);
+                    }}
+                  >
+                    <option value="local">
+                      ${localNode === 'This computer' ? 'This computer' : `${localNode} (this machine)`}
+                    </option>
+                    ${remoteMachines.map((m) => {
+                      const suffix =
+                        m.status === 'asking' || m.asking
+                          ? ' (checking)'
+                          : !m.reachable
+                            ? ' (off)'
+                            : '';
+                      return html`<option key=${m.name} value=${m.name}>${m.name}${suffix}</option>`;
+                    })}
+                    ${machineNames.length > 1
+                      ? html`
+                          <option value="all">
+                            ${skippedNames.length > 0
+                              ? `All on machines (${answeringNames.length} of ${machineNames.length})`
+                              : 'All machines'}
+                          </option>
+                        `
+                      : null}
+                    ${machineNames.length > 1
+                      ? html`<option value="multi">Several machines</option>`
+                      : null}
+                  </select>
+                  ${isSingleRemote
+                    ? html`
+                        <small>
+                          ${`${targetMode} checks its own tools and permissions.`}
+                        </small>
+                      `
+                    : targetMode === 'all' && skippedNames.length > 0
+                      ? html`
+                          <small>
+                            ${`Skips ${skippedNames.join(', ')}.`}
+                          </small>
+                        `
+                      : null}
+                </label>
+              `
+            : null}
+
+          ${!hideTargetPicker && targetMode === 'multi'
+            ? html`
+                <div class="chips" role="group" aria-label="Select target machines">
+                  ${machineList.map((m) => {
+                    const active = multiTargets.includes(m.name);
+                    const stateHint =
+                      m.name === localNode || m.reachable
+                        ? ''
+                        : m.status === 'asking' || m.asking
+                          ? ' (checking)'
+                          : ' (off)';
+                    return html`
+                      <button
+                        type="button"
+                        key=${m.name}
+                        class="chip-btn"
+                        aria-pressed=${active ? 'true' : 'false'}
+                        onClick=${() => toggleMulti(m.name)}
+                      >
+                        ${m.name}${stateHint}
+                      </button>
+                    `;
+                  })}
+                </div>
+              `
+            : null}
+
+          ${technical
+            ? html`
+                <label class="switch">
+                  <span>Edit arguments as raw JSON</span>
+                  <input
+                    type="checkbox"
+                    checked=${rawMode}
+                    onChange=${(e) => toggleRaw(e.target.checked)}
+                  />
+                </label>
+              `
+            : null}
+
+          ${rawMode
+            ? html`
+                <label class="field" htmlFor="tool-raw-json">
+                  <span>arguments <em>JSON object</em></span>
+                  <textarea
+                    id="tool-raw-json"
+                    value=${rawText}
+                    onInput=${(e) => setRawText(e.target.value)}
+                    spellcheck="false"
+                  ></textarea>
+                </label>
+              `
+            : visibleFields.map(
+                (field) => html`
+                  <${FieldInput}
+                    key=${field.name}
+                    field=${field}
+                    value=${values[field.name]}
+                    error=${fieldErrors[field.name]}
+                    idPrefix="arg"
+                    technical=${technical}
+                    onChange=${(nextVal) =>
+                      setValues((prev) => ({ ...prev, [field.name]: nextVal }))}
+                  />
+                `,
+              )}
+        </fieldset>
 
         ${error ? html`<${Notice} error=${error} />` : null}
 

@@ -94,7 +94,7 @@ accessTest('moving the focused file hands the focus to its neighbour', DESK, asy
   await page.getByRole('button', { name: 'Send to' }).first().click();
   const sheet = page.locator('.sheet');
   await sheet.getByText('Another folder on this machine').click();
-  await sheet.getByRole('button', { name: 'Move', exact: true }).click();
+  await sheet.getByRole('radio', { name: 'Move', exact: true }).click();
   await sheet.getByRole('button', { name: 'Move here' }).click();
   await sheet.waitFor({ state: 'detached' });
   await file.waitFor({ state: 'detached' });
@@ -427,6 +427,74 @@ accessTest('Enter and a second click never stop a command, Stop does', DESK, asy
   await page.getByRole('button', { name: 'Stop', exact: true }).click({ delay: 20 });
   assert.equal(await aborts(), 1);
 });
+
+accessTest('a command says only what it will do while it starts and runs', DESK, async (page, open) => {
+  await open('#/machines/tower/command');
+  const line = page.getByLabel('Command', { exact: true });
+  const keep = page.getByLabel('Keep running after I leave');
+  await line.fill('sleep 9');
+  await holdAnswer(page, 'exec.run');
+  await line.press('Enter');
+  await page.getByRole('button', { name: 'Stop', exact: true }).waitFor();
+  assert.ok(await keep.isDisabled(), 'leaving still ends it');
+  await letAnswer(page, 'exec.run');
+  await page.waitForFunction(() => !document.querySelector('.composer-keep input').disabled);
+  await keep.check();
+  await line.fill('make');
+  await holdAnswer(page, 'job.start');
+  await line.press('Enter');
+  await page.getByRole('button', { name: 'Starting', exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 0, 'nothing to stop yet');
+  await letAnswer(page, 'job.start');
+  await page.getByRole('button', { name: /^Follow output of / }).waitFor();
+});
+
+accessTest('Send to works by keyboard, and choosing a folder keeps the place', DESK, async (page, open) => {
+  const focused = (selector) => page.waitForFunction((s) => document.activeElement?.matches(s), selector);
+  await open('#/files/tower/~');
+  await page.locator('a[data-entry-path="/home/me/notes.txt"]').focus();
+  await page.keyboard.press('Space');
+  await page.getByRole('button', { name: 'Send to' }).first().click();
+  const sheet = page.locator('.sheet');
+  const chosen = () => sheet.getByRole('radiogroup', { name: 'Destination' }).locator('[aria-checked=true] .title').textContent();
+  await sheet.getByRole('radio', { name: /^pi/ }).focus();
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await chosen(), 'studio');
+  await focused('[role=radio][aria-checked=true]');
+  await page.keyboard.press('Tab');
+  await focused('[aria-label="Wake laptop"]');
+  const change = sheet.locator('[data-step=folder]');
+  await change.focus();
+  await page.keyboard.press('Enter');
+  await sheet.getByRole('heading', { name: 'Folder on studio' }).waitFor();
+  await focused('.sheet');
+  await sheet.getByRole('button', { name: /^Use / }).focus();
+  await page.keyboard.press('Enter');
+  await focused('[data-step=folder]');
+});
+
+for (const viewport of [{ width: 844, height: 390 }, { width: 320, height: 568 }]) {
+  accessTest(`the buttons a sheet ends with stay in view at ${viewport.width}`, { ...PHONE, viewport }, async (page, open) => {
+    const inView = async () => {
+      await page.waitForTimeout(400);
+      return page.locator('.sheet > .actions .btn').evaluateAll((list) =>
+        list.length > 0 && list.every((el) => {
+          const box = el.getBoundingClientRect();
+          return [box.top + 3, box.bottom - 3].every((y) => el.contains(document.elementFromPoint(box.left + box.width / 2, y)));
+        }));
+    };
+    const large = () => page.evaluate(() => { document.documentElement.dataset.text = 'large'; });
+    await open('#/files/@search?q=holiday');
+    await page.getByRole('button', { name: /^More/ }).first().click();
+    await large();
+    assert.ok(await inView(), 'More filters');
+    await open('#/files/tower//home/me/Videos/Holiday', 'multi');
+    await page.locator('a[data-entry-path$="/Raw"]').dispatchEvent('contextmenu', { button: 2 });
+    await page.locator('.sheet .row', { hasText: 'Send to' }).click();
+    await large();
+    assert.ok(await inView(), 'Send to');
+  });
+}
 
 accessTest('a double click never confirms what it opened, and turns a switch twice', DESK, async (page, open) => {
   await open('#/machines/tower', 'multi');

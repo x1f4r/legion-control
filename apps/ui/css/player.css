@@ -740,7 +740,7 @@ button.video-setting {
   touch-action: manipulation;
 }
 
-:is(.player-speed-menu, .video-choices) button[aria-pressed="true"] {
+:is(.player-speed-menu, .video-choices) button[aria-checked="true"] {
   background: var(--accent);
   color: var(--accent-ink);
 }
@@ -750,13 +750,13 @@ button.video-setting {
     background: var(--raised);
   }
 
-  :is(.player-speed-menu, .video-choices) button:not([aria-pressed="true"]):hover {
+  :is(.player-speed-menu, .video-choices) button:not([aria-checked="true"]):hover {
     background: var(--press-surface);
   }
 }
 
 button.video-setting:active,
-:is(.player-speed-menu, .video-choices) button:not([aria-pressed="true"]):active {
+:is(.player-speed-menu, .video-choices) button:not([aria-checked="true"]):active {
   background: var(--press-surface);
 }
 

@@ -570,6 +570,48 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
   `;
 }
 
+/**
+ * One of several, as buttons. Tab reaches the chosen one and the arrow keys choose another.
+ * `options`: `{ value, label, disabled, ...attributes }`. `onPick` is for a press that also ends the choice.
+ */
+export function Choices({ options, value, onChange, onPick = onChange, ...group }) {
+  const open = options.filter((o) => !o.disabled);
+  const tabStop = open.find((o) => o.value === value) || open[0];
+
+  function keyDown(e) {
+    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+    if (!step || e.altKey || e.ctrlKey || e.metaKey || open.length === 0) return;
+    e.preventDefault();
+    const radios = [...e.currentTarget.children];
+    let at = radios.indexOf(e.target);
+    do at = (at + step + options.length) % options.length;
+    while (options[at].disabled);
+    radios[at].focus();
+    onChange(options[at].value);
+  }
+
+  return html`
+    <div role="radiogroup" ...${group} onKeyDown=${keyDown}>
+      ${options.map(
+        ({ value: own, label, disabled = false, ...rest }) => html`
+          <button
+            type="button"
+            role="radio"
+            key=${own}
+            ...${rest}
+            aria-checked=${String(own === value)}
+            aria-disabled=${disabled ? 'true' : undefined}
+            tabindex=${tabStop?.value === own ? '0' : '-1'}
+            onClick=${() => disabled || onPick(own)}
+          >
+            ${label}
+          </button>
+        `,
+      )}
+    </div>
+  `;
+}
+
 // ── Menu ─────────────────────────────────────────────────────────────────────────────────────
 
 // Keep the distinguishing suffix visible when a host name needs an ellipsis.
@@ -591,8 +633,12 @@ export function MachineName({ name }) {
 
 let sheetSequence = 0;
 
-/** `entry`: whether Back closes it. False where who opens it keeps the history itself. */
-export function Sheet({ title, onClose, children, className = '', entry = true }) {
+/**
+ * `entry`: whether Back closes it. False where who opens it keeps the history itself. `step`: the name
+ * of what it shows in place of its first page. The button that opens a step has it as `data-step`, and
+ * gets the focus back after it.
+ */
+export function Sheet({ title, onClose, children, className = '', entry = true, step = '' }) {
   const sheetRef = useRef(null);
   const [titleId] = useState(() => `sheet-title-${++sheetSequence}`);
   // The latest onClose, so a parent that re-renders (a screen refreshing underneath) never moves
@@ -641,6 +687,17 @@ export function Sheet({ title, onClose, children, className = '', entry = true }
       }
     };
   }, []);
+
+  const shownStep = useRef(step);
+  useLayoutEffect(() => {
+    const left = shownStep.current;
+    if (left === step) return;
+    shownStep.current = step;
+    const sheet = sheetRef.current;
+    const opener = step ? null : sheet.querySelector(`[data-step="${left}"]`);
+    if (!opener) sheet.scrollTop = 0;
+    (opener || sheet).focus();
+  }, [step]);
 
   // The press has to start on the scrim too, so that selecting text and letting go outside the sheet
   // does not close it.
