@@ -47,7 +47,7 @@ stop() {
   die "programs of '$1' do not end"
 }
 
-# The address a machine has itself, and the one the others reach it at.
+# The address a machine has itself, and the one the others reach it at, or its router.
 address_of() { cut -d' ' -f1 "$B/ns/$1.address"; }
 reach_of() { cut -d' ' -f2 "$B/ns/$1.address"; }
 
@@ -86,13 +86,16 @@ wait_for_links() {
 # printed once the whole case has succeeded.
 report() { python3 -I "$B/lib/report.py" "$CASE" "$PROFILE" "$@" >&3; }
 
-# The laptop leaves its network and is in the other one at once, with a new address. Again: back.
+# The laptop leaves its network and is in the other one at once, with a new address and behind another
+# router. Again: back.
 net_move() {
   [[ "$WAY" == move ]] || die "only the profile move has a second network for the laptop"
   has_machine "$1"
   [[ "$1" == laptop ]] || die "only the laptop can move"
-  local from=eth0 to=wlan0 address=192.168.50.12 gateway=192.168.50.1
-  if [[ -n "$(ip -n laptop -4 -o addr show dev wlan0)" ]]; then from=wlan0 to=eth0 address=192.168.10.12 gateway=192.168.10.1; fi
+  local from=eth0 to=wlan0 address=192.168.50.12 gateway=192.168.50.1 reach=198.51.100.20
+  if [[ -n "$(ip -n laptop -4 -o addr show dev wlan0)" ]]; then
+    from=wlan0 to=eth0 address=192.168.10.12 gateway=192.168.10.1 reach=198.51.100.12
+  fi
   ip -n laptop -batch - <<COMMANDS
 addr flush dev $from
 link set $from down
@@ -100,7 +103,7 @@ link set $to up
 addr add $address/24 dev $to
 route replace default via $gateway dev $to
 COMMANDS
-  echo "$address $address" >"$B/ns/laptop.address"
+  echo "$address $reach" >"$B/ns/laptop.address"
   wait_for_links laptop laptop-router cafe-router
 }
 

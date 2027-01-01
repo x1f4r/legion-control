@@ -411,10 +411,25 @@ case_run() {
   local left=0
   if [[ "$(ls -A "$B/home/laptop") $(ls "$B/bin")" != "tmp " ]]; then left=1; fi
   if on laptop pgrep -u me sleep; then left=2; fi
-  if [[ "$(on laptop hostname -I) $(address_of laptop)" != "192.168.10.12  192.168.10.12" ]]; then left=3; fi
+  if [[ "$(on laptop hostname -I) $(address_of laptop) $(reach_of laptop)" != "192.168.10.12  192.168.10.12 198.51.100.12" ]]; then left=3; fi
   on laptop ping -n -c 3 -i 0.2 tower >&2 || left=4
   if [[ "$SETTING" != "a value" ]]; then left=5; fi
   echo "$left" | report left times
+}
+""",
+    "moves": """
+case_setup() { start_root laptop server python3 -I "$B/lib/probe.py" serve 22; }
+at() { [[ "$(address_of laptop) $(reach_of laptop)" == "$*" ]] || die "laptop is not at $*, but at $(address_of laptop) $(reach_of laptop)"; }
+case_run() {
+  at 192.168.10.12 198.51.100.12
+  wait_tcp tower "$(reach_of laptop)" 22
+  net_move laptop
+  at 192.168.50.12 198.51.100.20
+  wait_tcp tower "$(reach_of laptop)" 22
+  net_move laptop
+  at 192.168.10.12 198.51.100.12
+  wait_tcp tower "$(reach_of laptop)" 22
+  echo 1 | report found times
 }
 """,
     "nobody": """
@@ -458,6 +473,8 @@ def check_cases():
         result = run(command, "move", "fails")
         check(result.returncode == 1 and not result.stdout, f"cases: one that fails ends with {result.returncode} and without a result")
         check("the last words" in result.stderr, "cases: and shows what its programs have said")
+        result = run(command, "move", "moves", "moves")
+        check(result.returncode == 0, f"cases: others find laptop where `reach_of` says, after one move, after two and in the next case{result.stderr if result.returncode else ''}")
         result = run(command, "lan", "nobody")
         check(result.returncode == 1 and "nobody answers at tower UDP port 5000" in result.stderr, "cases: to wait for a UDP server that is not there ends")
         result = run(command, "move", "elsewhere")

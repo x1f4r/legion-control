@@ -41,7 +41,8 @@ between all of them. All but `lan` put each machine behind a router of its own.
 `profiles.conf` has the numbers. A new line in it is a new profile. A line holds back 100 ms of traffic
 before it drops packets, 200 ms in `dsl` and 20 ms in `lan`, as the queue of a router does. In `home`,
 `nat` and `move`, TCP port 22 of a router leads to the machine behind it, as people set it up for ssh.
-Names such as `tower` and `relay.example.net` are in `/etc/hosts`.
+Names such as `tower` and `relay.example.net` are in `/etc/hosts`, and lead to where the machine was when
+the network came up, also after a move.
 
 What a network is not: there is no IPv6 in it, so nothing can take a way the profile does not know. And
 a machine that sleeps is silent and its programs stand still, but its clocks go on. On a real laptop
@@ -80,7 +81,8 @@ settings; `MACHINES=4` makes a network of four.
   that, and no connection begins, so the next one is still the first.
 - `net_move laptop` changes to the other network, and back the next time. `net_sleep <machine>` and
   `net_wake <machine>` freeze one and let it go on. They return once it is done and packets pass.
-- `address_of <machine>` is its own address, `reach_of` the one others find it at.
+- `address_of <machine>` is its own address, `reach_of` the one others find it at: that of its router, if
+  that hides the machine. Both follow a move.
 - `report <metric> <unit>...` reads rows of numbers, one column for each metric, and prints the results.
 - `lib/measure.py` times a command and counts its bytes, or times Ctrl-C on a terminal.
 - `$PROFILE`, `$RTT` (ms), `$RATE` (Mbit/s), `$LOSS` (%), `$WAY` and `${MACHINES[@]}` describe the network.
