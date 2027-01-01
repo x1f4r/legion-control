@@ -1,14 +1,93 @@
-//! Desktop pairing from a screenshot selected in the native file chooser.
-//! The webview never supplies a file path. Only a parsed invite leaves this module.
+//! Desktop pairing from a screenshot selected in the native file chooser, or from the pictures of a
+//! camera that the page shows. The webview never supplies a file path. Only a parsed invite leaves
+//! this module.
 
 use std::io::{Cursor, Read};
 use std::path::Path;
+
+use base64::Engine as _;
+use serde::Serialize;
 
 use crate::backend::{AppError, ErrorCode};
 use crate::commands::ScanInviteResult;
 use crate::updater::SharedUpdater;
 
 const MAX_BYTES: u64 = 12 * 1024 * 1024;
+/// Longest side of a camera picture. The page sends them smaller.
+const MAX_FRAME_SIDE: u32 = 2048;
+
+/// What one camera picture shows.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct FrameResult {
+    /// The one Legion invite in sight.
+    invite: Option<String>,
+    /// True when there is a readable code, but not one from Legion.
+    other: bool,
+}
+
+/// Looks for an invite in one camera picture: `luma` is a brightness byte for each pixel, row by
+/// row, in base64.
+#[tauri::command]
+pub(crate) async fn scan_invite_frame(
+    width: u32,
+    height: u32,
+    luma: String,
+) -> Result<FrameResult, AppError> {
+    let bad = || AppError::new(ErrorCode::InvalidArgs, "The camera picture is damaged.");
+    if !(21..=MAX_FRAME_SIDE).contains(&width) || !(21..=MAX_FRAME_SIDE).contains(&height) {
+        return Err(bad());
+    }
+    let luma = base64::engine::general_purpose::STANDARD
+        .decode(luma)
+        .map_err(|_| bad())?;
+    let (w, h) = (width as usize, height as usize);
+    if luma.len() != w * h {
+        return Err(bad());
+    }
+    tokio::task::spawn_blocking(move || read_frame(w, h, luma))
+        .await
+        .map_err(|_| bad())
+}
+
+fn read_frame(w: usize, h: usize, mut luma: Vec<u8>) -> FrameResult {
+    let mut found = read_codes(w, h, &luma);
+    if found.invites.is_empty() && !found.other {
+        // A dark terminal may show the code light on dark.
+        luma.iter_mut().for_each(|pixel| *pixel = !*pixel);
+        found = read_codes(w, h, &luma);
+    }
+    FrameResult {
+        // Two different invites in sight: wait until the person shows one.
+        invite: match found.invites.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        },
+        other: found.other && found.invites.is_empty(),
+    }
+}
+
+#[derive(Default)]
+struct Codes {
+    invites: Vec<String>,
+    other: bool,
+}
+
+/// Reads every QR code in a grey picture.
+fn read_codes(w: usize, h: usize, luma: &[u8]) -> Codes {
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| luma[y * w + x]);
+    let mut codes = Codes::default();
+    for grid in prepared.detect_grids() {
+        let Ok((_, text)) = grid.decode() else {
+            continue;
+        };
+        if legion_link::Invite::parse(&text).is_ok() {
+            codes.invites.push(text.trim().to_owned());
+        } else {
+            codes.other = true;
+        }
+    }
+    codes
+}
 
 #[tauri::command]
 pub(crate) async fn scan_invite(
@@ -62,23 +141,14 @@ fn read_invite(path: &Path) -> Result<String, AppError> {
     if w < 21 || h < 21 {
         return Err(invalid_image());
     }
-    let mut prepared =
-        rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| gray.as_raw()[y * w + x]);
-    let mut invite = None;
-    for grid in prepared.detect_grids() {
-        if let Ok((_, text)) = grid.decode()
-            && legion_link::Invite::parse(&text).is_ok()
-        {
-            if invite.is_some() {
-                return Err(AppError::new(
-                    ErrorCode::InvalidArgs,
-                    "Crop the image to a single Legion invite.",
-                ));
-            }
-            invite = Some(text.trim().to_owned());
-        }
+    let mut invites = read_codes(w, h, gray.as_raw()).invites;
+    if invites.len() > 1 {
+        return Err(AppError::new(
+            ErrorCode::InvalidArgs,
+            "Crop the image to a single Legion invite.",
+        ));
     }
-    invite.ok_or_else(|| {
+    invites.pop().ok_or_else(|| {
         AppError::new(
             ErrorCode::InvalidArgs,
             "No Legion invite found in this image.",
@@ -123,6 +193,15 @@ mod tests {
                 image::Luma([if dark { 0 } else { 255 }])
             });
             image.save(&path)?;
+            let (w, h) = (image.width() as usize, image.height() as usize);
+            let seen = read_frame(w, h, image.as_raw().clone());
+            let inverted = image.as_raw().iter().map(|pixel| !pixel).collect();
+            assert_eq!(read_frame(w, h, inverted).invite, seen.invite);
+            assert_eq!(seen.other, text == "unrelated");
+            assert_eq!(
+                seen.invite.as_deref(),
+                (copies == 1 && text == invite).then_some(&invite[..])
+            );
             if copies == 1 && text == invite {
                 assert_eq!(read_invite(&path).map_err(|e| e.message)?, invite);
             } else {
@@ -130,5 +209,20 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_a_camera_picture_that_is_not_what_it_says() {
+        for (w, h, luma) in [
+            (64, 64, "AAAA"),
+            (1, 1, "AA=="),
+            (64, 64, "?"),
+            (9999, 21, ""),
+        ] {
+            assert!(scan_invite_frame(w, h, luma.to_owned()).await.is_err());
+        }
+        let blank = base64::engine::general_purpose::STANDARD.encode([200_u8; 64 * 64]);
+        let seen = scan_invite_frame(64, 64, blank).await;
+        assert_eq!(seen.ok(), Some(FrameResult::default()));
     }
 }

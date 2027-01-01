@@ -14,6 +14,8 @@
 pub mod android;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod desktop;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod desktop_share;
 pub mod file_policy;
 #[cfg(target_os = "ios")]
 pub mod ios;

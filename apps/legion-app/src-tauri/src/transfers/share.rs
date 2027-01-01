@@ -1,4 +1,5 @@
-//! Share to Legion: files another app hands over through Android's share sheet.
+//! Share to Legion: files another app hands over through Android's share sheet, or that a person
+//! drops on the desktop app (`desktop_share.rs`).
 //!
 //! The native side opens every shared file at once and holds it, so the files stay readable after
 //! the person leaves and Android withdraws the temporary grant. This module keeps the matching
@@ -830,6 +831,9 @@ fn batch_notice(batch: &str, members: &[&DeviceTransfer], noun: &str) -> Option<
         let (text, retry) = match failure_kind(failed[0].error.as_ref()) {
             FailureKind::Unreachable => (format!("{machine} couldn't be reached."), true),
             FailureKind::Denied => (format!("This {noun} can't add files there."), false),
+            FailureKind::SourceGone if noun == "computer" => {
+                ("The files are no longer where they were.".to_owned(), false)
+            }
             FailureKind::SourceGone => ("Android withdrew access. Share again.".to_owned(), false),
             FailureKind::Other => ("Open Legion to see why.".to_owned(), true),
         };
