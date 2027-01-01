@@ -1180,7 +1180,9 @@ function useMachineCaps(capsStore, machine, { fallbackTools = [], fallbackAllowe
 
   useEffect(() => {
     if (!capsStore || !machine || !enabled) return;
-    if (!capsStore.isKnown(machine)) {
+    // Each answer redraws and runs this again, so a refusal is not asked about a second time here.
+    const { status, error } = capsStore.get(machine);
+    if (status !== 'known' && !(status === 'unknown' && error)) {
       capsStore.ensure(machine).catch(() => {});
     }
   }, [capsStore, machine, enabled, rev]);
@@ -2312,6 +2314,8 @@ function FolderBrowser({
     if (quiet) {
       quietFetchCountRef.current += 1;
     } else {
+      // If this is cut short, nothing of what was there before counts as loaded.
+      lastLoadRef.current = null;
       loadingMoreRef.current = false;
       setLoadingMore(false);
       setPageError(null);
@@ -2534,10 +2538,8 @@ function FolderBrowser({
       setRefreshFailures(0);
       p.folderChanges?.deleteCached(p.machine, reqPath);
       setError(err);
-      if (!quiet) {
-        setResolvedPath(reqPath);
-        setLoading(false);
-      }
+      setLoading(false);
+      if (!quiet) setResolvedPath(reqPath);
     } finally {
       releaseQuietCount();
     }
@@ -2562,6 +2564,9 @@ function FolderBrowser({
       setOldTruncated(false);
       return undefined;
     }
+
+    // What ran for the last choice was stopped with it. The next page needs a signal of its own.
+    if (abortRef.current?.signal.aborted) abortRef.current = new AbortController();
 
     const prev = lastLoadRef.current;
     let changesKind = false;
@@ -3762,7 +3767,10 @@ export function FilesSearchView({
 
   // No machines at all means that the list of them is still on its way.
   const nothingYet = machineOrder.length > 0 ? !machineOrder.some((mName) => hits[mName]) : machines.length === 0;
-  const nothingFound = answered.length > 0 && totalMatches === 0 && machineOrder.every((mName) => hits[mName]);
+  // A search that ran out of time without a match has not shown that there is none.
+  const cutShort = answered.filter((mName) => hits[mName].truncated && hits[mName].entries.length === 0);
+  const nothingFound =
+    answered.length > 0 && totalMatches === 0 && cutShort.length === 0 && machineOrder.every((mName) => hits[mName]);
   const hasActiveFilters = kinds.length > 0 || Boolean(size) || Boolean(changed);
 
   return html`
@@ -3874,6 +3882,13 @@ export function FilesSearchView({
               `;
             })}
 
+      ${cutShort.length > 0
+        ? html`
+            <p class="search-note">
+              ${`Found nothing on ${joinMemberNames(cutShort.map((machine) => ({ machine })))}, but not all of it was searched. Try a smaller folder.`}
+            </p>
+          `
+        : null}
       ${!scopeMachine && offMachines.length > 0
         ? html`
             <p class="search-note">
@@ -4188,7 +4203,8 @@ function SyncFolderView({
       async onConfirm() {
         await link.call('sync.delete', { id: detail.id }, { on: localNode });
         if (onSyncChanged) onSyncChanged();
-        if (onCloseSync) onCloseSync();
+        // The sheet runs this once it has gone. Going while it is open would only lead back here.
+        return onCloseSync;
       },
     });
   }
@@ -4339,6 +4355,11 @@ export function FilesView({
   routeRef.current = route;
   const sheetRef = useRef(null);
   sheetRef.current = filesState.sheet;
+  // Gone from the screen, this view has no place of its own that late work could change.
+  useEffect(() => () => {
+    routeRef.current = null;
+    sheetRef.current = null;
+  }, []);
 
   // Determine active machine/folder for wide split detail when on `#/files`.
   const defaultWideMachine = useMemo(() => {
@@ -4849,8 +4870,6 @@ export function FilesView({
   /** One change at a time for each file: until the list is read again, a second tap would repeat the first. */
   const changeFavourite = useCallback(
     async (machine, entry, fallback, change) => {
-      const targetCaps = machineCapsFor(machine);
-      if (!localCaps.hasFavWrite || (machine && !targetCaps.hasFavWrite)) return;
       const key = `${machine}\0${entry.path}`;
       if (favBusyRef.current.has(key)) return;
       favBusyRef.current.add(key);
@@ -4863,7 +4882,7 @@ export function FilesView({
         favBusyRef.current.delete(key);
       }
     },
-    [localCaps.hasFavWrite, machineCapsFor, favourites, loadFavourites, onToast, technical, deviceNoun],
+    [favourites, loadFavourites, onToast, technical, deviceNoun],
   );
 
   const toggleStar = useCallback(
@@ -5010,11 +5029,11 @@ export function FilesView({
           return;
         }
         onToast(
-          firstError
+          (firstError
             ? `Downloading ${started.length} of ${list.length} items. ${plainErrorMessage(firstError, '', { technical, deviceNoun })}`.trim()
             : list.length === 1
               ? `Downloading ${list[0].name || baseFileName(list[0].path)}.`
-              : `Downloading ${list.length} items.`,
+              : `Downloading ${list.length} items.`) + (items.length > list.length ? ' Folders are not included.' : ''),
           {
             // The browser keeps its own list of downloads; they are not in Activity.
             ...(link?.kind === 'http' ? {} : { actionLabel: 'Activity', actionHref: '#/activity' }),
