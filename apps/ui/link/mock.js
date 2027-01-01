@@ -35,7 +35,8 @@ import {
 //   rejectparts - every node lists `parts` on sys.info but refuses it, as a node from before it did
 //
 // Tests can set window.__LEGION_MOCK_FAIL_TOOLS__ to a list of tool names that then fail ("sys.info",
-// or "pi:sys.info" for one machine, "pi:tools" for its tool list), and call
+// or "pi:sys.info" for one machine, "pi:tools" for its tool list, "lost:agent.add" for a call that is
+// carried out but whose answer never comes, "pi:policy.toml" for one document of a copy), and call
 // window.__LEGION_MOCK_RESPAWN__(machine, name) to replace a program's processes with new ones, or
 // window.__LEGION_MOCK_START_JOB__(machine, name) to start something there from elsewhere.
 
@@ -2172,7 +2173,9 @@ export function createMockLink(mode = '') {
     }
     const target = on || (isPrimaryOffline && activeNode === 'tower' ? 'pi' : activeNode);
     try {
-      return resolveOne(target, tool, args, onEvent);
+      const answer = await resolveOne(target, tool, args, onEvent);
+      if (mockFails('lost', tool)) throw { code: 'timeout', message: `${target} stopped answering.`, hint: null, machine: target };
+      return answer;
     } catch (err) {
       if (typeof window !== 'undefined') {
         const errs = window.__LEGION_MOCK_ERRORS__ || (window.__LEGION_MOCK_ERRORS__ = []);

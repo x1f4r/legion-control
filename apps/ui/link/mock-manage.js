@@ -1,6 +1,6 @@
 // Mock answers for the screens in views/manage, shaped like the real tools' results.
 //   calm   - nothing to settle: every check passes, settings are the same, every version is newest
-//   spread - studio has newer roles and devices, pi other favourites and a name of its own
+//   spread - studio has newer roles and devices, pi older roles, other favourites and a name of its own
 //   slowly - these tools answer after a second and a half, to see the first load
 
 const isoAgo = (sec) => new Date(Date.now() - sec * 1000).toISOString();
@@ -197,7 +197,7 @@ export function createMockManage({ machines, flags, activeNodeRef }) {
   const unnamed = new Map();
   if (flags.has('spread')) {
     sync.clear();
-    sync.set('pi', { 'favorites.toml': 'both' });
+    sync.set('pi', { 'favorites.toml': 'both', 'policy.toml': 'changed_here' });
     sync.set('studio', { 'policy.toml': 'changed_there', 'devices.toml': 'changed_there' });
     unnamed.set('pi', 'raspberrypi');
   }
@@ -322,6 +322,7 @@ export function createMockManage({ machines, flags, activeNodeRef }) {
       for (const d of Object.keys(results[m])) {
         const was = results[m][d].status;
         if (documents && !documents.includes(d)) delete results[m][d];
+        else if (window.__LEGION_MOCK_FAIL_TOOLS__?.includes(`${m}:${d}`)) results[m][d] = { status: 'error', error: { code: 'denied', message: `${m} refused it.`, hint: null, machine: m } };
         else if (was === 'both' && !force && !merged.includes(d)) results[m][d] = { status: 'conflict', detail: 'Changed on both machines.' };
         else if (was === 'changed_there' && direction === 'push' && !force && !merged.includes(d)) results[m][d] = { status: 'conflict', detail: 'Changed there.' };
         else if (!['same', 'error'].includes(was)) {
