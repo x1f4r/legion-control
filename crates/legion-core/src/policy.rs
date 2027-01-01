@@ -54,6 +54,10 @@ pub const OWNER: &str = "owner";
 /// The role that may do nothing, given to every principal the policy does not name.
 pub const NOBODY: &str = "nobody";
 
+const REPAIR_HINT: &str = "Ask the owner of this machine to repair policy.toml.";
+const UNREAD_DENY_HINT: &str =
+    "Ask the owner of this machine to update legion, or to correct the rule in policy.toml.";
+
 /// Well-known secret locations relative to the home directory (or Windows user profile).
 ///
 /// File tools refuse reading or writing any of these — and recursive walks skip them — for every
@@ -267,6 +271,15 @@ impl From<RoleEntry> for Role {
             unread_deny,
         }
     }
+}
+
+/// Why a principal may do nothing at all, see [`Policy::refused_role`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedRole {
+    /// What the principal has, as it follows "has" in a sentence.
+    pub role: String,
+    /// What would help.
+    pub hint: &'static str,
 }
 
 fn read_rules(entries: Vec<toml::Value>) -> (Vec<Rule>, Vec<UnreadRule>) {
@@ -577,19 +590,31 @@ impl Policy {
             .collect()
     }
 
-    /// Why `principal` may do nothing at all, said as what it has, or `None` when its role may allow
+    /// Why `principal` may do nothing at all and what would help, or `None` when its role may allow
     /// it something: it has the role `nobody`, or one with a `deny` rule that cannot be read. For
     /// what is not a tool call and so has no rule to ask.
-    pub fn refused_role(&self, principal: &str) -> Option<String> {
+    pub fn refused_role(&self, principal: &str) -> Option<RefusedRole> {
         let (name, role) = self.role_of(principal);
+        if self.stands_in && name != OWNER {
+            return Some(RefusedRole {
+                role: format!("the {NOBODY} role while policy.toml on this machine cannot be read"),
+                hint: REPAIR_HINT,
+            });
+        }
         if name == NOBODY {
-            return Some(format!("the {NOBODY} role"));
+            return Some(RefusedRole {
+                role: format!("the {NOBODY} role"),
+                hint: "Assign a role other than nobody in policy.toml if it should be allowed.",
+            });
         }
         let unread = role.unread_deny.first()?;
-        Some(format!(
-            "the role {name}, whose deny rule {:?} this version cannot read,",
-            unread.rule
-        ))
+        Some(RefusedRole {
+            role: format!(
+                "the role {name}, whose deny rule {:?} this version cannot read,",
+                unread.rule
+            ),
+            hint: UNREAD_DENY_HINT,
+        })
     }
 
     /// The principal of a caller who names none.
@@ -715,7 +740,7 @@ impl Policy {
                 format!(
                     "{principal} may not use {tool}: policy.toml on this machine cannot be read, and until it is repaired only the owner may do anything."
                 ),
-                "Ask the owner of this machine to repair policy.toml.",
+                REPAIR_HINT,
             ));
         }
         if let Some(UnreadRule { rule, reason }) = grant.rules.unread_deny.first() {
@@ -723,7 +748,7 @@ impl Policy {
                 format!(
                     "{principal} may not use {tool}: its role {role} denies {rule:?}, which this version of legion cannot read ({reason}), so the whole role is refused."
                 ),
-                "Ask the owner of this machine to update legion, or to correct the rule in policy.toml.",
+                UNREAD_DENY_HINT,
             ));
         }
         if effect == Some(Effect::Unknown) {
@@ -3593,11 +3618,15 @@ paths = ["~/projects/**"]
             assert!(error.message.contains(part), "{part}: {}", error.message);
         }
         assert!(error.hint.unwrap().contains("update legion"));
+        let refused = policy.refused_role("phone").unwrap();
         assert_eq!(
-            policy.refused_role("phone").unwrap(),
+            refused.role,
             "the role operator, whose deny rule \"effect:future\" this version cannot read,"
         );
-        assert_eq!(policy.refused_role("stranger").unwrap(), "the nobody role");
+        assert!(refused.hint.contains("update legion"));
+        let stranger = policy.refused_role("stranger").unwrap();
+        assert_eq!(stranger.role, "the nobody role");
+        assert!(stranger.hint.contains("role other than nobody"));
         assert_eq!(policy.refused_role("owner"), None);
 
         // The name stays the role's own: whoever records it must not turn it into another role.
@@ -3673,7 +3702,9 @@ paths = ["~/projects/**"]
                 let error = policy.authorize(who, &read, &nowhere()).unwrap_err();
                 assert_eq!(error.code, ErrorCode::Denied);
                 assert!(error.message.contains("cannot be read"), "{error:?}");
-                assert!(policy.refused_role(who).is_some());
+                let refused = policy.refused_role(who).unwrap();
+                assert!(refused.role.contains("cannot be read"), "{refused:?}");
+                assert!(refused.hint.contains("repair policy.toml"));
                 // Nor may it do what a tool lets a principal do that is not denied it by name.
                 assert!(policy.is_denied_by_name(who, "job.cancel"), "{who}");
                 assert!(!policy.could_allow_with_remote_effect(who, "job.cancel"));
