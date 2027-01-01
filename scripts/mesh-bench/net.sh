@@ -253,6 +253,21 @@ switch() {
 }
 plug() { ip -n "$1" link set "$2" master bridge up; }
 
+# One processor takes in all that arrives here, at the other end of a queue that several feed. A queue
+# lets a packet go on the processor that has put it in. While that has other work, the next packet, from
+# another one, overtakes. Behind this place all stay on one processor, in order, also in later queues.
+# Only where it takes that: each time costs a packet the moment in which another processor wakes up. And
+# what a program sends would pile up there, and be more at once than the first queue holds.
+in_order() {
+  local processor mask
+  processor=$(($(ip netns exec "$1" cat "/sys/class/net/$2/ifindex") % $(nproc --all)))
+  # A mask in groups of 32 bits, as the kernel wants it. The ends of the cables take turns.
+  printf -v mask '%x' $((1 << processor % 32))
+  for ((; processor >= 32; processor -= 32)); do mask+=,00000000; done
+  # shellcheck disable=SC2016
+  ip netns exec "$1" bash -euc 'echo "$1" >"$2"' - "$mask" "/sys/class/net/$2/queues/rx-0/rps_cpus"
+}
+
 # The line from a router to the internet. Each direction first has to get through at its rate and then
 # travels, in two places, so that a queue fills with what waits alone.
 line() {
@@ -263,14 +278,19 @@ line() {
   plug "$1-line" net
   plug internet "$1"
   narrow "$1" wan0
+  in_order "$1-line" home
   far_away "$1-line" net
   narrow internet "$1"
+  in_order "$1-line" net
   far_away "$1-line" home
 }
 
 # A port of the switch of a local network does both in one place. The way is so short that what is on it
 # takes next to nothing from the queue.
-port() { tc -n internet qdisc replace dev "$1" root netem delay "${DELAY}us" loss "${LOST}%" rate "${RATE}mbit" limit "$QUEUE"; }
+port() {
+  tc -n internet qdisc replace dev "$1" root netem delay "${DELAY}us" loss "${LOST}%" rate "${RATE}mbit" limit "$QUEUE"
+  in_order "$1" eth0
+}
 
 # A router with the address $2 on the internet, for the network of the gateway $4 with the machine
 # $5 at its device $6.

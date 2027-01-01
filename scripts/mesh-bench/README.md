@@ -46,8 +46,7 @@ the network came up, also after a move. There is no name server.
 
 What a network is not: there is no IPv6 in it, so nothing can take a way the profile does not know. And
 a machine that sleeps is silent and its programs stand still, but its clocks go on. On a real laptop
-the monotonic clock stops, so a test of waking up by the clock needs a real one. Of 100,000 packets one
-or two may come out of order, when the kernel goes on with its work on another processor.
+the monotonic clock stops, so a test of waking up by the clock needs a real one.
 
 ## Writing a case
 

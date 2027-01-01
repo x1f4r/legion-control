@@ -554,7 +554,7 @@ def check_udp():
                 near(lost, wanted["loss"], f"udp: {name}, {way}, lost", "%")
             else:
                 check(lost == 0, f"udp: {name}, {way}, lost: {lost} %, wanted none")
-            check(disordered is not None and disordered <= 15, f"udp: {name}, {way}: {disordered} of 150,000 packets came out of order")
+            check(disordered == 0, f"udp: {name}, {way}: {disordered} of 150,000 packets came out of order, wanted none")
             middle, most = rows.get(f"{way}-delay"), rows.get(f"{way}-delay-p99")
             near(middle, wanted["rtt"] / 2, f"udp: {name}, {way}, delay", "ms")
             check(middle and middle <= most < middle + 10, f"udp: {name}, {way}, 99 % of the packets take at most {most} ms")
