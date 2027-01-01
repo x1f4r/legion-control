@@ -81,10 +81,15 @@ function nextPlace(seen, root) {
 export function keepFocus(root, skip = () => false) {
   let seen = [];
   let timer = 0;
+  // A screen that took the focus itself, and its address. It holds it for what comes next.
+  let resting = null;
+  const isLost = () =>
+    document.activeElement === document.body ||
+    (document.activeElement === resting?.screen && window.location.hash !== resting.hash);
 
   function check() {
     timer = 0;
-    if (document.activeElement !== document.body || seen.length === 0 || skip()) return;
+    if (!isLost() || seen.length === 0 || skip()) return;
     // A press beside everything lets go of the focus on purpose.
     if (usable(seen.at(-1).el)) {
       seen = [];
@@ -93,13 +98,17 @@ export function keepFocus(root, skip = () => false) {
     const place = nextPlace(seen, root);
     if (!place) return;
     if (!place.matches(CONTROLS) && !place.hasAttribute('tabindex')) place.tabIndex = -1;
+    resting = place.matches(SCREEN) ? { screen: place, hash: window.location.hash } : null;
     place.focus({ preventScroll: true });
   }
   const look = () => {
-    if (!timer && seen.length > 0 && document.activeElement === document.body) timer = window.setTimeout(check, WAIT_MS);
+    if (!timer && seen.length > 0 && isLost()) timer = window.setTimeout(check, WAIT_MS);
   };
   const onFocus = (e) => {
-    if (root.contains(e.target)) seen = [...seen.filter((place) => place.el !== e.target), describe(e.target)].slice(-KEPT);
+    // The wait belongs to the last loss. What was lost after this gets its own.
+    window.clearTimeout(timer);
+    timer = 0;
+    if (root.contains(e.target) && !e.target.matches(SCREEN)) seen = [...seen.filter((place) => place.el !== e.target), describe(e.target)].slice(-KEPT);
   };
 
   const observer = new MutationObserver(look);
