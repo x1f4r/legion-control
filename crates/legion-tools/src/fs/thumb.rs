@@ -51,12 +51,11 @@
 //!   112 MiB heap cap and, when its choice needs more, answers `NEEDS_CAP` so the node relaunches
 //!   it once with exactly that, reserved from the same pool. Raw files are read by position, so
 //!   they may be up to 1 GiB; HEIC/HEIF and TIFF decoded whole keep the 64 MiB source limit.
-//! - **JPEG scaled IDCT note**: `image 0.25.10` decodes JPEGs via `zune-jpeg 0.5.15`, which does
-//!   not expose reduced-resolution scaled IDCT (`1/2`, `1/4`, `1/8`; its internal `idct4x4` and
-//!   `idct_1x1` are sparse-block optimizations that still output full 8×8 blocks). To minimize
-//!   memory and decode time without switching decoders, `fs.thumb` passes the compressed input
-//!   buffer by value (so `JpegDecoder` drops the duplicate copy before pixel allocation),
-//!   downscales 2× or larger reductions with `DynamicImage::thumbnail` box-averaging (avoiding
+//! - **JPEG at a fraction of its size**: a JPEG at least four times the thumbnail is decoded at
+//!   `1/2`, `1/4` or `1/8` of its size (`zune-jpeg`'s scaled IDCT), which leaves at least twice the
+//!   thumbnail to average. The memory estimates stay those of a whole decode. To minimize
+//!   memory and decode time for the rest, `fs.thumb` passes the compressed input buffer by value
+//!   (so `JpegDecoder` drops the duplicate copy before pixel allocation), downscales 2× or larger reductions with `DynamicImage::thumbnail` box-averaging (avoiding
 //!   `FilterType::Triangle`'s 8–25 MiB filter weight buffers), and applies EXIF orientation
 //!   *after* resizing (avoiding a second full-resolution frame allocation on rotated portrait
 //!   photos).
@@ -2554,16 +2553,20 @@ pub(crate) fn decode_and_render_image_checked(
         return Err(too_large_error(path, &profile));
     }
 
-    let decoder =
-        legion_pixels::open(Cow::Owned(bytes), profile.format, image_limits()).map_err(|err| {
-            ErrorBody::new(
-                ErrorCode::Failed,
-                format!("Cannot decode {}: {err}.", path.display()),
-            )
-            .with_hint("The image may be corrupted or exceed the thumbnail size and memory limits.")
-        })?;
+    let (decoder, (w, h)) = legion_pixels::open_for_thumbnail(
+        Cow::Owned(bytes),
+        profile.format,
+        image_limits(),
+        target_size,
+    )
+    .map_err(|err| {
+        ErrorBody::new(
+            ErrorCode::Failed,
+            format!("Cannot decode {}: {err}.", path.display()),
+        )
+        .with_hint("The image may be corrupted or exceed the thumbnail size and memory limits.")
+    })?;
 
-    let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || w > profile.width || h > profile.height {
         return Err(ErrorBody::new(
             ErrorCode::Failed,
