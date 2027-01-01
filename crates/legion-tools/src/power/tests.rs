@@ -70,6 +70,29 @@ fn expected(action: Action, delay_s: u32, sudo: bool) -> (Vec<String>, Timing) {
     (plan.argv, plan.timing)
 }
 
+/// The folder of an exclusive job that is being launched, with `deadline` as the end of the launch
+/// and a command that creates `ran` in the folder.
+pub(super) fn exclusive_launch(state_dir: &std::path::Path, deadline: &str) -> std::path::PathBuf {
+    let dir = state_dir.join("jobs").join("job-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = json!({
+        "id": "job-1",
+        "name": "render-frames",
+        "cmd": format!("echo ran > '{}'", dir.join("ran").display()),
+        "env_names": [],
+        "principal": "owner",
+        "created": "2026-01-01T00:00:00.000Z",
+        "boot_id": legion_os::procid::boot_id().unwrap(),
+        "exclusive": true,
+        "marks_start": true,
+        "launching": {"deadline": deadline},
+    });
+    std::fs::write(dir.join("job.json"), record.to_string()).unwrap();
+    dir
+}
+
+pub(super) const LONG_AGO: &str = "2026-01-01T00:01:30.000Z";
+
 const IDLE_WITH_SUDO: &str = "busy = \"none\"\n[power]\nsudo = true\n";
 
 #[test]
@@ -172,6 +195,71 @@ async fn an_unmonitored_or_busy_machine_is_not_interrupted_without_force() {
             .count(),
         1
     );
+}
+
+/// Nobody knows whether an exclusive job runs whose launch was given up. A power action finds out,
+/// and keeps a supervisor that comes later from running the job while the machine goes down.
+#[tokio::test]
+async fn an_abandoned_launch_keeps_the_machine_busy_only_until_a_power_action_settles_it() {
+    enum Left {
+        Nothing,
+        HeldLock,
+        RecordInTheWay,
+    }
+    for (deadline, left, goes_ahead) in [
+        ("2200-01-01T00:00:00.000Z", Left::Nothing, false),
+        (LONG_AGO, Left::Nothing, true),
+        (LONG_AGO, Left::HeldLock, false),
+        (LONG_AGO, Left::RecordInTheWay, false),
+    ] {
+        let fixture = Fixture::with_node_toml(RecordingActuator::new(), IDLE_WITH_SUDO);
+        let state_dir = fixture.node.paths().state_dir().to_path_buf();
+        let dir = exclusive_launch(&state_dir, deadline);
+        let exit = dir.join("exit.json");
+
+        // Only looking settles nothing, but says what a real call does first.
+        let status = fixture.call("power.status", json!({})).await.unwrap();
+        assert_eq!(status["busy"]["state"], json!("busy"), "{status:#}");
+        let reason = status["busy"]["reasons"][0]["detail"].as_str().unwrap();
+        let overdue = deadline == LONG_AGO;
+        assert_eq!(reason.contains("may still run"), overdue, "{reason}");
+        let dry = fixture.call("power.shutdown", json!({"dry_run": true}));
+        let dry = dry.await.unwrap();
+        assert_eq!(dry["would_refuse"]["code"], json!("busy"), "{dry:#}");
+        assert!(!exit.exists() && !dir.join("lock").exists());
+
+        let lock = match left {
+            Left::Nothing => None,
+            Left::HeldLock => {
+                Some(legion_os::lock::FileLock::try_lock_exclusive(dir.join("lock")).unwrap())
+            }
+            Left::RecordInTheWay => {
+                std::fs::create_dir_all(exit.join("in-the-way")).unwrap();
+                None
+            }
+        };
+        let answer = fixture.call("power.shutdown", json!({})).await;
+        let (argv, _) = expected(Action::Shutdown, 3, true);
+        assert_eq!(fixture.carried_out(&argv), goes_ahead);
+        match answer {
+            Ok(done) => assert_eq!(done["scheduled"], json!(goes_ahead), "{done:#}"),
+            Err(error) => {
+                assert!(!goes_ahead, "{error:?}");
+                assert_eq!(error.code, ErrorCode::Busy);
+            }
+        }
+
+        // The supervisor comes after all.
+        drop(lock);
+        if let Left::RecordInTheWay = left {
+            std::fs::remove_dir_all(&exit).unwrap();
+        }
+        let supervisor = ["job-supervise", "job-1", "--state-dir"].map(Into::into);
+        let args = supervisor.into_iter().chain([state_dir.into_os_string()]);
+        let ended = tokio::task::spawn_blocking(move || crate::job::try_supervise_cli(args));
+        assert!(ended.await.unwrap().is_some());
+        assert_eq!(dir.join("ran").exists(), !goes_ahead);
+    }
 }
 
 #[tokio::test]

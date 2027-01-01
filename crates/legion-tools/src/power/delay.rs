@@ -262,7 +262,10 @@ impl Commands for SystemCommands {
             Err(error) => return Some(error.message),
         };
         let jobs = match dir.parent() {
-            Some(state) => crate::job::exclusive_running_jobs_in(state),
+            Some(state) => {
+                crate::job::settle_exclusive_launches(state);
+                crate::job::exclusive_running_jobs_in(state)
+            }
             None => Err(legion_core::proto::ErrorBody::new(
                 legion_core::proto::ErrorCode::Internal,
                 format!("{} has no state directory above it.", dir.display()),
@@ -367,6 +370,7 @@ mod tests {
     use super::*;
     use crate::power::pending::{Pending, now, read_pending, runner_holds, write_pending};
     use crate::power::plan::Action;
+    use crate::power::tests::{LONG_AGO, exclusive_launch};
 
     /// Records what it was asked to run, and checks the runner lock is held while it runs.
     #[derive(Default)]
@@ -609,6 +613,16 @@ mod tests {
         );
         std::fs::write(config.join("node.toml"), "busy = \"none\"\n").unwrap();
         assert_eq!(SystemCommands.busy(&record, &power), None);
+
+        // An exclusive job whose launch was given up is settled, if that can be done.
+        let job = exclusive_launch(&root.path().join("state"), LONG_AGO);
+        let lock = legion_os::lock::FileLock::try_lock_exclusive(job.join("lock")).unwrap();
+        let busy = SystemCommands.busy(&record, &power).unwrap();
+        assert!(busy.contains("may still run"), "{busy}");
+        drop(lock);
+        assert_eq!(SystemCommands.busy(&record, &power), None);
+        assert!(job.join("exit.json").exists());
+
         std::fs::write(config.join("node.toml"), "busy = [\n").unwrap();
         assert!(SystemCommands.busy(&record, &power).is_some());
     }

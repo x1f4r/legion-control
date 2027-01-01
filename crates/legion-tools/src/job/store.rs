@@ -282,6 +282,8 @@ pub struct ExclusiveJob {
     pub name: String,
     /// When the job was started (RFC 3339 UTC).
     pub since: String,
+    /// Whether its launch had all its time without showing that the job runs.
+    pub overdue: bool,
 }
 
 /// Current UTC time as RFC 3339 to the millisecond, matching the audit log.
@@ -815,6 +817,11 @@ fn launch_overdue(record: &JobRecord, now: jiff::Timestamp) -> bool {
     deadline.is_none_or(|deadline| now >= deadline)
 }
 
+/// Whether the job's launch has had its time and nobody knows yet what became of it.
+fn is_overdue(record: &JobRecord, status: &DerivedStatus, now: jiff::Timestamp) -> bool {
+    status.state == JobState::Starting && launch_overdue(record, now)
+}
+
 /// Checks `legion_os::detach::detached_active` from synchronous code without panicking when
 /// invoked inside a Tokio runtime worker thread.
 pub(super) fn detached_active_sync(handle: &DetachHandle) -> bool {
@@ -1175,6 +1182,26 @@ pub(super) fn load_all_records(state_dir: &Path) -> Result<Vec<(PathBuf, JobReco
     Ok(records)
 }
 
+/// The job's state once a launch that is overdue is settled, which keeps a supervisor that comes
+/// later from running the job. Fails if that cannot be settled: then the job may still run.
+fn settled_status(
+    dir: &Path,
+    record: &JobRecord,
+    current_boot_id: Option<&str>,
+    now: jiff::Timestamp,
+) -> Result<DerivedStatus, ErrorBody> {
+    let status = derive_status(dir, record, current_boot_id, now);
+    if !is_overdue(record, &status, now) {
+        return Ok(status);
+    }
+    let lock = FileLock::try_acquire(dir.join(LOCK_FILE), LockMode::Exclusive);
+    let problem = "The job did not start in time.";
+    match settle_start(dir, lock, problem) {
+        StartOutcome::Unknown(why) => Err(start_unknown(&record.id, problem, &why)),
+        _ => Ok(derive_status(dir, record, current_boot_id, now)),
+    }
+}
+
 /// Finds the newest matching job with `key` under `state_dir`.
 ///
 /// A key matches a job that is active (`starting` or `running`) or that ran (`succeeded`,
@@ -1193,15 +1220,7 @@ pub(super) fn find_by_key(
         .collect();
     matches.sort_by(|(_, a), (_, b)| compare_newest_first(a, b));
     for (dir, record) in matches {
-        let mut derived = derive_status(&dir, &record, current_boot_id, now);
-        if derived.state == JobState::Starting && launch_overdue(&record, now) {
-            let lock = FileLock::try_acquire(dir.join(LOCK_FILE), LockMode::Exclusive);
-            let problem = "The job with this key did not start in time.";
-            if let StartOutcome::Unknown(why) = settle_start(&dir, lock, problem) {
-                return Err(start_unknown(&record.id, problem, &why));
-            }
-            derived = derive_status(&dir, &record, current_boot_id, now);
-        }
+        let derived = settled_status(&dir, &record, current_boot_id, now)?;
         // From an earlier boot: it did not run then, and nothing can run it now.
         if derived.state == JobState::Interrupted && !job_ran(&dir, &record) {
             continue;
@@ -1222,10 +1241,11 @@ pub(super) fn compare_newest_first(a: &JobRecord, b: &JobRecord) -> std::cmp::Or
 
 /// Removes finished jobs beyond [`RETENTION_MAX_FINISHED`] or finished more than 30 days ago.
 ///
-/// Running and starting jobs are never removed. Each pruned directory is first renamed atomically
-/// to a `.deleting-*` tombstone before removal so a concurrent reader (especially on Windows)
-/// never leaves a half-deleted directory without `job.json`; leftover tombstones are swept on
-/// every pass. Called under the node-wide jobs lock on `job.start`.
+/// Running and starting jobs are never removed, but a launch that is overdue is settled first. Each
+/// pruned directory is first renamed atomically to a `.deleting-*` tombstone before removal so a
+/// concurrent reader (especially on Windows) never leaves a half-deleted directory without
+/// `job.json`; leftover tombstones are swept on every pass. Called under the node-wide jobs lock on
+/// `job.start`.
 pub(super) fn prune_retention(state_dir: &Path, now: jiff::Timestamp) {
     let root = jobs_dir(state_dir);
     sweep_tombstones(&root);
@@ -1237,7 +1257,9 @@ pub(super) fn prune_retention(state_dir: &Path, now: jiff::Timestamp) {
 
     let mut terminal: Vec<(i64, String, PathBuf)> = Vec::new();
     for (dir, record) in records {
-        let status = derive_status(&dir, &record, current_boot.as_deref(), now);
+        let Ok(status) = settled_status(&dir, &record, current_boot.as_deref(), now) else {
+            continue;
+        };
         if status.state.is_active() {
             continue;
         }
@@ -1291,6 +1313,18 @@ fn remove_job_dir_with_tombstone(jobs_root: &Path, dir: &Path, id: &str) {
     }
 }
 
+/// Settles the overdue launches of `exclusive` jobs, so that none of them keeps the machine busy
+/// for good or begins while the machine goes down. What cannot be settled stays busy.
+pub(super) fn settle_exclusive_launches(state_dir: &Path) {
+    let current_boot = procid::boot_id().ok();
+    let now = jiff::Timestamp::now();
+    for (dir, record) in load_all_records(state_dir).unwrap_or_default() {
+        if record.exclusive {
+            let _ = settled_status(&dir, &record, current_boot.as_deref(), now);
+        }
+    }
+}
+
 /// Lists every `exclusive` job that is currently starting or running under `state_dir`.
 ///
 /// Pure read: never creates or modifies any files.
@@ -1306,6 +1340,7 @@ pub(super) fn exclusive_running_jobs_in(state_dir: &Path) -> Result<Vec<Exclusiv
         let status = derive_status(&dir, &record, current_boot.as_deref(), now);
         if status.state.is_active() {
             busy.push(ExclusiveJob {
+                overdue: is_overdue(&record, &status, now),
                 id: record.id,
                 name: record.name,
                 since: record.created,
@@ -1493,6 +1528,32 @@ mod tests {
         assert!(tmp.path().join(STARTED_FILE).exists());
         assert!(!tmp.path().join(EXIT_FILE).exists());
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn retention_settles_launches_that_are_overdue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path();
+        let now = jiff::Timestamp::now();
+        let boot = procid::boot_id().unwrap();
+        let launch = |id: &str, created: &str| {
+            let dir = job_dir(state_dir, id);
+            fs::create_dir_all(&dir).unwrap();
+            write_job_record(&dir, &sample_record(id, created, &boot)).unwrap();
+            dir
+        };
+        let long_ago = "2026-01-01T00:00:00.000Z";
+        let overdue = launch("overdue", long_ago);
+        let held = launch("held", long_ago);
+        let recent = launch("recent", &format_timestamp(now));
+        let _guard = FileLock::try_lock_exclusive(held.join(LOCK_FILE)).unwrap();
+
+        prune_retention(state_dir, now);
+        assert!(read_exit_record(&overdue).unwrap().startup_failed);
+        for active in [held, recent] {
+            assert!(active.join(JOB_FILE).exists());
+            assert!(!active.join(EXIT_FILE).exists());
+        }
     }
 
     #[test]

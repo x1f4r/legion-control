@@ -201,6 +201,12 @@ pub(crate) fn exclusive_running_jobs_in(
     store::exclusive_running_jobs_in(state_dir)
 }
 
+/// Settles the overdue launches of `exclusive` jobs. A power action calls this right before it
+/// asks whether the machine is busy, unless it is a dry run.
+pub(crate) fn settle_exclusive_launches(state_dir: &std::path::Path) {
+    store::settle_exclusive_launches(state_dir);
+}
+
 /// Returns the IDs of currently starting or running background jobs attributed to paired device
 /// `device` (matched by `pairing_id` when known, or device name / principal for legacy records).
 /// Pure read; never touches or stops any job.
