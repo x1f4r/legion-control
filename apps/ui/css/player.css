@@ -658,9 +658,9 @@ button.video-setting {
 }
 
 .video-setting > :is(.video-setting-value, .video-switch) {
-  min-width: 0;
+  max-width: 70%;
   margin-inline-start: auto;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   text-align: end;
 }
 
