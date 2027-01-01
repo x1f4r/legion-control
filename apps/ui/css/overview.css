@@ -343,6 +343,7 @@
 .ov-unreported-words {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
   color: var(--text);
 }
 
@@ -602,6 +603,7 @@
   }
 
   .ov-th {
+    position: relative;
     flex: none;
     min-width: 64px;
     padding: 6px 0;
@@ -614,6 +616,13 @@
     cursor: pointer;
     touch-action: manipulation;
     transition: transform var(--quick) ease, color var(--quick) ease;
+  }
+
+  /* The line stays low: a finger's target reaches past the words. */
+  .ov-th::before {
+    content: "";
+    position: absolute;
+    inset: -16px 0 0;
   }
 
   .ov-th[aria-pressed="true"] {
@@ -654,15 +663,11 @@
 /* The state of a machine beside its name, in a wide window. The name keeps its width as long as it
    can; the state gives way and is cut. */
 .pane-title .machine-state {
-  flex: 1 1 0;
-  min-width: 5em;
-  overflow: hidden;
+  flex: 1 1 auto;
   color: var(--dim);
   font: 400 var(--text-sub)/1.5 var(--sans);
   font-variant-numeric: tabular-nums;
   letter-spacing: normal;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 @media (prefers-reduced-motion: reduce) {

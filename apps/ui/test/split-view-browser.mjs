@@ -713,3 +713,32 @@ edgeCaseTest(
     );
   },
 );
+
+// 3d. The narrowest split views with large text show every tab and the whole line over the list.
+edgeCaseTest(
+  'nothing is cut with large text',
+  async ({ server, tracker, edgePage }) => {
+    for (const width of [820, 940]) {
+      tracker.setStep(`machines with large text @ ${width}`);
+      await edgePage.setViewportSize({ width, height: 800 });
+      await edgePage.goto(`${server.url}/?mock=multi#/machines/tower`, { waitUntil: 'domcontentloaded' });
+      await tracker.waitForLocator(edgePage.locator('.tabs button', { hasText: 'Activity' }), 'tabs');
+      await edgePage.evaluate(() => { document.documentElement.dataset.text = 'large'; });
+      await waitForLayoutSettled(edgePage, 2);
+      const cut = await edgePage.evaluate(() => {
+        const sticksOut = (el, box) => el.right > box.right + 1 || el.left < box.left - 1;
+        const tools = document.querySelector('.split-right .split-tools').getBoundingClientRect();
+        const label = document.querySelector('.split-left .split-label');
+        return {
+          tabs: [...document.querySelectorAll('.tabs button')]
+            .filter((tab) => sticksOut(tab.getBoundingClientRect(), tools))
+            .map((tab) => tab.textContent.trim()),
+          label: [label, ...label.querySelectorAll('*')]
+            .filter((el) => el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).display !== 'inline')
+            .map((el) => el.textContent.trim()),
+        };
+      });
+      assert.deepEqual(cut, { tabs: [], label: [] }, `cut @ ${width}`);
+    }
+  },
+);

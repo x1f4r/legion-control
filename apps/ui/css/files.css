@@ -137,10 +137,11 @@
 
 .row-fact {
   flex: none;
+  max-width: 45%;
   color: var(--dim);
   font-size: var(--text-sub);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  text-align: end;
 }
 
 .row-fact:empty { display: none; }
@@ -148,9 +149,9 @@
 .row-path {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 45%;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .col,
@@ -298,8 +299,9 @@
 .file-heads {
   flex: 1;
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 28px;
+  gap: 16px 28px;
   min-width: 0;
 }
 
@@ -357,7 +359,7 @@
 }
 
 @container shell (min-width: 1000px) {
-  .file-heads.columns { gap: 12px; }
+  .file-heads.columns { column-gap: 12px; }
   .columns .col-name { margin-inline-end: auto; }
 
   /* Over the numbers, the arrow goes on the free side. */
@@ -834,7 +836,7 @@ a[data-entry-path] {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 0 0 4px;
+  min-height: var(--tap);
   padding-left: var(--row-px);
   font-size: var(--text-sub);
   color: var(--dim);
@@ -884,15 +886,25 @@ a[data-entry-path] {
 
 /* The path takes the room its words need, and the search gives way first. */
 .files-wide-tools .where + .input {
-  flex: 0 1000 260px;
-  min-width: min(160px, 30%);
+  flex: 1 1 110px;
+  max-width: 260px;
   margin-inline: auto 4px;
+}
+
+@supports (field-sizing: content) {
+  .files-wide-tools .where + .input:placeholder-shown {
+    field-sizing: content;
+    min-width: min-content;
+    /* Sized by its words it would grow 2px taller than every other field. */
+    padding-block: 9px;
+  }
 }
 
 .files-wide-tools .where {
   position: static;
-  flex: 0 1 auto;
+  flex: 1000 1 72px;
   min-width: 72px;
+  max-width: max-content;
   margin: 0 8px 0 0;
   padding: 0;
   background: none;
@@ -994,7 +1006,7 @@ a[data-entry-path] {
 
 /* Two labels in one cell: the hidden one keeps the button's size while the other shows, so a
    label change ("Open in…" to "Opening…") never moves anything. */
-/* Kind filters by the search box: they scroll sideways and never wrap. */
+/* Kind filters by the search box. */
 .filters {
   display: flex;
   gap: 6px;
@@ -1004,6 +1016,9 @@ a[data-entry-path] {
 }
 
 .filters::-webkit-scrollbar { display: none; }
+
+/* A strip in the phone's bar; beside the list there is room for all of them. */
+.split-body .filters { flex-wrap: wrap; }
 
 .filters button {
   flex: none;

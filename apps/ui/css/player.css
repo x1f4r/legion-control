@@ -144,7 +144,6 @@
 
 .player-controls {
   gap: 8px;
-  margin-top: -6px;
 }
 
 .player-controls-group:last-child {
@@ -1132,7 +1131,7 @@ button.video-setting:active,
   }
 
   .music-cover-wrap {
-    width: min(520px, 42vw, 64dvh);
+    width: min(520px, 42vw, 64dvh, 100vw - 360px);
   }
 }
 
@@ -1147,7 +1146,7 @@ button.video-setting:active,
   }
 
   .music-cover-wrap {
-    width: min(42vw, 100dvh - 72px - var(--safe-bottom));
+    width: min(42vw, 100vw - 360px, 100dvh - 72px - var(--safe-bottom));
   }
 
   .music-meta-panel {

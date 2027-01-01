@@ -207,7 +207,6 @@ a.machine:active {
 }
 
 .machine.off .machine-name {
-  flex-basis: 5em;
   font-weight: 400;
 }
 

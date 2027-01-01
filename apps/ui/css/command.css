@@ -52,19 +52,26 @@
   margin: 0;
   padding: 13px 14px;
   font-size: var(--text-base);
-  overflow-wrap: anywhere;
 }
 
 .kv dt {
   color: var(--dim);
   font-family: var(--mono);
   font-size: var(--text-sub);
+  overflow-wrap: break-word;
 }
 
 .kv dd {
   margin: 0;
   font-family: var(--mono);
   font-size: var(--text-sub);
+  overflow-wrap: anywhere;
+}
+
+/* Values inside a value stand under its name: every level beside the last leaves no room. */
+.kv > dd:has(> .kv, > .kv-nested) {
+  grid-column: 1 / -1;
+  padding-inline-start: 12px;
 }
 
 .kv.plain dt,

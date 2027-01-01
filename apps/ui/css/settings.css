@@ -55,9 +55,7 @@
 }
 
 .value-row .value {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   color: var(--dim);
   font-size: var(--text-sub);
   font-variant-numeric: tabular-nums;
