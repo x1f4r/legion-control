@@ -792,6 +792,15 @@ export function ActivityView({
     return known.length === 0 && !settled ? null : known.flat();
   }, [answers, settled, targetKey]);
 
+  // The fleet hears of what starts elsewhere before this list does.
+  const running = snapshot?.runningJobs || [];
+  useEffect(() => {
+    if (!jobs) return;
+    const listed = new Set(jobs.map((job) => `${job.machine} ${job.id}`));
+    const news = running.filter((job) => !listed.has(`${job.machine} ${job.id}`)).map((job) => job.machine);
+    for (const name of new Set(news)) if (targetNames.includes(name) && !flights.current.has(name)) ask(name);
+  }, [running.map((job) => `${job.machine} ${job.id}`).sort().join()]);
+
   // Only the machines with something running are asked again, and none while it still owes an answer.
   useLiveTransferPolling(
     jobs,
@@ -859,7 +868,7 @@ export function ActivityView({
   };
 
   useEffect(() => {
-    if (typeof onRegisterRefresh !== 'function' || wide || hasSelected) return undefined;
+    if (typeof onRegisterRefresh !== 'function' || (hasSelected && !wide)) return undefined;
     return onRegisterRefresh(refreshActivityList);
   }, [onRegisterRefresh, wide, hasSelected, targetKey, localNode]);
 

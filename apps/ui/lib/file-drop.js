@@ -43,10 +43,14 @@ export async function readFiles(transfer) {
 
 const EDITABLE = 'input, textarea, select, [contenteditable]';
 
-/** Calls `onFiles(files)` for files dropped on the page or pasted outside a text field. */
-export function watchFiles(onFiles, { win = window } = {}) {
+/**
+ * Watches for files dropped on the page or pasted outside a text field. `expect()` is called at
+ * once and returns what takes the files when they are read, which a large folder needs time for.
+ */
+export function watchFiles(expect, { win = window } = {}) {
   const root = win.document.documentElement;
   const take = (transfer) => {
+    const onFiles = expect();
     readFiles(transfer).then(
       (files) => files.length > 0 && onFiles(files),
       // A folder that changed while it was read. Dropping it again is all there is to do.

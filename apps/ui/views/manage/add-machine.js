@@ -6,6 +6,7 @@ import { canJoinFleet, machineProblems, nameFromAddress, readMachineEntry, toMac
 import { leaveScreen } from '../../lib/history.js';
 import { routeHref } from '../../lib/route.js';
 import { Notice, Sheet } from '../common.js';
+import { sayLate } from '../kept.js';
 import { FormSheet, TextField, Waiting } from './parts.js';
 
 const MACHINE_ACTION = 'add-machine';
@@ -94,7 +95,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
 
   return html`
     <div class="manage">
-      ${error ? html`<${Notice} error=${error} />` : null}
+      ${error ? html`<${Notice} error=${error} onRetry=${load} />` : null}
       ${found === null
         ? html`<${Waiting} rows=${2}>Looking on your tailnet…<//>`
         : nearby.length > 0
@@ -231,7 +232,13 @@ function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
 function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
   const [state, setState] = useState({ phase: 'ping' });
   const alive = useRef(true);
-  const put = (next) => alive.current && setState(next);
+  function put(next) {
+    if (alive.current) setState(next);
+    else if (next.phase === 'ready') sayLate(`${name} is ready.`);
+    else if (next.phase === 'silent') {
+      sayLate(next.tried ? `Legion was not installed on ${name}.` : `${name} is added but does not answer.`, next.error);
+    }
+  }
   async function ping() {
     put({ phase: 'ping' });
     try {

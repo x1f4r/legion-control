@@ -3327,14 +3327,14 @@ function FolderBrowser({
               const goTarget = nearestParent || directParent || '~';
               const goLabel = `Go to ${formatPathForDisplay(goTarget, { technical })}`;
               const findHref = buildFindItHref(machine, targetPath, { searchRoot: goTarget });
-              const body = directParent
-                ? `${folderName} is not in ${formatPathForDisplay(directParent, { technical })} on ${machine} any more. It may have been moved, renamed or deleted.`
-                : `${formatPathForDisplay(targetPath, { technical })} is not on ${machine} any more. It may have been moved, renamed or deleted.`;
+              const gone = directParent
+                ? `${folderName} is not in ${formatPathForDisplay(directParent, { technical })} on ${machine} any more`
+                : `${formatPathForDisplay(targetPath, { technical })} is not on ${machine} any more`;
               return html`
                 <${FilesBlank}
                   className="folder-not-found"
                   icon="search"
-                  title="This folder is no longer at this path"
+                  title=${gone}
                   actions=${html`
                     <button type="button" class="btn primary" onClick=${() => onNavigateFolder(machine, goTarget)}>
                       ${goLabel}
@@ -3355,7 +3355,7 @@ function FolderBrowser({
                     </a>
                   `}
                 >
-                  ${body}
+                  It may have been moved, renamed or deleted.
                 <//>
               `;
             })()
@@ -4157,6 +4157,7 @@ function RecentView({
 
 function SyncFolderView({
   syncId,
+  localNode,
   machines,
   link,
   technical,
@@ -4174,10 +4175,10 @@ function SyncFolderView({
   const load = useCallback(() => {
     setError(null);
     return link
-      .call('sync.status', { id: syncId })
+      .call('sync.status', { id: syncId }, { on: localNode })
       .then((res) => setDetail(res))
       .catch((err) => setError(err));
-  }, [link, syncId]);
+  }, [link, syncId, localNode]);
 
   useEffect(() => {
     load();
@@ -4209,7 +4210,7 @@ function SyncFolderView({
   async function togglePause(checked) {
     setBusyPause(true);
     try {
-      await link.call(checked ? 'sync.pause' : 'sync.resume', { id: detail.id });
+      await link.call(checked ? 'sync.pause' : 'sync.resume', { id: detail.id }, { on: localNode });
       load();
       if (onSyncChanged) onSyncChanged();
     } catch (err) {
@@ -4228,7 +4229,7 @@ function SyncFolderView({
       danger: true,
       canDryRun: false,
       async onConfirm() {
-        await link.call('sync.delete', { id: detail.id });
+        await link.call('sync.delete', { id: detail.id }, { on: localNode });
         if (onSyncChanged) onSyncChanged();
         if (onCloseSync) onCloseSync();
       },
@@ -4249,7 +4250,7 @@ function SyncFolderView({
               ${conflictsCount > 0
                 ? html`
                     <button type="button" class="row" onClick=${() => openSyncSheet('sync-conflicts')}>
-                      <span class="dot busy" aria-hidden="true"></span>
+                      <span class="dot look" aria-hidden="true"></span>
                       <span class="body">
                         <span class="title">
                           ${conflictsCount === 1 ? '1 file has two versions' : `${conflictsCount} files have two versions`}
@@ -5471,6 +5472,7 @@ export function FilesView({
       return html`
         <${SyncFolderView}
           syncId=${route.syncId}
+          localNode=${localNode}
           machines=${machines}
           link=${link}
           technical=${technical}
@@ -6008,6 +6010,7 @@ export function FilesView({
         ? html`
             <${SyncConflictsSheet}
               syncFolder=${sheet.syncFolder}
+              localNode=${localNode}
               link=${link}
               folderChanges=${folderChanges}
               onChanged=${sheet.onChanged}
@@ -6020,6 +6023,7 @@ export function FilesView({
         ? html`
             <${SyncBinSheet}
               syncFolder=${sheet.syncFolder}
+              localNode=${localNode}
               link=${link}
               folderChanges=${folderChanges}
               onChanged=${sheet.onChanged}
@@ -6046,6 +6050,7 @@ export function FilesView({
         ? html`
             <${SyncAddMachineSheet}
               syncFolder=${sheet.syncFolder}
+              localNode=${localNode}
               machines=${machines}
               link=${link}
               onChanged=${sheet.onChanged}

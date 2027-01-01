@@ -11,7 +11,7 @@ const MATCHES = 200;
 const LINES = 3;
 
 // Kept while the app is open, so coming back from a file finds the results again.
-let last = { text: '', folder: '~', machine: '', results: null };
+let last = { text: '', folder: '~', machine: '', results: null, left: [] };
 
 export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterRefresh }) {
   const machines = snapshot?.machines || [];
@@ -22,34 +22,45 @@ export function TextSearchScreen({ item = null, capsStore, snapshot, onRegisterR
   const [results, setResults] = useState(last.results);
   const [busy, setBusy] = useState(false);
   const stop = useRef(null);
-  useEffect(() => () => stop.current?.abort(), []);
   useEffect(() => {
-    last = { text, folder, machine, results };
+    // Leaving stops the search. The machines that had not answered are asked when coming back.
+    if (last.results && last.left.length) ask(last.results, last.left);
+    return () => stop.current?.abort();
+  }, []);
+  useEffect(() => {
+    last = { ...last, text, folder, machine, results };
   }, [text, folder, machine, results]);
 
-  async function search() {
+  function search() {
     const needle = text.trim();
-    if (!needle) return;
+    if (!needle) return undefined;
+    return ask({ needle, where: folder.trim() || '~', reads: new Map() }, machine ? [machine] : on.map((m) => m.name));
+  }
+
+  async function ask(from, names) {
+    const { needle, where } = from;
     stop.current?.abort();
     const abort = new AbortController();
     stop.current = abort;
     setBusy(true);
-    setResults({ needle, reads: new Map() });
-    const names = machine ? [machine] : on.map((m) => m.name);
+    setResults(from);
+    last.left = names;
     await Promise.all(
       names.map(async (name) => {
         let read;
         try {
           const { value } = await capsStore.call(
             'fs.grep',
-            { path: folder.trim() || '~', pattern: escapeRegExp(needle), ignore_case: true, limit: MATCHES },
+            { path: where, pattern: escapeRegExp(needle), ignore_case: true, limit: MATCHES },
             { on: name, signal: abort.signal },
           );
           read = { value };
         } catch (error) {
           read = { error };
         }
-        if (!abort.signal.aborted) setResults((prev) => ({ needle, reads: new Map(prev?.reads).set(name, read) }));
+        if (abort.signal.aborted) return;
+        last.left = last.left.filter((each) => each !== name);
+        setResults((prev) => ({ ...from, reads: new Map(prev?.reads).set(name, read) }));
       }),
     );
     if (!abort.signal.aborted) setBusy(false);

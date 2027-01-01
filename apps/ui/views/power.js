@@ -130,7 +130,9 @@ export function PowerMenu({ machine, link, allowedSet, whoami, technical, wakePe
       onClose=${onClose}
       note=${reasons.length > 0 ? reasons.join('. ') : null}
     >
-      ${state === 'asking'
+      ${state === 'refused'
+        ? html`<p class="menu-state">Refused this device</p>`
+        : state === 'asking'
         ? html`<p class="menu-state">Checking…</p>`
         : state === 'waking'
           ? html`<p class="menu-state">Waiting for it to answer</p>`

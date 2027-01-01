@@ -543,13 +543,15 @@ function AllProgramsSheet({ procs, sys, sort, sorts, onSort, onOpen, onClose }) 
             : rows.map(
                 (prog) => html`
                   <button type="button" class="row" key=${programKey(prog)} onClick=${() => onOpen(prog)}>
-                    <span class="body">
-                      <span class="title proc-title">
-                        <span class="proc-name">${prog.name}</span>
-                        ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+                    <span class="row-pair">
+                      <span class="body">
+                        <span class="title proc-title">
+                          <span class="proc-name">${prog.name}</span>
+                          ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+                        </span>
                       </span>
+                      <span class="ov-figure">${programFigure(prog, sort)}</span>
                     </span>
-                    <span class="ov-figure">${programFigure(prog, sort)}</span>
                   </button>
                 `,
               )}
@@ -728,13 +730,15 @@ function ProgramRow({ prog, cols, sort, canSwipeStop, leaving, onOpen }) {
       class=${leaving ? 'row ov-prog leaving' : 'row ov-prog'}
       onClick=${() => onOpen(prog, 'detail')}
     >
-      <span class="body">
-        <span class="title proc-title">
-          <span class="proc-name">${prog.name}</span>
-          ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+      <span class="row-pair">
+        <span class="body">
+          <span class="title proc-title">
+            <span class="proc-name">${prog.name}</span>
+            ${prog.count > 1 ? html`<span class="proc-count">× ${prog.count}</span>` : null}
+          </span>
         </span>
+        <span class="ov-figure">${prog.primaryText}</span>
       </span>
-      <span class="ov-figure">${prog.primaryText}</span>
       ${cols.map(
         (col) => html`
           <span class=${col === sort ? 'ov-cell sorted' : 'ov-cell'} key=${col} data-col=${col}>${cells[col] ?? ''}</span>

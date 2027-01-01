@@ -33,6 +33,9 @@ function storage() {
   }
 }
 
+/** How long after a press on Send the next one still belongs to it. */
+const DOUBLE_TAP_MS = 600;
+
 const RETRYABLE = new Set(['unreachable', 'failed', 'partial', 'no_space']);
 
 /** True when a share hidden while sending has since stopped on a problem the person must see. */
@@ -434,20 +437,31 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
+  const sending = isSendingKind(screen.kind);
+  const sendingSince = useRef(0);
+  useLayoutEffect(() => {
+    // Cancel comes where Send was. A held Enter or a double tap on Send is not meant for it.
+    if (sending) sendingSince.current = performance.now();
+    if (sending) headingRef.current?.focus({ preventScroll: true });
+  }, [sending]);
+
   useLayoutEffect(() => {
     // Also when the button that was pressed goes with its screen.
     if (!rootRef.current?.contains(document.activeElement)) headingRef.current?.focus({ preventScroll: true });
   }, [screen.kind]);
 
-  // Focus stays inside; Escape is Back; Enter sends from the machine list.
-  const onKeyDown = useCallback(
-    (e) => {
+  // Focus stays inside; Escape is Back; Enter sends from the machine list. The window listens,
+  // because a press on plain text leaves the focus with the page.
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.defaultPrevented || document.querySelector('.sheet[aria-modal="true"], dialog[open]')) return;
+      const inside = Boolean(rootRef.current?.contains(e.target));
       if (e.key === 'Escape') {
         e.preventDefault();
         backRef.current?.();
         return;
       }
-      if (e.key === 'Enter' && screen.kind === 'choose' && !(e.target instanceof HTMLButtonElement && !e.target.closest('[role="radiogroup"]'))) {
+      if (e.key === 'Enter' && inside && screen.kind === 'choose' && !(e.target instanceof HTMLButtonElement && !e.target.closest('[role="radiogroup"]'))) {
         e.preventDefault();
         runAction('send');
         return;
@@ -459,22 +473,23 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
       if (focusables.length === 0) return;
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
-      if (e.shiftKey && (document.activeElement === first || !rootRef.current.contains(document.activeElement))) {
+      if (e.shiftKey && (document.activeElement === first || !inside)) {
         e.preventDefault();
         last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
+      } else if (!e.shiftKey && (document.activeElement === last || !inside)) {
         e.preventDefault();
         first.focus();
       }
-    },
-    [screen.kind, runAction],
-  );
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [screen.kind, runAction]);
 
   const lines = shareSummaryLines(summary);
   const notes = screen.kind === 'empty' ? [] : shareSummaryNotes(summary);
 
   return html`
-    <div class="share-layer" onKeyDown=${onKeyDown}>
+    <div class="share-layer">
       <div
         ref=${rootRef}
         class="share"
@@ -516,9 +531,13 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
             (b) => html`
               <button
                 type="button"
+                key=${b.action}
                 class=${['btn', b.primary ? 'primary' : ''].filter(Boolean).join(' ')}
                 disabled=${Boolean(b.disabled || (busy && (b.action === 'send' || b.action === 'retry')))}
-                onClick=${() => runAction(b.action)}
+                onClick=${() => {
+                  if (b.action === 'cancel' && sending && performance.now() - sendingSince.current < DOUBLE_TAP_MS) return;
+                  runAction(b.action);
+                }}
               >
                 ${b.label}
               </button>

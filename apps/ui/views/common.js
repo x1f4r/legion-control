@@ -558,10 +558,16 @@ export function SwipeRow({ actionLabel, onAction, actions = null, disabled = fal
 // ── Menu ─────────────────────────────────────────────────────────────────────────────────────
 
 // Keep the distinguishing suffix visible when a host name needs an ellipsis.
+/** A name as it is read: one written from the right is cut at its own end, on the left. */
+export function readable(name) {
+  return /[\u0590-\u08ff\ufb1d-\ufefc]/.test(name) ? html`<bdi class="rtl-name" title=${name}>${name}</bdi>` : name;
+}
+
 export function MachineName({ name }) {
   const chars = Array.from(name);
   // Letters that join cannot be split in two boxes.
-  if (/[\u0590-\u08ff\ufb1d-\ufefc]/.test(name)) return html`<bdi title=${name}>${name}</bdi>`;
+  const whole = readable(name);
+  if (whole !== name) return whole;
   if (chars.length <= 10) return name;
   return html`
     <bdi class="host-name" title=${name}><span>${chars.slice(0, -5).join('')}</span>${chars.slice(-5).join('')}</bdi>

@@ -213,3 +213,94 @@ manageTest('adding a project stays with its machine in a wide window', {}, async
   await page.getByRole('link', { name: 'Add a project' }).waitFor();
   assert.ok(await button(/^Pull/).first().isVisible());
 });
+
+const fail = (page, ...tools) =>
+  page.evaluate((list) => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = list;
+  }, tools);
+const go = (page, hash) =>
+  page.evaluate((to) => {
+    window.location.hash = to;
+  }, hash);
+
+manageTest('a project that could not be added says why', {}, async ({ page, open, button }) => {
+  await open('add-project');
+  await fail(page, 'proj.add');
+  await button('Add all 3').click();
+  await page.locator('.manage .notice').waitFor();
+  assert.ok(await button('Add all 3').isEnabled());
+});
+
+manageTest('a clone goes on in the Projects of its machine, with a way to stop it', {}, async ({ page, open, button, sheet }) => {
+  await open('add-project/tower');
+  await button('Clone from an address').click();
+  await sheet.getByLabel('Address').fill('https://git.example/other/notes.git');
+  await sheet.getByText('tower already has a project called notes').waitFor();
+  assert.ok(await button('Clone', sheet).isDisabled());
+  await sheet.getByLabel('Address').fill('https://git.example/me/atlas-maps.git');
+  await holdAnswer(page, 'proj.clone');
+  await button('Clone', sheet).click();
+  await page.waitForFunction(() => window.location.hash === '#/machines/tower/projects');
+  await page.getByText('Cloning…').waitFor();
+  await button('Stop atlas-maps').waitFor();
+  await go(page, '#/settings');
+  await page.locator('.split-right .list, .settings-index').first().waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = ['proj.clone'];
+  });
+  await letAnswer(page);
+  await page.locator('.toast-banner.error', { hasText: 'Cloning atlas-maps did not work.' }).waitFor();
+});
+
+manageTest('an update goes on while the person looks elsewhere', {}, async ({ page, open, button }) => {
+  await open('update');
+  await button('Update tower').waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = (call) =>
+      call.tool === 'meta.update' && !call.args.dry_run ? new Promise((done) => (window.letAnswer = done)) : null;
+  });
+  await button('Update tower').click();
+  await page.locator('[aria-label="Update tower"][aria-busy="true"]').waitFor();
+  await go(page, '#/settings/about');
+  await page.locator('.manage').waitFor({ state: 'detached' });
+  await go(page, '#/actions/update');
+  await page.locator('[aria-label="Update tower"][aria-busy="true"]').waitFor();
+  await go(page, '#/settings/about');
+  await page.locator('.manage').waitFor({ state: 'detached' });
+  await fail(page, 'meta.update');
+  await letAnswer(page);
+  await page.locator('.toast-banner.error', { hasText: 'tower was not updated.' }).waitFor();
+});
+
+manageTest('a search that was left goes on where it stopped', {}, async ({ page, open, button }) => {
+  await open('text-search');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = (call) =>
+      call.tool === 'fs.grep' && call.on === 'tower' ? new Promise((done) => (window.letAnswer = done)) : null;
+  });
+  await page.getByPlaceholder('Words in a file').fill('menu');
+  await button('Search', page.locator('.manage')).click();
+  await page.locator('.manage mark').first().waitFor();
+  await page.getByText('Searching…').waitFor();
+  await go(page, '#/settings/about');
+  await page.locator('.manage').waitFor({ state: 'detached' });
+  await letAnswer(page);
+  await go(page, '#/actions/text-search');
+  await page.locator('.manage section', { hasText: 'tower' }).waitFor();
+  await page.getByText('Searching…').waitFor({ state: 'detached' });
+});
+
+manageTest('the buttons of a long form stay in view', { viewport: { width: 320, height: 568 }, touch: true }, async ({ page, open, button, sheet }) => {
+  await open('custom-tools');
+  await button('New tool').click();
+  await sheet.waitFor();
+  await page.waitForTimeout(400);
+  const save = await sheet.locator('button[type="submit"]').boundingBox();
+  assert.ok(save.y + save.height <= 568, JSON.stringify(save));
+  const room = await sheet.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+    const last = [...el.querySelectorAll('form > :not(.actions)')].at(-1).getBoundingClientRect();
+    return el.querySelector('form > .actions').getBoundingClientRect().top - last.bottom;
+  });
+  assert.ok(room >= 0, `${room}`);
+});

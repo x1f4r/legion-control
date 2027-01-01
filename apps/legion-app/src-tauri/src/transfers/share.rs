@@ -242,6 +242,20 @@ pub(super) fn share_of(t: &DeviceTransfer) -> Option<(&str, u32)> {
     t.local_path.as_deref().and_then(parse_share_path)
 }
 
+/// The last upload of each item of each share. An item that was sent again somewhere else has an
+/// earlier one too, which is history and says nothing about the share any more.
+fn latest_attempts(items: &[TransferRecord]) -> Vec<&DeviceTransfer> {
+    let mut seen = HashSet::new();
+    let mut latest: Vec<&DeviceTransfer> = items
+        .iter()
+        .rev()
+        .map(|rec| &rec.transfer)
+        .filter(|t| share_of(t).is_some_and(|item| seen.insert(item)))
+        .collect();
+    latest.reverse();
+    latest
+}
+
 /// Splits a held shared file's address into its share and item number.
 pub fn parse_share_path(path: &str) -> Option<(&str, u32)> {
     let rest = path.strip_prefix(SHARE_SCHEME)?;
@@ -430,8 +444,7 @@ impl TransferManager {
         let guard = lock(&self.state);
         let mut reg = lock(&self.shares);
         let mut orphan_ids: Vec<String> = Vec::new();
-        for rec in &guard.items {
-            let t = &rec.transfer;
+        for t in latest_attempts(&guard.items) {
             let Some((id, _)) = share_of(t) else { continue };
             let unfinished = !matches!(t.state, TransferState::Done | TransferState::Cancelled);
             if unfinished
@@ -444,12 +457,11 @@ impl TransferManager {
             }
         }
         for id in orphan_ids {
-            let mut members: Vec<(u32, &DeviceTransfer)> = guard
-                .items
-                .iter()
-                .filter_map(|rec| {
-                    let (sid, n) = share_of(&rec.transfer)?;
-                    (sid == id).then_some((n, &rec.transfer))
+            let mut members: Vec<(u32, &DeviceTransfer)> = latest_attempts(&guard.items)
+                .into_iter()
+                .filter_map(|t| {
+                    let (sid, n) = share_of(t)?;
+                    (sid == id).then_some((n, t))
                 })
                 .collect();
             members.sort_by_key(|(n, _)| *n);
@@ -487,9 +499,14 @@ impl TransferManager {
     /// The shares whose files are still needed: one the person has not sent yet, and one with an
     /// upload that is not done or cancelled, also from before a restart.
     pub fn shares_in_use(&self) -> HashSet<String> {
-        let sources = self.upload_sources();
-        let queued = sources.iter().filter_map(|source| parse_share_path(source));
-        let mut ids: HashSet<String> = queued.map(|(id, _)| id.to_owned()).collect();
+        let mut ids: HashSet<String> = {
+            let guard = lock(&self.state);
+            latest_attempts(&guard.items)
+                .into_iter()
+                .filter(|t| !matches!(t.state, TransferState::Done | TransferState::Cancelled))
+                .filter_map(|t| share_of(t).map(|(id, _)| id.to_owned()))
+                .collect()
+        };
         ids.extend(lock(&self.shares).shares.iter().map(|s| s.id.clone()));
         ids
     }
@@ -1461,6 +1478,16 @@ mod tests {
             TransferState::Failed,
             "history is left as it was"
         );
+
+        // After a restart that history does not bring the share back: all of it was sent.
+        let restarted = TransferManager::load_or_new(
+            &h.dir_path,
+            Arc::new(MockBackend::new(Arc::clone(&h.remote))),
+            Arc::new(PlatformHandle(Arc::clone(&h.platform))),
+        );
+        assert!(restarted.shares_in_use().is_empty());
+        restarted.recover_orphaned_shares();
+        assert!(lock(&restarted.shares).shares.is_empty());
     }
 
     #[tokio::test]

@@ -1,8 +1,12 @@
 // Add a project: git folders a machine already has, or an address to clone from.
 
 import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
+import { leaveScreenFor } from '../../lib/history.js';
 import { nameFoundProjects } from '../../lib/manage.js';
+import { routeHref } from '../../lib/route.js';
 import { Notice } from '../common.js';
+import { sayLate } from '../kept.js';
+import { busyProject, cloneProject } from '../projects.js';
 import { FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
 
 export function AddProjectScreen(props) {
@@ -48,14 +52,20 @@ export function AddProjectScreen(props) {
   async function add(projects) {
     setBusy(projects.length > 1 ? 'all' : projects[0].path);
     setError(null);
+    let failed = null;
     try {
       for (const p of projects) {
         await link.call('proj.add', { name: p.name, path: p.path, ...(p.repo ? { repo: p.repo } : {}) }, { on: machine });
       }
     } catch (err) {
-      setError(err);
+      failed = err;
     }
+    const mine = turn.current;
     await Promise.all([look(), reload([machine])]);
+    // Only now: looking again takes the last reason away.
+    if (!failed) return;
+    if (turn.current === mine + 1) setError(failed);
+    else sayLate(`A project could not be added on ${machine}.`, failed);
   }
   function remove(project) {
     onRequestConfirm({
@@ -146,27 +156,32 @@ export function AddProjectScreen(props) {
         : null}
       ${cloning
         ? html`<${CloneForm} machine=${machine} places=${on.map((m) => m.name)} link=${link} onClose=${() => setCloning(false)}
-            onDone=${async () => {
+            taken=${(name) => (reads.get(name)?.value?.projects || []).map((p) => p.name)}
+            onStarted=${(name, project) => {
               setCloning(false);
-              await Promise.all([look(), reload([machine])]);
+              cloneProject({ link, on: name, name: project });
+              leaveScreenFor(routeHref({ section: 'machines', machine: name, tab: 'projects' }));
             }} />`
         : null}
     </div>
   `;
 }
 
-function CloneForm({ machine: first, places, link, onClose, onDone }) {
+function CloneForm({ machine: first, places, link, taken, onClose, onStarted }) {
   const [machine, setMachine] = useState(first);
   const [repo, setRepo] = useState('');
   const [name, setName] = useState('');
   const [named, setNamed] = useState(false);
   const clean = (text) => text.replace(/[^\w.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '');
+  // Adding a name that is known would change where that project comes from.
+  const clash = taken(machine).includes(name) ? `${machine} already has a project called ${name}` : null;
   return html`
-    <${FormSheet} title="Clone a project" submit="Clone" ready=${Boolean(repo.trim() && name)} onClose=${onClose}
+    <${FormSheet} title="Clone a project" submit="Clone" ready=${Boolean(repo.trim() && name && !clash)} onClose=${onClose}
       onSubmit=${async () => {
+        const busy = busyProject(machine);
+        if (busy) throw { code: 'busy', message: `${machine} is still working on ${busy}.`, hint: null };
         await link.call('proj.add', { name, repo: repo.trim() }, { on: machine });
-        await link.call('proj.clone', { project: name }, { on: machine });
-        await onDone();
+        onStarted(machine, name);
       }}>
       <${TextField} label="Address" value=${repo} placeholder="https://git.example/me/notes.git" inputmode="url"
         onInput=${(v) => {
@@ -176,7 +191,7 @@ function CloneForm({ machine: first, places, link, onClose, onDone }) {
       <${TextField} label="Name" value=${name} onInput=${(v) => {
         setNamed(v !== '');
         setName(clean(v));
-      }} hint=${name ? html`Goes to <code>~/projects/${name}</code>` : null} />
+      }} problem=${clash} hint=${name ? html`Goes to <code>~/projects/${name}</code>` : null} />
       <${SelectField} label="On" value=${machine} options=${places.map((m) => ({ value: m, label: m }))} onChange=${setMachine} />
     <//>
   `;

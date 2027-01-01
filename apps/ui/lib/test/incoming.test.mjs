@@ -122,3 +122,16 @@ for (const [name, letGo] of [
     assert.deepEqual(uploads.items, []);
   });
 }
+
+test('a folder that was still being read is not offered to whoever signs in next', async () => {
+  const { expect, clear, share } = setup();
+  const slow = expect();
+  clear();
+  slow([named('one')]);
+  assert.equal(await share.pending(), null);
+  const older = expect();
+  const newer = expect();
+  newer([named('new')]);
+  older([named('old')]);
+  assert.equal((await share.pending()).items[0].name, 'new');
+});

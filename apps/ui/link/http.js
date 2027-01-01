@@ -842,7 +842,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
   /** Ties the link to the page that shows it. */
   function attachToPage() {
     guardUnload(uploads);
-    watchFiles(incoming.offer);
+    watchFiles(incoming.expect);
     window.addEventListener('online', uploads.retryNow);
     window.addEventListener('storage', followOtherTab);
   }

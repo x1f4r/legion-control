@@ -205,8 +205,8 @@ function MachineActivityTab({
 
   return html`
     <div>
-      ${error ? html`<${Notice} error=${error} />` : null}
-      <${ActivityGroups}
+      ${error ? html`<${Notice} error=${error} onRetry=${jobs ? null : load} />` : null}
+      ${error && !jobs ? null : html`<${ActivityGroups}
         jobs=${jobs}
         includeMachine=${false}
         technical=${technical}
@@ -215,7 +215,7 @@ function MachineActivityTab({
           routeHref({ section: 'machines', machine: machine.name, tab: 'activity', jobId: job.id })}
         onStopJob=${handleStop}
         emptyText=${`Nothing has run on ${machine.name} yet.`}
-      />
+      />`}
     </div>
   `;
 }

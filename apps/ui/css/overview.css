@@ -461,17 +461,10 @@
   border: 0;
 }
 
-.ov-prog .body {
-  min-width: 5em;
-}
-
 .ov-figure {
-  flex: 0 1 auto;
-  max-width: 62%;
   color: var(--dim);
   font-size: var(--text-sub);
   font-variant-numeric: tabular-nums;
-  text-align: right;
 }
 
 .ov-prog.leaving {

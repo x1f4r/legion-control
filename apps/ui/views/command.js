@@ -2,7 +2,7 @@
 
 import { html, useEffect, useRef } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
-import { friendlyJobName } from '../lib/activity.js';
+import { friendlyJobName, machineRefused } from '../lib/activity.js';
 import { formatDurationMs } from '../lib/format.js';
 import { unavailableReason } from '../lib/schema.js';
 
@@ -324,6 +324,7 @@ export function CommandStream({ machine, runs, canWake, technical, allowedSet, n
     if (scroller && followRef.current) scroller.scrollTop = scroller.scrollHeight;
   }, [machine.name, last?.id, last?.status, last?.chunks?.length]);
 
+  if (machineRefused(machine)) return html`<div class="empty">${machine.name} refused this device.</div>`;
   if (!mayCommand(allowedSet)) {
     return html`
       <${Notice}

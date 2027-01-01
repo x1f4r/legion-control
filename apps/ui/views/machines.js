@@ -395,7 +395,8 @@ export function MachinesView({
               <${OverviewLabelRow} machine=${selectedMachine} link=${link} capsStore=${capsStore} allowedSet=${allowedSet} />
             `
           : null;
-      } else {
+      } else if (selectedMachine.reachable || isAskingMachine(selectedMachine)) {
+        // What is off or refuses says so in the pane.
         rightLabel = html`
           <span class="split-label-text over-rows">
             ${formatMachineStateLine(selectedMachine, Date.now(), { wakePending: selectedWakePending })}

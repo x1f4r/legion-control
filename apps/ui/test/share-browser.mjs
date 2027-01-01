@@ -41,7 +41,7 @@ const STATES = [
   ['unreachable', 'failed:unreachable', "Couldn't reach pi"],
   ['denied', 'failed:denied', "This phone can't add files to Downloads on pi"],
   ['failed', 'failed:failed', "Couldn't send to pi"],
-  ['gone', 'failed:gone', 'Android withdrew access to these files'],
+  ['gone', 'failed:gone', 'These files can no longer be read'],
   ['no-space', 'failed:no_space', 'Not enough space on this phone to prepare IMG_2041.jpg'],
   [
     'partial',
@@ -346,6 +346,34 @@ shareTest('radio keys, unavailable rows, press feedback, and focus', async ({ br
     assert.notEqual(pressed.bg, before, `${sel}: the surface steps within one frame`);
     assert.equal(pressed.touch, 'manipulation', `${sel}: touch-action manipulation`);
   }
+  await ctx.close();
+});
+
+shareTest('a double tap or a held Enter on Send does not cancel what it started', async ({ browser, tracker, errors }) => {
+  for (const held of [false, true]) {
+    const { ctx, page } = await openShare(browser, tracker, errors);
+    await waitForRows(page);
+    const send = page.locator('.share-bar .btn.primary');
+    const { x, y, width, height } = await send.boundingBox();
+    if (held) await send.focus();
+    for (let i = 0; i < 6; i += 1) {
+      if (held) await page.keyboard.down('Enter');
+      else await page.mouse.click(x + width / 2, y + height / 2);
+      await page.waitForTimeout(60);
+    }
+    await page.locator('.share[data-state="sending"], .share[data-state="preparing"], .share[data-state="done"]').waitFor();
+    if (held) assert.equal(await page.evaluate(() => document.activeElement?.id), 'share-title');
+    await ctx.close();
+  }
+});
+
+shareTest('Escape answers after a press on plain text', async ({ browser, tracker, errors }) => {
+  const { ctx, page } = await openShare(browser, tracker, errors);
+  await waitForRows(page);
+  await page.locator('.share-summary').click();
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press('Escape');
+  await page.locator('.share').waitFor({ state: 'detached' });
   await ctx.close();
 });
 

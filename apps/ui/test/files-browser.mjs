@@ -432,7 +432,7 @@ filesTabTest(
     await page.locator('.list button.row', { hasText: '1 file has two versions' }).waitFor();
     await page.locator('.list button.row', { hasText: '6 deleted files' }).getByText('Kept for 30 days').waitFor();
     // Amber means "needs a look": the file with two versions, and the copy that is still syncing.
-    assert.equal(await page.locator('button.row .dot.busy').count(), 1);
+    assert.equal(await page.locator('button.row .dot.look').count(), 1);
     assert.equal(await page.locator('a.row .dot.busy').count(), 1);
     await assertNoToolNames(page, 'sync folder');
     await maybeFilesShot(page, '10-sync-folder', { alsoLight: true });

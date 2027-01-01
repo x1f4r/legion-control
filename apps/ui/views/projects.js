@@ -1,23 +1,63 @@
 // The Projects section: the repositories a machine works on, pulling them and running their tasks.
 
-import { html, useEffect, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
+import { keepState, sayLate } from './kept.js';
 import { Menu, MoreButton } from './menu.js';
 import { routeHref } from '../lib/route.js';
 
 /** The last list of each machine, so coming back to it shows something at once. */
 const seen = new Map();
 
-/**
- * What runs on each machine and what came of it: `{ busy, output, failure, ctrl }`. It lives here
- * and not in the tab, because a pull or a task goes on while the person looks at something else.
- */
-const works = new Map();
-const watchers = new Set();
+/** What runs on each machine and what came of it: `{ busy, output, failure, ctrl, loadError }`. */
+const works = keepState();
 
-function changed(on, patch = null) {
-  if (patch) works.set(on, { ...works.get(on), ...patch });
-  for (const redraw of watchers) redraw();
+async function load(link, on) {
+  try {
+    const [listed, statuses] = await Promise.all([
+      link.call('proj.list', {}, { on }),
+      link.call('proj.status', {}, { on }).catch(() => ({ projects: [] })),
+    ]);
+    const byName = new Map((statuses?.projects || []).map((p) => [p.name, p]));
+    seen.set(on, (listed?.projects || []).map((p) => ({ ...p, status: byName.get(p.name) || null })));
+    works.patch(on, { loadError: null });
+  } catch (loadError) {
+    works.patch(on, { loadError });
+  }
+}
+
+/** Runs one thing for a project. */
+async function work({ link, on, name, doing, run }) {
+  const ctrl = new AbortController();
+  works.patch(on, { ctrl, busy: { name, doing }, failure: null, output: null });
+  try {
+    works.patch(on, { output: { name, ...(await run(ctrl.signal)) } });
+    await load(link, on);
+  } catch (error) {
+    if (error?.code !== 'cancelled') {
+      works.patch(on, { failure: { name, error } });
+      if (!works.watched(on)) sayLate(`${doing.replace('…', '')} ${name} did not work.`, error);
+    }
+  } finally {
+    works.patch(on, { ctrl: null, busy: null });
+  }
+}
+
+/** The project `on` is busy with, if any: one thing at a time. */
+export const busyProject = (on) => works.get(on).busy?.name || null;
+
+/** Clones a project `on` already lists. Its Projects tab shows how it goes and can stop it. */
+export function cloneProject({ link, on, name }) {
+  return work({
+    link,
+    on,
+    name,
+    doing: 'Cloning…',
+    run: async (signal) => {
+      const res = await link.call('proj.clone', { project: name }, { on, signal });
+      return { text: res?.path ? `Cloned to ${res.path}` : 'Cloned.' };
+    },
+  });
 }
 
 /** One line about a project: where it is, its branch, and what is not committed. */
@@ -38,73 +78,46 @@ export function projectFacts(project) {
 }
 
 export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRefresh = null }) {
-  const [loadError, setLoadError] = useState(null);
   const [menu, setMenu] = useState(null);
-  const [, redraw] = useState(0);
   const on = machine.name;
+  const { busy = null, output = null, failure = null, loadError = null } = works.use(on, (w) => Boolean(w.busy));
   const projects = seen.get(on) || null;
-  const { busy = null, output = null, failure = null } = works.get(on) || {};
   const may = (tool) => (allowedSet ? allowedSet.has(tool) : true);
 
-  async function load() {
-    try {
-      const [listed, statuses] = await Promise.all([
-        link.call('proj.list', {}, { on }),
-        link.call('proj.status', {}, { on }).catch(() => ({ projects: [] })),
-      ]);
-      const byName = new Map((statuses?.projects || []).map((p) => [p.name, p]));
-      const next = (listed?.projects || []).map((p) => ({ ...p, status: byName.get(p.name) || null }));
-      seen.set(on, next);
-      setLoadError(null);
-      changed(on);
-    } catch (error) {
-      setLoadError(error);
-    }
-  }
-
   useEffect(() => {
-    const watcher = () => redraw((n) => n + 1);
-    watchers.add(watcher);
-    load();
-    return () => {
-      watchers.delete(watcher);
-      // What came of the last one was read. What still runs is shown again on the way back.
-      if (!works.get(on)?.busy) works.delete(on);
-    };
+    load(link, on);
   }, [on]);
 
   useEffect(() => {
     if (typeof onRegisterRefresh !== 'function') return undefined;
-    return onRegisterRefresh(load);
+    return onRegisterRefresh(() => load(link, on));
   }, [onRegisterRefresh, on]);
 
-  async function work(project, doing, run) {
-    const ctrl = new AbortController();
-    changed(on, { ctrl, busy: { name: project.name, doing }, failure: null, output: null });
-    try {
-      changed(on, { output: { name: project.name, ...(await run(ctrl.signal)) } });
-      await load();
-    } catch (error) {
-      if (error?.code !== 'cancelled') changed(on, { failure: { name: project.name, error } });
-    } finally {
-      changed(on, { ctrl: null, busy: null });
-    }
-  }
+  // Stop takes the place of the button that started the work. Once it is over, the focus goes back
+  // to that button, unless it went somewhere else meanwhile.
+  const listRef = useRef(null);
+  const started = useRef(null);
+  useLayoutEffect(() => {
+    const at = started.current;
+    if (busy || !at) return;
+    started.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const row = [...(listRef.current?.children || [])].find((el) => el.dataset.name === at.name);
+    (row?.querySelector(`[data-key="${CSS.escape(at.key)}"]`) || row?.querySelector('.item-actions button'))?.focus();
+  }, [Boolean(busy)]);
+
+  const start = (project, doing, run) => work({ link, on, name: project.name, doing, run });
 
   const pull = (project) =>
-    work(project, 'Pulling…', async (signal) => {
+    start(project, 'Pulling…', async (signal) => {
       const res = await link.call('proj.pull', { project: project.name }, { on, signal });
       return { text: res?.summary || 'Up to date.' };
     });
 
-  const clone = (project) =>
-    work(project, 'Cloning…', async (signal) => {
-      const res = await link.call('proj.clone', { project: project.name }, { on, signal });
-      return { text: res?.path ? `Cloned to ${res.path}` : 'Cloned.' };
-    });
+  const clone = (project) => cloneProject({ link, on, name: project.name });
 
   const runTask = (project, task) =>
-    work(project, `Running ${task}…`, async (signal) => {
+    start(project, `Running ${task}…`, async (signal) => {
       let text = '';
       const res = await link.call(
         'proj.run',
@@ -115,7 +128,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
           onEvent(evt) {
             if (evt?.kind !== 'stdout' && evt?.kind !== 'stderr') return;
             text += String(evt.data ?? '');
-            changed(on, { output: { name: project.name, text } });
+            works.patch(on, { output: { name: project.name, text } });
           },
         },
       );
@@ -161,7 +174,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
 
   return html`
     <div class="section">
-      ${loadError ? html`<${Notice} error=${loadError} onRetry=${load} />` : null}
+      ${loadError ? html`<${Notice} error=${loadError} onRetry=${() => load(link, on)} />` : null}
       ${projects === null
         ? loadError
           ? null
@@ -169,7 +182,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
         : projects.length === 0
           ? html`<div class="empty">${machine.name} has no projects.</div>`
           : html`
-              <div class="list">
+              <div class="list" ref=${listRef}>
                 ${projects.map((p) => {
                   const actions = actionsFor(p);
                   const front = actions.filter((a) => a.key !== 'folder').slice(0, 2);
@@ -177,7 +190,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                   const working = busy?.name === p.name;
                   const said = output?.name === p.name ? output : null;
                   return html`
-                    <div class="item" key=${p.name}>
+                    <div class="item" key=${p.name} data-name=${p.name}>
                       <div class=${working || front.length > 0 ? 'row item-row item-wrap' : 'row item-row'}>
                         <span class="body">
                           <span class="title">${p.name}</span>
@@ -190,7 +203,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                                   type="button"
                                   class="btn small"
                                   aria-label=${`Stop ${p.name}`}
-                                  onClick=${() => works.get(on)?.ctrl?.abort()}
+                                  onClick=${() => works.get(on).ctrl?.abort()}
                                 >
                                   Stop
                                 </button>
@@ -200,10 +213,14 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                                   <button
                                     type="button"
                                     key=${a.key}
+                                    data-key=${a.key}
                                     class="btn small"
                                     aria-label=${`${a.label}, ${p.name}`}
                                     disabled=${Boolean(busy)}
-                                    onClick=${a.onSelect}
+                                    onClick=${() => {
+                                      started.current = { name: p.name, key: a.key };
+                                      a.onSelect();
+                                    }}
                                   >
                                     ${a.label}
                                   </button>

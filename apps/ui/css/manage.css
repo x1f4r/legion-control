@@ -347,35 +347,6 @@
   font: 500 var(--text-sub) var(--sans);
 }
 
-.manage-choices .row {
-  align-items: flex-start;
-  cursor: pointer;
-}
-
-.manage-choices .row:has(:checked) {
-  background: var(--selection);
-}
-
-.manage-choices .row:has(:focus-visible) {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-
-.manage-choices input {
-  appearance: none;
-  flex: none;
-  width: 18px;
-  height: 18px;
-  margin: 2px 0 0;
-  border: 1.5px solid var(--faint);
-  border-radius: 50%;
-  outline: none;
-}
-
-.manage-choices input:checked {
-  border: 5.5px solid var(--accent);
-}
-
 .manage-sheet .input[aria-invalid="true"] {
   border-color: var(--bad);
 }
@@ -402,4 +373,14 @@
 .manage-secret {
   user-select: all;
   -webkit-user-select: all;
+}
+
+/* A long form scrolls and its buttons stay. */
+.manage-sheet form > .actions {
+  position: sticky;
+  bottom: calc(-18px - var(--safe-bottom));
+  z-index: 1;
+  margin-bottom: calc(-18px - var(--safe-bottom));
+  padding-block: 12px calc(18px + var(--safe-bottom));
+  background: var(--surface);
 }

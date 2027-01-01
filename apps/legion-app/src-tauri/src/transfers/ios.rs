@@ -25,7 +25,7 @@ use crate::transfers::file_policy::{
     can_open_file_name, make_room_in_open_cache, place_file_without_overwrite, sanitize_file_name,
 };
 use crate::transfers::ios_paths::{current_path, first_file, sweep};
-use crate::transfers::share::{NativeShare, parse_share_path, share_source_gone_error};
+use crate::transfers::share::{NativeShare, is_share_path, parse_share_path, share_source_gone_error};
 use crate::transfers::{
     BatchNotice, DeviceTransfer, FileUploadSource, PauseReason, PickedUploadFile,
     QueueNotificationSummary, TransferDirection, TransferManager, TransferPlatform,
@@ -111,11 +111,13 @@ impl IosTransferPlatform {
         if self.unmetered.get() {
             manager.on_network_changed(true);
         }
-        let (mut picked, mut shares) = (HashSet::new(), HashSet::new());
+        let shares = manager.shares_in_use();
+        let mut picked = HashSet::new();
         for source in manager.upload_sources() {
-            if let Some((share, _)) = parse_share_path(&source) {
-                shares.insert(share.to_owned());
-            } else if let Some(folder) = Path::new(&source)
+            if is_share_path(&source) {
+                continue;
+            }
+            if let Some(folder) = Path::new(&source)
                 .parent()
                 .and_then(Path::file_name)
                 .and_then(|name| name.to_str())

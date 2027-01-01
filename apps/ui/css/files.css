@@ -217,7 +217,18 @@
   background: var(--accent);
 }
 
-.picked .check::after,
+/* One out of several is a dot, as everywhere. */
+.row[role="radio"] .check {
+  width: 20px;
+  height: 20px;
+}
+
+.row[role="radio"].picked .check {
+  border: 6px solid var(--accent);
+  background: none;
+}
+
+.picked:not([role="radio"]) .check::after,
 .picked .cell-check::after {
   content: "";
   width: 9px;

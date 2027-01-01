@@ -1197,7 +1197,7 @@ export function SearchFiltersSheet({ size, changed, onApply, onClose }) {
 
 // ── Sync folder action sheets ────────────────────────────────────────────────────────────────
 
-export function SyncConflictsSheet({ syncFolder, link, folderChanges = null, onChanged, onClose }) {
+export function SyncConflictsSheet({ syncFolder, localNode, link, folderChanges = null, onChanged, onClose }) {
   const [conflicts, setConflicts] = useState(syncFolder?.conflicts || []);
   const [busyPath, setBusyPath] = useState('');
   const [error, setError] = useState(null);
@@ -1205,7 +1205,7 @@ export function SyncConflictsSheet({ syncFolder, link, folderChanges = null, onC
   useEffect(() => {
     let alive = true;
     link
-      .call('sync.conflicts', { id: syncFolder.id })
+      .call('sync.conflicts', { id: syncFolder.id }, { on: localNode })
       .then((res) => {
         if (alive && Array.isArray(res?.conflicts)) setConflicts(res.conflicts);
       })
@@ -1219,7 +1219,7 @@ export function SyncConflictsSheet({ syncFolder, link, folderChanges = null, onC
     setBusyPath(c.path);
     setError(null);
     try {
-      await link.call('sync.resolve', { id: syncFolder.id, path: c.path, keep });
+      await link.call('sync.resolve', { id: syncFolder.id, path: c.path, keep }, { on: localNode });
       if (folderChanges) {
         for (const mem of syncFolder?.members || []) {
           if (!mem?.machine || !mem?.path) continue;
@@ -1283,7 +1283,7 @@ export function SyncConflictsSheet({ syncFolder, link, folderChanges = null, onC
   `;
 }
 
-export function SyncBinSheet({ syncFolder, link, folderChanges = null, onChanged, onClose }) {
+export function SyncBinSheet({ syncFolder, localNode, link, folderChanges = null, onChanged, onClose }) {
   const [entries, setEntries] = useState(syncFolder?.bin || []);
   const [busyPath, setBusyPath] = useState('');
   const [error, setError] = useState(null);
@@ -1291,7 +1291,7 @@ export function SyncBinSheet({ syncFolder, link, folderChanges = null, onChanged
   useEffect(() => {
     let alive = true;
     link
-      .call('sync.bin', { id: syncFolder.id })
+      .call('sync.bin', { id: syncFolder.id }, { on: localNode })
       .then((res) => {
         if (alive && Array.isArray(res?.entries)) setEntries(res.entries);
       })
@@ -1305,7 +1305,7 @@ export function SyncBinSheet({ syncFolder, link, folderChanges = null, onChanged
     setBusyPath(item.path);
     setError(null);
     try {
-      await link.call('sync.restore', { id: syncFolder.id, path: item.path });
+      await link.call('sync.restore', { id: syncFolder.id, path: item.path }, { on: localNode });
       if (folderChanges) {
         for (const mem of syncFolder?.members || []) {
           if (!mem?.machine || !mem?.path) continue;
@@ -1363,7 +1363,7 @@ export function SyncBinSheet({ syncFolder, link, folderChanges = null, onChanged
   `;
 }
 
-export function SyncAddMachineSheet({ syncFolder, machines, link, onChanged, onClose }) {
+export function SyncAddMachineSheet({ syncFolder, localNode, machines, link, onChanged, onClose }) {
   const existing = new Set((syncFolder?.members || []).map((m) => m.machine));
   const candidates = (machines || []).filter((m) => !existing.has(m.name));
   const [machine, setMachine] = useState(candidates[0]?.name || '');
@@ -1377,7 +1377,7 @@ export function SyncAddMachineSheet({ syncFolder, machines, link, onChanged, onC
     setBusy(true);
     setError(null);
     try {
-      await link.call('sync.add', { id: syncFolder.id, machine, path: path.trim() });
+      await link.call('sync.add', { id: syncFolder.id, machine, path: path.trim() }, { on: localNode });
       if (onChanged) onChanged();
       onClose();
     } catch (err) {

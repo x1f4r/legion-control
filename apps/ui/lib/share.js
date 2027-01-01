@@ -556,7 +556,7 @@ export function shareView(screen, ctx = {}) {
       if (ctx.ownFiles) {
         return problem('These files are no longer where they were', '', [{ action: 'close', label: 'Close', primary: true }], final);
       }
-      return problem('Android withdrew access to these files', 'Share them again from the app you were in.', [
+      return problem('These files can no longer be read', 'Share them again from the app you were in.', [
         { action: 'close', label: 'Close', primary: true },
       ], final);
     case 'partial':

@@ -167,7 +167,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConf
 
       ${sum
         ? html`<${Gaps} machines=${[]} reads=${new Map()}>
-            ${sum.unreachable.length ? html`<p>${joinNames(sum.unreachable)} did not answer.</p>` : null}
+            ${sum.unreachable.length ? html`<p>${joinNames(sum.unreachable)} ${sum.unreachable.length === 1 ? 'is' : 'are'} off.</p>` : null}
             ${sum.same.length && open + broken > 0 ? html`<p>${joinNames(sum.same)} ${sum.same.length === 1 ? 'has' : 'have'} the same settings as ${sum.here}.</p>` : null}
           <//>`
         : null}

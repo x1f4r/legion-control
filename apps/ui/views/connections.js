@@ -362,7 +362,7 @@ const NO_ACCESS = {
 
 function DevicePage({
   device,
-  loaded,
+  missing,
   node,
   tools,
   allowedSet,
@@ -388,7 +388,7 @@ function DevicePage({
   }, [device?.id, device?.name, device?.role]);
 
   if (!device) {
-    return loaded ? html`<div class="empty">This device is no longer let in.</div>` : null;
+    return missing;
   }
 
   const state = describeIncomingDevice(device, { roleDescriptions, node });
@@ -603,7 +603,7 @@ function MachineRow({ entry, first, reach, disagreement, technical, busy, onForg
       warn=${warn}
       lead=${html`
         <span
-          class=${warn && reach !== 'off' ? 'dot busy' : reach === 'on' ? 'dot' : `dot ${reach}`}
+          class=${reach === 'on' ? 'dot' : `dot ${reach}`}
           role="img"
           aria-label=${REACH_WORD[reach]}
         ></span>
@@ -677,6 +677,13 @@ export function ConnectionsPage({
       setListError(true);
     }
   }
+
+  const listFailed = html`
+    <p class="hint">
+      ${node} did not list its devices.
+      <button type="button" class="btn small" onClick=${loadIncoming}>Try again</button>
+    </p>
+  `;
 
   useEffect(() => {
     setIncoming(null);
@@ -837,7 +844,13 @@ export function ConnectionsPage({
       <${DevicePage}
         key=${route.item}
         device=${findIncomingDevice(incoming?.devices, route.item)}
-        loaded=${!canList || Boolean(incoming) || listError}
+        missing=${incoming
+          ? html`<div class="empty">This device is no longer let in.</div>`
+          : listError
+            ? listFailed
+            : tools?.length && !canList
+              ? html`<div class="empty">This device may not see who can use ${node}.</div>`
+              : null}
         node=${node}
         tools=${tools}
         allowedSet=${allowedSet}
@@ -957,8 +970,10 @@ export function ConnectionsPage({
                       ${invites.map(
                         (inv) => html`
                           <div class="row value-row" key=${inv.id}>
-                            <span class="title" dir="auto">${inviteName(inv)}</span>
-                            <span class="value">Invite, ${inviteTimeLeft(inv.expires)}</span>
+                            <span class="row-pair">
+                              <span class="title" dir="auto">${inviteName(inv)}</span>
+                              <span class="value">Invite, ${inviteTimeLeft(inv.expires)}</span>
+                            </span>
                             ${canRemove
                               ? html`
                                   <button
@@ -1001,12 +1016,7 @@ export function ConnectionsPage({
                 : incoming
                   ? html`<p class="hint">None yet.</p>`
                   : listError
-                    ? html`
-                        <p class="hint">
-                          ${node} did not list its devices.
-                          <button type="button" class="btn small" onClick=${loadIncoming}>Try again</button>
-                        </p>
-                      `
+                    ? listFailed
                     : html`<div class="list-wait" aria-hidden="true"></div>`}
               ${canInvite
                 ? html`

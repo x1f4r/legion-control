@@ -222,12 +222,12 @@ export function ChoiceList({ label, options, value, onChange }) {
       <legend>${label}</legend>
       ${options.map(
         (o) => html`
-          <label key=${o.value} class="row">
-            <input type="radio" name=${name} checked=${o.value === value} onChange=${() => onChange(o.value)} />
+          <label key=${o.value} class="row choice">
             <span class="body">
               <span class="title">${o.label}</span>
               ${o.detail ? html`<span class="sub wrap">${o.detail}</span>` : null}
             </span>
+            <input type="radio" name=${name} checked=${o.value === value} onChange=${() => onChange(o.value)} />
           </label>
         `,
       )}

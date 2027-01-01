@@ -222,6 +222,8 @@ export function createUploads({
     }
   }
 
+  const isEmpty = async (job, path) => (await ask(job, 'fs.list', { path, limit: 1 }))?.entries?.length === 0;
+
   async function read(blob) {
     try {
       return await toBase64(blob);
@@ -286,6 +288,26 @@ export function createUploads({
     });
   }
 
+  /**
+   * Where a partial file goes on after an answer was lost. All, part or nothing of the piece may
+   * have arrived, and so may an earlier one that was late, so what was added is read back.
+   */
+  async function resumeAt(job, entry, size) {
+    const { file, part } = entry;
+    if (size < entry.sent || size > file.size) throw notWhole();
+    for (let at = entry.sent; at < size; ) {
+      checkpoint(job);
+      const length = Math.min(SMALL_FILE_BYTES, size - at);
+      const [there, here] = await Promise.all([
+        ask(job, 'fs.read', { path: part, offset: at, length, encoding: 'base64' }),
+        read(file.slice(at, at + length)),
+      ]);
+      if (there?.content !== here) throw notWhole();
+      at += length;
+    }
+    return size;
+  }
+
   /** Sends a large file to its partial file and gives it its name, which this returns. */
   async function place(job, entry, dir, name) {
     const { file } = entry;
@@ -294,7 +316,9 @@ export function createUploads({
       const size = await sizeOnDisk(job, entry.part);
       // Nothing else uses the partial file's name, so once it is gone the move happened.
       if (size === null && entry.maybe) return entry.maybe;
-      offset = size ?? 0;
+      if (size === null) entry.sent = 0;
+      offset = await resumeAt(job, entry, size ?? 0);
+      progress(job, entry, offset);
     } else {
       entry.part = joinFilePath(dir, `.legion-put-${randomId()}.legion-part`);
       entry.maybe = null;
@@ -311,15 +335,15 @@ export function createUploads({
         const wanted = Math.min(length * 2, (length * CHUNK_TARGET_MS) / Math.max(1, now() - startedAt));
         if (length >= chunkBytes) chunkBytes = Math.round(Math.max(MIN_CHUNK_BYTES, Math.min(MAX_CHUNK_BYTES, wanted)));
         attempt = 0;
+        // Anything else is a piece that came late and was sent again meanwhile.
+        if (size !== offset + length) throw notWhole();
       } catch (err) {
         if (!isLost(err)) throw err;
         chunkBytes = Math.max(MIN_CHUNK_BYTES, Math.round(chunkBytes / 2));
         await backOff(job, attempt, err);
         attempt += 1;
-        // All, part or nothing of the piece may have arrived. What is there is the start of it.
-        size = (await sizeOnDisk(job, part)) ?? 0;
+        size = await resumeAt(job, entry, (await sizeOnDisk(job, part)) ?? 0);
       }
-      if (!(size >= offset && size <= offset + length)) throw notWhole();
       offset = size;
       progress(job, entry, offset);
     }
@@ -394,9 +418,21 @@ export function createUploads({
 
   async function sendFolder(job) {
     if (!job.root) {
-      const name = await withFreeName(job.group.name, { folder: true }, (candidate) => {
-        checkpoint(job);
-        return tool(job, 'fs.mkdir', { path: joinFilePath(job.dir, candidate), parents: false });
+      const name = await withFreeName(job.group.name, { folder: true }, async (candidate) => {
+        const path = joinFilePath(job.dir, candidate);
+        for (let attempt = 0; ; attempt += 1) {
+          checkpoint(job);
+          try {
+            await tool(job, 'fs.mkdir', { path, parents: false });
+            return;
+          } catch (err) {
+            // The answer to an earlier try was lost. If that try worked, the folder is there, empty.
+            if (err?.code === 'exists' && job.maybeRoot === path && (await isEmpty(job, path))) return;
+            if (!isLost(err)) throw err;
+            job.maybeRoot = path;
+            await backOff(job, attempt, err);
+          }
+        }
       });
       job.root = joinFilePath(job.dir, name);
       Object.assign(job.item, { name, path: job.root });
@@ -447,7 +483,7 @@ export function createUploads({
         const name = await send(job, job.group.files[0], job.dir, job.group.name);
         Object.assign(job.item, { name, path: joinFilePath(job.dir, name) });
       }
-      if (job.cancelled) throw CANCELLED;
+      // Also when it was cancelled during the last call: everything is there.
       job.started = false;
       setState(job, 'done', { bytes_done: job.item.bytes_total });
     } catch (err) {
@@ -488,6 +524,7 @@ export function createUploads({
         group,
         dir: dir || '~',
         root: null,
+        maybeRoot: null,
         paused: false,
         cancelled: false,
         started: false,

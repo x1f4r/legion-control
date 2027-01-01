@@ -22,6 +22,7 @@ export function CustomToolsScreen(props) {
   const { reads, reload, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'ext.list', onRegisterRefresh });
   const [editing, setEditing] = useState(null);
   const [running, setRunning] = useState(null);
+  const [working, setWorking] = useState(false);
   const [error, setError] = useState(null);
 
   if (waiting) return html`<div class="manage"><${Waiting}>Reading your tools…<//></div>`;
@@ -98,21 +99,21 @@ export function CustomToolsScreen(props) {
 
       ${running
         ? html`
-            <${Sheet} title=${technical ? running.tool.name : toolDisplayName(running.tool.name)} onClose=${() => setRunning(null)} className="manage-sheet">
+            <${Sheet} title=${technical ? running.tool.name : toolDisplayName(running.tool.name)} onClose=${() => working || setRunning(null)} className="manage-sheet">
               ${running.spec
                 ? html`<${ToolDetail} tool=${running.spec} allowed=${mayUse(props, running.machine, running.tool.name)}
                     initialTarget=${running.machine} hideTargetPicker=${true} nodeInfo=${nodeInfo} machines=${machines}
-                    runningJobs=${snapshot?.runningJobs || []} link=${link} technical=${technical}
+                    runningJobs=${snapshot?.runningJobs || []} link=${link} technical=${technical} onRunning=${setWorking}
                     onRequestConfirm=${onRequestConfirm} onEnsureAwake=${onEnsureAwake} />`
                 : html`<p>${running.machine} does not offer it right now.</p>`}
               <div class="actions">
                 ${mayUse(props, running.machine, 'ext.define')
-                  ? html`<button type="button" class="btn" onClick=${() => {
+                  ? html`<button type="button" class="btn" disabled=${working} onClick=${() => {
                       edit(running.machine, running.tool.name);
                       setRunning(null);
                     }}>Edit</button>`
                   : null}
-                <button type="button" class="btn" onClick=${() => setRunning(null)}>Close</button>
+                <button type="button" class="btn" disabled=${working} onClick=${() => setRunning(null)}>Close</button>
               </div>
             <//>
           `

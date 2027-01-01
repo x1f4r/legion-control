@@ -171,6 +171,7 @@ export function ToolDetail({
   technical = true,
   onRequestConfirm,
   onEnsureAwake,
+  onRunning = null,
 }) {
   const fields = useMemo(() => describeSchema(tool.input_schema), [tool.name]);
   const descParts = useMemo(() => splitFirstSentence(tool.description), [tool.description]);
@@ -185,6 +186,7 @@ export function ToolDetail({
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const abortRef = useRef(null);
+  useEffect(() => onRunning?.(running), [running]);
 
   const localNode = nodeInfo?.node || 'this node';
   const machineList = machines || [];

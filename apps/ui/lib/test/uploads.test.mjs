@@ -23,8 +23,13 @@ function fakeMachine(hooks = {}, os = 'linux') {
     'fs.stat'({ path }) {
       return files.has(path) ? { path, size: files.get(path).length } : fail('not_found');
     },
-    'fs.read'({ path }) {
-      return files.has(path) ? { content: files.get(path).toString('base64') } : fail('not_found');
+    'fs.read'({ path, offset = 0, length }) {
+      if (!files.has(path)) fail('not_found');
+      return { content: files.get(path).subarray(offset, offset + length).toString('base64') };
+    },
+    'fs.list'({ path }) {
+      const inside = [...files.keys(), ...dirs].filter((each) => each.startsWith(`${path}/`));
+      return { entries: inside.map((each) => ({ path: each })) };
     },
     'fs.move'({ from, to }) {
       if (!files.has(from)) fail('not_found');
@@ -163,6 +168,71 @@ test('a lost answer never sends bytes twice, whether or not the piece arrived', 
     assert.deepEqual([...machine.files.keys()], ['~/film.mkv'], when);
     assert.ok(machine.files.get('~/film.mkv').equals(Buffer.from(bytes)), when);
   }
+});
+
+test('a piece that arrives late, after it was sent again, never ends in a whole file', async () => {
+  // The first piece is lost. It lands later, in place of the piece that is sent then, whose own
+  // answer is lost too: the size on disk is right and what is in the file is not.
+  let late = null;
+  const machine = fakeMachine({
+    before(c) {
+      if (c.tool !== 'fs.write') return;
+      if (c.number === 1) {
+        late = c.args;
+        throw offline;
+      }
+      if (late && c.args.content.length === late.content.length && c.args.content !== late.content) {
+        const before = machine.files.get(late.path);
+        machine.files.set(late.path, Buffer.concat([before, Buffer.from(late.content, 'base64')]));
+        late = null;
+        throw offline;
+      }
+    },
+  });
+  const bytes = bytesOf(5 * MIB);
+  const { uploads, settled } = start(machine, { now: () => 0 });
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('film.mkv', bytes)] });
+  assert.equal((await settled(id)).error?.code, 'conflict');
+  assert.deepEqual([...machine.files.keys()], [], 'nothing of it stays');
+  await uploads.transferControl(id, 'resume');
+  assert.equal((await settled(id)).state, 'done');
+  assert.ok(machine.files.get('~/film.mkv').equals(Buffer.from(bytes)));
+});
+
+test('a folder whose answer was lost is not made a second time', async () => {
+  const machine = fakeMachine({
+    after(c) {
+      if (c.tool === 'fs.mkdir' && c.number === 1) throw offline;
+    },
+  });
+  const { uploads, settled } = start(machine);
+  const files = [{ file: fileOf('a', bytesOf(3)), path: 'trip/a' }];
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+  assert.equal((await settled(id)).path, '~/trip');
+  assert.deepEqual([...machine.dirs], ['~', '~/trip']);
+  // A folder that was there before and holds something is never taken for the lost one.
+  const other = fakeMachine({
+    before(c) {
+      if (c.tool === 'fs.mkdir' && c.number === 1) throw offline;
+    },
+  });
+  other.dirs.add('~/trip');
+  other.files.set('~/trip/mine', Buffer.from('x'));
+  const second = start(other);
+  const sent = await second.uploads.upload({ machine: 'tower', dir: '~', files });
+  assert.equal((await second.settled(sent.id)).path, '~/trip (2)');
+});
+
+test('a file that was saved while it was being cancelled is done', async () => {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  const machine = fakeMachine({ after: (c) => (c.tool === 'fs.write' ? held : undefined) });
+  const { uploads, settled } = start(machine);
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('a', bytesOf(3))] });
+  while (!machine.files.has('~/a')) await new Promise((resolve) => setTimeout(resolve, 1));
+  await uploads.transferControl(id, 'cancel');
+  release();
+  assert.equal((await settled(id)).state, 'done');
 });
 
 test('a small file whose answer was lost is not stored a second time', async () => {
@@ -391,8 +461,8 @@ test('an upload whose size the machine does not confirm is not done', async () =
   }
 });
 
-test('cancelling a folder makes no further folders, and never ends as done', async () => {
-  for (const blocked of [1, 3]) {
+test('cancelling a folder makes no further folders, and ends as done only when all of it is there', async () => {
+  for (const [blocked, state] of [[1, 'cancelled'], [2, 'cancelled'], [3, 'done']]) {
     let release;
     const held = new Promise((resolve) => (release = resolve));
     const machine = fakeMachine({ before: (c) => (c.tool === 'fs.mkdir' && c.number === blocked ? held : undefined) });
@@ -402,9 +472,9 @@ test('cancelling a folder makes no further folders, and never ends as done', asy
     while (machine.calls.length < blocked) await new Promise((resolve) => setTimeout(resolve, 1));
     await uploads.transferControl(id, 'cancel');
     release();
-    assert.equal((await settled(id)).state, 'cancelled');
+    assert.equal((await settled(id)).state, state);
     assert.equal(machine.calls.length, blocked);
-    assert.deepEqual(ended, []);
+    assert.equal(ended.length, state === 'done' ? 1 : 0);
   }
 });
 

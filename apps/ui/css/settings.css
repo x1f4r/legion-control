@@ -54,14 +54,7 @@
   box-shadow: none;
 }
 
-.value-row .title {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
 .value-row .value {
-  flex: none;
-  max-width: 62%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -81,7 +74,7 @@
   display: none;
 }
 
-.value-row .value + .chev {
+.value-row .row-pair:has(> .value) + .chev {
   margin-left: -4px;
 }
 

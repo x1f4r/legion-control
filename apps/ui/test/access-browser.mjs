@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { browserTest, holdAnswer, launchBrowser, letAnswer, startStaticUiServer } from './browser-helpers.mjs';
 
 const PHONE = { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true };
+const SMALL = { viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true };
 const DESK = { viewport: { width: 1180, height: 760 } };
 
 function accessTest(name, size, run) {
@@ -268,6 +269,40 @@ accessTest('a pull goes on while the person looks elsewhere', DESK, async (page,
   await page.getByText('Already up to date.').waitFor();
 });
 
+accessTest('the focus comes back to what started the work on a project', DESK, async (page, open) => {
+  await open('#/machines/tower/projects', 'multi');
+  const run = page.getByRole('button', { name: /^Run check, / }).first();
+  await run.waitFor();
+  const name = await run.getAttribute('aria-label');
+  await run.press('Enter');
+  await page.getByText(/^Ran check in/).waitFor();
+  await page.waitForFunction((label) => document.activeElement?.getAttribute('aria-label') === label, name);
+});
+
+accessTest('large text on a small phone cuts off no state and no figure', SMALL, async (page, open) => {
+  for (const [hash, mock, words] of [
+    ['#/machines', 'multi', '.machine-word'],
+    ['#/machines/tower', 'multi', '.ov-prog .ov-figure'],
+    ['#/settings/connections', 'fleet', '.value-row .title, .value-row .value'],
+  ]) {
+    await open(hash, mock);
+    await page.evaluate(() => {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(':root{--text-base:30px;--text-sub:26px;--text-small:24px}');
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    });
+    await page.locator(words).first().waitFor();
+    const cut = await page.evaluate(
+      (selector) =>
+        [...document.querySelectorAll(selector)]
+          .filter((el) => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > window.innerWidth)
+          .map((el) => el.textContent),
+      words,
+    );
+    assert.deepEqual(cut, [], hash);
+  }
+});
+
 accessTest('a question closed while it runs still says what went wrong', DESK, async (page, open) => {
   await open('#/machines/tower', 'multi');
   await page.locator('.power-button').click();
@@ -302,4 +337,48 @@ accessTest('a sheet opened while another one leaves stays', DESK, async (page, o
     return { entry, byBack };
   });
   assert.deepEqual(result, { entry: true, byBack: 1 });
+});
+
+accessTest('a row that is chosen looks chosen under the pointer too', DESK, async (page, open) => {
+  await open('#/activity', 'multi');
+  const row = page.locator('.split-left a.row').first();
+  await row.click();
+  await page.locator('.split-left a.row.selected').waitFor();
+  const colour = () =>
+    row.evaluate((el) => [el, el.parentElement].map((each) => getComputedStyle(each).backgroundColor).join(' '));
+  await page.waitForTimeout(300);
+  const under = await colour();
+  await page.mouse.move(900, 700);
+  await page.waitForTimeout(300);
+  assert.equal(under, await colour());
+});
+
+accessTest('a synced folder opens in the app', DESK, async (page, open) => {
+  await open('#/files/@sync/sync-camera', 'multi');
+  await page.locator('.sync-folder').waitFor();
+  await page.getByRole('button', { name: /two versions/ }).click();
+  await page.locator('.sheet').waitFor();
+  const lost = await page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool.startsWith('sync.') && !c.on).length);
+  assert.equal(lost, 0);
+});
+
+accessTest('what starts on another machine shows up in Activity', DESK, async (page, open) => {
+  await open('#/activity', 'multi');
+  await page.locator('.split-left a.row').first().waitFor();
+  const count = () => page.evaluate(() => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === 'job.list' && c.args.limit && c.on === 'pi').length);
+  const before = await count();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.waitForFunction(
+    (n) => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === 'job.list' && c.args.limit && c.on === 'pi').length > n,
+    before,
+  );
+});
+
+accessTest('a device list that did not arrive locks nobody out in words', PHONE, async (page, open) => {
+  await page.addInitScript(() => {
+    window.__LEGION_MOCK_FAIL_TOOLS__ = ['device.list'];
+  });
+  await open('#/settings/connections/incoming/phone', 'multi');
+  await page.getByText('did not list its devices').waitFor();
+  assert.equal(await page.getByText('no longer let in').count(), 0);
 });

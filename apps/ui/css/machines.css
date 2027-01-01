@@ -61,13 +61,15 @@ a.machine:active {
 }
 
 .machine-line {
+  /* With large text on a small phone the state stands above the figures. */
+  flex-wrap: wrap;
   min-height: 1.45em;
   color: var(--dim);
   font-size: var(--text-sub);
 }
 
 .machine-word {
-  flex: 1 1 auto;
+  flex: 1 1 6.5em;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -77,6 +79,7 @@ a.machine:active {
 /* Three figures in columns that hold still, so a fleet reads down as well as across. */
 .machine-figures {
   flex: none;
+  margin-inline-start: auto;
   display: grid;
   grid-template-columns: repeat(3, minmax(2.7em, auto));
   font-variant-numeric: tabular-nums;
@@ -166,8 +169,10 @@ a.machine:active {
 
 .machine-link {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  align-content: center;
+  gap: 0 12px;
   min-width: 0;
   min-height: var(--tap);
   border-radius: var(--radius-s);
@@ -198,11 +203,12 @@ a.machine:active {
 
 .machine.off .machine-word {
   flex: none;
-  max-width: 60%;
+  max-width: 100%;
   font-size: var(--text-sub);
 }
 
 .machine.off .machine-name {
+  flex-basis: 5em;
   font-weight: 400;
 }
 

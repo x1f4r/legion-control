@@ -452,7 +452,7 @@ test('problem strings and the one way forward each offers', () => {
   assert.deepEqual(p4.bar.map((b) => b.label), ['Cancel', 'Retry']);
 
   const p5 = shareView({ kind: 'gone' }, ctx);
-  assert.equal(p5.title, 'Android withdrew access to these files');
+  assert.equal(p5.title, 'These files can no longer be read');
   assert.equal(p5.sentence, 'Share them again from the app you were in.');
   assert.deepEqual(p5.bar.map((b) => b.label), ['Close']);
   assert.equal(p5.back, 'close');
@@ -510,6 +510,5 @@ test('kind groups', () => {
 
 test('a computer names its own reason when dropped files cannot be sent', () => {
   assert.match(JSON.stringify(shareView({ kind: 'empty' }, { ownFiles: true })), /files, not folders/);
-  assert.doesNotMatch(JSON.stringify(shareView({ kind: 'gone' }, { ownFiles: true })), /Android/);
-  assert.match(JSON.stringify(shareView({ kind: 'gone' }, {})), /Android/);
+  assert.notDeepEqual(shareView({ kind: 'gone' }, { ownFiles: true }), shareView({ kind: 'gone' }, {}));
 });

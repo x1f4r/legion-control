@@ -68,19 +68,25 @@ export function watchDialogHistory() {
   leaveStale();
 }
 
+/** Goes on once every sheet is closed and its entry is gone, which takes a moment. */
+function afterSheets(go, tries = 40) {
+  if (tries > 0 && (leaving || open.length > 0 || shownId())) window.setTimeout(() => afterSheets(go, tries - 1), 25);
+  else go();
+}
+
 /**
  * Leaves a screen that was only there for its sheet: back to where the person came from, or to
  * `href` when that is not part of Legion. The entry of the sheet goes first.
  */
-export function leaveScreen(href, tries = 40) {
-  if (tries > 0 && (leaving || open.length > 0 || shownId())) {
-    window.setTimeout(() => leaveScreen(href, tries - 1), 25);
-  } else if ((window.navigation?.currentEntry?.index ?? 0) > 0) {
-    window.history.back();
-  } else {
-    window.location.replace(href);
-  }
+export function leaveScreen(href) {
+  afterSheets(() => {
+    if ((window.navigation?.currentEntry?.index ?? 0) > 0) window.history.back();
+    else window.location.replace(href);
+  });
 }
+
+/** Leaves a screen whose sheet started something for the one that shows it. */
+export const leaveScreenFor = (href) => afterSheets(() => goUp(href));
 
 /** One level up. A parent the person came from is gone back to, so Back never leads down again. */
 export function goUp(href) {

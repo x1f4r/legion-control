@@ -15,6 +15,7 @@ export function createIncoming({
   const watchers = new Set();
   let held = null;
   let sequence = 0;
+  let drops = 0;
 
   const uploadsOf = async ({ sent }) => (await uploads.transfers()).filter((item) => sent?.ids.includes(item.id));
 
@@ -34,6 +35,15 @@ export function createIncoming({
     if (groups.length === 0) return;
     held = { id: `web-${(sequence += 1)}`, files, groups, sent: null, gone: false, open: parseRoute(hash()) };
     for (const watcher of watchers) watcher();
+  }
+
+  /**
+   * For files that are still being read: returns what takes them once they are. It takes nothing
+   * any more after a later drop, or once whoever dropped them is no longer signed in.
+   */
+  function expect() {
+    const mine = (drops += 1);
+    return (files) => mine === drops && offer(files);
   }
 
   const share = {
@@ -99,5 +109,10 @@ export function createIncoming({
   };
 
   // `clear` is for when whoever handed the files over is no longer signed in.
-  return { share, offer, clear: letGo };
+  function clear() {
+    drops += 1;
+    letGo();
+  }
+
+  return { share, offer, expect, clear };
 }

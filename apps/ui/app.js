@@ -80,7 +80,7 @@ import { createWakeController, setDefaultWakeController } from './lib/wake.js';
 import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, ManageScreen, SettingsView } from './lazy.js';
 import { createLink } from './link/index.js';
 import { ActivityView } from './views/activity.js';
-import { MachineName, Notice, Sheet, WakeSheet } from './views/common.js';
+import { MachineName, Notice, readable, Sheet, WakeSheet } from './views/common.js';
 import { CommandComposer, mayCommand } from './views/command.js';
 import { MachineTabs, openTab } from './views/machine.js';
 import { goUp, watchDialogHistory } from './lib/history.js';
@@ -1423,6 +1423,15 @@ function App() {
   const hydrateRef = useRef(hydrate);
   hydrateRef.current = hydrate;
   const showToastRef = useRef(showToast);
+  useEffect(() => {
+    const onLate = ({ detail: { title, error } }) => {
+      if (!error) return showToastRef.current(title);
+      const why = plainErrorMessage(error, '', { technical: Boolean(settingsRef.current.technical), deviceNoun });
+      return showToastRef.current([title, why].filter(Boolean).join(' '), { tone: 'error' });
+    };
+    window.addEventListener('legion:late', onLate);
+    return () => window.removeEventListener('legion:late', onLate);
+  }, [deviceNoun]);
   showToastRef.current = showToast;
   const deviceNounRef = useRef(deviceNoun);
   deviceNounRef.current = deviceNoun;
@@ -1786,7 +1795,8 @@ function App() {
         // A machine's lists are read once when they open, so coming back reads them again. Its
         // Overview reads by itself as soon as it is seen.
         const at = routeRef.current;
-        if (at?.section === 'machines' && at.machine && at.tab && at.tab !== 'overview') screenRefreshRef.current?.();
+        const inMachine = at?.section === 'machines' && at.machine && at.tab && at.tab !== 'overview';
+        if (inMachine || at?.section === 'activity') screenRefreshRef.current?.();
         restartPollTimer();
       },
       onCheckUpdates: () => {
@@ -2780,7 +2790,7 @@ function App() {
           <${Icon} name="back" />
         </button>
         ${before}
-        <h1 data-tauri-drag-region>${title}${fact ? html`<small>${fact}</small>` : null}</h1>
+        <h1 data-tauri-drag-region>${typeof title === 'string' ? readable(title) : title}${fact ? html`<small>${fact}</small>` : null}</h1>
         ${after}
       </header>
     `;

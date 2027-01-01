@@ -1854,7 +1854,7 @@ impl TransferManager {
         dir: String,
         handles: Option<Vec<String>>,
     ) -> Result<Option<UploadEnqueueResult>, AppError> {
-        let (machine_trimmed, dir_trimmed) = self.validate_upload_target(&machine, &dir)?;
+        let (machine_trimmed, dir) = self.validate_upload_target(&machine, &dir)?;
 
         let picked: Vec<PickedUploadFile> = match handles {
             Some(supplied) if !supplied.is_empty() => {
@@ -1890,7 +1890,7 @@ impl TransferManager {
             }
         };
 
-        self.enqueue_picked_uploads(machine_trimmed, dir_trimmed, picked)
+        self.enqueue_picked_uploads(machine_trimmed, dir, picked)
             .await
     }
 
@@ -1903,7 +1903,7 @@ impl TransferManager {
         dir: String,
         files: Vec<UploadFileInput>,
     ) -> Result<Option<UploadEnqueueResult>, AppError> {
-        let (machine_trimmed, dir_trimmed) = self.validate_upload_target(&machine, &dir)?;
+        let (machine_trimmed, dir) = self.validate_upload_target(&machine, &dir)?;
         if files.is_empty() {
             return Ok(None);
         }
@@ -1932,7 +1932,7 @@ impl TransferManager {
                 mime,
             });
         }
-        self.enqueue_picked_uploads(machine_trimmed, dir_trimmed, picked)
+        self.enqueue_picked_uploads(machine_trimmed, dir, picked)
             .await
     }
 
@@ -1948,8 +1948,8 @@ impl TransferManager {
                     .with_hint("Pass the name of a paired machine."),
             );
         }
-        let dir_trimmed = dir.trim().to_owned();
-        if dir_trimmed.is_empty() {
+        // Spaces around a folder's name belong to it.
+        if dir.trim().is_empty() {
             return Err(AppError::new(
                 ErrorCode::InvalidArgs,
                 "Destination folder path cannot be empty.",
@@ -1958,13 +1958,13 @@ impl TransferManager {
         }
         // Verify machine is paired before opening the file picker.
         let _ = self.backend.content_target(&machine_trimmed)?;
-        Ok((machine_trimmed, dir_trimmed))
+        Ok((machine_trimmed, dir.to_owned()))
     }
 
     async fn enqueue_picked_uploads(
         self: &Arc<Self>,
         machine_trimmed: String,
-        dir_trimmed: String,
+        dir: String,
         picked: Vec<PickedUploadFile>,
     ) -> Result<Option<UploadEnqueueResult>, AppError> {
         // Ask Android notification permission lazily on first user-initiated transfer.
@@ -1995,7 +1995,7 @@ impl TransferManager {
                 guard.items.push(new_upload_record(
                     id.clone(),
                     &machine_trimmed,
-                    &dir_trimmed,
+                    &dir,
                     file,
                     &created,
                     wait_for_wifi,

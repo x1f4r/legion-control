@@ -44,8 +44,10 @@ export function ValueRow({ href, title, value, warn = false, lead = null, select
       aria-current=${selected ? 'page' : undefined}
     >
       ${lead}
-      <span class="title" dir="auto">${title}</span>
-      ${value ? html`<span class=${warn ? 'value warn' : 'value'}>${value}</span>` : null}
+      <span class="row-pair">
+        <span class="title" dir="auto">${title}</span>
+        ${value ? html`<span class=${warn ? 'value warn' : 'value'}>${value}</span>` : null}
+      </span>
       <span class="chev" aria-hidden="true">›</span>
     </a>
   `;

@@ -714,6 +714,7 @@ textarea {
   }
 
   .split-label-text {
+    margin: 0;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -962,13 +963,6 @@ small code,
   color: inherit;
 }
 
-@media (hover: hover) {
-  a.row:hover,
-  button.row:hover {
-    background: var(--surface);
-  }
-}
-
 a.row:active,
 button.row:active {
   background: var(--press-surface);
@@ -984,6 +978,33 @@ button.row:active {
 .row .body {
   flex: 1;
   min-width: 0;
+}
+
+/* A name and its figure: side by side, or the figure under the name when both do not fit. */
+.row-pair {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 12px;
+  min-width: 0;
+}
+
+.row-pair > :first-child {
+  flex: 1 1 5em;
+  min-width: 0;
+}
+
+.row-pair > :nth-child(2) {
+  max-width: 100%;
+}
+
+.rtl-name {
+  display: block;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
 }
 
 .row a.body {
@@ -1238,8 +1259,7 @@ button.row:active {
 }
 
 @media (hover: hover) {
-  .act:has(> a.row:hover),
-  .act:has(> button.row:hover) {
+  .act:has(> :is(a, button).row:not(.selected):hover) {
     background: var(--surface);
   }
 }
@@ -1473,6 +1493,11 @@ button.row:active {
 
 .dot.busy {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--live) 24%, transparent);
+}
+
+/* Not on or off: something here needs a look. */
+.dot.look {
+  background: var(--warn);
 }
 
 .dot.off {
@@ -2050,6 +2075,19 @@ button.row:active {
 .field input[type="search"] {
   appearance: none;
   -webkit-appearance: none;
+}
+
+/* The cross that empties a search, in Legion's own hand on every system. */
+input[type="search"]::-webkit-search-cancel-button {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 24px;
+  height: 24px;
+  margin-inline-start: 4px;
+  background:
+    linear-gradient(45deg, transparent 46%, var(--dim) 46% 54%, transparent 54%) center / 13px 13px no-repeat,
+    linear-gradient(-45deg, transparent 46%, var(--dim) 46% 54%, transparent 54%) center / 13px 13px no-repeat;
+  cursor: pointer;
 }
 
 .field select {

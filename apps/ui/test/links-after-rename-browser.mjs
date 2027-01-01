@@ -324,7 +324,7 @@ browserTest(
       await page.goto(`${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FMusic%2FGoneAlbum`, {
         waitUntil: 'domcontentloaded',
       });
-      await page.locator('.folder-not-found strong', { hasText: 'This folder is no longer at this path' }).waitFor();
+      await page.locator('.folder-not-found strong', { hasText: 'GoneAlbum is not in Home › Music on tower any more' }).waitFor();
       const folderCardText = await page.locator('.folder-not-found').innerText();
       assert.match(folderCardText, /GoneAlbum is not in .*Music on tower/);
       assert.ok(!folderCardText.includes('Documents'), `Card must not leak stale previous folder: ${folderCardText}`);
