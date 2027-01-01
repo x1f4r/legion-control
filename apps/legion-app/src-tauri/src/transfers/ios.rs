@@ -4,7 +4,8 @@
 //!   `LSSupportsOpeningDocumentsInPlace` in `Info.plist`.
 //! - Files to upload come from the photo library, the Files app or another app's share sheet. iOS
 //!   takes back access to an original, so Swift copies it below `transfers/` in the app's data,
-//!   where it stays until its upload ends, also across a restart.
+//!   where it stays until its upload is done, cancelled or gone from the history, also across a
+//!   restart.
 //! - Transfers go on for as long as iOS lets an app run after it left the screen, then pause, and
 //!   resume when the app returns.
 
