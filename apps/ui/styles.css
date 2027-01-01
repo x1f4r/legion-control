@@ -2822,7 +2822,7 @@ input[type="search"]::-webkit-search-cancel-button {
 .file-note > span {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: 6;
   overflow: hidden;
   overflow-wrap: anywhere;
   line-height: 1.3;
