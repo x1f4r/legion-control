@@ -436,7 +436,15 @@ textarea {
 
 .top.with-tabs {
   flex-wrap: wrap;
+  min-height: 0;
   padding-bottom: 0;
+  overflow-y: auto;
+}
+
+/* A small screen with large text can need more than there is: the head then scrolls in itself, so
+   nothing lies over its tabs. */
+.app:has(> .top.with-tabs) {
+  grid-template-rows: minmax(0, auto) minmax(0, 1fr) auto auto auto;
 }
 
 .main {
@@ -3022,17 +3030,6 @@ input[type="search"]::-webkit-search-cancel-button {
 
   .shell .top:not(.sub) {
     align-items: center;
-  }
-
-  /* On a phone on its side large text can need more than there is: the head scrolls in itself, so
-     nothing lies over its tabs. */
-  .app:has(> .top.with-tabs) {
-    grid-template-rows: minmax(0, auto) minmax(0, 1fr) auto auto auto;
-  }
-
-  .top.with-tabs {
-    min-height: 0;
-    overflow-y: auto;
   }
 
   .shell .top:not(.sub) h1 {

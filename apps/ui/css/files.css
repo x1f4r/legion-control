@@ -520,6 +520,14 @@
   }
 }
 
+/* On a phone on its side the lines stand closer: the tools above come first. */
+@media (pointer: coarse) and (max-height: 510px) {
+  .file-heads button {
+    min-height: 36px;
+    margin-block: -11px -5px;
+  }
+}
+
 .folder-path :is(a, button):focus-visible,
 a[data-entry-path]:focus-visible {
   outline-offset: -2px;
@@ -582,19 +590,21 @@ a[data-entry-path] {
 /* A square with words in it: a name that takes more lines makes it taller. */
 .grid .cell.folder,
 .grid .cell:has(> .cell-icon) {
+  display: grid;
   aspect-ratio: auto;
 }
 
 .grid .cell.folder::before,
-.grid .cell-icon::before {
+.grid .cell:has(> .cell-icon)::before {
   content: "";
   grid-area: 1 / 1 / -1 / -1;
   width: 100%;
-  padding-bottom: 100%;
+  aspect-ratio: 1;
 }
 
-.grid :is(.cell.folder, .cell-icon) > :first-child { grid-area: 2 / 1; }
-.grid .cell-name { grid-area: 3 / 1; }
+.grid .cell-icon { grid-area: 1 / 1; }
+.grid .cell-folder { grid-area: 2 / 1; }
+.grid .cell-folder + .cell-name { grid-area: 3 / 1; }
 
 .grid .cell > img {
   display: block;
@@ -606,8 +616,9 @@ a[data-entry-path] {
 .grid .cell-icon,
 .grid .cell.folder {
   display: grid;
-  grid-template: 1fr auto auto 1fr / minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
+  align-content: center;
   min-width: 0;
   padding: 8px;
   font-size: var(--text-small);
@@ -617,6 +628,8 @@ a[data-entry-path] {
 .grid .cell-icon {
   width: 100%;
 }
+
+.grid .cell.folder { grid-template-rows: 1fr auto auto 1fr; }
 
 .grid .cell-icon svg {
   width: 28px;
