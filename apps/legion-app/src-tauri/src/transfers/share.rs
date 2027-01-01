@@ -20,7 +20,8 @@ use serde_json::json;
 use super::{
     DeviceTransfer, PickedUploadFile, QueueState, TransferControlAction, TransferDirection,
     TransferError, TransferManager, TransferRecord, TransferState, new_upload_record,
-    now_rfc3339_utc, prune_terminal_locked, sanitize_file_name, split_remote_dir,
+    now_rfc3339_utc, prune_terminal_locked, remote_separators, sanitize_file_name,
+    split_remote_dir,
 };
 use crate::backend::{AppError, ErrorCode};
 
@@ -814,12 +815,13 @@ fn failure_kind(error: Option<&TransferError>) -> FailureKind {
 
 /// Last name in a folder path, as people call the folder: "Downloads" for `~/Downloads`.
 pub(super) fn folder_display_name(dir: &str) -> String {
-    let trimmed = dir.trim_end_matches(['/', '\\']);
+    let separators = remote_separators(dir);
+    let trimmed = dir.trim_end_matches(separators);
     if trimmed.is_empty() {
         return dir.to_owned();
     }
     trimmed
-        .rsplit(['/', '\\'])
+        .rsplit(separators)
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed)
@@ -1876,6 +1878,19 @@ mod tests {
         assert_eq!(folder_display_name("C:\\Users\\me\\Desktop"), "Desktop");
         assert_eq!(folder_display_name("/"), "/");
         assert_eq!(folder_display_name("~"), "~");
+    }
+
+    #[test]
+    fn a_folder_is_called_by_its_name() {
+        for (dir, name) in [
+            ("~/Downloads/", "Downloads"),
+            ("C:\\Users\\me\\", "me"),
+            ("/home/me/odd\\", "odd\\"),
+            ("/home/me/a\\b", "a\\b"),
+            ("/", "/"),
+        ] {
+            assert_eq!(folder_display_name(dir), name);
+        }
     }
 
     #[test]

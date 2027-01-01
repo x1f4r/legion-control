@@ -4877,6 +4877,17 @@ pub fn format_byte_pair(used: u64, total: u64) -> String {
     )
 }
 
+/// The characters that separate folders in `path` on its machine. Elsewhere than on Windows a
+/// backslash is part of a name.
+fn remote_separators(path: &str) -> &'static [char] {
+    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    if drive || path.starts_with(r"\\") || (path.contains('\\') && !path.contains('/')) {
+        &['/', '\\']
+    } else {
+        &['/']
+    }
+}
+
 /// Joins a remote destination folder and filename without creating duplicate separators.
 fn join_remote_path(dir: &str, name: &str) -> String {
     let sep = if dir.contains('\\') && !dir.contains('/') {
@@ -4893,7 +4904,7 @@ fn split_remote_dir(full_path: &str) -> (String, char) {
     } else {
         '/'
     };
-    match full_path.rfind(['/', '\\']) {
+    match full_path.rfind(remote_separators(full_path)) {
         Some(0) => (sep.to_string(), sep),
         Some(idx) => (full_path[..idx].to_owned(), sep),
         None => (String::new(), sep),
@@ -4903,7 +4914,7 @@ fn split_remote_dir(full_path: &str) -> (String, char) {
 fn join_remote_with_sep(dir: &str, sep: char, name: &str) -> String {
     if dir.is_empty() {
         name.to_owned()
-    } else if dir.ends_with('/') || dir.ends_with('\\') {
+    } else if dir.ends_with(remote_separators(dir)) {
         format!("{dir}{name}")
     } else {
         format!("{dir}{sep}{name}")
@@ -7210,6 +7221,32 @@ mod tests {
         );
         pruned_part.clear();
         mgr.shutdown();
+    }
+
+    #[test]
+    fn remote_folders_keep_to_the_separator_of_their_machine() {
+        for (dir, path) in [
+            ("/home/me/odd\\", "/home/me/odd\\/a.txt"),
+            ("/home/me/a\\b", "/home/me/a\\b/a.txt"),
+            ("/home/me/", "/home/me/a.txt"),
+            ("/", "/a.txt"),
+            ("~/odd\\", "~/odd\\/a.txt"),
+            ("C:\\Users\\me", "C:\\Users\\me\\a.txt"),
+            ("C:\\", "C:\\a.txt"),
+            ("C:/Users/me", "C:/Users/me/a.txt"),
+            ("\\\\nas\\media", "\\\\nas\\media\\a.txt"),
+            ("~\\Downloads", "~\\Downloads\\a.txt"),
+        ] {
+            assert_eq!(join_remote_path(dir, "a.txt"), path);
+            // Every attempt splits the path and puts it together again.
+            let (folder, sep) = split_remote_dir(path);
+            assert_eq!(join_remote_with_sep(&folder, sep, "a.txt"), path);
+        }
+        assert_eq!(split_remote_dir("/home/me/odd\\/a.txt").0, "/home/me/odd\\");
+        // Windows takes either one, also mixed.
+        let mixed = join_remote_path("C:/Users\\me\\", "a.txt");
+        assert_eq!(mixed, "C:/Users\\me\\a.txt");
+        assert_eq!(split_remote_dir(&mixed).0, "C:/Users\\me");
     }
 
     #[test]
