@@ -30,6 +30,7 @@ import {
   formatShowingCount,
   isThumbEligible,
   parentFilePath,
+  selectAllLabel,
   selectionSummary,
   shouldDefaultToGrid,
   sizePresetBounds,
@@ -1265,6 +1266,7 @@ function freeSpace(machine) {
 }
 
 function offlineMachineSub(machine) {
+  if (machine.asking) return 'Checking';
   if (machineRefused(machine)) return 'No access';
   const ago = machine.lastSeenAt ? formatRelativeTime(machine.lastSeenAt) : '';
   return ago && ago !== 'just now' ? `Last on ${ago}` : 'Off';
@@ -2480,7 +2482,8 @@ function FolderBrowser({
       }
 
       const nextTotalCount = typeof lastRes?.total === 'number' ? lastRes.total : list.length;
-      const nextTotalExact = lastRes?.total_exact !== false;
+      // An older node does not say how many there are, only that there are more.
+      const nextTotalExact = typeof lastRes?.total === 'number' ? lastRes.total_exact !== false : !lastRes?.truncated;
       const nextHasMorePages = Boolean(lastRes?.truncated && usedServerOffset);
       const nextOldTruncated = Boolean(lastRes?.truncated && !usedServerOffset);
 
@@ -2818,6 +2821,12 @@ function FolderBrowser({
           offsetRef.current += more.length;
           const nextHasMore = Boolean(res?.truncated && more.length > 0);
           setHasMorePages(nextHasMore);
+          // The folder changed since the page before, so the two may not fit together.
+          if (typeof res?.total === 'number' && res.total !== totalCount) {
+            setTotalCount(res.total);
+            if (mergedList) rawEntriesRef.current = mergedList;
+            coalescedRef.current?.trigger({ highlightNew: false });
+          }
           setRenderLimit((n) =>
             Math.max(n + RENDER_STEP, mergedList ? mergedList.length : 0, offsetRef.current),
           );
@@ -2848,7 +2857,7 @@ function FolderBrowser({
         });
       return true;
     },
-    [loadingMore, pageError, hasMorePages, caps?.hasListOffset, caps?.hasListSort, caps?.hasListCategories, resolvedPath, path, showHidden, sortPref.sort, sortPref.order, kindFilter, capsStore, folderChanges, link, machine],
+    [loadingMore, pageError, hasMorePages, totalCount, caps?.hasListOffset, caps?.hasListSort, caps?.hasListCategories, resolvedPath, path, showHidden, sortPref.sort, sortPref.order, kindFilter, capsStore, folderChanges, link, machine],
   );
 
   // Client-side filter & sort guarantees consistent behavior on older nodes too.
@@ -2867,15 +2876,19 @@ function FolderBrowser({
     if (onEntriesChange) onEntriesChange(entries, resolvedPath, loading && reachable && !error);
   }, [entries, resolvedPath, loading, reachable, error]);
 
+  const partial = hasMorePages || oldTruncated;
+  // An older node counts every kind, and the one chosen is picked out here.
+  const total = kindFilter && !serverFilteredKind ? (partial ? null : entries.length) : totalCount;
   useEffect(() => {
     if (typeof onTotalChange === 'function') {
       onTotalChange({
-        totalCount: reachable && !error ? totalCount : null,
+        totalCount: reachable && !error ? total : null,
         totalExact,
+        partial,
         resolvedPath,
       });
     }
-  }, [onTotalChange, totalCount, totalExact, resolvedPath, reachable, error]);
+  }, [onTotalChange, total, totalExact, partial, resolvedPath, reachable, error]);
 
   const savedMode = readFolderViewMode(safeStorage(), machine, resolvedPath);
   const effectiveMode = viewModeOverride || savedMode || (shouldDefaultToGrid(rawEntries) ? 'grid' : 'list');
@@ -3083,6 +3096,7 @@ function FolderBrowser({
 
   if (unknown) return html`<${FilesBlank}>There is no machine called ${machine}.<//>`;
   if (machineRefused(machineObj)) return html`<${FilesBlank}>${machine} refused this device.<//>`;
+  if (machineObj?.asking && !reachable) return html`<${FilesBlank} late=${true}>Checking ${machine}…<//>`;
   if (!reachable || error?.code === 'unreachable') {
     const wake = machineObj?.canWake && canWake && onEnsureAwake
       ? html`
@@ -3130,7 +3144,7 @@ function FolderBrowser({
     if (entry.kind === 'dir') {
       onNavigateFolder(machine, entry.path);
     } else {
-      onOpenFile(machine, entry, entries);
+      onOpenFile(machine, entry, entries, partial);
     }
   }
 
@@ -3424,7 +3438,7 @@ function FolderBrowser({
             ? kindFilter
               ? html`
                   <${FilesBlank}>
-                    No ${(KIND_FILTER_LABELS[kindFilter] || kindFilter).toLowerCase()} in this folder.
+                    No ${(KIND_FILTER_LABELS[kindFilter] || kindFilter).toLowerCase()} ${partial ? 'among the first items' : ''} in this folder.
                   <//>
                 `
               : html`
@@ -3449,7 +3463,7 @@ function FolderBrowser({
                         `
                       : null}
                   >
-                    This folder is empty.
+                    ${showHidden ? 'This folder is empty.' : 'Nothing here. Hidden files are not shown.'}
                   <//>
                 `
             : effectiveMode === 'grid'
@@ -3471,7 +3485,7 @@ function FolderBrowser({
       ${!error && oldTruncated
         ? html`
             <p class="folder-limit-note">
-              Showing the first ${rawEntries.length.toLocaleString()}. Update Legion on ${machine} to see everything.
+              ${kindFilter ? 'Only looked at' : 'Showing'} the first ${rawEntries.length.toLocaleString()}. Update Legion on ${machine} to see everything.
             </p>
           `
         : null}
@@ -3479,7 +3493,7 @@ function FolderBrowser({
       ${!error && !loading && (hasMoreToRender || hasMorePages)
         ? html`
             <div ref=${pagerRef} class="folder-pager">
-              <span>${formatShowingCount(visibleEntries.length, totalCount, totalExact)}</span>
+              <span>${formatShowingCount(visibleEntries.length, total, totalExact)}</span>
               ${pageError && !hasMoreToRender
                 ? html`<span class="field-err" role="status">${plainErrorMessage(pageError, undefined, { technical, deviceNoun })}</span>`
                 : null}
@@ -4465,7 +4479,7 @@ export function FilesView({
   const [missingRecents, setMissingRecents] = useState(() => new Set());
   const [folderEntries, setFolderEntries] = useState([]);
   const [resolvedFolderPath, setResolvedFolderPath] = useState(route.path || '~');
-  const [folderSummary, setFolderSummary] = useState({ totalCount: null, totalExact: true });
+  const [folderSummary, setFolderSummary] = useState({ totalCount: null, totalExact: true, partial: false });
   const [wideSearchSummary, setWideSearchSummary] = useState({ count: 0, machineCount: 0 });
   const [wideSearchText, setWideSearchText] = useState(route.query?.q || '');
   const [reloadToken, setReloadToken] = useState(0);
@@ -4578,7 +4592,7 @@ export function FilesView({
 
   useEffect(() => {
     setResolvedFolderPath(activeFolderPath || '~');
-    setFolderSummary({ totalCount: null, totalExact: true });
+    setFolderSummary({ totalCount: null, totalExact: true, partial: false });
   }, [activeFolderMachine, activeFolderPath]);
 
   useEffect(() => {
@@ -4855,9 +4869,10 @@ export function FilesView({
       machine: activeFolderMachine,
       resolvedPath: resolvedFolderPath,
       entries: folderEntries,
+      partial: folderSummary.partial,
       syncFolders,
     });
-  }, [dockCaps, activeFolderMachine, resolvedFolderPath, folderEntries, syncFolders]);
+  }, [dockCaps, activeFolderMachine, resolvedFolderPath, folderEntries, folderSummary.partial, syncFolders]);
 
   const navigateHref = useCallback(
     (href) => {
@@ -4874,7 +4889,7 @@ export function FilesView({
   );
 
   const openFile = useCallback(
-    (machine, entry, siblings = null) => {
+    (machine, entry, siblings = null, moreSiblings = false) => {
       const nextRecent = recordRecentFile(safeStorage(), {
         machine,
         path: entry.path,
@@ -4885,7 +4900,7 @@ export function FilesView({
         mtime: entry.mtime,
       });
       setRecentFiles(nextRecent);
-      setViewerEntryCache({ machine, entry, siblings: siblings || folderEntries });
+      setViewerEntryCache({ machine, entry, siblings: siblings || folderEntries, moreSiblings });
       navigateHref(routeHref({ ...route, viewer: { machine, path: entry.path } }));
     },
     [route, folderEntries, navigateHref],
@@ -5423,11 +5438,11 @@ export function FilesView({
             setFolderEntries(list);
             setResolvedFolderPath(rPath);
           }}
-          onTotalChange=${({ totalCount, totalExact, resolvedPath: rPath }) => {
+          onTotalChange=${({ totalCount, totalExact, partial, resolvedPath: rPath }) => {
             setFolderSummary((prev) =>
-              prev.totalCount === totalCount && prev.totalExact === totalExact
+              prev.totalCount === totalCount && prev.totalExact === totalExact && prev.partial === partial
                 ? prev
-                : { totalCount, totalExact },
+                : { totalCount, totalExact, partial },
             );
             if (rPath) setResolvedFolderPath(rPath);
           }}
@@ -5610,6 +5625,9 @@ export function FilesView({
     return [];
   }, [viewer, folderEntries, viewerEntryCache]);
 
+  const viewerHasMore =
+    viewerSiblings === folderEntries ? folderSummary.partial : Boolean(viewerEntryCache?.moreSiblings);
+
   const viewerFav = viewer
     ? favourites.find((f) => f.machine === viewer.machine && f.path === viewer.path)
     : null;
@@ -5653,7 +5671,7 @@ export function FilesView({
           ${inMachine ? html`<span class="selection-count" role="status">${sum.count} <span>${words}</span></span>` : null}
           <${SelectionActions} machine=${activeFolderMachine} caps=${folderCaps} sum=${sum} filesActions=${filesActions} />
           <button type="button" class="btn small quiet" onClick=${() => filesActions.toggleSelectAll(folderEntries)}>
-            ${hasEntries && sum.count === folderEntries.length ? 'Deselect all' : 'Select all'}
+            ${hasEntries && sum.count === folderEntries.length ? 'Deselect all' : selectAllLabel(folderEntries.length, folderSummary.partial)}
           </button>
         </div>
       `;
@@ -5841,6 +5859,7 @@ export function FilesView({
               path=${viewer.path}
               entry=${viewerEntry}
               siblings=${viewerSiblings}
+              moreSiblings=${viewerHasMore}
               link=${link}
               caps=${viewerCaps}
               capsStore=${capsStore}

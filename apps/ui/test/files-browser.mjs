@@ -448,7 +448,7 @@ filesTabTest(
 
     // 13c. Empty folder & denied folder states with helpful actions.
     await page.goto(`${server.url}/?mock#/files/tower//home/me/Documents/Empty`, { waitUntil: 'domcontentloaded' });
-    await page.getByText('This folder is empty.').waitFor();
+    await page.getByText('Nothing here. Hidden files are not shown.').waitFor();
     await page.getByRole('button', { name: 'New folder' }).waitFor();
     await page.goto(`${server.url}/?mock#/files/tower//home/me/Private`, { waitUntil: 'domcontentloaded' });
     await page.getByText("You're not allowed to open this folder.").waitFor();

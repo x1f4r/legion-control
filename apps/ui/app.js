@@ -22,6 +22,7 @@ import {
   folderDisplayName,
   parentFilePath,
   selectAllEntries,
+  selectAllLabel,
   selectionSummary,
   toggleSelection,
 } from './lib/files.js';
@@ -2817,7 +2818,7 @@ function App() {
             class="btn small quiet"
             onClick=${() => filesActions.toggleSelectAll(filesMeta.entries)}
           >
-            ${allPicked ? 'Deselect all' : 'Select all'}
+            ${allPicked ? 'Deselect all' : selectAllLabel(filesMeta.entries.length, filesMeta.partial)}
           </button>
         `,
       });

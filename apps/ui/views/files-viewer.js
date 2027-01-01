@@ -191,6 +191,7 @@ export function FilesViewer({
   path,
   entry,
   siblings = [],
+  moreSiblings = false,
   link,
   capsStore = null,
   caps,
@@ -2598,7 +2599,7 @@ export function FilesViewer({
     (can.star || can.download || can.send || can.open);
   const position =
     category === 'image' && siblingIndex >= 0 && pictureSiblings.length > 1
-      ? `${siblingIndex + 1} of ${pictureSiblings.length}`
+      ? `${siblingIndex + 1} of ${pictureSiblings.length}${moreSiblings ? '+' : ''}`
       : '';
 
   const viewerCls = [

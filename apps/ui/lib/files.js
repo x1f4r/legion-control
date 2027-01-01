@@ -651,6 +651,11 @@ export function formatFolderTotal(total, totalExact = true) {
   return total === 1 ? '1 item' : `${total.toLocaleString()} items`;
 }
 
+/** The button that picks every item of a folder, or as many of them as have been loaded. */
+export function selectAllLabel(loaded, partial = false) {
+  return partial ? `Select first ${loaded.toLocaleString()}` : 'Select all';
+}
+
 /**
  * Formats the folder pager status line, respecting `total_exact === false`.
  */
