@@ -32,12 +32,13 @@ use legion_os::detach::{DetachOptions, spawn_detached};
 use legion_os::shell::CommandSpec;
 use legion_proto::{Effect, ErrorBody, ErrorCode, EventKind, ToolSpec};
 use legion_tools::job::{self as transfer_job, JobProgress, TransferJobSpec};
+use legion_tools::xfer::error as xfer_error;
 use legion_xfer::blocks::{
     ByteRange, block_len, changed_ranges, hashes_cover, ranges_from, ranges_len,
 };
 use legion_xfer::{
-    CaseCollision, Entry, EntryKind, Hash, IfExists, Manifest, Plan, PlanConflict, PlanOptions,
-    RenamedEntry, SkippedEntry, Timestamp,
+    CaseCollision, Entry, EntryKind, ExcludeMatcher, Hash, IfExists, Manifest, Plan, PlanConflict,
+    PlanOptions, RenamedEntry, SkippedEntry, Timestamp, fold_names,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -3032,6 +3033,26 @@ impl Transfer<'_> {
             args,
         )
         .await?;
+        // The links there that are replaced or deleted.
+        let names = names_at([there.case_insensitive], [there.unicode_normalizing]);
+        let replaced = plan.send.iter().filter(|_| if_exists == IfExists::Replace);
+        let touched: HashSet<String> = replaced
+            .chain(&plan.delete)
+            .map(|path| fold_names(path, names))
+            .collect();
+        let links: HashSet<String> = (dest.entries.iter())
+            .filter(|entry| entry.kind == EntryKind::Symlink)
+            .map(|entry| fold_names(&entry.path, names))
+            .filter(|path| touched.contains(path))
+            .collect();
+        // A link on the way to the source may itself make room for an entry of its name, so a copy
+        // reads the source where it really is.
+        let direct = source_stat
+            .resolved_path
+            .as_ref()
+            .filter(|path| !args.move_source && !path.contains(char::REPLACEMENT_CHARACTER))
+            .filter(|_| !links.is_empty())
+            .map(|path| from.with_path(path.clone()));
         let mut report = TransferReport {
             from: from.named(),
             to: to.named(),
@@ -3094,18 +3115,6 @@ impl Transfer<'_> {
             report.skipped = report.list(skipped);
             return Ok(report);
         }
-        // A link on the way to the source may itself make room for an entry of its name, so from here
-        // on the source is read where it really is. A move goes on to remove what the caller named.
-        let is_link = |path: &String| {
-            let entry = dest_listed.get(path.as_str());
-            entry.is_some_and(|entry| entry.kind == EntryKind::Symlink)
-        };
-        let direct = source_stat
-            .resolved_path
-            .as_ref()
-            .filter(|path| !args.move_source && !path.contains(char::REPLACEMENT_CHARACTER))
-            .filter(|_| plan.send.iter().chain(&plan.delete).any(is_link))
-            .map(|path| from.with_path(path.clone()));
         let from = direct.as_ref().unwrap_or(from);
         // Removals that make room for an entry about to be sent as another kind go first; what
         // the destination has and the source does not goes only once everything new has arrived,
@@ -3428,17 +3437,14 @@ impl Transfer<'_> {
         args: &TransferArgs,
     ) -> Result<(), ErrorBody> {
         let replaces = IfExists::from(args.if_exists) == IfExists::Replace;
-        let Some((lost, because)) = lost_from_source(from, to, plan, replaces) else {
+        let found = lost_from_source(from, to, plan, replaces, &args.exclude);
+        let Some(lost) = found.map_err(xfer_error)? else {
             return Ok(());
         };
+        let (because, unseen) = (lost.because, lost.unseen);
+        let lost = lost.paths;
         // Without delete, a file or a link still gives way to what is sent in its place.
-        let folders: HashSet<&str> = to
-            .listing
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == EntryKind::Dir)
-            .map(|entry| entry.path.as_str())
-            .collect();
+        let folders: HashSet<&str> = to.folders().collect();
         let replaced = lost
             .iter()
             .filter(|path| {
@@ -3459,7 +3465,7 @@ impl Transfer<'_> {
         Err(ErrorBody::new(
             ErrorCode::InvalidArgs,
             format!(
-                "{} {} to {} would delete or overwrite a part of the source itself: {one_machine}{because}. At the destination that is {}{}.",
+                "{} {} to {} would delete or overwrite a part of the source itself: {one_machine}{because}. At the destination that is {}{}{}.",
                 if args.move_source { "Moving" } else { "Copying" },
                 from.named(),
                 to.named(),
@@ -3467,6 +3473,11 @@ impl Transfer<'_> {
                 match lost.len() {
                     1 => String::new(),
                     count => format!(" and {} more", count - 1),
+                },
+                if unseen {
+                    ", as far as can be told: not all that is there is listed"
+                } else {
+                    ""
                 },
             ),
         )
@@ -3895,11 +3906,33 @@ struct Round<'a> {
     if_exists: IfExists,
 }
 
+/// The path under which a listing says that it skipped more than it names: the root of it all.
+const NOT_ALL_NAMED: &str = ".";
+
 /// One side of a tree's transfer: where it is, what its root is, and what is in it.
 struct Tree<'a> {
     end: &'a End,
     stat: &'a StatReply,
     listing: &'a Manifest,
+}
+
+impl Tree<'_> {
+    /// Every path the listing names, also what it could not take in, such as a pipe.
+    fn holds(&self, names: FsNameBehavior) -> HashSet<String> {
+        let entries = self.listing.entries.iter().map(|entry| entry.path.as_str());
+        let all = entries.chain(self.skipped());
+        all.map(|path| fold_names(path, names)).collect()
+    }
+
+    fn skipped(&self) -> impl Iterator<Item = &str> {
+        self.listing.skipped.iter().map(|entry| entry.path.as_str())
+    }
+
+    fn folders(&self) -> impl Iterator<Item = &str> {
+        let entries = self.listing.entries.iter();
+        let folders = entries.filter(|entry| entry.kind == EntryKind::Dir);
+        folders.map(|entry| entry.path.as_str())
+    }
 }
 
 /// The root of `path` and the names below it, by the rules of the system it is from.
@@ -3974,77 +4007,148 @@ fn way_down(
         .flatten()
 }
 
-/// What the plan removes or replaces at the destination that is a part of the source, sorted, and
-/// how that can be.
+/// The part of its own source that a plan would remove or replace.
+#[derive(Debug)]
+struct Lost {
+    /// Where that is at the destination, sorted.
+    paths: Vec<String>,
+    /// Whether one of them was not seen there, and only may be there.
+    unseen: bool,
+    /// How it can be a part of the source.
+    because: &'static str,
+}
+
+/// What the plan removes or replaces at the destination that is a part of the source.
+///
+/// A listing does not name everything: a folder that cannot be read, a name that is not UTF-8,
+/// what is excluded in other letters. What may be there without being listed counts as there.
 fn lost_from_source(
     from: &Tree<'_>,
     to: &Tree<'_>,
     plan: &Plan,
     replaces: bool,
-) -> Option<(Vec<String>, &'static str)> {
+    exclude: &[String],
+) -> Result<Option<Lost>, legion_xfer::Error> {
+    // In a folder that is not there yet is nothing to lose.
+    if to.stat.kind == "missing" {
+        return Ok(None);
+    }
     let (from_root, to_root) = ((from.end, from.stat), (to.end, to.stat));
-    let (way, inner, outer, because) = if let Some(way) = way_down(to_root, from_root) {
+    let (way, because) = if let Some(way) = way_down(to_root, from_root) {
         let because = if way.as_deref() == Some("") {
             "both are the same folder"
         } else {
             "the source is inside the destination"
         };
-        (way, from, to, because)
-    } else {
-        let way = way_down(from_root, to_root)?;
-        (way, to, from, "the destination is inside the source")
-    };
-    // With what a listing could not take in, such as a pipe: a file sent there replaces it, too.
-    let held = |tree: &Tree<'_>, fold: bool| -> HashSet<String> {
-        let entries = tree.listing.entries.iter().map(|entry| &entry.path);
-        let skipped = tree.listing.skipped.iter().map(|entry| &entry.path);
-        let all = entries.chain(skipped);
-        all.map(|path| folded(path, fold)).collect()
-    };
-    // Where case is ignored, a path may be written in other letters than the listing has.
-    let fold = way.as_ref().is_some_and(|way| {
-        !held(outer, false).contains(way) && inner.stat.parent_case_insensitive != Some(false)
-    });
-    let mut way = way.map(|way| folded(&way, fold));
-    if std::ptr::eq(outer, from) {
+        (way, because)
+    } else if let Some(way) = way_down(from_root, to_root) {
         // A destination that is excluded as a whole holds nothing but the copy. Of any other,
         // everything is a part of the source, also what a pattern leaves out of the copy.
-        if way.is_some_and(|way| !held(from, fold).contains(&way)) {
-            return None;
+        if let Some(way) = way {
+            let excluded = ExcludeMatcher::compile(exclude)?.leaves_out(&way, true);
+            let names = names_at(
+                [to.stat.parent_case_insensitive],
+                [to.stat.parent_unicode_normalizing],
+            );
+            if excluded && !from.holds(names).contains(&fold_names(&way, names)) {
+                return Ok(None);
+            }
         }
-        way = None;
-    }
+        (Some(String::new()), "the destination is inside the source")
+    } else {
+        return Ok(None);
+    };
+    // Where case is ignored, a path may be written in other letters than the listing has.
+    let as_listed = way
+        .as_ref()
+        .is_some_and(|way| way.is_empty() || to.holds(EXACT).contains(way));
+    let names = if as_listed {
+        EXACT
+    } else {
+        names_at(
+            [from.stat.parent_case_insensitive],
+            [from.stat.parent_unicode_normalizing],
+        )
+    };
+    let way = way.map(|way| fold_names(&way, names));
     let is_own = |path: &String| {
         // Where the source is cannot be told, or it is all of it.
         let Some(way) = way.as_deref().filter(|way| !way.is_empty()) else {
             return true;
         };
-        folded(path, fold)
+        fold_names(path, names)
             .strip_prefix(way)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
-    let there = held(to, false);
-    let replaced = plan
+
+    // Nothing is known of what is in the source there when its folder is not even listed.
+    let blind = !as_listed
+        && !way.as_ref().is_some_and(|way| {
+            let mut folders = to.folders();
+            folders.any(|folder| fold_names(folder, names) == *way)
+        });
+    let names = names_at(
+        [from.stat.case_insensitive, to.stat.case_insensitive],
+        [from.stat.unicode_normalizing, to.stat.unicode_normalizing],
+    );
+    let there = to.holds(names);
+    let skipped: HashSet<String> = to.skipped().map(|path| fold_names(path, names)).collect();
+    let folded: Vec<String> = exclude
+        .iter()
+        .map(|pattern| fold_names(pattern, names))
+        .collect();
+    let excluded = ExcludeMatcher::compile(&folded)?;
+    let may_hide = |path: &str| {
+        blind
+            || skipped.contains(NOT_ALL_NAMED)
+            || path
+                .match_indices('/')
+                .any(|(at, _)| skipped.contains(&path[..at]))
+            || excluded.leaves_out(path, false)
+            || path.split('/').any(legion_xfer::is_legion_internal_name)
+    };
+    // A folder only adds to what is there, unless the plan removes something for it.
+    let folders: HashSet<&str> = from.folders().collect();
+    let sent = plan
         .send
         .iter()
-        .filter(|path| replaces && there.contains(*path));
-    let mut lost: Vec<String> = plan
+        .filter(|path| replaces && !folders.contains(path.as_str()) && is_own(path));
+    let mut paths: Vec<String> = plan
         .delete
         .iter()
-        .chain(replaced)
         .filter(|path| is_own(path))
         .cloned()
         .collect();
-    lost.sort();
-    lost.dedup();
-    (!lost.is_empty()).then_some((lost, because))
+    let mut unseen = false;
+    for path in sent {
+        let folded = fold_names(path, names);
+        let seen = there.contains(&folded);
+        if seen || may_hide(&folded) {
+            unseen |= !seen;
+            paths.push(path.clone());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok((!paths.is_empty()).then_some(Lost {
+        paths,
+        unseen,
+        because,
+    }))
 }
 
-fn folded(path: &str, fold: bool) -> String {
-    if fold {
-        path.to_lowercase()
-    } else {
-        path.to_owned()
+/// A file system where two names are one only when they are written the same.
+const EXACT: FsNameBehavior = FsNameBehavior {
+    case_insensitive: false,
+    unicode_normalizing: false,
+};
+
+/// Which names may be one, by what each folder asked says of letter case and of Unicode forms. One
+/// that does not say may ignore both.
+fn names_at<const N: usize>(case: [Option<bool>; N], unicode: [Option<bool>; N]) -> FsNameBehavior {
+    FsNameBehavior {
+        case_insensitive: case.iter().any(|ignored| *ignored != Some(false)),
+        unicode_normalizing: unicode.iter().any(|ignored| *ignored != Some(false)),
     }
 }
 
@@ -4894,7 +4998,15 @@ impl Conn {
                         )
                         .with_machine(self.machine.clone()));
                     }
+                    let more = (done.skipped_total)
+                        .map_or(0, |total| total.saturating_sub(done.skipped.len() as u64));
                     manifest.skipped = done.skipped;
+                    if more > 0 {
+                        manifest.skipped.push(SkippedEntry {
+                            path: NOT_ALL_NAMED.to_owned(),
+                            reason: format!("{more} more entries could not be read"),
+                        });
+                    }
                     return Ok(manifest);
                 }
             }
@@ -6243,6 +6355,24 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Unsupported, "{error:?}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_that_names_only_some_of_what_it_skipped_says_so() {
+        let (mut listing, mut out, _in) = conn("pi");
+        out.write_all(HELLO).await.unwrap();
+        let done = json!({
+            "done": true, "entries": 0, "skipped": [{"path": "a", "reason": "closed"}],
+            "skipped_total": 3,
+        });
+        out.write_all(format!("{done}\n").as_bytes()).await.unwrap();
+        let listed = listing.manifest_within(bounded(10)).await.unwrap();
+        let skipped = listed.skipped.iter();
+        let skipped: Vec<_> = skipped
+            .map(|e| (e.path.as_str(), e.reason.as_str()))
+            .collect();
+        let rest = (NOT_ALL_NAMED, "2 more entries could not be read");
+        assert_eq!(skipped, [("a", "closed"), rest]);
+    }
+
     #[test]
     fn only_what_is_replaced_by_another_kind_makes_room() {
         let sending: HashSet<&str> = ["x", "new.txt"].into_iter().collect();
@@ -6313,7 +6443,8 @@ mod tests {
             stat: &to_stat,
             listing: &dest,
         };
-        lost_from_source(&from, &to, &plan, true).map(|(lost, _)| lost[0].clone())
+        let lost = lost_from_source(&from, &to, &plan, true, &[]).unwrap();
+        lost.map(|lost| lost.paths[0].clone())
     }
 
     #[test]
@@ -6390,6 +6521,114 @@ mod tests {
         // Where case counts, a name in other letters is another folder's.
         assert_eq!(lost(Some(false), &["Src", "Src/a"]), None);
         assert_eq!(lost(None, &["SRC", "Src"]), Some("SRC".to_owned()));
+    }
+
+    /// What a copy of `/p/src`, which holds `sent` (a folder when it ends in `/`), to `/p` would
+    /// overwrite. The listing of `/p` names the folders `there` and says it skipped `skipped`.
+    fn overwritten(
+        sent: &str,
+        there: &[&str],
+        skipped: &[&str],
+        exclude: &[&str],
+        folds: Option<bool>,
+    ) -> Option<(Vec<String>, bool)> {
+        let entry = |path: &str, kind| Entry {
+            path: path.to_owned(),
+            kind,
+            size: 0,
+            mtime: Timestamp::new(0, 0),
+            mode: None,
+            link_target: None,
+            hash: None,
+        };
+        let source = Manifest {
+            entries: vec![match sent.strip_suffix('/') {
+                Some(folder) => entry(folder, EntryKind::Dir),
+                None => entry(sent, EntryKind::File),
+            }],
+            ..Manifest::default()
+        };
+        let skip = |path: &&str| SkippedEntry {
+            path: (*path).to_owned(),
+            reason: "closed".to_owned(),
+        };
+        let dest = Manifest {
+            entries: there
+                .iter()
+                .map(|path| entry(path, EntryKind::Dir))
+                .collect(),
+            skipped: skipped.iter().map(skip).collect(),
+            ..Manifest::default()
+        };
+        let end = |path: &str| End {
+            machine: "pi".to_owned(),
+            path: path.to_owned(),
+            remote: true,
+        };
+        let stat = StatReply {
+            case_insensitive: folds,
+            unicode_normalizing: folds,
+            parent_case_insensitive: folds,
+            parent_unicode_normalizing: folds,
+            ..StatReply::default()
+        };
+        let plan = legion_xfer::plan::plan(&source, &dest, &PlanOptions::default());
+        let (from, to) = (end("/p/src"), end("/p"));
+        let side = |end, listing| Tree {
+            end,
+            stat: &stat,
+            listing,
+        };
+        let exclude: Vec<String> = exclude.iter().map(|text| (*text).to_owned()).collect();
+        lost_from_source(
+            &side(&from, &source),
+            &side(&to, &dest),
+            &plan,
+            true,
+            &exclude,
+        )
+        .unwrap()
+        .map(|lost| (lost.paths, lost.unseen))
+    }
+
+    #[test]
+    fn what_may_be_there_and_is_not_listed_counts_as_there() {
+        let exact = Some(false);
+        let src: &[&str] = &["src"];
+        let hit = |path: &str| Some((vec![path.to_owned()], true));
+        assert_eq!(overwritten("src/d/new", src, &[], &[], exact), None);
+        // Skipped itself, in a folder that was, or in a list that does not name them all.
+        let itself = overwritten("src/pipe", src, &["src/pipe"], &[], exact);
+        assert_eq!(itself, Some((vec!["src/pipe".to_owned()], false)));
+        assert_eq!(
+            overwritten("src/d/a", src, &["src/d"], &[], exact),
+            hit("src/d/a")
+        );
+        assert_eq!(
+            overwritten("src/d/a", src, &["."], &[], exact),
+            hit("src/d/a")
+        );
+        assert_eq!(overwritten("src/d/a", src, &["src/e"], &[], exact), None);
+        assert_eq!(overwritten("d/a", src, &["d"], &[], exact), None);
+        // A folder only adds to what is there.
+        assert_eq!(overwritten("src/d/e/", src, &["src/d"], &[], exact), None);
+        // The folder of the source itself was never named.
+        assert_eq!(overwritten("src/a", &[], &[], &[], exact), hit("src/a"));
+        // Left out in silence, but for the letters, where those do not count.
+        for folds in [None, Some(true)] {
+            let lost = |sent, exclude| overwritten(sent, src, &[], exclude, folds);
+            assert_eq!(lost("src/deep/a", &["Deep/"]), hit("src/deep/a"));
+            assert_eq!(lost("src/x.db", &["*.DB"]), hit("src/x.db"));
+            assert_eq!(
+                lost("src/caf\u{e9}/a", &["cafe\u{301}"]),
+                hit("src/caf\u{e9}/a")
+            );
+            assert_eq!(lost("src/x.LEGION-PART/a", &[]), hit("src/x.LEGION-PART/a"));
+            assert_eq!(lost("src/other/a", &["Deep/"]), None);
+        }
+        assert_eq!(overwritten("src/deep/a", src, &[], &["Deep/"], exact), None);
+        // A pattern for folders says nothing of a file.
+        assert_eq!(overwritten("src/deep", src, &[], &["deep/"], exact), None);
     }
 
     #[test]

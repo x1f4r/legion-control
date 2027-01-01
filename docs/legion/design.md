@@ -440,7 +440,10 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
 - Where one folder lies in the other, a copy may hit its own source. Anything it would delete
   or overwrite there refuses the whole transfer (`invalid_args`) before the first change, and in a
   `dry_run` too; what only adds to the source goes on. What `exclude` leaves out of the copy is a
-  part of the source all the same, unless it leaves out the whole of a destination inside it.
+  part of the source all the same, unless a pattern leaves out the whole of a destination inside it.
+  A listing does not name all there is: a folder that cannot be read, a name that is not UTF-8, a
+  temporary file of Legion's own, and what is excluded in other letters where case is ignored. A file
+  sent to a place in the source that such a gap may cover counts as overwriting something.
   Whether one folder lies in the other is told by the resolved paths and by the identity (device and
   inode) of the folders above them. Two names of one machine are found out by those identities and
   confirmed by the boot both sessions report; where one reports none, the transfer is refused.

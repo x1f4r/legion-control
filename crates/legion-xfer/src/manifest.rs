@@ -431,7 +431,7 @@ fn join_rel(prefix: &str, name: &str) -> String {
 }
 
 /// Compiled exclude matcher separating path globs, basename globs, and directory-only globs.
-struct ExcludeMatcher {
+pub struct ExcludeMatcher {
     any_path: GlobSet,
     any_name: GlobSet,
     dir_path: GlobSet,
@@ -439,7 +439,8 @@ struct ExcludeMatcher {
 }
 
 impl ExcludeMatcher {
-    fn compile(patterns: &[String]) -> Result<Self> {
+    /// Compiles the patterns of [`ManifestOptions::exclude`].
+    pub fn compile(patterns: &[String]) -> Result<Self> {
         let mut any_path = GlobSetBuilder::new();
         let mut any_name = GlobSetBuilder::new();
         let mut dir_path = GlobSetBuilder::new();
@@ -496,6 +497,15 @@ impl ExcludeMatcher {
             any_name: build_set(any_name)?,
             dir_path: build_set(dir_path)?,
             dir_name: build_set(dir_name)?,
+        })
+    }
+
+    /// Whether a listing leaves out `rel` because of a pattern: it, or a folder above it.
+    pub fn leaves_out(&self, rel: &str, is_dir: bool) -> bool {
+        let folders = rel.match_indices('/').map(|(at, _)| (&rel[..at], true));
+        folders.chain([(rel, is_dir)]).any(|(rel, is_dir)| {
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            self.is_excluded(rel, name, is_dir)
         })
     }
 

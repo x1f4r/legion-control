@@ -185,6 +185,11 @@ fn main() -> ExitCode {
             "older_v1_peer_copies_work_and_new_features_are_refused",
             older_v1_peer_copies_work_and_new_features_are_refused,
         ),
+        #[cfg(unix)]
+        (
+            "what_a_listing_does_not_name_is_not_taken_for_absent",
+            what_a_listing_does_not_name_is_not_taken_for_absent,
+        ),
         #[cfg(feature = "move-between-places")]
         (
             "a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded",
@@ -1904,8 +1909,11 @@ fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
         }
     }
 
-    // Into a new folder inside itself, and into one that is excluded from the source.
-    ok(&rpc.transfer(json!({"from": "~/p/src", "to": "~/p/src/back", "delete": true})));
+    // Into a new folder inside itself, where nothing is that a pattern in other letters could hide,
+    // and into one that is excluded from the source.
+    ok(&rpc.transfer(
+        json!({"from": "~/p/src", "to": "~/p/src/back", "delete": true, "exclude": ["A"]}),
+    ));
     assert_eq!(tree_of(&src.join("back")), before);
     write_all(&src, &[("a", "newer"), ("back/old", "old")]);
     let kept = ok(&rpc.transfer(
@@ -1974,6 +1982,158 @@ fn a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source() {
     ));
     assert_eq!(done["files_sent"], 2, "{done}");
     assert_eq!(fs::read(pi.home().join("p/src")).unwrap(), b"two");
+}
+
+/// The folders with these modes can be entered and not listed, unless the test runs as root. What
+/// is refused then is refused here too, as the same files are in the listing.
+#[cfg(unix)]
+fn what_a_listing_does_not_name_is_not_taken_for_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    let tower = node("tower");
+    fleet(&tower, &[("twin", &tower, "node", vec![])]);
+    let p = tower.home().join("p");
+    // What is there, a folder and its mode, the two ends below `~/p`, and what would be lost.
+    type Case<'a> = (
+        &'a [(&'a str, &'a str)],
+        Option<(&'a str, u32)>,
+        &'a str,
+        &'a str,
+        &'a str,
+    );
+    let cases: &[Case] = &[
+        (
+            &[
+                ("src/a", "one"),
+                ("src/stuff.legion-part/a", "older"),
+                ("src/stuff.legion-part/only", "copy"),
+            ],
+            None,
+            "/src",
+            "/src/stuff.legion-part",
+            "a",
+        ),
+        (
+            &[
+                ("src/a", "one"),
+                ("src/locked/back/a", "older"),
+                ("src/locked/back/only", "copy"),
+            ],
+            Some(("src/locked", 0o111)),
+            "/src",
+            "/src/locked/back",
+            "a",
+        ),
+        (
+            &[("src/a", "one"), ("src/hidden/sub/a", "older")],
+            Some(("src/hidden", 0o311)),
+            "/src",
+            "/src/hidden/sub",
+            "a",
+        ),
+        // The other way round, with the closed folder above the source and in it.
+        (
+            &[("locked/src/a", "one"), ("locked/src/locked/src/a", "in")],
+            Some(("locked", 0o111)),
+            "/locked/src",
+            "",
+            "locked/src/a",
+        ),
+        (
+            &[("src/locked/a", "one"), ("src/src/locked/a", "in")],
+            Some(("src/locked", 0o111)),
+            "/src",
+            "",
+            "src/locked/a",
+        ),
+    ];
+    for (files, closed, from, to, lost) in cases {
+        let _ = fs::remove_dir_all(&p);
+        write_all(&p, files);
+        let set = |mode: u32| {
+            if let Some((dir, _)) = closed {
+                fs::set_permissions(p.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let close = || set(closed.map_or(0, |(_, mode)| mode));
+        let before = tree_of(&p);
+        for (one, other) in [("", ""), ("twin:", ""), ("", "twin:")] {
+            for (delete, dry_run) in [(false, true), (false, false), (true, true), (true, false)] {
+                let args = json!({
+                    "from": format!("{one}~/p{from}"), "to": format!("{other}~/p{to}"),
+                    "delete": delete, "dry_run": dry_run,
+                });
+                close();
+                let error = refused(&transfer(&tower, args.clone(), &[]));
+                set(0o755);
+                assert_eq!(tree_of(&p), before, "{args}: {error}");
+                assert_eq!(error["code"], "invalid_args", "{args}: {error}");
+                let entries = error["details"]["source_entries"].as_array().unwrap();
+                assert!(entries.contains(&json!(lost)), "{args}: {error}");
+            }
+        }
+        // Excluded as a whole it is free, as the hint says, listed or not.
+        let inner = if from.len() > to.len() { from } else { to };
+        let inner = inner.trim_start_matches("/src/").trim_start_matches('/');
+        close();
+        let done = ok(&transfer(
+            &tower,
+            json!({
+                "from": format!("~/p{from}"), "to": format!("~/p{to}"),
+                "delete": true, "exclude": [format!("{inner}/")],
+            }),
+            &[],
+        ));
+        set(0o755);
+        for (path, text) in *files {
+            if p.join(path).starts_with(p.join(&from[1..])) && !path.contains(inner) {
+                assert_eq!(fs::read(p.join(path)).unwrap(), text.as_bytes(), "{done}");
+            }
+        }
+    }
+
+    // A closed folder beside the source has none of it, so the rest is copied.
+    let _ = fs::remove_dir_all(&p);
+    write_all(
+        &p,
+        &[("src/a", "one"), ("src/b/c", "two"), ("closed/x", "x")],
+    );
+    fs::set_permissions(p.join("closed"), fs::Permissions::from_mode(0o111)).unwrap();
+    let done = ok(&transfer(
+        &tower,
+        json!({"from": "~/p/src", "to": "~/p"}),
+        &[],
+    ));
+    fs::set_permissions(p.join("closed"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(done["files_sent"], 2, "{done}");
+
+    // A name that is not UTF-8, which only Linux takes, is skipped with all that is in it.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = p
+            .join("src")
+            .join(std::ffi::OsStr::from_bytes(b"b\xff/back"));
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("a"), "older").unwrap();
+        std::os::unix::fs::symlink(&odd, tower.home().join("odd")).unwrap();
+        for dry_run in [true, false] {
+            let args = json!({"from": "~/p/src", "to": "~/odd", "dry_run": dry_run});
+            let error = refused(&transfer(&tower, args, &[]));
+            assert_eq!(error["details"]["source_entries"], json!(["a"]), "{error}");
+            assert_eq!(fs::read(odd.join("a")).unwrap(), b"older");
+        }
+    }
+
+    // A pattern in other letters hides a folder that a file is sent to where case is ignored.
+    let _ = fs::remove_dir_all(&p);
+    write_all(&p, &[("src/Deep/a", "one"), ("src/src/deep/a", "in")]);
+    if p.join("SRC").exists() {
+        let args = json!({"from": "~/p/src", "to": "~/p", "exclude": ["Deep"]});
+        let error = refused(&transfer(&tower, args, &[]));
+        let lost = &error["details"]["source_entries"];
+        assert_eq!(lost, &json!(["src/deep/a"]), "{error}");
+        assert_eq!(fs::read(p.join("src/Deep/a")).unwrap(), b"one");
+    }
 }
 
 #[cfg(feature = "move-between-places")]

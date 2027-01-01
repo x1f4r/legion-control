@@ -190,6 +190,8 @@ dry_run          false
 - A copy into a folder inside the source, such as `legion cp ~/work ~/work/backup`, can be made once.
   Repeated, it is refused as soon as a file has changed, since the older copy in `backup` is a part
   of `~/work` by then. Exclude that folder from the start: `--exclude backup/`.
+- Where a part of the source cannot be listed, for example because you may not read a folder in it,
+  a copy that may overwrite something there is refused as well. Excluding that folder helps here, too.
 - `--checksum` compares files by BLAKE3 hash instead of size and modification time (reads every
   file at both ends) and verifies each unpacked file against its planned hash before replacing the
   destination.

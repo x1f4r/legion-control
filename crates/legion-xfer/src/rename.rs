@@ -87,17 +87,20 @@ pub fn names_fold_equivalent(a: &OsStr, b: &OsStr, fs: FsNameBehavior) -> bool {
     let (Some(a), Some(b)) = (a.to_str(), b.to_str()) else {
         return false;
     };
-    let fold = |s: &str| -> String {
-        if fs.unicode_normalizing && fs.case_insensitive {
-            let decomposed: String = s.nfd().collect();
+    fold_names(a, fs) == fold_names(b, fs)
+}
+
+/// `text`, a name or a path, in the form that is the same for all names `fs` takes for one.
+pub fn fold_names(text: &str, fs: FsNameBehavior) -> String {
+    match (fs.unicode_normalizing, fs.case_insensitive) {
+        (true, true) => {
+            let decomposed: String = text.nfd().collect();
             decomposed.to_lowercase().nfd().collect()
-        } else if fs.unicode_normalizing {
-            s.nfd().collect()
-        } else {
-            s.to_lowercase()
         }
-    };
-    fold(a) == fold(b)
+        (true, false) => text.nfd().collect(),
+        (false, true) => text.to_lowercase(),
+        (false, false) => text.to_owned(),
+    }
 }
 
 /// Whether the file system holding `path`, or the nearest directory above it that exists,
