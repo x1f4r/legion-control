@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { cameraProblem, frameSize, hasCamera, lumaBase64, openCamera } from '../camera.js';
+import { cameraProblem, readSquare, hasCamera, lumaBase64, openCamera } from '../camera.js';
 
 test('a camera counts only when the page may use one and one is there', async () => {
   const nav = (kinds) => ({
@@ -17,9 +17,10 @@ test('a camera counts only when the page may use one and one is there', async ()
   );
 });
 
-test('pictures are made small and grey for reading', () => {
-  assert.deepEqual(frameSize(1920, 1080), [960, 540]);
-  assert.deepEqual(frameSize(480, 640), [480, 640]);
+test('the middle of a picture is read, in grey and as sharp as it comes', () => {
+  assert.deepEqual(readSquare(1280, 720), { x: 280, y: 0, side: 720, size: 720 });
+  assert.deepEqual(readSquare(480, 640), { x: 0, y: 80, side: 480, size: 480 });
+  assert.deepEqual(readSquare(3840, 2160), { x: 840, y: 0, side: 2160, size: 1080 });
   const pixels = new Uint8ClampedArray([255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255]);
   assert.deepEqual([...Buffer.from(lumaBase64(pixels), 'base64')], [255, 0, 76]);
   const large = new Uint8ClampedArray(960 * 720 * 4).fill(128);

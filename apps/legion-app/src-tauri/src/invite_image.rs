@@ -51,7 +51,11 @@ pub(crate) async fn scan_invite_frame(
 
 fn read_frame(w: usize, h: usize, mut luma: Vec<u8>) -> FrameResult {
     let mut found = read_codes(w, h, &luma);
-    if found.invites.is_empty() && !found.other {
+    if found.is_empty() {
+        // A dim room makes the picture grainy. Softened, a dense code can still be read.
+        found = read_codes(w, h, &soften(w, h, &luma));
+    }
+    if found.is_empty() {
         // A dark terminal may show the code light on dark.
         luma.iter_mut().for_each(|pixel| *pixel = !*pixel);
         found = read_codes(w, h, &luma);
@@ -70,6 +74,27 @@ fn read_frame(w: usize, h: usize, mut luma: Vec<u8>) -> FrameResult {
 struct Codes {
     invites: Vec<String>,
     other: bool,
+}
+
+impl Codes {
+    fn is_empty(&self) -> bool {
+        self.invites.is_empty() && !self.other
+    }
+}
+
+/// Every pixel becomes the mean of itself and its neighbours; the outermost ones stay.
+fn soften(w: usize, h: usize, luma: &[u8]) -> Vec<u8> {
+    let mut soft = luma.to_vec();
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let sum: u32 = (y - 1..=y + 1)
+                .flat_map(|row| &luma[row * w + x - 1..=row * w + x + 1])
+                .map(|&pixel| u32::from(pixel))
+                .sum();
+            soft[y * w + x] = u8::try_from(sum / 9).unwrap_or(u8::MAX);
+        }
+    }
+    soft
 }
 
 /// Reads every QR code in a grey picture.
@@ -209,6 +234,15 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn softening_takes_out_single_grains() {
+        let mut grainy = vec![90_u8; 25];
+        grainy[12] = 180;
+        let soft = soften(5, 5, &grainy);
+        assert_eq!(soft[12], 100);
+        assert_eq!(soft[0], 90);
     }
 
     #[tokio::test]
