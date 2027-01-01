@@ -742,6 +742,28 @@ export function createMockLink(mode = '') {
           },
         },
         {
+          name: 'device.set',
+          effect: 'admin',
+          description: 'Change a paired device: its role, its name, or allow a quarantined one.',
+          input_schema: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              id: { type: 'string' },
+              role: { type: 'string' },
+              rename: { type: 'string' },
+              allow_owner: { type: 'boolean' },
+              confirm: { type: 'boolean' },
+            },
+          },
+        },
+        {
+          name: 'fleet.sync',
+          effect: 'admin',
+          description: 'Copy shared configuration between machines.',
+          input_schema: { type: 'object', properties: {} },
+        },
+        {
           name: 'device.endpoint',
           effect: 'read',
           description: 'Return this node SSH endpoint and host keys for direct pairing.',
@@ -797,6 +819,37 @@ export function createMockLink(mode = '') {
     },
   ];
   let pendingInvites = [];
+  // Every way a device on the list can need a look, and an invite nobody has used yet.
+  if (flags.has('requests')) {
+    const odd = (n, over) => ({
+      id: String(n).repeat(32),
+      principal: `device:${over.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+      role: 'operator',
+      fingerprint: `SHA256:${String(n).repeat(43)}`,
+      added: isoAgo(3600 * n),
+      foreign: false,
+      missing_home: false,
+      ...over,
+    });
+    incomingDevices = [
+      ...incomingDevices,
+      odd(1, { name: 'Kitchen tablet', quarantined: true, paired_on: 'pi', status: 'quarantined: let in by a device that was removed' }),
+      odd(2, { name: 'Old phone', unconfirmed: true }),
+      odd(3, { name: 'Test laptop', role: 'nobody', status: 'conflicting role updates' }),
+      odd(4, { name: 'Build box', foreign: true, home: '/home/me/.legion-test' }),
+      odd(5, { name: 'Travel phone', local_only: true, id: undefined }),
+    ];
+    pendingInvites = [
+      {
+        id: 'inv-mock-waiting',
+        name: 'tablet',
+        principal: 'device:tablet',
+        role: 'observer',
+        expires: new Date(Date.now() + 12 * 60_000).toISOString(),
+        created: new Date().toISOString(),
+      },
+    ];
+  }
 
   const machines = {
     tower: {
@@ -1755,12 +1808,32 @@ export function createMockLink(mode = '') {
           user: 'me',
         };
       }
+      case 'device.set': {
+        const device = incomingDevices.find((d) => (args?.id ? d.id === args.id : d.name === args?.name));
+        if (!device) throw { code: 'not_found', message: 'No such device.', hint: null, machine: name };
+        const next = {
+          ...device,
+          name: args.rename || device.name,
+          role: args.role || device.role,
+          ...(args.confirm ? { quarantined: false, status: undefined } : {}),
+          ...(args.role ? { status: undefined } : {}),
+        };
+        incomingDevices = incomingDevices.map((d) => (d === device ? next : d));
+        return { id: next.id, name: next.name, principal: next.principal, role: next.role };
+      }
+      case 'fleet.sync':
+        return {
+          results: Object.fromEntries(
+            (args?.machines || []).map((m) => [m, { 'devices.toml': { status: 'pushed' } }]),
+          ),
+        };
       case 'device.remove': {
         if (args?.name) {
           incomingDevices = incomingDevices.filter((d) => d.name !== args.name);
           return { removed: true, name: args.name };
         }
         if (args?.id) {
+          incomingDevices = incomingDevices.filter((d) => d.id !== args.id);
           pendingInvites = pendingInvites.filter((inv) => inv.id !== args.id);
           return { removed: true, id: args.id };
         }
@@ -2357,7 +2430,24 @@ export function createMockLink(mode = '') {
     authed = false;
   }
 
+  // What pairing can run into, one flag each, so every outcome can be looked at and tested.
+  const MOCK_PAIR_FAILURES = {
+    pairexpired: {
+      code: 'denied',
+      message: 'tower refused this device, so this invite has expired, was used already, or was cancelled.',
+    },
+    pairwrongkey: {
+      code: 'host_key_mismatch',
+      message: 'tower showed a host key that is not the one in the invite.',
+      details: { reason: 'host_key_mismatch' },
+    },
+    pairunreachable: { code: 'unreachable', message: 'No address in the invite answered.' },
+  };
+
   async function pair() {
+    if (flags.has('pairslow')) await new Promise((r) => setTimeout(r, 30_000));
+    const failure = Object.keys(MOCK_PAIR_FAILURES).find((f) => flags.has(f));
+    if (failure) throw { hint: null, machine: null, ...MOCK_PAIR_FAILURES[failure] };
     authed = true;
     if (!pairedNodes.includes('tower')) pairedNodes.push('tower');
     if (isFleet || isPair) {
@@ -2458,6 +2548,9 @@ export function createMockLink(mode = '') {
   }
 
   async function scanInvite() {
+    if (flags.has('nocamera')) {
+      throw { code: 'denied', message: 'Camera permission was not granted.', hint: null, machine: null };
+    }
     if (flags.has('desktop')) return 'legion-invite-1.' + btoa(JSON.stringify({ node: 'tower' }));
     return 'legion-invite-1.mock.scanned';
   }

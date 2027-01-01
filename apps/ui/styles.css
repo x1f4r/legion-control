@@ -538,11 +538,6 @@ textarea {
   }
 }
 
-.start-column {
-  max-width: 480px;
-  margin: 0 auto;
-}
-
 /* Wide: the bar becomes a rail at the side, and a list can sit beside its detail. */
 @container shell (min-width: 820px) {
   .app {
@@ -1536,7 +1531,7 @@ button.row:active {
   color: var(--text);
 }
 
-/* ── Settings controls (segmented control & colour swatches) ────────────────────────────────── */
+/* ── Segmented control ──────────────────────────────────────────────────────────────────────── */
 
 .seg {
   --seg-on: var(--press-surface);
@@ -1604,41 +1599,6 @@ button.row:active {
   transition-duration: 0ms;
 }
 
-.swatches {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 14px;
-}
-
-.swatch {
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: var(--c);
-  box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--line-strong);
-  cursor: pointer;
-  touch-action: manipulation;
-  transition: transform var(--quick) ease;
-}
-
-.swatch:active:not([disabled]) {
-  transform: scale(0.97);
-  transition-duration: 0ms;
-}
-
-.swatch[aria-pressed="true"] {
-  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--text);
-}
-
-.swatch.green { --c: var(--sw-green); }
-.swatch.blue { --c: var(--sw-blue); }
-.swatch.violet { --c: var(--sw-violet); }
-.swatch.amber { --c: var(--sw-amber); }
-.swatch.rose { --c: var(--sw-rose); }
-.swatch.neutral { --c: var(--sw-neutral); }
 
 /* ── Chips ──────────────────────────────────────────────────────────────────────────────────── */
 
@@ -2240,13 +2200,6 @@ button.row:active {
 
 .chip-btn[aria-pressed="true"]:active:not([disabled]) {
   background-color: color-mix(in srgb, var(--text) 76%, var(--bg));
-}
-
-.start-heading {
-  font-size: 26px;
-  line-height: 1.15;
-  letter-spacing: -0.02em;
-  margin: 24px 2px 10px;
 }
 
 .spaced {
@@ -3219,8 +3172,7 @@ button.row:active {
   .bar4 button:active,
   .swipe-action:active,
   .update-note-dismiss:active,
-  .player-resume-btn:active,
-  .swatch:active {
+  .player-resume-btn:active {
     transform: none !important;
   }
 

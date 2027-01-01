@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { classifyPairError, createPairingController, inviteTargetNode } from '../pairing.js';
+import {
+  classifyPairError,
+  cleanInvite,
+  createPairingController,
+  describePairFailure,
+  inviteTargetNode,
+  isNotAnInvite,
+} from '../pairing.js';
 
 function makeFakeInvite(node = 'tower') {
   const json = JSON.stringify({ v: 1, id: 'inv-1', node });
@@ -364,4 +371,33 @@ test('confirmed conflict detail offers restore pairing via pinned-key probe whil
   );
   assert.equal(olderOutcome.kind, 'error');
   assert.equal(olderOutcome.restorable, false);
+});
+
+test('text is called no invite only once it can no longer become one', () => {
+  for (const ok of ['', 'legion', 'legion-invite-', 'legion-invite-1.abc', '  legion-invite-1.abc\n']) {
+    assert.equal(isNotAnInvite(ok), false, ok);
+  }
+  for (const wrong of ['https://example.net', 'lgn_123', 'legion pair']) assert.equal(isNotAnInvite(wrong), true, wrong);
+  assert.equal(cleanInvite(' legion-invite-1.ab\n  cd '), 'legion-invite-1.abcd');
+});
+
+test('describePairFailure names the cause and retries only what can work', () => {
+  const wrongKey = describePairFailure(
+    { code: 'denied', message: 'x', details: { reason: 'host_key_mismatch' } },
+    { node: 'tower' },
+  );
+  assert.equal(wrongKey.title, 'The machine that answered is not tower');
+  assert.match(wrongKey.hint, /Nothing was paired/);
+  assert.equal(wrongKey.retry, false);
+  const expired = describePairFailure({ code: 'denied', message: 'This invite has expired.' }, { node: 'tower' });
+  assert.equal(expired.title, 'This invite has expired or was already used');
+  assert.equal(expired.hint, 'Make a new one on tower.');
+  assert.equal(expired.retry, false);
+  assert.equal(describePairFailure({ code: 'unreachable', message: 'no route' }, { node: 'tower' }).retry, true);
+  assert.equal(
+    describePairFailure({ code: 'denied', message: 'Camera permission was denied.' }, { scanning: true }).title,
+    "Legion can't use the camera",
+  );
+  assert.equal(describePairFailure({ code: 'failed', message: 'Something else.' }), null);
+  assert.equal(describePairFailure(null), null);
 });

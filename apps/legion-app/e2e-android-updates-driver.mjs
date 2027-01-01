@@ -2,7 +2,7 @@
 // UIAutomator + adb driver for apps/legion-app/e2e-android-updates.sh.
 // Drives signed release APKs (android:debuggable=false) end-to-end on a real Android emulator:
 //   1. Pairs seq1 with the throwaway loopback node `tower`.
-//   2. Publishes seq2, navigates to Settings > About, grants unknown-sources permission via Android
+//   2. Publishes seq2, goes to Settings > Updates, grants unknown-sources permission via Android
 //      Settings, and applies seq1 -> seq2.
 //   3. Verifies the quiet unbordered post-update row ("Updated to … · What is new"), release notes
 //      sheet, and dismisses it, capturing a screenshot.
@@ -216,18 +216,16 @@ async function dismissKeyboardIfShown() {
   }
 }
 
-async function openSettingsAbout() {
-  // Tap top-right Settings gear button.
+/** Updates sit at the end of the Settings screen. */
+async function openSettingsUpdates() {
   await tapNode(/^Settings$/i, { label: 'Settings button' });
-  await waitForNode(/^Appearance$/i, { label: 'Settings list loaded', timeoutMs: 15_000 });
-  // Scroll down in Settings if About is off-screen.
-  const nodes = dumpUiNodes();
-  const about = nodes.find((n) => n._w > 0 && n._h > 0 && /^About$/i.test(n.text || n['content-desc'] || ''));
-  if (!about) {
+  await waitForNode(/^Appearance$/i, { label: 'Settings loaded', timeoutMs: 15_000 });
+  for (let i = 0; i < 4; i += 1) {
+    const shown = dumpUiNodes().some((n) => n._w > 0 && n._h > 0 && /^Version$/i.test(n.text || n['content-desc'] || ''));
+    if (shown) break;
     adb(['shell', 'input', 'swipe', '540', '1600', '540', '500', '250']);
     await sleep(400);
   }
-  await tapNode(/^About$/i, { label: 'About row' });
   await waitForNode(/^Updates$/i, { label: 'Updates section header' });
 }
 
@@ -240,25 +238,22 @@ async function main() {
 
   log('Pairing seq1 with throwaway tower over 10.0.2.2');
   await tapNode(/^Paste invite$/i, { label: 'Paste invite button', timeoutMs: 20_000 });
-  await waitForNode(/^Invite$/i, { label: 'Invite field label', timeoutMs: 10_000 });
+  await waitForNode(/^Paste the line it prints$/i, { label: 'Invite step', timeoutMs: 10_000 });
   await sleep(600);
   // Scroll the form up so the Invite textarea and Pair device button sit comfortably in view.
   adb(['shell', 'input', 'swipe', '540', '1650', '540', '700', '250']);
   await sleep(500);
 
-  // Locate the Invite textarea EditText below the "Invite" label (or the last EditText).
+  // The invite is the first text field on the screen, the name of the device the second.
   let inviteField = null;
   const editDeadline = Date.now() + 10_000;
   while (Date.now() < editDeadline) {
     const nodes = dumpUiNodes();
-    const inviteLabel = nodes.find((n) => n._w > 0 && n._h > 0 && /^Invite$/i.test(n.text || ''));
     const allEdits = nodes.filter(
       (n) => (n.class || '').includes('EditText') && n._w > 0 && n._h > 0,
     );
     if (allEdits.length >= 2) {
-      inviteField =
-        (inviteLabel && allEdits.find((n) => n._cy >= inviteLabel._cy)) ||
-        allEdits[allEdits.length - 1];
+      inviteField = allEdits[0];
       break;
     }
     await sleep(300);
@@ -276,7 +271,7 @@ async function main() {
   const focusCheck = dumpUiNodes().filter(
     (n) => (n.class || '').includes('EditText') && n._w > 0 && n._h > 0,
   );
-  const focusedEdit = focusCheck[focusCheck.length - 1];
+  const focusedEdit = focusCheck[0];
   if (focusedEdit && focusedEdit.focused !== 'true') {
     // Re-tap slightly inset from top-left of the textarea bounds.
     const bm = (focusedEdit.bounds || '').match(/^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$/);
@@ -296,7 +291,7 @@ async function main() {
     const editsAfterPaste = dumpUiNodes().filter(
       (n) => (n.class || '').includes('EditText') && n._w > 0 && n._h > 0,
     );
-    const val = editsAfterPaste[editsAfterPaste.length - 1]?.text || '';
+    const val = editsAfterPaste[0]?.text || '';
     if (val.startsWith('legion-invite-')) {
       pasted = true;
       log('Entered invite via Android clipboard paste');
@@ -314,7 +309,7 @@ async function main() {
   const afterTypeEdits = dumpUiNodes().filter(
     (n) => (n.class || '').includes('EditText') && n._w > 0 && n._h > 0,
   );
-  const typedText = afterTypeEdits[afterTypeEdits.length - 1]?.text || '';
+  const typedText = afterTypeEdits[0]?.text || '';
   if (!typedText.startsWith('legion-invite-')) {
     log(
       `Debug EditTexts after input: ${JSON.stringify(
@@ -342,7 +337,7 @@ async function main() {
   const pub2 = JSON.parse(legionNode(['update.publish', `from=${SET2_DIR}`, '--json']));
   assert.equal(pub2.channel, 'preview');
 
-  await openSettingsAbout();
+  await openSettingsUpdates();
   // Trigger a check if not already ready.
   const nowNodes = dumpUiNodes();
   if (!nowNodes.some((n) => /^Update now$/i.test(n.text || n['content-desc'] || ''))) {
@@ -428,7 +423,7 @@ async function main() {
   const pub3 = JSON.parse(legionNode(['update.publish', `from=${SET3_DIR}`, '--json']));
   assert.equal(pub3.channel, 'preview');
 
-  await openSettingsAbout();
+  await openSettingsUpdates();
   const check3 = dumpUiNodes().find((n) => n._w > 0 && /^Check now$/i.test(n.text || n['content-desc'] || ''));
   if (check3) {
     tap(check3._cx, check3._cy);

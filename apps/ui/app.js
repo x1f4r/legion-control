@@ -89,7 +89,7 @@ import { leaveOverlay } from './views/menu.js';
 import { MiniPlayer } from './views/music-mini.js';
 import { onOpenPower, pendingSentence, PowerButton, PowerMenu, powerRequest } from './views/power.js';
 import { ScrollContainer } from './views/scroll-container.js';
-import { SettingsView } from './views/settings.js';
+import { settingsPageTitle, SettingsView } from './views/settings.js';
 import { ShareFlow } from './views/share.js';
 import { StartView } from './views/start.js';
 
@@ -2725,23 +2725,6 @@ function App() {
     return () => window.removeEventListener('keydown', shortcut);
   }, [canJump, openJump]);
 
-  function settingsHeaderTitle() {
-    if (!route.page) return 'Settings';
-    if (route.page === 'device') return `This ${deviceNoun}`;
-    if (route.page === 'connections') {
-      if (route.sub === 'pair') return 'Pair a machine';
-      if (route.sub === 'invite') return 'Let another device in';
-      if (route.sub === 'add') return 'Add a machine';
-      if (route.sub === 'node' && route.item) return route.item;
-      if (route.sub === 'incoming' && route.item) return route.item;
-      return 'Connections';
-    }
-    if (route.page === 'appearance') return 'Appearance';
-    if (route.page === 'refreshing') return 'Refreshing';
-    if (route.page === 'about') return 'About';
-    return 'Settings';
-  }
-
   /** The header of a place: its name, one fact when there is one worth saying, search and settings. */
   function rootHeader(title, fact = null) {
     return html`
@@ -2850,7 +2833,7 @@ function App() {
       return subHeader('Jump to');
     }
 
-    if (route.section === 'settings') return subHeader(settingsHeaderTitle());
+    if (route.section === 'settings') return subHeader(settingsPageTitle(route));
 
     if (route.section === 'activity') {
       if (route.jobId) return subHeader('Activity');

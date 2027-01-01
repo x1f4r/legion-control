@@ -88,7 +88,7 @@ export function formatDownloadPercent(progress) {
 }
 
 /**
- * Plain-language summary for Settings > About > Updates.
+ * Plain-language summary for Settings > Updates.
  *
  * Returns `{ line, detail, actionLabel, canAction, showCheck, showAutoSwitch, manualCommand, manualSha256, notes }`.
  */

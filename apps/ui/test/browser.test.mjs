@@ -208,7 +208,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   tracker.setStep('phone viewport real serve login and navigation');
   const page = await open('real-phone');
   await page.goto(server.url, { waitUntil: 'domcontentloaded' });
-  await page.getByRole('heading', { name: /Connect this browser to tower/ }).waitFor();
+  await page.getByRole('heading', { name: 'Connect to tower' }).waitFor();
   assert.equal(await page.locator('.wordmark').count(), 0, 'No wordmark in header');
   await maybeShot(page, 'real-phone-dark-start');
   await setTheme(page, 'light');
@@ -216,7 +216,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await setTheme(page, 'dark');
 
   // Enter token and connect.
-  await page.getByText('What a token allows').waitFor();
+  await page.getByText("The token's role decides what this browser may do.").waitFor();
   await page.getByLabel('Token', { exact: true }).fill(fleet.token);
   await page.getByRole('button', { name: 'Connect' }).click();
 
@@ -437,9 +437,8 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await dispatchSwipe(page, 'main.main', { startX: 12, startY: 360, endX: 180, endY: 362 });
   await page.locator('header.top h1', { hasText: 'Machines' }).waitFor();
 
-  // Open Settings -> Appearance and verify live theme/accent/text changes without reload.
+  // On a phone the appearance controls are on Settings itself: live accent/text changes, no reload.
   await page.locator('header.top a[aria-label="Settings"]').click();
-  await page.locator('a.row', { hasText: 'Appearance' }).click();
   await page.getByRole('button', { name: 'Blue' }).click();
   assert.equal(await page.evaluate(() => document.documentElement.dataset.accent), 'blue');
   await page.getByRole('button', { name: 'Large' }).click();
@@ -448,8 +447,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   await page.getByRole('button', { name: 'Green' }).click();
   await page.getByRole('button', { name: 'Medium' }).click();
 
-  // Back to Settings index, enable Technical details.
-  await page.locator('header.top button[aria-label="Back"]').click();
+  // Technical details is a switch on the same screen.
   await page.getByLabel(/Technical details/i).check();
 
   // Activity in technical mode NOW shows raw command and exit 0.
@@ -486,7 +484,7 @@ servedTest('real legion serve v2 UI end-to-end on phone (390x844) and desktop (1
   );
   assert.equal(powerStatus.pending, undefined);
 
-  // Settings -> This browser: Forget this browser opens calm confirmation sheet.
+  // Settings -> Connections: Forget this browser opens calm confirmation sheet.
   await page.goto(`${server.url}/#/settings/device`, { waitUntil: 'domcontentloaded' });
   const forgetBtn = page.getByRole('button', { name: 'Forget this browser' });
   await forgetBtn.waitFor();
@@ -641,22 +639,22 @@ for (const [label, viewport] of mockViewports) {
       await setTheme(p, 'dark');
     }
 
-    // Mock Connections (single machine): quiet second-machine hint above "Make a connection".
-    await p.goto(`${server.url}/?mock#/settings/connections`, { waitUntil: 'domcontentloaded' });
+    // Mock Connections (single machine): a quiet hint to pair a second one.
+    await p.goto(`${server.url}/?mock=update#/settings/connections`, { waitUntil: 'domcontentloaded' });
     await p.getByText('Pair with a second machine so this device still works when tower is off.').waitFor();
     await assertNoToolNames(p, `mock ${label} connections single`);
     await maybeShot(p, `mock-${label}-dark-connections-single`);
 
-    // Mock Connections (multi) + Let another device in (plain wording + square SVG QR code).
+    // Mock Connections (multi) + Let a device in (plain wording + square SVG QR code).
     await p.goto(`${server.url}/?mock=multi#/settings/connections`, { waitUntil: 'domcontentloaded' });
-    await p.getByText('Paired machines').waitFor();
-    await p.getByText('Devices that may come in').waitFor();
+    await p.getByText(/^Machines this (phone|computer) can use$/).waitFor();
+    await p.getByText('Devices that can use tower').waitFor();
     await p.getByText('My phone').waitFor();
     assert.equal(await p.getByText(/Pair with a second machine so this device still works/).count(), 0);
     await maybeShot(p, `mock-${label}-dark-connections`);
 
-    await p.locator('a.row', { hasText: 'Let another device in' }).click();
-    await p.getByText('Use the identity').waitFor();
+    await p.getByRole('link', { name: 'Let a device in' }).click();
+    await p.getByText('Same access as').waitFor();
     const inviteFormText = await p.locator('main.main').innerText();
     assert.ok(!inviteFormText.includes('policy.toml'), `Jargon leaked in plain invite screen: ${inviteFormText}`);
     await p.getByRole('button', { name: 'Make invite' }).click();
@@ -666,11 +664,8 @@ for (const [label, viewport] of mockViewports) {
     assert.ok(qrD && qrD.length > 200, 'Expected non-trivial SVG QR path');
     const qrBoxWidth = await p.locator('.qr-box').evaluate((el) => el.getBoundingClientRect().width);
     assert.ok(qrBoxWidth <= 320, `Expected square QR box <= 320px wide, got ${qrBoxWidth}`);
-    await p
-      .getByText(
-        'Works once, for the next 15 minutes. The device will be able to: do everything except change permissions.',
-      )
-      .waitFor();
+    await p.getByText(/^Once, until \d/).waitFor();
+    await p.getByText('Do everything except change permissions').waitFor();
     assert.ok(!(await p.locator('main.main').innerText()).includes('for phone (operator)'));
     await assertNoToolNames(p, `mock ${label} invite qr`);
     await maybeShot(p, `mock-${label}-dark-invite-qr`);
@@ -875,16 +870,16 @@ browserTest(
         'Known-off machine must not flip back to asking/checking on reload',
       );
 
-      // Forgetting this browser via Settings -> This browser clears the persistent fleet cache too.
+      // Forgetting this browser via Settings -> Connections clears the persistent fleet cache too.
       tracker.setStep('forget browser clears fleet cache');
       await page.locator('header.top a[aria-label="Settings"]').click();
-      await page.locator('a.row', { hasText: 'This browser' }).click();
+      await page.locator('a.row', { hasText: 'Connections' }).click();
       await page.getByRole('button', { name: 'Forget this browser' }).click();
       const dialog = page.getByRole('dialog');
       await dialog.waitFor();
       await dialog.getByRole('button', { name: 'Forget this browser' }).click();
       await tracker.waitForLocator(
-        page.getByRole('heading', { name: /Connect this browser to tower/ }),
+        page.getByRole('heading', { name: 'Connect to tower' }),
         'Connect screen after Forget this browser',
       );
       const afterForget = await page.evaluate(() => localStorage.getItem('legion.cache.fleet'));
@@ -920,29 +915,33 @@ fleetConnectionsTest('paired machines, a changed identity, and Review', async ({
 
   await p.locator('header.top a[aria-label="Settings"]').click();
   await p.locator('a.row', { hasText: 'Connections' }).click();
-  await p.getByText('Paired machines').waitFor();
+  await p.getByText('Machines this phone can use').waitFor();
   assert.equal(
     await p.getByText('Paired with tower and shared with pi.').count(),
     0,
     'Pairing sync notice must appear only on the screen the user landed on, not repeated on Connections',
   );
 
-  // 2. Settings -> Connections shows direct, relay, unsynced (plain hint), and Review-only
-  //    identity-changed link (NEVER an inline Accept button on Connections list!).
+  // 2. Settings -> Connections lists every machine once with how it is reached; one that needs a
+  //    look says so first (NEVER an inline Accept button on the list!).
+  const machineRow = (name) => p.locator(`a.row[href="#/settings/connections/node/${name}"]`);
   await p.goto(`${server.url}/?mock=fleet,enrol#/settings/connections`, { waitUntil: 'domcontentloaded' });
-  await p.getByText('Paired machines').waitFor();
-  await p.locator('a.row[href="#/settings/connections/node/pi"]').getByText('directly').waitFor();
-  await p.locator('a.row[href="#/settings/connections/node/studio"]').getByText('not yet: tower has not passed this device on to it').waitFor();
-  await p.locator('a.row[href="#/settings/connections/node/studio"]').getByText('Ask the owner to sync the machines').waitFor();
-  await p.getByText('Reached through another machine').waitFor();
-  await p.locator('.row', { hasText: 'nas' }).getByText('through tower').waitFor();
-  await p.getByText('Identity changed for mini').waitFor();
+  await machineRow('tower').getByText('Used first').waitFor();
+  await machineRow('pi').getByText('Direct').waitFor();
+  await machineRow('studio').getByText('Not shared yet').waitFor();
+  await machineRow('nas').getByText('Through tower').waitFor();
+  await machineRow('mini').getByText('Identity changed').waitFor();
+  assert.equal(
+    await p.locator('a.row[href*="/node/"]').first().getAttribute('href'),
+    '#/settings/connections/node/mini',
+    'The machine that needs a look comes first',
+  );
   assert.equal(
     await p.getByRole('button', { name: 'Accept new identity' }).count(),
     0,
     'Connections list must never show an inline Accept button',
   );
-  // "Devices that may come in" in plain mode shows plain access wording, NEVER `device:...`.
+  // The devices let in, in plain mode, shows plain access wording, NEVER `device:...`.
   const connectionsText = await p.locator('main.main').innerText();
   assert.ok(
     !connectionsText.includes('device:my-phone'),
@@ -956,23 +955,33 @@ fleetConnectionsTest('paired machines, a changed identity, and Review', async ({
   await p.getByText('tower').first().waitFor();
   await assertNoToolNames(p, 'learned machine connection page plain');
   await p.locator('header.top button[aria-label="Back"]').click();
-  await p.getByText('Identity changed for mini').waitFor();
 
-  // Open identity-changed machine (`mini`) via Review: verify old & new fingerprints AND changed
+  // A machine that does not know this device yet: say so, and share the device list from here.
+  await machineRow('studio').click();
+  await p.getByText('studio does not know this device yet').waitFor();
+  await p.getByRole('button', { name: 'Share device list' }).click();
+  await p.getByText('tower shared its device list with studio.').waitFor();
+  const syncCall = await p.evaluate(() => window.__LEGION_MOCK_CALLS__.find((c) => c.tool === 'fleet.sync'));
+  assert.deepEqual(syncCall, {
+    tool: 'fleet.sync',
+    args: { direction: 'push', documents: ['devices.toml'], machines: ['studio'] },
+    on: 'tower',
+  });
+
+  // Open the identity-changed machine (`mini`): verify old & new fingerprints AND changed
   // address/port are displayed BEFORE Accept new identity, then accept cleanly.
-  await p.getByRole('link', { name: 'Review' }).first().click();
-  await p.getByText('Previous fingerprint').waitFor();
+  await machineRow('mini').click();
+  await p.getByText('Fingerprint', { exact: true }).waitFor();
   await p.getByText('SHA256:oldMiniKey1111111111111111111111111111111').waitFor();
-  await p.getByText('Reported fingerprint').waitFor();
   await p.getByText('SHA256:newMiniKey2222222222222222222222222222222').waitFor();
-  await p.getByText('mini.example.net').waitFor();
-  await p.getByText('mini-new.example.net').waitFor();
-  await p.getByText('2222', { exact: true }).waitFor();
+  await p.getByText(/Was\s*mini\.example\.net/).waitFor();
+  await p.getByText(/Now\s*mini-new\.example\.net/).waitFor();
+  await p.getByText(/Now\s*2222$/).waitFor();
   await assertNoToolNames(p, 'identity-changed connection page plain');
 
   await p.getByRole('button', { name: 'Accept new identity' }).click();
-  await p.getByText('Identity changed for mini').waitFor({ state: 'hidden' });
-  await p.getByText('directly').waitFor();
+  await p.getByText('Identity changed', { exact: true }).waitFor({ state: 'hidden' });
+  await p.getByText('Direct', { exact: true }).waitFor();
 });
 
 fleetConnectionsTest('identity reports that offer no Accept, a reserved name, and the sync hint', async ({ p, server }) => {
@@ -980,7 +989,9 @@ fleetConnectionsTest('identity reports that offer no Accept, a reserved name, an
   await p.goto(`${server.url}/?mock=fleet,pairedchg#/settings/connections/node/tower`, {
     waitUntil: 'domcontentloaded',
   });
-  await p.getByText('Identity changed for tower').waitFor();
+  await p.getByText('Identity changed', { exact: true }).waitFor();
+  await p.getByText('SHA256:oldTowerKey').waitFor();
+  await p.getByRole('link', { name: 'Pair again' }).waitFor();
   assert.equal(
     await p.getByRole('button', { name: 'Accept new identity' }).count(),
     0,
@@ -1002,37 +1013,36 @@ fleetConnectionsTest('identity reports that offer no Accept, a reserved name, an
   await assertNoToolNames(p, 'conflicting identity-changed page plain');
 
   // A paired machine stored under `local` (the name kept for this computer) is flagged on the
-  // list and offers one Forget connection, inside its notice.
+  // list, and its page says why and offers one Forget connection.
   await p.goto(`${server.url}/?mock=reservedlocal#/settings/connections`, { waitUntil: 'domcontentloaded' });
-  await p.getByText('A paired machine uses the name local').waitFor();
-  await p.locator('a.row', { hasText: 'Uses the name kept for this computer' }).getByText('Review').waitFor();
-  await p.locator('.notice', { hasText: 'A paired machine uses the name local' }).getByRole('link', { name: 'Review' }).click();
-  const reservedNotice = p.locator('.notice', { hasText: 'This machine uses the name kept for this computer' });
-  await reservedNotice.waitFor();
+  await p.locator('a.row', { hasText: 'Name not allowed' }).click();
+  await p.locator('.notice', { hasText: 'This machine uses the name kept for this computer' }).waitFor();
+  assert.equal(await p.getByRole('button', { name: 'Use this machine first' }).count(), 0);
   assert.equal(await p.getByRole('button', { name: 'Forget connection' }).count(), 1);
-  await reservedNotice.getByRole('button', { name: 'Forget connection' }).click();
+  await p.getByRole('button', { name: 'Forget connection' }).click();
   await p.locator('.sheet').getByRole('button', { name: 'Forget connection' }).click();
-  await p.getByText('A paired machine uses the name local').waitFor({ state: 'hidden' });
+  await p.getByText('Machines this').waitFor();
+  await p.getByText('Name not allowed').waitFor({ state: 'hidden' });
   await assertNoToolNames(p, 'reserved-name connection plain');
 
   // 3. Technical mode shows the exact fleet.sync hint for unsynced machines.
-  await p.goto(`${server.url}/?mock=fleet,tech#/settings/connections`, { waitUntil: 'domcontentloaded' });
-  await p.locator('a.row', { hasText: 'studio' }).getByText('legion fleet.sync').waitFor();
+  await p.goto(`${server.url}/?mock=fleet,tech#/settings/connections/node/studio`, { waitUntil: 'domcontentloaded' });
+  await p.locator('.notice').getByText('legion fleet.sync').waitFor();
 });
 
 fleetConnectionsTest('inviting a device, its role, and where it was delivered', async ({ p, server }) => {
-  // 4. "Let another device in" — primary `device.roles` path: offers node-supplied role
+  // 4. "Let a device in", the primary `device.roles` path: offers node-supplied role
   //    descriptions, owner-strength switch, and reports fleet delivery.
   await p.goto(`${server.url}/?mock=fleet,enrol#/settings/connections/invite`, { waitUntil: 'domcontentloaded' });
-  const roleSelect = p.locator('label.field select').last();
-  await roleSelect.waitFor();
+  const role = (name) => p.getByRole('radiogroup', { name: 'Access' }).getByRole('radio', { name });
+  await role(/^Look only\s*Read status and files, change nothing$/).waitFor();
+  assert.equal(await role(/^Look only/).isChecked(), true, 'The least access is chosen first');
   await p.getByText('Name for this device').waitFor();
-  await p.getByText('Look only (read status and files, change nothing).').waitFor();
   await assertNoToolNames(p, 'fleet invite plain observer via device.roles');
 
   // Selecting owner reveals the Allow full owner access switch and disables Make invite until ticked.
   await p.locator('label.field input[type="text"]').fill('tablet');
-  await roleSelect.selectOption('owner');
+  await role(/^Everything/).check();
   await p.getByText('Allow full owner access').waitFor();
   const makeBtn = p.getByRole('button', { name: 'Make invite' });
   assert.equal(await makeBtn.isDisabled(), true, 'Owner invite must stay disabled until Allow full owner access is ticked');
@@ -1040,10 +1050,8 @@ fleetConnectionsTest('inviting a device, its role, and where it was delivered', 
   assert.equal(await makeBtn.isDisabled(), false);
 
   // Switch back to operator and create invite; auto-enrol completes and shows fleet delivery.
-  await roleSelect.selectOption('operator');
-  await p
-    .getByText('Operate (read, change files, and run commands — as strong as this account).')
-    .waitFor();
+  await role(/^Operate\s*Read, change files, and run commands, as strong as this account$/).check();
+  assert.equal(await p.getByText('Allow full owner access').count(), 0);
   await makeBtn.click();
   await p.getByText('tablet is paired.').waitFor({ timeout: 5000 });
   await p.getByText('Received by pi and tower. laptop, nas and studio will get it at the next sync.').waitFor();
@@ -1053,9 +1061,7 @@ fleetConnectionsTest('inviting a device, its role, and where it was delivered', 
   await p.goto(`${server.url}/?mock=fleet,noroles#/settings/connections/invite`, {
     waitUntil: 'domcontentloaded',
   });
-  const fallbackSelect = p.locator('label.field select').last();
-  await fallbackSelect.waitFor();
-  await p.getByText('Look only (read status and files, change nothing).').waitFor();
+  await role(/^Look only\s*Read status and files, change nothing$/).waitFor();
   await assertNoToolNames(p, 'fleet invite fallback policy.toml plain');
 
   // 6. Refusal path (`noroles,denyread`): says plainly this device may not see the roles.
@@ -1079,24 +1085,25 @@ fleetConnectionsTest('inviting a device, its role, and where it was delivered', 
 });
 
 fleetConnectionsTest('an unreachable node, disagreement, a refused route, and a run on all machines', async ({ p, server }) => {
-  // 7. Unreachable selected node (`aoff`): keeps selected node (`tower`) shown as unreachable
-  //    with its last known role marked "as of <when>", never adopting answering peer (`pi`).
-  await p.goto(`${server.url}/?mock=fleet,aoff#/settings/device`, {
+  // 7. Unreachable selected node (`aoff`): keeps selected node (`tower`) shown as not answering
+  //    with its last known access marked "as of <when>", never adopting answering peer (`pi`).
+  await p.goto(`${server.url}/?mock=fleet,aoff#/settings/connections`, {
     waitUntil: 'domcontentloaded',
   });
-  await p.getByText('tower is unreachable right now.').waitFor();
-  await p.getByText(/as of /i).first().waitFor();
-  await p.getByText('tower (unreachable)').waitFor();
-  await assertNoToolNames(p, 'offline selected node device page plain');
+  await p.locator('a.row', { hasText: 'Not answering' }).filter({ hasText: 'tower' }).click();
+  await p.getByText(/, as of /i).first().waitFor();
+  await p.getByText('Off', { exact: true }).waitFor();
+  await assertNoToolNames(p, 'offline selected node page plain');
 
   // 8. Real introducer disagreement (`disagree`): plain wording in Connections, with per-reporter
   //    host/port/fingerprint detail in technical mode.
   await p.goto(`${server.url}/?mock=fleet,disagree#/settings/connections`, {
     waitUntil: 'domcontentloaded',
   });
+  await p.locator('a.row', { hasText: 'Reports differ' }).filter({ hasText: 'studio' }).click();
   await p.getByText('tower and pi describe studio differently; not connecting to it directly').waitFor();
   await assertNoToolNames(p, 'fleet connections disagreement plain');
-  await p.goto(`${server.url}/?mock=fleet,disagree,tech#/settings/connections`, {
+  await p.goto(`${server.url}/?mock=fleet,disagree,tech#/settings/connections/node/studio`, {
     waitUntil: 'domcontentloaded',
   });
   await p.getByText('tower and pi describe studio differently; not connecting to it directly').waitFor();
@@ -1105,7 +1112,7 @@ fleetConnectionsTest('an unreachable node, disagreement, a refused route, and a 
 
   // 8b. Relayed machine (`nas`) with a learn rejection (`reject`): plain mode shows only one
   //     short line ("Through tower") and hides the rejection reason; Technical details reveals
-  //     the learn rejection reason on that machine's row.
+  //     the learn rejection reason on that machine's page.
   await p.goto(`${server.url}/?mock=fleet,reject#/settings/connections`, {
     waitUntil: 'domcontentloaded',
   });
@@ -1115,7 +1122,7 @@ fleetConnectionsTest('an unreachable node, disagreement, a refused route, and a 
     !plainRejectText.includes('name_mismatch') && !plainRejectText.includes('someones-nas'),
     `Learn rejection reason must stay hidden when Technical details is off:\n${plainRejectText}`,
   );
-  await p.goto(`${server.url}/?mock=fleet,reject,tech#/settings/connections`, {
+  await p.goto(`${server.url}/?mock=fleet,reject,tech#/settings/connections/node/nas`, {
     waitUntil: 'domcontentloaded',
   });
   await p.getByText(/Direct route skipped \(name_mismatch\): nas calls itself someones-nas\./).waitFor();
@@ -1156,7 +1163,6 @@ fleetConnectionsTest('update states in About and the notice after an update', as
   await assertNoToolNames(p, 'about updates plain');
 
   await p.goto(`${server.url}/?mock=multi,update,tech#/settings/about`, { waitUntil: 'domcontentloaded' });
-  await p.getByText('Update details').waitFor();
   await p.getByText('preview + stable').waitFor();
   await p.getByText(/SHA256:MockPreviewKey/).waitFor();
 
@@ -1165,7 +1171,8 @@ fleetConnectionsTest('update states in About and the notice after an update', as
   await p.goto(`${server.url}/?mock=multi,update-deb#/settings/about`, { waitUntil: 'domcontentloaded' });
   await p.getByText('Version 0.2.0 is available').waitFor();
   await p.getByText(/sudo apt-get install /).waitFor();
-  await p.getByText(/SHA-256: a{64}/).waitFor();
+  await p.getByText('SHA-256').waitFor();
+  await p.getByText(/^a{64}$/).waitFor();
   assert.equal(await p.getByRole('button', { name: 'Update now' }).count(), 0);
 
   // 12b. Failed update (`update-failed`): plain mode hides raw error detail and offers Try again;
@@ -3018,6 +3025,111 @@ browserTest(
     }
   },
 );
+
+fleetConnectionsTest('the devices let in: what each needs, and changing what one may do', async ({ p, server }) => {
+  await p.goto(`${server.url}/?mock=fleet,requests#/settings/connections`, { waitUntil: 'domcontentloaded' });
+  const device = (name) => p.locator('a.row[href*="/incoming/"]', { hasText: name });
+  await device('Kitchen tablet').getByText('Needs approval').waitFor();
+  await device('Old phone').getByText('Pairing not finished').waitFor();
+  await device('Test laptop').getByText('Access disputed').waitFor();
+  await device('Build box').getByText('Another Legion').waitFor();
+  await assertNoToolNames(p, 'devices that need a look');
+  const lastCall = (tool) =>
+    p.evaluate((t) => window.__LEGION_MOCK_CALLS__.filter((c) => c.tool === t).pop(), tool);
+
+  // An invite nobody used yet can be cancelled from the list.
+  await p.getByText('Invite, 12 min left').waitFor();
+  await p.getByRole('button', { name: 'Cancel the invite for tablet' }).click();
+  await p.getByText('Invite, 12 min left').waitFor({ state: 'hidden' });
+  assert.deepEqual((await lastCall('device.remove')).args, { id: 'inv-mock-waiting' });
+
+  // A device another machine let in stays out until it is allowed here.
+  await device('Kitchen tablet').click();
+  await p.getByText('It cannot use tower until you allow it.').waitFor();
+  await p.getByRole('button', { name: 'Allow', exact: true }).click();
+  await p.getByText('Needs approval').waitFor({ state: 'hidden' });
+  assert.deepEqual((await lastCall('device.set')).args, { id: '1'.repeat(32), confirm: true });
+
+  // More access is given in so many words; less needs no extra step.
+  await p.goto(`${server.url}/?mock=fleet,requests#/settings/connections/incoming/${'2'.repeat(32)}`, {
+    waitUntil: 'domcontentloaded',
+  });
+  const save = p.getByRole('button', { name: 'Save' });
+  await p.getByRole('radio', { name: /^Operate/ }).waitFor();
+  assert.equal(await save.count(), 0, 'Nothing to save until something changed');
+  await p.getByRole('radio', { name: /^Everything/ }).check();
+  assert.equal(await save.isDisabled(), true, 'Owner access must be allowed in so many words');
+  await p.getByLabel('Allow full owner access').check();
+  assert.equal(await save.isDisabled(), false);
+  await p.getByRole('radio', { name: /^Look only/ }).check();
+  await p.getByLabel('Name', { exact: true }).fill('spare-phone');
+  await save.click();
+  await save.waitFor({ state: 'hidden' });
+  assert.deepEqual((await lastCall('device.set')).args, {
+    id: '2'.repeat(32),
+    rename: 'spare-phone',
+    role: 'observer',
+  });
+
+  // Removing one asks first and says what it costs.
+  await p.getByRole('button', { name: 'Remove' }).click();
+  await p.locator('.sheet').getByText('Remove spare-phone?').waitFor();
+  await p.locator('.sheet').getByRole('button', { name: 'Remove' }).click();
+  await p.getByText('Devices that can use tower').waitFor();
+  await device('spare-phone').waitFor({ state: 'hidden' });
+  assert.deepEqual((await lastCall('device.remove')).args, { id: '2'.repeat(32) });
+});
+
+servedTest('pairing says what went wrong and offers the way on', async ({ server, open }) => {
+  const p = await open('pairing-failures');
+  const start = async (flag) => {
+    await p.goto(`${server.url}/?mock=pair,${flag}`, { waitUntil: 'domcontentloaded' });
+    await p.getByRole('button', { name: 'Scan the code' }).click();
+  };
+  await start('pairexpired');
+  await p.getByText('This invite has expired or was already used').waitFor();
+  assert.equal(await p.getByRole('button', { name: 'Try again' }).count(), 0, 'A used invite is not tried again');
+  await start('pairwrongkey');
+  await p.getByText('The machine that answered is not the one in this invite').waitFor();
+  await p.getByText(/Nothing was paired\./).waitFor();
+  assert.equal(await p.getByRole('button', { name: 'Try again' }).count(), 0);
+  await start('pairunreachable');
+  await p.getByText('The machine did not answer').waitFor();
+  await p.getByRole('button', { name: 'Try again' }).waitFor();
+  await start('nocamera');
+  await p.getByText("Legion can't use the camera").waitFor();
+  await p.getByPlaceholder('legion-invite-…').fill('https://example.net');
+  await p.getByText('An invite starts with legion-invite.').waitFor();
+  assert.equal(await p.getByRole('button', { name: 'Pair device' }).isDisabled(), true);
+  await p.getByPlaceholder('legion-invite-…').fill('legion-invite-1.mock.test');
+  assert.equal(await p.getByRole('button', { name: 'Pair device' }).isDisabled(), false);
+  await start('pairslow');
+  await p.getByText('This can take up to 45 seconds.').waitFor();
+  await p.getByRole('button', { name: 'Cancel' }).waitFor();
+});
+
+servedTest('adding a machine over SSH asks for a name and an address', async ({ server, open }) => {
+  const p = await open('add-machine');
+  await p.goto(`${server.url}/?mock=fleet#/settings/connections`, { waitUntil: 'domcontentloaded' });
+  await p.getByRole('link', { name: 'Add over SSH' }).click();
+  const add = p.getByRole('button', { name: 'Add machine' });
+  await add.waitFor();
+  assert.equal(await add.isDisabled(), true);
+  await p.getByLabel('Name', { exact: true }).fill('pi');
+  await p.getByLabel('SSH address').fill('pi.example.net');
+  await add.click();
+  await p.locator('.sheet').getByText('Replace pi?').waitFor();
+  await p.locator('.sheet').getByRole('button', { name: 'Cancel' }).click();
+  await p.getByLabel('Name', { exact: true }).fill('attic');
+  await add.click();
+  await p.getByText('tower now knows attic.').waitFor();
+  const call = await p.evaluate(() => window.__LEGION_MOCK_CALLS__.find((c) => c.tool === 'fleet.add'));
+  assert.deepEqual(call, { tool: 'fleet.add', args: { name: 'attic', host: 'pi.example.net' }, on: 'tower' });
+  // Everything else the tool can do is one tap away.
+  await p.getByRole('link', { name: 'Add over SSH' }).click();
+  await p.getByRole('button', { name: 'All options' }).click();
+  await p.getByText('SSH user name when different from this machine.').waitFor();
+});
 
 browserTest('Desktop pairing previews an imported QR invite before connecting', async (_t, tracker) => {
   const server = await startStaticUiServer();

@@ -239,7 +239,7 @@ function assertNear(actual, expected, tolerance, label) {
   );
 }
 
-function assertSplitAligned(m, label, { expectRightContent = true, expectMatchingFirstTop = true, expectRightFactAlignedWithList = false, expectRightLabel = true } = {}) {
+function assertSplitAligned(m, label, { expectRightContent = true, expectMatchingFirstTop = true, expectRightFactAlignedWithList = false, expectRightLabel = true, expectLabels = true } = {}) {
   assert.equal(m.hasTopHeader, false, `${label}: header.top must be absent in wide split mode`);
   assert.equal(m.hasSplit, true, `${label}: .split must be mounted`);
   assert.equal(m.dividerWidth, 1, `${label}: 1px divider expected between panes`);
@@ -329,8 +329,10 @@ function assertSplitAligned(m, label, { expectRightContent = true, expectMatchin
       assertNear(m.rightTitleBase.baseline, m.rightFactBase.baseline, 1, `${label} right title vs fact baseline`);
     }
 
-    // Both label rows sit on one baseline within 1 px.
-    if (expectRightLabel) {
+    // Both label rows sit on one baseline within 1 px, or neither takes any room.
+    if (!expectLabels) {
+      assert.equal(m.leftLabelRow.height, 0, `${label}: a label row without a label takes no room`);
+    } else if (expectRightLabel) {
       assert.ok(m.leftLabelBase && m.rightLabelBase, `${label}: both label rows must render text`);
       assertNear(m.leftLabelBase.baseline, m.rightLabelBase.baseline, 1, `${label} label baseline`);
     }
@@ -435,12 +437,15 @@ const TABS = [
     url: '/?mock#/settings/device',
     ready: async (page) => {
       await page.locator('.split-left .pane-title', { hasText: 'Settings' }).waitFor();
-      await page.locator('.split-right .pane-title', { hasText: /This / }).waitFor();
+      await page.locator('.split-right .pane-title', { hasText: 'Connections' }).waitFor();
       await page.locator('.split-right .split-body .list').first().waitFor();
-      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'General');
+      assert.equal(await page.locator('.split-left .split-label-text').count(), 0);
       assert.equal(await page.locator('.split-left .split-label-fact').count(), 0);
     },
     expectRightFactAlignedWithList: false,
+    expectLabels: false,
+    // The pane opens with a section heading, the index with its first row.
+    expectMatchingFirstTop: false,
   },
   {
     name: 'tools',
@@ -483,6 +488,7 @@ for (const vp of VIEWPORTS) {
           expectMatchingFirstTop: tab.expectMatchingFirstTop !== false,
           expectRightFactAlignedWithList: tab.expectRightFactAlignedWithList,
           expectRightLabel: tab.expectRightLabel !== false,
+          expectLabels: tab.expectLabels !== false,
         });
 
         if (tab.name === 'files' && vp.width === 1100) {

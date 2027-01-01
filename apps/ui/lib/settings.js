@@ -3,14 +3,21 @@
 export const SETTINGS_KEY = 'legion.settings.v1';
 const LEGACY_THEME_KEY = 'legion.theme';
 
+/** The default comes first: graphite is the interface's own ink, the rest are a choice. */
 export const ACCENT_SWATCHES = [
+  { id: 'neutral', label: 'Graphite' },
   { id: 'green', label: 'Green' },
   { id: 'blue', label: 'Blue' },
   { id: 'violet', label: 'Violet' },
   { id: 'amber', label: 'Amber' },
   { id: 'rose', label: 'Rose' },
-  { id: 'neutral', label: 'Neutral' },
 ];
+
+/**
+ * Written beside the stored settings since graphite became the default accent. Before that, every
+ * saved setting also saved `green`, so a green without this mark is the old default, not a choice.
+ */
+const LOOK_VERSION = 2;
 
 const VALID_THEMES = new Set(['system', 'light', 'dark']);
 const VALID_ACCENTS = new Set(ACCENT_SWATCHES.map((s) => s.id));
@@ -56,7 +63,9 @@ export function readSettings(storage) {
   try {
     const raw = storage.getItem(SETTINGS_KEY);
     if (raw) {
-      return normalizeSettings(JSON.parse(raw));
+      const stored = JSON.parse(raw);
+      const oldDefaultAccent = stored?.accent === 'green' && !(stored?.look >= LOOK_VERSION);
+      return normalizeSettings(oldDefaultAccent ? { ...stored, accent: undefined } : stored);
     }
     // Migrate legacy theme preference if no v1 settings exist yet.
     const legacyTheme = storage.getItem(LEGACY_THEME_KEY);
@@ -73,7 +82,7 @@ export function writeSettings(storage, settings) {
   const normalized = normalizeSettings(settings);
   if (!storage || typeof storage.setItem !== 'function') return normalized;
   try {
-    storage.setItem(SETTINGS_KEY, JSON.stringify(normalized));
+    storage.setItem(SETTINGS_KEY, JSON.stringify({ ...normalized, look: LOOK_VERSION }));
   } catch {
     // Ignore quota or disabled storage errors.
   }
@@ -91,11 +100,7 @@ export function applySettingsToRoot(root, settings) {
   } else {
     delete root.dataset.theme;
   }
-  if (s.accent && s.accent !== 'green') {
-    root.dataset.accent = s.accent;
-  } else {
-    delete root.dataset.accent;
-  }
+  root.dataset.accent = s.accent;
   if (s.textSize && s.textSize !== 'medium') {
     root.dataset.text = s.textSize;
   } else {
@@ -126,20 +131,12 @@ export function detectDeviceNoun(linkKind, userAgent = '', width = 0) {
   return 'computer';
 }
 
-export function describeAppearance(settings, deviceNoun = 'device') {
-  const s = normalizeSettings(settings);
-  const themeLabel =
-    s.theme === 'dark' ? 'Dark' : s.theme === 'light' ? 'Light' : `Like the ${deviceNoun}`;
-  const accentLabel = s.accent;
-  const sizeLabel = `${s.textSize} text`;
-  return `${themeLabel} · ${accentLabel} · ${sizeLabel}`;
-}
-
+/** How often machines are checked, as the one value shown beside "Machine list". */
 export function describeRefreshing(settings) {
   const s = normalizeSettings(settings);
-  if (s.refreshSeconds === 0) return 'Only when you refresh';
-  if (s.refreshSeconds === 60) return 'Every minute while open';
-  return `Every ${s.refreshSeconds} seconds while open`;
+  if (s.refreshSeconds === 0) return 'Manual';
+  if (s.refreshSeconds === 60) return 'Every minute';
+  return `Every ${s.refreshSeconds} s`;
 }
 
 /**
@@ -173,11 +170,33 @@ export function buildDeviceInviteArgs(inviteSpec, { label, role, validMinutes, a
 
 /**
  * Builds `device.remove` arguments, preferring the unique pairing `id` when present so two paired
- * devices sharing a display name can still be removed unambiguously.
+ * devices sharing a display name can still be removed unambiguously. A device that another Legion
+ * on the same computer let in is only removed when the call says so.
  */
 export function buildDeviceRemoveArgs(device) {
-  if (device?.id) return { id: device.id };
-  return { name: device?.name };
+  const args = device?.id ? { id: device.id } : { name: device?.name };
+  if (device?.foreign) args.foreign = true;
+  return args;
+}
+
+/**
+ * Builds the `device.set` arguments that turn `device` into what the person chose, or `null` when
+ * nothing changed. `allow_owner` is sent only for an owner-strength role the person confirmed.
+ */
+export function buildDeviceSetArgs(device, { name = '', role = '', ownerStrength = false, allowOwner = false } = {}) {
+  const args = device?.id ? { id: device.id } : { name: device?.name };
+  const rename = String(name || '').trim();
+  let changed = false;
+  if (rename && rename !== device?.name) {
+    args.rename = rename;
+    changed = true;
+  }
+  if (role && role !== device?.role) {
+    args.role = role;
+    if (ownerStrength && allowOwner) args.allow_owner = true;
+    changed = true;
+  }
+  return changed ? args : null;
 }
 
 const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
@@ -210,41 +229,120 @@ export function findIncomingDevice(devices, routeItem) {
 }
 
 /**
- * Formats the subtitle for an incoming device row in Settings ("Devices that may come in").
- * Unconfirmed enrolments (where the client vanished before receiving the confirmation reply)
- * always surface `"Pairing not finished"` cleanly in both plain and technical modes.
+ * Splits a role's one-line description into a short title and the rest, so a list of roles can be
+ * read at a glance: "look only (read status and files)" is "Look only" and "Read status and files".
+ * The words stay the machine's own; only a role without any falls back to its name.
  */
-export function formatIncomingDeviceSubtitle(
-  dev,
-  { roleDescriptions = {}, technical = false, relativeTime = '', describeRole = null } = {},
-) {
-  const addedPart = relativeTime ? `paired ${relativeTime}` : '';
+export function splitRoleDescription(description, roleName = '') {
+  const text = String(description || '').trim().replace(/\s+—\s+/g, ', ');
+  if (!text) return { title: sentenceCase(roleName), detail: '' };
+  const m = text.match(/^([^,(]+)(?:,\s*|\s*\()(.*)$/);
+  let title = (m ? m[1] : text).trim();
+  let detail = (m ? m[2] : '').trim();
+  const opens = (detail.match(/\(/g) || []).length;
+  if (detail.endsWith(')') && (detail.match(/\)/g) || []).length > opens) detail = detail.slice(0, -1);
+  if (title === 'custom' && roleName) title = roleName;
+  return { title: sentenceCase(title), detail: sentenceCase(detail) };
+}
+
+function sentenceCase(text) {
+  const s = String(text || '');
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
+}
+
+const SHORT_ACCESS = {
+  owner: 'Everything',
+  operator: 'Operate',
+  editor: 'Change files',
+  observer: 'Look only',
+  nobody: 'No access',
+};
+
+/** A role as one or two words, from the machine's own description when it gave one. */
+export function shortAccess(role, roleDescriptions = {}) {
+  const name = String(role || '').trim();
+  if (!name) return '';
+  if (name !== 'nobody' && roleDescriptions?.[name]) {
+    return splitRoleDescription(roleDescriptions[name], name).title;
+  }
+  return SHORT_ACCESS[name] || sentenceCase(name);
+}
+
+/**
+ * How a device that may use this machine stands: `{ kind, value, warn, explain }`. `value` is the
+ * one fact its row shows, `explain` the sentence its page opens with (never a raw command).
+ */
+export function describeIncomingDevice(dev, { roleDescriptions = {}, node = '' } = {}) {
+  const here = node || 'this machine';
+  const status = String(dev?.status || '');
+  if (dev?.quarantined) {
+    return {
+      kind: 'approve',
+      value: 'Needs approval',
+      warn: true,
+      explain: `Another machine let this device in. It cannot use ${here} until you allow it.`,
+    };
+  }
   if (dev?.unconfirmed) {
-    if (technical) {
-      const parts = ['Pairing not finished', dev.principal || ''];
-      if (dev.role) parts.push(dev.role);
-      if (addedPart) parts.push(addedPart);
-      return parts.filter(Boolean).join(' · ');
-    }
-    return ['Pairing not finished', addedPart].filter(Boolean).join(' · ');
+    return {
+      kind: 'unfinished',
+      value: 'Pairing not finished',
+      warn: false,
+      explain: 'It has not connected since it was paired. Remove it if it never will.',
+    };
   }
-  if (technical) {
-    const parts = [dev?.principal || ''];
-    if (dev?.role) parts.push(dev.role);
-    if (addedPart) parts.push(addedPart);
-    return parts.filter(Boolean).join(' · ');
+  if (/conflicting role/i.test(status)) {
+    return {
+      kind: 'conflict',
+      value: 'Access disputed',
+      warn: true,
+      explain: 'Two machines gave this device different access, so it has none here. Choose which it gets.',
+    };
   }
-  const roleLabel =
-    (dev?.role && roleDescriptions?.[dev.role]) ||
-    (dev?.role === 'owner'
-      ? 'everything, including changing who may do what'
-      : dev?.role && typeof describeRole === 'function'
-        ? describeRole(dev.role)
-        : '');
-  const accessPart = roleLabel
-    ? roleLabel.charAt(0).toUpperCase() + roleLabel.slice(1)
-    : 'Allowed in';
-  return [accessPart, addedPart].filter(Boolean).join(' · ');
+  if (dev?.foreign) {
+    return {
+      kind: 'foreign',
+      value: dev?.missing_home ? 'Left over' : 'Another Legion',
+      warn: false,
+      explain: dev?.missing_home
+        ? 'A Legion that is no longer on this computer let it in, and it can still connect.'
+        : 'Another Legion on this computer let it in.',
+    };
+  }
+  if (/^not active here/i.test(status)) {
+    return {
+      kind: 'inactive',
+      value: 'Not active',
+      warn: true,
+      explain: `${here} does not accept this device. Remove it and pair it again.`,
+    };
+  }
+  return {
+    kind: dev?.local_only ? 'local_only' : 'ok',
+    value: shortAccess(dev?.role, roleDescriptions) || 'Allowed in',
+    warn: false,
+    explain: dev?.local_only
+      ? `Only ${here} knows this device. Pair it again to use it with your other machines.`
+      : '',
+  };
+}
+
+/** Whether `dev` is the very device this interface runs on: only a name of its own can prove it. */
+export function isOwnDevice(dev, whoami) {
+  const principal = String(whoami?.principal || '');
+  return principal.startsWith('device:') && dev?.principal === principal;
+}
+
+/** Whole minutes, hours or days until an invite expires; `null` once it has. */
+export function inviteTimeLeft(expires, nowMs = Date.now()) {
+  const at = Date.parse(expires);
+  if (!Number.isFinite(at)) return '';
+  const min = Math.ceil((at - nowMs) / 60_000);
+  if (min <= 0) return null;
+  if (min < 60) return `${min} min left`;
+  const hours = Math.round(min / 60);
+  if (hours < 24) return `${hours} h left`;
+  return `${Math.round(hours / 24)} d left`;
 }
 
 /**
@@ -692,13 +790,14 @@ export const RESERVED_NAME_HINT =
   "Legion keeps that name for this computer, so this computer isn't available while that machine is paired. Forget it, then pair it again under another name.";
 
 /**
- * Describes how this device reaches a machine for Settings -> Connections.
- * Never exposes tool names when `technical` is false.
+ * Describes how this device reaches a machine for Settings -> Connections: `short` for its row,
+ * `label` and `hint` for its page. Never exposes tool names when `technical` is false.
  */
 export function describeConnectionRoute(entry, technical = false) {
   if (entry?.via === 'local' || entry?.isLocalComputer) {
     return {
       kind: 'direct',
+      short: 'This computer',
       label: 'This computer',
       hint: null,
       isWarning: false,
@@ -721,6 +820,7 @@ export function describeConnectionRoute(entry, technical = false) {
         : `${reporter} reported a change for ${node}. Review the details and accept only if ${node} was reinstalled or its keys or address changed.`;
     return {
       kind: 'identity_changed',
+      short: 'Identity changed',
       label: 'Identity changed',
       hint,
       isWarning: true,
@@ -732,6 +832,7 @@ export function describeConnectionRoute(entry, technical = false) {
     const introducer = entry?.learned_from || entry?.route_via || 'another machine';
     return {
       kind: 'not_synced',
+      short: 'Not shared yet',
       label: `not yet: ${introducer} has not passed this device on to it`,
       hint: technical
         ? `Run \`legion fleet.sync\` on ${introducer}.`
@@ -745,6 +846,7 @@ export function describeConnectionRoute(entry, technical = false) {
     const via = entry?.route_via || 'another machine';
     return {
       kind: 'relay',
+      short: `Through ${via}`,
       label: `through ${via}`,
       hint: null,
       isWarning: false,
@@ -754,6 +856,7 @@ export function describeConnectionRoute(entry, technical = false) {
 
   return {
     kind: 'direct',
+    short: 'Direct',
     label: 'directly',
     hint: null,
     isWarning: false,

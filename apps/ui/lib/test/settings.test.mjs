@@ -7,9 +7,10 @@ import {
   applySettingsToRoot,
   buildDeviceInviteArgs,
   buildDeviceRemoveArgs,
+  buildDeviceSetArgs,
   buildRelayedConnections,
-  describeAppearance,
   describeConnectionRoute,
+  describeIncomingDevice,
   describePolicyRolePlain,
   describeRefreshing,
   detectDeviceNoun,
@@ -17,11 +18,12 @@ import {
   findIncomingDevice,
   formatDeviceRemovedNotice,
   formatDisagreementNotice,
-  formatIncomingDeviceSubtitle,
   formatInvitedDeviceSyncNotice,
   formatLearnRejectionTechnical,
   formatPairSyncNotice,
+  inviteTimeLeft,
   isInviteOwnerStrength,
+  isOwnDevice,
   isPairingId,
   isReservedNameConnection,
   isRoleOwnerStrength,
@@ -29,6 +31,8 @@ import {
   normalizeSettings,
   parsePolicyForInvite,
   readSettings,
+  shortAccess,
+  splitRoleDescription,
   summarizeInvitedDeviceFleet,
   writeSettings,
 } from '../settings.js';
@@ -59,7 +63,7 @@ test('readSettings migrates legacy legion.theme and writeSettings persists', () 
   const store = memoryStorage({ 'legion.theme': 'light' });
   const migrated = readSettings(store);
   assert.equal(migrated.theme, 'light');
-  assert.equal(migrated.accent, 'green');
+  assert.equal(migrated.accent, 'neutral');
 
   const updated = writeSettings(store, {
     ...migrated,
@@ -73,6 +77,16 @@ test('readSettings migrates legacy legion.theme and writeSettings persists', () 
   });
   assert.ok(store.getItem(SETTINGS_KEY));
   assert.deepEqual(readSettings(store), updated);
+});
+
+test('a green that was only the old default becomes graphite, a chosen green stays', () => {
+  const old = memoryStorage({ [SETTINGS_KEY]: JSON.stringify({ theme: 'dark', accent: 'green' }) });
+  assert.equal(readSettings(old).accent, 'neutral');
+  assert.equal(readSettings(old).theme, 'dark');
+  const chosen = memoryStorage({ [SETTINGS_KEY]: JSON.stringify({ accent: 'rose' }) });
+  assert.equal(readSettings(chosen).accent, 'rose');
+  writeSettings(chosen, { ...readSettings(chosen), accent: 'green' });
+  assert.equal(readSettings(chosen).accent, 'green');
 });
 
 test('applySettingsToRoot toggles data attributes cleanly without inline styles', () => {
@@ -89,7 +103,7 @@ test('applySettingsToRoot toggles data attributes cleanly without inline styles'
   assert.equal(root.dataset.density, 'compact');
 
   applySettingsToRoot(root, DEFAULT_SETTINGS);
-  assert.deepEqual(root.dataset, {});
+  assert.deepEqual(root.dataset, { accent: 'neutral' });
 });
 
 test('detectDeviceNoun and summary descriptions read cleanly', () => {
@@ -98,17 +112,9 @@ test('detectDeviceNoun and summary descriptions read cleanly', () => {
   assert.equal(detectDeviceNoun('app', 'Mozilla/5.0 (Linux; Android 15; Android Tablet)', 1100), 'tablet');
   assert.equal(detectDeviceNoun('app', 'Mozilla/5.0 (Macintosh; Intel Mac OS X)', 1200), 'computer');
 
-  assert.equal(
-    describeAppearance({ theme: 'dark', accent: 'green', textSize: 'medium' }, 'phone'),
-    'Dark · green · medium text',
-  );
-  assert.equal(
-    describeAppearance({ theme: 'system', accent: 'blue', textSize: 'small' }, 'phone'),
-    'Like the phone · blue · small text',
-  );
-  assert.equal(describeRefreshing({ refreshSeconds: 0 }), 'Only when you refresh');
-  assert.equal(describeRefreshing({ refreshSeconds: 15 }), 'Every 15 seconds while open');
-  assert.equal(describeRefreshing({ refreshSeconds: 60 }), 'Every minute while open');
+  assert.equal(describeRefreshing({ refreshSeconds: 0 }), 'Manual');
+  assert.equal(describeRefreshing({ refreshSeconds: 15 }), 'Every 15 s');
+  assert.equal(describeRefreshing({ refreshSeconds: 60 }), 'Every minute');
 });
 
 test('buildDeviceInviteArgs and buildDeviceRemoveArgs match fleet device tool schemas', () => {
@@ -704,49 +710,67 @@ test('describeConnectionRoute and buildRelayedConnections never show Through or 
   assert.equal(describeConnectionRoute(resolvedRelayed[0], false).label, 'through studio');
 });
 
-test('formatIncomingDeviceSubtitle highlights unconfirmed devices as Pairing not finished', () => {
-  assert.equal(
-    formatIncomingDeviceSubtitle(
-      {
-        id: '0123456789abcdef0123456789abcdef',
-        name: 'My phone',
-        principal: 'device:my-phone',
-        role: 'operator',
-        unconfirmed: true,
-      },
-      { technical: false, relativeTime: '2m ago' },
-    ),
-    'Pairing not finished · paired 2m ago',
-  );
-  assert.equal(
-    formatIncomingDeviceSubtitle(
-      {
-        id: '0123456789abcdef0123456789abcdef',
-        name: 'My phone',
-        principal: 'device:my-phone',
-        role: 'operator',
-        unconfirmed: true,
-      },
-      { technical: true, relativeTime: '2m ago' },
-    ),
-    'Pairing not finished · device:my-phone · operator · paired 2m ago',
-  );
-  // Confirmed devices (or entries from older machines omitting `unconfirmed`) keep normal wording.
-  assert.equal(
-    formatIncomingDeviceSubtitle(
-      {
-        name: 'My phone',
-        principal: 'device:my-phone',
-        role: 'operator',
-      },
-      {
-        roleDescriptions: { operator: 'view, edit, run commands and restart' },
-        technical: false,
-        relativeTime: '5m ago',
-      },
-    ),
-    'View, edit, run commands and restart · paired 5m ago',
-  );
+test('describeIncomingDevice says in a word how each device stands', () => {
+  const roleDescriptions = { operator: 'operate (read, change files, and run commands)' };
+  const kinds = [
+    [{ role: 'operator' }, 'ok', 'Operate', false],
+    [{ role: 'observer' }, 'ok', 'Look only', false],
+    [{ role: 'operator', unconfirmed: true }, 'unfinished', 'Pairing not finished', false],
+    [{ role: 'operator', quarantined: true, unconfirmed: true }, 'approve', 'Needs approval', true],
+    [{ role: 'nobody', status: 'conflicting role updates' }, 'conflict', 'Access disputed', true],
+    [{ role: 'operator', foreign: true }, 'foreign', 'Another Legion', false],
+    [{ role: 'operator', foreign: true, missing_home: true }, 'foreign', 'Left over', false],
+    [{ role: 'operator', status: 'not active here: no key' }, 'inactive', 'Not active', true],
+    [{ role: 'operator', local_only: true }, 'local_only', 'Operate', false],
+  ];
+  for (const [dev, kind, value, warn] of kinds) {
+    const state = describeIncomingDevice(dev, { roleDescriptions, node: 'tower' });
+    assert.deepEqual([state.kind, state.value, state.warn], [kind, value, warn]);
+    assert.ok(!/device\.[a-z]|legion /.test(state.explain), `${kind} names a command: ${state.explain}`);
+    assert.equal(Boolean(state.explain), kind !== 'ok');
+  }
+});
+
+test('roles read as a title and what it means, in the words of the machine', () => {
+  assert.deepEqual(splitRoleDescription('look only (read status and files, change nothing)', 'observer'), {
+    title: 'Look only',
+    detail: 'Read status and files, change nothing',
+  });
+  assert.deepEqual(splitRoleDescription('operate (run commands — as strong as this account)', 'operator'), {
+    title: 'Operate',
+    detail: 'Run commands, as strong as this account',
+  });
+  assert.deepEqual(splitRoleDescription('', 'backup'), { title: 'Backup', detail: '' });
+  assert.equal(shortAccess('owner'), 'Everything');
+  assert.equal(shortAccess('nobody', { nobody: 'anything' }), 'No access');
+  assert.equal(shortAccess('backup'), 'Backup');
+});
+
+test('buildDeviceSetArgs sends only what changed, and owner access only when allowed', () => {
+  const device = { id: 'a'.repeat(32), name: 'phone', role: 'operator' };
+  assert.equal(buildDeviceSetArgs(device, { name: 'phone', role: 'operator' }), null);
+  assert.equal(buildDeviceSetArgs(device, { name: '  ', role: '' }), null);
+  assert.deepEqual(buildDeviceSetArgs(device, { name: 'spare', role: 'operator' }), {
+    id: device.id,
+    rename: 'spare',
+  });
+  const owner = { name: 'phone', role: 'owner', ownerStrength: true };
+  assert.deepEqual(buildDeviceSetArgs(device, owner), { id: device.id, role: 'owner' });
+  assert.deepEqual(buildDeviceSetArgs(device, { ...owner, allowOwner: true }), {
+    id: device.id,
+    role: 'owner',
+    allow_owner: true,
+  });
+});
+
+test('inviteTimeLeft counts down and ends; isOwnDevice needs an identity of its own', () => {
+  const now = Date.parse('2026-01-01T12:00:00Z');
+  assert.equal(inviteTimeLeft('2026-01-01T12:11:10Z', now), '12 min left');
+  assert.equal(inviteTimeLeft('2026-01-01T14:00:00Z', now), '2 h left');
+  assert.equal(inviteTimeLeft('2026-01-01T12:00:00Z', now), null);
+  assert.equal(inviteTimeLeft('', now), '');
+  assert.equal(isOwnDevice({ principal: 'device:phone' }, { principal: 'device:phone' }), true);
+  assert.equal(isOwnDevice({ principal: 'phone' }, { principal: 'phone' }), false);
 });
 
 test('isReservedNameConnection flags only a stored machine named local that the app marked', () => {
