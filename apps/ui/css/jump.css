@@ -109,6 +109,7 @@
   color: var(--text);
   /* A smaller field makes iOS zoom into it. */
   font-size: max(16px, var(--text-heading));
+  text-overflow: ellipsis;
 }
 
 .jump-search input::placeholder {

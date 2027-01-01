@@ -1747,7 +1747,8 @@ button.row:active {
 .tabs {
   /* Every section stays in sight: first the words and the space around them give way, then they
      stand in two even lines. The six words are 23.1 times as wide as their letters are high. */
-  --tab-text: clamp(var(--text-small), (100cqi - 64px) / 23.1, var(--text-base));
+  --tab-room: 100cqi;
+  --tab-text: clamp(var(--text-small), (var(--tab-room) - 70px) / 23.1, var(--text-base));
   flex: 1 1 auto;
   min-width: 0;
   margin: 0 -5px;
@@ -1761,9 +1762,10 @@ button.row:active {
 }
 
 .top > .tabs {
+  --tab-room: calc(100cqi + 28px);
   flex: 1 0 100%;
   margin: 0 calc(-1 * var(--pad));
-  padding-inline: calc(var(--pad) - 12px);
+  padding-inline: calc(var(--pad) - 14px);
 }
 
 .tabs button {
@@ -1771,7 +1773,7 @@ button.row:active {
   min-width: 44px;
   min-height: calc(var(--tap) - 10px);
   margin-block: 1px;
-  padding: 0 clamp(5px, (100cqi - 4px - 23.1 * var(--tab-text)) / 12, 12px);
+  padding: 0 clamp(5px, (var(--tab-room) - 4px - 23.1 * var(--tab-text)) / 12, 12px);
   border: 0;
   border-radius: var(--radius-s);
   background: none;
