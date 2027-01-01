@@ -6302,7 +6302,7 @@ export function FilesDock({ route, filesState, filesActions, onNavigateHref }) {
         <input
           class="input plain"
           type="search"
-          placeholder=${`Search in ${label}`}
+          placeholder="Search"
           aria-label=${`Search in ${label}`}
           onKeyDown=${(e) => {
             if (e.key === 'Enter') {
