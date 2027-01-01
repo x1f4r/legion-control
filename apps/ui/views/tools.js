@@ -734,8 +734,10 @@ export function ToolsView({
         leftBody=${renderToolGroups(true)}
         rightTitle=${selectedTool
           ? html`
-              <span class="pane-title-text">${selectedTool.name}</span>
-              <span class=${`chip fx ${selectedTool.effect}`}>${selectedTool.effect}</span>
+              <span class="pane-title-words">
+                <span class="pane-title-text">${selectedTool.name}</span>
+                <span class=${`chip fx ${selectedTool.effect}`}>${selectedTool.effect}</span>
+              </span>
             `
           : null}
         rightEmpty=${!selectedTool ? 'Choose a tool on the left.' : null}

@@ -46,9 +46,10 @@ the tokens; a colour, size or duration written by hand is a mistake.
 - **Three places:** Machines, Files and Activity, with Settings beside them. The bar (phone) and the
   rail (wide window) show the same three everywhere, also inside a machine.
 - **A machine** has the same tabs on every size: Overview, Files, Command, Services, Projects and
-  Activity. Power is a button in its header that opens a menu; `#/machines/<name>/power` opens it.
-  Its Files tab is the Files screen itself (`FilesView` with `inMachine`), open at that machine's
-  home, so every menu, key and selection is the same in both.
+  Activity. All are in sight, on two lines where one is too narrow. Power is a button in its
+  header that opens a menu; `#/machines/<name>/power` opens it. Its Files tab is the Files screen
+  itself (`FilesView` with `inMachine`), open at that machine's home, so every menu, key and
+  selection is the same in both.
 - **Jump to** (Ctrl+K, Command+K on a Mac) finds machines, places, settings and actions by name,
   and single tools when Technical details is on. Entries come from `jumpIndex` in `lib/actions.js`.
   Only what this device may do is listed. `#/actions` shows the same index as a page.
@@ -144,8 +145,8 @@ Every tappable control answers **within one frame** of the finger or pointer lan
 Keyboard focus rings (`:focus-visible`) are **2 px** in the accent colour, follow each control's
 own border radius, and are never clipped by an ancestor scroll container:
 
-- Horizontally scrolling strips (`.tabs`, `.filters`) keep enough vertical and horizontal padding
-  so the full `2 px` ring and offset fit inside the strip's clipping box.
+- The strip of `.filters` on a phone scrolls sideways and keeps enough vertical and horizontal
+  padding so the full `2 px` ring and offset fit inside its clipping box.
 - Pill buttons (such as the resume chip's `"Start over"`) and circular icon buttons (including
   header icons and the update-note dismiss button) carry matching rounded or circular rings.
 - Adjacent swipe actions draw an inset focus ring with their own radius so the ring is never cut to
@@ -235,5 +236,5 @@ row needs no status dot, and a list no rules between rows.
   and DPR-3 ink-centroid offsets and failing if any icon exceeds `0.35 px`.
 - Unit and browser tests verify that every icon name used in views exists in `apps/ui/icons.js`,
   that never-disabled controls are never given `disabled`, that every button kind changes computed
-  style within one frame of `pointerdown`, and that focus rings on `.tabs` and `.filters` stay
-  fully inside their scroll containers.
+  style within one frame of `pointerdown`, and that focus rings on `.tabs` and `.filters` are
+  never cut.

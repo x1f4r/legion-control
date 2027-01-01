@@ -1,7 +1,7 @@
 // One machine's screen: its sections, and the strip that switches between them.
 
 import { machineRefused } from '../lib/activity.js';
-import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
 import { ActivityDetail, ActivityGroups, notStopped, useAction, useLiveTransferPolling } from './activity.js';
 import { leaveOverlay } from './menu.js';
@@ -23,46 +23,7 @@ const TAB_LABELS = {
 
 /** The sections of a machine, the same strip on every size. */
 export function MachineTabs({ machineName, tab }) {
-  const ref = useRef(null);
   const current = MACHINE_TABS.includes(tab) ? tab : 'overview';
-
-  useLayoutEffect(() => {
-    const strip = ref.current;
-    const selected = strip?.querySelector('[aria-selected="true"]');
-    if (!selected) return;
-    // Keep a neighbour in sight on both sides, so the strip shows there is more.
-    const box = strip.getBoundingClientRect();
-    const at = selected.getBoundingClientRect();
-    const room = at.width * 0.7;
-    if (at.left - room < box.left) strip.scrollLeft += at.left - room - box.left;
-    else if (at.right + room > box.right) strip.scrollLeft += at.right + room - box.right;
-  }, [current, machineName]);
-
-  // Fade the ends that have more behind them.
-  useLayoutEffect(() => {
-    const strip = ref.current;
-    function mark() {
-      const from = Math.abs(strip.scrollLeft);
-      strip.classList.toggle('more-before', from > 1);
-      strip.classList.toggle('more-after', from + strip.clientWidth < strip.scrollWidth - 1);
-    }
-    mark();
-    // A wheel turns one way only. Here there is nothing to scroll up or down.
-    function turn(e) {
-      if (e.ctrlKey || e.deltaX || strip.scrollWidth <= strip.clientWidth) return;
-      e.preventDefault();
-      strip.scrollLeft += e.deltaY * (getComputedStyle(strip).direction === 'rtl' ? -1 : 1);
-    }
-    strip.addEventListener('scroll', mark, { passive: true });
-    strip.addEventListener('wheel', turn, { passive: false });
-    const observer = new ResizeObserver(mark);
-    observer.observe(strip);
-    return () => {
-      strip.removeEventListener('scroll', mark);
-      strip.removeEventListener('wheel', turn);
-      observer.disconnect();
-    };
-  }, []);
 
   function keyDown(e) {
     const tabs = Array.from(e.currentTarget.children);
@@ -78,7 +39,7 @@ export function MachineTabs({ machineName, tab }) {
   }
 
   return html`
-    <div class="tabs" role="tablist" aria-label=${`${machineName} sections`} ref=${ref} onKeyDown=${keyDown}>
+    <div class="tabs" role="tablist" aria-label=${`${machineName} sections`} onKeyDown=${keyDown}>
       ${MACHINE_TABS.map(
         (id) => html`
           <button

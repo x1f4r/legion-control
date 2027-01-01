@@ -40,6 +40,8 @@
 .kind-ext {
   font: 600 var(--text-small)/1 var(--sans);
   letter-spacing: -0.01em;
+  /* Part of a picture, which does not grow. */
+  -webkit-text-size-adjust: 100%;
 }
 
 .thumb .kind-ext { font-size: 11px; }
@@ -135,10 +137,11 @@
 
 .row-fact {
   flex: none;
+  max-width: 45%;
   color: var(--dim);
   font-size: var(--text-sub);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  text-align: end;
 }
 
 .row-fact:empty { display: none; }
@@ -146,9 +149,9 @@
 .row-path {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 45%;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .col,
@@ -281,12 +284,12 @@
   }
 
   :is(.file-row, .columns) .col-size {
-    width: 76px;
+    min-width: 76px;
     text-align: right;
   }
 
   :is(.file-row, .columns) .col-modified {
-    width: 112px;
+    min-width: 112px;
     padding-left: 12px;
   }
 }
@@ -296,8 +299,9 @@
 .file-heads {
   flex: 1;
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 28px;
+  gap: 16px 28px;
   min-width: 0;
 }
 
@@ -344,7 +348,7 @@
 
 .file-heads .folder-select,
 .file-heads .range-hint {
-  width: var(--file-slot);
+  min-width: var(--file-slot);
   margin-left: auto;
   text-align: center;
 }
@@ -355,7 +359,7 @@
 }
 
 @container shell (min-width: 1000px) {
-  .file-heads.columns { gap: 12px; }
+  .file-heads.columns { column-gap: 12px; }
   .columns .col-name { margin-inline-end: auto; }
 
   /* Over the numbers, the arrow goes on the free side. */
@@ -421,6 +425,7 @@
 .folder-trail[data-cut] { mask-image: linear-gradient(to right, transparent, #000 28px); }
 
 .folder-trail a {
+  flex: none;
   display: inline-flex;
   align-items: center;
   min-height: var(--folder-tap);
@@ -483,7 +488,8 @@
   display: grid;
   align-content: center;
   align-self: center;
-  height: 0;
+  width: min-content;
+  margin-block: -4px;
   visibility: hidden;
 }
 
@@ -497,16 +503,28 @@
   .range-hint { display: block; }
   .file-heads .range-hint { visibility: visible; }
 
-  /* A full target that reaches over the space around the words, so the line keeps its height. */
+  /* A full target that reaches over the space around the words, most of it above them, so the line
+     keeps its height and the first row its own. */
   .file-heads button {
+    position: relative;
+    z-index: 1;
     min-width: var(--tap);
     min-height: var(--tap);
-    margin-block: -12px;
+    margin-block: -15px -9px;
+    padding-top: 6px;
   }
 
   .folder-trail a {
     justify-content: center;
     min-width: var(--tap);
+  }
+}
+
+/* On a phone on its side the lines stand closer: the tools above come first. */
+@media (pointer: coarse) and (max-height: 510px) {
+  .file-heads button {
+    min-height: 36px;
+    margin-block: -11px -5px;
   }
 }
 
@@ -560,7 +578,8 @@ a[data-entry-path] {
 
 .grid .cell {
   position: relative;
-  aspect-ratio: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
   border-radius: var(--radius-s);
   background: var(--surface);
@@ -569,8 +588,21 @@ a[data-entry-path] {
   cursor: pointer;
 }
 
+/* Holds the cell square; a name that takes more lines makes it taller. */
+.grid .cell::before {
+  content: "";
+  grid-area: 1 / 1 / -1 / -1;
+  width: 100%;
+  aspect-ratio: 1;
+}
+
+.grid .cell-icon { grid-area: 1 / 1; }
+.grid .cell-folder { grid-area: 2 / 1; }
+.grid .cell-folder + .cell-name { grid-area: 3 / 1; }
+
 .grid .cell > img {
-  display: block;
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -581,7 +613,6 @@ a[data-entry-path] {
   display: grid;
   place-items: center;
   align-content: center;
-  gap: 8px;
   min-width: 0;
   padding: 8px;
   font-size: var(--text-small);
@@ -590,9 +621,9 @@ a[data-entry-path] {
 
 .grid .cell-icon {
   width: 100%;
-  height: 100%;
-  overflow: hidden;
 }
+
+.grid .cell.folder { grid-template-rows: 1fr auto auto 1fr; }
 
 .grid .cell-icon svg {
   width: 28px;
@@ -619,8 +650,10 @@ a[data-entry-path] {
 
 .grid .cell-name {
   display: block;
+  overflow: visible;
   width: 100%;
   min-width: 0;
+  margin-top: 8px;
   line-height: 1.3;
   font-weight: 500;
   color: var(--text);
@@ -834,7 +867,7 @@ a[data-entry-path] {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 0 0 4px;
+  min-height: var(--tap);
   padding-left: var(--row-px);
   font-size: var(--text-sub);
   color: var(--dim);
@@ -873,6 +906,8 @@ a[data-entry-path] {
   gap: 2px;
 }
 
+.selection-tools { flex-wrap: wrap; }
+
 .files-wide-tools > .btn { flex: none; }
 
 .files-wide-tools .input {
@@ -882,15 +917,25 @@ a[data-entry-path] {
 
 /* The path takes the room its words need, and the search gives way first. */
 .files-wide-tools .where + .input {
-  flex: 0 1000 260px;
-  min-width: min(160px, 30%);
+  flex: 1 1 110px;
+  max-width: 260px;
   margin-inline: auto 4px;
+}
+
+@supports (field-sizing: content) {
+  .files-wide-tools .where + .input:placeholder-shown {
+    field-sizing: content;
+    min-width: min-content;
+    /* Sized by its words it would grow 2px taller than every other field. */
+    padding-block: 9px;
+  }
 }
 
 .files-wide-tools .where {
   position: static;
-  flex: 0 1 auto;
+  flex: 1000 1 72px;
   min-width: 72px;
+  max-width: max-content;
   margin: 0 8px 0 0;
   padding: 0;
   background: none;
@@ -930,14 +975,16 @@ a[data-entry-path] {
 .selection-tools { min-height: var(--tap); }
 .selection-tools > .btn:last-child { margin-left: auto; }
 
+/* Equal parts while every word fits; larger text takes another line. */
 .bar4 {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 1fr;
+  display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
 .bar4 button {
+  flex: 1 1 0;
+  min-width: max-content;
   display: grid;
   justify-items: center;
   align-content: center;
@@ -980,8 +1027,8 @@ a[data-entry-path] {
 
 .bar4 button[aria-busy='true'] { cursor: progress; }
 
-.selection-tools .bar4 { grid-auto-columns: minmax(44px, auto); gap: 2px; flex: none; }
-.selection-tools .bar4 button { min-height: var(--tap); padding: 2px 6px; gap: 2px; }
+.selection-tools .bar4 { gap: 2px; flex: 0 1 auto; }
+.selection-tools .bar4 button { flex: 0 0 auto; min-width: 44px; min-height: var(--tap); padding: 2px 6px; gap: 2px; }
 .selection-tools .bar4 button svg { width: 18px; height: 18px; }
 
 @container shell (min-width: 1100px) {
@@ -990,7 +1037,7 @@ a[data-entry-path] {
 
 /* Two labels in one cell: the hidden one keeps the button's size while the other shows, so a
    label change ("Open in…" to "Opening…") never moves anything. */
-/* Kind filters by the search box: they scroll sideways and never wrap. */
+/* Kind filters by the search box. */
 .filters {
   display: flex;
   gap: 6px;
@@ -1000,6 +1047,9 @@ a[data-entry-path] {
 }
 
 .filters::-webkit-scrollbar { display: none; }
+
+/* A strip in the phone's bar; beside the list there is room for all of them. */
+.split-body .filters { flex-wrap: wrap; }
 
 .filters button {
   flex: none;

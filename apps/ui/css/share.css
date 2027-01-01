@@ -103,6 +103,8 @@
   align-items: baseline;
   min-width: 0;
   position: relative;
+  /* The unseen copy that measures the name must not widen the page. */
+  overflow-x: clip;
   font-weight: 500;
   line-height: 1.3;
 }
@@ -125,10 +127,12 @@
 }
 
 .share-plain {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* A real space after the name, so it scales with Android's text zoom (em margins do not); the

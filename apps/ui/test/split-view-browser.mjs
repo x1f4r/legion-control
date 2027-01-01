@@ -713,3 +713,50 @@ edgeCaseTest(
     );
   },
 );
+
+// 3d. The narrowest split views with large text show every tab and the whole line over the list.
+edgeCaseTest(
+  'nothing is cut with large text',
+  async ({ server, tracker, edgePage }) => {
+    for (const width of [820, 940]) {
+      tracker.setStep(`machines with large text @ ${width}`);
+      await edgePage.setViewportSize({ width, height: 800 });
+      await edgePage.goto(`${server.url}/?mock=multi#/machines/tower`, { waitUntil: 'domcontentloaded' });
+      await tracker.waitForLocator(edgePage.locator('.tabs button', { hasText: 'Activity' }), 'tabs');
+      await edgePage.evaluate(() => { document.documentElement.dataset.text = 'large'; });
+      await waitForLayoutSettled(edgePage, 2);
+      const cut = await edgePage.evaluate(() => {
+        const sticksOut = (el, box) => el.right > box.right + 1 || el.left < box.left - 1;
+        const tools = document.querySelector('.split-right .split-tools').getBoundingClientRect();
+        const label = document.querySelector('.split-left .split-label');
+        return {
+          tabs: [...document.querySelectorAll('.tabs button')]
+            .filter((tab) => sticksOut(tab.getBoundingClientRect(), tools))
+            .map((tab) => tab.textContent.trim()),
+          label: [label, ...label.querySelectorAll('*')]
+            .filter((el) => el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).display !== 'inline')
+            .map((el) => el.textContent.trim()),
+        };
+      });
+      assert.deepEqual(cut, { tabs: [], label: [] }, `cut @ ${width}`);
+    }
+
+    tracker.setStep('long machine name @ 820');
+    await edgePage.setViewportSize({ width: 820, height: 800 });
+    await edgePage.goto(`${server.url}/?mock=longnames#/machines/${LONG_MACHINE_NAME}`, { waitUntil: 'domcontentloaded' });
+    await edgePage.locator('.pane-title .machine-state').waitFor();
+    const beside = await edgePage.evaluate(() => {
+      const box = (sel) => document.querySelector(`.split-right .pane-title ${sel}`).getBoundingClientRect();
+      return box('.dot').right < box('.pane-title-text').left && box('.dot').top < box('.pane-title-text').bottom;
+    });
+    assert.ok(beside, 'the dot stands beside the name, also when the state goes below it');
+
+    tracker.setStep('title beside the back button @ 390');
+    await edgePage.setViewportSize({ width: 390, height: 800 });
+    await edgePage.goto(`${server.url}/?mock=multi#/settings`, { waitUntil: 'domcontentloaded' });
+    await edgePage.locator('.top.sub h1').waitFor();
+    const gap = await edgePage.evaluate(() =>
+      document.querySelector('.top h1').getBoundingClientRect().left - document.querySelector('.top .back').getBoundingClientRect().right);
+    assert.ok(gap >= 0, `the title starts ${-gap}px inside the back button`);
+  },
+);

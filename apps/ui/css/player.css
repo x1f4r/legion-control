@@ -144,7 +144,6 @@
 
 .player-controls {
   gap: 8px;
-  margin-top: -6px;
 }
 
 .player-controls-group:last-child {
@@ -260,7 +259,7 @@
     flex: 1 0 100%;
     align-items: flex-start;
     justify-content: space-between;
-    margin-bottom: -12px;
+    margin-bottom: -4px;
   }
 
   .player-controls-group:first-of-type {
@@ -659,9 +658,9 @@ button.video-setting {
 }
 
 .video-setting > :is(.video-setting-value, .video-switch) {
-  min-width: 0;
+  max-width: 70%;
   margin-inline-start: auto;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   text-align: end;
 }
 
@@ -1132,7 +1131,7 @@ button.video-setting:active,
   }
 
   .music-cover-wrap {
-    width: min(520px, 42vw, 64dvh);
+    width: min(520px, 42vw, 64dvh, 100vw - 360px);
   }
 }
 
@@ -1147,7 +1146,7 @@ button.video-setting:active,
   }
 
   .music-cover-wrap {
-    width: min(42vw, 100dvh - 72px - var(--safe-bottom));
+    width: min(42vw, 100vw - 360px, 100dvh - 72px - var(--safe-bottom));
   }
 
   .music-meta-panel {
@@ -1180,7 +1179,7 @@ button.video-setting:active,
   grid-area: mini;
   align-items: center;
   gap: 4px;
-  height: 56px;
+  min-height: 56px;
   padding: 0 6px 0 8px;
   background: var(--surface);
   touch-action: pan-x;
@@ -1192,7 +1191,7 @@ button.video-setting:active,
 }
 
 .app.standalone .mini-player {
-  height: calc(56px + max(0px, var(--safe-bottom) - var(--ime-inset-bottom, 0px)));
+  min-height: calc(56px + max(0px, var(--safe-bottom) - var(--ime-inset-bottom, 0px)));
   padding-bottom: max(0px, var(--safe-bottom) - var(--ime-inset-bottom, 0px));
 }
 
@@ -1219,7 +1218,7 @@ button.video-setting:active,
   align-items: center;
   gap: 12px;
   min-width: 0;
-  height: 48px;
+  min-height: 48px;
   padding: 0 8px 0 4px;
   border: 0;
   border-radius: var(--radius);

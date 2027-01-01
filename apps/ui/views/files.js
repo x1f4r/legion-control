@@ -849,21 +849,11 @@ function VirtualFileList({
 }
 
 function measureGridGeometry(gridEl) {
-  if (!gridEl || !window.getComputedStyle) return null;
-  const cs = window.getComputedStyle(gridEl);
-  const tracks = (cs.gridTemplateColumns || '').trim().split(/\s+/).filter(Boolean);
-  const columns = Math.max(1, tracks.length || 3);
-  const rowGap = parseFloat(cs.rowGap) || 0;
-  const colGap = parseFloat(cs.columnGap) || rowGap;
-  const firstCell = gridEl.querySelector('.cell');
-  let rowHeight = firstCell ? firstCell.getBoundingClientRect().height : 0;
-  if (!(rowHeight > 1)) {
-    const gridW = gridEl.clientWidth || gridEl.getBoundingClientRect().width || 0;
-    if (gridW > 1) {
-      rowHeight = Math.max(24, (gridW - Math.max(0, columns - 1) * colGap) / columns);
-    }
-  }
-  return rowHeight > 1 ? { columns, rowHeight, rowGap } : null;
+  const cs = getComputedStyle(gridEl);
+  const tracks = cs.gridTemplateColumns.trim().split(/\s+/);
+  // A cell is square. Only a long name in large text makes one taller, and the next may not be.
+  const rowHeight = parseFloat(tracks[0]);
+  return rowHeight > 1 ? { columns: tracks.length, rowHeight, rowGap: parseFloat(cs.rowGap) || 0 } : null;
 }
 
 function VirtualFileGrid({
@@ -2087,13 +2077,15 @@ export function FilesHome({
               }}
             >
               <span class=${m.reachable ? 'dot' : 'dot off'} aria-hidden="true"></span>
-              <span class="body">
-                <span class="title"><${MachineName} name=${m.name} /></span>
-                ${m.isLocalComputer && m.name !== PENDING_LOCAL_MACHINE_NAME
-                  ? html`<span class="sub">This computer</span>`
-                  : null}
+              <span class="row-pair">
+                <span>
+                  <span class="title"><${MachineName} name=${m.name} /></span>
+                  ${m.isLocalComputer && m.name !== PENDING_LOCAL_MACHINE_NAME
+                    ? html`<span class="sub">This computer</span>`
+                    : null}
+                </span>
+                <span class="row-fact">${m.reachable ? freeSpace(m) : offlineMachineSub(m)}</span>
               </span>
-              <span class="row-fact">${m.reachable ? freeSpace(m) : offlineMachineSub(m)}</span>
             </a>
           `;
         })}

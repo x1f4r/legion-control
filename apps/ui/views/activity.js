@@ -460,7 +460,7 @@ function PastWord({ word }) {
   return word.label ? html`<span class=${`state ${word.cls}`}>${word.label}</span>${' '}` : null;
 }
 
-// One line, cut in the middle where it is too long: the end of a file's name says what it is.
+// Cut in the middle where it is too long: the end of a file's name says what it is. Code keeps to one line.
 function FittedTitle({ title, technical, before, after }) {
   return html`
     <${FileName}
@@ -468,7 +468,7 @@ function FittedTitle({ title, technical, before, after }) {
       name=${title}
       before=${before}
       after=${after}
-      lines=${1}
+      lines=${technical ? 1 : 2}
       titleOnHover=${false}
     />
   `;
@@ -594,7 +594,7 @@ export function DeviceTransferRow({
   const controls = canControl && (moving || resumable);
   return html`
     <div
-      class=${['act', live ? 'live' : '', controls ? 'two' : ''].filter(Boolean).join(' ')}
+      class=${live ? 'act live' : 'act'}
       role="group"
       aria-label=${title}
       title=${title}

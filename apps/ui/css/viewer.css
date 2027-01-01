@@ -569,6 +569,8 @@
 }
 
 .viewer-menu-speed .seg button {
+  flex: 1 0 auto;
+  min-width: 44px;
   min-height: 44px;
   padding: 0;
   font-variant-numeric: tabular-nums;

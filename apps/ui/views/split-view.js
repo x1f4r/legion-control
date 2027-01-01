@@ -73,7 +73,7 @@ export function SplitView({
             ? html`
                 <h2 class="pane-title" data-tauri-drag-region>
                   ${typeof rightTitle === 'string'
-                    ? html`<span class="pane-title-text" data-tauri-drag-region>${rightTitle}</span>`
+                    ? html`<span class="pane-title-text" title=${rightTitle} data-tauri-drag-region>${rightTitle}</span>`
                     : rightTitle}
                 </h2>
               `

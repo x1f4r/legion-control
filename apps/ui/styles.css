@@ -370,14 +370,27 @@ textarea {
   text-overflow: ellipsis;
 }
 
+/* Takes the width the title has, and never makes it wider. */
 .top h1 small {
   display: block;
+  width: 0;
+  min-width: 100%;
   margin-top: 2px;
   font: 400 var(--text-sub)/1.35 var(--sans);
   letter-spacing: 0;
   color: var(--dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+}
+
+/* A place's own name stays whole: on the smallest phone with the largest text its buttons go below. */
+.top:not(.sub) {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.top:not(.sub) h1 {
+  flex: 1 0 auto;
+  max-width: 100%;
 }
 
 .top .btn.icon {
@@ -387,8 +400,14 @@ textarea {
 }
 
 /* The glyph, not its press area, lines up with the edge of the content. */
-.top > .btn.icon:last-of-type {
+.top > .btn.icon:last-of-type,
+.top-actions {
   margin-inline-end: -11px;
+}
+
+.top-actions {
+  display: flex;
+  gap: 4px;
 }
 
 .top.sub {
@@ -401,10 +420,25 @@ textarea {
 .top.sub h1 {
   font: 600 var(--text-heading)/max(24px, 1.3em) var(--sans);
   letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-wrap: balance;
 }
 
 .top.sub h1 small {
   margin-top: 0;
+}
+
+/* Two lines are as high as the buttons, so a long name and a note beside it move nothing. */
+.top.sub h1:not(:has(small)) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: max(22px, 1.2em);
+}
+
+.top.sub:has(> .file-note) h1 {
+  -webkit-line-clamp: 1;
 }
 
 .top.sub .btn.icon {
@@ -421,7 +455,15 @@ textarea {
 
 .top.with-tabs {
   flex-wrap: wrap;
+  min-height: 0;
   padding-bottom: 0;
+  overflow-y: auto;
+}
+
+/* A small screen with large text can need more than there is: the head then scrolls in itself, so
+   nothing lies over its tabs. */
+.app:has(> .top.with-tabs) {
+  grid-template-rows: minmax(0, auto) minmax(0, 1fr) auto auto auto;
 }
 
 .main {
@@ -545,7 +587,7 @@ textarea {
 /* Wide: the bar becomes a rail at the side, and a list can sit beside its detail. */
 @container shell (min-width: 820px) {
   .app {
-    grid-template: "nav bar" auto "nav main" minmax(0, 1fr) "nav dock" auto "nav mini" auto / var(--rail) minmax(0, 1fr);
+    grid-template: "nav bar" auto "nav main" minmax(0, 1fr) "nav dock" auto "nav mini" auto / minmax(var(--rail), max-content) minmax(0, 1fr);
   }
 
   .app.standalone {
@@ -695,7 +737,7 @@ textarea {
     display: flex;
     align-items: baseline;
     padding-block: 6px 10px;
-    overflow: hidden;
+    overflow: clip visible;
   }
 
   .split-label::before {
@@ -720,10 +762,20 @@ textarea {
     text-overflow: ellipsis;
   }
 
+  .split-label:has(> .split-label-fact) {
+    flex-wrap: wrap;
+    column-gap: 12px;
+  }
+
+  .split-label:has(> .split-label-fact)::before {
+    content: none;
+  }
+
   .split-label-fact {
-    flex: none;
+    min-width: 0;
     margin-inline-start: auto;
-    padding-inline-start: 12px;
+    text-align: end;
+    white-space: normal;
   }
 
   /* A list's label lines up with the rows under it. */
@@ -755,9 +807,17 @@ textarea {
   .split-label .where a {
     display: inline-flex;
     align-items: center;
+    position: relative;
     min-height: 24px;
     padding: 0;
     line-height: 20px;
+  }
+
+  .split-label .where a::before {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    inset: -10px min(-4px, (100% - var(--tap)) / 2);
   }
 
   .split-body {
@@ -831,9 +891,29 @@ textarea {
   color: var(--text);
 }
 
+/* A name and what is said about it, which goes below where both do not fit. */
+.pane-title-words {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+}
+
 .pane-title-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
   min-width: 0;
   overflow: hidden;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+/* A folder's name keeps to one line, so that no folder and no note moves the list. */
+.split-title:has(> .split-fact, > .file-note) .pane-title-text {
+  display: block;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -857,17 +937,18 @@ textarea {
   margin-top: 8px;
 }
 
+/* What does not fit beside a label goes on a line of its own. */
 .label.label-row {
-  white-space: nowrap;
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  gap: 0 12px;
 }
 
 .label.label-row .label-fact {
-  flex: none;
-  white-space: nowrap;
+  margin-inline-start: auto;
+  text-align: end;
 }
 
 .lede {
@@ -904,7 +985,8 @@ small code,
 .more summary {
   display: inline-flex;
   align-items: center;
-  min-height: 36px;
+  min-width: 44px;
+  min-height: var(--tap);
   color: var(--dim);
   font-size: var(--text-sub);
   cursor: pointer;
@@ -983,7 +1065,7 @@ button.row:active {
 }
 
 .row-pair > :first-child {
-  flex: 1 1 5em;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -1004,19 +1086,20 @@ button.row:active {
   color: inherit;
 }
 
+/* Words take the lines they need. Code stays on one line, and a very long name ends after five. */
 .row .title {
-  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 5;
   letter-spacing: -0.005em;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-weight: 500;
 }
 
 .row .title.fn-title {
+  display: block;
   overflow: visible;
-  text-overflow: clip;
-  white-space: normal;
 }
 
 /* Fitted file/folder names: exact measured lines, secondary colour for shared leads, search hit mark. */
@@ -1031,12 +1114,16 @@ button.row:active {
 
 .fn-line {
   display: block;
+  /* A line out of sight is fitted when it comes into view, and must not widen the page before. */
+  overflow: clip visible;
   white-space: pre;
   unicode-bidi: plaintext;
 }
 
 .fn-pending {
   display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
   unicode-bidi: plaintext;
 }
@@ -1071,14 +1158,18 @@ button.row:active {
   }
 }
 
-.row .title:has(> .chip) {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.row .title.mono {
+  display: block;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.row .title.mono {
-  font-weight: 600;
+.row .title:has(> .chip) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
 }
 
 .row .sub {
@@ -1086,14 +1177,16 @@ button.row:active {
   min-height: 1.35em;
   color: var(--dim);
   font-size: var(--text-sub);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   transition: color 140ms ease;
 }
 
-.row .sub.wrap {
-  white-space: normal;
+/* What is said about a piece of code is read in full on its own page. */
+.row .title.mono + .sub:not(.wrap) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }
 
 .row .chev {
@@ -1203,38 +1296,36 @@ button.row:active {
 
 /* A transfer on its way: its progress runs under the name and the buttons, across the whole row. */
 .act.live {
-  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .act.live > .row {
-  display: block;
+  grid-area: 1 / 1 / 2 / 3;
+  display: grid;
+  grid-template-columns: subgrid;
+  row-gap: 8px;
 }
 
 .act.live .body {
-  display: block;
   min-height: 40px;
-  margin-inline-end: 38px;
-}
-
-.act.live.two .body {
-  margin-inline-end: 82px;
 }
 
 .act.live > .act-ctl {
-  position: absolute;
-  top: calc(var(--row-py) - 2px);
-  inset-inline-end: 0;
+  grid-area: 1 / 2;
+  align-self: start;
+  margin-top: calc(var(--row-py) - 2px);
 }
 
 .act-live {
-  display: block;
-  margin-top: 8px;
+  grid-column: 1 / -1;
 }
 
 .act-foot {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 12px;
+  gap: 0 12px;
   margin-top: 5px;
   color: var(--dim);
   font-size: var(--text-sub);
@@ -1593,8 +1684,6 @@ button.row:active {
   font-size: var(--text-sub);
   font-weight: 500;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   cursor: pointer;
   touch-action: manipulation;
   transition: transform var(--quick) ease, background-color var(--quick) ease, color var(--quick) ease;
@@ -1656,76 +1745,46 @@ button.row:active {
 /* ── Tabs (a machine's sections) ────────────────────────────────────────────────────────────── */
 
 .tabs {
+  /* Every section stays in sight: first the words and the space around them give way, then they
+     stand in two even lines. The six words are 23.1 times as wide as their letters are high. */
+  --tab-room: 100cqi;
+  --tab-text: clamp(var(--text-small), (var(--tab-room) - 70px) / 23.1, var(--text-base));
   flex: 1 1 auto;
-  display: flex;
   min-width: 0;
-  min-height: var(--tap);
-  /* Room for a focus ring, which the strip would clip. */
   margin: 0 -5px;
-  padding: 5px;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  scrollbar-width: none;
+  padding: 4px 5px;
+  text-wrap: balance;
 }
 
-.tabs::-webkit-scrollbar {
-  display: none;
-}
-
-/* An end with more behind it fades out. */
-.tabs:is(.more-before, .more-after) {
-  --fade-start: 0px;
-  --fade-end: 0px;
-  --to-end: right;
-  mask-image: linear-gradient(to var(--to-end), transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
-}
-
-.tabs:is(.more-before, .more-after):dir(rtl) {
-  --to-end: left;
-}
-
-.tabs.more-before {
-  --fade-start: 28px;
-}
-
-.tabs.more-after {
-  --fade-end: 28px;
+.top,
+.split-tools {
+  container-type: inline-size;
 }
 
 .top > .tabs {
+  --tab-room: calc(100cqi + 28px);
   flex: 1 0 100%;
   margin: 0 calc(-1 * var(--pad));
-  padding: 5px calc(var(--pad) - 4px);
-  scroll-padding-inline: var(--pad);
+  padding-inline: calc(var(--pad) - 14px);
 }
 
 .tabs button {
   position: relative;
-  flex: none;
+  min-width: 44px;
   min-height: calc(var(--tap) - 10px);
-  padding: 0 12px;
+  margin-block: 1px;
+  padding: 0 clamp(5px, (var(--tab-room) - 4px - 23.1 * var(--tab-text)) / 12, 12px);
   border: 0;
   border-radius: var(--radius-s);
   background: none;
   color: var(--dim);
+  font-size: var(--tab-text);
   font-weight: 500;
+  vertical-align: top;
+  white-space: nowrap;
   cursor: pointer;
   touch-action: manipulation;
   transition: color var(--quick) var(--ease), background-color var(--quick) var(--ease), transform var(--quick) var(--ease);
-}
-
-/* Beside a list in a narrow window the last one would be out of sight. */
-@container shell (min-width: 820px) and (max-width: 939px) {
-  .tabs button {
-    padding-inline: 8px;
-    font-size: var(--text-sub);
-  }
-}
-
-@container shell (min-width: 820px) and (max-width: 859px) {
-  .tabs button {
-    padding-inline: 6px;
-  }
 }
 
 /* The whole height of the strip takes the press, not only the shape one sees. */
@@ -1834,6 +1893,7 @@ button.row:active {
 
 .btn.small {
   flex: none;
+  min-width: 44px;
   min-height: 34px;
   padding: 0 12px;
   font-size: var(--text-sub);
@@ -1845,7 +1905,7 @@ button.row:active {
   .btn.small::before {
     content: "";
     position: absolute;
-    inset: calc((34px - var(--tap)) / 2) 0;
+    inset: min(0px, (100% - var(--tap)) / 2) 0;
   }
 }
 
@@ -2010,6 +2070,7 @@ button.row:active {
 
 .field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   margin-top: 14px;
 }
@@ -2029,6 +2090,7 @@ button.row:active {
 }
 
 .field small {
+  overflow-wrap: anywhere;
   color: var(--dim);
   font-size: var(--text-sub);
 }
@@ -2268,6 +2330,7 @@ input[type="search"]::-webkit-search-cancel-button {
 
 .result-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -2418,7 +2481,7 @@ input[type="search"]::-webkit-search-cancel-button {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  min-height: 36px;
+  min-height: var(--tap);
   padding: 0;
   border: 0;
   background: none;
@@ -2452,11 +2515,10 @@ input[type="search"]::-webkit-search-cancel-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
-  min-width: 36px;
-  min-height: 36px;
-  margin-right: -8px;
+  flex: none;
+  width: var(--tap);
+  height: var(--tap);
+  margin-right: -12px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -2770,21 +2832,24 @@ input[type="search"]::-webkit-search-cancel-button {
   align-self: center;
   max-height: none;
   min-width: 0;
-  max-width: min(460px, 72%);
-  margin: 0 0 0 6px;
+  max-width: min(460px, 56%);
+  margin: -6px 0 -6px 6px;
   padding: 0 2px 0 10px;
   gap: 4px;
-  overflow: hidden;
+  overflow: visible;
+  overflow-wrap: anywhere;
   background: none;
   box-shadow: none;
   animation: none;
 }
-.split-title .file-note { margin-block: -6px; }
 .file-note .btn { padding-inline: 8px; }
 .file-note > span {
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
   overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
 }
 
 /* Let the transfer link carry a compact status. Announce the full file and destination. */
@@ -2793,6 +2858,10 @@ input[type="search"]::-webkit-search-cancel-button {
   width: 1px;
   height: 1px;
   clip-path: inset(50%);
+}
+:is(.file-note, .pane-title) .host-name {
+  display: inline;
+  white-space: normal;
 }
 .file-note:has(.transfer-detail) {
   padding-left: 0;
@@ -2810,8 +2879,8 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 @container shell (max-width: 379px) {
   .top .file-note:has(.transfer-detail) { max-width: calc(100% - 144px); }
-  .top .file-note { margin: 0; gap: 0; }
-  .file-note .btn { padding-inline: 4px; min-width: 36px; }
+  .top .file-note { margin-left: 0; gap: 0; }
+  .file-note .btn { padding-inline: 4px; }
 }
 .file-note b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
