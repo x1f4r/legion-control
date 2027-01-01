@@ -141,11 +141,26 @@ hours, a relay counting from the last byte that node took:
 A `put` or `patch` replaces nothing once its sender has gone away, which can be long after the last byte
 arrived: what is left is to copy the rest of an old file, to sync and to hash. The node stops when it
 sees its output closed or cannot write a `busy` line, and asks once more right before it places the
-file, by writing one unless a whole file took less than a second. What had arrived stays as the
-partial file, so the next one of the same file continues from it, and only places it when it was
-complete. Two cases remain: the moment between that question and the rename, and a connection that
-is lost without either end being told, which looks alive until the system gives up on it. On
-Windows, which cannot see that an output was closed, a whole file sent through a relay is a third.
+file, by writing one. Then it makes sure that the partial file is still the one it hashed, gives it
+its mode and renames it. What had arrived stays as the partial file, which only its owner can read
+and write, so the next one of the same file continues from it, and only places it when it was
+complete.
+
+The question is only as good as the connection: a line that something on the way still takes counts
+as an answer. So the file can still be replaced when it comes to be placed
+
+- after a cancel, within the time the other node takes to hear of it. A transfer kills the `ssh` that
+  sends the file at once, which leaves the way to the other node, about 0.1 seconds on a local
+  network; the SSH connection it shares goes on. A file for the node that runs the transfer has no
+  such gap. Another connector program than `ssh` is given 2 seconds to end, and one that passes
+  lines on may take the question for that long.
+- through a relay, up to a second later than that: it looks every 0.1 seconds whether its caller is
+  there, and then gives the connection to the next node up to 0.6 seconds to end. One on Windows
+  cannot look and learns it when it passes on a line: after up to a second of a `patch` or 10 of a
+  `put`, or not before the file is placed.
+- when whoever runs the transfer is killed itself, so that it cannot stop its `ssh`: until the next
+  line is due, which is a second for a `patch` and 10 for a `put`.
+- when the connection is lost without the other node being told, until its system gives up on it.
 
 The file operations are the same permission-checked operations as the `fs.*` tools (`fs.read` for
 `manifest`, `stat`, `stat_blocks`, `blocks`, `get`, `get_ranges` and `pack`; `fs.write` for `put`,

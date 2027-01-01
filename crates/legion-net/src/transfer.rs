@@ -95,7 +95,8 @@ const FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long an end whose input was cut off is given to clean up (an unpack removes the temporary
-/// file it was writing) and exit before it is killed.
+/// file it was writing) and exit before it is killed. See [`PipeHandle::grace_when_unwanted`] for the
+/// one that gets none.
 const ABORT_GRACE: Duration = Duration::from_secs(2);
 
 /// The longest `busy` lines may put off one reply. A node hashing or listing something very large
@@ -483,16 +484,16 @@ struct Sent {
 
 impl Sent {
     /// Gives every end left behind time to clean up and stop, together, and waits for them: a
-    /// remote end has its input closed and is killed only if it is still there after
-    /// [`ABORT_GRACE`]. Says whether all of them stopped; an end on this node runs on a thread,
+    /// remote end has its input closed and is killed only if it is still there after the time it
+    /// has for that. Says whether all of them stopped; an end on this node runs on a thread,
     /// which cannot be killed.
     async fn settle(&self) -> bool {
         let mut stopping = JoinSet::new();
         for process in self.ends.take() {
             stopping.spawn(async move {
                 match process {
-                    Process::Remote(handle) => {
-                        handle.close(ABORT_GRACE).await;
+                    Process::Remote(handle, grace) => {
+                        handle.close(grace).await;
                         true
                     }
                     Process::Local(Some(task)) => {
@@ -4005,8 +4006,9 @@ enum Listed {
 // differs by platform, costs nothing worth an allocation.
 #[allow(clippy::large_enum_variant)]
 enum Process {
-    /// `legion stream` on another machine, through its connector.
-    Remote(PipeHandle),
+    /// `legion stream` on another machine, through its connector, and how long it gets to end when
+    /// it is cut off.
+    Remote(PipeHandle, Duration),
     /// The stream server run on this node for an end that is here.
     Local(Option<JoinHandle<Result<(), ErrorBody>>>),
 }
@@ -4053,10 +4055,14 @@ impl Conn {
                 .open_stream_pipe(ctx, &end.machine, &op, &needed, &recorded)
                 .await?;
             let (stdin, stdout, handle) = pipe.into_parts();
+            let grace = match op.as_str() {
+                "put" | "patch" => handle.grace_when_unwanted(ABORT_GRACE),
+                _ => ABORT_GRACE,
+            };
             (
                 Box::new(stdout),
                 Box::new(stdin),
-                Process::Remote(handle),
+                Process::Remote(handle, grace),
                 None,
             )
         } else {
@@ -4444,7 +4450,7 @@ impl Conn {
                 format!("The stream on {machine} ended {when}."),
             )
             .with_machine(machine),
-            Some(Process::Remote(handle)) => {
+            Some(Process::Remote(handle, _)) => {
                 let (code, stderr) = handle.collect_exit_info(EXIT_WAIT).await;
                 let status = code
                     .map(|code| format!(" (exit status {code})"))
@@ -4489,7 +4495,7 @@ impl Conn {
                 },
                 None => Ok(()),
             },
-            Some(Process::Remote(handle)) => match handle.collect_exit_info(FINISH_WAIT).await {
+            Some(Process::Remote(handle, _)) => match handle.collect_exit_info(FINISH_WAIT).await {
                 (Some(0), _) => Ok(()),
                 _ => Err(self.ended("before it finished").await),
             },
@@ -4509,7 +4515,7 @@ impl Conn {
     async fn close(mut self) {
         self.end_input().await;
         match self.process.process.take() {
-            Some(Process::Remote(handle)) => handle.close(EXIT_WAIT).await,
+            Some(Process::Remote(handle, _)) => handle.close(EXIT_WAIT).await,
             Some(Process::Local(Some(task))) => {
                 drop(self.reader);
                 let _ = tokio::time::timeout(EXIT_WAIT, task).await;
@@ -4519,14 +4525,14 @@ impl Conn {
     }
 
     /// Stops the server. Its input ends without the rest of what it expected, so nothing it was
-    /// writing is renamed into place, and it is given [`ABORT_GRACE`] to remove what it was
+    /// writing is renamed into place, and it usually gets [`ABORT_GRACE`] to remove what it was
     /// writing and exit before it is killed.
     async fn abort(mut self) {
         let process = self.process.process.take();
         drop(self.writer);
         drop(self.reader);
         match process {
-            Some(Process::Remote(handle)) => handle.close(ABORT_GRACE).await,
+            Some(Process::Remote(handle, grace)) => handle.close(grace).await,
             Some(Process::Local(Some(task))) => {
                 let _ = tokio::time::timeout(EXIT_WAIT, task).await;
             }

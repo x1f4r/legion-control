@@ -9,6 +9,7 @@ mod common;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use common::{Home, Run};
 use legion_tools::testing::sshd::{TestSshd, generate_ed25519_keypair, write_known_hosts};
@@ -263,6 +264,14 @@ fn processes(wanted: impl Fn(&str) -> bool) -> Vec<String> {
         .collect()
 }
 
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        assert!(Instant::now() < deadline, "gave up waiting until {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn group_of(pid: &str) -> String {
     let listed = Command::new("ps")
         .args(["-o", "pgid=", "-p", pid])
@@ -310,6 +319,62 @@ fn calls_and_copies_that_follow_each_other_connect_once_each() {
     for holder in pair.holders() {
         assert_ne!(group_of(&holder), own_group);
     }
+}
+
+/// `ssh` takes the line with which `pi` asks whether the file is still wanted, whether or not anybody
+/// reads it, so a copy that is cancelled must not leave it running.
+#[test]
+fn a_cancelled_copy_leaves_the_old_file_and_the_connection() {
+    let Some(pair) = Pair::new() else { return };
+    if !pair.reads_config() {
+        return;
+    }
+    // Less than what the other ends of a cancelled transfer get to clean up.
+    let (program, waits) = (pair.pi.home().join("program"), pair.pi.home().join("waits"));
+    let text = format!(
+        "#!/bin/sh\n[ ! -f '{}' ] || export LEGION_TEST_PUT_PLACE_DELAY_MS=1800\nexec '{}' \"$@\"\n",
+        waits.display(),
+        env!("CARGO_BIN_EXE_legion")
+    );
+    std::fs::write(&program, text).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    pair.tower
+        .write_config("fleet.toml", &fleet_of(program.to_str().unwrap()));
+    pair.copy("old");
+    std::fs::write(&waits, "").unwrap();
+    let (holders, connections) = (pair.holders(), pair.connections());
+
+    let (from, to) = (
+        pair.tower.home().join("hello.txt"),
+        pair.pi.home().join("hello.txt"),
+    );
+    std::fs::write(&from, "new").unwrap();
+    let to_pi = format!("pi:{}", to.display());
+    let mut copy = pair
+        .command(&["cp", from.to_str().unwrap(), &to_pi], "")
+        .spawn()
+        .unwrap();
+    let partial = pair.pi.home().join("hello.txt.legion-part");
+    let ended = || {
+        pair.pi
+            .audit()
+            .iter()
+            .filter(|line| line["tool"] == "stream.put")
+            .count()
+    };
+    let before = ended();
+    wait_until("it has arrived", || {
+        std::fs::read(&partial).is_ok_and(|sent| sent == b"new")
+    });
+    Pair::signal("-INT", &[copy.id().to_string()]);
+    assert!(!copy.wait().unwrap().success());
+    wait_until("the other end has stopped", || ended() > before);
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(&partial).unwrap(), "new");
+    assert_eq!(pair.holders(), holders);
+    std::fs::remove_file(&waits).unwrap();
+    pair.copy("new");
+    assert_eq!(pair.connections(), connections);
 }
 
 #[test]
