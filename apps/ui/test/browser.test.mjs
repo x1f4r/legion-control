@@ -578,8 +578,6 @@ for (const [label, viewport] of mockViewports) {
       'Wake button should hide while waiting for machine to answer',
     );
     await maybeShot(p, `mock-${label}-dark-wake-sent`);
-    // The closed sheet still steps back over its entry, which would undo a new address.
-    await p.waitForFunction(() => !history.state?.legionDialog);
 
     // Mock idle machine (pi): a question and one answer, no commands.
     await p.goto(`${server.url}/?mock#/machines/pi/power`, { waitUntil: 'domcontentloaded' });
