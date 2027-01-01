@@ -442,6 +442,33 @@ case_run() {
   echo 1 | report found times
 }
 """,
+    "ends": """
+# What laptop hears of it when the programs of tower end, and when tower loses power.
+held() {
+  start tower server python3 -I "$B/lib/probe.py" serve 5000
+  wait_tcp laptop tower 5000
+  start laptop "$1" python3 -I "$B/lib/probe.py" hold tower 5000 2
+  until grep -q connected "$B/log/laptop-$1"; do sleep 0.02; done
+}
+ended() {
+  until grep -q ended "$B/log/laptop-$1"; do sleep 0.1; done
+  grep -q "true" "$B/log/laptop-$1" && echo 1 || echo 0
+}
+case_run() {
+  local stopped dark again
+  held stopped
+  stop tower
+  stopped="$(ended stopped)"
+  held dark
+  net_sleep tower
+  stop tower
+  dark="$(ended dark)"
+  net_wake tower
+  held again
+  again="$(on laptop python3 -I "$B/lib/probe.py" connect tower 5000 | grep -c "true")"
+  echo "$stopped $dark $again" | report stopped times dark times again times
+}
+""",
     "nobody": """
 case_run() { wait_udp laptop tower 5000; echo 1 | report never ms; }
 """,
@@ -485,6 +512,9 @@ def check_cases():
         check("the last words" in result.stderr, "cases: and shows what its programs have said")
         result = run(command, "move", "moves", "moves")
         check(result.returncode == 0, f"cases: others find laptop where `reach_of` says, after one move, after two and in the next case{result.stderr if result.returncode else ''}")
+        result = run(command, "wan", "ends")
+        found = {row["metric"]: row["max"] for row in map(json.loads, result.stdout.splitlines())}
+        check(found == {"stopped": 1, "dark": 0, "again": 1}, f"cases: others hear of a machine that is stopped, and not of one that sleeps before: {found or result.stderr}")
         result = run(command, "lan", "nobody")
         check(result.returncode == 1 and "nobody answers at tower UDP port 5000" in result.stderr, "cases: to wait for a UDP server that is not there ends")
         result = run(command, "move", "elsewhere")

@@ -4,6 +4,7 @@ probe.py serve <port>...               answer on these ports, TCP and UDP, until
 probe.py wait <host> <port>            until a TCP server answers, 10 seconds at most
 probe.py wait-udp <host> <port>        until a UDP server answers what every QUIC server has to answer
 probe.py connect <host> <port>         can a TCP connection be opened? And its round trip in ms
+probe.py hold <host> <port> <seconds>  does the other side end a TCP connection within that time?
 probe.py ask <host> <port>             does a UDP server answer? And the address it sees
 probe.py tcp <up|down> <host> <port> <seconds> <skip>
 probe.py udp <up|down> <host> <port> <Mbit/s> <packets> <payload>
@@ -237,6 +238,18 @@ def wait_udp(host, port):
     sys.exit(f"probe: {host} does not answer on UDP port {port}")
 
 
+def hold(host, port, seconds):
+    with socket.create_connection((host, int(port)), timeout=5) as sock:
+        print("connected", file=sys.stderr, flush=True)
+        sock.settimeout(float(seconds))
+        try:
+            return {"ended": not sock.recv(1)}
+        except TimeoutError:
+            return {"ended": False}
+        except OSError:
+            return {"ended": True}
+
+
 def connect(host, port):
     times = []
     for _ in range(20):
@@ -357,7 +370,7 @@ def main(command, *arguments):
         host, port, label = arguments
         print(json.dumps(simple_request(host, int(port), {"do": "ticks", "label": label})))
     else:
-        commands = {"wait": wait, "wait-udp": wait_udp, "connect": connect, "ask": ask, "tcp": tcp, "udp": udp, "punch": punch}
+        commands = {"wait": wait, "wait-udp": wait_udp, "hold": hold, "connect": connect, "ask": ask, "tcp": tcp, "udp": udp, "punch": punch}
         print(json.dumps(commands[command](*arguments)))
 
 

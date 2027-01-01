@@ -38,7 +38,7 @@ root_on() { (become_root "$@"); }
 start() { (become "$1" env "${@:3}") </dev/null >"$B/log/$1-$2" 2>&1 & disown; }
 start_root() { (become_root "$1" "${@:3}") </dev/null >"$B/log/$1-$2" 2>&1 & disown; }
 
-# stop <machine>: end every program of a machine.
+# stop <machine>: end every program of a machine. Its system lives on and says goodbye for them.
 stop() {
   has_machine "$1"
   echo 1 >"$CGROUP/$1/cgroup.kill"

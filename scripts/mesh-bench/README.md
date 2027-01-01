@@ -74,7 +74,9 @@ settings; `MACHINES=4` makes a network of four.
 - `on <machine> [NAME=value...] <command...>` runs a program as the user `me`, in an empty home of
   that machine, `/run/me`. `root_on` does it as root.
 - `start <machine> <label> ...` and `start_root` leave it running. Its output is shown if the case fails.
-- `stop <machine>` ends all programs of a machine at once, as a power cut would.
+- `stop <machine>` ends all programs of a machine at once, as `kill -9` does. Its system lives on: it closes
+  their connections and refuses new ones. When a machine loses power nobody hears of it. For that, call
+  `net_sleep` and then `stop`, and `net_wake` before its programs start again.
 - `bring <file> [name]` puts a program into the `PATH` of every machine.
 - `wait_tcp <from> <host> <port>` waits until somebody answers, for 10 seconds at most. `wait_udp` does it
   for UDP: it asks with a QUIC packet of a version that does not exist. Every QUIC server has to answer
