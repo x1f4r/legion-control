@@ -15,6 +15,7 @@ mod guard;
 pub mod install;
 pub mod pool;
 pub mod power;
+mod reuse;
 pub mod session;
 mod state;
 pub mod stream;

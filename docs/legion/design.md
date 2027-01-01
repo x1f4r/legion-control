@@ -381,6 +381,58 @@ The node keeps one session per machine open while it lives and multiplexes calls
 so only the first call to a machine pays for the handshake. A session that dies is reopened once
 before the call fails with `unreachable`, and a call is retried only if it was never sent.
 
+On Linux and macOS, `legion` processes that follow each other share the SSH connection too, so a
+second command line, hook or script pays only for starting `legion` at the other end. The first
+`ssh` leaves its connection behind (`ControlMaster`, in `state/ssh/`). It ends two minutes after its
+last use and takes no new sessions after ten.
+
+- Its name is a hash of the target, everything `ssh -G` resolves for the call, the authentication
+  agent and, on Linux, the cgroup and namespaces of the process. So another alias, another agent, a
+  changed configuration, another network namespace or another service never ends up on it. The last
+  matters because the `ssh` that holds a connection ends with the service, container or login session
+  it was started in, and every session over it with it. Until then, or for two minutes, it counts as
+  one of the processes there and keeps the directory it was started in busy.
+- Calls share one connection. A transfer has one to itself that later transfers use again; transfers
+  at the same time each make their own, since two over one connection take longer. More calls at
+  once than the other end takes over one connection (`MaxSessions`, 10 by default) connect on their
+  own, as without this.
+- One that was already there is waited for alone for a quarter of the connect timeout, at most 2.5
+  s. Then a new connection is tried beside it, and the first that answers is used. So a dead one
+  costs that moment once, or twice that if the machine is gone. A caller that waits for more than
+  half a second says so on the socket (its mode becomes `0o700`) until it has an answer. If it is
+  killed before that, as by the time limit of a hook, the next caller tries a new connection at
+  once. A machine that takes longer than 2.5 s to start `legion` keeps its connection and loses no
+  time, but gains little, and starts a second one for most calls. Nothing is asked before one has
+  answered, so no call runs twice, and all of it has to fit the connect timeout, which starts after
+  the question to `ssh -G` (2 s at most); a transfer waits up to 60 seconds for the first to answer,
+  as it did for the only one. If the machine answers but `legion` does not start there, the
+  connection is kept, except when a signal ended it, which `ssh` reports like a lost connection. One
+  over which `legion` started and then said nothing until the timeout is given up too, since that
+  looks the same as a dead one.
+- A transfer only joins a connection over which `legion stream` greeted before, which is noted on
+  the socket (`0o010`). A version from before the greeting waits for a header first, so waiting for
+  it to greet would take a minute instead of the refusal it gives at once. Another `program` gets
+  another connection. Only if the program itself is replaced by such a version within the ten
+  minutes does the next transfer take that minute, once.
+- The one that lost is given up by putting an empty directory in the place of its socket: sessions
+  over it go on, and it ends two minutes after them. `ssh` removes its socket by name when it ends and could
+  remove that of its successor, so the directory keeps the name taken for a day.
+- Nothing is added where the SSH configuration for the target sets `ControlMaster` or `ControlPath`,
+  goes through a `ProxyJump` or `ProxyCommand`, or asks for something that belongs to one login:
+  forwarding of ports, the agent, X11 or credentials, or a `LocalCommand`. The same goes for a key,
+  certificate, agent, ticket cache or known hosts file named by a variable or a relative path, which
+  can be another one for the next caller, for several known hosts files other than the usual two,
+  which `ssh -G` prints like one with a space in its name, for a `KnownHostsCommand` or
+  `PKCS11Provider`, and for a state directory that takes no sockets. Nor is anything shared where
+  the answer can be another one by the time `ssh` connects: with a `Match exec` (which runs once
+  more per call, for the question) or `Match localnetwork` that was looked at, or
+  `CanonicalizeHostname`.
+- What a node relays for paired devices over `legion stream`, and the HTTP door's reads from other
+  machines, keep connections of their own.
+
+`[ssh] reuse = false` in `node.toml` turns it off; an explicit `ControlMaster no`, or `ControlPath
+none` alone, does not, since `ssh -G` reports them like the default. Windows' `ssh` cannot do it.
+
 A call sent to a machine carries no target of its own: the machine that receives it runs it,
 whatever it calls itself, so two fleet files that disagree about names can never send a call to
 the wrong place. Reaching a machine through another is said out loud, never guessed, and `via` replaces `ssh`,
