@@ -304,6 +304,11 @@ textarea {
   outline-offset: 2px;
 }
 
+/* The screen itself takes the focus only when nothing on it can. */
+.scroll-container:focus-visible {
+  outline: none;
+}
+
 .mono {
   font-family: var(--mono);
   font-variant-ligatures: none;
@@ -331,6 +336,12 @@ textarea {
   container: shell / inline-size;
   background: var(--bg);
   touch-action: pan-y;
+}
+
+/* The phone's layout in a wider window, until what is open there is closed. */
+.shell.narrow {
+  width: 819px;
+  margin-inline: auto;
 }
 
 .sprite {
@@ -875,6 +886,55 @@ textarea {
     font-size: var(--text-base);
     text-align: center;
     max-width: 36ch;
+  }
+}
+
+/* The wide layout in a narrower window, until what is open there is closed: only the side it is on. */
+@container shell (max-width: 819.98px) {
+  .main.split-host {
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .split {
+    flex: 1 1 0;
+    display: flex;
+    min-height: 0;
+  }
+
+  .split-pane {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .split-left:not(:has(.scrim, dialog)),
+  .split-left:has(.scrim, dialog) + .split-right {
+    display: none;
+  }
+
+  .split-row {
+    flex: none;
+    padding: 6px 16px;
+  }
+
+  .split-row:empty {
+    display: none;
+  }
+
+  .split-title,
+  .split-label {
+    display: flex;
+    align-items: baseline;
+  }
+
+  .split-row.split-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
   }
 }
 

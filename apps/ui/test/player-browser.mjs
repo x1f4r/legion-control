@@ -3322,6 +3322,8 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     await setting('Captions').tap();
     await page.locator('.video-choices').getByRole('button', { name: 'English', exact: true }).tap();
     assert.equal(await video.evaluate((v) => v.textTracks[0].mode), 'showing');
+    // A second tap this close to the first would belong to it.
+    await page.waitForTimeout(600);
     await gear.tap();
     assert.match(await setting('Captions').innerText(), /English/);
     await setting('Double-tap').tap();

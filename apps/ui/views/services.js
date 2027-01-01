@@ -144,6 +144,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
   }, [onRegisterRefresh, on]);
 
   async function act(tool, svc) {
+    if (busy) return;
     const key = keyOf(svc);
     setBusy({ key, tool });
     setFailure(null);
@@ -155,7 +156,9 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
       await load();
     } catch (error) {
       if (aliveRef.current) setFailure({ key, error });
-      else sayLate(`${nameOf(svc)} on ${on} stayed as it was.`, error);
+      else sayLate(`Could not ${ACTIONS[tool].label.toLowerCase()} ${nameOf(svc)} on ${on}.`, error);
+      // A restart that failed can leave it stopped.
+      await load();
     } finally {
       setBusy(null);
     }
@@ -179,6 +182,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
         ? html`
             <input
               class="input plain section-filter"
+              data-typed
               type="search"
               value=${filter}
               onInput=${(e) => setFilter(e.target.value)}
@@ -237,7 +241,8 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                                         type="button"
                                         class=${svc.state === 'running' ? 'btn small quiet' : 'btn small'}
                                         aria-label=${`${ACTIONS[main].label} ${nameOf(svc)}`}
-                                        disabled=${Boolean(busy)}
+                                        disabled=${Boolean(busy) && !working}
+                                        aria-busy=${working ? 'true' : undefined}
                                         onClick=${() => act(main, svc)}
                                       >
                                         ${ACTIONS[main].label}

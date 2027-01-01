@@ -91,7 +91,12 @@ export function CommandComposer({
         status: 'started',
         at: Date.now(),
       });
-      onStateChange({ cmd: '', jobName: '', running: false, error: null });
+      onStateChange((now) => ({
+        cmd: now.cmd?.trim() === trimmed ? '' : now.cmd,
+        jobName: now.jobName === name ? '' : now.jobName,
+        running: false,
+        error: null,
+      }));
       return true;
     } catch (err) {
       onStateChange({ running: false, error: err });
@@ -116,7 +121,7 @@ export function CommandComposer({
       durationMs: null,
       at: Date.now(),
     });
-    onStateChange({ cmd: '', running: true, error: null });
+    onStateChange((now) => ({ cmd: now.cmd?.trim() === trimmed ? '' : now.cmd, running: true, error: null }));
 
     let streamed = false;
     try {
@@ -136,9 +141,11 @@ export function CommandComposer({
           },
         },
       );
+      // What streams ends at a limit. The answer also holds the end of a long output.
+      const whole = streamed && !res.stdout_truncated && !res.stderr_truncated;
       update((prev) => ({
         ...prev,
-        chunks: streamed
+        chunks: whole
           ? prev.chunks || []
           : [
               ...(res.stdout ? [{ kind: 'stdout', text: res.stdout }] : []),
@@ -159,12 +166,15 @@ export function CommandComposer({
     }
   }
 
+  function stop(e) {
+    // By the end of this press the button may say Run again.
+    e.preventDefault();
+    abortRef.current?.abort();
+  }
+
   async function submit(e) {
     e.preventDefault();
-    if (running) {
-      abortRef.current?.abort();
-      return;
-    }
+    if (running) return;
     const trimmed = cmd.trim();
     if (!trimmed) return;
     historyRef.current = { at: 0, typed: '' };
@@ -219,7 +229,7 @@ export function CommandComposer({
   }
 
   return html`
-    <div class="composer">
+    <div class="composer" data-hold=${running || undefined}>
       ${state?.error ? html`<${Notice} error=${state.error} onDismiss=${() => onStateChange({ error: null })} />` : null}
       <form class="prompt" onSubmit=${submit}>
         <input
@@ -241,7 +251,11 @@ export function CommandComposer({
         />
         ${running || cmd.trim()
           ? html`
-              <button type="submit" class=${running ? 'btn small danger' : 'btn small primary'}>
+              <button
+                type=${running ? 'button' : 'submit'}
+                class=${running ? 'btn small danger' : 'btn small primary'}
+                onClick=${running ? stop : undefined}
+              >
                 ${running ? 'Stop' : 'Run'}
               </button>
             `

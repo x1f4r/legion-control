@@ -179,6 +179,16 @@ export function createTestTracker({ getServerStderr = null } = {}) {
     rememberUrl(page);
     page.setDefaultTimeout(DEFAULT_WAIT_MS);
     page.setDefaultNavigationTimeout(DEFAULT_NAV_MS);
+    // A closed sheet steps back over its history entry, which would undo an address opened meanwhile.
+    const goto = page.goto.bind(page);
+    page.goto = async (...args) => {
+      await page
+        .waitForFunction(() => !history.state?.legionDialog || document.querySelector('.scrim, dialog[open]'), null, {
+          timeout: 1000,
+        })
+        .catch(() => {});
+      return goto(...args);
+    };
     page.on('framenavigated', (frame) => {
       if (frame === page.mainFrame()) {
         const u = frame.url();

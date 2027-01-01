@@ -381,7 +381,7 @@ export function MachinesView({
           <input type="search" class="input plain" placeholder="Filter machines" aria-label="Filter machines"
             value=${filter} onInput=${(e) => setFilter(e.currentTarget.value)}
             onKeyDown=${(e) => {
-              if (e.key !== 'Enter' || e.isComposing) return;
+              if (e.key !== 'Enter' || e.isComposing || !filter.trim()) return;
               const first = onMachines[0] || shownOff[0];
               if (first) location.hash = routeHref({ section: 'machines', machine: first.name });
             }} />
