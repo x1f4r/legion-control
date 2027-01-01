@@ -96,17 +96,19 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | --- | --- | --- | --- | --- | --- | --- |
 | Run tools on this device | Controller only | Controller only | Local node | Local node | Local node | Served node only |
 | Pair with an invite | Camera or text | Camera or text | Camera, image or text | Camera, image or text | Camera, image or text | Token instead |
-| Take files from the system | Share sheet | Not yet | Dock, Open With, drop | Send to, drop | Open With, drop | Drop, paste |
-| Notice when a transfer ends | Yes | Not yet | When in another window | When in another window | When in another window | Page must be open |
+| Take files from the system | Share sheet | Share sheet | Dock, Open With, drop | Send to, drop | Open With, drop | Drop, paste |
+| Notice when a transfer ends | Yes | Yes | When in another window | When in another window | When in another window | Page must be open |
 | Notice when a job ends | Not yet | Not yet | When in another window | When in another window | When in another window | Not yet |
 | Keys for places, full screen and zoom | No | No | Menu bar | Ctrl and F11 | Ctrl and F11 | The browser's own |
 | Background music and system controls | Native session | Native Now Playing | Media Session | Media Session | Media Session | Media Session |
 | Keep screen awake during video | Window flag | Idle timer | caffeinate | Display request | Portal or ScreenSaver | Screen Wake Lock |
 | Picture in picture | Native | WebKit | Web view | Web view | No | Browser API |
-| Send files to a machine | Picker, share sheet | Not yet | Picker, drop | Picker, drop | Picker, drop | Picker, drop, paste |
+| Send files to a machine | Picker, share sheet | Picker, share sheet | Picker, drop | Picker, drop | Picker, drop | Picker, drop, paste |
 | Send a folder | Not yet | Not yet | Not yet | Not yet | Not yet | Drop |
-| Sending goes on with the app closed | Yes | Not yet | While it runs hidden | While it runs hidden | While it runs hidden | No, the page must stay open |
+| Sending goes on with the app closed | Yes | About half a minute, then on return | While it runs hidden | While it runs hidden | While it runs hidden | No, the page must stay open |
 | Opens while the machine is away | Yes | Yes | Yes | Yes | Yes | Yes, once connected |
+| Open a file in another app | App chooser | Share sheet | Default app | Default app | Default app | Download it |
+| Text size from the system | Yes | Yes | App setting | App setting | App setting | Browser zoom |
 | Automatic app updates | APK when permitted | Apple distribution | App bundle | Per-user installer | AppImage only | Reload from node |
 
 - **Local control and pairing.** Mobile apps run in a sandbox without the node's system access.
@@ -125,6 +127,12 @@ and any alternative here. An implementation gap stays open until it has an equiv
   (see [files](files.md)). Nothing outlives the page: the browser asks before it closes one that is
   still sending. Notifications that files arrived come only once the person allowed them, which an
   installed app asks for with the first upload.
+- **iPhone and iPad.** Apple allows less than Android in four places. iOS suspends an app soon after
+  it leaves the screen, so [transfers](files.md) pause and resume on return, and what ended is said
+  in a notification. Floating video starts with its button, because WebKit gives an app no automatic
+  start. Other apps offer files as "Open in Legion", while text and links would need a share
+  extension signed by an Apple developer account. Real devices are untested for the same reason.
+  Still open: iOS 26 can finish a long transfer in the background with progress on the lock screen.
 - **Screen wake.** A browser needs a visible, secure page and may deny the request to save power.
   Linux needs a session service that supports idle inhibition. Playback still works without it.
 - **[Updates](updates.md).** Supported desktop installs can apply verified updates at startup or

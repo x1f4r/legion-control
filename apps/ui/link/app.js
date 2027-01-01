@@ -1753,14 +1753,6 @@ export function createAppLink() {
     try {
       const reply = await invoke('scan_invite');
       if (typeof reply === 'string') return reply;
-      if (reply && (reply.use_plugin || reply.usePlugin || reply.mode === 'use_plugin')) {
-        const scanned = await invoke('plugin:barcode-scanner|scan', {
-          windowed: false,
-          formats: ['QR_CODE'],
-        });
-        if (typeof scanned === 'string') return scanned;
-        return scanned?.content || '';
-      }
       return reply?.invite || reply?.content || '';
     } catch (err) {
       throw normalizeError(err);
@@ -2680,9 +2672,9 @@ export function createAppLink() {
     };
   }
 
-  // Files handed to Legion from outside: shared by another app on Android, dropped on the window or
-  // opened with Legion on a computer. The share screen takes them from here.
-  if ((androidPlatform || desktopPlatform) && Boolean(tauriCore())) {
+  // Files handed to Legion from outside: shared by another app on a phone or tablet, dropped on the
+  // window or opened with Legion on a computer. The share screen takes them from here.
+  if ((androidPlatform || iosPlatform || desktopPlatform) && Boolean(tauriCore())) {
     const shareCall = (command, args) =>
       invoke(command, args).catch((err) => {
         throw formatError(err);
@@ -2718,17 +2710,14 @@ export function createAppLink() {
           if (typeof unlisten === 'function') Promise.resolve().then(unlisten).catch(() => {});
         };
       },
+      // iOS has no way back to the app the share came from but the person's own.
       leave: () => window.__LEGION_ANDROID__?.leaveApp?.(),
     };
   }
 
-  // On iOS/iPadOS, native file-picker uploads and open-in-another-app are not yet wired; omit
-  // those methods so the interface hides unsupported actions instead of showing dead controls.
-  if (!iosPlatform) {
-    link.pickUploads = pickUploads;
-    link.upload = upload;
-    link.openExternally = openExternally;
-  }
+  link.pickUploads = pickUploads;
+  link.upload = upload;
+  link.openExternally = openExternally;
   if (!iosPlatform && !androidPlatform) {
     link.revealLocalFile = revealLocalFile;
   }

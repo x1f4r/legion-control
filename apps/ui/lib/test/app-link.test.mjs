@@ -538,24 +538,55 @@ test('createAppLink implements files-contract contentUrl and device transfer que
   }
 });
 
-test('createAppLink hides unsupported upload and openExternally methods on iOS', () => {
+test('createAppLink offers uploads, sharing both ways and the native scanner on iOS', async () => {
   const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevWindow = globalThis.window;
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
     value: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15' },
   });
+  const seen = [];
+  const listeners = {};
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke(command, payload) {
+          seen.push([command, payload]);
+          if (command === 'scan_invite') return Promise.resolve({ mode: 'scanned', content: 'invite-text' });
+          if (command === 'share_pending') return Promise.resolve({ id: 'share-1', kind: 'files', items: [] });
+          return Promise.resolve(null);
+        },
+      },
+      event: {
+        listen(name, handler) {
+          listeners[name] = handler;
+          return Promise.resolve(() => {});
+        },
+      },
+    },
+  };
   try {
     const link = createAppLink();
-    assert.equal(typeof link.download, 'function');
-    assert.equal(typeof link.upload, 'undefined');
-    assert.equal(typeof link.pickUploads, 'undefined');
-    assert.equal(typeof link.openExternally, 'undefined');
-  } finally {
-    if (prevNavigator) {
-      Object.defineProperty(globalThis, 'navigator', prevNavigator);
-    } else {
-      delete globalThis.navigator;
+    for (const name of ['download', 'upload', 'pickUploads', 'openExternally']) {
+      assert.equal(typeof link[name], 'function', name);
     }
+    assert.equal(await link.scanInvite(), 'invite-text');
+    assert.equal(seen.some(([command]) => command.startsWith('plugin:')), false);
+
+    assert.equal((await link.share.pending()).id, 'share-1');
+    let shared = 0;
+    const stop = link.share.watch(() => (shared += 1));
+    listeners['legion://share']();
+    assert.equal(shared, 1);
+    stop();
+    listeners['legion://share']();
+    assert.equal(shared, 1);
+    assert.doesNotThrow(() => link.share.leave());
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator);
+    else delete globalThis.navigator;
   }
 });
 

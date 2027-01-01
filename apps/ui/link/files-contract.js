@@ -102,7 +102,7 @@
  *   watch: (listener: () => void) => () => void,
  *   leave: () => void,
  * }} [share]
- *   Android only: what another app shared with Legion. `pending` returns the held share's summary
+ *   Android and iOS: what another app shared with Legion. `pending` returns the held share's summary
  *   (names, sizes, and where it was last sent; never a device path), `send` queues its items as
  *   one batch to `machine:dir` and returns their transfer ids in item order, `discard` cancels
  *   what is unfinished and lets the share go, `watch` calls back when a new share arrives, and

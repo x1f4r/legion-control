@@ -8,6 +8,8 @@ pub mod commands;
 pub mod content;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod invite_image;
+#[cfg(any(target_os = "ios", test))]
+mod ios_bridge;
 pub mod keep_screen_on;
 pub mod link_backend;
 #[cfg(target_os = "linux")]
@@ -50,8 +52,6 @@ use crate::commands::SharedBackend;
 use crate::content::{AppContentServer, SharedContentServer};
 use crate::link_backend::LinkBackend;
 use crate::store::AppStore;
-#[cfg(target_os = "ios")]
-use crate::transfers::PauseReason;
 use crate::transfers::{SharedTransfers, TransferManager, TransferPlatform};
 use crate::updater::{SharedUpdater, UpdateManager};
 
@@ -96,6 +96,9 @@ struct SharedAndroidTransferPlugin(Arc<transfers::android::AndroidTransferPlugin
 
 #[cfg(target_os = "android")]
 struct SharedAndroidAudioPlugin(Arc<audio::AndroidAudioPluginHandle>);
+
+#[cfg(target_os = "ios")]
+struct SharedIosTransferPlatform(Arc<transfers::ios::IosTransferPlatform>);
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct SharedDesktopTransferPlatform(Arc<transfers::desktop::DesktopTransferPlatform>);
@@ -672,9 +675,11 @@ pub fn run() {
         };
 
         #[cfg(target_os = "ios")]
-        let platform: Arc<dyn TransferPlatform> = Arc::new(
-            transfers::ios::IosTransferPlatform::new(app.handle(), &data_dir),
-        );
+        let platform: Arc<dyn TransferPlatform> = {
+            let ios_platform = transfers::ios::IosTransferPlatform::new(app.handle(), &data_dir);
+            app.manage(SharedIosTransferPlatform(Arc::clone(&ios_platform)));
+            ios_platform
+        };
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let platform: Arc<dyn TransferPlatform> = {
@@ -693,6 +698,10 @@ pub fn run() {
         #[cfg(target_os = "android")]
         if let Some(android_platform) = app.try_state::<SharedAndroidTransferPlatform>() {
             android_platform.0.attach_manager(&transfers);
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(ios_platform) = app.try_state::<SharedIosTransferPlatform>() {
+            ios_platform.0.attach_manager(&transfers);
         }
         transfers.start();
 
@@ -844,9 +853,6 @@ pub fn run() {
         .plugin(android_app_updater_plugin())
         .plugin(android_files_transfer_plugin())
         .plugin(android_audio_plugin());
-
-    #[cfg(target_os = "ios")]
-    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
 
     #[cfg(all(
         any(target_os = "android", target_os = "ios"),
@@ -1031,8 +1037,8 @@ pub fn run() {
         } => {
             mobile_suspended.store(true, Ordering::Release);
             #[cfg(target_os = "ios")]
-            if let Some(transfers) = app_handle.try_state::<SharedTransfers>() {
-                transfers.0.pause_all_active(PauseReason::Background);
+            if let Some(platform) = app_handle.try_state::<SharedIosTransferPlatform>() {
+                platform.0.entered_background();
             }
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1048,8 +1054,8 @@ pub fn run() {
                 content.0.on_app_resumed();
             }
             #[cfg(target_os = "ios")]
-            if let Some(transfers) = app_handle.try_state::<SharedTransfers>() {
-                transfers.0.resume_paused_for(PauseReason::Background);
+            if let Some(platform) = app_handle.try_state::<SharedIosTransferPlatform>() {
+                platform.0.entered_foreground();
             }
         }
         #[cfg(target_os = "ios")]
@@ -1067,8 +1073,8 @@ pub fn run() {
                 if let Some(content) = app_handle.try_state::<SharedContentServer>() {
                     content.0.on_app_resumed();
                 }
-                if let Some(transfers) = app_handle.try_state::<SharedTransfers>() {
-                    transfers.0.resume_paused_for(PauseReason::Background);
+                if let Some(platform) = app_handle.try_state::<SharedIosTransferPlatform>() {
+                    platform.0.entered_foreground();
                 }
             }
         }

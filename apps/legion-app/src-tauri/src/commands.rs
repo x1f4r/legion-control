@@ -100,26 +100,10 @@ static READY_LOGGED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ScanInviteResult {
-    /// A QR code was scanned directly by the native command (Android camera or desktop image).
+    /// A QR code was read by the native command (phone camera or desktop image).
     Scanned {
         /// Trimmed QR code payload.
         content: String,
-    },
-    /// The caller should invoke the registered `barcode-scanner` plugin directly (iOS).
-    ///
-    /// `tauri-plugin-barcode-scanner` 2.5.3 keeps its iOS `PluginHandle` private and registering
-    /// a second iOS plugin handle requires `unsafe` FFI (`tauri::ios_plugin_binding!`), which this
-    /// crate forbids. The plugin is registered and permitted in `capabilities/mobile.json` so the
-    /// web view can call `plugin:barcode-scanner|scan` directly.
-    UsePlugin {
-        /// Registered Tauri plugin name (`"barcode-scanner"`).
-        plugin: String,
-        /// Barcode formats to pass to `plugin:barcode-scanner|scan`.
-        formats: Vec<String>,
-        /// Preferred camera direction (`"back"`).
-        camera_direction: String,
-        /// Whether the scanner should use a transparent webview overlay (`false`).
-        windowed: bool,
     },
 }
 
@@ -849,7 +833,7 @@ pub async fn transfer_upload(
 }
 
 /// Returns the share another app handed to Legion (or the newest share still held), as names and
-/// sizes only. `None` when there is none, and always on iOS.
+/// sizes only. `None` when there is none.
 #[tauri::command]
 pub async fn share_pending(
     transfers: State<'_, SharedTransfers>,
@@ -1852,20 +1836,29 @@ pub async fn scan_invite(
     Ok(ScanInviteResult::Scanned { content })
 }
 
-/// Returns the barcode-scanner plugin instructions for scanning a pairing invite QR code on iOS.
+/// Opens the camera on iPhone and iPad to scan a pairing invite QR code.
 ///
-/// The `barcode-scanner` plugin is registered on iOS and permitted in `capabilities/mobile.json`
-/// (`plugin:barcode-scanner|check_permissions`, `request_permissions`, `scan`, and `cancel`), so
-/// the web interface invokes the plugin directly without requiring `unsafe` FFI in this crate.
+/// Camera permission is asked for only when this command is called.
 #[cfg(target_os = "ios")]
 #[tauri::command]
 pub async fn scan_invite() -> Result<ScanInviteResult, AppError> {
-    Ok(ScanInviteResult::UsePlugin {
-        plugin: "barcode-scanner".to_owned(),
-        formats: vec!["QR_CODE".to_owned()],
-        camera_direction: "back".to_owned(),
-        windowed: false,
-    })
+    let scanned = crate::ios_bridge::call("scanCode", serde_json::json!({}))
+        .await
+        .map_err(|err| match err.code {
+            ErrorCode::Denied => err.with_hint(
+                "Allow camera access for Legion in the Settings app, or paste the invite instead.",
+            ),
+            ErrorCode::Cancelled => err,
+            _ => err.with_hint("Paste the invite text instead."),
+        })?;
+    let content = scanned["content"].as_str().unwrap_or("").trim().to_owned();
+    if content.is_empty() {
+        return Err(
+            AppError::new(ErrorCode::InvalidArgs, "Scanned QR code was empty.")
+                .with_hint("Point the camera at the QR code shown by `legion pair`."),
+        );
+    }
+    Ok(ScanInviteResult::Scanned { content })
 }
 
 #[cfg(test)]
@@ -1891,19 +1884,6 @@ mod tests {
         let scanned_json = serde_json::to_value(&scanned)?;
         assert_eq!(scanned_json["mode"], "scanned");
         assert_eq!(scanned_json["content"], "legion-invite:v1:example");
-
-        let use_plugin = ScanInviteResult::UsePlugin {
-            plugin: "barcode-scanner".to_owned(),
-            formats: vec!["QR_CODE".to_owned()],
-            camera_direction: "back".to_owned(),
-            windowed: false,
-        };
-        let plugin_json = serde_json::to_value(&use_plugin)?;
-        assert_eq!(plugin_json["mode"], "use_plugin");
-        assert_eq!(plugin_json["plugin"], "barcode-scanner");
-        assert_eq!(plugin_json["formats"], serde_json::json!(["QR_CODE"]));
-        assert_eq!(plugin_json["camera_direction"], "back");
-        assert_eq!(plugin_json["windowed"], false);
         Ok(())
     }
 

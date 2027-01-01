@@ -449,11 +449,11 @@ impl TransferCapabilities {
             Self {
                 background: false,
                 pauses_in_background: true,
-                can_upload: false,
-                can_open_externally: false,
-                can_open_downloads: false,
+                can_upload: true,
+                can_open_externally: true,
+                can_open_downloads: true,
                 background_note: Some(
-                    "Transfers pause when you leave Legion on iPhone and iPad, and resume when you open it again."
+                    "iPhone and iPad let transfers run only briefly after you leave Legion. They go on when you open it again."
                         .to_owned(),
                 ),
             }

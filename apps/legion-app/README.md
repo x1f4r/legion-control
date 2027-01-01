@@ -86,13 +86,9 @@ fixed log line.
 - **Android:** `{ "mode": "scanned", "content": "<invite>" }`. The Rust command checks and
   requests camera permission, runs `tauri-plugin-barcode-scanner` natively, and returns the trimmed
   QR payload (or a structured `AppError` with `denied`, `cancelled`, `invalid_args`, or `failed`).
-- **iOS and iPadOS:** `{ "mode": "use_plugin", "plugin": "barcode-scanner", "formats": ["QR_CODE"], "camera_direction": "back", "windowed": false }`.
-  `tauri-plugin-barcode-scanner` `2.5.3` keeps its iOS `PluginHandle` private and registering a
-  second iOS plugin handle requires `unsafe` FFI (`tauri::ios_plugin_binding!`), which this crate
-  forbids. The plugin is registered and permitted in `src-tauri/capabilities/mobile.json`
-  (`barcode-scanner:allow-check-permissions`, `allow-request-permissions`, `allow-scan`,
-  `allow-cancel`), so when `scan_invite` returns `mode: "use_plugin"`, the interface invokes
-  `plugin:barcode-scanner|scan` directly.
+- **iOS and iPadOS:** the same answer, from Legion's own scanner (`ScannerController.swift`), which
+  asks for the camera, has a Cancel button and keeps working beside another app on an iPad.
+  `tauri-plugin-barcode-scanner` is not used there: it has no button to leave with.
 - **Desktop:** With a camera, the interface shows its picture (`apps/ui/views/scan.js`) and hands
   grey frames to `scan_invite_frame`, which finds the code with `rqrr`. Nothing leaves the process.
   Without one, `scan_invite` opens a native PNG or JPEG file picker and returns
@@ -113,11 +109,14 @@ fixed log line.
   so CSS `env(safe-area-inset-*)` clears the Dynamic Island/notch and home indicator on iPhone and
   status/home bars on iPad, and follows system light/dark appearance automatically. Both iPhone and
   iPad are supported (`TARGETED_DEVICE_FAMILY = "1,2"`, deployment target iOS 15.0, all four
-  orientations on iPad). Note that while `wry` `0.57.3` supports
-  `WKWebView.allowsBackForwardNavigationGestures` (defaulting to `false`), `tauri` `2.12.7` does
-  not expose that flag on its window/webview builders or configuration, and `with_webview` on iOS
-  exposes only a raw pointer requiring `unsafe`; the edge-swipe back gesture therefore stays off
-  until Tauri exposes a safe option.
+  orientations on iPad). The page's text follows the text size in iOS's settings, from 80 % to
+  200 %. The interface's own edge swipe goes back, so `wry`'s back gesture stays off.
+- **Calls between Rust and Swift:** `src/ios_bridge.rs` sends JSON messages to
+  `gen/apple/Sources/legion-app/NativeBridge.swift` and gets answers and events back: picking,
+  sharing and showing files, files from other apps, notifications, background time, the network
+  and the scanner. The `unsafe` C functions live in `crates/legion-os/src/ios_bridge.rs`. The web
+  view has no access to this path. Run `xcodegen generate` in `gen/apple` after changing
+  `project.yml` or adding a Swift file (create the ignored folders `Externals` and `assets` first).
 - **Backup exclusion:** Android excludes all app data in `data_extraction_rules.xml` (`allowBackup=false`).
   On iOS and macOS, `AppStore` marks both the app data directory (on startup) and the state file
   (on every atomic save) with the `com.apple.metadata:com_apple_backup_excludeItem` extended
@@ -196,13 +195,17 @@ fixed log line.
   - **Desktop (Linux, macOS, Windows):** downloads land in the user's Downloads folder, uploads use
     the native file dialog (`rfd`), "Open in another app" uses `open`. Closing the window while the
     queue is active hides the window, sends a system notification, and exits automatically once no
-    active transfers remain. Ended transfers and jobs are announced while another window has focus; quitting outright asks for confirmation first.
-  - **iOS and iPadOS:** runs in foreground, pauses on `WindowEvent::Suspended`, resumes on
-    `WindowEvent::Resumed` (also probing/recovering the loopback content listener), exposes
-    `Documents/Downloads` in Apple Files (`UIFileSharingEnabled` and
-    `LSSupportsOpeningDocumentsInPlace`), and reports `background: false`,
-    `pauses_in_background: true`, `can_upload: false`, `can_open_externally: false`, and
-    `can_open_downloads: false` in `state().transfer_capabilities`.
+    active transfers remain. Ended transfers and jobs are announced while another window has
+    focus; quitting outright asks for confirmation first.
+  - **iOS and iPadOS:** keeps moving for as long as iOS lets an app run after it left the screen
+    (`beginBackgroundTask`, about half a minute), then pauses, and resumes on return (also
+    probing/recovering the loopback content listener). Notifications say what ended meanwhile.
+    Downloads go to `Documents/Downloads` in Apple Files (`UIFileSharingEnabled` and
+    `LSSupportsOpeningDocumentsInPlace`). Uploads come from the photo library or Files, and files
+    other apps share come through `CFBundleDocumentTypes`; both are copied below `transfers/` in
+    the app's data and deleted once sent, because iOS takes access to the original back. "Open in
+    another app" opens the share sheet. `state().transfer_capabilities` reports
+    `background: false`, `pauses_in_background: true` and every `can_*` as `true`.
 
 ## Building
 
@@ -280,19 +283,17 @@ Legion from an iPhone or iPad.
 
 ### Known gaps on iOS
 
-- **QR scanner bridge:** `scan_invite` hands off to `tauri-plugin-barcode-scanner` from JavaScript
-  (`mode: "use_plugin"`) rather than a native Swift bridge from Rust, and the camera flow has not
-  been tested on a physical iPhone or iPad.
+- **No physical device:** the camera, the Taptic Engine, cellular networks and the exact time iOS
+  grants in the background have not been tested on a real iPhone or iPad.
+- **Share sheet:** Legion is offered as "Open in Legion" for files. A target in the sheet's top row
+  that also takes text and links needs a share extension, and that needs an App Group of an Apple
+  developer account, which the unsigned build does not have.
+- **Long transfers in the background:** iOS 26 can continue a task a person started
+  (`BGContinuedProcessingTask`), with progress on the lock screen. It is not used yet, as it cannot
+  run in a simulator.
 - **Backup exclusion:** The app sets the Apple backup-exclusion extended attribute via
   `rustix::fs::setxattr` (checked via Foundation's `NSURLIsExcludedFromBackupKey` on the
   simulator) rather than a native `NSURL` call verified against a real iCloud backup.
-- **Edge-swipe back gesture:** `WKWebView.allowsBackForwardNavigationGestures` remains off because
-  `tauri` `2.12.7` does not expose `wry`'s flag without `unsafe` pointer access.
-- **File uploads and open-in-another-app on iOS:** Native `UIDocumentPickerViewController` and
-  `UIDocumentInteractionController` Swift bridges are not wired yet, so `state().transfer_capabilities`
-  reports `can_upload: false`, `can_open_externally: false`, and `can_open_downloads: false`, the
-  app link omits those actions, and direct command calls return `unsupported`. Downloads still save
-  to `Documents/Downloads` visible in Apple Files.
 
 ### Android debug APK
 

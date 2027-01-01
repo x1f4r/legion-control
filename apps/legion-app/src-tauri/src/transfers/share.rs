@@ -1,5 +1,5 @@
-//! Share to Legion: files another app hands over through Android's share sheet, or that a person
-//! drops on the desktop app (`desktop_share.rs`).
+//! Share to Legion: files another app hands over through the share sheet of Android or iOS, or that
+//! a person drops on the desktop app (`desktop_share.rs`).
 //!
 //! The native side opens every shared file at once and holds it, so the files stay readable after
 //! the person leaves and Android withdraws the temporary grant. This module keeps the matching
@@ -33,7 +33,7 @@ pub const MAX_SHARE_ITEMS: usize = 500;
 /// Characters of shared text the share screen shows.
 const TEXT_PREVIEW_CHARS: usize = 280;
 
-/// Error reason for a shared file Android no longer lets Legion read (the process restarted, or
+/// Error reason for a shared file the system no longer lets Legion read (the process restarted, or
 /// the source went away).
 pub const SHARE_SOURCE_GONE: &str = "share_source_gone";
 
@@ -257,7 +257,7 @@ fn valid_share_id(id: &str) -> bool {
 pub fn share_source_gone_error() -> AppError {
     AppError::new(
         ErrorCode::NotFound,
-        "Android withdrew access to this shared file.",
+        "Legion can no longer read this shared file.",
     )
     .with_hint("Share it again from the app it came from.")
     .with_details(json!({ "reason": SHARE_SOURCE_GONE }))
@@ -834,7 +834,10 @@ fn batch_notice(batch: &str, members: &[&DeviceTransfer], noun: &str) -> Option<
             FailureKind::SourceGone if noun == "computer" => {
                 ("The files are no longer where they were.".to_owned(), false)
             }
-            FailureKind::SourceGone => ("Android withdrew access. Share again.".to_owned(), false),
+            FailureKind::SourceGone => (
+                "Legion can no longer read it. Share again.".to_owned(),
+                false,
+            ),
             FailureKind::Other => ("Open Legion to see why.".to_owned(), true),
         };
         (format!("Not sent to {machine}"), text, retry, false)
@@ -1465,7 +1468,7 @@ mod tests {
         assert_eq!(uploaded(&h, "/home/me/Downloads/clip.mp4"), None);
         wait_until("the notice", || !fresh.notices.lock().unwrap().is_empty()).await;
         let notice = fresh.notices.lock().unwrap()[0].clone();
-        assert_eq!(notice.text, "Android withdrew access. Share again.");
+        assert_eq!(notice.text, "Legion can no longer read it. Share again.");
         assert!(!notice.retry);
 
         // Opening Legion again shows the share as sent, so the screen can say what happened.
