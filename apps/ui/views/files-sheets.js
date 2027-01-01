@@ -844,7 +844,7 @@ export function ItemSheet({
           ? html`<${SheetAction} icon="download" label=${`Download to this ${deviceNoun}`} onClick=${then(onDownload, entry)} />`
           : null}
         ${onReveal ? html`<${SheetAction} icon="files" label=${revealLabel()} onClick=${then(onReveal, entry)} />` : null}
-        ${onStartSelect ? html`<${SheetAction} icon="check" label="Select" onClick=${then(onStartSelect, entry.path)} />` : null}
+        ${onStartSelect ? html`<${SheetAction} icon="check" label="Select" onClick=${() => onStartSelect(entry.path)} />` : null}
       </div>
       <div class="list">
         ${caps?.hasFavWrite && onToggleStar

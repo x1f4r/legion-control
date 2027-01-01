@@ -54,6 +54,7 @@ import {
 } from './lib/gestures.js';
 import {
   extractHashToken,
+  filesRouteOf,
   MACHINE_TABS,
   parseRoute,
   ROOT_SECTIONS,
@@ -2107,7 +2108,14 @@ function App() {
   // On that screen already, such a link only opens the menu: nothing to go back from.
   function onShellClick(e) {
     if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    const target = parseRoute(e.target.closest?.('a[href^="#/machines/"]')?.hash);
+    const hash = e.target.closest?.('a[href^="#/"]')?.hash;
+    if (filesSelecting && hash && hash !== window.location.hash) {
+      // Replace the temporary selection entry so Back reaches the original folder.
+      e.preventDefault();
+      filesActions.pushHref(hash);
+      return;
+    }
+    const target = parseRoute(hash);
     if (!target.power || target.machine !== (routeRef.current?.machine || null)) return;
     e.preventDefault();
     setPowerFor(target.machine);
@@ -2120,7 +2128,7 @@ function App() {
       closeConfirm,
       pushHref(href) {
         const pushDirect = (targetHref) => {
-          const cur = routeRef.current;
+          const cur = filesRouteOf(routeRef.current);
           if (targetHref && targetHref !== window.location.hash) {
             const parsedTarget = parseRoute(targetHref);
             const sameUnderlyingRoute =
@@ -2400,6 +2408,7 @@ function App() {
     route.tab === 'command' &&
     mayCommand(allowedSet) &&
     Boolean(selectedMachine?.reachable || (selectedMachine?.canWake && allowedSet?.has('power.wake')));
+  const filesRoute = useMemo(() => filesRouteOf(route), [route]);
   const isPhoneMachineFiles =
     inMachinePhone && route.tab === 'files' && Boolean(selectedMachine?.reachable);
   const isWideSplitHost =
@@ -2419,8 +2428,7 @@ function App() {
   const showBottomNav =
     wide ||
     isRootPlace ||
-    inMachinePhone ||
-    (route.section === 'files' && !filesSelecting);
+    ((inMachinePhone || route.section === 'files') && !filesSelecting);
 
   function goBack() {
     // Opened from Jump to: back is where the person came from, not one level up.
@@ -2428,20 +2436,20 @@ function App() {
       window.history.back();
       return;
     }
+    if (filesSheet) {
+      filesActions.closeSheet();
+      return;
+    }
+    if (filesSelecting) {
+      filesActions.endSelect();
+      return;
+    }
     if (route.section === 'files') {
-      if (filesSheet) {
-        filesActions.closeSheet();
-        return;
-      }
-      if (filesSelecting) {
-        filesActions.endSelect();
-        return;
-      }
       if (filesHistoryDepthRef.current > 0) {
         window.history.back();
         return;
       }
-      const step = filesFallbackBackRoute(route, { hasSheet: Boolean(filesSheet), selecting: filesSelecting });
+      const step = filesFallbackBackRoute(route);
       if (step?.action === 'navigate' && step.href) {
         window.location.hash = step.href;
         return;
@@ -2527,7 +2535,7 @@ function App() {
       return;
     }
 
-    if (inMachinePhone && route.machine) {
+    if (inMachinePhone && !filesSelecting) {
       const nextTab = route.jobId ? null : stepTab(MACHINE_TABS, route.tab, swipe);
       if (nextTab) openTab(route.machine, nextTab);
     }
@@ -2804,7 +2812,7 @@ function App() {
 
   function renderHeader() {
     if (isWideSplitHost) return null;
-    if (route.section === 'files') return filesHeader();
+    if (route.section === 'files' || (isPhoneMachineFiles && filesSelecting)) return filesHeader();
 
     if (inMachinePhone) {
       const m = selectedMachine;
@@ -2849,21 +2857,13 @@ function App() {
 
   function renderDock() {
     if (hasFilesDock) {
-      const dockRoute = isPhoneMachineFiles
-        ? {
-            section: 'files',
-            view: 'folder',
-            machine: route.machine,
-            path: filesMeta.resolvedPath || '~',
-          }
-        : route;
       return html`
         <${FilesDock}
-          route=${dockRoute}
+          route=${filesRoute}
           filesState=${{
             caps: filesMeta.caps,
             machine: filesMeta.machine,
-            selecting: isPhoneMachineFiles ? false : filesSelecting,
+            selecting: filesSelecting,
             selectedPaths: filesSelectedPaths,
             entries: filesMeta.entries,
             resolvedPath: filesMeta.resolvedPath,
@@ -2909,14 +2909,7 @@ function App() {
       </a>
     `;
     return html`
-      <nav class="nav" aria-label="Main" data-tauri-drag-region onClick=${(e) => {
-        // Replace the temporary selection entry so Back reaches the original folder.
-        if (!filesSelecting || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-        const hash = e.target.closest('a')?.hash;
-        if (!hash || hash === location.hash) return;
-        e.preventDefault();
-        filesActions.pushHref(hash);
-      }}>
+      <nav class="nav" aria-label="Main" data-tauri-drag-region>
         ${wide
           ? html`
               <button
@@ -3080,6 +3073,47 @@ function App() {
     .filter(Boolean)
     .join(' ');
 
+  // The same screen in its own place and in the Files tab of a machine.
+  const filesView = filesRoute && html`
+    <${FilesView}
+      folderNote=${inFolderTitle ? banner : null}
+      dialogOpen=${Boolean(jumpOpen || confirmRequest || filesSheet)}
+      route=${filesRoute}
+      inMachine=${route.section === 'machines'}
+      wide=${wide}
+      snapshot=${snapshot}
+      link=${link}
+      capsStore=${capsStore}
+      folderChanges=${folderChanges}
+      onRegisterRefresh=${registerScreenRefresh}
+      onRegisterPopState=${registerPopStateInterceptor}
+      nodeInfo=${nodeInfo}
+      tools=${tools}
+      allowedSet=${allowedSet}
+      settings=${settings}
+      deviceNoun=${deviceNoun}
+      thumbCache=${thumbCache}
+      musicController=${musicController}
+      musicState=${musicState}
+      filesState=${{
+        sortPref: filesSortPref,
+        kindFilter: filesKindFilter,
+        showHidden: filesShowHidden,
+        selecting: filesSelecting,
+        selectedPaths: filesSelectedPaths,
+        sheet: filesSheet,
+        viewModeOverride: filesViewModeOverride,
+        resolvedViewMode: filesResolvedViewMode,
+      }}
+      filesActions=${filesActions}
+      wakePendingSet=${wakePendingSet}
+      onRefreshFleet=${(opts) => refreshFleet(nodeInfo, opts)}
+      onEnsureAwake=${ensureAwakeMachine}
+      onRequestConfirm=${openConfirm}
+      onToast=${showToast}
+    />
+  `;
+
   return html`
     <div ref=${shellRef} class="shell" onClick=${onShellClick}>
       <${IconSprite} />
@@ -3145,27 +3179,13 @@ function App() {
                           route=${route}
                           link=${link}
                           capsStore=${capsStore}
-                          folderChanges=${folderChanges}
                           onObserveTransferJobs=${observeTransferJobs}
                           transferStartSeq=${transferStartSeq}
                           onRegisterRefresh=${registerScreenRefresh}
                           nodeInfo=${nodeInfo}
-                          tools=${tools}
                           allowedSet=${allowedSet}
                           settings=${settings}
-                          deviceNoun=${deviceNoun}
-                          thumbCache=${thumbCache}
-                          filesState=${{
-                            sortPref: filesSortPref,
-                            kindFilter: filesKindFilter,
-                            showHidden: filesShowHidden,
-                            selecting: filesSelecting,
-                            selectedPaths: filesSelectedPaths,
-                            sheet: filesSheet,
-                            viewModeOverride: filesViewModeOverride,
-                            resolvedViewMode: filesResolvedViewMode,
-                          }}
-                          filesActions=${filesActions}
+                          files=${filesView}
                           wakePendingSet=${wakePendingSet}
                           onEnsureAwake=${ensureAwakeMachine}
                           onRefresh=${() => {
@@ -3179,44 +3199,7 @@ function App() {
                         />
                       `
                     : route.section === 'files'
-                      ? html`
-                          <${FilesView}
-                            folderNote=${inFolderTitle ? banner : null}
-                            dialogOpen=${Boolean(jumpOpen || confirmRequest || filesSheet)}
-                            route=${route}
-                            wide=${wide}
-                            snapshot=${snapshot}
-                            link=${link}
-                            capsStore=${capsStore}
-                            folderChanges=${folderChanges}
-                            onRegisterRefresh=${registerScreenRefresh}
-                            onRegisterPopState=${registerPopStateInterceptor}
-                            nodeInfo=${nodeInfo}
-                            tools=${tools}
-                            allowedSet=${allowedSet}
-                            settings=${settings}
-                            deviceNoun=${deviceNoun}
-                            thumbCache=${thumbCache}
-                            musicController=${musicController}
-                            musicState=${musicState}
-                            filesState=${{
-                              sortPref: filesSortPref,
-                              kindFilter: filesKindFilter,
-                              showHidden: filesShowHidden,
-                              selecting: filesSelecting,
-                              selectedPaths: filesSelectedPaths,
-                              sheet: filesSheet,
-                              viewModeOverride: filesViewModeOverride,
-                              resolvedViewMode: filesResolvedViewMode,
-                            }}
-                            filesActions=${filesActions}
-                            wakePendingSet=${wakePendingSet}
-                            onRefreshFleet=${(opts) => refreshFleet(nodeInfo, opts)}
-                            onEnsureAwake=${ensureAwakeMachine}
-                            onRequestConfirm=${openConfirm}
-                            onToast=${showToast}
-                          />
-                        `
+                      ? filesView
                       : route.section === 'activity'
                         ? html`
                             <${ActivityView}

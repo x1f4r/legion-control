@@ -235,18 +235,13 @@ export function MachinesView({
   route,
   link,
   capsStore = null,
-  folderChanges = null,
   onObserveTransferJobs = null,
   transferStartSeq = 0,
   onRegisterRefresh = null,
   nodeInfo,
-  tools,
   allowedSet,
   settings,
-  deviceNoun,
-  thumbCache,
-  filesState = null,
-  filesActions = null,
+  files,
   wakePendingSet,
   onEnsureAwake,
   onRefresh,
@@ -439,18 +434,13 @@ export function MachinesView({
                 wide=${true}
                 link=${link}
                 capsStore=${capsStore}
-                folderChanges=${folderChanges}
                 onObserveTransferJobs=${onObserveTransferJobs}
                 transferStartSeq=${transferStartSeq}
                 onRegisterRefresh=${onRegisterRefresh}
                 nodeInfo=${nodeInfo}
-                tools=${tools}
                 allowedSet=${allowedSet}
                 settings=${settings}
-                deviceNoun=${deviceNoun}
-                thumbCache=${thumbCache}
-                filesState=${filesState}
-                filesActions=${filesActions}
+                files=${files}
                 wakePending=${selectedWakePending}
                 onEnsureAwake=${onEnsureAwake}
                 onRefreshFleet=${onRefresh}
@@ -473,18 +463,13 @@ export function MachinesView({
         wide=${false}
         link=${link}
         capsStore=${capsStore}
-        folderChanges=${folderChanges}
         onObserveTransferJobs=${onObserveTransferJobs}
         transferStartSeq=${transferStartSeq}
         onRegisterRefresh=${onRegisterRefresh}
         nodeInfo=${nodeInfo}
-        tools=${tools}
         allowedSet=${allowedSet}
         settings=${settings}
-        deviceNoun=${deviceNoun}
-        thumbCache=${thumbCache}
-        filesState=${filesState}
-        filesActions=${filesActions}
+        files=${files}
         wakePending=${Boolean(wakePendingSet?.has(selectedMachine.name))}
         onEnsureAwake=${onEnsureAwake}
         onRefreshFleet=${onRefresh}

@@ -3,8 +3,8 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
 import { ActivityDetail, ActivityGroups, useLiveTransferPolling } from './activity.js';
+import { leaveOverlay } from './menu.js';
 import { CommandComposer, CommandStream } from './command.js';
-import { MachineFilesBrowser } from '../lazy.js';
 import { OverviewTab } from './machine-overview.js';
 import { ProjectsTab } from './projects.js';
 import { ServicesTab } from './services.js';
@@ -87,10 +87,21 @@ export function MachineTabs({ machineName, tab }) {
   `;
 }
 
+let nextTab = null;
+
 /** Sections take each other's place in history: Back leaves the machine, not the last section. */
 export function openTab(machine, tab) {
   const href = routeHref({ section: 'machines', machine, tab });
-  if (href !== window.location.hash) window.location.replace(href);
+  const leaving = nextTab !== null;
+  if (!leaving && href === window.location.hash) return;
+  nextTab = href;
+  if (leaving) return;
+  // Selecting files has an entry of its own on top of the section's.
+  leaveOverlay('legionFilesSelect', () => {
+    const to = nextTab;
+    nextTab = null;
+    window.location.replace(to);
+  });
 }
 
 function OffState({ machine, canWake, wakePending, onEnsureAwake }) {
@@ -216,18 +227,13 @@ export function MachineDetail({
   wide,
   link,
   capsStore = null,
-  folderChanges = null,
   onObserveTransferJobs = null,
   transferStartSeq = 0,
   onRegisterRefresh = null,
   nodeInfo,
-  tools,
   allowedSet,
   settings,
-  deviceNoun,
-  thumbCache,
-  filesState = null,
-  filesActions = null,
+  files,
   wakePending,
   onEnsureAwake,
   onRefreshFleet,
@@ -276,28 +282,7 @@ export function MachineDetail({
     `;
   }
 
-  if (current === 'files') {
-    return html`
-      <${MachineFilesBrowser}
-        machine=${machine}
-        nodeInfo=${nodeInfo}
-        tools=${tools}
-        allowedSet=${allowedSet}
-        link=${link}
-        capsStore=${capsStore}
-        folderChanges=${folderChanges}
-        onRegisterRefresh=${onRegisterRefresh}
-        onRefreshFleet=${onRefreshFleet}
-        settings=${settings}
-        deviceNoun=${deviceNoun}
-        thumbCache=${thumbCache}
-        wide=${wide}
-        filesState=${filesState}
-        filesActions=${filesActions}
-        onEnsureAwake=${onEnsureAwake}
-      />
-    `;
-  }
+  if (current === 'files') return files;
 
   if (current === 'command') {
     const runs = commandRuns?.byMachine?.[machine.name] || [];

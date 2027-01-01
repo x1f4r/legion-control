@@ -366,6 +366,13 @@ export function routeHref(route) {
   return '#/machines';
 }
 
+/** The Files route a route shows: its own, or the machine's home in the Files tab of a machine. */
+export function filesRouteOf(route) {
+  if (route?.section === 'files') return route;
+  if (route?.section !== 'machines' || route.tab !== 'files' || !route.machine) return null;
+  return { section: 'files', view: 'folder', machine: route.machine, path: '~' };
+}
+
 /**
  * Names the place a route's scroll position belongs to, or null where the screen looks after its
  * own (a folder keeps its position per path, a command's output follows its last line).

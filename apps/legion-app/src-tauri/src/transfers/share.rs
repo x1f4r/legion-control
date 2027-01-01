@@ -1790,7 +1790,7 @@ mod tests {
 
     #[test]
     fn an_early_failure_in_a_long_share_is_still_counted() {
-        let member = |i: usize, state: TransferState| {
+        let member = |i: u32, state: TransferState| {
             let mut r = new_upload_record(
                 format!("t{i}"),
                 "tower",
