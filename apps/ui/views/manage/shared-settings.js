@@ -3,20 +3,22 @@
 
 import { html, useEffect, useState } from '../../vendor/preact-htm.js';
 import { plainErrorMessage } from '../../lib/errors.js';
-import { documentTitle, joinNames, summarizeSync, syncArgs, syncConsequence, syncFailures } from '../../lib/manage.js';
+import { agreedSends, describePlan, describeRename, joinNames, planRow, planSync, readCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
-import { Outcome } from '../connection-parts.js';
+import { Lines, Outcome } from '../connection-parts.js';
 import { keepState, sayLate } from '../kept.js';
 import { Gaps, Headline, Waiting } from './parts.js';
 
-/** By machine, how it stands and what runs: `{ sum, error, failures, busy }`. */
+/** By machine, how it stands and what runs: `{ sum, error, said, busy }`. */
 const works = keepState();
 /** Counts the looks: an answer that a later one overtook is from before the last change. */
 let looks = 0;
 
+const ROW_LABELS = { send: 'Send', get: 'Get', join: 'Combine', choose: 'Choose…' };
+
 export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
   const node = nodeInfo?.node;
-  const { sum = null, error = null, failures = [], busy = null } = works.use(node, (state) => Boolean(state.busy));
+  const { sum = null, error = null, said = [], busy = null } = works.use(node, (state) => Boolean(state.busy));
   const put = (change) => works.patch(node, change);
   const [choosing, setChoosing] = useState(null);
 
@@ -27,25 +29,25 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
     if (mine === looks) put({ sum: next });
     return next;
   }
-  /** Does `work`, which returns the copies that failed, and looks again. One thing at a time. */
+  /** Does `work`, which returns what its copies said, and looks again. One thing at a time. */
   async function act(id, work) {
     const { busy: before } = works.get(node);
     if (before && (before !== 'look' || id === 'look')) return;
-    put({ busy: id, error: null, failures: [] });
-    let failed = [];
+    put({ busy: id, error: null, said: [] });
+    let results = [];
     let broke = null;
     try {
-      failed = await work();
+      results = await work();
     } catch (err) {
       broke = err;
     }
-    const why = broke || failed[0]?.error;
+    const why = broke || results.find((r) => r.bad)?.error;
     if (why && !works.watched(node)) sayLate('The settings were not made the same.', why);
     await look().catch((err) => {
       broke = broke || err;
     });
     // A look that was under way when something else began has nothing more to say.
-    if (works.get(node).busy === id) put({ busy: null, error: broke, failures: failed });
+    if (works.get(node).busy === id) put({ busy: null, error: broke, said: results });
     if (id !== 'look') onRefreshFleet?.();
   }
   const refresh = () => act('look', () => []);
@@ -54,59 +56,61 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   }, [link, node]);
   useEffect(() => onRegisterRefresh?.(refresh), [onRegisterRefresh, link, node]);
 
+  /** Roles go first and alone: a device that comes in adds itself to them, and both copies would differ. */
   async function copy(machine, documents, move, options) {
-    return syncFailures(await link.call('fleet.sync', syncArgs(machine, documents, move, options), { on: node }));
-  }
-
-  // Newer copies come here first, so what is sent on afterwards is the newest of each.
-  async function settleAll() {
-    const failed = [];
-    for (const { machine, rows } of sum.machines) {
-      const documents = rows.filter((r) => r.move === 'get').map((r) => r.document);
-      if (documents.length) failed.push(...(await copy(machine, documents, 'get')));
+    const said = [];
+    for (const roles of [true, false]) {
+      const part = documents.filter((d) => (d === 'policy.toml') === roles);
+      if (part.length) said.push(...readCopies(await link.call('fleet.sync', syncArgs(machine, part, move, options), { on: node })));
     }
-    for (const { machine, rows } of (await look()).machines) {
-      const documents = rows.filter((r) => r.move === 'send').map((r) => r.document);
-      if (documents.length) failed.push(...(await copy(machine, documents, 'send')));
+    return said;
+  }
+
+  /** Newer copies come here first, so what is sent on is the newest of each. */
+  async function carryOut(plan) {
+    const results = [];
+    const gets = plan.filter((c) => c.to === sum.here);
+    for (const machine of new Set(gets.flatMap((c) => c.from))) {
+      results.push(...(await copy(machine, gets.filter((c) => c.from.includes(machine)).map((c) => c.document), 'get')));
     }
-    return failed;
+    if (plan.length === gets.length) return results;
+    for (const { machine, documents } of agreedSends(plan, sum, await look())) {
+      results.push(...(await copy(machine, documents, 'send')));
+    }
+    return results;
   }
 
-  function ask(title, consequences, label, work) {
-    const summary = [...new Set(consequences.filter(Boolean))].join(' ');
-    if (!summary) return work();
-    return onRequestConfirm({ title, summary, confirmLabel: label, danger: false, onConfirm: work });
+  function ask(id, title, label, plan) {
+    const work = () => act(id, () => carryOut(plan));
+    const lines = describePlan(plan, sum);
+    if (!lines.length) return work();
+    return onRequestConfirm({ title, summary: html`<${Lines} of=${lines} />`, confirmLabel: label, danger: false, onConfirm: work });
   }
-
-  function onSettleAll() {
-    const consequences = sum.machines.flatMap(({ machine, rows }) => [
-      syncConsequence(rows.filter((r) => r.move === 'get').map((r) => r.document), machine, sum.here),
-      syncConsequence(rows.filter((r) => r.move === 'send').map((r) => r.document), sum.here, machine),
-    ]);
-    ask('Make them all the same?', consequences, 'Make the same', () => act('all', settleAll));
+  function settle(machine, row) {
+    const title = `${ROW_LABELS[row.move]} ${row.title.toLowerCase()}${row.move === 'send' ? ` to ${machine}` : row.move === 'get' ? ` from ${machine}` : ''}?`;
+    ask(`${machine}:${row.document}`, title, ROW_LABELS[row.move], planRow(sum, machine, row));
   }
-
-  function settleOne(machine, row, move, options) {
-    return act(`${machine}:${row.document}`, () => copy(machine, [row.document], move, options));
-  }
-  function settle(machine, row, move) {
-    const [from, to] = move === 'get' ? [machine, sum.here] : [sum.here, machine];
-    ask(`${row.title}: use the copy on ${from}?`, [syncConsequence([row.document], from, to)], 'Use this copy', () => settleOne(machine, row, move));
+  function keep(machine, row, move) {
+    setChoosing(null);
+    act(`${machine}:${row.document}`, () => copy(machine, [row.document], move, { force: true }));
   }
 
   if (!sum && !error) return html`<div class="manage"><${Waiting}>Comparing…<//></div>`;
+  const hasOpenDevices = (machine) =>
+    sum.machines.some((m) => m.machine === machine && m.rows.some((r) => r.document === 'devices.toml'));
   const maySettle = allowedSet ? allowedSet.has('fleet.sync') : true;
-  const open = sum ? sum.movable + sum.undecided : 0;
+  const open = sum ? sum.open : 0;
+  const plan = sum ? planSync(sum) : [];
   const broken = sum ? sum.machines.flatMap((m) => m.rows).filter((r) => r.move === 'failed').length : 0;
   const alone = sum && sum.machines.length + sum.same.length + sum.unreachable.length === 0;
 
   return html`
     <div class="manage">
-      <${Outcome} of=${error || failures[0]}>
+      <${Outcome} of=${error || said[0]}>
         ${error ? html`<${Notice} error=${error} onRetry=${refresh} />` : null}
-        ${failures.map(
-          (f) => html`<${Notice} key=${`${f.machine}:${f.document}`}
-            title=${`${documentTitle(f.document)} on ${f.machine} stayed as it was`} hint=${plainErrorMessage(f.error, '', { technical })} technical=${true} />`,
+        ${said.map(
+          (r) => html`<${Notice} key=${r.title} title=${r.title} kind=${r.bad ? 'bad' : 'neutral'}
+            hint=${r.error ? plainErrorMessage(r.error, '', { technical }) : r.hint} technical=${true} />`,
         )}
       <//>
       ${alone
@@ -116,9 +120,10 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
               <${Headline}
                 level=${open || broken ? 'warn' : 'ok'}
                 busy=${busy !== null}
-                action=${maySettle && sum.movable > 0
+                action=${maySettle && plan.length > 0
                   ? html`<button type="button" class="btn primary" disabled=${busy !== null}
-                      aria-busy=${busy === 'all' ? 'true' : undefined} onClick=${onSettleAll}>
+                      aria-busy=${busy === 'all' ? 'true' : undefined}
+                      onClick=${() => ask('all', 'Make them all the same?', 'Make the same', plan)}>
                       Make the same
                     </button>`
                   : null}
@@ -143,7 +148,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
             <div class="list">
               ${rows.map((row) => {
                 const id = `${machine}:${row.document}`;
-                const label = row.move === 'send' ? 'Send' : row.move === 'get' ? 'Get' : 'Choose…';
+                const label = ROW_LABELS[row.move];
                 return html`
                   <div key=${id} class="row">
                     <span class="body">
@@ -155,7 +160,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
                           <button type="button" class="btn small" disabled=${busy !== null}
                             aria-busy=${busy === id ? 'true' : undefined}
                             aria-label=${`${label} ${row.title}, ${machine}`}
-                            onClick=${() => (row.move === 'choose' ? setChoosing({ machine, row }) : settle(machine, row, row.move))}>
+                            onClick=${() => (row.move === 'choose' ? setChoosing({ machine, row }) : settle(machine, row))}>
                             ${label}
                           </button>
                         `
@@ -171,6 +176,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
       ${sum
         ? html`<${Gaps} machines=${[]} reads=${new Map()}>
             ${sum.unreachable.length ? html`<p>${joinNames(sum.unreachable)} ${sum.unreachable.length === 1 ? 'is' : 'are'} off.</p>` : null}
+            ${sum.oddNames.map((line) => html`<p key=${line}>${line}</p>`)}
             ${sum.same.length && open + broken > 0 ? html`<p>${joinNames(sum.same)} ${sum.same.length === 1 ? 'has' : 'have'} the same settings as ${sum.here}.</p>` : null}
           <//>`
         : null}
@@ -178,14 +184,16 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
       ${choosing
         ? html`
             <${Sheet} title=${`Which ${choosing.row.title.toLowerCase()}?`} onClose=${() => setChoosing(null)} className="manage-sheet">
-              <p>Changed on ${sum.here} and on ${choosing.machine}. The other copy is replaced and kept as a backup.${choosing.row.document === 'devices.toml' ? ' Every device in the copy you keep gets into both.' : ''}</p>
+              <p>
+                Changed on ${sum.here} and on ${choosing.machine}. The other copy is replaced and kept as a backup.
+                ${choosing.row.document === 'policy.toml' ? ' Both then follow the roles you keep.' : ''}
+                ${choosing.row.document === 'policy.toml' && hasOpenDevices(choosing.machine) ? ' A device that only the other one knows loses its access there until you share the paired devices.' : ''}
+                ${sum.renames[choosing.machine] ? ` If you keep ${sum.here}, ${describeRename(sum.renames[choosing.machine], choosing.machine)}` : ''}
+              </p>
               <div class="actions">
                 ${[['send', sum.here], ['get', choosing.machine]].map(
                   ([move, from]) => html`
-                    <button key=${move} type="button" class="btn" onClick=${() => {
-                      setChoosing(null);
-                      settleOne(choosing.machine, choosing.row, move, { force: true });
-                    }}>Keep ${from}</button>
+                    <button key=${move} type="button" class="btn" onClick=${() => keep(choosing.machine, choosing.row, move)}>Keep ${from}</button>
                   `,
                 )}
               </div>

@@ -1,7 +1,7 @@
 // Your tools: commands saved under a name, which every door of Legion can then run.
 
 import { html, useRef, useState } from '../../vendor/preact-htm.js';
-import { buildToolDefinition, parseAsks, toolDisplayName, toToolName } from '../../lib/manage.js';
+import { buildToolDefinition, parseAsks, toCommandLine, toolDisplayName, toToolName } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
 import { ToolDetail } from '../tools.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
@@ -9,11 +9,11 @@ import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRe
 // The words for what a tool may do decide which roles may run it, so they are said plainly.
 const EFFECTS = [
   { value: 'read', label: 'Only looks', detail: 'Everyone who may look can run it' },
-  { value: 'write', label: 'Changes files' },
+  { value: 'write', label: 'Changes files', detail: 'Everyone who may change files can run it' },
   { value: 'exec', label: 'Does more', detail: 'Only for those who may run commands' },
-  { value: 'destroy', label: 'Deletes something', detail: 'Asks before it runs' },
-  { value: 'power', label: 'Switches a machine off', detail: 'Asks before it runs' },
-  { value: 'admin', label: 'Changes Legion itself' },
+  { value: 'destroy', label: 'Deletes something', detail: 'Only for those who may delete' },
+  { value: 'power', label: 'Switches a machine off', detail: 'Only for those who may switch it off' },
+  { value: 'admin', label: 'Changes Legion itself', detail: 'Only for owners' },
 ];
 
 export function CustomToolsScreen(props) {
@@ -138,7 +138,9 @@ export function CustomToolsScreen(props) {
               ? () =>
                   onRequestConfirm({
                     title: `Remove ${toolDisplayName(editing.shown.name)}?`,
-                    summary: `It is gone from ${editing.machine}, and other machines keep their copy.`,
+                    summary: machines.length > 1
+                      ? `It is gone from ${editing.machine}. A copy on another machine stays, and comes back when settings are shared.`
+                      : `It is gone from ${editing.machine}.`,
                     confirmLabel: 'Remove',
                     async onConfirm() {
                       await link.call('ext.remove', { name: editing.shown.name }, { on: editing.machine });
@@ -160,7 +162,7 @@ function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemov
   const [machine, setMachine] = useState(first);
   const [title, setTitle] = useState(shown ? toolDisplayName(shown.name) : '');
   const [description, setDescription] = useState(shown?.description || '');
-  const [command, setCommand] = useState(shown?.cmd || (shown?.run || []).join(' '));
+  const [command, setCommand] = useState(shown?.cmd || toCommandLine(shown?.run || []));
   const [asks, setAsks] = useState(Object.keys(shown?.params || {}).join(', '));
   const [effect, setEffect] = useState(shown?.effect || 'exec');
   const name = shown ? shown.name : toToolName(title);
@@ -168,7 +170,7 @@ function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemov
   const values = parseAsks(asks);
   return html`
     <${FormSheet}
-      title=${shown ? toolDisplayName(shown.name) : 'New tool'}
+      title=${shown ? `${toolDisplayName(shown.name)} on ${machine}` : 'New tool'}
       submit="Save"
       ready=${Boolean(name && description.trim() && command.trim() && !clash)}
       onClose=${onClose}

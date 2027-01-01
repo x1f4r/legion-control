@@ -31,7 +31,7 @@ import {
 //   mac       - studio answers as an Apple-silicon Mac: shared graphics memory, fans not reported
 //   perrole   - owner on pi, observer on tower (roles differ per machine)
 //   disks     - tower reports four disks, one of them almost full
-//   calm, slowly - see mock-manage.js
+//   calm, slowly, spread - see mock-manage.js
 //   rejectparts - every node lists `parts` on sys.info but refuses it, as a node from before it did
 //
 // Tests can set window.__LEGION_MOCK_FAIL_TOOLS__ to a list of tool names that then fail ("sys.info",
@@ -827,6 +827,13 @@ export function createMockLink(mode = '') {
     },
   ];
   let pendingInvites = [];
+  /** What device.set and device.remove say about the other machines. */
+  const pushedToFleet = (from) =>
+    Object.fromEntries(
+      Object.entries(machines)
+        .filter(([m]) => m !== from)
+        .map(([m, { reachable }]) => [m, reachable ? { status: 'synced' } : { status: 'not_reached', reason: 'It did not answer.' }]),
+    );
   // Every way a device on the list can need a look, and an invite nobody has used yet.
   if (flags.has('requests')) {
     const odd = (n, over) => ({
@@ -841,7 +848,7 @@ export function createMockLink(mode = '') {
     });
     incomingDevices = [
       ...incomingDevices,
-      odd(1, { name: 'Kitchen tablet', quarantined: true, paired_on: 'pi', status: 'quarantined: let in by a device that was removed' }),
+      odd(1, { name: 'Kitchen tablet', role: 'nobody', quarantined: true, paired_on: 'pi', status: 'quarantined: let in by a device that was removed' }),
       odd(2, { name: 'Old phone', unconfirmed: true }),
       odd(3, { name: 'Test laptop', role: 'nobody', status: 'conflicting role updates' }),
       odd(4, { name: 'Build box', foreign: true, home: '/home/me/.legion-test' }),
@@ -1731,27 +1738,11 @@ export function createMockLink(mode = '') {
             machine: name,
           };
         }
-        if (args?.document === 'policy.toml') {
-          return {
-            exists: true,
-            document: 'policy.toml',
-            content: [
-              'default = "nobody"',
-              '',
-              '[principals.phone]',
-              'role = "operator"',
-              '',
-              '[roles.observer]',
-              'allow = ["effect:read"]',
-              '',
-              '[roles.editor]',
-              'allow = ["effect:read", "effect:write"]',
-              '',
-              '[roles.operator]',
-              'allow = ["effect:read", "effect:write", "effect:exec", "effect:power"]',
-              '',
-            ].join('\n'),
-          };
+        if (args?.document === 'devices.toml') {
+          const list = incomingDevices.filter((d) => d.id);
+          // Who waits for approval has no role to show, and the one on file is what an approval gives.
+          const role = (d) => (d.quarantined ? 'operator' : d.role);
+          return { exists: true, document: 'devices.toml', content: list.map((d) => `[devices.${d.id}]\nname = "${d.name}"\nrole = "${role(d)}"\n`).join('\n') };
         }
         return { exists: false, document: args?.document || '' };
       }
@@ -1818,6 +1809,7 @@ export function createMockLink(mode = '') {
           hosts: [`${name}.example.ts.net`],
           port: 22,
           user: 'me',
+          fleet_peers: Object.keys(machines).filter((m) => m !== name),
         };
       }
       case 'device.set': {
@@ -1827,18 +1819,13 @@ export function createMockLink(mode = '') {
           ...device,
           name: args.rename || device.name,
           role: args.role || device.role,
-          ...(args.confirm ? { quarantined: false, status: undefined } : {}),
+          ...(args.confirm ? { quarantined: false, status: undefined, role: 'operator' } : {}),
           ...(args.role ? { status: undefined } : {}),
         };
         incomingDevices = incomingDevices.map((d) => (d === device ? next : d));
-        return { id: next.id, name: next.name, principal: next.principal, role: next.role };
+        const fleet = args.role || args.rename ? { fleet: pushedToFleet(name) } : {};
+        return { id: next.id, name: next.name, principal: next.principal, role: next.role, confirmed: Boolean(args.confirm), ...fleet };
       }
-      case 'fleet.sync':
-        return {
-          results: Object.fromEntries(
-            (args?.machines || []).map((m) => [m, { 'devices.toml': { status: 'pushed' } }]),
-          ),
-        };
       case 'device.remove': {
         if (args?.name) {
           incomingDevices = incomingDevices.filter((d) => d.name !== args.name);

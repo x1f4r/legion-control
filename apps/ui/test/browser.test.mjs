@@ -945,8 +945,10 @@ fleetConnectionsTest('paired machines, a changed identity, and Review', async ({
   await machineRow('studio').click();
   await p.getByText('studio does not know this device yet').waitFor();
   await p.getByRole('button', { name: 'Share device list' }).click();
+  await p.locator('.sheet').getByText('Every device paired with tower gets the same access to studio.').waitFor();
+  await p.locator('.sheet').getByRole('button', { name: 'Share', exact: true }).click();
   await p.getByText('tower shared its device list with studio.').waitFor();
-  const syncCall = await p.evaluate(() => window.__LEGION_MOCK_CALLS__.find((c) => c.tool === 'fleet.sync'));
+  const syncCall = await p.evaluate(() => window.__LEGION_MOCK_CALLS__.find((c) => c.tool === 'fleet.sync' && c.args.direction === 'push'));
   assert.deepEqual(syncCall, {
     tool: 'fleet.sync',
     args: { direction: 'push', documents: ['devices.toml'], machines: ['studio'] },
@@ -3028,9 +3030,18 @@ fleetConnectionsTest('the devices let in: what each needs, and changing what one
   await p.getByText('Invite, 12 min left').waitFor({ state: 'hidden' });
   assert.deepEqual((await lastCall('device.remove')).args, { id: 'inv-mock-waiting' });
 
-  // A device another machine let in stays out until it is allowed here.
+  // A device another machine let in stays out until it is allowed here. What it would get may be
+  // everything when that cannot be read, so it is asked for in so many words.
+  await p.evaluate(() => { window.__LEGION_MOCK_FAIL_TOOLS__ = ['config.read']; });
+  await device('Kitchen tablet').click();
+  await p.getByText('Access once allowed').locator('..').getByText('Could not be read').waitFor();
+  await p.getByLabel('Allow full owner access').waitFor();
+  assert.ok(await p.getByRole('button', { name: 'Allow', exact: true }).isDisabled());
+  await p.evaluate(() => { window.__LEGION_MOCK_FAIL_TOOLS__ = []; });
+  await p.goBack();
   await device('Kitchen tablet').click();
   await p.getByText('It cannot use tower until you allow it.').waitFor();
+  await p.getByText('Access once allowed').locator('..').getByText('Operate').waitFor();
   await p.getByRole('button', { name: 'Allow', exact: true }).click();
   await p.getByText('Needs approval').waitFor({ state: 'hidden' });
   assert.deepEqual((await lastCall('device.set')).args, { id: '1'.repeat(32), confirm: true });
@@ -3055,6 +3066,7 @@ fleetConnectionsTest('the devices let in: what each needs, and changing what one
     rename: 'spare-phone',
     role: 'observer',
   });
+  await p.getByText('laptop and nas did not get this yet').waitFor();
 
   // Removing one asks first and says what it costs.
   await p.getByRole('button', { name: 'Remove' }).click();

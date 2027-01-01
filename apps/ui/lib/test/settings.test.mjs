@@ -27,10 +27,12 @@ import {
   isPairingId,
   isReservedNameConnection,
   isRoleOwnerStrength,
+  missedByFleet,
   normalizeNodeRoles,
   normalizeSettings,
   parsePolicyForInvite,
   readSettings,
+  recordedDeviceRole,
   shortAccess,
   splitRoleDescription,
   summarizeInvitedDeviceFleet,
@@ -350,6 +352,19 @@ test('formatDeviceRemovedNotice never lists fleet machines for a local-only devi
     { removed: true, still_trusted_by: ['pi'] },
   );
   assert.ok(notice && notice.includes('pi') && notice.includes('My phone'));
+  assert.equal(
+    formatDeviceRemovedNotice({ name: 'My phone' }, { sessions_not_ended: true, jobs_left_running: ['a', 'b'] }),
+    'What My phone has open now could not be closed. 2 jobs it started still run.',
+  );
+});
+
+test('a device that waits says what it gets, and a change which machines missed it', () => {
+  const toml = '[devices.aa]\nname = "a"\nrole = "owner"\n\n[devices.bb]\nname = "b"\n\n[removed.cc]\nrole = "editor"\n';
+  assert.equal(recordedDeviceRole(toml, 'aa'), 'owner');
+  assert.equal(recordedDeviceRole(toml, 'bb'), '', 'not the role of the one after it');
+  assert.equal(recordedDeviceRole(toml, 'dd'), '');
+  const fleet = { pi: { status: 'synced' }, den: { status: 'not_reached' }, nas: { status: 'partial' } };
+  assert.deepEqual(missedByFleet({ fleet }), ['den', 'nas']);
 });
 
 test('formatPairSyncNotice describes synced and pending fleet machines without leaking tool names in plain mode', () => {
@@ -559,6 +574,9 @@ allow = ["effect:read", "effect:exec"]
   assert.match(describePolicyRolePlain('helper', policy), /allows running commands/);
   assert.equal(roles.find((r) => r.name === 'owner').ownerStrength, true);
   assert.equal(roles.find((r) => r.name === 'observer').ownerStrength, false);
+  // One admin tool is a way to more, so the node asks for the owner's word there too.
+  const keeper = parsePolicyForInvite('[roles.keeper]\nallow = ["token.add"]\n');
+  assert.equal(extractInviteRoles(keeper, null, { tools: [{ name: 'token.add', effect: 'admin' }] })[0].ownerStrength, true);
 
   const summary = summarizeInvitedDeviceFleet(
     {

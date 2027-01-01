@@ -4,7 +4,8 @@ import { html, useState } from '../../vendor/preact-htm.js';
 import { describeTokenExpiry, describeTokenRights } from '../../lib/manage.js';
 import { formatRelativeTime } from '../../lib/format.js';
 import { CopyButton, Notice, QrCode, Sheet } from '../common.js';
-import { grantRole } from './access.js';
+import { OwnerSwitch } from '../connection-parts.js';
+import { readPrincipalRoles, withAccess } from './access.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, useRoles, Waiting } from './parts.js';
 
 const LASTS = [
@@ -77,7 +78,7 @@ export function TokensScreen(props) {
         : null}
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />
       ${adding
-        ? html`<${TokenForm} link=${link} tools=${tools} places=${places} node=${nodeInfo?.node}
+        ? html`<${TokenForm} link=${link} tools=${tools} places=${places} many=${machines.length > 1} node=${nodeInfo?.node}
             taken=${Object.fromEntries(groups.map((g) => [g.machine, g.tokens.map((t) => t.name)]))}
             onClose=${() => setAdding(false)}
             onDone=${(machine, token) => {
@@ -91,32 +92,41 @@ export function TokensScreen(props) {
   `;
 }
 
-function TokenForm({ link, tools, places, node, taken, onClose, onDone }) {
+function TokenForm({ link, tools, places, many, node, taken, onClose, onDone }) {
   const [machine, setMachine] = useState(places.includes(node) ? node : places[0]);
   const [name, setName] = useState('');
   const [lasts, setLasts] = useState('30');
   const [role, setRole] = useState(null);
+  const [allowOwner, setAllowOwner] = useState(false);
   const { roles, options, error, readRoles } = useRoles({ link, machine, tools });
   const chosen = (roles || []).some((r) => r.name === role) ? role : roles?.[0]?.name || null;
+  const strong = Boolean(roles?.find((r) => r.name === chosen)?.ownerStrength);
   const problem = (taken[machine] || []).includes(name) ? `${machine} already has a token called ${name}` : null;
 
   return html`
     <${FormSheet}
       title="Make a token"
       submit="Make it"
-      ready=${Boolean(name && chosen && !problem)}
+      ready=${Boolean(name && chosen && !problem && (!strong || allowOwner))}
       onClose=${onClose}
       onSubmit=${async () => {
-        const principal = await grantRole(link, machine, 'token', name, chosen);
+        // The name as it is: another token's would share, or change, what that one may do.
+        const principal = chosen === 'owner' ? 'owner' : `token:${name}`;
         const args = { name, principal };
         if (lasts) args.expires_days = Number(lasts);
-        if (principal === 'owner' || roles.find((r) => r.name === chosen)?.ownerStrength) args.allow_owner = true;
-        onDone(machine, await link.call('token.add', args, { on: machine }));
+        if (strong) args.allow_owner = true;
+        const used = (m) => ({ code: 'conflict', message: `${name} was used on ${m} before, with other rights.`, hint: 'Choose another name.', machine: m });
+        for (const [m, has] of await readPrincipalRoles(link, chosen === 'owner' ? [] : places, principal)) if (has !== chosen) throw used(m);
+        const made = await withAccess({ link, machine, principal, role: chosen, taken: used(machine) }, () => link.call('token.add', args, { on: machine }));
+        onDone(machine, made);
       }}
     >
       <${TextField} label="Name" value=${name} placeholder="work-laptop" problem=${problem}
         onInput=${(v) => setName(v.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, ''))} />
-      <${SelectField} label="Opens" value=${machine} options=${places.map((m) => ({ value: m, label: m }))} onChange=${setMachine} />
+      <${SelectField} label="Opens" value=${machine} options=${places.map((m) => ({ value: m, label: m }))} onChange=${(next) => {
+          setMachine(next);
+          setAllowOwner(false);
+        }} />
       <div class="field">
         <span id="token-lasts">Works for</span>
         <div class="seg" role="group" aria-labelledby="token-lasts">
@@ -127,8 +137,16 @@ function TokenForm({ link, tools, places, node, taken, onClose, onDone }) {
       </div>
       ${error
         ? html`<${Notice} error=${error} onRetry=${readRoles} />`
-        : roles
-          ? html`<${ChoiceList} label="May" options=${options} value=${chosen} onChange=${setRole} />`
+        : roles?.length === 0
+          ? html`<p>Only an owner can make a token.</p>`
+          : roles
+          ? html`
+              <${ChoiceList} label=${chosen === 'owner' && many ? 'On every machine it may' : `On ${machine} it may`} options=${options} value=${chosen} onChange=${(next) => {
+                setRole(next);
+                setAllowOwner(false);
+              }} />
+              ${strong ? html`<${OwnerSwitch} checked=${allowOwner} onChange=${setAllowOwner} />` : null}
+            `
           : html`<${Waiting}>Reading the roles…<//>`}
     <//>
   `;
