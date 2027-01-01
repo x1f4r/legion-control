@@ -449,6 +449,21 @@ accessTest('a command says only what it will do while it starts and runs', DESK,
   await page.getByRole('button', { name: /^Follow output of / }).waitFor();
 });
 
+accessTest('a tool starts from its fields only, and nothing in it changes while it runs', DESK, async (page, open) => {
+  await open('#/actions/all/exec.run', 'multi,tech');
+  await page.locator('#tool-target-on').selectOption('multi');
+  await page.locator('#arg-cmd').fill('ls');
+  await holdAnswer(page, 'exec.run');
+  await page.getByLabel('Edit arguments as raw JSON').press('Enter');
+  const stop = page.getByRole('button', { name: 'Stop', exact: true });
+  await page.waitForTimeout(200);
+  assert.equal(await stop.count(), 0, 'a switch beside the fields runs nothing');
+  await page.locator('#arg-cmd').press('Enter');
+  await stop.waitFor();
+  assert.equal(await page.locator('[data-typed] :is(input, select, textarea, .chip-btn):enabled').count(), 0);
+  await letAnswer(page, 'exec.run');
+});
+
 accessTest('Send to works by keyboard, and choosing a folder keeps the place', DESK, async (page, open) => {
   const focused = (selector) => page.waitForFunction((s) => document.activeElement?.matches(s), selector);
   await open('#/files/tower/~');
