@@ -9,7 +9,6 @@ import {
   formatClock,
   formatDay,
   formatDeviceTransferTitle,
-  formatMachineDetailSubtitle,
   formatMachineStatusPhrase,
   formatMachinesHeaderSubtitle,
   formatMoment,
@@ -144,10 +143,6 @@ test('machine status phrases and header subtitle read in plain words', () => {
   assert.equal(formatMachineStatusPhrase({ reachable: false, lastSeenAt: null }, now), 'Off');
 
   assert.equal(
-    formatMachineDetailSubtitle({ reachable: true, busy: true, sys: { uptime_s: 11 * 3600 } }),
-    'Busy, on for 11 hours',
-  );
-  assert.equal(
     formatMachinesHeaderSubtitle([
       { reachable: true },
       { reachable: true },
@@ -186,20 +181,7 @@ test('describePlainPermissions summarizes cleanly', () => {
   );
 });
 
-test('wakePending phrases, dry-run summaries, refusal splitting, and roles read plainly', () => {
-  assert.equal(
-    formatMachineStatusPhrase({ reachable: false, lastSeenAt: null }, Date.now(), { wakePending: true }),
-    'Wake sent, waiting for it to answer',
-  );
-  assert.equal(
-    formatMachineDetailSubtitle({ reachable: false, lastSeenAt: null }, Date.now(), { wakePending: true }),
-    'Wake sent, waiting for it to answer',
-  );
-  assert.equal(
-    formatMachineStatusPhrase({ reachable: true, busy: false, runningJobs: 0 }, Date.now(), { wakePending: true }),
-    'Idle',
-  );
-
+test('roles read plainly', () => {
   assert.equal(describeRolePlain('owner'), 'do everything on this machine');
   assert.equal(describeRolePlain('operator'), 'do everything except change permissions');
   assert.equal(describeRolePlain('observer'), 'look only');

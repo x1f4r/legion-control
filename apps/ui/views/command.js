@@ -2,6 +2,7 @@
 
 import { html, useEffect, useRef } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
+import { sayLate } from './kept.js';
 import { friendlyJobName, machineRefused } from '../lib/activity.js';
 import { formatDurationMs } from '../lib/format.js';
 import { unavailableReason } from '../lib/schema.js';
@@ -11,13 +12,15 @@ const FOLLOW_PX = 48;
 
 const ENDINGS = { timed_out: 'Timed out', cancelled: 'Stopped' };
 
+/** A command ended by a signal has no exit code, so how it went is its status and nothing else. */
+const wentWrong = (entry) => ['failed', 'timed_out', 'error'].includes(entry.status);
+
 /** How a command went, for the end of its line. One that worked says only how long it took. */
 export function runMeta(entry, technical) {
   const took = entry.durationMs != null ? formatDurationMs(entry.durationMs) : '';
-  const failed = entry.exitCode != null && entry.exitCode !== 0;
-  const word =
-    ENDINGS[entry.status] ||
-    (technical && entry.exitCode != null ? `exit ${entry.exitCode}` : failed ? 'Failed' : '');
+  const code =
+    entry.exitCode != null ? `exit ${entry.exitCode}` : entry.signal != null ? `signal ${entry.signal}` : '';
+  const word = ENDINGS[entry.status] || (technical && code) || (entry.status === 'failed' ? 'Failed' : '');
   return [word, took].filter(Boolean).join(', ');
 }
 
@@ -26,8 +29,9 @@ function runSaid(entry) {
   if (!entry) return '';
   if (entry.status === 'running') return 'Running';
   if (entry.jobId) return 'Started';
-  if (entry.exitCode) return `Failed with exit code ${entry.exitCode}`;
-  return ENDINGS[entry.status] || (entry.status === 'error' ? 'Failed' : 'Done');
+  if (ENDINGS[entry.status]) return ENDINGS[entry.status];
+  if (!wentWrong(entry)) return 'Done';
+  return entry.exitCode ? `Failed with exit code ${entry.exitCode}` : 'Failed';
 }
 
 export function CommandComposer({
@@ -45,6 +49,7 @@ export function CommandComposer({
 }) {
   const abortRef = useRef(null);
   const inputRef = useRef(null);
+  const hereRef = useRef(null);
   // How far back in this machine's history the line is, and what was typed before going there.
   const historyRef = useRef({ at: 0, typed: '' });
   const onStateChange = (patch) => setDraft(machine.name, patch);
@@ -53,11 +58,15 @@ export function CommandComposer({
   const on = machine.name;
 
   useEffect(() => {
+    hereRef.current = machine.name;
     historyRef.current = { at: 0, typed: '' };
     // Arrow keys on the sections pass by here, so they keep the focus.
     const passing = document.activeElement?.matches('[role="tab"]:focus-visible');
     if (autoFocus && !passing) inputRef.current?.focus({ preventScroll: true });
-    return () => abortRef.current?.abort();
+    return () => {
+      hereRef.current = null;
+      abortRef.current?.abort();
+    };
   }, [machine.name]);
 
   if (!canExec && !canJob) return null;
@@ -67,6 +76,7 @@ export function CommandComposer({
   const jobName = state?.jobName || '';
   const running = Boolean(state?.running);
 
+  /** Whether it started. Someone who went on while the machine woke up hears why it did not. */
   async function startJob(trimmed, name) {
     onStateChange({ running: true, error: null });
     try {
@@ -82,8 +92,11 @@ export function CommandComposer({
         at: Date.now(),
       });
       onStateChange({ cmd: '', jobName: '', running: false, error: null });
+      return true;
     } catch (err) {
       onStateChange({ running: false, error: err });
+      if (hereRef.current !== on) sayLate(`The command did not start on ${on}.`, err);
+      return false;
     }
   }
 
@@ -133,6 +146,7 @@ export function CommandComposer({
             ],
         status: res.timed_out ? 'timed_out' : res.exit_code === 0 ? 'succeeded' : 'failed',
         exitCode: res.exit_code ?? null,
+        signal: res.signal ?? null,
         durationMs: res.duration_ms ?? 0,
       }));
     } catch (err) {
@@ -268,7 +282,6 @@ function Run({ entry, machine, technical, onOpenJob }) {
   const chunks = entry.chunks || [];
   const running = entry.status === 'running';
   const meta = entry.jobId ? '' : runMeta(entry, technical);
-  const failed = !entry.jobId && (entry.status === 'error' || Boolean(entry.exitCode));
   return html`
     <div class="run">
       <div class="run-head">
@@ -276,7 +289,7 @@ function Run({ entry, machine, technical, onOpenJob }) {
         ${running
           ? html`<span class="run-meta late">Running</span>`
           : meta
-            ? html`<span class=${failed ? 'run-meta failed' : 'run-meta'}>${meta}</span>`
+            ? html`<span class=${wentWrong(entry) ? 'run-meta failed' : 'run-meta'}>${meta}</span>`
             : null}
       </div>
       ${entry.error ? html`<${Notice} error=${entry.error} technical=${technical} />` : null}

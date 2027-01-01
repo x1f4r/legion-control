@@ -45,7 +45,7 @@ function createFakeClock(startMs = 1_000_000) {
   };
 }
 
-function makeHarness({ wakeAfterPings = 2, canWake = true, allowWake = true } = {}) {
+function makeHarness({ wakeAfterPings = 2, canWake = true, allowWake = true, onBackgroundComplete = null } = {}) {
   const clock = createFakeClock();
   const calls = [];
   let pingCount = 0;
@@ -80,6 +80,7 @@ function makeHarness({ wakeAfterPings = 2, canWake = true, allowWake = true } = 
     getMachines: machines,
     getLocalNode: () => 'pi',
     getAllowedSet: () => (allowWake ? new Set(['power.wake', 'fleet.ping']) : new Set(['fleet.ping'])),
+    onBackgroundComplete,
   });
 
   return { clock, calls, controller, setReachable: (v) => { laptopReachable = v; } };
@@ -199,6 +200,19 @@ test('leaving screen forgets opening a screen or files, but keeps transfers and 
   assert.deepEqual(transferResult, { awake: true, woke: true });
   assert.equal(screenOpened, 0);
   assert.equal(transferStarted, 1);
+});
+
+test('only work that started behind another screen is announced', async () => {
+  const announced = [];
+  const { clock, controller } = makeHarness({ onBackgroundComplete: ({ kind }) => announced.push(kind) });
+  const transfer = controller.ensureAwake('laptop', { kind: 'transfer', onContinue: () => {} });
+  const refused = controller.ensureAwake('laptop', { kind: 'command', onContinue: () => false });
+
+  await controller.confirmWake('laptop');
+  controller.leaveScreen();
+  await clock.advance(WAKE_POLL_INTERVAL_MS * 2);
+  await Promise.all([transfer, refused]);
+  assert.deepEqual(announced, ['transfer']);
 });
 
 test('immediate wake starts directly in waking state, fires onWakeSent, and formats continue lines', async () => {

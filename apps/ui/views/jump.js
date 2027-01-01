@@ -8,6 +8,9 @@ import { routeHref } from '../lib/route.js';
 
 const GROUPS = ['Machines', 'Places', 'Actions'];
 
+/** What Enter opens before anything is typed. A finger has no Enter, so nothing is marked for it. */
+const firstMark = () => (window.matchMedia('(pointer: coarse)').matches ? -1 : 0);
+
 export function jumpShortcut() {
   return navigator.platform?.startsWith('Mac') ? '⌘K' : 'Ctrl K';
 }
@@ -26,7 +29,7 @@ export function JumpList({ index, allowedSet, onChoose, onClose = null, autoFocu
   const input = useRef(null);
   const list = useRef(null);
   const [query, setQuery] = useState('');
-  const [at, setAt] = useState(0);
+  const [at, setAt] = useState(firstMark);
   const typed = query.trim();
   const found = useMemo(() => searchJump(index, query), [index, query]);
   const canSearchFiles = typed.length > 0 && (!allowedSet || allowedSet.has('fs.find'));
@@ -57,7 +60,7 @@ export function JumpList({ index, allowedSet, onChoose, onClose = null, autoFocu
     if (e.key === 'Enter') {
       if (options[current]) onChoose(options[current]);
     } else if (count && e.key === 'ArrowDown') setAt((current + 1) % count);
-    else if (count && e.key === 'ArrowUp') setAt((current + count - 1) % count);
+    else if (count && e.key === 'ArrowUp') setAt(current > 0 ? current - 1 : count - 1);
     else return;
     e.preventDefault();
   }
@@ -93,7 +96,7 @@ export function JumpList({ index, allowedSet, onChoose, onClose = null, autoFocu
           aria-controls="jump-list"
           aria-expanded="true"
           aria-autocomplete="list"
-          aria-activedescendant=${options.length ? `jump-${current}` : undefined}
+          aria-activedescendant=${current >= 0 ? `jump-${current}` : undefined}
           autocomplete="off"
           autocapitalize="off"
           enterkeyhint="go"
@@ -102,7 +105,7 @@ export function JumpList({ index, allowedSet, onChoose, onClose = null, autoFocu
           onKeyDown=${keyDown}
           onInput=${(e) => {
             setQuery(e.currentTarget.value);
-            setAt(0);
+            setAt(e.currentTarget.value.trim() ? 0 : firstMark());
           }}
         />
         ${onClose

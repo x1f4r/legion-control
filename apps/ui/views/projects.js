@@ -135,7 +135,9 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
       const job = res?.job || res?.id;
       if (job) return { text: `Started ${task}`, job };
       const said = text || `${res?.stdout || ''}${res?.stderr || ''}`;
-      return { text: said || `${task} finished.`, failed: Boolean(res?.exit_code) };
+      // A task ended by a signal, or stopped for running too long, has no exit code.
+      const failed = Boolean(res?.exit_code || res?.signal || res?.timed_out);
+      return { text: said || `${task} ${failed ? 'did not finish' : 'finished'}.`, failed };
     });
 
   function actionsFor(project) {

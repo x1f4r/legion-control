@@ -321,15 +321,13 @@ export function groupActivity(items, nowMs = Date.now()) {
 /**
  * Plain-word status phrase for a machine card header ("Idle", "Busy, 2 things running", "Busy, agents").
  */
-export function formatMachineStatusPhrase(machine, nowMs = Date.now(), { wakePending = false } = {}) {
+export function formatMachineStatusPhrase(machine, nowMs = Date.now()) {
   if (!machine) return '';
   let phrase = '';
   if (machine.status === 'asking' || machine.asking) {
     phrase = 'Checking…';
   } else if (!machine.reachable) {
-    if (wakePending) {
-      phrase = 'Wake sent, waiting for it to answer';
-    } else if (machine.lastSeenAt) {
+    if (machine.lastSeenAt) {
       const seen = formatRelativeTime(machine.lastSeenAt, nowMs);
       phrase = seen ? `Last on ${seen}` : 'Off';
     } else {
@@ -352,29 +350,6 @@ export function formatMachineStatusPhrase(machine, nowMs = Date.now(), { wakePen
     return phrase ? `This computer, ${phrase.charAt(0).toLowerCase()}${phrase.slice(1)}` : 'This computer';
   }
   return phrase;
-}
-
-/**
- * Plain-word subtitle for a machine's own detail header ("Busy, on for 11 hours", "Idle, on for 41 days").
- */
-export function formatMachineDetailSubtitle(machine, nowMs = Date.now(), { wakePending = false } = {}) {
-  if (!machine) return '';
-  if (machine.status === 'asking' || machine.asking) return 'Checking…';
-  if (!machine.reachable) {
-    if (wakePending) return 'Wake sent, waiting for it to answer';
-    if (machineRefused(machine)) return 'No access';
-    if (machine.lastSeenAt) {
-      const seen = formatRelativeTime(machine.lastSeenAt, nowMs);
-      if (seen) return `Off, last on ${seen}`;
-    }
-    return 'Off';
-  }
-  const lead = machine.busy ? 'Busy' : 'Idle';
-  if (machine.sys?.uptime_s != null) {
-    const up = formatFriendlyUptime(machine.sys.uptime_s);
-    if (up) return `${lead}, on for ${up}`;
-  }
-  return lead;
 }
 
 export function formatFriendlyUptime(seconds) {

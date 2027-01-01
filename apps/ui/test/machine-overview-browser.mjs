@@ -519,16 +519,20 @@ overviewTest('two columns on a wide screen', async ({ url, browser, tracker, err
   await page.getByText('62% of the processor').waitFor({ state: 'attached' });
   const cols = await page.locator('.ov-grid').evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length);
   assert.equal(cols, 2, 'two columns at 1280 wide');
-  await page.locator('.ov-split-using', { hasText: 'Using it now' }).waitFor();
-  await page.locator('.ov-split-now', { hasText: /^Busy, on for 11 hours$/ }).waitFor();
+  // What the machine is doing stands beside its name, not on a line of its own above the columns.
+  const title = page.locator('.split-right .pane-title');
+  const state = title.locator('.machine-state', { hasText: /^Busy, on for 11 hours$/ });
+  await state.waitFor();
+  const titleBox = await title.boundingBox();
+  const stateBox = await state.boundingBox();
+  assert.ok(stateBox.y >= titleBox.y && stateBox.y + stateBox.height <= titleBox.y + titleBox.height + 1, 'the state is in the title line');
   const nowBox = await page.locator('.ov-col-now').boundingBox();
   const sideBox = await page.locator('.ov-col-side').boundingBox();
   assert.ok(Math.abs(nowBox.y - sideBox.y) < 1, 'both columns start on the same line');
-  const usingLabel = await page.locator('.ov-split-using').boundingBox();
+  const usingLabel = await page.locator('.ov-using-label').boundingBox();
   assert.ok(Math.abs(usingLabel.x - sideBox.x) < 1.5, 'the label sits over its column');
   const stripBox = await page.locator('.ov-strip').boundingBox();
-  const programsBox = await page.locator('.ov-col-side .list').first().boundingBox();
-  assert.ok(Math.abs(stripBox.y - programsBox.y) < 1, 'the strip starts level with the program list');
+  assert.ok(Math.abs(stripBox.y - usingLabel.y) < 1, 'the strip starts level with the label of the programs');
 
   const th = page.locator('.ov-th[data-col="memory"]');
   await th.waitFor();

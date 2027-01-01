@@ -5,7 +5,8 @@
 
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Meter, Notice, OlderMachineNote, Sheet, SwipeRow, Trace } from './common.js';
-import { ActivityRow } from './activity.js';
+import { ActivityRow, notStopped, useAction } from './activity.js';
+import { sayLate } from './kept.js';
 import { formatFriendlyRelativeTime } from '../lib/activity.js';
 import { createAttentionTracker } from '../lib/attention.js';
 import { isSealRefusal } from '../lib/errors.js';
@@ -112,13 +113,7 @@ export function overviewAccess(capsStore, machineName, allowedSet = null) {
   };
 }
 
-/** Whether the Overview has a "Using it now" section (the program list or why it is absent). */
-export function overviewShowsPrograms(capsStore, machineName, allowedSet = null) {
-  const access = overviewAccess(capsStore, machineName, allowedSet);
-  return access.procsDenied || (access.procs && access.groupProcs);
-}
-
-// ── The state line on the wide label row ──────────────────────────────────────────────────────
+// ── The state beside the name of an open machine ─────────────────────────────────────────────
 
 const statusByMachine = new Map(); // machine -> { stale, mode, lastFreshAt }
 const statusListeners = new Set();
@@ -157,9 +152,9 @@ function pausedWords() {
   return `Paused. ${isTouchDevice() ? 'Tap' : 'Click'} to update.`;
 }
 
-/** "Busy, on for 3 days" in the split view's label row, or why the values are not fresh. */
-export function OverviewStateFact({ machine, link = null }) {
-  const name = machine?.name;
+/** "Busy, on for 3 days", or why the values on its Overview are not fresh. */
+export function MachineState({ machine, link = null }) {
+  const { name } = machine;
   const [status, setStatus] = useState(() => statusByMachine.get(name) || null);
   useEffect(() => {
     setStatus(statusByMachine.get(name) || null);
@@ -176,24 +171,9 @@ export function OverviewStateFact({ machine, link = null }) {
     ? pausedWords()
     : stale
       ? formatStaleLine(status.lastFreshAt, now)
-      : formatOverviewStateLine(status?.sys || machine?.sys, { busy: machine?.busy });
+      : formatOverviewStateLine(status?.sys || machine.sys, { busy: machine.busy });
   return html`
-    <span class="split-label-text machine-state" role=${paused || stale ? 'status' : undefined}>${text}</span>
-  `;
-}
-
-/** The split view's label row: the machine's state, and "Using it now" over the second column. */
-export function OverviewLabelRow({ machine, link = null, capsStore = null, allowedSet = null }) {
-  const [, setRev] = useState(0);
-  useEffect(() => (capsStore ? capsStore.subscribe(() => setRev((n) => n + 1)) : undefined), [capsStore]);
-  const showPrograms = overviewShowsPrograms(capsStore, machine?.name, allowedSet);
-  return html`
-    <span class=${showPrograms ? 'ov-split-label has-programs' : 'ov-split-label'}>
-      <span class="ov-split-inner">
-        <span class="ov-split-now"><${OverviewStateFact} machine=${machine} link=${link} /></span>
-        ${showPrograms ? html`<span class="ov-split-using split-label-text">Using it now</span>` : null}
-      </span>
-    </span>
+    <span class="machine-state" role=${paused || stale ? 'status' : undefined} title=${text} data-tauri-drag-region>${text}</span>
   `;
 }
 
@@ -261,13 +241,17 @@ function ProgramSheet({
     if (targets.length === 0) return;
     setSending(true);
     setError(null);
+    const late = (err = null) => sayLate(`${shown.name} on ${machine.name} did not stop.`, err);
     try {
       const args = { targets, force };
       const res = capsStore
         ? (await capsStore.call('sys.kill', args, { on })).value
         : await link.call('sys.kill', args, { on });
-      if (!mountedRef.current) return;
       const items = Array.isArray(res?.results) ? res.results : [];
+      if (!mountedRef.current) {
+        if (res?.stopped === false || items.some((i) => i.status === 'still_running' || i.status === 'refused')) late();
+        return;
+      }
       if (items.length === 0) {
         if (res?.stopped === false) {
           setStillTargets(targets);
@@ -303,6 +287,7 @@ function ProgramSheet({
       }
     } catch (err) {
       if (mountedRef.current) setError(err);
+      else late(err);
     } finally {
       if (mountedRef.current) setSending(false);
     }
@@ -826,7 +811,6 @@ export function OverviewTab({
   allowedSet,
   technical,
   wide,
-  hideWideChrome = false,
   wakePending,
   onRegisterRefresh = null,
   onEnsureAwake,
@@ -855,6 +839,7 @@ export function OverviewTab({
   const [leaving, setLeaving] = useState(() => new Set());
   const [twoCol, setTwoCol] = useState(false);
   const [stripShown, setStripShown] = useState(false);
+  const [act, stopNotice] = useAction();
   const pollerRef = useRef(null);
   const rootRef = useRef(null);
   const liveSysRef = useRef(liveSys);
@@ -1110,13 +1095,12 @@ export function OverviewTab({
 
   const statusNow = useNow(stale && mode !== 'paused', link);
 
-  const splitLabel = wide && hideWideChrome;
   const facts = machineFacts(machine, sys, technical);
 
   if (machine.status === 'asking' || machine.asking) {
     return html`
       <div class="overview">
-        ${splitLabel ? null : html`<p class="ov-status"></p>`}
+        ${wide ? null : html`<p class="ov-status"></p>`}
         <${ReadingsPlaceholder} machineName=${machine.name} />
       </div>
     `;
@@ -1229,7 +1213,7 @@ export function OverviewTab({
   }
 
   const nowSection = html`
-    ${splitLabel ? null : html`<p class="ov-status" role=${statusLine ? 'status' : undefined}>${statusLine}</p>`}
+    ${wide ? null : html`<p class="ov-status" role=${statusLine ? 'status' : undefined}>${statusLine}</p>`}
     ${stripText
       ? html`
           <button
@@ -1346,9 +1330,10 @@ export function OverviewTab({
     : null;
 
   const jobsSection =
-    jobsSource.length > 0
+    jobsSource.length > 0 || stopNotice
       ? html`
           <p class="label">Running now</p>
+          ${stopNotice}
           <div class="list">
             ${jobsSource.map(
               (job) => html`
@@ -1364,10 +1349,11 @@ export function OverviewTab({
                   includeMachine=${false}
                   technical=${technical}
                   canCancel=${access.cancel}
-                  onStop=${async (j) => {
-                    await onStopJob(j);
-                    pollerRef.current?.refreshNow({ full: true });
-                  }}
+                  onStop=${(j) =>
+                    act(async () => {
+                      await onStopJob(j);
+                      pollerRef.current?.refreshNow({ full: true });
+                    }, notStopped(j, machine.name))}
                 />
               `,
             )}

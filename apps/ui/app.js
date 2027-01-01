@@ -5,7 +5,6 @@ import { JumpButton, JumpDialog, jumpShortcut } from './views/jump.js';
 import { Icon, IconSprite } from './icons.js';
 import { findActionById, hasManageScreen } from './lib/actions.js';
 import {
-  formatMachineDetailSubtitle,
   formatMachinesHeaderSubtitle,
   friendlyJobName,
 } from './lib/activity.js';
@@ -17,7 +16,7 @@ import {
   refreshFleetProgressive,
   serializeFleetCache,
 } from './lib/fleet.js';
-import { recordFleetLoad } from './lib/machine-monitor.js';
+import { formatMachineStateLine, recordFleetLoad } from './lib/machine-monitor.js';
 import {
   filesFallbackBackRoute,
   folderDisplayName,
@@ -1290,7 +1289,6 @@ function App() {
       refreshAbortRef.current = ctrl;
       refreshInFlightRef.current = true;
       setRefreshing(true);
-      setFleetError(null);
 
       let settled = null;
       const baseSnap = options.initialSnapshot !== undefined ? options.initialSnapshot : snapshotRef.current;
@@ -1314,6 +1312,8 @@ function App() {
           onSettled(finalSnap) {
             if (ctrl.signal.aborted) return;
             settled = finalSnap;
+            // What went wrong is said until the fleet answers again, not taken away by every new try.
+            setFleetError(null);
             if (link.kind !== 'mock') {
               const activeName = nodeInfoRef.current?.node || targetNode.node;
               if (isRealMachineName(activeName)) {
@@ -1331,7 +1331,8 @@ function App() {
           setRefreshing(false);
         }
       }
-      return settled;
+      // Undefined where a newer refresh took over: that one has the answer.
+      return ctrl.signal.aborted ? undefined : settled;
     },
     [link, persistentCache, handleLocalNodeResolved],
   );
@@ -2713,6 +2714,7 @@ function App() {
     showToast('Checking machines');
     triggerLearnInBackground();
     const settled = await refreshFleet(nodeInfoRef.current, { forceOffline: true });
+    if (settled === null) showToast('Could not check the machines.', { tone: 'error' });
     if (!settled) return;
     const all = settled.machines || [];
     const on = all.filter((m) => m.reachable).length;
@@ -2852,7 +2854,7 @@ function App() {
       const dot = m?.status === 'asking' || m?.asking ? 'asking' : !m?.reachable ? 'off' : m.busy ? 'busy' : '';
       return subHeader(route.machine, {
         className: 'with-tabs',
-        fact: m ? formatMachineDetailSubtitle(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }) : null,
+        fact: m ? formatMachineStateLine(m, Date.now(), { wakePending: wakePendingSet.has(m.name) }) : null,
         before: m || !snapshot ? html`<span class=${`dot ${dot}`.trim()} aria-hidden="true"></span>` : null,
         after: html`
           <${PowerButton} machine=${m} />

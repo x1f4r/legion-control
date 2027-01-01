@@ -82,7 +82,9 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
   const [filter, setFilter] = useState('');
   const [openKey, setOpenKey] = useState(null);
   const [busy, setBusy] = useState(null);
+  // Apart from each other: a list that loaded says nothing about the action that failed on a row.
   const [failure, setFailure] = useState(null);
+  const [listError, setListError] = useState(null);
   const [menu, setMenu] = useState(null);
   const logReloadRef = useRef(null);
   const aliveRef = useRef(true);
@@ -102,9 +104,9 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
       seen.set(on, next);
       if (!aliveRef.current) return;
       setList(next);
-      setFailure(null);
+      setListError(null);
     } catch (err) {
-      if (aliveRef.current) setFailure({ key: null, error: err });
+      if (aliveRef.current) setListError(err);
     }
   }
 
@@ -125,10 +127,12 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
       link
         .call('svc.list', { limit: LIST_LIMIT, filter: needle }, { on })
         .then((res) => {
-          if (alive && Array.isArray(res?.services)) setFound(res.services);
+          if (!alive) return;
+          setFound(Array.isArray(res?.services) ? res.services : []);
+          setListError(null);
         })
         .catch((error) => {
-          if (alive) setFailure({ key: null, error });
+          if (alive) setListError(error);
         });
     }, FILTER_WAIT_MS);
     return () => {
@@ -165,6 +169,8 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
     ? all
     : found || all.filter((s) => `${s.name} ${s.description || ''}`.toLowerCase().includes(needle));
 
+  const searching = Boolean(needle && list?.truncated && !found);
+
   // Every row here is a service; only who reads unit names needs the ending.
   const nameOf = (svc) => (technical ? svc.name : svc.name.replace(/\.service$/, ''));
 
@@ -182,13 +188,17 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
             />
           `
         : null}
-      ${failure && failure.key === null ? html`<${Notice} error=${failure.error} onRetry=${list === null ? load : null} />` : null}
+      ${listError ? html`<${Notice} error=${listError} onRetry=${list === null ? load : null} />` : null}
       ${list === null
-        ? failure
+        ? listError
           ? null
           : html`<div class="empty late" role="status">Loading services</div>`
         : shown.length === 0
-          ? html`
+          ? searching
+            ? listError
+              ? null
+              : html`<div class="empty late" role="status">Searching ${machine.name}</div>`
+            : html`
               <div class="empty" role="status">
                 ${needle ? 'No service has that name.' : `${machine.name} has no services to show.`}
               </div>
@@ -206,7 +216,7 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                   const facts = [state, svc.description, technical ? svc.scope : null].filter(Boolean);
                   return html`
                     <div class="item" key=${key}>
-                      <div class="row item-row">
+                      <div class="row item-row item-fold">
                         <button
                           type="button"
                           class="item-open"
@@ -219,25 +229,27 @@ export function ServicesTab({ machine, link, allowedSet, technical, onRegisterRe
                             <span class="sub">${facts.join(', ')}</span>
                           </span>
                         </button>
-                        ${main
-                          ? html`
-                              <button
-                                type="button"
-                                class=${svc.state === 'running' ? 'btn small quiet' : 'btn small'}
-                                aria-label=${`${ACTIONS[main].label} ${nameOf(svc)}`}
-                                disabled=${Boolean(busy)}
-                                onClick=${() => act(main, svc)}
-                              >
-                                ${ACTIONS[main].label}
-                              </button>
-                            `
-                          : null}
                         ${canAct
                           ? html`
-                              <${MoreButton}
-                                label=${`More for ${nameOf(svc)}`}
-                                onOpen=${(anchor) => setMenu({ anchor, svc, rest })}
-                              />
+                              <span class="item-actions">
+                                ${main
+                                  ? html`
+                                      <button
+                                        type="button"
+                                        class=${svc.state === 'running' ? 'btn small quiet' : 'btn small'}
+                                        aria-label=${`${ACTIONS[main].label} ${nameOf(svc)}`}
+                                        disabled=${Boolean(busy)}
+                                        onClick=${() => act(main, svc)}
+                                      >
+                                        ${ACTIONS[main].label}
+                                      </button>
+                                    `
+                                  : null}
+                                <${MoreButton}
+                                  label=${`More for ${nameOf(svc)}`}
+                                  onOpen=${(anchor) => setMenu({ anchor, svc, rest })}
+                                />
+                              </span>
                             `
                           : null}
                       </div>

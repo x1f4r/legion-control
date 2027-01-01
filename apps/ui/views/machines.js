@@ -5,7 +5,6 @@ import { html, useState } from '../vendor/preact-htm.js';
 import { MachineName, Notice, Trace } from './common.js';
 import {
   formatMachineRowState,
-  formatMachineStateLine,
   isSampleCurrent,
   loadHistory,
   machineFigures,
@@ -16,7 +15,7 @@ import { machineRefused } from '../lib/activity.js';
 import { routeHref } from '../lib/route.js';
 import { formatPairSyncNotice } from '../lib/settings.js';
 import { MachineDetail, MachineTabs } from './machine.js';
-import { OverviewLabelRow, useNow } from './machine-overview.js';
+import { MachineState, useNow } from './machine-overview.js';
 import { PowerButton } from './power.js';
 import { SplitView } from './split-view.js';
 
@@ -374,7 +373,6 @@ export function MachinesView({
       ? html`<span class="split-label-text fleet-count">${onMachines.length > 0 ? onWords : offWords}</span>`
       : null;
 
-    const effectiveTab = route.tab && route.tab !== 'more' ? route.tab : 'overview';
     const selectedWakePending = selectedMachine ? Boolean(wakePendingSet?.has(selectedMachine.name)) : false;
     const dotClass = selectedMachine
       ? isAskingMachine(selectedMachine)
@@ -383,27 +381,6 @@ export function MachinesView({
           ? 'dot off'
           : 'dot'
       : 'dot off';
-
-    let rightLabel = null;
-    if (selectedMachine) {
-      if (projects) {
-        rightLabel = html`<h3 class="split-label-text over-rows">Add a project</h3>`;
-      } else if (effectiveTab === 'overview') {
-        // A machine that does not answer has an Overview that says so itself, with what to do about it.
-        rightLabel = selectedMachine.reachable
-          ? html`
-              <${OverviewLabelRow} machine=${selectedMachine} link=${link} capsStore=${capsStore} allowedSet=${allowedSet} />
-            `
-          : null;
-      } else if (selectedMachine.reachable || isAskingMachine(selectedMachine)) {
-        // What is off or refuses says so in the pane.
-        rightLabel = html`
-          <span class="split-label-text over-rows">
-            ${formatMachineStateLine(selectedMachine, Date.now(), { wakePending: selectedWakePending })}
-          </span>
-        `;
-      }
-    }
 
     return html`
       <${SplitView}
@@ -424,14 +401,17 @@ export function MachinesView({
         rightTitle=${selectedMachine
           ? html`
               <span class=${dotClass} aria-hidden="true"></span>
-              <span class="pane-title-text"><${MachineName} name=${selectedMachine.name} /></span>
+              <span class="pane-title-text" data-tauri-drag-region><${MachineName} name=${selectedMachine.name} /></span>
+              ${selectedMachine.reachable
+                ? html`<${MachineState} key=${selectedMachine.name} machine=${selectedMachine} link=${link} />`
+                : null}
             `
           : null}
         rightActions=${selectedMachine ? html`<${PowerButton} machine=${selectedMachine} />` : null}
         rightTools=${selectedMachine
           ? html`<${MachineTabs} machineName=${selectedMachine.name} tab=${route.tab} />`
           : null}
-        rightLabel=${rightLabel}
+        rightLabel=${selectedMachine && projects ? html`<h3 class="split-label-text over-rows">Add a project</h3>` : null}
         onRightRefresh=${onScreenRefresh}
         rightEmpty=${selectedMachine
           ? null
