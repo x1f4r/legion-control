@@ -96,7 +96,7 @@ async function measureSplitGeometry(page) {
 
     function firstVisualChildTop(body) {
       if (!body) return null;
-      const candidates = body.querySelectorAll('.list, .tiles, .meters, .notice, .empty, .split-empty, .card, .field, .out, .actions');
+      const candidates = body.querySelectorAll('.list, .tiles, .meters, .ov-rows, .notice, .empty, .split-empty, .card, .field, .out, .actions');
       for (const el of candidates) {
         const r = el.getBoundingClientRect();
         if (r.width > 0 && r.height > 0) return r.top;
@@ -112,7 +112,7 @@ async function measureSplitGeometry(page) {
       const contentRightEdge = rowRect.left + borderLeft + row.clientWidth;
       const bad = [];
       const els = row.querySelectorAll(
-        'h1, h2, a, button, input, select, textarea, .list, .tiles, .machine, .row, .tile, .split-fact, .split-label-text, .split-label-fact, .where, .machine-state, .tabs, .meters, .notice',
+        'h1, h2, a, button, input, select, textarea, .list, .tiles, .machine, .row, .tile, .split-fact, .split-label-text, .split-label-fact, .where, .machine-state, .tabs, .meters, .ov-rows, .ov-line, .ov-strip, .notice',
       );
       for (const el of els) {
         const r = el.getBoundingClientRect();
@@ -157,23 +157,27 @@ async function measureSplitGeometry(page) {
     const rightLabelFactEl = rightLabelRow?.querySelector('.split-label-fact, .machine-state');
     const leftInput = leftToolsRow?.querySelector('input');
     const rightInput = rightToolsRow?.querySelector('input');
-    const rightListEl = rightBody?.querySelector('.list, .grid, .meters');
+    const rightListEl = rightBody?.querySelector('.list, .grid, .meters, .ov-rows');
 
-    // Check that side-by-side machine metric labels never collide horizontally inside narrow cards.
+    // Check that the three figures of a machine never collide with its state or with each other.
     const statOverlaps = [];
-    for (const stats of document.querySelectorAll('.split-left .stats')) {
-      const cells = Array.from(stats.querySelectorAll('.stat'));
-      for (let i = 0; i < cells.length; i += 1) {
-        const span = cells[i].querySelector('span');
-        if (!span) continue;
-        const cellRect = cells[i].getBoundingClientRect();
-        if (span.scrollWidth > cellRect.width + 1) {
+    for (const line of document.querySelectorAll('.split-left .machine-line')) {
+      const figures = Array.from(line.querySelector('.machine-figures')?.children || []);
+      let left = line.querySelector('.machine-word')?.getBoundingClientRect().right ?? 0;
+      for (const figure of figures) {
+        const range = document.createRange();
+        range.selectNode(figure.lastChild);
+        const text = range.getBoundingClientRect();
+        const cell = figure.getBoundingClientRect();
+        if (text.width > 0 && (text.left < left + 1 || text.width > cell.width + 1)) {
           statOverlaps.push({
-            text: span.textContent?.trim() || '',
-            scrollWidth: span.scrollWidth,
-            cellWidth: Number(cellRect.width.toFixed(1)),
+            text: figure.textContent?.trim() || '',
+            left: Number(text.left.toFixed(1)),
+            after: Number(left.toFixed(1)),
+            cellWidth: Number(cell.width.toFixed(1)),
           });
         }
+        left = Math.max(left, text.right);
       }
     }
 
@@ -380,14 +384,12 @@ const TABS = [
     ready: async (page) => {
       await page.locator('.split-left a.machine', { hasText: 'tower' }).waitFor();
       await page.locator('.split-right h2.pane-title', { hasText: 'tower' }).waitFor();
-      await page.locator('.split-right .list .gauge').first().waitFor();
-      // Counts sit on the section labels they describe ("ON … 3", "OFF … 2").
-      assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'ON');
-      assert.equal(await page.locator('.split-left .split-label-fact').innerText(), '3');
-      assert.equal(
-        await page.locator('.split-left .label-row', { hasText: 'OFF' }).locator('.label-fact').innerText(),
-        '2',
-      );
+      await page.locator('.split-right .ov-line').first().waitFor();
+      // Each section label counts its machines; the legend names the figures once for every row.
+      assert.equal(await page.locator('.split-left .split-label-text').innerText(), '3 on');
+      assert.equal(await page.locator('.split-left .split-label-fact').innerText(), 'Processor, memory, storage');
+      assert.equal(await page.locator('.split-left p.label').innerText(), '2 off');
+      assert.equal(await page.locator('.split-left .machine-figures').count(), 3, 'every machine that is on has its figures');
     },
     expectRightFactAlignedWithList: false,
   },

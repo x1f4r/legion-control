@@ -115,11 +115,11 @@ overviewTest('a busy desktop with four disks', async ({ url, browser, tracker, e
   const { ctx, page } = await openPage(browser, tracker, errors, { clock: true });
   await page.goto(`${url}/?mock=disks#/machines/tower`, { waitUntil: 'domcontentloaded' });
   await tracker.waitForLocator(page.locator('.ov-rows'), 'Overview rows');
-  await page.locator('p.label', { hasText: /^Now$/ }).waitFor();
+  // What the machine is doing comes first, then what it has left.
   assert.deepEqual(await rowLabels(page), [
     'Processor',
-    'Memory',
     'Graphics',
+    'Memory',
     'Graphics memory',
     'Storage',
     'Photos',
@@ -140,6 +140,9 @@ overviewTest('a busy desktop with four disks', async ({ url, browser, tracker, e
   const mainText = await page.locator('main.main').innerText();
   assert.doesNotMatch(mainText, PLAIN_JARGON_RE, `plain mode leaked jargon: ${mainText}`);
   assert.doesNotMatch(mainText, /Temperature|Health/, 'no separate temperature row or Health label');
+
+  // A figure that needs a look stays a word, not only a colour, for someone who listens.
+  assert.match(await page.locator('.ov-line.warn').getAttribute('aria-label'), /^Photos, 38 GB free, 98 percent used$/);
 
   const strip = page.locator('.ov-strip');
   await strip.getByText('Storage almost full on Photos').waitFor();
@@ -164,7 +167,7 @@ overviewTest('a busy desktop with four disks', async ({ url, browser, tracker, e
   await page.locator('button.ov-more', { hasText: '1 more disk' }).click();
   const sheet = page.locator('.sheet');
   await sheet.getByRole('heading', { name: 'Storage on tower' }).waitFor();
-  assert.equal(await sheet.locator('.gauge, .row, .ov-line').count() >= 4, true, 'the sheet lists every disk');
+  assert.equal(await sheet.locator('.ov-line').count(), 4, 'the sheet lists every disk');
   await sheet.getByText('38 GB free of 2 TB').waitFor();
   await sheet.getByText('900 GB free of 1 TB').waitFor();
   await shot(page, 'phone-disks-sheet');
@@ -177,7 +180,7 @@ overviewTest('what a Mac does not report', async ({ url, browser, tracker, error
   const { ctx, page } = await openPage(browser, tracker, errors);
   await page.goto(`${url}/?mock=mac#/machines/studio`, { waitUntil: 'domcontentloaded' });
   await tracker.waitForLocator(page.locator('.ov-rows'), 'studio rows');
-  await page.locator('.ov-line', { hasText: 'Graphics memory' }).getByText('0.8 GB · shared').waitFor();
+  await page.locator('.ov-line', { hasText: 'Graphics memory' }).getByText('0.8 GB, shared').waitFor();
   assert.equal(
     await page.locator('.ov-line', { hasText: 'Graphics memory' }).locator('.meter').count(),
     0,
@@ -185,7 +188,8 @@ overviewTest('what a Mac does not report', async ({ url, browser, tracker, error
   );
   assert.equal(await page.locator('.ov-line', { hasText: 'Fans' }).count(), 0);
   const line = page.locator('button.ov-unreported');
-  await line.getByText('Not reported by studio: processor temperature, fan speed').waitFor();
+  await line.getByText('Processor temperature, fan speed').waitFor();
+  assert.match(await line.innerText(), /^Not reported/);
   await shot(page, 'phone-mac-overview');
   await line.click();
   const sheet = page.locator('.sheet');
@@ -319,7 +323,7 @@ overviewTest('not answering, then recovering', async ({ url, browser, tracker, e
   });
   await resetCalls(page);
   await advance(page, 20_000);
-  const status = page.locator('.ov-status', { hasText: /^Not answering · last update \d+ s ago$/ });
+  const status = page.locator('.ov-status', { hasText: /^Not answering, last update \d+ s ago$/ });
   await tracker.waitForLocator(status, 'stale line');
   assert.equal(await page.locator('.ov-rows.stale-values').count(), 1);
   assert.equal(await page.locator('.ov-programs.stale-values').count(), 1, 'the program list keeps its last values, dimmed');
@@ -516,7 +520,7 @@ overviewTest('two columns on a wide screen', async ({ url, browser, tracker, err
   const cols = await page.locator('.ov-grid').evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length);
   assert.equal(cols, 2, 'two columns at 1280 wide');
   await page.locator('.ov-split-using', { hasText: 'Using it now' }).waitFor();
-  await page.locator('.ov-split-now', { hasText: /Busy · on for 11 hours/ }).waitFor();
+  await page.locator('.ov-split-now', { hasText: /^Busy, on for 11 hours$/ }).waitFor();
   const nowBox = await page.locator('.ov-col-now').boundingBox();
   const sideBox = await page.locator('.ov-col-side').boundingBox();
   assert.ok(Math.abs(nowBox.y - sideBox.y) < 1, 'both columns start on the same line');
@@ -623,6 +627,67 @@ overviewTest('nothing carries over from the last machine', async ({ url, browser
   );
   await ctx.close();
 });
+
+overviewTest('a load line runs on from the list into the Overview and back', async ({ url, browser, tracker, errors }) => {
+  const { ctx, page } = await openPage(browser, tracker, errors, { clock: true });
+  await page.goto(`${url}/?mock#/machines`, { waitUntil: 'domcontentloaded' });
+  const row = page.locator('a.machine', { hasText: 'tower' });
+  await tracker.waitForLocator(row, 'tower row');
+  const points = (scope) =>
+    scope.evaluate((el) =>
+      [...el.querySelector('.trace').querySelectorAll('.trace-line')].reduce(
+        (n, path) => n + path.getAttribute('d').split(/[ML]/).filter(Boolean).length,
+        0,
+      ),
+    );
+  await advance(page, 90_000);
+  const inList = await points(row);
+  assert.ok(inList >= 4, `the list draws every refresh, got ${inList} points`);
+  // The time before the first sample is dotted, never a line that claims to know it.
+  assert.ok((await row.locator('.trace-gap').count()) >= 1);
+
+  await row.click();
+  await tracker.waitForLocator(page.locator('#ov-line-cpu .trace-line').first(), 'processor line');
+  assert.ok((await points(page.locator('#ov-line-cpu'))) >= inList, 'the Overview starts with what the list saw');
+  await advance(page, 60_000);
+  const inOverview = await points(page.locator('#ov-line-cpu'));
+  await page.evaluate(() => {
+    window.location.hash = '#/machines';
+  });
+  await tracker.waitForLocator(row, 'tower row again');
+  assert.ok((await points(row)) >= inOverview - 1, 'and the list keeps what the Overview saw');
+  await ctx.close();
+});
+
+for (const viewport of [DESKTOP, PHONE]) {
+  overviewTest(`an answer moves no row in the list at ${viewport.width}`, async ({ url, browser, tracker, errors }) => {
+    const { ctx, page } = await openPage(browser, tracker, errors, { viewport });
+    await page.addInitScript(() => {
+      let release;
+      const held = new Promise((resolve) => {
+        release = resolve;
+      });
+      window.__releaseFleet = () => release();
+      window.__LEGION_MOCK_CALL_GATE__ = (call) =>
+        JSON.stringify(call).includes('fleet.ping') ? held : undefined;
+    });
+    await page.goto(`${url}/?mock=multi#/machines`, { waitUntil: 'domcontentloaded' });
+    await tracker.waitForLocator(page.locator('.machine.asking').first(), 'machines being asked');
+    const places = () =>
+      page.locator('.fleet .machine').evaluateAll((rows) =>
+        rows.map((row) => {
+          const box = row.getBoundingClientRect();
+          return [row.querySelector('.machine-name').textContent.trim(), Math.round(box.top), Math.round(box.height)];
+        }),
+      );
+    const asked = await places();
+    await page.evaluate(() => window.__releaseFleet());
+    await page.locator('.machine.asking').first().waitFor({ state: 'detached' });
+    await page.locator('a.machine', { hasText: 'studio' }).getByText(/^Storage \d+%$/).waitFor();
+    assert.deepEqual(await places(), asked, 'every row keeps its place and height');
+    await ctx.close();
+  });
+}
 
 for (const viewport of [DESKTOP, PHONE]) {
   overviewTest(`a long program name gives way to its count at ${viewport.width}`, async ({ url, browser, tracker, errors }) => {
