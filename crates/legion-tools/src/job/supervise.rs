@@ -21,10 +21,10 @@ use legion_os::shell::CommandSpec;
 
 use super::platform;
 use super::store::{
-    self, CANCEL_FILE, EXIT_FILE, ExitOutcome, ExitRecord, JobRecord, LOCK_FILE, LOG_FILE,
-    LOG_ROTATED_FILE, MAX_LOG_FILE_BYTES, create_exit_reserve, job_dir, now_rfc3339, read_env_file,
-    read_job_record, read_log_meta, remove_env_file, remove_exit_reserve, validate_job_id,
-    write_exit_record, write_log_meta,
+    self, CANCEL_FILE, ExitOutcome, ExitRecord, JobRecord, LOCK_FILE, LOG_FILE, LOG_ROTATED_FILE,
+    MAX_LOG_FILE_BYTES, create_exit_reserve, is_decided, job_dir, mark_started, now_rfc3339,
+    read_env_file, read_job_record, read_log_meta, remove_env_file, remove_exit_reserve,
+    validate_job_id, write_exit_record, write_log_meta,
 };
 
 /// Hidden CLI subcommand name used when `job.start` re-executes the current binary.
@@ -308,7 +308,7 @@ impl LogSink {
 /// `exit.json`, executes the command without a timeout, streams capped output to `output.log`
 /// (rotating once to `output.log.1`), watches for cancellation, writes `exit.json`, and releases
 /// the lock.
-async fn supervise(state_dir: &Path, id: &str) -> Result<(), String> {
+pub(super) async fn supervise(state_dir: &Path, id: &str) -> Result<(), String> {
     supervise_with_cap(state_dir, id, MAX_LOG_FILE_BYTES).await
 }
 
@@ -336,9 +336,9 @@ async fn supervise_with_cap(state_dir: &Path, id: &str, max_log_bytes: u64) -> R
         }
     };
 
-    // If a forced cancel already finalized the job before the supervisor acquired the lock, do not
-    // run the command.
-    if dir.join(EXIT_FILE).exists() {
+    // If a forced cancel or a failed start already finalized the job before the supervisor acquired
+    // the lock, or another supervisor ran it, do not run the command.
+    if is_decided(&dir) {
         remove_env_file(&dir);
         remove_exit_reserve(&dir);
         let _ = lock.unlock();
@@ -361,6 +361,12 @@ async fn supervise_with_cap(state_dir: &Path, id: &str, max_log_bytes: u64) -> R
         let _ = write_exit_record(&dir, &exit);
         let _ = lock.unlock();
         return Ok(());
+    }
+
+    if let Err(error) = mark_started(&dir) {
+        remove_env_file(&dir);
+        let _ = lock.unlock();
+        return Err(error.message);
     }
 
     // Reserve disk blocks for `exit.json` before starting the command so filling the filesystem
@@ -590,6 +596,7 @@ mod tests {
             created: now_rfc3339(),
             boot_id: "test-boot".to_owned(),
             exclusive: false,
+            marks_start: true,
             launching: None,
             detach: None,
         };
@@ -642,6 +649,7 @@ mod tests {
             created: now_rfc3339(),
             boot_id: "test-boot".to_owned(),
             exclusive: false,
+            marks_start: true,
             launching: None,
             detach: None,
         };
@@ -660,7 +668,7 @@ mod tests {
             supervise(&state_dir, id).await.unwrap();
             releaser.await.unwrap();
             // Only a pause of the machine that uses up all of its time lets the supervisor give up.
-            if dir.join(EXIT_FILE).exists() || started.elapsed() < SUPERVISOR_LOCK_TIMEOUT {
+            if dir.join(store::EXIT_FILE).exists() || started.elapsed() < SUPERVISOR_LOCK_TIMEOUT {
                 break;
             }
         }
@@ -717,6 +725,7 @@ mod tests {
             created: now_rfc3339(),
             boot_id: "test-boot".to_owned(),
             exclusive: false,
+            marks_start: true,
             launching: None,
             detach: None,
         };
@@ -831,6 +840,7 @@ mod tests {
             created: now_rfc3339(),
             boot_id: "test-boot".to_owned(),
             exclusive: false,
+            marks_start: true,
             launching: None,
             detach: None,
         };
@@ -872,5 +882,55 @@ mod tests {
         let preserved = read_exit_record(&dir).expect("exit.json must remain");
         assert!(preserved.startup_failed);
         assert_eq!(preserved.outcome, ExitOutcome::Failed);
+    }
+
+    fn job_that_touches(dir: &Path, sentinel: &Path) {
+        let sentinel = sentinel.display();
+        let record = serde_json::json!({
+            "id": "job-1",
+            "name": "touch",
+            "cmd": if cfg!(windows) {
+                format!("Set-Content -LiteralPath '{sentinel}' -Value ran")
+            } else {
+                format!("printf ran > '{sentinel}'")
+            },
+            "principal": "owner",
+            "created": now_rfc3339(),
+            "boot_id": "test-boot",
+        });
+        let record: JobRecord = serde_json::from_value(record).unwrap();
+        fs::create_dir_all(dir).unwrap();
+        write_job_record(dir, &record).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_job_is_run_once_and_only_if_that_can_be_marked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sentinel = tmp.path().join("ran.txt");
+        let dir = job_dir(tmp.path(), "job-1");
+        job_that_touches(&dir, &sentinel);
+
+        // Another supervisor ran it and died without an exit record.
+        mark_started(&dir).unwrap();
+        supervise(tmp.path(), "job-1").await.unwrap();
+        assert!(!sentinel.exists(), "the job ran twice");
+        fs::remove_file(dir.join(store::STARTED_FILE)).unwrap();
+
+        // Nothing can be written. Root may write all the same.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(dir.join(LOCK_FILE), b"").unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            if fs::write(dir.join("probe"), b"").is_err() {
+                supervise(tmp.path(), "job-1").await.unwrap_err();
+                assert!(!sentinel.exists(), "the job ran without a mark");
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        supervise(tmp.path(), "job-1").await.unwrap();
+        assert!(sentinel.exists());
+        assert!(dir.join(store::STARTED_FILE).exists());
     }
 }

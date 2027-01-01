@@ -233,7 +233,8 @@ node when it advertises `stream.relay`.
   anything while moving between places is reworked around OS file-handle locks). Copy the file or
   folder first, check the copy, and then remove the original.
 - **`background=true`** starts the transfer as a detached job on the node running `fs.transfer` and
-  returns `{job: {id, machine}}` immediately. The job runs strictly under the caller's own
+  returns `{job: {id, machine}, warnings}` immediately, or an error that says whether the transfer
+  can still run, as `job.start` does. The job runs strictly under the caller's own
   principal and grant, survives the caller disconnecting, appears in `job.list` with
   `kind: "transfer"` and a readable `title` (such as `"Copy Holiday.mp4 to pi"`), reports
   `progress` (`bytes_done`, `bytes_total`, `files_done`, `files_total`, `current`, `rate`) in
@@ -388,9 +389,11 @@ service is stopped, stalled, or the machine is heavily loaded. Legion refuses to
 the SSH session's job by default because the job would be killed as soon as SSH disconnects. To
 recover:
 
-1. Check `job.status` (or `job.list`) first. If Windows did start the job although the launch
-   reported an error, `job.start` returns it as started, with the error as a warning. A job marked
-   failed to start never runs later, even if Windows gets to it after all.
+1. Look at the answer first. If Windows did start the job although the launch reported an error,
+   `job.start` returns it as started, with the error as a warning. An error whose details say
+   `started: false` means that the job never ran and never will, even if Windows gets to it after
+   all. With `started: null` that could not be found out: check `job.status` with the `id` in the
+   details before you start the job again.
 2. On the Windows machine, check the WMI service from an elevated PowerShell prompt and start it if
    stopped:
 

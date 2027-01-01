@@ -19,7 +19,7 @@ use legion_core::proto::{ErrorBody, ErrorCode};
 use legion_os::OsError;
 use legion_os::atomic::{WriteOptions, write_atomic};
 use legion_os::detach::{DetachHandle, detached_active};
-use legion_os::lock::FileLock;
+use legion_os::lock::{FileLock, LockMode};
 use legion_os::procid;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,9 @@ pub(super) const LOG_META_FILE: &str = "output.meta";
 pub(super) const MAX_LOG_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Kernel lock file held exclusively by the supervisor for its whole life.
 pub(super) const LOCK_FILE: &str = "lock";
+/// Written by the supervisor under the job's lock before it runs anything, and never removed: what
+/// says that the job ran. The lock file does not, because recording a failed start creates it too.
+pub(super) const STARTED_FILE: &str = "started";
 /// Cancel request marker file polled by the supervisor.
 pub(super) const CANCEL_FILE: &str = "cancel";
 /// Atomic progress snapshot written by transfer job supervisors.
@@ -127,7 +130,7 @@ impl From<ExitOutcome> for JobState {
 /// supervisor and waiting for it to acquire `lock`.
 ///
 /// While `now < deadline` on the same boot (with no `exit.json`), `job.status` reports `starting`
-/// instead of `interrupted` and `key_matches_job` returns this job so retries with the same `key`
+/// instead of `interrupted` and `find_by_key` returns this job so retries with the same `key`
 /// never start a second supervisor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LaunchingState {
@@ -219,6 +222,9 @@ pub(super) struct JobRecord {
     pub boot_id: String,
     #[serde(default)]
     pub exclusive: bool,
+    /// `true` when the job's supervisor writes [`STARTED_FILE`]; jobs of older versions lack it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marks_start: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launching: Option<LaunchingState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,7 +242,7 @@ pub(super) struct ExitRecord {
     pub finished: String,
     #[serde(default)]
     pub forced: bool,
-    /// `true` when `job.start` failed before the detached supervisor ever acquired `lock`.
+    /// `true` when the job never ran. Its supervisor runs nothing once this record exists.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub startup_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -626,6 +632,128 @@ pub(super) fn write_exit_record(dir: &Path, exit: &ExitRecord) -> Result<(), Err
     })
 }
 
+/// The exit record of a job that never ran.
+fn start_failure(detail: &str) -> ExitRecord {
+    ExitRecord {
+        outcome: ExitOutcome::Failed,
+        exit_code: None,
+        signal: None,
+        finished: now_rfc3339(),
+        forced: false,
+        startup_failed: true,
+        detail: Some(detail.to_owned()),
+        result: None,
+        error: None,
+    }
+}
+
+/// Whether a supervisor that has just taken the lock must leave the job alone: it has an exit
+/// record, or another supervisor ran it and died.
+pub(super) fn is_decided(dir: &Path) -> bool {
+    dir.join(EXIT_FILE).exists() || dir.join(STARTED_FILE).exists()
+}
+
+/// Marks the job as run. The supervisor calls this under the lock and runs nothing if it fails,
+/// because nobody could tell afterwards that the job ran.
+pub(super) fn mark_started(dir: &Path) -> Result<(), ErrorBody> {
+    let path = dir.join(STARTED_FILE);
+    write_atomic(&path, b"", WriteOptions::with_mode(0o600)).map_err(|err| {
+        let message = format!(
+            "The job was not run because {} cannot be written: {err}.",
+            path.display()
+        );
+        let _ = write_exit_record(dir, &start_failure(&message));
+        ErrorBody::new(ErrorCode::Failed, message)
+    })
+}
+
+/// Whether the supervisor got as far as running the job.
+fn job_ran(dir: &Path, record: &JobRecord) -> bool {
+    // All that older versions leave is the lock file.
+    let mark = if record.marks_start {
+        STARTED_FILE
+    } else {
+        LOCK_FILE
+    };
+    // What cannot be looked at may have run.
+    fs::exists(dir.join(mark)).unwrap_or(true)
+}
+
+/// What became of a job whose start went wrong.
+#[derive(Debug)]
+pub(super) enum StartOutcome {
+    /// A supervisor ran it, or is running it.
+    Started(JobState),
+    /// It never ran and never will, for this reason.
+    NotStarted(String),
+    /// It may have run or may still run; this is why that cannot be told.
+    Unknown(String),
+}
+
+/// Settles whether a job whose start went wrong has run and, if it has not, records `detail` so
+/// that it never will. `lock` is the attempt to take the job's lock exclusively.
+///
+/// A launch can fail or time out after the supervisor was created, so the error alone says
+/// nothing. A supervisor marks the job before it runs it and runs nothing once there is an exit
+/// record, both under the lock. So only a record written under the lock with no mark there makes
+/// it certain that the job never runs.
+pub(super) fn settle_start(
+    dir: &Path,
+    lock: Result<FileLock, OsError>,
+    detail: &str,
+) -> StartOutcome {
+    if let Some(exit) = read_exit_record(dir) {
+        return start_outcome(exit);
+    }
+    match fs::exists(dir.join(STARTED_FILE)) {
+        Ok(true) if lock.is_ok() => return StartOutcome::Started(JobState::Interrupted),
+        Ok(true) => return StartOutcome::Started(JobState::Running),
+        Ok(false) => {}
+        Err(err) => return StartOutcome::Unknown(format!("cannot read its folder: {err}")),
+    }
+    match lock {
+        Ok(lock) => record_not_started(&lock, dir, detail),
+        // Its supervisor, which has not marked it yet, or only a reader.
+        Err(OsError::WouldBlock { .. } | OsError::TimedOut { .. }) => {
+            StartOutcome::Unknown("its lock is in use".to_owned())
+        }
+        Err(err) => StartOutcome::Unknown(format!("cannot take its lock: {err}")),
+    }
+}
+
+/// Takes the lock to show that it is held: without it, a supervisor could begin while this writes.
+fn record_not_started(_held: &FileLock, dir: &Path, detail: &str) -> StartOutcome {
+    match write_exit_record(dir, &start_failure(detail)) {
+        Ok(()) => {
+            remove_env_file(dir);
+            StartOutcome::NotStarted(detail.to_owned())
+        }
+        // The supervisor may still come, so its environment stays.
+        Err(err) => StartOutcome::Unknown(err.message.trim_end_matches('.').to_owned()),
+    }
+}
+
+/// What an exit record says about the start.
+pub(super) fn start_outcome(exit: ExitRecord) -> StartOutcome {
+    if exit.startup_failed {
+        StartOutcome::NotStarted(exit.detail.unwrap_or_default())
+    } else {
+        StartOutcome::Started(JobState::from(exit.outcome))
+    }
+}
+
+/// The answer when nobody can tell whether a job started.
+pub(super) fn start_unknown(id: &str, problem: &str, why: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Failed,
+        format!("{problem} Whether job {id} started is unknown: {why}."),
+    )
+    .with_hint(
+        "It may still run. Look at `job.status` with this id before you start it again, or stop it with `job.cancel`.",
+    )
+    .with_details(json!({"id": id, "started": null}))
+}
+
 /// Atomically writes `<job_dir>/cancel` so the supervisor stops the job promptly.
 pub(super) fn write_cancel_request(dir: &Path) -> Result<(), ErrorBody> {
     let path = dir.join(CANCEL_FILE);
@@ -664,7 +792,7 @@ enum LocalInspect {
     Ready(DerivedStatus),
     NeedsTreeCheck {
         handle: DetachHandle,
-        lock_exists: bool,
+        ran: bool,
         still_launching: bool,
         created_ts: Option<jiff::Timestamp>,
         output_bytes: u64,
@@ -710,7 +838,7 @@ pub(super) async fn derive_status_async(
         LocalInspect::Ready(status) => status,
         LocalInspect::NeedsTreeCheck {
             handle,
-            lock_exists,
+            ran,
             still_launching,
             created_ts,
             output_bytes,
@@ -720,7 +848,7 @@ pub(super) async fn derive_status_async(
                 dir,
                 record,
                 &handle,
-                lock_exists,
+                ran,
                 still_launching,
                 created_ts,
                 output_bytes,
@@ -743,7 +871,7 @@ pub(super) fn derive_status(
         LocalInspect::Ready(status) => status,
         LocalInspect::NeedsTreeCheck {
             handle,
-            lock_exists,
+            ran,
             still_launching,
             created_ts,
             output_bytes,
@@ -753,7 +881,7 @@ pub(super) fn derive_status(
                 dir,
                 record,
                 &handle,
-                lock_exists,
+                ran,
                 still_launching,
                 created_ts,
                 output_bytes,
@@ -777,8 +905,9 @@ fn inspect_local(
         return LocalInspect::Ready(derived_from_exit(exit, created_ts, output_bytes));
     }
 
-    let (lock_exists, lock_held) = probe_lock(dir);
-    if lock_held {
+    // Before the lock: a job marked by then whose lock is free has lost its supervisor.
+    let ran = job_ran(dir, record);
+    if probe_lock(dir).1 {
         let duration_s = created_ts.map(|started| elapsed_seconds(started, now));
         return LocalInspect::Ready(DerivedStatus {
             state: JobState::Running,
@@ -811,7 +940,7 @@ fn inspect_local(
         .unwrap_or(STARTING_GRACE_MS);
 
     if !same_boot {
-        let detail = interrupted_detail(dir, record, false, lock_exists, created_ts, now);
+        let detail = interrupted_detail(dir, record, false, ran, created_ts, now);
         return LocalInspect::Ready(DerivedStatus {
             state: JobState::Interrupted,
             supervised: None,
@@ -827,12 +956,13 @@ fn inspect_local(
         });
     }
 
-    let still_launching = is_launching_within_deadline(record, age_ms, now);
+    let still_launching =
+        !(record.marks_start && ran) && is_launching_within_deadline(record, age_ms, now);
 
     if let Some(handle) = record.detach.clone() {
         return LocalInspect::NeedsTreeCheck {
             handle,
-            lock_exists,
+            ran,
             still_launching,
             created_ts,
             output_bytes,
@@ -856,7 +986,7 @@ fn inspect_local(
         });
     }
 
-    let detail = interrupted_detail(dir, record, true, lock_exists, created_ts, now);
+    let detail = interrupted_detail(dir, record, true, ran, created_ts, now);
     LocalInspect::Ready(DerivedStatus {
         state: JobState::Interrupted,
         supervised: None,
@@ -877,16 +1007,16 @@ fn finish_same_boot_unlocked(
     dir: &Path,
     record: &JobRecord,
     handle: &DetachHandle,
-    lock_exists: bool,
+    ran: bool,
     still_launching: bool,
     created_ts: Option<jiff::Timestamp>,
     output_bytes: u64,
     tree_active: bool,
     now: jiff::Timestamp,
 ) -> DerivedStatus {
-    // Before the supervisor has created `lock`, a live root within the explicit launch deadline
+    // Before the supervisor has got to the job, a live root within the explicit launch deadline
     // (or legacy startup grace window) is still starting normally.
-    if !lock_exists && still_launching && procid::is_alive(&handle.process) {
+    if !ran && still_launching && procid::is_alive(&handle.process) {
         let duration_s = created_ts.map(|started| elapsed_seconds(started, now));
         return DerivedStatus {
             state: JobState::Starting,
@@ -925,7 +1055,7 @@ fn finish_same_boot_unlocked(
         };
     }
 
-    let detail = interrupted_detail(dir, record, true, lock_exists, created_ts, now);
+    let detail = interrupted_detail(dir, record, true, ran, created_ts, now);
     DerivedStatus {
         state: JobState::Interrupted,
         supervised: None,
@@ -968,7 +1098,7 @@ fn interrupted_detail(
     dir: &Path,
     record: &JobRecord,
     same_boot: bool,
-    lock_exists: bool,
+    ran: bool,
     created_ts: Option<jiff::Timestamp>,
     now: jiff::Timestamp,
 ) -> String {
@@ -978,10 +1108,8 @@ fn interrupted_detail(
             "The machine rebooted before the job finished; it had been running for {ran_for}."
         );
     }
-    if !lock_exists {
-        return format!(
-            "The job supervisor exited before taking the job lock; the job was created {ran_for} ago."
-        );
+    if !ran {
+        return format!("No supervisor has run the job; it was created {ran_for} ago.");
     }
     match record.detach.as_ref() {
         Some(handle) => format!(
@@ -1097,10 +1225,10 @@ pub(super) fn load_all_records(state_dir: &Path) -> Result<Vec<(PathBuf, JobReco
 
 /// Finds the newest matching job with `key` under `state_dir`.
 ///
-/// A key matches a job that is active (`starting` or `running`) or that ran (its supervisor took
-/// `lock` and finished as `succeeded`, `failed`, `cancelled`, or was interrupted mid-run). A job
-/// whose start failed before the supervisor ever acquired `lock` does not match and is skipped so
-/// retries can replace it.
+/// A key matches a job that is active (`starting` or `running`) or that ran (`succeeded`,
+/// `failed`, `cancelled`, or interrupted mid-run). A job that never ran does not match, so a retry
+/// can replace it, but only once it is certain that it never will: a job whose launch went wrong
+/// without a record gets that record here, and the call fails if it cannot be written.
 pub(super) fn find_by_key(
     state_dir: &Path,
     key: &str,
@@ -1113,23 +1241,29 @@ pub(super) fn find_by_key(
         .collect();
     matches.sort_by(|(_, a), (_, b)| compare_newest_first(a, b));
     for (dir, record) in matches {
-        let derived = derive_status(&dir, &record, current_boot_id, now);
-        if key_matches_job(&dir, &derived) {
+        let mut derived = derive_status(&dir, &record, current_boot_id, now);
+        if derived.state == JobState::Interrupted && !job_ran(&dir, &record) {
+            // No supervisor of an earlier boot can still come.
+            if current_boot_id.is_some_and(|cur| !procid::same_boot(&record.boot_id, cur)) {
+                continue;
+            }
+            let lock = FileLock::try_acquire(dir.join(LOCK_FILE), LockMode::Exclusive);
+            let problem = "The job with this key did not start in time.";
+            match settle_start(&dir, lock, problem) {
+                StartOutcome::NotStarted(_) => continue,
+                StartOutcome::Started(_) => {
+                    derived = derive_status(&dir, &record, current_boot_id, now);
+                }
+                StartOutcome::Unknown(why) => {
+                    return Err(start_unknown(&record.id, problem, &why));
+                }
+            }
+        }
+        if !derived.startup_failed {
             return Ok(Some((dir, record, derived)));
         }
     }
     Ok(None)
-}
-
-fn key_matches_job(dir: &Path, derived: &DerivedStatus) -> bool {
-    if derived.state.is_active() {
-        return true;
-    }
-    if derived.state == JobState::Interrupted {
-        // Matches only if the supervisor ever got far enough to create and take `lock`.
-        return probe_lock(dir).0;
-    }
-    !derived.startup_failed
 }
 
 /// Ordering comparator sorting newer jobs first, breaking ties by id descending.
@@ -1306,6 +1440,7 @@ mod tests {
             created: created.to_owned(),
             boot_id: boot_id.to_owned(),
             exclusive: false,
+            marks_start: true,
             launching: None,
             detach: None,
         }
@@ -1462,5 +1597,42 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_lock_file_says_that_a_job_ran_only_for_jobs_of_older_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path();
+        let dir = job_dir(state_dir, "job-locked");
+        fs::create_dir_all(&dir).unwrap();
+        let now = jiff::Timestamp::now();
+        let find = || {
+            find_by_key(state_dir, "deploy-42", Some("boot-1"), now)
+                .unwrap()
+                .map(|(_, _, derived)| derived.state)
+        };
+
+        let mut rec = sample_record("job-locked", "2026-01-01T00:00:00.000Z", "boot-1");
+        rec.key = Some("deploy-42".to_owned());
+        fs::write(dir.join(LOCK_FILE), b"").unwrap();
+
+        // `job.json` as older versions write it.
+        rec.marks_start = false;
+        write_job_record(&dir, &rec).unwrap();
+        assert!(
+            !fs::read_to_string(dir.join(JOB_FILE))
+                .unwrap()
+                .contains("marks_start")
+        );
+        assert_eq!(find(), Some(JobState::Interrupted));
+        assert!(!dir.join(EXIT_FILE).exists());
+
+        rec.marks_start = true;
+        write_job_record(&dir, &rec).unwrap();
+        mark_started(&dir).unwrap();
+        assert_eq!(find(), Some(JobState::Interrupted));
+        fs::remove_file(dir.join(STARTED_FILE)).unwrap();
+        assert_eq!(find(), None);
+        assert!(read_exit_record(&dir).unwrap().startup_failed);
     }
 }

@@ -27,8 +27,9 @@ use legion_core::{
     Access, BoxFuture, Call, CancellationToken, Ctx, Door, EventSink, LazySpec, Node, Paths,
     Registry, Tool, ToolError, input_schema, parse_args,
 };
+use legion_os::OsError;
 use legion_os::atomic::{FileIdentity, WriteOptions, write_atomic};
-use legion_os::detach::{DetachOptions, spawn_detached};
+use legion_os::detach::{DetachHandle, DetachOptions, spawn_detached};
 use legion_os::shell::CommandSpec;
 use legion_proto::{Effect, ErrorBody, ErrorCode, EventKind, ToolSpec};
 use legion_tools::job::{self as transfer_job, JobProgress, TransferJobSpec};
@@ -154,9 +155,9 @@ fn transfer_input_schema() -> Value {
 /// Adds `fs.transfer`, which holds the fleet's session pool to reach the other ends.
 pub fn register(registry: &mut Registry, fleet: Fleet) {
     #[cfg(feature = "move-between-places")]
-    let description = "Copy or move a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); move removes each source file only after its destination copy is verified by hash (refused up front unless the caller may fs.remove the source); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent, deleted and removed without changing anything.";
+    let description = "Copy or move a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); move removes each source file only after its destination copy is verified by hash (refused up front unless the caller may fs.remove the source); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}, warnings} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent, deleted and removed without changing anything.";
     #[cfg(not(feature = "move-between-places"))]
-    let description = "Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.";
+    let description = "Copy a file or a directory tree between machines, or within one. Each of from and to is machine:/path or a path on this node; to names the destination itself, except that a file sent to an existing directory (or to a path ending in /) lands inside it under its own name. A file resumes where an interrupted transfer stopped and is renamed into place only once its BLAKE3 hash matches; of a big file the destination holds an older version of, only the changed blocks are sent. A tree sends only what differs (size and modification time, or hash with checksum), so a second run sends nothing; if_exists chooses fail, skip, replace (default) or rename (name (2).ext); background runs the transfer as a detached job on this node under the caller's principal and grant, returning {job: {id, machine}, warnings} immediately (track with job.list, job.status, job.wait, and job.cancel); delete removes what the source no longer has, exclude leaves paths out at both ends, and dry_run reports what would be sent and deleted without changing anything.";
     registry.add(TransferTool {
         spec: LazySpec::new(
             "fs.transfer",
@@ -279,7 +280,8 @@ pub(crate) struct TransferArgs {
     /// `fs.remove` permission on the source; refused up front otherwise).
     #[serde(default, rename = "move")]
     pub(crate) move_source: bool,
-    /// Run the transfer as a detached job on this node and return `{job: {id, machine}}` at once.
+    /// Run the transfer as a detached job on this node and return `{job: {id, machine},
+    /// warnings}` at once.
     /// The job runs under the caller's principal and grant, survives the caller disconnecting, and
     /// finishes with the same result object a foreground transfer returns.
     #[serde(default)]
@@ -597,7 +599,18 @@ fn initial_transfer_name(from: &End, move_source: bool) -> String {
     }
 }
 
-async fn start_background(ctx: &Ctx, mut args: TransferArgs) -> Result<Value, ErrorBody> {
+async fn start_background(ctx: &Ctx, args: TransferArgs) -> Result<Value, ErrorBody> {
+    start_background_with_launcher(ctx, args, |options| Box::pin(spawn_detached(options))).await
+}
+
+async fn start_background_with_launcher<F>(
+    ctx: &Ctx,
+    mut args: TransferArgs,
+    launch: F,
+) -> Result<Value, ErrorBody>
+where
+    F: FnOnce(DetachOptions) -> BoxFuture<'static, Result<DetachHandle, OsError>>,
+{
     let from = resolve(ctx, &args.from)?;
     let to = resolve(ctx, &args.to)?;
 
@@ -730,28 +743,15 @@ async fn start_background(ctx: &Ctx, mut args: TransferArgs) -> Result<Value, Er
         argv.push(home.to_string_lossy().into_owned());
     }
     let supervisor_cmd = CommandSpec::argv(exe, argv);
-    match spawn_detached(DetachOptions::new(supervisor_cmd).name(&created.id)).await {
-        Ok(handle) => {
-            transfer_job::attach_transfer_detach(&state_dir, &created.id, handle.clone()).await?;
-            transfer_job::wait_transfer_supervisor_ready(&state_dir, &created.id, &handle).await?;
-        }
-        Err(err) => {
-            let message = format!("Could not launch the detached transfer supervisor: {err}.");
-            let started =
-                transfer_job::record_transfer_start_failure(&state_dir, &created.id, &message)
-                    .await;
-            if started.is_none() {
-                return Err(ErrorBody::new(ErrorCode::Failed, message)
-                    .with_hint("Check `job.status` for the recorded failure details."));
-            }
-        }
-    }
+    let launched = launch(DetachOptions::new(supervisor_cmd).name(&created.id)).await;
+    let warnings = transfer_job::finish_transfer_start(&state_dir, &created.id, launched).await?;
 
     Ok(json!({
         "job": {
             "id": created.id,
             "machine": ctx.node_name(),
-        }
+        },
+        "warnings": warnings,
     }))
 }
 
@@ -915,7 +915,7 @@ async fn supervise_transfer(paths: Paths, id: &str) -> Result<(), String> {
         return Ok(());
     };
 
-    if transfer_job::transfer_exit_exists(&dir) {
+    if transfer_job::transfer_is_decided(&dir) {
         let _ = std::fs::remove_file(dir.join(TRANSFER_REQUEST_FILE));
         transfer_job::remove_transfer_exit_reserve(&dir);
         let _ = lock.unlock();
@@ -930,6 +930,12 @@ async fn supervise_transfer(paths: Paths, id: &str) -> Result<(), String> {
         );
         let _ = lock.unlock();
         return Ok(());
+    }
+
+    if let Err(message) = transfer_job::mark_transfer_started(&dir) {
+        let _ = std::fs::remove_file(dir.join(TRANSFER_REQUEST_FILE));
+        let _ = lock.unlock();
+        return Err(message);
     }
 
     transfer_job::prepare_transfer_exit_reserve(&dir);
@@ -6481,5 +6487,135 @@ mod tests {
                 assert!(matches!(relayed, Err(Broken::Stalled { source: false })));
             }
         }
+    }
+
+    /// `fs.transfer` in the background with a launcher that leaves something in the job's folder
+    /// and reports an error.
+    struct FailingLaunch {
+        spec: ToolSpec,
+        leave: fn(&Path) -> Option<std::fs::File>,
+    }
+
+    impl Tool for FailingLaunch {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn call<'a>(
+            &'a self,
+            ctx: &'a Ctx,
+            args: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                let args = parse_args::<TransferArgs>("fs.transfer", args)?;
+                let state_dir = ctx.paths().state_dir().to_path_buf();
+                let leave = self.leave;
+                let held = Arc::new(Mutex::new(None));
+                let keep = Arc::clone(&held);
+                let answer = start_background_with_launcher(ctx, args, move |options| {
+                    let id = options.name.unwrap();
+                    let dir = transfer_job::transfer_job_dir(&state_dir, &id).unwrap();
+                    Box::pin(async move {
+                        *keep.lock().unwrap() = leave(&dir);
+                        Err(OsError::Platform {
+                            detail: "the launcher lost track of it".to_owned(),
+                        })
+                    })
+                })
+                .await;
+                drop(held);
+                answer
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_says_what_became_of_the_transfer() {
+        fn lock_file(dir: &Path) -> std::fs::File {
+            std::fs::File::create(dir.join("lock")).unwrap()
+        }
+        type Leave = fn(&Path) -> Option<std::fs::File>;
+        let cases: [(&str, Leave, Option<Value>); 3] = [
+            (
+                "a running supervisor",
+                |dir| {
+                    let lock = lock_file(dir);
+                    lock.lock().unwrap();
+                    transfer_job::mark_transfer_started(dir).unwrap();
+                    Some(lock)
+                },
+                None,
+            ),
+            ("nothing", |_| None, Some(json!(false))),
+            (
+                "a reader that holds the lock",
+                |dir| {
+                    let lock = lock_file(dir);
+                    lock.lock_shared().unwrap();
+                    Some(lock)
+                },
+                Some(Value::Null),
+            ),
+        ];
+        for (left, leave, not_started) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = Paths::under(tmp.path());
+            let state_dir = paths.state_dir().to_path_buf();
+            let mut registry = Registry::new();
+            registry.add(FailingLaunch {
+                spec: ToolSpec {
+                    name: "fs.transfer".to_owned(),
+                    description: "fs.transfer whose launcher fails".to_owned(),
+                    effect: Effect::Write,
+                    input_schema: transfer_input_schema(),
+                },
+                leave,
+            });
+            let from = tmp.path().join("a.txt");
+            std::fs::write(&from, "a").unwrap();
+            let answer = Node::new(paths, registry)
+                .call(Call::new(
+                    Door::Cli,
+                    "fs.transfer",
+                    json!({"from": from, "to": tmp.path().join("b.txt"), "background": true}),
+                ))
+                .await;
+            let id = match not_started {
+                None => {
+                    let answer = answer.unwrap();
+                    let warning = answer["warnings"][0].as_str().unwrap();
+                    assert!(warning.contains("lost track of it"), "{left}: {answer:#}");
+                    answer["job"]["id"].clone()
+                }
+                Some(started) => {
+                    let err = answer.unwrap_err();
+                    assert!(err.message.contains("lost track of it"), "{left}: {err:?}");
+                    let details = err.details.unwrap();
+                    assert_eq!(details["started"], started, "{left}: {details:#}");
+                    details["id"].clone()
+                }
+            };
+            assert!(state_dir.join("jobs").join(id.as_str().unwrap()).is_dir());
+        }
+    }
+
+    /// A supervisor that comes after another one ran the transfer and died leaves it alone.
+    #[tokio::test]
+    async fn a_transfer_is_not_run_a_second_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let dir = transfer_job::transfer_job_dir(paths.state_dir(), "job-1").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        transfer_job::mark_transfer_started(&dir).unwrap();
+        supervise_transfer(paths, "job-1").await.unwrap();
+        assert!(!dir.join("exit.json").exists());
+
+        // The first one marks it, whatever comes of it: here there is no request to read.
+        std::fs::remove_file(dir.join("started")).unwrap();
+        supervise_transfer(Paths::under(tmp.path()), "job-1")
+            .await
+            .unwrap();
+        assert!(dir.join("exit.json").exists());
+        assert!(dir.join("started").exists());
     }
 }

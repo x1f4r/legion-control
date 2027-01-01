@@ -373,6 +373,16 @@ lives under `state/jobs/<id>/`.
 - `job.start` accepts a caller-chosen `key`. Starting again with the same key and the same
   command returns the existing job instead of a second one, so a retry after a dropped link is
   safe.
+- An error of the launcher does not say whether the job runs: the supervisor may exist all the same,
+  or come late. The job's folder does. The supervisor holds the lock for its whole life, writes the
+  file `started` before it runs anything, and runs nothing once `exit.json` or `started` is there. So
+  after an error `job.start` and a background `fs.transfer` take the lock and look: with `started`,
+  or an exit record of a run, the job was started, and the error becomes a warning. Without, they
+  write an exit record that says it never ran, still under the lock, and only then report that it did
+  not start. If the lock is in use or cannot be taken, or the record cannot be written, the answer is
+  an error with the job's id and `started: null`, which means unknown. A `key` stays taken until its
+  job is settled in one of the first two ways. The lock file alone proves nothing, except for jobs of
+  versions that did not write `started`.
 
 ### Busy
 
