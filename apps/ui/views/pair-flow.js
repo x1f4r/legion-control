@@ -270,7 +270,8 @@ export function PairFlow({ link, linkState, ctrl, state, screen, footer = null }
           : null}
         ${error
           ? words && !isTechnical()
-            ? html`<${Notice} title=${words.title} hint=${words.hint} />`
+            ? // Words of our own, which are not to be searched for commands to hide.
+              html`<${Notice} title=${words.title} hint=${words.hint} technical=${true} />`
             : html`<${Notice} error=${error} />`
           : null}
       </div>

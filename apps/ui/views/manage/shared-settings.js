@@ -2,6 +2,7 @@
 // keeps a copy of. Shows only what differs, and settles it.
 
 import { html, useEffect, useState } from '../../vendor/preact-htm.js';
+import { plainErrorMessage } from '../../lib/errors.js';
 import { documentTitle, joinNames, summarizeSync, syncArgs, syncConsequence, syncFailures } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
 import { keepState, sayLate } from '../kept.js';
@@ -10,7 +11,7 @@ import { Gaps, Headline, Waiting } from './parts.js';
 /** By machine, how it stands and what runs: `{ sum, error, failures, busy }`. */
 const works = keepState();
 
-export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
+export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
   const node = nodeInfo?.node;
   const { sum = null, error = null, failures = [], busy = null } = works.use(node, (state) => Boolean(state.busy));
   const put = (change) => works.patch(node, change);
@@ -100,7 +101,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConf
       ${error ? html`<${Notice} error=${error} onRetry=${refresh} />` : null}
       ${failures.map(
         (f) => html`<${Notice} key=${`${f.machine}:${f.document}`}
-          title=${`${documentTitle(f.document)} on ${f.machine} stayed as it was`} message=${f.error.message} hint=${f.error.hint} />`,
+          title=${`${documentTitle(f.document)} on ${f.machine} stayed as it was`} hint=${plainErrorMessage(f.error, '', { technical })} technical=${true} />`,
       )}
       ${alone
         ? html`<div class="empty">Settings are shared once there is a second machine.</div>`
