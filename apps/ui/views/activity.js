@@ -600,7 +600,7 @@ export function DeviceTransferRow({
   const controls = canControl && (moving || resumable);
   return html`
     <div
-      class=${live ? 'act live' : 'act'}
+      class=${live ? 'act live' : controls ? 'act over' : 'act'}
       role="group"
       aria-label=${title}
       title=${title}
@@ -998,8 +998,14 @@ export function ActivityView({
       leftLabelFact=${firstGroup?.key === 'running' ? String(firstGroup.items.length) : null}
       leftBody=${listPane}
       onLeftRefresh=${refreshActivityList}
-      rightTitle=${selected ? (selected.state ? friendlyJobName(selected) : 'Activity') : null}
-      rightLabel=${selected ? html`<span class="split-label-text over-rows">${selected.machine}</span>` : null}
+      rightTitle=${selected
+        ? html`
+            <span class="pane-title-words" data-tauri-drag-region>
+              <span class="pane-title-text" data-tauri-drag-region>${selected.state ? friendlyJobName(selected) : 'Activity'}</span>
+              <span class="machine-state" data-tauri-drag-region>${selected.machine}</span>
+            </span>
+          `
+        : null}
       onRightRefresh=${onScreenRefresh}
       rightEmpty=${jobs && !selected ? 'Choose an item on the left.' : null}
       rightBody=${selected ? detail(false) : null}

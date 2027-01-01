@@ -851,6 +851,10 @@ textarea {
     padding-top: 6px;
   }
 
+  .split-right > .split-tools:empty:not([aria-hidden]) + .split-label:empty + .split-body {
+    grid-row: tools / -1;
+  }
+
   .app.has-mini .split-body {
     padding-bottom: calc(28px + 56px + var(--safe-bottom));
   }
@@ -1159,6 +1163,7 @@ button.row:active {
 
 .row .title.fn-title {
   display: block;
+  -webkit-line-clamp: none;
   overflow: visible;
 }
 
@@ -1375,6 +1380,28 @@ button.row:active {
   grid-area: 1 / 2;
   align-self: start;
   margin-top: calc(var(--row-py) - 2px);
+}
+
+/* A transfer that failed: the buttons stand beside its name and leave the lines below the whole row. */
+.act.over {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.act.over > .row {
+  grid-area: 1 / 1 / 2 / 3;
+  display: grid;
+  grid-template-columns: subgrid;
+  row-gap: 0;
+}
+
+.act.over .body { display: contents; }
+
+.act.over .sub { grid-column: 1 / -1; }
+
+.act.over > .act-ctl {
+  grid-area: 1 / 2;
+  align-self: start;
 }
 
 .act-live {

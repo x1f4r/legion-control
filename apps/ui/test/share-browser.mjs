@@ -358,9 +358,9 @@ shareTest('a double tap or a held Enter on Send does not cancel what it started'
     const send = page.locator('.share-bar .btn.primary');
     const { x, y, width, height } = await send.boundingBox();
     if (held) await send.focus();
-    for (let i = 0; i < 6; i += 1) {
-      if (held) await page.keyboard.down('Enter');
-      else await page.mouse.click(x + width / 2, y + height / 2);
+    if (!held) await page.mouse.click(x + width / 2, y + height / 2, { clickCount: 6, delay: 10 });
+    for (let i = 0; held && i < 6; i += 1) {
+      await page.keyboard.down('Enter');
       await page.waitForTimeout(60);
     }
     await page.locator('.share[data-state="sending"], .share[data-state="preparing"], .share[data-state="done"]').waitFor();

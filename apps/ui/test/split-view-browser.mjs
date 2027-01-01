@@ -243,7 +243,7 @@ function assertNear(actual, expected, tolerance, label) {
   );
 }
 
-function assertSplitAligned(m, label, { expectRightContent = true, expectMatchingFirstTop = true, expectRightFactAlignedWithList = false, expectRightLabel = true, expectLabels = true } = {}) {
+function assertSplitAligned(m, label, { expectRightContent = true, expectMatchingFirstTop = true, expectRightFactAlignedWithList = false, expectRightLabel = true, expectLabels = true, detailFromTop = false } = {}) {
   assert.equal(m.hasTopHeader, false, `${label}: header.top must be absent in wide split mode`);
   assert.equal(m.hasSplit, true, `${label}: .split must be mounted`);
   assert.equal(m.dividerWidth, 1, `${label}: 1px divider expected between panes`);
@@ -286,7 +286,7 @@ function assertSplitAligned(m, label, { expectRightContent = true, expectMatchin
     assertNear(m.leftBody.top, m.rightBody.top, 1, `${label} body row top`);
   } else {
     // A detail with nothing to say above its content leaves no gap there.
-    assertNear(m.leftLabelRow.top, m.rightBody.top, 1, `${label} detail starts at the label row`);
+    assertNear((detailFromTop ? m.leftToolsRow : m.leftLabelRow).top, m.rightBody.top, 1, `${label} detail starts right below its own rows`);
   }
 
   // Scrollbar gutters reserved on both bodies.
@@ -440,7 +440,11 @@ const TABS = [
       assert.equal(await page.locator('.split-left .split-label-text').innerText(), 'Running now');
       assert.equal(await page.locator('.split-left .split-label-fact').innerText(), '2');
     },
-    expectRightFactAlignedWithList: true,
+    expectRightFactAlignedWithList: false,
+    // The machine stands beside the title, so nothing is above the content.
+    expectMatchingFirstTop: false,
+    expectRightLabel: false,
+    detailFromTop: true,
   },
   {
     name: 'settings',
@@ -472,6 +476,7 @@ const TABS = [
     // Tools detail starts with a description paragraph before the first form card.
     expectMatchingFirstTop: false,
     expectRightLabel: false,
+    detailFromTop: true,
   },
 ];
 
@@ -499,6 +504,7 @@ for (const vp of VIEWPORTS) {
           expectRightFactAlignedWithList: tab.expectRightFactAlignedWithList,
           expectRightLabel: tab.expectRightLabel !== false,
           expectLabels: tab.expectLabels !== false,
+          detailFromTop: tab.detailFromTop,
         });
 
         if (tab.name === 'files' && vp.width === 1100) {

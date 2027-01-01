@@ -2940,6 +2940,11 @@ function FolderBrowser({
     if (position.cursor && entries.some(item => item.path === position.cursor)) {
       focusedFile.current = position.cursor;
       requestAnimationFrame(() => restoreCursor(true));
+    } else if (document.activeElement === document.body) {
+      // Tab goes on from here, not from the top of the page. The folder's own keys need nothing focused.
+      pane.tabIndex = -1;
+      pane.focus({ preventScroll: true });
+      pane.blur();
     }
   }, [machine, path, loading, entries]);
 
