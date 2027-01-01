@@ -341,7 +341,7 @@ impl Session {
                     let mut err = ErrorBody::new(
                         ErrorCode::Unreachable,
                         format!(
-                            "Timed out waiting for {machine} to answer hello after {}s.",
+                            "Timed out waiting for {machine} to answer hello after {:.1}s.",
                             timeout.as_secs_f64()
                         ),
                     )
@@ -453,7 +453,7 @@ impl Session {
                 ErrorBody::new(
                     ErrorCode::Unreachable,
                     format!(
-                        "Timed out waiting for {} to answer hello after {}s.",
+                        "Timed out waiting for {} to answer hello after {:.1}s.",
                         self.machine,
                         timeout.as_secs_f64()
                     ),

@@ -75,6 +75,13 @@ impl Home {
         Self::new_from(dir)
     }
 
+    /// A home with a path so short that a socket in its state directory can be bound, which one in
+    /// the temporary directory of macOS cannot.
+    #[cfg(unix)]
+    pub fn new_short() -> Home {
+        Self::new_from(tempfile::tempdir_in("/tmp").unwrap())
+    }
+
     fn new_from(dir: tempfile::TempDir) -> Home {
         legion_os::detach::let_children_detach_for_test();
         let home = Home { dir };
@@ -97,8 +104,13 @@ impl Home {
         self.dir.path().join("home")
     }
 
+    /// What `LEGION_HOME` is set to.
+    pub fn legion_home(&self) -> PathBuf {
+        self.dir.path().join("legion")
+    }
+
     pub fn state(&self) -> PathBuf {
-        self.dir.path().join("legion").join("state")
+        self.legion_home().join("state")
     }
 
     pub fn write_config(&self, name: &str, text: &str) {
@@ -151,8 +163,12 @@ impl Home {
     }
 
     pub fn run_with_stdin(&self, args: &[&str], stdin: &str) -> Run {
-        let mut child = self
-            .command(args)
+        self.run_command(&mut self.command(args), stdin)
+    }
+
+    /// Runs a command from [`Home::command`] that was changed since.
+    pub fn run_command(&self, command: &mut Command, stdin: &str) -> Run {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -427,4 +443,17 @@ pub fn require_real_binary() -> bool {
         && !trimmed.eq_ignore_ascii_case("0")
         && !trimmed.eq_ignore_ascii_case("false")
         && !trimmed.eq_ignore_ascii_case("no")
+}
+
+pub fn require_sshd_or_skip(test_name: &str) -> bool {
+    if legion_tools::testing::sshd::TestSshd::available() {
+        return true;
+    }
+    if require_real_binary() {
+        panic!(
+            "{test_name}: sshd/ssh/ssh-keygen unavailable (required because LEGION_REQUIRE_REAL_BINARY is enabled)"
+        );
+    }
+    eprintln!("skipping {test_name}: sshd/ssh/ssh-keygen unavailable");
+    false
 }
