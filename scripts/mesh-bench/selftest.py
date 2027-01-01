@@ -86,7 +86,8 @@ def host_settings():
         with contextlib.suppress(OSError):
             found[name] = Path("/proc/sys", name).read_text()
     for name in ("hosts", "passwd", "shadow", "resolv.conf"):
-        found[name] = Path("/etc", name).read_bytes()
+        with contextlib.suppress(FileNotFoundError):
+            found[name] = Path("/etc", name).read_bytes()
     return found
 
 
@@ -393,6 +394,8 @@ def check_sizes():
             check(need(NET, "exec", name, "pi", "hostname").strip() == "pi", f"{name}: a machine has its own host name")
             account = need(NET, "exec", name, "pi", "sh", "-c", "id -un; echo ~; ls -A ~").split()
             check(account == ["me", "/run/me", "tmp"], f"{name}: the account is `me` with an empty home: {account}")
+            names = run(NET, "exec", name, "pi", "cat", "/etc/resolv.conf")
+            check(names.returncode == 0 and not names.stdout, f"{name}: /etc/resolv.conf is there and names no server{': ' + names.stderr.strip() if names.returncode else ''}")
         gone(network, f"{name} with four machines: `down`")
 
 
@@ -739,7 +742,7 @@ def main(names):
     finally:
         run(NET, "down")
     after = host_settings()
-    changed = [name for name in before if before[name] != after[name]]
+    changed = [name for name in {**before, **after} if before.get(name) != after.get(name)]
     check(not changed, f"the network settings of the host are as before{f', but not {changed}' if changed else ''}")
     print(f"{len(failures)} failed" if failures else "all passed")
     sys.exit(bool(failures))

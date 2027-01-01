@@ -42,7 +42,7 @@ between all of them. All but `lan` put each machine behind a router of its own.
 before it drops packets, 200 ms in `dsl` and 20 ms in `lan`, as the queue of a router does. In `home`,
 `nat` and `move`, TCP port 22 of a router leads to the machine behind it, as people set it up for ssh.
 Names such as `tower` and `relay.example.net` are in `/etc/hosts`, and lead to where the machine was when
-the network came up, also after a move.
+the network came up, also after a move. There is no name server.
 
 What a network is not: there is no IPv6 in it, so nothing can take a way the profile does not know. And
 a machine that sleeps is silent and its programs stand still, but its clocks go on. On a real laptop

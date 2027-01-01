@@ -335,6 +335,7 @@ keep() {
   local group="$1" profile="$2" count="$3" outside="$4"
   # Everything below changes "the" network, so first make sure which one that is.
   [[ "$$" == 1 && "$(readlink /proc/self/ns/net)" != "$outside" ]] || die "not in a namespace of its own"
+  umask 022
   set -E
   trap 'echo "net.sh: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
   local rate rtt loss queue way
@@ -447,10 +448,13 @@ keep() {
 
   printf '%s\n' "${hosts[@]}" >"$B/etc/hosts"
   : >"$B/etc/resolv.conf"
-  local file
+  local file place
   for file in passwd group shadow nsswitch.conf hosts resolv.conf; do
-    [[ -e "/etc/$file" ]] || continue
-    mount --bind "$B/etc/$file" "/etc/$file"
+    # Some are links into /run, such as resolv.conf on Ubuntu, and lead nowhere since that is empty.
+    place="$(readlink -m "/etc/$file")"
+    if [[ "$place" == /run/* && ! -e "$place" ]]; then mkdir -p "$(dirname "$place")"; : >"$place"; fi
+    [[ -e "$place" ]] || continue
+    mount --bind "$B/etc/$file" "$place"
   done
   for name in "${machines[@]}" relay; do machine "$name"; done
   {
