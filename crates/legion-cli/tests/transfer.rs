@@ -220,6 +220,10 @@ fn main() -> ExitCode {
             "too_many_exclude_patterns_are_refused_by_name",
             too_many_exclude_patterns_are_refused_by_name,
         ),
+        (
+            "both_ends_log_where_a_long_list_of_names_belongs",
+            both_ends_log_where_a_long_list_of_names_belongs,
+        ),
         #[cfg(feature = "move-between-places")]
         (
             "crossing_moves_same_node_and_two_nodes_never_lose_data",
@@ -5443,6 +5447,30 @@ fn too_many_exclude_patterns_are_refused_by_name() {
     ok(&caller.transfer(args(patterns(20_000))));
     assert_eq!(caller.finish(), 0);
     assert_eq!(names_in(&pi.home().join("dst")), ["keep"]);
+}
+
+fn both_ends_log_where_a_long_list_of_names_belongs() {
+    let (laptop, pi) = (node("laptop"), node("pi"));
+    fleet(&laptop, &[("pi", &pi, "node", vec![])]);
+    fs::create_dir(laptop.home().join("src")).unwrap();
+    for at in 0..600 {
+        fs::write(laptop.home().join(format!("src/{at:030}")), b"x").unwrap();
+    }
+    ok(&transfer(
+        &laptop,
+        json!({"from": "~/src", "to": "pi:~/dst"}),
+        &[],
+    ));
+    for home in [&laptop, &pi] {
+        let audit = home.audit();
+        let unpack =
+            |line: &&Value| line["tool"] == "stream.unpack" && line["args"]["entries"] == 600;
+        let line = audit
+            .iter()
+            .find(unpack)
+            .unwrap_or_else(|| panic!("{audit:?}"));
+        assert_eq!(line["args"]["root"], "~/dst", "{line}");
+    }
 }
 
 #[cfg(feature = "move-between-places")]

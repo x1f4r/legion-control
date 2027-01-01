@@ -236,9 +236,6 @@ pub const LONGEST_HEADER: usize = 64 * 1024 * 1024;
 /// three for each, and an `unpack` of the 20,000 entries that a transfer sends at once eleven.
 const MOST_VALUES: usize = 4 * MAX_BLOCKS as usize;
 
-/// Of a header longer than this the audit log is told how long its lists are, and not what is in them.
-const LONG_HEADER: usize = 64 * 1024;
-
 /// How much output is gathered before it is written: a file's bytes go out in large writes, and
 /// a listing's lines are not written one by one.
 pub(crate) const OUTPUT_BUFFER: usize = 64 * 1024;
@@ -1716,18 +1713,20 @@ fn header_value(line: &[u8]) -> Result<Value, ErrorBody> {
         })
 }
 
-/// A header as the audit log is given it: without whom it acts as, and with the length of its
-/// `ranges` instead of them, which would push out the path and everything else the line is there to
-/// say. The same goes for every list of a `long` header.
-pub(crate) fn for_audit(header: &Value, long: bool) -> Value {
+/// A header of `len` bytes as the audit log is given it: without whom it acts as, and with the
+/// length of its `ranges` instead of them, which would push out the path and everything else the
+/// line is there to say. The same goes for every list of a header that is too long for the log.
+pub(crate) fn for_audit(header: &Value, len: usize) -> Value {
     let Value::Object(fields) = header else {
         return header.clone();
     };
     let kept = fields.iter().filter(|(name, _)| *name != "as");
     let kept = kept.map(|(name, value)| {
         let value = match value {
-            Value::Object(_) if name == "request" => for_audit(value, long),
-            Value::Array(items) if long || name == "ranges" => json!(items.len()),
+            Value::Object(_) if name == "request" => for_audit(value, len),
+            Value::Array(items) if len > audit::LARGEST_ARGS || name == "ranges" => {
+                json!(items.len())
+            }
             _ => value.clone(),
         };
         (name.clone(), value)
@@ -1744,7 +1743,7 @@ fn parse_header_bytes(line: Vec<u8>) -> Result<(Header, Value), ErrorBody> {
         .with_hint("Send the names of a big tree in several operations."));
     }
     let value = header_value(&line)?;
-    let long = line.len() > LONG_HEADER;
+    let len = line.len();
     drop(line);
     let Value::Object(fields) = &value else {
         return Err(ErrorBody::new(
@@ -1797,7 +1796,7 @@ fn parse_header_bytes(line: Vec<u8>) -> Result<(Header, Value), ErrorBody> {
             ));
         }
     }
-    let recorded = for_audit(&value, long);
+    let recorded = for_audit(&value, len);
     let header: Header = serde_json::from_value(value).map_err(|error| {
         ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -5764,6 +5763,25 @@ mod tests {
                 "op": "relay", "protocol": 1, "on": "studio", "hops": 1, "request": short,
             });
             assert_eq!(recorded, logged);
+        }
+    }
+
+    /// A list goes into the log for as long as the log has room for it, and beyond that only its
+    /// length, with which the rest of the line stays.
+    #[test]
+    fn the_log_is_told_what_a_short_list_holds_and_how_long_a_long_one_is() {
+        for (names, kept) in [(3, true), (300, true), (600, false)] {
+            let names: Vec<String> = (0..names).map(|at| format!("{at:030}")).collect();
+            let request = json!({"op": "pack", "protocol": 1, "root": "~/a", "names": names});
+            let relayed = json!({"op": "relay", "protocol": 1, "on": "b", "request": request});
+            for (header, place) in [(request, "/names"), (relayed, "/request/names")] {
+                let (_, recorded) = parsed(&header.to_string()).unwrap();
+                let mut logged = header.clone();
+                if !kept {
+                    *logged.pointer_mut(place).unwrap() = json!(names.len());
+                }
+                assert_eq!(audit::redact(&recorded), logged);
+            }
         }
     }
 

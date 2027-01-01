@@ -4115,6 +4115,13 @@ impl Conn {
         required_caps: &[&str],
     ) -> Result<Conn, ErrorBody> {
         header["protocol"] = json!(stream::STREAM_PROTOCOL);
+        if end.remote {
+            // The other node decides whether the caller may act as this principal, as it does
+            // for a forwarded call.
+            header["as"] = json!(ctx.principal());
+        }
+        let mut line = header.to_string().into_bytes();
+        line.push(b'\n');
         let (reader, writer, process, revoke_token): (
             BoxRead,
             BoxWrite,
@@ -4138,10 +4145,7 @@ impl Conn {
             })?;
             let mut needed = vec![underlying];
             needed.extend(stream::op_also_needs(&op));
-            let recorded = stream::for_audit(&header, false);
-            // The other node decides whether the caller may act as this principal, as it does
-            // for a forwarded call.
-            header["as"] = json!(ctx.principal());
+            let recorded = stream::for_audit(&header, line.len());
             let pipe = fleet
                 .open_stream_pipe(ctx, &end.machine, &op, &needed, &recorded)
                 .await?;
@@ -4208,8 +4212,6 @@ impl Conn {
             pending_lines: VecDeque::new(),
             partial_line: Vec::new(),
         };
-        let mut line = header.to_string().into_bytes();
-        line.push(b'\n');
         match conn.send_header(&line).await {
             Ok(()) => Ok(conn),
             Err(error) => {
