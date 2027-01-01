@@ -19,11 +19,11 @@ use legion_core::{CancellationToken, Door, Paths};
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc as async_mpsc};
 
 use crate::config::validate_machine_name;
-use crate::connector::{PipeHandle, StderrTail};
+use crate::connector::{PipeHandle, PipeReader, StderrTail};
 use crate::pool::{Fleet, MAX_HOPS, RelayPipe};
 use crate::stream::{
     CAP_STREAM_RELAY, CAP_STREAM_RELAY_TUNNEL, CAP_STREAM_TUNNEL, GetAuditBucket, GetReady, Header,
@@ -1061,7 +1061,7 @@ pub(crate) fn serve_relay_remote_spawned<R: Read + Send + 'static, W: Write>(
 
 struct OpenedDownstream {
     stdin: ChildStdin,
-    stdout: AsyncBufReader<ChildStdout>,
+    stdout: AsyncBufReader<PipeReader>,
     guard: DownstreamGuard,
     stderr: std::sync::Arc<StderrTail>,
     next_hop: String,
@@ -1174,7 +1174,7 @@ async fn open_and_greet_downstream(
 }
 
 async fn read_downstream_greeting(
-    stdout: &mut AsyncBufReader<ChildStdout>,
+    stdout: &mut AsyncBufReader<PipeReader>,
     next_hop: &str,
     target: &str,
     chained: bool,
@@ -1303,7 +1303,7 @@ enum ReplyLine {
 /// until the first non-busy reply line, remote error, or EOF arrives.
 #[allow(clippy::too_many_arguments)]
 async fn read_downstream_reply_forwarding_busy<W: Write>(
-    stdout: &mut AsyncBufReader<ChildStdout>,
+    stdout: &mut AsyncBufReader<PipeReader>,
     host: &Host,
     target: &str,
     options: &StreamServeOptions,
@@ -1711,7 +1711,7 @@ async fn relay_read_or_control<W: Write>(
 }
 
 async fn pump_manifest_lines<W: Write>(
-    stdout: &mut AsyncBufReader<ChildStdout>,
+    stdout: &mut AsyncBufReader<PipeReader>,
     host: &Host,
     target: &str,
     options: &StreamServeOptions,
@@ -1797,7 +1797,7 @@ async fn pump_manifest_lines<W: Write>(
 }
 
 async fn pump_exact_bytes<W: Write>(
-    stdout: &mut AsyncBufReader<ChildStdout>,
+    stdout: &mut AsyncBufReader<PipeReader>,
     expected: u64,
     host: &Host,
     options: &StreamServeOptions,
@@ -1888,7 +1888,7 @@ async fn pump_exact_bytes<W: Write>(
 }
 
 async fn pump_bytes_to_eof<W: Write>(
-    stdout: &mut AsyncBufReader<ChildStdout>,
+    stdout: &mut AsyncBufReader<PipeReader>,
     host: &Host,
     target: &str,
     options: &StreamServeOptions,
@@ -3499,7 +3499,7 @@ async fn relay_tunnel_spawned<R: Read + Send + 'static, W: Write>(
 }
 
 async fn read_bounded_async_line(
-    reader: &mut AsyncBufReader<ChildStdout>,
+    reader: &mut AsyncBufReader<PipeReader>,
     out: &mut Vec<u8>,
     limit: usize,
 ) -> io::Result<usize> {

@@ -286,7 +286,7 @@ Setting `LEGION_HOME` overrides both directories with `$LEGION_HOME/config` and
 Files inside the configuration directory (all strict TOML — unknown keys are rejected):
 
 - `node.toml` — this machine's name, system name, busy probes, `[power]`, `[boot.<name>]`, `[svc]`,
-  `[serve]`, and `[devices]`. Machine-local; never synced.
+  `[serve]`, `[devices]`, and `[ssh]`. Machine-local; never synced.
 - `fleet.toml` — other machines this node can reach.
 - `policy.toml` — principals, roles, allow/deny rules, and path confinement.
 - `devices.toml` — paired devices, their keys and roles, and permanent removal tombstones.

@@ -1,0 +1,310 @@
+//! Calls that follow each other use one SSH connection, and a connection that died, was forbidden
+//! or belongs to somebody else's configuration is never in the way of one.
+
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use common::{Home, Run};
+use legion_tools::testing::sshd::{TestSshd, generate_ed25519_keypair, write_known_hosts};
+
+/// `tower`, which reaches `pi` through a real `sshd`.
+struct Pair {
+    tower: Home,
+    pi: Home,
+    sshd: TestSshd,
+    /// Where the `ssh` on the `PATH` of `tower` writes its arguments, one call to a line.
+    calls: PathBuf,
+    ssh_config: PathBuf,
+}
+
+impl Pair {
+    /// `None` where there is no `sshd` to test with.
+    fn new() -> Option<Pair> {
+        if !common::require_sshd_or_skip("ssh_reuse") {
+            return None;
+        }
+        // A socket's path has to be short, which one under the target directory is not.
+        let tower = Home::new_short();
+        let pi = Home::new_strict();
+        let keys = pi.home().join("authorized_keys");
+        let pi_home = pi.legion_home();
+        let sshd = TestSshd::start(keys.clone(), &[("LEGION_HOME", pi_home.to_str().unwrap())])
+            .expect("a throwaway sshd")?;
+        let id = tower.home().join("id");
+        let public = generate_ed25519_keypair(sshd.ssh_keygen_bin(), &id, "tower").unwrap();
+        std::fs::write(&keys, public).unwrap();
+        let known_hosts = tower.home().join("known_hosts");
+        write_known_hosts(
+            &known_hosts,
+            sshd.host(),
+            sshd.port(),
+            &[sshd.host_key_line().to_owned()],
+        )
+        .unwrap();
+
+        let ssh_config = tower.home().join("ssh_config");
+        std::fs::write(
+            &ssh_config,
+            format!(
+                "Host pi other\n  HostName {}\n  Port {}\n  User {}\n  IdentityFile {}\n  \
+                 IdentitiesOnly yes\n  UserKnownHostsFile {}\n  GlobalKnownHostsFile none\n",
+                sshd.host(),
+                sshd.port(),
+                sshd.user(),
+                id.display(),
+                known_hosts.display()
+            ),
+        )
+        .unwrap();
+        let bin = tower.home().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let calls = tower.home().join("calls");
+        let ssh = bin.join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' -F '{}' \"$@\"\n",
+                calls.display(),
+                sshd.ssh_bin().display(),
+                ssh_config.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = env!("CARGO_BIN_EXE_legion");
+        tower.write_config("node.toml", "name = \"tower\"\n");
+        pi.write_config("node.toml", "name = \"pi\"\n");
+        tower.write_config(
+            "fleet.toml",
+            &format!(
+                "[machines.pi]\nssh = \"pi\"\nprogram = \"{program}\"\n\
+                 [machines.other]\nssh = \"other\"\nprogram = \"{program}\"\n"
+            ),
+        );
+        Some(Pair {
+            tower,
+            pi,
+            sshd,
+            calls,
+            ssh_config,
+        })
+    }
+
+    fn legion(&self, args: &[&str]) -> Run {
+        let bin = self.tower.home().join("bin");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        self.tower
+            .run_command(self.tower.command(args).env("PATH", path), "")
+    }
+
+    /// Calls a tool on `pi` and says how long that took.
+    fn ask(&self) -> Duration {
+        let started = Instant::now();
+        let run = self.legion(&["meta.whoami", "--on", "pi", "--json"]);
+        assert_eq!(
+            run.code,
+            0,
+            "{}{}\n{}",
+            run.stdout,
+            run.stderr,
+            self.sshd.logs()
+        );
+        assert_eq!(run.json()["node"], "pi");
+        started.elapsed()
+    }
+
+    /// How many connections `sshd` has let in.
+    fn connections(&self) -> usize {
+        self.sshd.logs().matches("Accepted publickey").count()
+    }
+
+    fn sockets(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.tower.state().join("ssh"))
+            .map(|dir| dir.map(|entry| entry.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The processes that hold a connection of this test open.
+    fn holders(&self) -> Vec<String> {
+        let needle = format!("ssh: {}", self.tower.state().join("ssh").display());
+        processes(|args| args.starts_with(&needle))
+    }
+
+    fn signal(signal: &str, pids: &[String]) {
+        for pid in pids {
+            let _ = Command::new("kill").args([signal, pid]).status();
+        }
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        Pair::signal("-KILL", &self.holders());
+    }
+}
+
+/// The ids of the processes whose command line `wanted` accepts.
+fn processes(wanted: impl Fn(&str) -> bool) -> Vec<String> {
+    let listed = Command::new("ps")
+        .args(["-axo", "pid=,args="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.trim().split_once(' '))
+        .filter(|(_, args)| wanted(args.trim()))
+        .map(|(pid, _)| pid.to_owned())
+        .collect()
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[test]
+fn calls_and_copies_that_follow_each_other_connect_once_each() {
+    let Some(pair) = Pair::new() else { return };
+    for _ in 0..4 {
+        pair.ask();
+    }
+    assert_eq!(pair.connections(), 1, "{}", pair.sshd.logs());
+
+    // Bulk data has a connection of its own.
+    let from = pair.tower.home().join("hello.txt");
+    for round in 0..3 {
+        std::fs::write(&from, format!("hello {round}")).unwrap();
+        let to = pair.pi.home().join("hello.txt");
+        let run = pair.legion(&[
+            "cp",
+            from.to_str().unwrap(),
+            &format!("pi:{}", to.display()),
+        ]);
+        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+        assert_eq!(
+            std::fs::read_to_string(to).unwrap(),
+            format!("hello {round}")
+        );
+    }
+    assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
+    assert_eq!(mode(&pair.tower.state().join("ssh")), 0o700);
+    for socket in pair.sockets() {
+        assert_eq!(mode(&socket), 0o600, "{}", socket.display());
+    }
+}
+
+#[test]
+fn two_names_for_one_machine_do_not_share() {
+    let Some(pair) = Pair::new() else { return };
+    pair.ask();
+    // `other` resolves to the same address, but what `ssh` was asked for is not the same.
+    let run = pair.legion(&["meta.whoami", "--on", "other", "--json"]);
+    assert!(run.stdout.contains("pi"), "{}{}", run.stdout, run.stderr);
+    assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
+
+    // The name again, after its configuration changed.
+    let config = std::fs::read_to_string(&pair.ssh_config).unwrap();
+    std::fs::write(
+        &pair.ssh_config,
+        format!("{config}  HostKeyAlias renamed\n"),
+    )
+    .unwrap();
+    let run = pair.legion(&["meta.whoami", "--on", "pi", "--json"]);
+    assert_ne!(
+        run.code, 0,
+        "the host key is not known under that name: {}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_dead_connection_is_replaced_within_the_call() {
+    let Some(pair) = Pair::new() else { return };
+    pair.ask();
+
+    // The other end is gone, as after a restart.
+    let sessions = |pair: &Pair| {
+        let listener = pair.sshd.pid().to_string();
+        processes_of(&listener)
+    };
+    Pair::signal("-KILL", &sessions(&pair));
+    pair.ask();
+    assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
+
+    // The network is gone without a word: what was sent is never answered.
+    let silent = sessions(&pair);
+    assert!(!silent.is_empty());
+    Pair::signal("-STOP", &silent);
+    let took = pair.ask();
+    Pair::signal("-CONT", &silent);
+    assert_eq!(pair.connections(), 3, "{}", pair.sshd.logs());
+    assert!(took < common::PATIENCE, "{took:?}");
+    pair.ask();
+    assert_eq!(pair.connections(), 3, "{}", pair.sshd.logs());
+
+    // This end was killed and left its socket behind.
+    Pair::signal("-KILL", &pair.holders());
+    assert!(!pair.sockets().is_empty());
+    pair.ask();
+    pair.ask();
+    assert_eq!(pair.connections(), 4, "{}", pair.sshd.logs());
+}
+
+/// The children of `parent` and theirs.
+fn processes_of(parent: &str) -> Vec<String> {
+    let listed = Command::new("ps")
+        .args(["-axo", "pid=,ppid="])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let mut found = vec![parent.to_owned()];
+    let mut next = 0;
+    while next < found.len() {
+        for line in text.lines() {
+            let mut ids = line.split_whitespace();
+            if let (Some(pid), Some(of)) = (ids.next(), ids.next())
+                && of == found[next]
+            {
+                found.push(pid.to_owned());
+            }
+        }
+        next += 1;
+    }
+    found.split_off(1)
+}
+
+#[test]
+fn nothing_is_shared_where_it_was_switched_off_or_set_up_already() {
+    let Some(pair) = Pair::new() else { return };
+    pair.tower
+        .write_config("node.toml", "name = \"tower\"\n[ssh]\nreuse = false\n");
+    pair.ask();
+    pair.ask();
+    assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
+    assert!(pair.sockets().is_empty());
+    pair.tower.write_config("node.toml", "name = \"tower\"\n");
+
+    let config = std::fs::read_to_string(&pair.ssh_config).unwrap();
+    for own in [
+        "ControlPath ~/mine-%C",
+        "ControlMaster auto\n  ControlPath none",
+        "LocalForward 127.0.0.1:1 127.0.0.1:1",
+    ] {
+        std::fs::write(&pair.ssh_config, format!("{config}  {own}\n")).unwrap();
+        std::fs::write(&pair.calls, "").unwrap();
+        pair.ask();
+        let calls = std::fs::read_to_string(&pair.calls).unwrap();
+        assert!(calls.contains("-G"), "{calls}");
+        assert!(!calls.contains("ControlMaster"), "{own}: {calls}");
+    }
+}

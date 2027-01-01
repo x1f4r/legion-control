@@ -18,6 +18,14 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
 use crate::config::validate_ssh_target;
+use crate::reuse::Shared;
+
+/// The output of a connector process. It is buffered so that its first word can be waited for
+/// without taking it from whoever reads the pipe.
+pub type PipeReader = BufReader<ChildStdout>;
+
+/// Small, since a reader with a buffer of its own reads past this one.
+const PIPE_BUFFER: usize = 4 * 1024;
 
 /// Builds the exact argument vector passed to `ssh` (excluding `"ssh"` itself).
 pub fn ssh_args(
@@ -84,7 +92,7 @@ pub(crate) fn command_argv_for_subcommand(
 /// A live connector process whose stdin and stdout are piped to a remote Legion subcommand.
 pub struct Pipe {
     stdin: ChildStdin,
-    stdout: ChildStdout,
+    stdout: PipeReader,
     handle: PipeHandle,
 }
 
@@ -103,14 +111,41 @@ impl Pipe {
         program: Option<&str>,
         connect_timeout: Duration,
     ) -> Result<Pipe, ErrorBody> {
+        Pipe::spawn_ssh_over(target, os, subcommand, program, connect_timeout, None)
+    }
+
+    /// Like [`Pipe::spawn_ssh`], over the connection `shared` names when there is one.
+    pub(crate) fn spawn_ssh_over(
+        target: &str,
+        os: RemoteOs,
+        subcommand: Subcommand,
+        program: Option<&str>,
+        connect_timeout: Duration,
+        shared: Option<&Shared>,
+    ) -> Result<Pipe, ErrorBody> {
         let remote_cmd = remote_command(os, subcommand, program)?;
         let timeout_secs = connect_timeout.as_secs().max(1);
         let args = ssh_args(target, timeout_secs, &remote_cmd)?;
-        spawn_process("ssh", &args)
+        match shared {
+            // The connection outlives this process, so Ctrl-C in its terminal must not end it
+            // under the sessions of others.
+            Some(shared) => {
+                let args: Vec<String> = shared.args().into_iter().chain(args).collect();
+                spawn(Command::new("ssh").args(args).own_group(), "ssh")
+            }
+            None => spawn_process("ssh", &args),
+        }
+    }
+
+    /// Waits up to `limit` for the other end to say something, which stays in the pipe to be read.
+    /// `false` when it does not, or ends first.
+    pub(crate) async fn speaks_within(&mut self, limit: Duration) -> bool {
+        let first = tokio::time::timeout(limit, self.stdout.fill_buf()).await;
+        matches!(first, Ok(Ok(bytes)) if !bytes.is_empty())
     }
 
     /// Splits the pipe into its raw stdin, stdout, and process lifecycle handle.
-    pub fn into_parts(self) -> (ChildStdin, ChildStdout, PipeHandle) {
+    pub fn into_parts(self) -> (ChildStdin, PipeReader, PipeHandle) {
         (self.stdin, self.stdout, self.handle)
     }
 
@@ -209,10 +244,25 @@ impl Drop for PipeHandle {
     }
 }
 
+/// Puts a command in a process group of its own, where the system has them.
+trait OwnGroup {
+    fn own_group(&mut self) -> &mut Self;
+}
+
+impl OwnGroup for Command {
+    fn own_group(&mut self) -> &mut Self {
+        #[cfg(unix)]
+        self.process_group(0);
+        self
+    }
+}
+
 fn spawn_process(program: &str, args: &[String]) -> Result<Pipe, ErrorBody> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::piped())
+    spawn(Command::new(program).args(args), program)
+}
+
+fn spawn(cmd: &mut Command, program: &str) -> Result<Pipe, ErrorBody> {
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -252,7 +302,7 @@ fn spawn_process(program: &str, args: &[String]) -> Result<Pipe, ErrorBody> {
     let stderr_task = tokio::spawn(drain_stderr(stderr_pipe, Arc::clone(&stderr)));
     Ok(Pipe {
         stdin,
-        stdout,
+        stdout: BufReader::with_capacity(PIPE_BUFFER, stdout),
         handle: PipeHandle {
             child,
             stderr,

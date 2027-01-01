@@ -381,6 +381,18 @@ The node keeps one session per machine open while it lives and multiplexes calls
 so only the first call to a machine pays for the handshake. A session that dies is reopened once
 before the call fails with `unreachable`, and a call is retried only if it was never sent.
 
+On Linux and macOS, `legion` processes that follow each other share the SSH connection too, so a
+second command line, hook or script pays only for starting `legion` at the other end. The first
+`ssh` leaves its connection behind (`ControlMaster`, in `state/ssh/`), calls and bulk data each with
+one of their own. It ends two minutes after its last use and takes no new sessions after ten. Its
+name is a hash of the target and everything `ssh -G` resolves for it, so another alias or a changed
+configuration never ends up on it. One that was already there has to answer within a quarter of the
+connect timeout, at most 2.5 s, before anything is asked over it; otherwise it takes no more sessions
+and a new one is made, within the same call. Where the SSH configuration sets `ControlMaster`,
+`ControlPath` or a forwarding for the target, nothing is added. What a node relays for paired devices
+over `legion stream`, and the HTTP door's reads from other machines, keep connections of their own.
+`[ssh] reuse = false` in `node.toml` turns it off. Windows' `ssh` cannot do it.
+
 A call sent to a machine carries no target of its own: the machine that receives it runs it,
 whatever it calls itself, so two fleet files that disagree about names can never send a call to
 the wrong place. Reaching a machine through another is said out loud, never guessed, and `via` replaces `ssh`,

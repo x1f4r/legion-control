@@ -190,6 +190,11 @@ impl TestSshd {
         ))
     }
 
+    /// The process id of the listening `sshd`, whose children serve the connections.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Loopback host address (`127.0.0.1`).
     pub fn host(&self) -> &str {
         "127.0.0.1"

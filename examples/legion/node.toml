@@ -56,6 +56,12 @@ origins = ["https://app.example.net"]
 # Set false to turn off the built-in web interface at `/`.
 ui = true
 
+# How this node connects to other machines.
+[ssh]
+# Set false to open a new SSH connection for every `legion` process, for example when a hardware key
+# should ask for a touch each time. By default calls that follow each other share one (not on Windows).
+reuse = true
+
 # Optional overrides for device pairing (`legion pair` / `device.*`).
 # When omitted, Legion edits ~/.ssh/authorized_keys (or %ProgramData%\ssh\administrators_authorized_keys
 # on Windows administrator accounts) and discovers sshd's public host keys via ssh-keyscan (falling back
