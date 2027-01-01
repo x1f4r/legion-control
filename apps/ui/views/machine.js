@@ -3,7 +3,7 @@
 import { machineRefused } from '../lib/activity.js';
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
-import { ActivityDetail, ActivityGroups, notStopped, useAction, useLiveTransferPolling } from './activity.js';
+import { ActivityDetail, ActivityGroups, notStopped, stopJob, useAction, useLiveTransferPolling } from './activity.js';
 import { leaveOverlay } from './menu.js';
 import { CommandComposer, CommandStream } from './command.js';
 import { OverviewTab } from './machine-overview.js';
@@ -208,7 +208,7 @@ function MachineActivityTab({
 
   const handleStop = (job) =>
     act(async () => {
-      await link.call('job.cancel', { id: job.id }, { on });
+      await stopJob(link, job.id, on);
       await load();
       if (onRefreshFleet) onRefreshFleet();
     }, notStopped(job, on));
@@ -290,7 +290,7 @@ export function MachineDetail({
   }
 
   async function handleStopJob(job) {
-    await link.call('job.cancel', { id: job.id }, { on: machine.name });
+    await stopJob(link, job.id, machine.name);
     if (onRefreshFleet) onRefreshFleet();
   }
 

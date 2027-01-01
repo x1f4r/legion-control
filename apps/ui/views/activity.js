@@ -145,6 +145,12 @@ export function useAction() {
   return [run, error ? html`<${Notice} error=${error} onDismiss=${() => setError(null)} />` : null];
 }
 
+/** Stops a job. One that holds on through it is still running, and that is no success. */
+export async function stopJob(link, id, on) {
+  const res = await link.call('job.cancel', { id }, { on });
+  if (isActiveJob(res)) throw { code: 'failed', message: 'It is still running.', hint: null, machine: on };
+}
+
 /** What to say about a job that could not be stopped, once its list is gone. */
 export function notStopped(job, machine) {
   return `Could not stop ${friendlyJobName(job)} on ${machine}.`;
@@ -299,7 +305,7 @@ export function ActivityDetail({
   async function onStop() {
     setStopping(true);
     await act(async () => {
-      await link.call('job.cancel', { id: jobId }, { on });
+      await stopJob(link, jobId, on);
       // It is stopped. Where this answer is lost, the next poll brings it.
       const st = await link.call('job.status', { id: jobId }, { on }).catch(() => null);
       if (st) setStatus(st);
@@ -843,7 +849,7 @@ export function ActivityView({
 
   const handleStopJob = (job) =>
     act(async () => {
-      await link.call('job.cancel', { id: job.id }, { on: targetFor(job.machine, localNode) });
+      await stopJob(link, job.id, targetFor(job.machine, localNode));
       await ask(job.machine);
       if (onRefreshFleet) onRefreshFleet();
     }, notStopped(job, job.machine));

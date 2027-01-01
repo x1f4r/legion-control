@@ -385,7 +385,7 @@ export function describePowerConfirm(toolName, target, args = {}, runningJobs = 
     if (jobs.length === 1) return 'One job is running on it and may be interrupted.';
     if (jobs.length > 1) return `${jobs.length} jobs are running on it and may be interrupted.`;
     if (reasonLines.length > 0) return `It is busy right now: ${reasonLines.join('; ')}.`;
-    return 'Nothing is running on it.';
+    return 'No job is running on it.';
   }
 
   switch (toolName) {
