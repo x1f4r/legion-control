@@ -535,16 +535,16 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
   }
 
   async function state() {
-    const health = await fetchHealth();
+    const asked = fetchHealth();
     const current = token || readToken();
     if (!current) {
-      return { ready: false, nodes: [], needs: 'token', health };
+      return { ready: false, nodes: [], needs: 'token', health: await asked };
     }
+    const calls = Promise.all([call('meta.whoami', {}), call('meta.version', {}).catch(() => null)]);
+    calls.catch(() => {});
+    const health = await asked;
     try {
-      const [whoami, version] = await Promise.all([
-        call('meta.whoami', {}),
-        call('meta.version', {}).catch(() => null),
-      ]);
+      const [whoami, version] = await calls;
       const resolvedNode = whoami.node || health?.node || 'node';
       localNodeName = resolvedNode;
       localNodeBuild = version?.build ? String(version.build) : '';
