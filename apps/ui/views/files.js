@@ -180,8 +180,8 @@ function readViewportMetrics(containerEl) {
 
   let stickyTop = 0;
   const whereEl = !isDoc
-    ? scroller.querySelector('.where')
-    : document.querySelector('.where');
+    ? scroller.querySelector('.folder-head, .where')
+    : document.querySelector('.folder-head, .where');
   if (whereEl) {
     const wr = whereEl.getBoundingClientRect();
     if (wr.height > 0 && wr.top <= scrollerTop + padTop + 8) {
@@ -2103,9 +2103,9 @@ export function FilesHome({
   `;
 }
 
-// ── Folder Browser (used both in Files tab and inside Machine -> Files) ──────────────────────
+// ── Folder Browser ───────────────────────────────────────────────────────────────────────────
 
-export function FolderBrowser({
+function FolderBrowser({
   machine,
   machineObj,
   path,
@@ -2155,12 +2155,8 @@ export function FolderBrowser({
   onUpload,
   onGoHome,
   onOpenSearch,
-  embedded = false,
   wide = false,
   hideWideChrome = false,
-  onSort = null,
-  onMode = null,
-  onMore = null,
   reloadToken = 0,
   returnTarget = null,
   onReturnHandled = null,
@@ -3040,7 +3036,7 @@ export function FolderBrowser({
     allowAudio: Boolean(caps?.hasAudioThumb),
     thumbCache,
     containerRef: browserRootRef,
-    scrollKey: `${wide ? 'w' : 'n'}:${embedded ? 'e' : 'f'}`,
+    scrollKey: wide ? 'w' : 'n',
   });
 
   if (!reachable || error?.code === 'unreachable') {
@@ -3281,24 +3277,7 @@ export function FolderBrowser({
 
   return html`
     <div ref=${browserRootRef} data-no-swipe="true">
-      ${embedded && wide && onMore
-        ? html`
-            <${FolderTools}
-              machine=${machine}
-              path=${resolvedPath}
-              crumbs=${crumbs}
-              name=${folderDisplayName(resolvedPath, { technical, homePath })}
-              mode=${effectiveMode}
-              onNavigate=${onNavigateFolder}
-              onSearch=${onOpenSearch}
-              onMode=${onMode}
-              onMore=${onMore}
-            />
-            ${entries.length > 0
-              ? html`<div class="inline-heads"><${FolderHeads} sortPref=${sortPref} mode=${effectiveMode} onSort=${onSort} /></div>`
-              : null}
-          `
-        : !hideWideChrome
+      ${!hideWideChrome
         ? html`
             <${FolderPath} machine=${machine} path=${resolvedPath} crumbs=${crumbs}
               onNavigate=${onNavigateFolder} onSelect=${entries.length > 0 && onStartSelectWith} selecting=${selecting} />
@@ -4371,7 +4350,9 @@ function SyncFolderView({
 
 // ── Top-level FilesView orchestrating screens, viewer, and sheets ────────────────────────────
 
+/** `inMachine`: shown in the Files tab of a machine, where the route is that machine's home. */
 export function FilesView({
+  inMachine = false,
   folderNote = null,
   dialogOpen = false,
   route,
@@ -5556,6 +5537,72 @@ export function FilesView({
 
   const sheet = filesState.sheet;
 
+  /** What a wide window shows around the open folder: its name, its tools and its column heads. */
+  function folderBar() {
+    const homePath = folderChanges?.getHome?.(activeFolderMachine) || null;
+    const name = folderDisplayName(resolvedFolderPath, { technical, homePath });
+    if (activeMachineObj && !activeMachineObj.reachable) return { name };
+
+    const hasEntries = folderEntries.length > 0;
+    const bar = {
+      name,
+      total: folderSummary.totalCount > 0 ? formatFolderTotal(folderSummary.totalCount, folderSummary.totalExact) : null,
+      heads: html`
+        <${FolderHeads}
+          sortPref=${filesState.sortPref}
+          mode=${filesState.resolvedViewMode}
+          onSort=${hasEntries ? filesActions.setSortPref : null}
+          onSelect=${hasEntries ? filesActions.startSelect : null}
+          selecting=${filesState.selecting}
+        />
+      `,
+    };
+    if (filesState.selecting) {
+      const sum = selectionSummary(folderEntries, filesState.selectedPaths);
+      const words = `selected${sum.allSizesKnown ? `, ${formatBytes(sum.totalBytes)}` : ''}`;
+      bar.picked = `${sum.count} ${words}`;
+      bar.tools = html`
+        <div class="files-wide-tools selection-tools">
+          <button type="button" class="btn icon" aria-label="Stop selecting" onClick=${filesActions.endSelect}>
+            <${Icon} name="close" />
+          </button>
+          ${inMachine ? html`<span class="selection-count" role="status">${sum.count} <span>${words}</span></span>` : null}
+          <${SelectionActions} machine=${activeFolderMachine} caps=${folderCaps} sum=${sum} filesActions=${filesActions} />
+          <button type="button" class="btn small quiet" onClick=${() => filesActions.toggleSelectAll(folderEntries)}>
+            ${hasEntries && sum.count === folderEntries.length ? 'Deselect all' : 'Select all'}
+          </button>
+        </div>
+      `;
+      return bar;
+    }
+    bar.tools = html`
+      <${FolderTools}
+        machine=${activeFolderMachine}
+        path=${resolvedFolderPath}
+        crumbs=${splitFileCrumbs(activeFolderMachine, resolvedFolderPath, { technical, homePath })}
+        name=${name}
+        mode=${filesState.resolvedViewMode}
+        onNavigate=${navigateFolder}
+        onSearch=${(q, machine, path) =>
+          navigateHref(
+            routeHref({ section: 'files', view: 'search', machine, path, query: { q, kinds: [], size: '', changed: '' } }),
+          )}
+        onMode=${filesActions.setViewModeOverride}
+        onMore=${() => filesActions.openSheet({ kind: 'more', machine: activeFolderMachine, path: resolvedFolderPath })}
+      />
+    `;
+    return bar;
+  }
+
+  /** The folder inside a machine's tab, which already has a title and a list of machines around it. */
+  function renderInMachine() {
+    const { tools: folderTools, heads } = folderBar();
+    return html`
+      ${folderTools ? html`<div class="folder-head">${folderTools}${heads}</div>` : null}
+      ${folderViewEl}
+    `;
+  }
+
   function renderWideSplit() {
     const onlineCount = machines.filter((m) => m.reachable).length;
     const hasPinned = Boolean(localCaps.hasFav && favourites.some((f) => f.pinned));
@@ -5613,68 +5660,15 @@ export function FilesView({
     let rightEmpty = null;
     let rightBody = null;
 
-    const searchInFolder = (q, m, path) =>
-      navigateHref(routeHref({ section: 'files', view: 'search', machine: m, path, query: { q, kinds: [], size: '', changed: '' } }));
     const showingFolder = (route.view === 'folder' || route.view === 'home') && Boolean(activeFolderMachine);
     if (route.view === 'home' && !activeFolderMachine) {
       rightEmpty = 'Choose a place on the left.';
     } else if (showingFolder) {
-      const activeHomePath = folderChanges?.getHome?.(activeFolderMachine) || null;
-      const folderName = folderDisplayName(resolvedFolderPath, { technical, homePath: activeHomePath });
-      const isReachable = activeMachineObj ? activeMachineObj.reachable : true;
-      const crumbs = splitFileCrumbs(activeFolderMachine, resolvedFolderPath, {
-        technical,
-        homePath: activeHomePath,
-      });
-      rightTitle = folderName;
-      rightFact =
-        isReachable && folderSummary.totalCount != null && folderSummary.totalCount > 0
-          ? formatFolderTotal(folderSummary.totalCount, folderSummary.totalExact)
-          : null;
-      if (filesState.selecting) {
-        const sum = selectionSummary(folderEntries, filesState.selectedPaths);
-        rightFact = html`
-          <span class="split-fact" role="status">
-            ${sum.count} selected${sum.allSizesKnown ? `, ${formatBytes(sum.totalBytes)}` : ''}
-          </span>
-        `;
-        const allPicked = folderEntries.length > 0 && sum.count === folderEntries.length;
-        rightTools = html`
-          <div class="files-wide-tools selection-tools">
-            <button type="button" class="btn icon" aria-label="Stop selecting" onClick=${filesActions.endSelect}>
-              <${Icon} name="close" />
-            </button>
-            <${SelectionActions} machine=${activeFolderMachine} caps=${folderCaps} sum=${sum} filesActions=${filesActions} />
-            <button type="button" class="btn small quiet"
-              onClick=${() => filesActions.toggleSelectAll(folderEntries)}>
-              ${allPicked ? 'Deselect all' : 'Select all'}
-            </button>
-          </div>
-        `;
-      } else if (isReachable) {
-        rightTools = html`
-          <${FolderTools}
-            machine=${activeFolderMachine}
-            path=${resolvedFolderPath}
-            crumbs=${crumbs}
-            name=${folderName}
-            mode=${filesState.resolvedViewMode}
-            onNavigate=${navigateFolder}
-            onSearch=${searchInFolder}
-            onMode=${filesActions.setViewModeOverride}
-            onMore=${() => filesActions.openSheet({ kind: 'more', machine: activeFolderMachine, path: resolvedFolderPath })}
-          />
-        `;
-      }
-      rightLabel = isReachable && html`
-        <${FolderHeads}
-          sortPref=${filesState.sortPref}
-          mode=${filesState.resolvedViewMode}
-          onSort=${isReachable && folderEntries.length > 0 ? filesActions.setSortPref : null}
-          onSelect=${isReachable && folderEntries.length > 0 && filesActions.startSelect}
-          selecting=${filesState.selecting}
-        />
-      `;
+      const bar = folderBar();
+      rightTitle = bar.name;
+      rightFact = bar.picked ? html`<span class="split-fact" role="status">${bar.picked}</span>` : bar.total;
+      rightTools = bar.tools;
+      rightLabel = bar.heads;
       rightBody = folderViewEl;
     } else if (route.view === 'search') {
       const placeholder = route.machine
@@ -5764,7 +5758,7 @@ export function FilesView({
 
   return html`
     <div>
-      ${wide ? renderWideSplit() : renderMainContent()}
+      ${!wide ? renderMainContent() : inMachine ? renderInMachine() : renderWideSplit()}
 
       ${viewer
         ? html`
@@ -6068,194 +6062,6 @@ export function FilesView({
               link=${link}
               onChanged=${sheet.onChanged}
               onClose=${filesActions.closeSheet}
-            />
-          `
-        : null}
-    </div>
-  `;
-}
-
-// ── Machine's own Files part (opens the exact same Files browser at that machine) ────────────
-
-export function MachineFilesBrowser({
-  machine,
-  nodeInfo,
-  tools,
-  allowedSet,
-  link,
-  capsStore = null,
-  folderChanges = null,
-  onRegisterRefresh = null,
-  onRefreshFleet = null,
-  settings,
-  deviceNoun,
-  thumbCache,
-  wide = false,
-  filesState = null,
-  filesActions = null,
-  onEnsureAwake,
-}) {
-  const { caps, entry: capsEntry, missing: missingFeatures } = useMachineCaps(capsStore, machine?.name, {
-    fallbackTools: tools,
-    fallbackAllowedSet: allowedSet,
-    link,
-    enabled: Boolean(machine?.name && machine?.reachable !== false),
-  });
-  const technical = Boolean(settings?.technical);
-  const [localSortPref, setLocalSortPref] = useState({ sort: 'name', order: 'asc' });
-  const [localKindFilter, setLocalKindFilter] = useState('');
-  const [localShowHidden, setLocalShowHidden] = useState(false);
-  const [localViewMode, setLocalViewMode] = useState(null);
-  const [localResolvedMode, setLocalResolvedMode] = useState('list');
-  const [resolvedPath, setResolvedPath] = useState('~');
-  const [folderEntries, setFolderEntries] = useState([]);
-  const [localSheet, setLocalSheet] = useState(null);
-  const [reloadToken, setReloadToken] = useState(0);
-
-  const sortPref = filesState?.sortPref || localSortPref;
-  const setSortPref = filesActions?.setSortPref || setLocalSortPref;
-  const kindFilter = filesState ? filesState.kindFilter || '' : localKindFilter;
-  const setKindFilter = filesActions?.setKindFilter || setLocalKindFilter;
-  const showHidden = filesState ? Boolean(filesState.showHidden) : localShowHidden;
-  const setShowHidden = filesActions?.setShowHidden || setLocalShowHidden;
-  const viewModeOverride = filesState ? filesState.viewModeOverride : localViewMode;
-  const setViewModeOverride = filesActions?.setViewModeOverride || setLocalViewMode;
-  const resolvedMode = filesState ? filesState.resolvedViewMode : localResolvedMode;
-  const setResolvedMode = filesActions?.setResolvedViewMode || setLocalResolvedMode;
-  const activeSheet = filesState ? filesState.sheet : localSheet;
-  const openSheet = filesActions?.openSheet || setLocalSheet;
-  const closeSheet = filesActions?.closeSheet || (() => setLocalSheet(null));
-
-  useEffect(() => {
-    if (filesActions?.setMeta) {
-      filesActions.setMeta({
-        caps,
-        resolvedPath,
-        entries: folderEntries,
-      });
-    }
-  }, [filesActions, caps, resolvedPath, folderEntries]);
-
-  return html`
-    <div>
-      <${FolderBrowser}
-        key=${machine.name}
-        machine=${machine.name}
-        machineObj=${machine}
-        path="~"
-        link=${link}
-        caps=${caps}
-        capsStore=${capsStore}
-        capsEntry=${capsEntry}
-        missingFeatures=${missingFeatures}
-        folderChanges=${folderChanges}
-        onRegisterRefresh=${wide ? null : onRegisterRefresh}
-        onRefreshFleet=${onRefreshFleet}
-        allowedSet=${allowedSet}
-        technical=${technical}
-        deviceNoun=${deviceNoun}
-        favourites=${[]}
-        thumbCache=${thumbCache}
-        sortPref=${sortPref}
-        kindFilter=${kindFilter}
-        onClearKindFilter=${() => setKindFilter('')}
-        showHidden=${showHidden}
-        selecting=${false}
-        selectedPaths=${new Set()}
-        viewModeOverride=${viewModeOverride}
-        onViewModeResolved=${(m, p) => {
-          setResolvedMode(m);
-          setResolvedPath(p);
-        }}
-        onEntriesChange=${(list, p) => {
-          setFolderEntries(list);
-          setResolvedPath(p);
-        }}
-        onNavigateFolder=${(m, p) => {
-          window.location.hash = routeHref({ section: 'files', view: 'folder', machine: m, path: p });
-        }}
-        onOpenFile=${(m, entry) => {
-          const dir = parentFilePath(entry.path) || '~';
-          window.location.hash = routeHref({
-            section: 'files',
-            view: 'folder',
-            machine: m,
-            path: dir,
-            viewer: { machine: m, path: entry.path },
-          });
-        }}
-        onOpenItemSheet=${(m, entry) => openSheet({ kind: 'item', machine: m, entry })}
-        onEnsureAwake=${onEnsureAwake}
-        onOpenSearch=${(q, m, p) => {
-          window.location.hash = routeHref({
-            section: 'files',
-            view: 'search',
-            machine: m,
-            path: p,
-            query: { q: q || '', kinds: [], size: '', changed: '' },
-          });
-        }}
-        embedded=${true}
-        onSort=${setSortPref}
-        onMode=${setViewModeOverride}
-        onMore=${() => openSheet({ kind: 'more', machine: machine.name, path: resolvedPath })}
-        wide=${wide}
-        reloadToken=${reloadToken}
-      />
-      ${activeSheet?.kind === 'sort'
-        ? html`
-            <${SortSheet}
-              sortPref=${sortPref}
-              kindFilter=${kindFilter}
-              onChange=${setSortPref}
-              onChangeKind=${setKindFilter}
-              onClose=${closeSheet}
-            />
-          `
-        : null}
-      ${activeSheet?.kind === 'item'
-        ? html`
-            <${ItemSheet}
-              machine=${activeSheet.machine || machine.name}
-              entry=${activeSheet.entry}
-              caps=${caps}
-              deviceNoun=${deviceNoun}
-              technical=${technical}
-              onClose=${closeSheet}
-            />
-          `
-        : null}
-      ${activeSheet?.kind === 'more'
-        ? html`
-            <${FolderMoreSheet}
-              machine=${activeSheet.machine || machine.name}
-              path=${activeSheet.path || resolvedPath}
-              caps=${caps}
-              deviceNoun=${deviceNoun}
-              showHidden=${showHidden}
-              isStarred=${false}
-              isPinned=${false}
-              sortPref=${sortPref}
-              kindFilter=${kindFilter}
-              onOpenSort=${() => openSheet({ kind: 'sort' })}
-              onNewFolder=${() => openSheet({ kind: 'mkdir', machine: machine.name, parentPath: resolvedPath })}
-              onToggleHidden=${setShowHidden}
-              onClose=${closeSheet}
-            />
-          `
-        : null}
-      ${activeSheet?.kind === 'mkdir'
-        ? html`
-            <${NewFolderSheet}
-              machine=${activeSheet.machine || machine.name}
-              parentPath=${activeSheet.parentPath || resolvedPath}
-              link=${link}
-              capsStore=${capsStore}
-              folderChanges=${folderChanges}
-              onCreated=${() => {
-                if (!folderChanges) setReloadToken((n) => n + 1);
-              }}
-              onClose=${closeSheet}
             />
           `
         : null}

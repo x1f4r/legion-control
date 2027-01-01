@@ -47,6 +47,8 @@ the tokens; a colour, size or duration written by hand is a mistake.
   rail (wide window) show the same three everywhere, also inside a machine.
 - **A machine** has the same tabs on every size: Overview, Files, Command, Services, Projects and
   Activity. Power is a button in its header that opens a menu; `#/machines/<name>/power` opens it.
+  Its Files tab is the Files screen itself (`FilesView` with `inMachine`), open at that machine's
+  home, so every menu, key and selection is the same in both.
 - **Jump to** (Ctrl+K, Command+K on a Mac) finds machines, places, settings and actions by name,
   and single tools when Technical details is on. Entries come from `jumpIndex` in `lib/actions.js`.
   Only what this device may do is listed. `#/actions` shows the same index as a page.

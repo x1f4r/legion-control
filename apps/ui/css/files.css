@@ -347,7 +347,6 @@
 
 @container shell (min-width: 1000px) {
   .file-heads.columns { gap: 12px; }
-  .inline-heads .columns { padding-inline-end: calc(var(--file-slot) + 4px); }
   .columns .col-name { margin-inline-end: auto; }
 
   /* Over the numbers, the arrow goes on the free side. */
@@ -531,6 +530,9 @@ a[data-entry-path] {
 @container shell (max-width: 819px) {
   a[data-entry-path] { scroll-margin-top: 56px; }
 }
+
+/* Rows come to rest below the tools and heads of a machine's tab. */
+.folder-head ~ * a[data-entry-path] { scroll-margin-top: 92px; }
 
 /* ── Pictures and films as a grid ── */
 
@@ -890,7 +892,34 @@ a[data-entry-path] {
 
 .input[type="search"]:placeholder-shown { text-overflow: ellipsis; }
 
-.inline-heads { padding: 10px 0 4px; }
+/* In a machine's tab the folder's tools and heads stay in reach while its rows scroll, as in Files. */
+.folder-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-bottom: 6px;
+  background: var(--bg);
+}
+
+.folder-head .file-heads { padding-top: 10px; }
+
+.selection-count {
+  position: relative;
+  flex: none;
+  margin-inline-end: 8px;
+  white-space: nowrap;
+}
+
+/* Beside the cross and the actions, the number alone is enough where room is short. */
+@container shell (max-width: 1099.9px) {
+  .selection-count span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
 
 .selection-tools { min-height: var(--tap); }
 .selection-tools > .btn:last-child { margin-left: auto; }

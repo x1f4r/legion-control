@@ -243,7 +243,8 @@ export function useFolderNavigation({
         if (index < 0) {
           // A pointer-only visit can restore a scroll position without a focused file.
           const pane = root.current.closest('.scroll-container');
-          const top = pane?.getBoundingClientRect().top || 0;
+          const head = pane?.querySelector('.folder-head')?.getBoundingClientRect().bottom;
+          const top = head ?? pane?.getBoundingClientRect().top ?? 0;
           const visible = [...root.current.querySelectorAll('a[data-entry-path]')]
             .find(row => row.getBoundingClientRect().top >= top);
           next = visible ? ordered.findIndex(item => item.path === visible.dataset.entryPath) : 0;

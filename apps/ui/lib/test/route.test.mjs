@@ -7,6 +7,7 @@ import {
   parseRoute,
   ROOT_SECTIONS,
   routeHref,
+  filesRouteOf,
   scrollPlace,
 } from '../route.js';
 
@@ -115,6 +116,15 @@ test('each place keeps its own scroll position', () => {
   assert.equal(place('#/machines/tower/power'), place('#/machines/tower'), 'The power menu is not a place');
   assert.equal(place('#/machines/tower/command'), null, 'Command output follows its last line');
   assert.equal(place('#/files/tower/~'), null, 'A folder keeps its own position');
+});
+
+test('the Files tab of a machine shows the folder Files opens for that machine', () => {
+  const shown = (hash) => filesRouteOf(parseRoute(hash));
+  const tab = shown('#/machines/tower/files');
+  assert.equal(routeHref(tab), '#/files/tower/~');
+  assert.deepEqual(shown('#/files/tower//home/me/docs'), parseRoute('#/files/tower//home/me/docs'));
+  assert.equal(shown('#/machines/tower/command'), null);
+  assert.equal(shown('#/activity'), null);
 });
 
 test('Files routes encode and decode every path shape safely', () => {

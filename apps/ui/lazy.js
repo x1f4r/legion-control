@@ -61,7 +61,6 @@ const files = () => import('./views/files.js');
 
 export const FilesView = lazy(files, 'FilesView');
 export const FilesDock = lazy(files, 'FilesDock');
-export const MachineFilesBrowser = lazy(files, 'MachineFilesBrowser');
 export const FilesViewer = lazy(() => import('./views/files-viewer.js'), 'FilesViewer');
 export const SettingsView = lazy(() => import('./views/settings.js'), 'SettingsView');
 export const ActionsView = lazy(() => import('./views/actions.js'), 'ActionsView');
@@ -79,7 +78,7 @@ function idle() {
 
 /** Loads the rest one by one, so that opening any of them later waits for nothing. */
 export async function loadOtherViews() {
-  for (const view of [FilesView, FilesDock, MachineFilesBrowser, FilesViewer, SettingsView, ActionsView, ManageScreen]) {
+  for (const view of [FilesView, FilesDock, FilesViewer, SettingsView, ActionsView, ManageScreen]) {
     await idle();
     try {
       await view.load();
