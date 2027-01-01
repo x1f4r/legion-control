@@ -109,6 +109,38 @@ and any alternative here. An implementation gap stays open until it has an equiv
   require installer confirmation. Apple controls iOS and iPadOS installation, and the browser
   receives its interface from the node.
 
+### Looking after the fleet
+
+These work the same in every client, because each one is a screen over tools that run on a node.
+They open from **Actions** and **Jump to**, at `#/actions/<id>`. Each asks every machine that is on
+and names the ones it could not ask: off, too old, or closed to this device's role.
+
+| Ability | Screen | Tools |
+| --- | --- | --- |
+| Find and repair what is wrong | Check-up (`checkup`) | `meta.doctor`, `svc.start`, `meta.update` |
+| Bring every machine to the newest Legion | Update Legion (`update`) | `meta.update` |
+| Add, edit and remove machines, and install Legion on them | Add a machine (`add-machine`) | `fleet.discover`, `fleet.add`, `fleet.install`, `fleet.ping`, `fleet.remove` |
+| Make shared settings the same | Shared settings (`sync`) | `fleet.sync` |
+| Let coding agents use Legion, each with a role | AI agents (`agents`) | `agent.*`, `config.read`, `config.write` |
+| Make and remove browser tokens | Browser access (`tokens`) | `token.*`, `config.read`, `config.write` |
+| See who did what | History (`history`) | `audit.tail` |
+| Save, change and run a command under a name | Your tools (`custom-tools`) | `ext.*` |
+| Add projects from folders or an address | Add a project (`add-project`) | `proj.discover`, `proj.add`, `proj.clone`, `proj.remove` |
+| Find words inside files | Search in files (`text-search`) | `fs.grep` |
+
+- **An update here is for nodes.** The app updates itself as the matrix above says. A machine whose
+  Legion came from a package is shown with the package manager that updates it.
+- **A link that signs in**, with its QR code, is offered only when the browser is open on the
+  machine that made the token. Elsewhere the token is copied, because a client does not know at
+  which address that machine serves the browser.
+- **Adding a machine** still needs SSH to work from the machine that adds it. `legion` there uses
+  that machine's own keys and known hosts.
+- **Folders kept in sync** appear in Files only where a node offers `sync.*` tools, and no released
+  node does.
+- **Left to the command line:** `meta.init`, `config.set_name`, `update.publish` and the doors
+  themselves (`rpc`, `mcp`, `stream`, `gate`, `serve`). They set up a machine before a client can
+  reach it, or are spoken by programs.
+
 ## Pairing a phone or tablet
 
 A device pairs with a node once. The device makes its own ed25519 key and the private half never
