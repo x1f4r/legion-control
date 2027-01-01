@@ -940,18 +940,17 @@ browserTest(
 
     // 3. Large library (300 songs) with gated covers: title appears BEFORE cover loads.
     tracker.setStep('300-song library title before slow cover');
+    // The gate is there before the page is: the list asks for covers as soon as it is shown.
+    await page.addInitScript(() => {
+      const promise = new Promise((release) => {
+        window.__TEST_COVER_GATE_RELEASE__ = release;
+      });
+      window.__LEGION_MOCK_COVER_GATE__ = () => promise;
+    });
     await page.goto(`${server.url}/?mock=big-music,slow-cover#/files/tower/%2Fhome%2Fme%2FMusic%2FLibrary300`, {
       waitUntil: 'domcontentloaded',
     });
     await page.locator('.list a.row', { hasText: 'Track-001.mp3' }).waitFor();
-    await page.evaluate(() => {
-      let release = () => {};
-      const promise = new Promise((r) => {
-        release = r;
-      });
-      window.__TEST_COVER_GATE_RELEASE__ = release;
-      window.__LEGION_MOCK_COVER_GATE__ = () => promise;
-    });
     try {
       await page.locator('.list a.row', { hasText: 'Track-001.mp3' }).click();
       await page.locator('.music-title').waitFor();
