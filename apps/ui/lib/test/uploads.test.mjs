@@ -9,7 +9,7 @@ const MAX_READ_BYTES = 768 * 1024 - 384;
 
 /**
  * A machine with the tools an upload uses. `hooks.before` and `hooks.after` lose answers, and
- * `hooks.old` makes it one from before `expect_size`.
+ * `hooks.old` makes it an older Legion, without `expect_size` and with `invalid_args` for a folder.
  */
 function fakeMachine(hooks = {}, os = 'linux') {
   const files = new Map();
@@ -27,6 +27,7 @@ function fakeMachine(hooks = {}, os = 'linux') {
         if (!files.has(path) && expect_size > 0) fail('not_found');
         if ((files.get(path)?.length ?? 0) !== expect_size) fail('conflict');
       }
+      if (dirs.has(path)) fail(mode === 'create' && !hooks.old ? 'exists' : 'invalid_args');
       if (mode === 'create' && files.has(path)) fail('exists');
       files.set(path, mode === 'append' ? Buffer.concat([files.get(path) || Buffer.alloc(0), bytes]) : bytes);
       return { path, size: files.get(path).length };
@@ -140,6 +141,17 @@ test('a small file is one create call, and a taken name is numbered instead of o
   assert.equal(machine.files.get('~/a.txt').toString(), 'mine');
   assert.deepEqual(machine.files.get('~/a (2).txt'), Buffer.from(bytesOf(10)));
   assert.ok(machine.calls.every((c) => c.on === 'tower'));
+});
+
+test('a small file gets a number beside a folder of its name, also on an older machine', async () => {
+  for (const old of [false, true]) {
+    const machine = fakeMachine({ old });
+    machine.dirs.add('~/notes');
+    const { uploads, settled } = start(machine);
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('notes', bytesOf(10))] });
+    const item = await settled(id);
+    assert.deepEqual([item.error, item.path], [null, '~/notes (2)'], `old: ${old}`);
+  }
 });
 
 test('an empty file arrives', async () => {
@@ -277,6 +289,51 @@ test('a folder whose answer was lost is not made a second time', async () => {
   const second = start(other);
   const sent = await second.uploads.upload({ machine: 'tower', dir: '~', files });
   assert.equal((await second.settled(sent.id)).path, '~/trip (2)');
+});
+
+test('trying a folder again sends what has gone from the machine since', async () => {
+  const files = ['a', 'sub/b', 'sub/c', 'sub/d'].map((path, i) => ({
+    file: fileOf(path, bytesOf(i + 1)),
+    path: `docs/${path}`,
+  }));
+  for (const [what, lose] of [
+    ['nothing', () => {}],
+    ['what was in a folder', (m) => ['b', 'c'].forEach((n) => m.files.delete(`~/docs/sub/${n}`))],
+    [
+      'the folder itself',
+      (m) => {
+        for (const name of [...m.files.keys()]) m.files.delete(name);
+        for (const name of [...m.dirs]) if (name !== '~') m.dirs.delete(name);
+      },
+    ],
+  ]) {
+    let refuse = true;
+    const machine = fakeMachine({
+      before(c) {
+        if (refuse && c.tool === 'fs.write' && c.args.path.endsWith('/d')) throw { code: 'failed', message: 'No.' };
+      },
+    });
+    const { uploads, settled } = start(machine);
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+    assert.equal((await settled(id)).state, 'failed', what);
+    lose(machine);
+    refuse = false;
+    const from = machine.calls.length;
+    await uploads.transferControl(id, 'resume');
+    const item = await settled(id);
+    assert.deepEqual([item.state, item.path, item.bytes_done], ['done', '~/docs', 10], what);
+    assert.deepEqual([...machine.files.keys()].sort(), ['~/docs/a', '~/docs/sub/b', '~/docs/sub/c', '~/docs/sub/d'], what);
+    if (what === 'nothing') assert.equal(machine.calls.slice(from).filter((c) => c.tool === 'fs.write').length, 1);
+  }
+});
+
+test('a file of a folder that can no longer be read is named', async () => {
+  const { uploads, settled } = start(fakeMachine());
+  const locked = fileOf('locked.raw', bytesOf(3));
+  locked.arrayBuffer = () => Promise.reject(new Error('gone'));
+  const files = [{ file: fileOf('a', bytesOf(1)), path: 'trip/a' }, { file: locked, path: 'trip/locked.raw' }];
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files });
+  assert.match((await settled(id)).error.message, /^locked\.raw can no longer be read/);
 });
 
 test('a file that was saved while it was being cancelled is done', async () => {
@@ -453,6 +510,25 @@ test('a backslash in a name never becomes a separator on Windows, and stays else
     ['~/..\\..\\loose.txt', '~/trip/..\\..\\evil.txt', '~/trip/day\\1/a.txt'],
     ['~', '~/trip', '~/trip/..\\..\\empty', '~/trip/day\\1'],
   ]);
+});
+
+test('folders that differ only in a backslash stay apart on Windows', async () => {
+  const machine = fakeMachine({}, 'windows');
+  const { uploads, settled } = start(machine);
+  const files = ['A\\B/a', 'A_B/b', 'A\\B/in\\side/c', 'A_B (2)/d', 'A\\B/e'].map((path, i) => ({
+    file: fileOf('x', bytesOf(i + 1)),
+    path: `trip/${path}`,
+  }));
+  const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [...files, { path: 'trip/A\\B/empty/' }] });
+  assert.equal((await settled(id)).error, null);
+  assert.deepEqual([...machine.files.keys()].sort(), [
+    '~/trip/A_B (2)/d',
+    '~/trip/A_B (3)/a',
+    '~/trip/A_B (3)/e',
+    '~/trip/A_B (3)/in_side/c',
+    '~/trip/A_B/b',
+  ]);
+  assert.ok(machine.dirs.has('~/trip/A_B (3)/empty'));
 });
 
 test('a name keeps every backslash on Unix, also one in front that hides a parent', async () => {

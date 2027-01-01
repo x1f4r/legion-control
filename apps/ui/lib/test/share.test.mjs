@@ -232,6 +232,9 @@ test('summary lines for one file, many files, unknown sizes, links, and text', (
 
 test('summary notes: skipped items and the item limit', () => {
   assert.deepEqual(shareSummaryNotes(summary()), []);
+  assert.deepEqual(shareSummaryNotes({ ...summary(), skipped: 1, unread: ['trip/b'] }), [
+    'trip/b could not be read and will not be sent.',
+  ]);
   assert.deepEqual(shareSummaryNotes({ ...summary(), skipped: 2, truncated: true }), [
     '2 could not be read and will not be sent.',
     'Only the first 500 items are included. Share the rest again.',
@@ -359,6 +362,7 @@ test('choose, reading, and empty states', () => {
   assert.equal(e1.sentence, "The app you shared from didn't give Legion access to that.");
   assert.deepEqual(e1.bar.map((b) => b.label), ['Close']);
   assert.equal(e1.back, 'close');
+  assert.equal(shareView({ kind: 'empty', words: true }).sentence, 'Legion can send files, not text or links.');
 
   const e2 = shareView({ kind: 'no_machines' });
   assert.equal(e2.title, 'No machines yet');
@@ -510,5 +514,6 @@ test('kind groups', () => {
 
 test('a computer names its own reason when dropped files cannot be sent', () => {
   assert.match(JSON.stringify(shareView({ kind: 'empty' }, { ownFiles: true })), /files, not folders/);
+  assert.match(JSON.stringify(shareView({ kind: 'empty' }, { ownFiles: true, takesFolders: true })), /could not be read/);
   assert.notDeepEqual(shareView({ kind: 'gone' }, { ownFiles: true }), shareView({ kind: 'gone' }, {}));
 });

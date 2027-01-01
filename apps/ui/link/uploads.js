@@ -248,13 +248,14 @@ export function createUploads({
     return true;
   }
 
-  async function read(blob) {
+  /** `file` is the whole of `blob`. In a folder of many, its name says which one to look at. */
+  async function read(file, blob = file) {
     try {
       return await toBase64(blob);
     } catch {
       throw {
         code: 'failed',
-        message: 'This file can no longer be read. It was moved, changed or removed.',
+        message: `${file.name || 'This file'} can no longer be read. It was moved, changed or removed.`,
         hint: 'Choose it again.',
       };
     }
@@ -303,6 +304,8 @@ export function createUploads({
             // The answer to an earlier try was lost. If that try worked, the file is already there.
             if (await holds(job, path, content, file.size)) return;
           }
+          // An older Legion says of a folder with this name only that it is not a file.
+          if (err?.code === 'invalid_args' && (await sizeOnDisk(job, path)) !== null) throw { ...err, code: 'exists' };
           if (!isLost(err)) throw err;
           entry.maybe = candidate;
           await backOff(job, attempt, err);
@@ -375,7 +378,7 @@ export function createUploads({
     for (let attempt = 0; offset < file.size; ) {
       checkpoint(job);
       const length = Math.min(chunkBytes, file.size - offset);
-      const content = await read(file.slice(offset, offset + length));
+      const content = await read(file, file.slice(offset, offset + length));
       const startedAt = now();
       try {
         if ((await append(job, entry, offset, content)) !== offset + length) throw notWhole();
@@ -419,10 +422,10 @@ export function createUploads({
     try {
       checkpoint(job);
       const sent = entry.file.size <= SMALL_FILE_BYTES ? sendSmall : sendLarge;
-      const finalName = await sent(job, entry, dir, name);
+      entry.name = await sent(job, entry, dir, name);
       entry.done = true;
       progress(job, entry, entry.file.size);
-      return finalName;
+      return entry.name;
     } finally {
       sending -= 1;
       places.shift()?.();
@@ -431,7 +434,8 @@ export function createUploads({
 
   /**
    * Windows reads a backslash in a name as a separator, so `..\` would lead out of the chosen
-   * folder. To other systems it is a character like any other, and there it stays.
+   * folder. To other systems it is a character like any other, and there it stays. `a\b` and `a_b`
+   * in one folder stay two, as two folders of one name would become one.
    */
   async function makeNamesSafe(job) {
     const { group } = job;
@@ -446,7 +450,23 @@ export function createUploads({
     }
     checkpoint(job);
     group.name = group.name.replaceAll('\\', '_');
-    for (const parts of paths) parts.forEach((part, i) => (parts[i] = part.replaceAll('\\', '_')));
+    const pathTo = (parts, i, name = parts[i]) => [...parts.slice(0, i), name].join('/');
+    const taken = new Set(paths.flatMap((parts) => parts.map((_, i) => pathTo(parts, i))));
+    const names = new Map();
+    for (const parts of paths) {
+      const source = [...parts];
+      source.forEach((part, i) => {
+        if (!part.includes('\\')) return;
+        const from = pathTo(source, i);
+        for (let number = 1; !names.has(from); number += 1) {
+          const name = numberedName(part.replaceAll('\\', '_'), number, { folder: i < source.length - 1 });
+          if (taken.has(pathTo(source, i, name))) continue;
+          taken.add(pathTo(source, i, name));
+          names.set(from, name);
+        }
+        parts[i] = names.get(from);
+      });
+    }
   }
 
   /**
@@ -456,15 +476,26 @@ export function createUploads({
   async function makeRoot(job) {
     const { root, group } = job;
     if (root.part && root.maybe && (await sizeOnDisk(job, root.part)) === null) return root.maybe;
-    root.part ??= partIn(job.dir);
+    if (!root.part) Object.assign(root, { part: partIn(job.dir), maybe: null });
     await ask(job, 'fs.mkdir', { path: root.part, parents: false }).catch((err) => {
       if (err?.code !== 'exists') throw err;
     });
     return takeName(job, root, job.dir, group.name, { folder: true });
   }
 
+  /** Takes back that `entry` was sent, so that it is sent from its start. */
+  function sendAgain(job, entry) {
+    Object.assign(entry, entryOf(entry.file, entry.parts));
+    progress(job, entry, 0);
+  }
+
   async function sendFolder(job) {
     const { root } = job;
+    if (root.path && (await sizeOnDisk(job, root.path)) === null) {
+      // Someone removed the folder since. What was sent went with it.
+      root.path = null;
+      for (const entry of job.group.files) sendAgain(job, entry);
+    }
     if (!root.path) {
       const name = await makeRoot(job);
       Object.assign(root, { path: joinFilePath(job.dir, name), part: null });
@@ -478,13 +509,19 @@ export function createUploads({
       return Promise.resolve(made.get(path)).then(() => path);
     };
     for (const parts of job.group.dirs) await folderFor(parts);
-    const left = job.group.files.filter((entry) => !entry.done);
+    const left = [...job.group.files];
     let failure = null;
     const worker = async () => {
       while (!failure && left.length > 0) {
         const entry = left.shift();
         try {
-          await send(job, entry, await folderFor(entry.parts.slice(0, -1)), entry.parts.at(-1));
+          const dir = await folderFor(entry.parts.slice(0, -1));
+          if (entry.done) {
+            // Sent before a pause or a failure, and it may be gone since.
+            if ((await sizeOnDisk(job, joinFilePath(dir, entry.name))) === entry.file.size) continue;
+            sendAgain(job, entry);
+          }
+          await send(job, entry, dir, entry.parts.at(-1));
         } catch (err) {
           failure ??= err;
         }

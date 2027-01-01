@@ -238,13 +238,7 @@ async fn write(ctx: &Ctx, args: WriteArgs) -> Result<WriteResult, ToolError> {
 
         let existed = match fs::symlink_metadata(&path) {
             Ok(meta) => {
-                if meta.is_dir() {
-                    return Err(ErrorBody::new(
-                        ErrorCode::InvalidArgs,
-                        format!("{} is a directory, not a file.", path.display()),
-                    )
-                    .with_hint("Pass a file path to fs.write."));
-                }
+                // Before its type: to a caller that only wants a free name, a directory takes it too.
                 if mode == WriteMode::Create {
                     return Err(ErrorBody::new(
                         ErrorCode::Exists,
@@ -253,6 +247,13 @@ async fn write(ctx: &Ctx, args: WriteArgs) -> Result<WriteResult, ToolError> {
                     .with_hint(
                         "Use mode \"overwrite\" or \"append\" to modify an existing file.",
                     ));
+                }
+                if meta.is_dir() {
+                    return Err(ErrorBody::new(
+                        ErrorCode::InvalidArgs,
+                        format!("{} is a directory, not a file.", path.display()),
+                    )
+                    .with_hint("Pass a file path to fs.write."));
                 }
                 if !meta.is_file() {
                     return Err(ErrorBody::new(

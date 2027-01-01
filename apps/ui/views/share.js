@@ -24,6 +24,7 @@ import {
 } from '../lib/share.js';
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { FileNameSingle } from './file-name.js';
+import { sayLate } from './kept.js';
 
 function storage() {
   try {
@@ -91,8 +92,10 @@ function ShareIntake({ link, machines = null, capsStore = null, technical = fals
         }
         hiddenRef.current.delete(next.id);
         show(next);
-      })().catch(() => {
-        if (pendingRef.current === flight) setReading(false);
+      })().catch((err) => {
+        if (pendingRef.current !== flight) return;
+        setReading(false);
+        if (fromEvent) sayLate('Legion could not open what you shared.', err);
       });
       pendingRef.current = flight;
     },
@@ -241,16 +244,23 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   const dir = send && !choosing ? send.dir : openDir || defaultShareFolder({ machine: selected, memory, whoami: targetWhoami });
   const targetRow = rows.find((r) => r.name === target) || null;
 
+  // What could not go on is still paused, so Retry resumes it instead of sending anew. Once it goes
+  // on in another way, as from a notification, the refusal no longer counts.
+  const resumable = Boolean(send) && transfers.some((t) => t.state === 'paused' && send.ids.includes(t.id));
+  useEffect(() => {
+    if (sendError && send?.ids.length > 0 && !resumable) setSendError(null);
+  }, [sendError, send, resumable]);
+
   // Which screen state applies.
   let screen;
   if (!summary) {
     screen = { kind: 'reading' };
   } else if (summary.kind !== 'files' || !(summary.count > 0)) {
-    screen = { kind: 'empty' };
+    screen = { kind: 'empty', words: summary.kind !== 'files' };
   } else if (send && !choosing) {
     if (sendError) {
       const code = String(sendError.code || '').toLowerCase();
-      screen = code === 'not_found' ? { kind: 'gone' } : { kind: 'failed', error: sendError, n: summary.count, k: 0 };
+      screen = code === 'not_found' ? { kind: 'gone' } : { kind: 'failed', error: sendError, n: summary.count, k: 0, resumable };
     } else {
       const caps = capsFor(send.machine);
       const canWrite = caps?.known && caps.allowedSet ? caps.allowedSet.has(SHARE_WRITE_TOOL) : targetWhoami?.tools ? targetWhoami.tools.includes(SHARE_WRITE_TOOL) : null;
@@ -269,7 +279,8 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     machine: target || '',
     dir,
     deviceNoun,
-    ownFiles: Boolean(link.share?.ownFiles),
+    ownFiles: Boolean(share.ownFiles),
+    takesFolders: Boolean(share.takesFolders),
     technical,
     role: targetWhoami?.role || '',
     firstName,
@@ -327,9 +338,12 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
     [share, onClosed, summary],
   );
 
-  const discard = useCallback(() => {
-    if (summary?.id) Promise.resolve(share.discard(summary.id)).catch(() => {});
-  }, [share, summary]);
+  const discard = useCallback(
+    (onError = () => {}) => {
+      if (summary?.id) Promise.resolve(share.discard(summary.id)).catch(onError);
+    },
+    [share, summary],
+  );
 
   const doSend = useCallback(
     async (machine, folder) => {
@@ -358,9 +372,10 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
 
   const resumePaused = useCallback(() => {
     if (!send || typeof link.transferControl !== 'function') return;
+    setSendError(null);
     const byId = new Map(transfers.map((t) => [t.id, t]));
     for (const id of send.ids) {
-      if (byId.get(id)?.state === 'paused') Promise.resolve(link.transferControl(id, 'resume')).catch(() => {});
+      if (byId.get(id)?.state === 'paused') Promise.resolve(link.transferControl(id, 'resume')).catch(setSendError);
     }
   }, [link, send, transfers]);
 
@@ -371,9 +386,15 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
           doSend(selected, dir);
           return;
         case 'cancel': {
-          const k = screen.k || 0;
-          discard();
-          if (send && !choosing && isSendingKind(screen.kind) && k > 0) return;
+          const stays = isSendingKind(screen.kind) && screen.k > 0;
+          // Otherwise files still go to the machine while the person believes they do not.
+          discard((err) => {
+            if (!busy && !isSendingKind(screen.kind)) return;
+            // The message would lie behind this screen, if it is still there.
+            if (stays && rootRef.current) finish({ hiddenAs: 'sending' });
+            sayLate(`Sending to ${target} was not cancelled.`, err);
+          });
+          if (stays) return;
           finish({ leaveApp: true });
           return;
         }
@@ -414,7 +435,7 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
         default:
       }
     },
-    [doSend, selected, dir, screen, discard, send, choosing, finish, resumePaused],
+    [doSend, selected, target, dir, screen, discard, send, busy, finish, resumePaused],
   );
 
   backRef.current = () => runAction(view.back);
@@ -463,7 +484,8 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
       }
       if (e.key === 'Enter' && inside && screen.kind === 'choose' && !(e.target instanceof HTMLButtonElement && !e.target.closest('[role="radiogroup"]'))) {
         e.preventDefault();
-        runAction('send');
+        // A press on a machine that cannot take files focuses it, but another one is chosen.
+        if (e.target.getAttribute('role') !== 'radio' || e.target.getAttribute('aria-checked') === 'true') runAction('send');
         return;
       }
       if (e.key !== 'Tab' || !rootRef.current) return;

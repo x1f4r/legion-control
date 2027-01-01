@@ -11,32 +11,37 @@ const entryBatch = (reader) => new Promise((resolve, reject) => reader.readEntri
 
 async function readEntry(entry, parent, out) {
   const path = `${parent}${entry.name}`;
-  if (entry.isFile) {
-    out.push({ file: await entryFile(entry), path });
-    return;
+  try {
+    if (entry.isFile) {
+      out.files.push({ file: await entryFile(entry), path });
+      return;
+    }
+    const reader = entry.createReader();
+    const before = out.files.length;
+    // A reader hands out at most a hundred entries at a time, and an empty batch at the end.
+    for (let batch = await entryBatch(reader); batch.length > 0; batch = await entryBatch(reader)) {
+      for (const child of batch) await readEntry(child, `${path}/`, out);
+    }
+    if (out.files.length === before) out.files.push({ path: `${path}/` });
+  } catch {
+    out.unread.push(path);
   }
-  const reader = entry.createReader();
-  const before = out.length;
-  // A reader hands out at most a hundred entries at a time, and an empty batch at the end.
-  for (let batch = await entryBatch(reader); batch.length > 0; batch = await entryBatch(reader)) {
-    for (const child of batch) await readEntry(child, `${path}/`, out);
-  }
-  if (out.length === before) out.push({ path: `${path}/` });
 }
 
 /**
- * Everything in a drop or paste as `link.upload` takes it: `{ file, path }`, with the path relative
- * to what was dropped, and `{ path }` alone for an empty folder.
+ * Everything in a drop or paste: `files` as `link.upload` takes them, `{ file, path }` with the path
+ * relative to what was dropped and `{ path }` alone for an empty folder, and the paths left `unread`.
  */
 export async function readFiles(transfer) {
   // The browser empties the transfer when the event ends, so take hold of it all before waiting.
   const held = Array.from(transfer?.items || [])
     .filter((item) => item.kind === 'file')
     .map((item) => ({ entry: item.webkitGetAsEntry?.(), file: item.getAsFile() }));
-  const out = [];
+  const out = { files: [], unread: [] };
   for (const { entry, file } of held) {
     if (entry?.isDirectory) await readEntry(entry, '', out);
-    else if (file) out.push({ file, path: file.name });
+    else if (file) out.files.push({ file, path: file.name });
+    else if (entry) out.unread.push(entry.name);
   }
   return out;
 }
@@ -51,11 +56,7 @@ export function watchFiles(expect, { win = window } = {}) {
   const root = win.document.documentElement;
   const take = (transfer) => {
     const onFiles = expect();
-    readFiles(transfer).then(
-      (files) => files.length > 0 && onFiles(files),
-      // A folder that changed while it was read. Dropping it again is all there is to do.
-      () => {},
-    );
+    readFiles(transfer).then(({ files, unread }) => onFiles(files, unread));
   };
   win.addEventListener('dragover', (event) => {
     if (!carriesFiles(event.dataTransfer)) return;
