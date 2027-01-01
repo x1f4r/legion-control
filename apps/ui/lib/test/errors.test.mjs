@@ -112,12 +112,24 @@ test('formatErrorForDisplay produces the exact plain sentences and hides reasons
     technical: false,
     deviceNoun: 'phone',
   });
-  assert.equal(
-    plainRemoved.heading,
-    'studio no longer lets this phone in. It may have been removed there.',
-  );
+  assert.equal(plainRemoved.heading, 'studio no longer lets this phone in.');
   assert.equal(plainRemoved.canRepair, true);
   assert.equal(plainRemoved.detail, null);
+
+  // The machine answers with another identity: the one error that says when to go on.
+  const changed = formatErrorForDisplay({
+    error: {
+      code: 'denied',
+      message: 'The host key of studio changed.',
+      machine: 'studio',
+      details: { reason: 'host_key_mismatch' },
+    },
+    technical: false,
+    deviceNoun: 'phone',
+  });
+  assert.equal(changed.heading, 'This may not be studio.');
+  assert.match(changed.detail, /Pair again only if it was set up anew/);
+  assert.equal(changed.machinePrefix, '');
 });
 
 test('plainErrorMessage strips technical hints and jargon in plain mode and preserves raw text in technical mode', () => {
@@ -129,7 +141,7 @@ test('plainErrorMessage strips technical hints and jargon in plain mode and pres
   };
   assert.equal(
     plainErrorMessage(err, 'Fallback.', { technical: false, deviceNoun: 'phone' }),
-    'This phone is not allowed to do that here.',
+    "studio doesn't let this phone do that.",
   );
   assert.equal(
     plainErrorMessage(err, 'Fallback.', { technical: true, deviceNoun: 'phone' }),
