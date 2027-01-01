@@ -23,7 +23,10 @@ export function replaced(run, runs) {
     && other.workflow_id === run.workflow_id
     && other.head_branch === run.head_branch
     // A fork can have a branch of the same name.
-    && other.head_repository?.id === run.head_repository?.id);
+    && other.head_repository?.id === run.head_repository?.id
+    // Two pull requests of one branch each have a run for the same commit, and both count. GitHub
+    // does not say which run belongs to which.
+    && !(run.pull_requests?.length > 1 && other.head_sha === run.head_sha));
 }
 
 function main([repository, run, attempt]) {
@@ -39,8 +42,11 @@ function main([repository, run, attempt]) {
   // Asked last, since a push can come at any time.
   const old = JSON.parse(api(`repos/${repository}/actions/runs/${run}`));
   if (old.event === 'pull_request') {
-    const query = new URLSearchParams({ event: old.event, branch: old.head_branch, per_page: '20' });
-    const { workflow_runs: runs } = JSON.parse(api(`repos/${repository}/actions/workflows/${old.workflow_id}/runs?${query}`));
+    const query = new URLSearchParams({ event: old.event, branch: old.head_branch, created: `>=${old.created_at}`, per_page: '100' });
+    // All pages, and just what is compared, since a run takes more than 10 KB.
+    const fields = '.workflow_runs[] | {event, run_number, workflow_id, head_branch, head_sha, head_repository: {id: .head_repository.id}}';
+    const runs = api('--paginate', '-q', fields, `repos/${repository}/actions/workflows/${old.workflow_id}/runs?${query}`)
+      .split('\n').filter(Boolean).map(line => JSON.parse(line));
     if (replaced(old, runs)) return console.log(`Not running again, since ${old.head_branch} has a newer run: ${names.join(', ')}`);
   }
   api('-X', 'POST', `repos/${repository}/actions/runs/${run}/rerun-failed-jobs`);

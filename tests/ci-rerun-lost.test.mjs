@@ -29,6 +29,15 @@ test('a run that a newer one of the same pull request replaced stays as it is', 
   for (const other of [{ workflow_id: 2 }, { head_branch: 'main' }, { head_repository: { id: 8 } }, { event: 'push' }]) {
     assert.equal(replaced(run, [run, { ...run, run_number: 6, ...other }]), false);
   }
+  // One branch, two pull requests: each has a run for the commit, until the next push.
+  const two = { ...run, pull_requests: [{ number: 1 }, { number: 2 }], head_sha: 'a' };
+  assert.equal(replaced(two, [two, { ...two, run_number: 6 }]), false);
+  assert.equal(replaced(two, [two, { ...two, run_number: 7, head_sha: 'b' }]), true);
+  // Closed and opened again, or from a fork, where GitHub names no pull request.
+  for (const pull_requests of [[{ number: 1 }], [], undefined]) {
+    const one = { ...two, pull_requests };
+    assert.equal(replaced(one, [one, { ...one, run_number: 6 }]), true);
+  }
   // Runs on main do not cancel each other, and each commit there counts.
   const push = { ...run, event: 'push', head_branch: 'main' };
   assert.equal(replaced(push, [push, { ...push, run_number: 6 }]), false);
