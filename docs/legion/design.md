@@ -432,9 +432,11 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   optimisation for later, not a different result.
 - Where one folder lies in the other, a copy may hit its own source. Anything it would delete
   or overwrite there refuses the whole transfer (`invalid_args`) before the first change, and in a
-  `dry_run` too; what only adds to the source goes on. Whether one lies in the other is told by the
-  identity (device and inode) of the folders above them, not by how the paths are written. Two
-  names of one machine are found out the same way, and confirmed by the boot both sessions report.
+  `dry_run` too; what only adds to the source goes on. What `exclude` leaves out of the copy is a
+  part of the source all the same, unless it leaves out the whole of a destination inside it.
+  Whether one folder lies in the other is told by the resolved paths and by the identity (device and
+  inode) of the folders above them. Two names of one machine are found out by those identities and
+  confirmed by the boot both sessions report; where one reports none, the transfer is refused.
   Not found out: a folder that two machines share over the network, and a source that is mounted a
   second time below the destination.
 

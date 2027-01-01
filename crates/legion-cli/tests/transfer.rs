@@ -266,6 +266,13 @@ fn helper(args: &[String]) -> ExitCode {
         .env_remove("XDG_STATE_HOME");
     match mode.as_str() {
         "node" => exit_of(command.status().unwrap()),
+        // A node that reads its boot id from this file, and knows none when there is no such file.
+        "boot" => exit_of(
+            command
+                .env("LEGION_TEST_BOOT_ID_FILE", &extra[0])
+                .status()
+                .unwrap(),
+        ),
         // Prints what a login script might before the real thing starts.
         "noise" => {
             let mut stdout = std::io::stdout().lock();
@@ -1588,13 +1595,19 @@ fn assert_source_is_kept(home: &Home, args: &Value, first: &str) {
     for end in ["from", "to"] {
         assert!(message.contains(args[end].as_str().unwrap()), "{error}");
     }
-    assert!(
-        error["hint"]
-            .as_str()
-            .unwrap()
-            .contains("Nothing was changed"),
-        "{error}"
-    );
+    // Each way out is offered only where it is one.
+    let hint = error["hint"].as_str().unwrap();
+    assert!(hint.contains("Nothing was changed"), "{error}");
+    for (words, change) in [
+        ("leave out delete", ("delete", json!(false))),
+        ("if_exists", ("if_exists", json!("skip"))),
+    ] {
+        let mut instead = args.clone();
+        instead[change.0] = change.1;
+        instead["dry_run"] = json!(true);
+        let works = transfer(home, instead, &[]).code == 0;
+        assert!(works || !hint.contains(words), "{args}: {error}");
+    }
 }
 
 fn a_copy_never_removes_or_replaces_a_part_of_its_own_source() {
@@ -1633,6 +1646,14 @@ fn a_copy_never_removes_or_replaces_a_part_of_its_own_source() {
             "~/p/src",
             "~/p",
             false,
+            "src/a",
+        ),
+        // Leaving out delete would not keep that one.
+        (
+            &[("src/a", "one"), ("src/src/a", "another")],
+            "~/p/src",
+            "~/p",
+            true,
             "src/a",
         ),
         // The destination lies inside the source.
@@ -1674,6 +1695,29 @@ fn a_copy_never_removes_or_replaces_a_part_of_its_own_source() {
     let args =
         json!({"from": "~/p/src", "to": "~/p", "delete": true, "exclude": ["a", "deep/keep"]});
     assert_source_is_kept(&tower, &args, "src");
+    // So is what is left out of a destination inside the source, if not all of it is.
+    write_all(
+        &p,
+        &[
+            ("src/back/keep.db", "three"),
+            ("src/back/a", "older"),
+            ("src/back/in/x", "four"),
+        ],
+    );
+    for (exclude, delete, first) in [
+        ("back/*.db", true, "in"),
+        ("back/a", false, "a"),
+        ("back/in/", true, "in"),
+        ("back/in/x", true, "in"),
+    ] {
+        let args = json!({
+            "from": "~/p/src", "to": "~/p/src/back", "delete": delete, "exclude": [exclude]
+        });
+        let error = refused(&transfer(&tower, args.clone(), &[]));
+        let lost = error["details"]["source_entries"].as_array().unwrap();
+        assert!(lost.contains(&json!(first)), "{args}: {error}");
+        assert_source_is_kept(&tower, &args, lost[0].as_str().unwrap());
+    }
     // Written in other letters, where that is the same folder.
     if tower.home().join("P").exists() {
         for (from, to) in [("~/P/SRC", "~/p"), ("~/p/src", "~/P")] {
@@ -1751,6 +1795,48 @@ fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
     );
     assert_eq!(tree_of(&src), before);
 
+    #[cfg(unix)]
+    {
+        // A backslash in a name does not make one folder lie in another.
+        write_all(
+            &tower.home(),
+            &[(r"s\t/src/a", "one"), ("s/t/src/b", "two")],
+        );
+        let apart = json!({"from": r"~/s\t/src", "to": "~/s/t", "delete": true});
+        assert_eq!(ok(&rpc.transfer(apart))["deleted"], 2);
+
+        // A link on the way to the source makes room, and the source still arrives.
+        let links = tower.home().join("links");
+        write_all(
+            &tower.home(),
+            &[
+                ("data/link", "file"),
+                ("data/b", "b"),
+                ("deep/src/d/x", "x"),
+            ],
+        );
+        for (link, target, from, arrived) in [
+            ("link", "../data", "~/links/link", "link"),
+            ("d", "../deep", "~/links/d/src", "d/x"),
+        ] {
+            fs::create_dir_all(&links).unwrap();
+            std::os::unix::fs::symlink(target, links.join(link)).unwrap();
+            let before = (
+                tree_of(&tower.home().join("data")),
+                tree_of(&tower.home().join("deep")),
+            );
+            let done = ok(&rpc.transfer(json!({"from": from, "to": "~/links", "delete": true})));
+            assert_eq!(done["skipped"], json!([]), "{done}");
+            assert!(links.join(arrived).is_file(), "{done}");
+            let after = (
+                tree_of(&tower.home().join("data")),
+                tree_of(&tower.home().join("deep")),
+            );
+            assert_eq!(after, before);
+            fs::remove_dir_all(&links).unwrap();
+        }
+    }
+
     // Into a new folder inside itself, and into one that is excluded from the source.
     ok(&rpc.transfer(json!({"from": "~/p/src", "to": "~/p/src/back", "delete": true})));
     assert_eq!(tree_of(&src.join("back")), before);
@@ -1781,10 +1867,15 @@ fn a_copy_beside_or_inside_its_source_goes_on_where_nothing_of_it_is_lost() {
 fn a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source() {
     let tower = node("tower");
     let pi = node("pi");
+    let boot = tower.home().join("boot");
+    fs::write(&boot, "another boot").unwrap();
+    let file = |path: &Path| vec![path.to_string_lossy().into_owned()];
     fleet(
         &tower,
         &[
             ("twin", &tower, "node", vec![]),
+            ("other", &tower, "boot", file(&boot)),
+            ("unsure", &tower, "boot", file(&tower.home().join("none"))),
             ("pi", &pi, "node", vec![]),
         ],
     );
@@ -1794,10 +1885,18 @@ fn a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source() {
         ("~/p/src", "twin:~/p"),
         ("twin:~/p/src", "~/p"),
         ("twin:~/p/src", "twin:~/p"),
+        ("~/p/src", "unsure:~/p"),
     ] {
         let args = json!({"from": from, "to": to, "delete": true});
         assert_source_is_kept(&tower, &args, "src");
     }
+    // Folders of two machines can have the same identities by chance. Another boot tells.
+    let apart = ok(&transfer(
+        &tower,
+        json!({"from": "~/p/src", "to": "other:~/p", "delete": true, "dry_run": true}),
+        &[],
+    ));
+    assert_eq!(apart["deleted"], 3, "{apart}");
 
     // The same paths on another machine have nothing to do with the source.
     write_all(&pi.home().join("p"), &files);
