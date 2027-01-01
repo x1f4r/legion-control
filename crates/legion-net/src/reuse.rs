@@ -7,8 +7,8 @@
 //!
 //! - **Only what would be the same connection is shared.** The socket is named after the target,
 //!   everything `ssh -G` resolves for the very call (host, port, user, keys, host key alias, known
-//!   hosts) and the agent that holds the keys. Two names for one address, or one name after its
-//!   configuration changed, never share.
+//!   hosts), the agent that holds the keys and where this process runs (see [`surroundings`]). Two
+//!   names for one address, or one name after its configuration changed, never share.
 //! - **What `ssh -G` does not show, or what belongs to one login, is not shared**: another host on
 //!   the way, a forwarded agent, screen or port, delegated credentials, a command to run locally.
 //! - **The user's own setting wins.** If their configuration sets `ControlMaster` or `ControlPath`,
@@ -16,12 +16,15 @@
 //! - **A connection is not used for long.** It ends [`IDLE`] after its last session, and takes no
 //!   new ones after [`AGE`], so a key, an `authorized_keys` line or a host key that changed is
 //!   looked at again by then however busy the connection is.
-//! - **A dead connection costs a moment, not the call.** What is opened over a connection that was
-//!   already there has to answer before anything is asked of it (see [`first_answer_within`]). If
-//!   it does not, the connection takes no more sessions and a new one is made.
-//! - **Calls and bulk data are apart**, so a transfer does not hold up the calls beside it.
+//! - **A dead connection costs a moment, not the call, and a slow machine costs nothing.** What is
+//!   opened over a connection that was already there has to answer before anything is asked of it.
+//!   If that takes long, a new connection is tried beside it and the first to answer is used (see
+//!   [`first`]). Only one that lost is given up.
+//! - **A transfer has a connection to itself**: neither the calls beside it nor another transfer
+//!   waits for its bytes. Only transfers that follow each other share one.
 
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::time::{Duration, SystemTime};
 
 use legion_core::config::{ConfigStore, NodeFile};
@@ -46,11 +49,16 @@ const LONGEST_SOCKET: usize = 103 - 17;
 /// Held while a connection is taken out of use.
 const LOCK: &str = "lock";
 
+/// What the lock file of a transfer's connection adds to the name of its socket.
+const LANE: &str = ".use";
+
 /// Where the connection for one `ssh` is, and which one was there already.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Shared {
     socket: PathBuf,
     found: Option<Found>,
+    /// Held for as long as a transfer uses the connection.
+    lane: Option<FileLock>,
 }
 
 /// What tells the socket of one connection from that of a later one with the same name. A file
@@ -105,6 +113,11 @@ impl Shared {
         ]
     }
 
+    /// What to keep until the transfer over this connection is over.
+    pub(crate) fn take_lane(&mut self) -> Option<FileLock> {
+        self.lane.take()
+    }
+
     /// Takes the connection that was there out of use, unless another process already did.
     /// Sessions that still run over it go on. What comes back is where to make the next one, or
     /// `None` if this one is still in the way.
@@ -138,16 +151,65 @@ impl Shared {
             }
         }
         Some(Shared {
-            socket: self.socket,
             found: None,
+            ..self
         })
     }
 }
 
-/// How long a session over a connection that was already there may take to say its first word, out
-/// of the `timeout` for reaching the machine. It leaves the rest for a new connection.
-pub(crate) fn first_answer_within(timeout: Duration) -> Duration {
+/// How long a session over a connection that was already there is waited for alone, out of the
+/// `timeout` for reaching the machine.
+pub(crate) fn head_start(timeout: Duration) -> Duration {
     (timeout / 4).min(Duration::from_millis(2500))
+}
+
+/// Who answered first.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum First<T> {
+    /// The connection that was already there.
+    Reused(T),
+    /// A new one that shares nothing, after the other was silent for too long, or failed.
+    Fresh(T),
+    /// None: the connection that was there failed before it was time to try a new one.
+    Dead,
+}
+
+/// Opens something over the connection that was there and, when that takes longer than
+/// `head_start`, over a new one as well. Gives the first that `reached` the machine and drops the
+/// other. Silence can mean a dead connection or a machine that is slow to start `legion`, and this
+/// way neither has to be told from the other.
+pub(crate) async fn first<T>(
+    reused: impl Future<Output = T>,
+    head_start: Duration,
+    fresh: impl Future<Output = T>,
+    reached: impl Fn(&T) -> bool,
+) -> First<T> {
+    let mut reused = pin!(reused);
+    if let Ok(answer) = tokio::time::timeout(head_start, &mut reused).await {
+        return if reached(&answer) {
+            First::Reused(answer)
+        } else {
+            First::Dead
+        };
+    }
+    let mut fresh = pin!(fresh);
+    tokio::select! {
+        biased;
+        answer = &mut reused => if reached(&answer) {
+            First::Reused(answer)
+        } else {
+            First::Fresh(fresh.await)
+        },
+        answer = &mut fresh => {
+            if !reached(&answer) {
+                let late = reused.await;
+                if reached(&late) {
+                    return First::Reused(late);
+                }
+            }
+            First::Fresh(answer)
+        }
+    }
 }
 
 /// The connection to share for `subcommand` on `target`, or `None` to connect as before. `args` are
@@ -164,7 +226,7 @@ pub(crate) async fn plan(
     }
     let dir = state_dir.join("ssh");
     // Before anything is run, since a directory that is too deep never changes.
-    if !usable(&socket_path(&dir, &[], subcommand)) {
+    if !fits_ssh(&socket_path(&dir, &[], subcommand)) {
         return None;
     }
     let args = std::iter::once("-G".to_owned()).chain(args.iter().cloned());
@@ -180,6 +242,7 @@ pub(crate) async fn plan(
     let tickets = std::env::var_os("KRB5CCNAME").unwrap_or_default();
     let identity = [
         target.as_bytes(),
+        &surroundings(),
         agent.as_encoded_bytes(),
         tickets.as_encoded_bytes(),
         // How long one call may take to connect does not make it another connection.
@@ -191,16 +254,77 @@ pub(crate) async fn plan(
             .into_bytes(),
     ];
     let socket = socket_path(&dir, &identity, subcommand);
+    let lane = match subcommand {
+        Subcommand::Rpc => None,
+        Subcommand::Stream => Some(lane(&socket)?),
+    };
     let found = Found::at(&socket);
-    let shared = Shared { socket, found };
+    let shared = Shared {
+        socket,
+        found,
+        lane,
+    };
     match found {
         Some(found) if found.is_young() => Some(shared),
         Some(_) => shared.retire(target).await,
         None => {
             sweep(&dir);
-            Some(shared)
+            takes_sockets(&shared.socket).then_some(shared)
         }
     }
+}
+
+/// The right to send a transfer over the connection at `socket`, or `None` while another has it:
+/// two at once over one connection take longer than each over its own.
+fn lane(socket: &Path) -> Option<FileLock> {
+    let mut path = socket.as_os_str().to_owned();
+    path.push(LANE);
+    FileLock::try_acquire(PathBuf::from(path), LockMode::Exclusive).ok()
+}
+
+/// Where this process runs, as far as a connection depends on it. The `ssh` that holds one ends
+/// with the service, container or login session it was started in, and every session over it with
+/// it, so only processes of the same one share. Another network can have another machine at the
+/// same address.
+#[cfg(target_os = "linux")]
+fn surroundings() -> Vec<u8> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut found = std::fs::read("/proc/self/cgroup").unwrap_or_default();
+    for namespace in ["cgroup", "net", "pid"] {
+        if let Ok(link) = std::fs::read_link(format!("/proc/self/ns/{namespace}")) {
+            found.extend(link.into_os_string().into_vec());
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn surroundings() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Whether a socket can be made at `socket`. `ssh` fails where it cannot, instead of connecting
+/// without, such as in a directory that may not be written or on a file system without sockets. It
+/// makes the socket under another name first and then links it, so that is what is tried.
+#[cfg(unix)]
+fn takes_sockets(socket: &Path) -> bool {
+    let named = |suffix: &str| {
+        let mut path = socket.as_os_str().to_owned();
+        path.push(format!(".{}{suffix}", std::process::id()));
+        PathBuf::from(path)
+    };
+    let (first, second) = (named("a"), named("b"));
+    let made = std::os::unix::net::UnixListener::bind(&first)
+        .and_then(|_| std::fs::hard_link(&first, &second))
+        .is_ok();
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&second);
+    made
+}
+
+#[cfg(not(unix))]
+fn takes_sockets(_socket: &Path) -> bool {
+    false
 }
 
 /// Whether the configuration `ssh -G` printed leaves sharing to Legion, and a second session would
@@ -259,7 +383,7 @@ fn is_socket_name(name: &str) -> bool {
 
 /// Whether `ssh` takes `socket` as it is written: it expands `%`, `$` and `~` in the path, and the
 /// system limits how long it may be.
-fn usable(socket: &Path) -> bool {
+fn fits_ssh(socket: &Path) -> bool {
     socket.to_str().is_some_and(|path| {
         path.len() <= LONGEST_SOCKET
             && path.starts_with('/')
@@ -277,10 +401,18 @@ fn sweep(dir: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if entry.file_name().to_str().is_some_and(is_socket_name)
-            && Found::at(&path).is_some_and(|found| !found.is_young())
-        {
+        let (path, name) = (entry.path(), entry.file_name());
+        let name = name.to_str().unwrap_or_default();
+        if Found::at(&path).is_none_or(|found| found.is_young()) {
+            continue;
+        }
+        let unused = match name.strip_suffix(LANE) {
+            Some(name) => {
+                is_socket_name(name) && FileLock::try_acquire(&path, LockMode::Exclusive).is_ok()
+            }
+            None => is_socket_name(name),
+        };
+        if unused {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -356,7 +488,7 @@ mod tests {
         let path = |identity: &[&[u8]], subcommand| socket_path(dir, identity, subcommand);
         let first = path(&[b"pi", b"agent"], Subcommand::Rpc);
         assert_eq!(first, path(&[b"pi", b"agent"], Subcommand::Rpc));
-        assert!(usable(&first), "{}", first.display());
+        assert!(fits_ssh(&first), "{}", first.display());
         assert!(is_socket_name(first.file_name().unwrap().to_str().unwrap()));
         for other in [
             path(&[b"pi", b"other"], Subcommand::Rpc),
@@ -376,22 +508,24 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let socket = home.path().join("socket");
         at_age(&socket, Duration::from_secs(60)).unwrap();
-        let seen = Shared {
+        let found = Found::at(&socket);
+        let seen = || Shared {
             socket: socket.clone(),
-            found: Found::at(&socket),
+            found,
+            lane: None,
         };
-        assert!(seen.was_there());
+        assert!(seen().was_there());
         // Another process was faster and made a new one.
         std::fs::remove_file(&socket).unwrap();
         at_age(&socket, Duration::ZERO).unwrap();
         let replacement = Found::at(&socket);
-        let next = seen.clone().retire("pi").await.unwrap();
+        let next = seen().retire("pi").await.unwrap();
         assert!(!next.was_there());
         assert_eq!(Found::at(&socket), replacement);
 
         // Nobody else may be at it at the same time.
         let held = FileLock::acquire(home.path().join(LOCK), LockMode::Exclusive).unwrap();
-        assert_eq!(seen.retire("pi").await, None);
+        assert!(seen().retire("pi").await.is_none());
         drop(held);
     }
 
@@ -403,14 +537,19 @@ mod tests {
         for (name, age) in [
             (name("a"), old),
             (name("b"), Duration::ZERO),
+            (name("c") + LANE, old),
+            (name("d") + LANE, old),
             (LOCK.to_owned(), old),
             ("notes".to_owned(), old),
         ] {
             at_age(&home.path().join(name), age).unwrap();
         }
+        let _used = lane(&home.path().join(name("d"))).unwrap();
         sweep(home.path());
-        assert!(!home.path().join(name("a")).exists());
-        for kept in [&name("b"), LOCK, "notes"] {
+        for gone in [name("a"), name("c") + LANE] {
+            assert!(!home.path().join(&gone).exists(), "{gone}");
+        }
+        for kept in [&name("b"), &(name("d") + LANE), LOCK, "notes"] {
             assert!(home.path().join(kept).exists(), "{kept}");
         }
     }
@@ -423,23 +562,69 @@ mod tests {
             "/home/me/$HOME/socket",
             "/home/me/a b/socket",
         ] {
-            assert!(!usable(Path::new(path)), "{path}");
+            assert!(!fits_ssh(Path::new(path)), "{path}");
         }
         let longest = format!("/{}", "a".repeat(LONGEST_SOCKET - 1));
-        assert!(usable(Path::new(&longest)));
-        assert!(!usable(Path::new(&format!("{longest}a"))));
+        assert!(fits_ssh(Path::new(&longest)));
+        assert!(!fits_ssh(Path::new(&format!("{longest}a"))));
+    }
+
+    /// Runs [`first`] with connections that answer after so many seconds, or fail then (`Err`).
+    async fn race(reused: Result<u64, u64>, fresh: Result<u64, u64>) -> (First<bool>, u64) {
+        let answer = |after: Result<u64, u64>| async move {
+            let (Ok(seconds) | Err(seconds)) = after;
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            after.is_ok()
+        };
+        let started = tokio::time::Instant::now();
+        let head_start = Duration::from_secs(2);
+        let won = first(answer(reused), head_start, answer(fresh), |reached| {
+            *reached
+        })
+        .await;
+        (won, started.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_connection_that_reaches_the_machine_is_used() {
+        // Quick, slow but sooner than a new one, and dead without a word.
+        assert_eq!(race(Ok(1), Ok(5)).await, (First::Reused(true), 1));
+        assert_eq!(race(Ok(6), Ok(5)).await, (First::Reused(true), 6));
+        assert_eq!(race(Ok(99), Ok(5)).await, (First::Fresh(true), 7));
+        // It fails at once, or only after a new one was begun.
+        assert_eq!(race(Err(1), Ok(5)).await, (First::Dead, 1));
+        assert_eq!(race(Err(3), Ok(5)).await, (First::Fresh(true), 7));
+        // No new one is to be had.
+        assert_eq!(race(Ok(9), Err(1)).await, (First::Reused(true), 9));
+        assert_eq!(race(Err(9), Err(1)).await, (First::Fresh(false), 9));
     }
 
     #[test]
     fn a_connection_that_was_there_leaves_time_for_a_new_one() {
-        assert_eq!(
-            first_answer_within(Duration::from_secs(10)),
-            Duration::from_millis(2500)
-        );
-        assert_eq!(
-            first_answer_within(Duration::from_secs(4)),
-            Duration::from_secs(1)
-        );
+        for (timeout, alone) in [(10_000, 2500), (4000, 1000)] {
+            assert_eq!(
+                head_start(Duration::from_millis(timeout)),
+                Duration::from_millis(alone)
+            );
+        }
+    }
+
+    #[test]
+    fn a_transfer_has_its_connection_to_itself() {
+        let home = tempfile::tempdir().unwrap();
+        let socket = home.path().join("socket");
+        let held = lane(&socket).unwrap();
+        assert!(lane(&socket).is_none());
+        drop(held);
+        assert!(lane(&socket).is_some());
+    }
+
+    #[test]
+    fn a_directory_that_takes_no_sockets_is_noticed() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(takes_sockets(&home.path().join("socket")));
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+        assert!(!takes_sockets(&home.path().join("missing/socket")));
     }
 
     #[test]

@@ -122,6 +122,20 @@ impl Pair {
         assert_eq!(run.json()["node"], "pi");
     }
 
+    /// Copies a file with `text` in it to `pi`.
+    fn copy(&self, text: &str) {
+        let from = self.tower.home().join("hello.txt");
+        let to = self.pi.home().join("hello.txt");
+        std::fs::write(&from, text).unwrap();
+        let run = self.legion(&[
+            "cp",
+            from.to_str().unwrap(),
+            &format!("pi:{}", to.display()),
+        ]);
+        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+        assert_eq!(std::fs::read_to_string(to).unwrap(), text);
+    }
+
     /// How many connections `sshd` has let in.
     fn connections(&self) -> usize {
         self.sshd.logs().matches("Accepted publickey").count()
@@ -131,7 +145,10 @@ impl Pair {
         std::fs::read_dir(self.tower.state().join("ssh"))
             .map(|dir| {
                 dir.map(|entry| entry.unwrap().path())
-                    .filter(|path| path.file_name().is_some_and(|name| name != "lock"))
+                    .filter(|path| {
+                        let kind = std::fs::symlink_metadata(path).unwrap().file_type();
+                        std::os::unix::fs::FileTypeExt::is_socket(&kind)
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -182,6 +199,14 @@ fn processes(wanted: impl Fn(&str) -> bool) -> Vec<String> {
         .collect()
 }
 
+fn group_of(pid: &str) -> String {
+    let listed = Command::new("ps")
+        .args(["-o", "pgid=", "-p", pid])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&listed.stdout).trim().to_owned()
+}
+
 fn mode(path: &Path) -> u32 {
     std::fs::symlink_metadata(path)
         .unwrap()
@@ -206,25 +231,19 @@ fn calls_and_copies_that_follow_each_other_connect_once_each() {
     );
 
     // Bulk data has a connection of its own.
-    let from = pair.tower.home().join("hello.txt");
     for round in 0..3 {
-        std::fs::write(&from, format!("hello {round}")).unwrap();
-        let to = pair.pi.home().join("hello.txt");
-        let run = pair.legion(&[
-            "cp",
-            from.to_str().unwrap(),
-            &format!("pi:{}", to.display()),
-        ]);
-        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
-        assert_eq!(
-            std::fs::read_to_string(to).unwrap(),
-            format!("hello {round}")
-        );
+        pair.copy(&format!("hello {round}"));
     }
     assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
     assert_eq!(mode(&pair.tower.state().join("ssh")), 0o700);
     for socket in pair.sockets() {
         assert_eq!(mode(&socket), 0o600, "{}", socket.display());
+    }
+
+    // Ctrl-C in the terminal of whoever connected first reaches their process group only.
+    let own_group = group_of(&std::process::id().to_string());
+    for holder in pair.holders() {
+        assert_ne!(group_of(&holder), own_group);
     }
 }
 
@@ -262,35 +281,76 @@ fn other_names_keys_and_settings_do_not_share() {
 
 #[test]
 fn a_dead_connection_is_replaced_within_the_call() {
+    for work in [Pair::ask, |pair: &Pair| pair.copy("hello")] {
+        let Some(pair) = Pair::new() else { return };
+        work(&pair);
+        // The first copy also asks what the machine is, over the connection for calls.
+        let before = pair.connections();
+        let made = || pair.connections() - before;
+
+        // The other end is gone, as after a restart.
+        let sessions = || processes_of(&pair.sshd.pid().to_string());
+        Pair::signal("-KILL", &sessions());
+        work(&pair);
+        work(&pair);
+        assert_eq!(made(), 1, "{}", pair.sshd.logs());
+
+        // The network is gone without a word: what was sent is never answered.
+        let silent = sessions();
+        assert!(!silent.is_empty());
+        Pair::signal("-STOP", &silent);
+        work(&pair);
+        Pair::signal("-CONT", &silent);
+        // The one that helped out was not shared, and the next is again.
+        work(&pair);
+        work(&pair);
+        assert_eq!(made(), 3, "{}", pair.sshd.logs());
+
+        // This end was killed and left its socket behind.
+        Pair::signal("-KILL", &pair.holders());
+        assert!(!pair.sockets().is_empty());
+        work(&pair);
+        work(&pair);
+        assert_eq!(made(), 4, "{}", pair.sshd.logs());
+    }
+}
+
+#[test]
+fn a_machine_that_is_slow_to_answer_keeps_its_connection() {
     let Some(pair) = Pair::new() else { return };
+    // Longer than a connection that was there is waited for alone.
+    let slow = pair.pi.home().join("slow");
+    let program = env!("CARGO_BIN_EXE_legion");
+    std::fs::write(
+        &slow,
+        format!("#!/bin/sh\nsleep 3\nexec '{program}' \"$@\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    pair.tower.write_config(
+        "fleet.toml",
+        &format!(
+            "[machines.pi]\nssh = \"pi\"\nprogram = \"{}\"\n",
+            slow.display()
+        ),
+    );
     pair.ask();
+    let holders = pair.holders();
+    assert_eq!(holders.len(), 1);
+    pair.ask();
+    assert_eq!(pair.holders(), holders);
+    assert_eq!(pair.sockets().len(), 1);
+}
 
-    // The other end is gone, as after a restart.
-    let sessions = |pair: &Pair| {
-        let listener = pair.sshd.pid().to_string();
-        processes_of(&listener)
-    };
-    Pair::signal("-KILL", &sessions(&pair));
+#[test]
+fn calls_go_through_where_no_socket_can_be_made() {
+    let Some(pair) = Pair::new() else { return };
+    let dir = pair.tower.state().join("ssh");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     pair.ask();
-    assert_eq!(pair.connections(), 2, "{}", pair.sshd.logs());
-
-    // The network is gone without a word: what was sent is never answered.
-    let silent = sessions(&pair);
-    assert!(!silent.is_empty());
-    Pair::signal("-STOP", &silent);
-    // All of it has to fit the time there is to reach a machine, so waiting too long fails here.
-    pair.ask();
-    Pair::signal("-CONT", &silent);
-    assert_eq!(pair.connections(), 3, "{}", pair.sshd.logs());
-    pair.ask();
-    assert_eq!(pair.connections(), 3, "{}", pair.sshd.logs());
-
-    // This end was killed and left its socket behind.
-    Pair::signal("-KILL", &pair.holders());
-    assert!(!pair.sockets().is_empty());
-    pair.ask();
-    pair.ask();
-    assert_eq!(pair.connections(), 4, "{}", pair.sshd.logs());
+    pair.copy("hello");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -306,7 +366,8 @@ fn callers_that_find_the_same_dead_connection_all_get_through() {
         }
     });
     Pair::signal("-CONT", &silent);
-    // One of them left a connection that is still good.
+    // What they leave behind is a connection that is good, or none.
+    pair.ask();
     let made = pair.connections();
     pair.ask();
     assert_eq!(pair.connections(), made, "{}", pair.sshd.logs());

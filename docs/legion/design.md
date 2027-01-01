@@ -383,18 +383,32 @@ before the call fails with `unreachable`, and a call is retried only if it was n
 
 On Linux and macOS, `legion` processes that follow each other share the SSH connection too, so a
 second command line, hook or script pays only for starting `legion` at the other end. The first
-`ssh` leaves its connection behind (`ControlMaster`, in `state/ssh/`), calls and bulk data each with
-one of their own. It ends two minutes after its last use and takes no new sessions after ten. Its
-name is a hash of the target, everything `ssh -G` resolves for the call and the authentication agent,
-so another alias, another agent or a changed configuration never ends up on it. One that was already
-there has to answer within a quarter of the connect timeout, at most 2.5 s, before anything is asked
-over it; otherwise it takes no more sessions and a new one is made, within the same call and the same
-timeout. Nothing is added where the SSH configuration for the target sets `ControlMaster` or
-`ControlPath`, goes through a `ProxyJump` or `ProxyCommand`, or asks for something that belongs to one
-login: forwarding of ports, the agent, X11 or credentials, or a `LocalCommand`. What a node relays for
-paired devices over `legion stream`, and the HTTP door's reads from other machines, keep connections
-of their own. `[ssh] reuse = false` in `node.toml` turns it off; an explicit `ControlMaster no` does
-not, since `ssh` reports it like the default. Windows' `ssh` cannot do it.
+`ssh` leaves its connection behind (`ControlMaster`, in `state/ssh/`). It ends two minutes after its
+last use and takes no new sessions after ten.
+
+- Its name is a hash of the target, everything `ssh -G` resolves for the call, the authentication
+  agent and, on Linux, the cgroup and namespaces of the process. So another alias, another agent, a
+  changed configuration, another network namespace or another service never ends up on it. The last
+  matters because the `ssh` that holds a connection ends with the service, container or login session
+  it was started in, and every session over it with it. Until then, or for two minutes, it counts as
+  one of the processes there.
+- Calls share one connection. A transfer has one to itself that later transfers use again; transfers
+  at the same time each make their own, since two over one connection take longer.
+- One that was already there is waited for alone for a quarter of the connect timeout, at most 2.5 s.
+  Then a new connection is tried beside it, and the first that answers is used. So a dead one costs
+  that moment once, and a machine that is slow to start `legion` keeps its connection and loses no
+  time. Nothing is asked before one has answered, so no call runs twice, and all of it has to fit the
+  connect timeout.
+- Nothing is added where the SSH configuration for the target sets `ControlMaster` or `ControlPath`,
+  goes through a `ProxyJump` or `ProxyCommand`, or asks for something that belongs to one login:
+  forwarding of ports, the agent, X11 or credentials, or a `LocalCommand`. Neither is it where the
+  state directory takes no sockets. `ssh -G` evaluates the configuration, so a `Match exec` in it runs
+  once more per call.
+- What a node relays for paired devices over `legion stream`, and the HTTP door's reads from other
+  machines, keep connections of their own.
+
+`[ssh] reuse = false` in `node.toml` turns it off; an explicit `ControlMaster no` does not, since
+`ssh` reports it like the default. Windows' `ssh` cannot do it.
 
 A call sent to a machine carries no target of its own: the machine that receives it runs it,
 whatever it calls itself, so two fleet files that disagree about names can never send a call to

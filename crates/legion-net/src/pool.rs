@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{FleetFile, MachineEntry, RemoteOs, ResolvedSystem, Transport};
 use crate::connector::{Pipe, Subcommand, ssh_args_for};
-use crate::reuse::{self, Shared};
+use crate::reuse::{self, First, Shared};
 use crate::session::{self, CallError, OpenError, Session};
 use crate::state::{ReportedNode, StateStore};
 use serde::{Deserialize, Serialize};
@@ -1012,32 +1012,57 @@ impl Fleet {
                 let os = resolved_os.unwrap_or(RemoteOs::Unix);
                 let program = program.as_deref();
                 let deadline = Instant::now() + SINGLE_SYSTEM_TIMEOUT;
+                let left = || deadline.saturating_duration_since(Instant::now());
                 let spawn = |shared: Option<&Shared>| {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    Pipe::spawn_ssh_over(
-                        ssh_args_for(target, os, subcommand, program, left)?,
-                        shared,
-                    )
+                    let args = ssh_args_for(target, os, subcommand, program, left())?;
+                    Pipe::spawn_ssh_over(args, shared)
                 };
                 // `legion stream` speaks before it is asked; `legion rpc` does not, so a raw pipe
                 // to it could not tell a dead connection from a live one.
                 let mut shared = None;
                 if reuse && subcommand == Subcommand::Stream {
-                    let args = ssh_args_for(target, os, subcommand, program, SINGLE_SYSTEM_TIMEOUT)
+                    let args = ssh_args_for(target, os, subcommand, program, left())
                         .map_err(|err| err.with_machine(machine))?;
                     let plan = self.shared(target, &args, subcommand);
                     shared = unless_cancelled(&cancel, machine, plan).await?;
                 }
-                if let Some(found) = shared.take_if(|shared| shared.was_there()) {
-                    let mut pipe = spawn(Some(&found)).map_err(|err| err.with_machine(machine))?;
-                    let limit = reuse::first_answer_within(SINGLE_SYSTEM_TIMEOUT);
-                    if unless_cancelled(&cancel, machine, pipe.speaks_within(limit)).await? {
-                        return Ok(pipe);
+                if let Some(mut found) = shared.take_if(|shared| shared.was_there()) {
+                    let speaks = async |shared: Option<&Shared>| {
+                        let mut pipe = spawn(shared)?;
+                        let speaks = pipe.speaks_within(left()).await;
+                        Ok::<_, ErrorBody>((pipe, speaks))
+                    };
+                    let first = reuse::first(
+                        speaks(Some(&found)),
+                        reuse::head_start(SINGLE_SYSTEM_TIMEOUT),
+                        speaks(None),
+                        |opened| matches!(opened, Ok((_, true))),
+                    );
+                    match unless_cancelled(&cancel, machine, first).await? {
+                        First::Reused(opened) => {
+                            return opened.map_err(|err| err.with_machine(machine)).map(
+                                |(mut pipe, _)| {
+                                    pipe.hold(found.take_lane());
+                                    pipe
+                                },
+                            );
+                        }
+                        First::Fresh(opened) => {
+                            unless_cancelled(&cancel, machine, found.retire(target)).await?;
+                            return opened
+                                .map(|(pipe, _)| pipe)
+                                .map_err(|err| err.with_machine(machine));
+                        }
+                        First::Dead => {
+                            shared =
+                                unless_cancelled(&cancel, machine, found.retire(target)).await?;
+                        }
                     }
-                    drop(pipe);
-                    shared = unless_cancelled(&cancel, machine, found.retire(target)).await?;
                 }
-                spawn(shared.as_ref())
+                spawn(shared.as_ref()).map(|mut pipe| {
+                    pipe.hold(shared.as_mut().and_then(Shared::take_lane));
+                    pipe
+                })
             }
         }
         .map_err(|err| err.with_machine(machine))
@@ -2315,7 +2340,8 @@ impl Fleet {
         cancel: &CancellationToken,
     ) -> Result<Session, OpenError> {
         let deadline = Instant::now() + timeout;
-        let open = async |shared: Option<&Shared>, limit: Duration| {
+        let open = async |shared: Option<&Shared>| {
+            let limit = deadline.saturating_duration_since(Instant::now());
             let pipe = ssh_args_for(target, os, Subcommand::Rpc, program, limit)
                 .and_then(|args| Pipe::spawn_ssh_over(args, shared))
                 .map_err(|err| OpenError::Unreachable {
@@ -2336,18 +2362,27 @@ impl Fleet {
             Err(_) => None,
         };
         if let Some(found) = shared.take_if(|shared| shared.was_there()) {
-            let opened = open(Some(&found), reuse::first_answer_within(timeout)).await;
-            if !matches!(opened, Err(OpenError::Unreachable { .. })) {
-                return opened;
-            }
-            // The connection may be dead, or older than what was installed or changed on the
-            // machine since. Nothing was asked over it yet, so a new one may.
+            let first = reuse::first(
+                open(Some(&found)),
+                reuse::head_start(timeout),
+                open(None),
+                |opened| !matches!(opened, Err(OpenError::Unreachable { .. })),
+            );
+            let opened = match first.await {
+                First::Reused(opened) => return opened,
+                First::Fresh(opened) => Some(opened),
+                First::Dead => None,
+            };
+            // The connection is dead, or older than what was installed or changed on the machine
+            // since. Nothing but a greeting was sent over it, so a new one may be asked.
             shared = unless_cancelled(cancel, machine, found.retire(target))
                 .await
                 .map_err(OpenError::Cancelled)?;
+            if let Some(opened) = opened {
+                return opened;
+            }
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        open(shared.as_ref(), left).await
+        open(shared.as_ref()).await
     }
 
     /// The connection `ssh` to `target` should share with other processes, if it may.

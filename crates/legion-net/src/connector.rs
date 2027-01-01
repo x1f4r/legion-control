@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use legion_link::{RemoteOs, StderrTail, Subcommand, TransportHandle, remote_command};
+use legion_os::lock::FileLock;
 use legion_proto::{ErrorBody, ErrorCode};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
@@ -143,6 +144,11 @@ impl Pipe {
         }
     }
 
+    /// Keeps `lane` until this process has ended.
+    pub(crate) fn hold(&mut self, lane: Option<FileLock>) {
+        self.handle.lane = lane;
+    }
+
     /// Waits up to `limit` for the other end to say something, which stays in the pipe to be read.
     /// `false` when it does not, or ends first.
     pub(crate) async fn speaks_within(&mut self, limit: Duration) -> bool {
@@ -174,6 +180,8 @@ pub struct PipeHandle {
     child: Child,
     stderr: Arc<StderrTail>,
     stderr_task: Option<JoinHandle<()>>,
+    /// Kept from others for as long as this process runs.
+    lane: Option<FileLock>,
 }
 
 impl PipeHandle {
@@ -313,6 +321,7 @@ fn spawn(cmd: &mut Command, program: &str) -> Result<Pipe, ErrorBody> {
             child,
             stderr,
             stderr_task: Some(stderr_task),
+            lane: None,
         },
     })
 }
