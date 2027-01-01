@@ -190,6 +190,11 @@ fn main() -> ExitCode {
             "what_a_listing_does_not_name_is_not_taken_for_absent",
             what_a_listing_does_not_name_is_not_taken_for_absent,
         ),
+        #[cfg(all(unix, feature = "move-between-places"))]
+        (
+            "a_move_never_takes_away_the_link_by_which_its_source_was_named",
+            a_move_never_takes_away_the_link_by_which_its_source_was_named,
+        ),
         #[cfg(feature = "move-between-places")]
         (
             "a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded",
@@ -2134,6 +2139,70 @@ fn what_a_listing_does_not_name_is_not_taken_for_absent() {
         assert_eq!(lost, &json!(["src/deep/a"]), "{error}");
         assert_eq!(fs::read(p.join("src/Deep/a")).unwrap(), b"one");
     }
+}
+
+#[cfg(all(unix, feature = "move-between-places"))]
+fn a_move_never_takes_away_the_link_by_which_its_source_was_named() {
+    let tower = node("tower");
+    fleet(
+        &tower,
+        &[
+            ("twin", &tower, "node", vec![]),
+            ("unsure", &tower, "boot", vec!["/nowhere/boot".to_owned()]),
+        ],
+    );
+    let links = tower.home().join("links");
+    let home = tower.home().to_string_lossy().into_owned();
+    write_all(
+        &tower.home(),
+        &[
+            ("data/link", "file"),
+            ("data/b", "b"),
+            ("deep/src/d/x", "x"),
+            ("plain/only", "one"),
+            ("beside/link/link", "file"),
+        ],
+    );
+    let whole = || ["data", "deep", "plain", "beside"].map(|dir| tree_of(&tower.home().join(dir)));
+    let before = whole();
+    let put = |link: &str, target: &str| {
+        let _ = fs::remove_dir_all(&links);
+        fs::create_dir_all(&links).unwrap();
+        std::os::unix::fs::symlink(target, links.join(link)).unwrap();
+    };
+    for (link, target, from, delete) in [
+        ("link", "../data", "~/links/link", false),
+        ("link", "../data", "{home}/links/link/", false),
+        ("link", "../data", "twin:~/links/link", false),
+        ("link", "../data", "unsure:~/links/link", false),
+        // One further up, and one that only has no counterpart in the source.
+        ("d", "../deep", "~/links/d/src", false),
+        ("p", "../plain", "~/links/p", true),
+    ] {
+        put(link, target);
+        for dry_run in [true, false] {
+            let error = refused(&transfer(
+                &tower,
+                json!({
+                    "from": from.replace("{home}", &home), "to": "~/links",
+                    "move": true, "delete": delete, "dry_run": dry_run,
+                }),
+                &[],
+            ));
+            assert_eq!(error["code"], "invalid_args", "{error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("on the way to the source"), "{error}");
+            assert_eq!(names_in(&links), [link], "{from}: {error}");
+            assert!(links.join(link).is_symlink(), "{from}: {error}");
+            assert_eq!(whole(), before, "{from}: {error}");
+        }
+    }
+    // A link of that name that is not on the way gives way, and the move goes on.
+    put("link", "../data");
+    let args = json!({"from": "~/beside/link", "to": "~/links", "move": true});
+    ok(&transfer(&tower, args, &[]));
+    assert_eq!(fs::read(links.join("link")).unwrap(), b"file");
+    assert!(!tower.home().join("beside/link/link").exists());
 }
 
 #[cfg(feature = "move-between-places")]

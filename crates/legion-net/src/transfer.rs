@@ -3045,6 +3045,10 @@ impl Transfer<'_> {
             .map(|entry| fold_names(&entry.path, names))
             .filter(|path| touched.contains(path))
             .collect();
+        if args.move_source {
+            self.check_way_is_kept(from, to, &there, &links, names)
+                .await?;
+        }
         // A link on the way to the source may itself make room for an entry of its name, so a copy
         // reads the source where it really is.
         let direct = source_stat
@@ -3516,6 +3520,57 @@ impl Transfer<'_> {
         )
         .with_hint("Choose a destination outside the source directory.")
         .with_machine(from.machine.clone()))
+    }
+
+    /// Refuses a move that takes away a link by which the caller named its source: it has to go that
+    /// way again for every file it packs and removes. `links` are those at the destination that the
+    /// move replaces or deletes, as `names` folds them.
+    async fn check_way_is_kept(
+        &self,
+        from: &End,
+        to: &End,
+        there: &StatReply,
+        links: &HashSet<String>,
+        names: FsNameBehavior,
+    ) -> Result<(), ErrorBody> {
+        let mut path = from.path.trim_end_matches(['/', '\\']);
+        loop {
+            let name = file_name(path);
+            let above = &path[..path.len() - name.len()];
+            if name.is_empty() || above.is_empty() {
+                return Ok(());
+            }
+            let folded = fold_names(name, names);
+            if links.iter().any(|link| file_name(link) == folded) {
+                let above = from.with_path(above.to_owned());
+                let stat: StatReply = self
+                    .request(&above, json!({"op": "stat", "path": above.path}))
+                    .await?;
+                let taken = match way_down((to, there), (&above, &stat)) {
+                    None => false,
+                    Some(None) => true,
+                    Some(Some(way)) if way.is_empty() => links.contains(&folded),
+                    Some(Some(way)) => {
+                        links.contains(&format!("{}/{folded}", fold_names(&way, names)))
+                    }
+                };
+                if taken && let Some(one_machine) = self.one_machine(from, to).await? {
+                    return Err(ErrorBody::new(
+                        ErrorCode::InvalidArgs,
+                        format!(
+                            "Cannot move {} to {}: {one_machine}the link {path} on the way to the source would be replaced or deleted.",
+                            from.named(),
+                            to.named(),
+                        ),
+                    )
+                    .with_hint(
+                        "Nothing was changed. Name the source by the folder that the link leads to.",
+                    )
+                    .with_machine(from.machine.clone()));
+                }
+            }
+            path = above.trim_end_matches(['/', '\\']);
+        }
     }
 
     /// What to say of two names that may lead to one running system: nothing of one and the same
