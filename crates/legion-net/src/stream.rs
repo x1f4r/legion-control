@@ -3159,7 +3159,7 @@ fn put<R: Read + Send + 'static, W: Write>(
                 delay_placing_in_tests(&listener);
                 listener.ask()?;
                 // A big file takes long to sync and hash, in which the right to write can go, too.
-                // With ranges that was just looked at, in `may_read`.
+                // With ranges `may_read`, which is asked next, looks at both.
                 if patched { Ok(()) } else { still_allowed() }
             };
             let res = session.finish_asking(
