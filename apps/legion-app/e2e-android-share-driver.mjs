@@ -627,7 +627,7 @@ async function oneFile(page) {
     assert.ok(outcome, 'the shared file neither reached the picker nor showed E1');
     if (outcome === 'choose') {
       await sendTo(page, 'tower');
-      await waitCard(page, /^Sent to tower$/, 60000, { failOn: /^Couldn't|^This |withdrew/ });
+      await waitCard(page, /^Sent to tower$/, 60000, { failOn: /^Couldn't|^This |can no longer be read/ });
       assertSameFile('tower', `Downloads/${name}`, local);
       await press(page, 'Done');
       await shareClosed(page);
@@ -649,7 +649,7 @@ async function oneFile(page) {
   await pick(page, 'tower');
   await shots(page, 'choose-one');
   await press(page, 'Send to tower');
-  await waitCard(page, /^Sent to tower$/, 60000, { failOn: /^Couldn't|^This |withdrew/ });
+  await waitCard(page, /^Sent to tower$/, 60000, { failOn: /^Couldn't|^This |can no longer be read/ });
   await shots(page, 'done-one');
   assertHelperItem('tower', 'Downloads/single-1.bin', 0, 150000);
   log('the default folder was created by the first send');
@@ -694,7 +694,7 @@ async function severalFilesWithAStream(page) {
   assert.equal(await page.getByRole('radio', { name: /^tower\b/ }).getAttribute('aria-checked'), 'true', 'the choice was lost');
 
   await press(page, 'Send to tower');
-  await waitCard(page, /^Sent to tower$/, 90000, { failOn: /^Couldn't|^This |withdrew/ });
+  await waitCard(page, /^Sent to tower$/, 90000, { failOn: /^Couldn't|^This |can no longer be read/ });
   await shot(page, 'done-three');
   assertHelperItem('tower', 'Downloads/IMG_2041.jpg', 0, size);
   assertHelperItem('tower', 'Downloads/clip-2.mp4', 1, size);
@@ -706,7 +706,7 @@ async function severalFilesWithAStream(page) {
   shareFiles({ count: 1, size: 100000, single: true });
   await waitChoose(page);
   await sendTo(page, 'tower');
-  await waitCard(page, /^Sent to tower$/, 60000, { failOn: /^Couldn't|^This |withdrew/ });
+  await waitCard(page, /^Sent to tower$/, 60000, { failOn: /^Couldn't|^This |can no longer be read/ });
   const detail = (await page.locator('.share-card-detail').textContent()).trim();
   assert.equal(detail, 'Saved as IMG_2041 (2).jpg, because IMG_2041.jpg already existed.');
   await shots(page, 'done-renamed');
@@ -747,7 +747,7 @@ async function bigFileMemoryAndRotation(page) {
     await shot(page, 'sending-landscape');
     shell('settings put system user_rotation 0');
     await sleep(1500);
-    await waitCard(page, /^Sent to tower$/, 900000, { failOn: /^Couldn't|^This |withdrew/ });
+    await waitCard(page, /^Sent to tower$/, 900000, { failOn: /^Couldn't|^This |can no longer be read/ });
   } finally {
     clearInterval(sampler);
   }
@@ -764,7 +764,7 @@ async function oneNotificationForTwenty(page) {
   shareFiles({ count: 20, size: 20000, prefix: 'batch' });
   await waitChoose(page);
   await sendTo(page, 'tower');
-  await waitCard(page, /^Sent to tower$/, 90000, { failOn: /^Couldn't|^This |withdrew/ });
+  await waitCard(page, /^Sent to tower$/, 90000, { failOn: /^Couldn't|^This |can no longer be read/ });
   assert.match(await page.locator('.share-card-line').textContent(), /^20 items/);
   await press(page, 'Done');
   await shareClosed(page);
@@ -789,7 +789,7 @@ async function unreachableThenRetry(page) {
   await shots(page, 'p1-unreachable');
   await startNode('tower');
   await press(page, 'Retry');
-  await waitCard(page, /^Sent to tower$/, 180000, { failOn: /withdrew/ });
+  await waitCard(page, /^Sent to tower$/, 180000, { failOn: /can no longer be read/ });
   await shot(page, 'p1-retried-done');
   assertHelperItem('tower', 'Downloads/retry-1.bin', 0, 500000);
   assertHelperItem('tower', 'Downloads/retry-2.bin', 1, 500000);
@@ -870,7 +870,7 @@ async function forceStopThenReopen(page) {
   launchApp();
   page = await reconnect();
   await shareOpen(page, 30000);
-  await waitCard(page, /^Android withdrew access to these files$/, 120000);
+  await waitCard(page, /^Android can no longer be read access to these files$/, 120000);
   assert.deepEqual(await barLabels(page), ['Close']);
   await shots(page, 'p5-withdrawn');
   const names = listNames('tower', 'Downloads');
