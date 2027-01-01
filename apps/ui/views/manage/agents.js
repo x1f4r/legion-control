@@ -1,9 +1,10 @@
 // AI agents: the coding agents on each machine, and whether they may use Legion.
 
-import { html, useState } from '../../vendor/preact-htm.js';
+import { html, useEffect, useState } from '../../vendor/preact-htm.js';
 import { agentTitle } from '../../lib/manage.js';
 import { Notice } from '../common.js';
-import { grantRole } from './access.js';
+import { OwnerSwitch } from '../connection-parts.js';
+import { readPrincipalRole, withAccess } from './access.js';
 import { ChoiceList, FormSheet, Gaps, mayUse, useFleetRead, useRoles, Waiting } from './parts.js';
 
 export function AgentsScreen(props) {
@@ -72,7 +73,7 @@ export function AgentsScreen(props) {
         ${withAgents.length > 0 && without.length > 0 ? html`<p>No agent on ${without.join(', ')}.</p>` : null}
       <//>
       ${connecting
-        ? html`<${ConnectSheet} ...${connecting} link=${link} tools=${tools} onClose=${() => setConnecting(null)}
+        ? html`<${ConnectSheet} ...${connecting} many=${machines.length > 1} link=${link} tools=${tools} onClose=${() => setConnecting(null)}
             onDone=${() => {
               setConnecting(null);
               reload([connecting.machine]);
@@ -82,20 +83,41 @@ export function AgentsScreen(props) {
   `;
 }
 
-function ConnectSheet({ machine, agent, link, tools, onClose, onDone }) {
+function ConnectSheet({ machine, agent, many, link, tools, onClose, onDone }) {
   const { roles, options, error, readRoles } = useRoles({ link, machine, tools });
   const [role, setRole] = useState(null);
-  const chosen = role || roles?.[0]?.name || null;
+  const [allowOwner, setAllowOwner] = useState(false);
+  // Its name stays in the roles after it was disconnected, and the same agent on another machine
+  // acts under it here too. `undefined` until known.
+  const [was, setWas] = useState(undefined);
+  const principal = `agent:${agent}`;
+  useEffect(() => {
+    let live = true;
+    readPrincipalRole(link, machine, principal).then(
+      (found) => live && setWas(found),
+      () => live && setWas(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [link, machine, principal]);
+  const has = roles?.find((r) => r.name === was)?.name;
+  const chosen = role || has || roles?.[0]?.name || null;
+  const strong = Boolean(roles?.find((r) => r.name === chosen)?.ownerStrength);
+  const changes = Boolean(was) && was !== chosen;
+  const title = agentTitle(agent);
   return html`
     <${FormSheet}
-      title=${`What may ${agentTitle(agent)} do?`}
+      title=${`What may ${title} do?`}
       submit="Connect"
-      ready=${Boolean(chosen)}
+      ready=${Boolean(chosen && was !== undefined && (!strong || allowOwner))}
       onClose=${onClose}
       onSubmit=${async () => {
-        const principal = await grantRole(link, machine, 'agent', agent, chosen);
-        const strong = principal === 'owner' || roles.find((r) => r.name === chosen)?.ownerStrength;
-        await link.call('agent.add', { agent, as: principal, ...(strong ? { allow_owner: true } : {}) }, { on: machine });
+        const as = chosen === 'owner' ? 'owner' : principal;
+        const taken = { message: `The roles on ${machine} changed meanwhile.`, hint: 'Close this and connect it again.' };
+        await withAccess({ link, machine, principal: as, role: chosen, was, taken }, () =>
+          link.call('agent.add', { agent, as, ...(strong ? { allow_owner: true } : {}) }, { on: machine }),
+        );
         onDone();
       }}
     >
@@ -103,8 +125,21 @@ function ConnectSheet({ machine, agent, link, tools, onClose, onDone }) {
         ? html`<${Notice} error=${error} onRetry=${readRoles} />`
         : roles && roles.length === 0
           ? html`<p>Only an owner can connect an agent.</p>`
-          : roles
-            ? html`<${ChoiceList} label=${`On ${machine}, and through it on the others`} options=${options} value=${chosen} onChange=${setRole} />`
+          : roles && was !== undefined
+            ? html`
+                <${ChoiceList} label=${chosen === 'owner' && many ? 'On every machine' : `On ${machine}`} options=${options} value=${chosen}
+                  onChange=${(next) => {
+                    setRole(next);
+                    setAllowOwner(false);
+                  }} />
+                ${strong ? html`<${OwnerSwitch} checked=${allowOwner} onChange=${setAllowOwner} />` : null}
+                ${chosen !== 'owner' && (many || changes)
+                  ? html`<p class="hint">
+                      ${changes ? `So far: ${options.find((o) => o.value === was)?.label || was}. ` : ''}
+                      ${many ? `This also counts for ${title} on your other machines when it works on ${machine}.` : ''}
+                    </p>`
+                  : null}
+              `
             : html`<${Waiting}>Reading the roles…<//>`}
     <//>
   `;

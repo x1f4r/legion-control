@@ -1,15 +1,24 @@
 // Giving something else a way into Legion with a role of its own: a principal in policy.toml.
 
-import { principalFor, withPrincipalRole } from '../../lib/manage.js';
+import { principalRole, withPrincipalRole } from '../../lib/manage.js';
+
+const readPolicy = (link, machine) => link.call('config.read', { document: 'policy.toml' }, { on: machine });
+
+/** The role `principal` has on `machine`, or null when policy.toml does not name it. */
+export async function readPrincipalRole(link, machine, principal) {
+  return principalRole((await readPolicy(link, machine))?.content, principal);
+}
 
 /**
- * Makes sure `<kind>:<name>` exists on `machine` with this role and returns its name. The owner
- * role, which no principal needs, is `owner` itself.
+ * Makes sure `principal` has `role` on `machine`, then does `work`, which needs it to be there, and
+ * takes the role back when that fails. `was` is the role the person was told it has so far: whoever
+ * has another one already is not changed.
  */
-export async function grantRole(link, machine, kind, name, role) {
-  if (role === 'owner') return 'owner';
-  const principal = principalFor(kind, name);
-  const read = await link.call('config.read', { document: 'policy.toml' }, { on: machine });
+export async function withAccess({ link, machine, principal, role, was = null, taken }, work) {
+  if (principal === 'owner') return work();
+  const read = await readPolicy(link, machine);
+  const has = principalRole(read?.content, principal);
+  if (has !== null && has !== role && has !== was) throw { code: 'conflict', hint: null, machine, ...taken };
   const content = withPrincipalRole(read?.content, principal, role);
   if (content === null) {
     throw {
@@ -19,9 +28,15 @@ export async function grantRole(link, machine, kind, name, role) {
       machine,
     };
   }
-  if (content !== read?.content) {
-    const guard = read?.exists === false ? { expect_absent: true } : read?.hash ? { expect_hash: read.hash } : {};
-    await link.call('config.write', { document: 'policy.toml', content, ...guard }, { on: machine });
+  if (content === read?.content) return work();
+  const write = (text, guard) => link.call('config.write', { document: 'policy.toml', content: text, ...guard }, { on: machine });
+  const guard = read?.exists === false ? { expect_absent: true } : read?.hash ? { expect_hash: read.hash } : {};
+  const written = await write(content, guard);
+  try {
+    return await work();
+  } catch (error) {
+    // Only as long as nobody else changed it, and without hiding why the work failed.
+    if (written?.hash) await write(read?.content || '', { expect_hash: written.hash }).catch(() => {});
+    throw error;
   }
-  return principal;
 }

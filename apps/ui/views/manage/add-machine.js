@@ -92,7 +92,7 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
   function remove(name) {
     onRequestConfirm({
       title: `Remove ${name} from the fleet?`,
-      summary: `${node} no longer lists it. Nothing on ${name} is deleted, and it can be added again.`,
+      summary: `${node} no longer lists it. ${taken.length > 2 ? 'Your other machines do until you share settings. ' : ''}Nothing on ${name} is deleted, and it can be added again.`,
       confirmLabel: 'Remove',
       async onConfirm() {
         await link.call('fleet.remove', { name }, { on: node });
@@ -272,7 +272,7 @@ function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
     put({ phase: 'install' });
     try {
       const result = await link.call('fleet.install', { machine: name }, { on: node });
-      put({ phase: 'ready', version: result?.installed_version, problems: result?.problems || [] });
+      put({ phase: 'ready', version: result?.installed_version, note: result?.note, problems: result?.problems || [] });
     } catch (error) {
       put({ phase: 'silent', error, tried: true });
     }
@@ -298,6 +298,7 @@ function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
       <div class="manage-join" role="status">
         ${busy ? html`<p>${state.phase === 'install' ? 'This can take a minute.' : 'Up to 15 seconds.'}</p>` : null}
         ${state.phase === 'ready' ? html`<p>It runs Legion ${state.version}.${maySync ? ' Share your settings so the other machines know it too.' : ''}</p>` : null}
+        ${state.note ? html`<p>${state.note}</p>` : null}
         ${(state.problems || []).map((p, i) => html`<${Notice} key=${i} error=${p} kind="neutral" />`)}
         ${state.phase === 'silent'
           ? html`

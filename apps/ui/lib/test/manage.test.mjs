@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  agreedSends,
   buildToolDefinition,
   canJoinFleet,
   checkAction,
   checkLevel,
   describeCall,
   describeGaps,
+  describePlan,
   describeTokenExpiry,
   describeTokenRights,
   describeUpdate,
@@ -18,15 +20,16 @@ import {
   nameFoundProjects,
   nameFromAddress,
   parseAsks,
-  principalFor,
+  planRow,
+  planSync,
+  principalRole,
+  readCopies,
   readMachineEntry,
   splitHits,
   summarizeCheckups,
   summarizeSync,
   summarizeVersions,
   syncArgs,
-  syncConsequence,
-  syncFailures,
   toolDisplayName,
   toToolName,
   trimLine,
@@ -109,7 +112,7 @@ test('shared settings: what differs, which way it goes and what that gives away'
   });
   assert.deepEqual(sum.same, ['den']);
   assert.deepEqual(sum.unreachable, ['nas']);
-  assert.deepEqual([sum.movable, sum.undecided], [2, 1]);
+  assert.equal(sum.open, 3);
   assert.deepEqual(
     sum.machines.flatMap((m) => m.rows.map((r) => [r.title, r.text, r.move])),
     [
@@ -120,10 +123,72 @@ test('shared settings: what differs, which way it goes and what that gives away'
   );
   assert.deepEqual(syncArgs('pi', ['fleet.toml'], 'send'), { direction: 'push', machines: ['pi'], documents: ['fleet.toml'] });
   assert.deepEqual(syncArgs('pi', ['fleet.toml'], 'get', { force: true }), { direction: 'pull', from: 'pi', documents: ['fleet.toml'], force: true });
-  assert.equal(syncConsequence(['projects.toml'], 'tower', 'pi'), '');
-  assert.equal(syncConsequence(['devices.toml'], 'tower', 'pi'), 'Devices paired with tower get into pi.');
-  assert.deepEqual(syncFailures({ results: { pi: { 'fleet.toml': { status: 'pushed' } } } }), []);
-  assert.equal(syncFailures({ results: { pi: { 'fleet.toml': { status: 'conflict' } } } })[0].error.message, 'Machines could not be copied.');
+});
+
+const syncOf = (results, node_names) =>
+  summarizeSync({
+    node: 'tower',
+    results: Object.fromEntries(
+      Object.entries(results).map(([m, docs]) => [m, Object.fromEntries(Object.entries(docs).map(([d, status]) => [d, { status }]))]),
+    ),
+    node_names,
+  });
+
+test('making all the same says every machine something reaches, also by way of this one', () => {
+  const sum = syncOf({
+    den: { 'policy.toml': 'same', 'devices.toml': 'same', 'projects.toml': 'same' },
+    pi: { 'policy.toml': 'changed_there', 'devices.toml': 'changed_there', 'projects.toml': 'changed_there' },
+  });
+  assert.deepEqual(describePlan(planSync(sum), sum), [
+    'Every device paired with pi gets into tower and den.',
+    'tower and den follow the roles set on pi.',
+    'Projects from pi also go to den.',
+  ]);
+  // Getting one document brings nothing to the others.
+  assert.deepEqual(describePlan(planRow(sum, 'pi', sum.machines[0].rows[0]), sum), ['tower follows the roles set on pi.']);
+});
+
+test('only what was agreed to is sent, also when more turned up meanwhile', () => {
+  const before = syncOf({ pi: { 'projects.toml': 'changed_here' }, den: { 'projects.toml': 'changed_here' } });
+  const now = syncOf(
+    { pi: { 'projects.toml': 'changed_here', 'policy.toml': 'changed_here' }, den: { 'projects.toml': 'changed_here' } },
+    { den: { status: 'name_mismatch', source: 'host', reported: 'cave' } },
+  );
+  assert.deepEqual(agreedSends(planSync(before), before, now), [{ machine: 'pi', documents: ['projects.toml'] }]);
+});
+
+test('two different newer copies are left to the person, and lists are joined both ways', () => {
+  const two = syncOf({ den: { 'policy.toml': 'changed_there' }, pi: { 'policy.toml': 'changed_there' } });
+  assert.deepEqual(planSync(two), []);
+  const both = syncOf({ pi: { 'devices.toml': 'both', 'favorites.toml': 'both', 'policy.toml': 'both' } });
+  assert.deepEqual(both.machines[0].rows.map((r) => r.move), ['join', 'join', 'choose']);
+  assert.deepEqual(describePlan(planSync(both), both), [
+    'Every device paired with pi gets into tower.',
+    'Every device paired with tower gets into pi.',
+    'A device that was removed on one of them is removed on all.',
+  ]);
+});
+
+test('a machine that gets another name is told before and after, and only when something is sent', () => {
+  const names = {
+    pi: { status: 'name_mismatch', source: 'host', reported: 'raspberrypi' },
+    den: { status: 'name_mismatch', source: 'explicit', reported: 'cave' },
+  };
+  const send = syncOf({ pi: { 'favorites.toml': 'changed_here' } }, names);
+  assert.deepEqual(describePlan(planSync(send), send), ['raspberrypi is renamed to pi, its name in your list.']);
+  assert.deepEqual(send.oddNames, ['den calls itself cave.']);
+  const get = syncOf({ pi: { 'favorites.toml': 'changed_there' } }, names);
+  assert.deepEqual(describePlan(planSync(get), get), []);
+  const said = readCopies({
+    direction: 'push',
+    results: { pi: { 'fleet.toml': { status: 'conflict' }, 'favorites.toml': { status: 'pushed' } } },
+    node_names: { pi: { status: 'set', source: 'host', reported: 'raspberrypi', conflicts: [{ project: 'site', old_path: '/a' }] } },
+  });
+  assert.deepEqual(said.map((r) => [Boolean(r.bad), r.title]), [
+    [true, 'Machines did not change on pi'],
+    [false, 'raspberrypi is now called pi'],
+  ]);
+  assert.equal(said[1].hint, 'These still have the old name: site.');
 });
 
 test('adding a machine: names, addresses and what fleet.add would lose', () => {
@@ -151,7 +216,9 @@ test('a role is set in policy.toml without touching anything else', () => {
   assert.equal(withPrincipalRole('principals = {}\n', 'agent:codex', 'editor'), null);
   assert.equal(withPrincipalRole('[principals]\n"agent:codex" = { role = "owner" }\n', 'agent:codex', 'editor'), null);
   assert.equal(withPrincipalRole(toml, 'agent:x"]\n[roles.owner', 'editor'), null, 'a name cannot write into the file');
-  assert.equal(principalFor('token', 'Living Room'), 'token:living-room');
+  assert.equal(principalRole(toml, 'agent:claude'), 'observer');
+  assert.equal(principalRole(toml, 'agent:codex'), null);
+  assert.equal(principalRole(toml, 'phone'), '', 'named, and not to be changed from here');
 });
 
 test('tokens say when they end and what they may do', () => {

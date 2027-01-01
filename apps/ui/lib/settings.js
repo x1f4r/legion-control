@@ -280,7 +280,7 @@ export function describeIncomingDevice(dev, { roleDescriptions = {}, node = '' }
       kind: 'approve',
       value: 'Needs approval',
       warn: true,
-      explain: `Another machine let this device in. It cannot use ${here} until you allow it.`,
+      explain: `The device that let it in was removed. It cannot use ${here} until you allow it.`,
     };
   }
   if (dev?.unconfirmed) {
@@ -345,22 +345,35 @@ export function inviteTimeLeft(expires, nowMs = Date.now()) {
   return `${Math.round(hours / 24)} d left`;
 }
 
+/** The role devices.toml's text has on file for a device, or `''`. One that waits for approval shows none. */
+export function recordedDeviceRole(toml, id) {
+  const [, section = ''] = String(toml || '').split(new RegExp(`^\\[devices\\.(?:${id}|"${id}")\\]\\s*$`, 'm'));
+  return /^role\s*=\s*"([^"]+)"/m.exec(section.split(/^\[/m)[0])?.[1] || '';
+}
+
+/** What a machine's list of outcomes says about the others: the ones that did not take a change. */
+export function missedByFleet(result) {
+  return Object.entries(result?.fleet || {})
+    .filter(([, outcome]) => outcome?.status !== 'synced')
+    .map(([machine]) => machine);
+}
+
 /**
  * Plain-language notice after `device.remove` succeeds, or `null` when nothing extra needs
  * attention. Never lists fleet machines as still trusting a `local_only` device.
  */
 export function formatDeviceRemovedNotice(device, result) {
-  if (device?.local_only) return null;
-  const stillTrusted = Array.isArray(result?.still_trusted_by)
-    ? result.still_trusted_by.filter(Boolean)
-    : [];
-  if (stillTrusted.length === 0) return null;
   const name = device?.name || result?.name || 'This device';
-  const verb =
-    stillTrusted.length === 1
-      ? 'was unreachable and still trusts'
-      : 'were unreachable and still trust';
-  return `${name} was removed here, but ${stillTrusted.join(', ')} ${verb} it until the next sync.`;
+  const stillTrusted = device?.local_only ? [] : (result?.still_trusted_by || []).filter(Boolean);
+  const jobs = result?.jobs_left_running?.length || 0;
+  const lines = [];
+  if (stillTrusted.length > 0) {
+    const verb = stillTrusted.length === 1 ? 'was unreachable and still trusts' : 'were unreachable and still trust';
+    lines.push(`${name} was removed here, but ${stillTrusted.join(', ')} ${verb} it until the next sync.`);
+  }
+  if (result?.sessions_not_ended) lines.push(`What ${name} has open now could not be closed.`);
+  if (jobs > 0) lines.push(`${jobs === 1 ? 'A job' : `${jobs} jobs`} it started still ${jobs === 1 ? 'runs' : 'run'}.`);
+  return lines.join(' ') || null;
 }
 
 function stripTomlComment(line) {
@@ -1082,7 +1095,8 @@ function analyzePolicyRole(roleName, policy, tools = []) {
     }
   }
 
-  eff.ownerStrength = eff.broadAdmin || eff.canWritePolicy;
+  // Any admin tool, as the node counts it: each one is a way to more.
+  eff.ownerStrength = eff.admin || eff.canWritePolicy;
   return eff;
 }
 

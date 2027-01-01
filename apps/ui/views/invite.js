@@ -6,6 +6,7 @@ import { CopyButton, Notice, QrCode } from './common.js';
 import { Facts, LIST_HREF, Outcome, OwnerSwitch, RoleChoice } from './connection-parts.js';
 import { sayLate } from './kept.js';
 import { describeRolePlain } from '../lib/activity.js';
+import { joinNames } from '../lib/manage.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import {
   buildDeviceInviteArgs,
@@ -33,6 +34,7 @@ export function InvitePage({
   capsStore = null,
   linkState,
   nodeInfo,
+  many = false,
   technical,
   onDevicePaired,
 }) {
@@ -491,6 +493,7 @@ export function InvitePage({
           rows=${[
             !expired && ['Works', `Once, until ${untilText}`],
             ['Access', access.detail ? `${access.title}: ${lowerFirst(access.detail)}` : access.title],
+            inviteRes.fleet_peers?.length > 0 && ['Opens', joinNames([inviteRes.targetNode, ...inviteRes.fleet_peers])],
             technical && ['Principal', inviteRes.principal],
             technical && ['Role', inviteRes.role],
           ]}
@@ -581,7 +584,7 @@ export function InvitePage({
 
       ${roleProp
         ? html`
-            <p class="label">Access</p>
+            <p class="label">${many ? 'Access to all your machines' : 'Access'}</p>
             ${rolesRefused
               ? html`
                   <${Notice}

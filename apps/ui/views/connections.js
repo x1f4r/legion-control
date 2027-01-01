@@ -18,6 +18,7 @@ import { InvitePage } from './invite.js';
 import { sayLate } from './kept.js';
 import { PairFlow, usePairing } from './pair-flow.js';
 import { PairingAccess } from './start.js';
+import { describePlan, joinNames, planRow, readCopies, summarizeSync, syncArgs } from '../lib/manage.js';
 import { describePlainPermissions } from '../lib/activity.js';
 import { formatRelativeTime } from '../lib/format.js';
 import { goUp } from '../lib/history.js';
@@ -37,9 +38,12 @@ import {
   inviteTimeLeft,
   isOwnDevice,
   isReservedNameConnection,
+  missedByFleet,
   normalizeNodeRoles,
   parsePolicyForInvite,
+  recordedDeviceRole,
   RESERVED_NAME_HINT,
+  shortAccess,
 } from '../lib/settings.js';
 
 /** The roles `node` has, as its own words: from the node, else read from its policy. Null when neither answered. */
@@ -374,6 +378,7 @@ function DevicePage({
   device,
   missing,
   node,
+  others,
   tools,
   allowedSet,
   whoami,
@@ -392,10 +397,26 @@ function DevicePage({
   const [allowOwner, setAllowOwner] = useState(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState(null);
+  const [missed, setMissed] = useState([]);
   const shown = useRef(true);
   useEffect(() => () => {
     shown.current = false;
   }, []);
+
+  // A device that waits for approval is listed without access. What it gets is on file.
+  const waits = Boolean(device?.quarantined);
+  const [onFile, setOnFile] = useState(undefined);
+  useEffect(() => {
+    if (!waits) return undefined;
+    let live = true;
+    link.call('config.read', { document: 'devices.toml' }, { on: node || undefined }).then(
+      (read) => live && setOnFile(recordedDeviceRole(read?.content, device.id)),
+      () => live && setOnFile(''),
+    );
+    return () => {
+      live = false;
+    };
+  }, [link, node, waits, device?.id]);
 
   // Before the page is painted, or it would wipe what someone quick has typed already.
   useLayoutEffect(() => {
@@ -422,11 +443,14 @@ function DevicePage({
   const ownerStrength = Boolean(chosen?.ownerStrength && role !== device.role);
   const change = buildDeviceSetArgs(device, { name, role, ownerStrength, allowOwner });
 
+  const isStrong = (name) => name === 'owner' || Boolean(roles.find((r) => r.name === name)?.ownerStrength);
   async function run(what, args) {
     setBusy(what);
     setError(null);
+    setMissed([]);
     try {
-      await link.call('device.set', args, { on: node || undefined });
+      const result = await link.call('device.set', args, { on: node || undefined });
+      if (args.role) setMissed(missedByFleet(result));
       await onChanged();
     } catch (err) {
       if (shown.current) setError(err);
@@ -437,12 +461,19 @@ function DevicePage({
   }
 
   function askRemove() {
+    const alone = device.local_only || device.foreign;
     const now = device.unconfirmed
       ? 'It never finished pairing.'
-      : `It loses access to ${device.local_only || device.foreign ? node : 'your machines'} right away.`;
+      : `It loses access to ${alone ? node : 'your machines'}.`;
+    const off = alone || device.unconfirmed ? [] : others.filter((m) => !m.reachable).map((m) => m.name);
+    const more = [
+      off.length ? `${joinNames(off)} ${off.length === 1 ? 'is' : 'are'} off and will let it in until settings are shared.` : '',
+      isStrong(device.role) ? 'Devices it let in keep their access.' : '',
+      own ? 'You would have to pair it again.' : '',
+    ];
     onRequestConfirm({
       title: `Remove ${device.name}?`,
-      summary: own ? `That is this device. ${now} You would have to pair it again.` : now,
+      summary: [own ? 'That is this device.' : '', now, ...more].filter(Boolean).join(' '),
       confirmLabel: 'Remove',
       danger: true,
       async onConfirm() {
@@ -462,6 +493,9 @@ function DevicePage({
   return html`
     <div class="settings-page">
       <${Outcome} of=${error}><${Notice} error=${error} /><//>
+      <${Outcome} of=${missed[0]}>
+        <${Notice} title=${`${joinNames(missed)} did not get this yet`} hint="It has its old access there until settings are shared." kind="" />
+      <//>
       ${state.explain
         ? html`
             <div class=${state.warn ? 'notice' : 'notice neutral'} role="status">
@@ -470,11 +504,12 @@ function DevicePage({
               ${technical && device.status ? html`<span class="mono">${device.status}</span>` : null}
               ${state.kind === 'approve' && canSet
                 ? html`
+                    ${onFile && isStrong(onFile) ? html`<${OwnerSwitch} checked=${allowOwner} onChange=${setAllowOwner} />` : null}
                     <div class="actions">
                       <button
                         type="button"
                         class="btn primary small"
-                        disabled=${Boolean(busy)}
+                        disabled=${Boolean(busy) || onFile === undefined || (isStrong(onFile) && !allowOwner)}
                         aria-busy=${busy === 'confirm' ? 'true' : undefined}
                         onClick=${() => run('confirm', { ...buildDeviceRemoveArgs(device), confirm: true })}
                       >
@@ -508,7 +543,7 @@ function DevicePage({
               </label>
               ${canSetRole && state.kind !== 'approve'
                 ? html`
-                    <p class="label">Access</p>
+                    <p class="label">${others.length > 0 ? 'Access to all your machines' : 'Access'}</p>
                     <${RoleChoice}
                       options=${options}
                       value=${role}
@@ -535,13 +570,9 @@ function DevicePage({
       <${Facts}
         rows=${[
           !canSet && ['Name', device.name],
-          (!canSetRole || state.kind === 'approve') && [
-            'Access',
-            describeIncomingDevice(
-              { role: device.role },
-              { roleDescriptions, node },
-            ).value,
-          ],
+          waits
+            ? ['Access once allowed', onFile === '' ? 'What it had before' : onFile && shortAccess(onFile, roleDescriptions)]
+            : !canSetRole && ['Access', describeIncomingDevice({ role: device.role }, { roleDescriptions, node }).value],
           ['Paired', device.added ? formatRelativeTime(device.added) : null],
           ['Paired on', device.paired_on && device.paired_on !== node ? device.paired_on : null],
           own && ['This device', 'You are using it now'],
@@ -675,6 +706,7 @@ export function ConnectionsPage({
 
   const isApp = link.kind === 'app';
   const node = nodeInfo?.node || linkState?.nodes?.[0]?.node || '';
+  const others = (snapshot?.machines || []).filter((m) => m.name !== node);
   const canInvite = Boolean(findTool(tools, 'device.invite', allowedSet));
   const canAdd = Boolean(findTool(tools, 'fleet.add', allowedSet));
   const canList = Boolean(findTool(tools, 'device.list', allowedSet));
@@ -780,27 +812,34 @@ export function ConnectionsPage({
     });
   }
 
+  /** Looks first, as sending the list can also give the other machine another name. */
   function shareDeviceList(from, to) {
-    return attempt(`${to} did not get the device list.`, async () => {
-      const res = await link.call(
-        'fleet.sync',
-        { direction: 'push', documents: ['devices.toml'], machines: [to] },
-        { on: from },
-      );
-      const outcome = res?.results?.[to]?.['devices.toml'];
-      if (outcome?.error) throw outcome.error;
-      if (outcome && !['pushed', 'same'].includes(outcome.status)) {
-        throw {
-          code: 'failed',
-          message: `${to} did not take the whole device list.`,
-          hint: outcome.detail || null,
-          machine: null,
-        };
-      }
-      setNotice(`${from} shared its device list with ${to}.`);
-      if (hereRef.current === here) goToList();
-      if (typeof link.learn === 'function') await link.learn().catch(() => {});
-      await readAgain();
+    const late = `${to} did not get the device list.`;
+    const sync = (args) => link.call('fleet.sync', args, { on: from });
+    return attempt(late, async () => {
+      const sum = summarizeSync(await sync({ direction: 'status', machines: [to] }));
+      if (sum.unreachable.includes(to)) throw { code: 'unreachable', message: `${to} did not answer.`, hint: null, machine: to };
+      if (hereRef.current !== here) return;
+      const document = 'devices.toml';
+      onRequestConfirm({
+        title: `Share the device list with ${to}?`,
+        summary: describePlan(planRow(sum, to, { document, move: 'send' }), sum).join(' '),
+        confirmLabel: 'Share',
+        danger: false,
+        onConfirm: async () => {
+          let shared = false;
+          await attempt(late, async () => {
+            const said = readCopies(await sync(syncArgs(to, [document], 'send')));
+            const failed = said.find((r) => r.bad && r.document);
+            if (failed) throw failed.error;
+            setNotice([`${from} shared its device list with ${to}.`, ...said.map((r) => `${r.title}.`)].join(' '));
+            shared = true;
+            if (typeof link.learn === 'function') await link.learn().catch(() => {});
+            await readAgain();
+          });
+          return shared && hereRef.current === here ? goToList : null;
+        },
+      });
     });
   }
 
@@ -841,6 +880,7 @@ export function ConnectionsPage({
         capsStore=${capsStore}
         linkState=${linkState}
         nodeInfo=${nodeInfo}
+        many=${others.length > 0}
         technical=${technical}
         onDevicePaired=${loadIncoming}
       />
@@ -899,6 +939,7 @@ export function ConnectionsPage({
                 ? html`<div class="empty">${node} must be on to show this.</div>`
                 : html`<div class="list-wait" aria-hidden="true"></div>`}
         node=${node}
+        others=${others}
         tools=${tools}
         allowedSet=${allowedSet}
         whoami=${nodeInfo?.whoami}

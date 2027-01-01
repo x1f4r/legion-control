@@ -174,6 +174,9 @@ export function documentTitle(name) {
   return String(name || '').replace(/^tools\.d\//, '').replace(/\.toml$/, '');
 }
 
+/** Lists whose entries are joined when they are copied. Every other document is replaced whole. */
+const JOINED = new Set(['devices.toml', 'favorites.toml']);
+
 const SYNC_MOVES = {
   changed_here: 'send',
   only_here: 'send',
@@ -197,25 +200,47 @@ export function summarizeSync(result) {
           title: documentTitle(document),
           move: SYNC_MOVES[outcome?.status] || null,
           status: outcome?.status,
+          hash: outcome?.remote_hash || null,
           error: outcome?.error || null,
         }))
         .filter((row) => row.move)
-        .map((row) => ({ ...row, text: describeDifference(row, here, machine) })),
+        .map((row) => ({
+          ...row,
+          move: row.move === 'choose' && JOINED.has(row.document) ? 'join' : row.move,
+          text: describeDifference(row, here, machine),
+        })),
     }))
     .sort((a, b) => a.machine.localeCompare(b.machine));
   const unreachable = machines.filter(
     (m) => m.rows.length > 0 && m.rows.every((r) => ['unreachable', 'timeout'].includes(r.error?.code)),
   );
   const open = machines.filter((m) => m.rows.length > 0 && !unreachable.includes(m));
-  const rows = open.flatMap((m) => m.rows);
   return {
     here,
     machines: open,
     same: machines.filter((m) => m.rows.length === 0).map((m) => m.machine),
     unreachable: unreachable.map((m) => m.machine),
-    movable: rows.filter((r) => r.move === 'send' || r.move === 'get').length,
-    undecided: rows.filter((r) => r.move === 'choose').length,
+    open: open.flatMap((m) => m.rows).filter((r) => r.move !== 'failed').length,
+    ...readNames(result?.node_names),
   };
+}
+
+/**
+ * Machines that call themselves something else than the list does. `renames` maps the ones that get
+ * the name of the list with the next push to what they are called now; `oddNames` says the others.
+ */
+function readNames(names) {
+  const renames = {};
+  const oddNames = new Set();
+  for (const [machine, n] of Object.entries(names || {})) {
+    if (n.status === 'ambiguous') {
+      oddNames.add(`${joinNames([machine, ...(n.other_entries || [])].sort())} answer as one and the same machine.`);
+    } else if (n.status === 'name_mismatch') {
+      if (n.source === 'host' && n.error?.details?.reason !== 'missing_node_id') renames[machine] = n.reported;
+      else oddNames.add(`${machine} calls itself ${n.reported}.`);
+    }
+  }
+  return { renames, oddNames: [...oddNames] };
 }
 
 function describeDifference({ status, error }, here, there) {
@@ -227,7 +252,96 @@ function describeDifference({ status, error }, here, there) {
   return error?.message || 'Could not be compared';
 }
 
-/** The fleet.sync call that carries one document one way. */
+/**
+ * Every copy it takes to make all machines the same, as `{ document, from: [machines], to, seen }`:
+ * what is newer elsewhere comes here first, and then also goes to machines that had the same until
+ * then (`seen` is false for those). A document that a person has to choose is left out.
+ */
+export function planSync(sum) {
+  const compared = [...sum.machines.map((m) => m.machine), ...sum.same];
+  const rowOf = (machine, document) =>
+    sum.machines.find((m) => m.machine === machine)?.rows.find((r) => r.document === document) || null;
+  const plan = [];
+  for (const document of [...new Set(sum.machines.flatMap((m) => m.rows.map((r) => r.document)))].sort()) {
+    const joined = JOINED.has(document);
+    const from = compared.filter((m) => ['get', 'join'].includes(rowOf(m, document)?.move));
+    // Two newer copies that are not the same: taking both would lose one.
+    if (!joined && new Set(from.map((m) => rowOf(m, document).hash || m)).size > 1) continue;
+    if (from.length) plan.push({ document, from: joined ? from : from.slice(0, 1), to: sum.here, seen: true });
+    for (const to of compared) {
+      const move = rowOf(to, document)?.move;
+      if (move === 'choose' || move === 'failed') continue;
+      const own = move === 'send' || move === 'join' ? [sum.here] : [];
+      const passed = from.filter((m) => m !== to);
+      const sources = joined ? [...own, ...passed] : from.length ? (from.includes(to) ? [] : passed.slice(0, 1)) : own;
+      if (sources.length) plan.push({ document, from: sources, to, seen: Boolean(move) });
+    }
+  }
+  return plan;
+}
+
+/**
+ * What of a plan is sent, as `{ machine, documents }`, once its first half came here and everything
+ * was compared again (`now`). What turned up since, and a machine that would get a name nobody was
+ * told about, waits for the next time.
+ */
+export function agreedSends(plan, before, now) {
+  return now.machines
+    .filter(({ machine }) => !now.renames[machine] || now.renames[machine] === before.renames[machine])
+    .map(({ machine, rows }) => ({
+      machine,
+      documents: rows
+        .filter((r) => ['send', 'join'].includes(r.move) && plan.some((c) => c.to === machine && c.document === r.document))
+        .map((r) => r.document),
+    }))
+    .filter((s) => s.documents.length > 0);
+}
+
+/** The copies that settle one row: one way, or both ways for lists that are joined. */
+export function planRow(sum, machine, { document, move }) {
+  const get = { document, from: [machine], to: sum.here, seen: true };
+  const send = { document, from: [sum.here], to: machine, seen: true };
+  return move === 'join' ? [get, send] : move === 'get' ? [get] : [send];
+}
+
+/**
+ * What a person agrees to with these copies: who gets in where, whose roles count where, which
+ * commands can run where, and which machine gets another name. Empty when it is none of these.
+ */
+export function describePlan(plan, sum) {
+  const lines = [];
+  function say(copies, words) {
+    const receivers = new Map();
+    for (const { from, to } of copies) {
+      for (const machine of from) receivers.set(machine, [...new Set([...(receivers.get(machine) || []), to])]);
+    }
+    for (const [from, to] of receivers) lines.push(words(from, joinNames(to), to.length > 1));
+    return receivers.size;
+  }
+  const of = (document) => plan.filter((c) => c.document === document);
+  const sources = say(of('devices.toml'), (from, to) => `Every device paired with ${from} gets into ${to}.`);
+  if (sources > 1) lines.push('A device that was removed on one of them is removed on all.');
+  say(of('policy.toml'), (from, to, many) => `${to} ${many ? 'follow' : 'follows'} the roles set on ${from}.`);
+  for (const document of new Set(plan.map((c) => c.document))) {
+    const title = documentTitle(document);
+    if (document.startsWith('tools.d/')) {
+      say(of(document), (from, to) => `${title} from ${from} can then run on ${to}.`);
+    } else if (!['devices.toml', 'policy.toml'].includes(document)) {
+      // The screen does not show these machines as different, so they are named here.
+      say(of(document).filter((c) => !c.seen), (from, to) => `${title} from ${from} also go to ${to}.`);
+    }
+  }
+  for (const [machine, name] of Object.entries(sum.renames)) {
+    if (plan.some((c) => c.to === machine)) lines.push(describeRename(name, machine));
+  }
+  return lines;
+}
+
+export function describeRename(name, machine) {
+  return `${name} is renamed to ${machine}, its name in your list.`;
+}
+
+/** The fleet.sync call that carries documents one way. */
 export function syncArgs(machine, documents, move, { force = false } = {}) {
   const args =
     move === 'get'
@@ -236,36 +350,46 @@ export function syncArgs(machine, documents, move, { force = false } = {}) {
   return force ? { ...args, force: true } : args;
 }
 
-/** Outcomes of a push or pull that did not go through, as `{ machine, document, error }`. */
-export function syncFailures(result) {
+/**
+ * What a push or pull has to say, as `{ bad, document, title, error, hint }`: copies and names that did not go
+ * through, machines with a new name, and warnings.
+ */
+export function readCopies(result) {
   const out = [];
   for (const [machine, documents] of Object.entries(result?.results || {})) {
     for (const [document, outcome] of Object.entries(documents || {})) {
-      if (['error', 'partial', 'conflict', 'skipped'].includes(outcome?.status)) {
+      const title = documentTitle(document);
+      const on = result.direction === 'pull' ? result.node : machine;
+      if (!['pushed', 'pulled', 'same'].includes(outcome?.status)) {
+        const message = outcome?.status === 'conflict' ? 'It changed on both machines.' : outcome?.detail;
         out.push({
-          machine,
+          bad: true,
           document,
-          error: outcome.error || {
-            code: 'failed',
-            message: outcome.detail || `${documentTitle(document)} could not be copied.`,
-            machine,
-          },
+          title: outcome?.status === 'partial' ? `${title}: only the removals reached ${on}` : `${title} did not change on ${on}`,
+          error: outcome?.error || { code: 'failed', message: message || 'It could not be copied.', machine },
         });
+      } else if (outcome.warnings?.length) {
+        out.push({ title: `${title} on ${on}`, hint: outcome.warnings.join(' ') });
       }
     }
   }
+  if (result?.direction !== 'push') return out;
+  for (const [machine, n] of Object.entries(result?.node_names || {})) {
+    if (n.status === 'set') {
+      const left = (n.conflicts || []).map((c) => c.project || c.old_path);
+      out.push({
+        title: `${n.reported} is now called ${machine}`,
+        hint: left.length ? `These still have the old name: ${joinNames(left)}.` : null,
+      });
+    } else if (n.source === 'host') {
+      out.push({
+        bad: true,
+        title: `${machine} is still called ${n.reported}`,
+        error: n.error || { code: 'failed', message: n.detail || 'It could not be renamed.', machine },
+      });
+    }
+  }
   return out;
-}
-
-/** What a person gives away by copying these documents, or an empty string. */
-export function syncConsequence(documents, from, to) {
-  const list = new Set(documents);
-  const parts = [];
-  if (list.has('devices.toml')) parts.push(`devices paired with ${from} get into ${to}`);
-  if (list.has('policy.toml')) parts.push(`${to} follows the roles set on ${from}`);
-  if (parts.length === 0) return '';
-  const text = joinNames(parts);
-  return `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
 }
 
 // ── Machines of the fleet (fleet.add) ───────────────────────────────────────────────────────
@@ -338,10 +462,40 @@ export function readMachineEntry(toml, name) {
 
 // ── Who something acts as (policy.toml) ─────────────────────────────────────────────────────
 
-/** A principal's name made from what was typed, such as `token:work-laptop`. */
-export function principalFor(kind, name) {
-  const tail = String(name || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
-  return `${kind}:${tail}`;
+/**
+ * Where policy.toml's lines name `principal`: `{ at, role }`, `{ odd: true }` when they do so in a
+ * way this cannot edit, or null. A paired device owns its name, and its role is changed there.
+ */
+function findPrincipal(lines, principal) {
+  const header = /^\s*\[\s*([^[\]]*(?:"[^"]*"|'[^']*')?[^[\]]*)\]\s*(?:#.*)?$/;
+  const own = /^principals\s*\.\s*(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*$/;
+  let section = '';
+  let inside = false;
+  let found = null;
+  for (let at = 0; at < lines.length; at += 1) {
+    const line = lines[at];
+    if (/^\s*principals\s*=/.test(line)) return { odd: true };
+    if (/^\s*\[/.test(line)) {
+      section = header.exec(line)?.[1].trim() || '';
+      const m = own.exec(section);
+      inside = Boolean(m) && (m[1] || m[2] || m[3]) === principal;
+      if (inside) found = { odd: true };
+    } else if (inside) {
+      if (/^\s*device\s*=/.test(line)) return { odd: true };
+      const r = /^\s*role\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(line);
+      if (r) found = { at, role: r[1] ?? r[2] };
+    } else if (section === 'principals') {
+      const key = /^\s*(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*[.=]/.exec(line);
+      if (key && (key[1] || key[2] || key[3]) === principal) return { odd: true };
+    }
+  }
+  return found;
+}
+
+/** The role policy.toml's text gives `principal`: null when it does not name it, `''` when in an odd way. */
+export function principalRole(toml, principal) {
+  const found = findPrincipal(String(toml || '').split(/\r?\n/), principal);
+  return found ? found.role || '' : null;
 }
 
 /**
@@ -351,46 +505,15 @@ export function principalFor(kind, name) {
 export function withPrincipalRole(toml, principal, role) {
   const text = String(toml || '');
   if (!/^[\w:.@-]+$/.test(principal) || !/^[\w:.@-]+$/.test(role)) return null;
-  if (/^\s*principals\s*=/m.test(text)) return null;
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const lines = text.split(/\r?\n/);
-  const header = /^\s*\[\s*([^[\]]*(?:"[^"]*"|'[^']*')?[^[\]]*)\]\s*(?:#.*)?$/;
-  const own = /^principals\s*\.\s*(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*$/;
-  let section = '';
-  let insideOwn = false;
-  let ownAt = -1;
-  for (let i = 0; i < lines.length; i += 1) {
-    const h = header.exec(lines[i]);
-    if (h) {
-      section = h[1].trim();
-      const m = own.exec(section);
-      insideOwn = Boolean(m) && (m[1] || m[2] || m[3]) === principal;
-      if (insideOwn) ownAt = i;
-      continue;
-    }
-    if (/^\s*\[/.test(lines[i])) {
-      section = '';
-      insideOwn = false;
-      continue;
-    }
-    if (insideOwn) {
-      // A paired device owns this name; its role is changed where the device is.
-      if (/^\s*device\s*=/.test(lines[i])) return null;
-      const r = /^(\s*role\s*=\s*)(?:"([^"]*)"|'([^']*)')(.*)$/.exec(lines[i]);
-      if (r) {
-        if ((r[2] ?? r[3]) === role) return text;
-        lines[i] = `${r[1]}"${role}"${r[4]}`;
-        const rest = lines.slice(i + 1);
-        const end = rest.findIndex((line) => /^\s*\[/.test(line));
-        if ((end < 0 ? rest : rest.slice(0, end)).some((line) => /^\s*device\s*=/.test(line))) return null;
-        return lines.join(eol);
-      }
-    } else if (section === 'principals') {
-      const key = /^\s*(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*[.=]/.exec(lines[i]);
-      if (key && (key[1] || key[2] || key[3]) === principal) return null;
-    }
+  const found = findPrincipal(lines, principal);
+  if (found?.odd) return null;
+  if (found) {
+    if (found.role === role) return text;
+    lines[found.at] = lines[found.at].replace(/=\s*(?:"[^"]*"|'[^']*')/, (was) => `${/^=\s*/.exec(was)[0]}"${role}"`);
+    return lines.join(eol);
   }
-  if (ownAt >= 0) return null;
   const lead = text === '' || text.endsWith(eol) ? text : `${text}${eol}`;
   return `${lead}${lead ? eol : ''}[principals."${principal}"]${eol}role = "${role}"${eol}`;
 }
