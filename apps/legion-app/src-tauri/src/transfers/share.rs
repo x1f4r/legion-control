@@ -1443,6 +1443,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_failed_or_was_cancelled_stays_counted_without_its_history() {
+        let h = harness();
+        let files = [("a.txt", Some(data(30, 1))), ("b.txt", None)];
+        offer_share(&h, "s-n", &files);
+        h.mgr.share_pending().await.unwrap();
+        let sent = h
+            .mgr
+            .share_send("s-n", "tower".into(), FOLDER.into())
+            .await
+            .unwrap();
+        wait_all_terminal(&h.mgr, &sent.ids).await;
+        let counts = || {
+            let summary = lock(&h.mgr.state).notification_summary();
+            (summary.failed_since_start, summary.cancelled_since_start)
+        };
+        assert_eq!(counts(), (1, 0));
+        h.mgr
+            .control(&sent.ids[1], TransferControlAction::Cancel)
+            .await
+            .unwrap();
+        lock(&h.mgr.state).items.clear();
+        assert_eq!(counts(), (1, 1));
+    }
+
+    #[tokio::test]
     async fn source_gone_after_a_restart_fails_honestly_without_a_final_file() {
         let h = harness();
         let gate = Arc::new(ReadGate {

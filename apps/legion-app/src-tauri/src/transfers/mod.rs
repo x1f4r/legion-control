@@ -449,6 +449,12 @@ pub struct QueueNotificationSummary {
     /// Count of transfers in `cancelling` state still waiting for worker exit or file removal.
     #[serde(default)]
     pub cancelling_count: usize,
+    /// Transfers that failed since the app started. The history may no longer hold them all.
+    #[serde(skip)]
+    pub failed_since_start: usize,
+    /// Transfers that were cancelled since the app started.
+    #[serde(skip)]
+    pub cancelled_since_start: usize,
     /// Notification title line.
     pub title: String,
     /// Notification detail line.
@@ -826,8 +832,20 @@ struct QueueState {
     running: HashMap<String, RunningWorker>,
     watchers: HashMap<u64, IpcChannel<Vec<DeviceTransfer>>>,
     picked_uploads: HashMap<String, PickedUploadFile>,
+    failed_since_start: usize,
+    cancelled_since_start: usize,
     last_ui_broadcast: Instant,
     last_notify_broadcast: Instant,
+}
+
+impl QueueState {
+    fn notification_summary(&self) -> QueueNotificationSummary {
+        QueueNotificationSummary {
+            failed_since_start: self.failed_since_start,
+            cancelled_since_start: self.cancelled_since_start,
+            ..build_notification_summary(&self.items)
+        }
+    }
 }
 
 /// Spawns an async task on the current Tokio runtime if entered (e.g. unit tests), or on Tauri's
@@ -1094,6 +1112,8 @@ impl TransferManager {
                 running: HashMap::new(),
                 watchers: HashMap::new(),
                 picked_uploads: HashMap::new(),
+                failed_since_start: 0,
+                cancelled_since_start: 0,
                 last_ui_broadcast: Instant::now() - UI_PROGRESS_INTERVAL,
                 last_notify_broadcast: Instant::now() - NOTIFY_PROGRESS_INTERVAL,
             }),
@@ -2261,6 +2281,7 @@ impl TransferManager {
                 guard.items[pos].transfer.error = None;
                 guard.items[pos].transfer.finished = Some(now_rfc3339_utc());
                 let snap = guard.items[pos].transfer.clone();
+                guard.cancelled_since_start += 1;
                 let pruned = prune_terminal_locked(&mut guard.items);
                 (snap, pruned)
             };
@@ -2547,7 +2568,7 @@ impl TransferManager {
             guard.last_ui_broadcast = now;
             guard.last_notify_broadcast = now;
             let snap = snapshot_transfers(&guard.items);
-            let sum = build_notification_summary(&guard.items);
+            let sum = guard.notification_summary();
             let watchers: Vec<(u64, IpcChannel<Vec<DeviceTransfer>>)> = guard
                 .watchers
                 .iter()
@@ -2586,7 +2607,7 @@ impl TransferManager {
                 >= NOTIFY_PROGRESS_INTERVAL
             {
                 guard.last_notify_broadcast = now;
-                Some(build_notification_summary(&guard.items))
+                Some(guard.notification_summary())
             } else {
                 None
             };
@@ -3062,6 +3083,7 @@ impl TransferManager {
                                     .clone()
                                     .filter(|p| !share::is_share_path(p));
                             }
+                            guard.failed_since_start += 1;
                             pruned = prune_terminal_locked(&mut guard.items);
                         }
                     }
@@ -4766,6 +4788,8 @@ fn build_notification_summary(items: &[TransferRecord]) -> QueueNotificationSumm
         running_count,
         paused_count: paused.len(),
         cancelling_count: cancelling.len(),
+        failed_since_start: 0,
+        cancelled_since_start: 0,
         title,
         detail,
         bytes_done,
