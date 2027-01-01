@@ -1099,33 +1099,34 @@ pub(crate) fn parse_wmi_handoff(contents: &str) -> Result<ProcessId> {
 #[allow(dead_code)]
 const ONE_HOUR_FILETIME_TICKS: u64 = 3_600 * 10_000_000;
 
-/// Reconcile the target identity reported by the WMI launcher with a direct UTC `GetProcessTimes`
-/// lookup.
+/// Decide under which identity, and with which kernel start key, a target started over WMI is kept.
 ///
-/// Accepts `queried` only when it matches `reported` exactly or differs by exactly one hour
-/// (the local-time DST fold ambiguity in `.NET`'s `Process.StartTime`); any other discrepancy
-/// fails instead of silently accepting a recycled PID. Returns `reported` when `queried` is
-/// `None` (the target already exited before our query ran).
+/// `reported` names the target for certain: the launcher reads it from the handle it got when it
+/// created the process. `queried` is whoever holds that number a moment later. A short target and
+/// its launcher can both have ended by then, and Windows gives the number to the next process.
+///
+/// A process keeps its creation time for life, so a different one proves that the target has ended
+/// (except for a difference of exactly one hour, the local-time DST fold ambiguity in `.NET`'s
+/// `Process.StartTime`). It did start, so that is no failure. Its own identity is kept, which
+/// matches no living process, and nothing of the other process gets into the handle: a later stop
+/// would end a stranger.
 #[allow(dead_code)]
 pub(crate) fn reconcile_wmi_identity(
     reported: ProcessId,
-    queried: Option<ProcessId>,
-) -> Result<ProcessId> {
-    let Some(exact) = queried else {
-        return Ok(reported);
-    };
-    if exact.pid == reported.pid
-        && (exact.start_time == reported.start_time
-            || exact.start_time.abs_diff(reported.start_time) == ONE_HOUR_FILETIME_TICKS)
-    {
-        return Ok(exact);
+    queried: Option<(ProcessId, Option<u64>)>,
+) -> (ProcessId, Option<u64>) {
+    match queried {
+        Some((exact, start_key))
+            if exact.pid == reported.pid
+                && matches!(
+                    exact.start_time.abs_diff(reported.start_time),
+                    0 | ONE_HOUR_FILETIME_TICKS
+                ) =>
+        {
+            (exact, start_key)
+        }
+        _ => (reported, None),
     }
-    Err(OsError::Platform {
-        detail: format!(
-            "WMI detached target identity mismatch for pid {} (reported start_time={}, queried pid={}, start_time={})",
-            reported.pid, reported.start_time, exact.pid, exact.start_time
-        ),
-    })
 }
 
 /// Resolve a bare or relative executable name against `cwd` and the caller's forwarded `PATH` +
@@ -1613,36 +1614,49 @@ mod tests {
     #[test]
     fn wmi_identity_reconciliation_accepts_exact_and_dst_hour_only() {
         let reported = ProcessId::new(500, 133_700_000_000_000_000);
+        let key = Some(77);
         // Exact match accepted.
         assert_eq!(
-            reconcile_wmi_identity(reported, Some(reported)).unwrap(),
-            reported
+            reconcile_wmi_identity(reported, Some((reported, key))),
+            (reported, key)
         );
         // Exact +1h and -1h DST shift accepted, returning the direct UTC queried identity.
         let plus_1h = ProcessId::new(500, reported.start_time + ONE_HOUR_FILETIME_TICKS);
         assert_eq!(
-            reconcile_wmi_identity(reported, Some(plus_1h)).unwrap(),
-            plus_1h
+            reconcile_wmi_identity(reported, Some((plus_1h, key))),
+            (plus_1h, key)
         );
         let minus_1h = ProcessId::new(500, reported.start_time - ONE_HOUR_FILETIME_TICKS);
         assert_eq!(
-            reconcile_wmi_identity(reported, Some(minus_1h)).unwrap(),
-            minus_1h
+            reconcile_wmi_identity(reported, Some((minus_1h, key))),
+            (minus_1h, key)
         );
         // Exited before query (`None`) falls back to reported.
-        assert_eq!(reconcile_wmi_identity(reported, None).unwrap(), reported);
-        // Arbitrary recycled PID start time must fail.
-        let recycled = ProcessId::new(500, reported.start_time + 5_000_000);
-        assert!(matches!(
-            reconcile_wmi_identity(reported, Some(recycled)),
-            Err(OsError::Platform { .. })
-        ));
-        let off_by_1h_plus_1 =
-            ProcessId::new(500, reported.start_time + ONE_HOUR_FILETIME_TICKS + 1);
-        assert!(matches!(
-            reconcile_wmi_identity(reported, Some(off_by_1h_plus_1)),
-            Err(OsError::Platform { .. })
-        ));
+        assert_eq!(reconcile_wmi_identity(reported, None), (reported, None));
+    }
+
+    #[test]
+    fn a_wmi_target_whose_number_was_reused_has_ended_and_keeps_its_own_identity() {
+        // The two times of a failed CI run: the number was given away 0.33 s after the start.
+        let reported = ProcessId::new(12520, 134_433_075_318_867_831);
+        for other_start in [
+            134_433_075_322_126_398,
+            reported.start_time + ONE_HOUR_FILETIME_TICKS + 1,
+            // The clock was set back in between.
+            reported.start_time - 1,
+        ] {
+            let other = ProcessId::new(reported.pid, other_start);
+            assert_eq!(
+                reconcile_wmi_identity(reported, Some((other, Some(77)))),
+                (reported, None),
+                "neither the time nor the start key of another process may be taken over"
+            );
+        }
+        let other_number = ProcessId::new(12521, reported.start_time);
+        assert_eq!(
+            reconcile_wmi_identity(reported, Some((other_number, Some(77)))),
+            (reported, None)
+        );
     }
 
     #[test]
