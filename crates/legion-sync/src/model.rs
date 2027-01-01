@@ -150,6 +150,8 @@ pub const DEFAULT_BRAKE_MIN_FILES: usize = 50;
 /// Default minimum percentage (1..=100) of live files deleted over the rolling brake window
 /// required to trip the mass-deletion brake (more than a quarter).
 pub const DEFAULT_BRAKE_MIN_PERCENT: u8 = 25;
+/// From how many files on losing all of them trips the mass-deletion brakes, however few that is.
+const BRAKE_MIN_FILES_WHEN_ALL_GO: usize = 5;
 
 /// Default settle period (in seconds) that unmatched local deletions wait before peers see them
 /// so cross-scan moves can be recognized and mass-deletion storms cannot leak before the brake
@@ -360,6 +362,12 @@ impl DeletionBrakeConfig {
         let rhs = (total_live_files as u128).saturating_mul(u128::from(self.min_deleted_percent));
         lhs > rhs
     }
+
+    /// Returns `true` if a folder of a few files would lose every one it has. `deleted_files` went
+    /// or go within the window, `going` of them are among the `live_files` that are left.
+    pub fn would_empty(&self, deleted_files: usize, going: usize, live_files: usize) -> bool {
+        self.is_enabled() && deleted_files >= BRAKE_MIN_FILES_WHEN_ALL_GO && going >= live_files
+    }
 }
 
 /// Persisted state describing a tripped outbound mass-deletion brake awaiting a person's answer.
@@ -381,6 +389,8 @@ pub enum DeletionBrakeDecision {
     ConfirmDeleted,
     /// "They are not": unpause and rescan with the brake still armed.
     Rescan,
+    /// "They should not be gone": unpause and fetch them again from the other members.
+    BringBack,
 }
 
 /// A local deletion held pending during the move-awareness settle period before peers see it.
@@ -815,6 +825,10 @@ pub struct PeerCursor {
     /// page. Some are applied anew each time they come, so without this such a page would not end.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub done_ahead: BTreeSet<u64>,
+    /// Up to where the changes until [`Self::seq`] were read once more, for files that this member
+    /// lost and asked to have back. `None` when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again_after: Option<u64>,
     /// Highest sequence number in `(peer, incarnation)` that has been fully applied (never past
     /// the oldest unapplied held-back or deferred record from this peer/incarnation).
     #[serde(default)]

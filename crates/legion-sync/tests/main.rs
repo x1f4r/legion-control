@@ -4,6 +4,7 @@
 mod safety_common;
 
 mod adversary_and_symlinks;
+mod bring_back;
 mod conflict_resolutions;
 mod crash_kill;
 mod deletion_brake;

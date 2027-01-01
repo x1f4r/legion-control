@@ -579,14 +579,38 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
     }
 
     let effective_baseline = window.window_start_live_files.max(current_live_files);
+    // What is gone now and not yet passed on, and with it what the window has passed on already.
+    let missing: BTreeSet<&str> = unmatched_file_deletes
+        .iter()
+        .map(|old| old.path.as_str())
+        .chain(
+            meta.pending_deletions
+                .values()
+                .filter(|pd| pd.old_record.kind == EntryKind::File)
+                .map(|pd| pd.old_record.path.as_str()),
+        )
+        .collect();
+    let gone = window
+        .emitted_deletions
+        .iter()
+        .filter(|(p, _)| !missing.contains(p.as_str()))
+        .count()
+        + missing.len();
+    let would_empty = brake_config.would_empty(gone, missing.len(), current_live_files);
     let brake_active = !options.allow_mass_deletion
         && brake_config.is_enabled()
-        && effective_baseline > brake_config.min_deleted_files;
+        && (effective_baseline > brake_config.min_deleted_files || would_empty);
 
     let mut deletes: Vec<IndexRecord> = matched_move_deletes;
     if !brake_active {
         // Either the user confirmed the mass deletion, the brake is disabled, or the folder is
-        // small enough that the brake can never trip: emit all deletions immediately.
+        // small and keeps some of its files: emit all deletions immediately. The window remembers
+        // them, or a small folder emptied in several scans would pass the brake.
+        if brake_config.is_enabled() && !unmatched_file_deletes.is_empty() {
+            let passed_on = unmatched_file_deletes.iter().map(|d| (d.path.clone(), now));
+            window.emitted_deletions.extend(passed_on);
+            brake_meta_dirty = true;
+        }
         deletes.extend(unmatched_file_deletes);
         deletes.extend(dir_and_other_deletes);
         if !meta.pending_deletions.is_empty() {
@@ -660,7 +684,7 @@ fn scan_walk_against_store<F: SyncFs, S: IndexStore>(
             }
         }
         let total_window_deleted = distinct_deleted_files.len();
-        if brake_config.should_trip(total_window_deleted, effective_baseline) {
+        if would_empty || brake_config.should_trip(total_window_deleted, effective_baseline) {
             let mut sample_paths: Vec<String> = meta
                 .pending_deletions
                 .values()

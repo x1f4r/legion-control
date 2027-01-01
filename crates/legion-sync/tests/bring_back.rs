@@ -1,0 +1,334 @@
+//! A folder that loses everything: small ones ask too, and what is gone comes back from the others.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::path::Path;
+
+use legion_sync::DeletionBrakeDecision::{BringBack, ConfirmDeleted};
+use legion_sync::{
+    InboundDeletionBrakeDecision, IndexStore, MemberState, ProblemKind, PullReport, RealFs,
+    RedbIndexStore, Result, SyncEngine, SyncError, SyncFs,
+};
+
+use crate::safety_common::*;
+
+const ALL: [&str; 3] = ["tower", "studio", "pi"];
+
+type Real = SyncEngine<RealFs, RedbIndexStore>;
+
+fn open(t: &Path, member: &str) -> Real {
+    let db = t.join(format!("{member}.redb"));
+    open_real(&t.join(member), &db, member, &ALL)
+}
+
+fn pull<F: SyncFs, S: IndexStore, G: SyncFs, T: IndexStore>(
+    to: &mut SyncEngine<F, S>,
+    from: &SyncEngine<G, T>,
+    at: i64,
+) -> Result<PullReport> {
+    let caller = to.meta()?.local_member;
+    to.pull_from_peer(&EnginePeer::new(from, &caller), ts(at))
+}
+
+fn write(t: &Path, path: &str, text: &str) {
+    fs::create_dir_all(t.join(path).parent().unwrap()).unwrap();
+    fs::write(t.join(path), text).unwrap();
+}
+
+fn read(t: &Path, path: &str) -> Option<String> {
+    fs::read_to_string(t.join(path)).ok()
+}
+
+/// Three members that have the same `n` files, one of them in a folder.
+fn three_with(t: &Path, n: usize) -> [Real; 3] {
+    let [mut tower, mut studio, mut pi] = ALL.map(|m| open(t, m));
+    for i in 1..n {
+        write(t, &format!("tower/{i}"), &format!("file {i}"));
+    }
+    write(t, "tower/dir/deep", "deep");
+    tower.scan(ts(0)).unwrap();
+    pull(&mut studio, &tower, 1).unwrap();
+    pull(&mut pi, &tower, 1).unwrap();
+    for _ in 0..2 {
+        pull(&mut studio, &pi, 2).unwrap();
+        pull(&mut pi, &studio, 2).unwrap();
+        pull(&mut tower, &pi, 2).unwrap();
+        pull(&mut tower, &studio, 2).unwrap();
+        pull(&mut studio, &tower, 2).unwrap();
+        pull(&mut pi, &tower, 2).unwrap();
+    }
+    [tower, studio, pi]
+}
+
+fn wipe(folder: &Path) {
+    for entry in fs::read_dir(folder).unwrap().map(|e| e.unwrap()) {
+        if entry.file_type().unwrap().is_file() {
+            fs::remove_file(entry.path()).unwrap();
+        } else if entry.file_name() != ".legion-sync" {
+            fs::remove_dir_all(entry.path()).unwrap();
+        }
+    }
+}
+
+fn deletions<F: SyncFs, S: IndexStore>(engine: &SyncEngine<F, S>) -> usize {
+    let mut n = 0;
+    let mut count = |r: legion_sync::IndexRecord| {
+        n += usize::from(r.deleted);
+        Ok(true)
+    };
+    engine.store().scan_records_in_order(&mut count).unwrap();
+    n
+}
+
+#[test]
+fn a_small_folder_that_loses_everything_asks_first() {
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, _, mut pi] = three_with(t, 5);
+    wipe(&t.join("tower"));
+    assert!(tower.scan(ts(10)).unwrap().brake_tripped);
+    assert!(tower.is_paused().unwrap());
+    pull(&mut pi, &tower, 11).unwrap();
+    assert_eq!(read(t, "pi/dir/deep").unwrap(), "deep");
+
+    // It was meant. Each of the others asks as well before it loses its last file.
+    let confirmed = tower.resolve_deletion_brake(ConfirmDeleted, ts(12));
+    assert_eq!(confirmed.unwrap().deleted, 6, "five files and a folder");
+    let paused = pull(&mut pi, &tower, 13);
+    assert!(
+        matches!(paused, Err(SyncError::Paused { .. })),
+        "{paused:?}"
+    );
+    assert_eq!(read(t, "pi/1").unwrap(), "file 1");
+    pi.resolve_inbound_deletion_brake(
+        "tower",
+        InboundDeletionBrakeDecision::ApplyDeletions,
+        ts(14),
+    )
+    .unwrap();
+    pull(&mut pi, &tower, 15).unwrap();
+    assert!(!t.join("pi/1").exists() && !t.join("pi/dir").exists());
+}
+
+#[test]
+fn a_small_folder_emptied_bit_by_bit_asks_before_the_last() {
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, _, mut pi] = three_with(t, 6);
+    for i in 1..=3 {
+        fs::remove_file(t.join(format!("tower/{i}"))).unwrap();
+    }
+    // Part of a small folder goes at once, as before.
+    assert_eq!(tower.scan(ts(10)).unwrap().deleted, 3);
+    assert_eq!(pull(&mut pi, &tower, 11).unwrap().applied, 3);
+    wipe(&t.join("tower"));
+    assert!(tower.scan(ts(40)).unwrap().brake_tripped);
+    assert_eq!(
+        tower.status().unwrap().pending_brake.unwrap().deleted_count,
+        6
+    );
+    pull(&mut pi, &tower, 41).unwrap();
+    assert!(t.join("pi/4").exists() && t.join("pi/dir/deep").exists());
+}
+
+#[test]
+fn a_small_folder_does_not_ask_when_files_move_or_take_turns() {
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, _, mut pi] = three_with(t, 5);
+    for i in 1..5 {
+        write(t, "tower/new/x", "");
+        fs::rename(
+            t.join(format!("tower/{i}")),
+            t.join(format!("tower/new/{i}")),
+        )
+        .unwrap();
+    }
+    fs::rename(t.join("tower/dir/deep"), t.join("tower/new/deep")).unwrap();
+    assert!(!tower.scan(ts(10)).unwrap().brake_tripped);
+    pull(&mut pi, &tower, 11).unwrap();
+    // One goes and another comes, until none of the first is left.
+    for (i, old) in ["1", "2", "3", "4", "deep", "x"].into_iter().enumerate() {
+        fs::remove_file(t.join("tower/new").join(old)).unwrap();
+        write(t, &format!("tower/turn {i}"), old);
+        assert!(!tower.scan(ts(20 + i as i64)).unwrap().brake_tripped);
+        pull(&mut pi, &tower, 20 + i as i64).unwrap();
+    }
+
+    let four = scratch();
+    let [mut tower, ..] = three_with(four.path(), 4);
+    wipe(&four.path().join("tower"));
+    assert!(!tower.scan(ts(10)).unwrap().brake_tripped, "too few to ask");
+}
+
+#[test]
+fn what_is_gone_comes_back_from_the_others() {
+    let root = scratch();
+    let t = root.path();
+    let [mut tower, mut studio, mut pi] = three_with(t, 60);
+    // Since they last met: one file edited at the studio, one deleted there, one only here.
+    write(t, "studio/1", "edited meanwhile");
+    fs::remove_file(t.join("studio/2")).unwrap();
+    studio.scan(ts(10)).unwrap();
+    studio.scan(ts(50)).unwrap();
+    write(t, "tower/only here", "nobody else has it");
+    tower.scan(ts(50)).unwrap();
+
+    wipe(&t.join("tower"));
+    write(t, "tower/3", "already put back by hand");
+    assert!(tower.scan(ts(60)).unwrap().brake_tripped);
+    let asked = tower.status().unwrap();
+    let MemberState::Problem { problems, .. } = &asked.state else {
+        panic!("{:?}", asked.state)
+    };
+    assert_eq!(problems[0].kind, ProblemKind::DeletionBrakeTripped);
+    assert!(problems[0].sentence.contains("bring them back"));
+
+    let received = |tower: &Real| {
+        let cursors = tower.store().load_peer_cursors().unwrap();
+        cursors.into_values().map(|c| c.seq).collect::<Vec<_>>()
+    };
+    let before = received(&tower);
+    let scan = tower.resolve_deletion_brake(BringBack, ts(61)).unwrap();
+    assert_eq!(
+        received(&tower),
+        before,
+        "or a restored member stays unnoticed"
+    );
+    let state = tower.status_at(ts(61)).unwrap().state;
+    assert!(matches!(state, MemberState::Syncing { .. }), "{state:?}");
+    assert!(!scan.brake_tripped && !tower.is_paused().unwrap());
+    assert_eq!(scan.deleted, 0);
+    assert_eq!(tower.scan(ts(600)).unwrap().deleted, 0, "nor later");
+
+    // The others lose nothing, whoever asks whom first.
+    pull(&mut pi, &tower, 601).unwrap();
+    assert_eq!(read(t, "pi/4").unwrap(), "file 4");
+    // Read again in several pages.
+    let peer = EnginePeer::new(&studio, "tower");
+    tower.pull_from_peer_with_limit(&peer, 9, ts(601)).unwrap();
+    for at in [602, 603, 604] {
+        pull(&mut tower, &studio, at).unwrap();
+        pull(&mut tower, &pi, at).unwrap();
+        pull(&mut studio, &tower, at).unwrap();
+        pull(&mut studio, &pi, at).unwrap();
+        pull(&mut pi, &tower, at).unwrap();
+        pull(&mut pi, &studio, at).unwrap();
+    }
+    for member in ALL {
+        let f = t.join(member);
+        assert_eq!(read(&f, "1").unwrap(), "edited meanwhile", "{member}");
+        assert_eq!(read(&f, "2"), None, "{member}: deleted on purpose");
+        assert_eq!(read(&f, "3").unwrap(), "already put back by hand");
+        for i in 4..60 {
+            assert_eq!(read(&f, &i.to_string()).unwrap(), format!("file {i}"));
+        }
+        assert_eq!(read(&f, "dir/deep").unwrap(), "deep");
+        assert_eq!(read(&f, "only here"), None);
+    }
+    for engine in [&tower, &studio, &pi] {
+        assert_eq!(deletions(engine), 1, "only the one on purpose");
+        let status = engine.status_at(ts(605)).unwrap();
+        assert!(matches!(status.state, MemberState::UpToDate), "{status:?}");
+    }
+}
+
+/// What comes back was acknowledged long ago. Taking that back would look like a restored backup.
+#[test]
+fn what_does_not_fit_yet_comes_back_later() {
+    let root = scratch();
+    let t = root.path();
+    let [tower, _, mut pi] = three_with(t, 5);
+    drop(tower);
+    wipe(&t.join("tower"));
+    let db = t.join("tower.redb");
+    let mut tower = open_hook(&t.join("tower"), &db, "tower", &ALL);
+    assert!(tower.scan(ts(10)).unwrap().brake_tripped);
+    tower.resolve_deletion_brake(BringBack, ts(11)).unwrap();
+    tower.fs_mut().free_space = Some(0);
+    assert_eq!(pull(&mut tower, &pi, 12).unwrap().held_back, 5);
+    write(t, "pi/new", "new");
+    pi.scan(ts(13)).unwrap();
+    pull(&mut pi, &tower, 14).unwrap();
+    pull(&mut tower, &pi, 15).unwrap();
+    pull(&mut pi, &tower, 16).unwrap();
+    assert!(!t.join("tower/1").exists());
+
+    tower.fs_mut().free_space = None;
+    pull(&mut tower, &pi, 17).unwrap();
+    assert_eq!(read(t, "tower/1").unwrap(), "file 1");
+    assert_eq!(read(t, "tower/dir/deep").unwrap(), "deep");
+    assert_eq!(read(t, "tower/new").unwrap(), "new");
+}
+
+/// Every step of answering and fetching is a place to crash at.
+#[test]
+fn a_crash_while_bringing_back_loses_nothing() {
+    let members = ["tower", "pi"];
+    let setup = |t: &Path| {
+        let mut pi = open_real(&t.join("pi"), &t.join("pi.redb"), "pi", &members);
+        for i in 1..5 {
+            write(t, &format!("pi/{i}"), &format!("file {i}"));
+        }
+        write(t, "pi/dir/deep", "deep");
+        pi.scan(ts(0)).unwrap();
+        let mut tower = open_tower(t);
+        pull(&mut tower, &pi, 1).unwrap();
+        pull(&mut pi, &tower, 2).unwrap();
+        pull(&mut tower, &pi, 3).unwrap();
+        wipe(&t.join("tower"));
+        assert!(tower.scan(ts(10)).unwrap().brake_tripped);
+        tower.fs().clear();
+        (tower, pi)
+    };
+    fn open_tower(t: &Path) -> SyncEngine<HookFs, RedbIndexStore> {
+        open_hook(
+            &t.join("tower"),
+            &t.join("tower.redb"),
+            "tower",
+            &["tower", "pi"],
+        )
+    }
+
+    let root = scratch();
+    let (mut tower, pi) = setup(root.path());
+    tower.resolve_deletion_brake(BringBack, ts(11)).unwrap();
+    pull(&mut tower, &pi, 12).unwrap();
+    let steps = tower.fs().counts.borrow().clone();
+    assert!(steps.len() > 5, "{steps:?}");
+
+    for (step, times) in steps {
+        for nth in 1..=times {
+            let root = scratch();
+            let t = root.path();
+            let (mut tower, mut pi) = setup(t);
+            tower.fs().add(step, When::Before, nth, || Act::Crash);
+            let crashed = tower
+                .resolve_deletion_brake(BringBack, ts(11))
+                .and_then(|_| pull(&mut tower, &pi, 12));
+            let at = format!("{step} #{nth}");
+            assert!(tower.fs().all_fired(), "{at} did not happen: {crashed:?}");
+            drop(tower);
+
+            let mut tower = open_tower(t);
+            tower.recover().unwrap();
+            tower.scan(ts(100)).unwrap();
+            if tower.is_paused().unwrap() {
+                tower.resolve_deletion_brake(BringBack, ts(101)).unwrap();
+            }
+            for now in [102, 103] {
+                pull(&mut pi, &tower, now).unwrap();
+                pull(&mut tower, &pi, now).unwrap();
+            }
+            for folder in [t.join("tower"), t.join("pi")] {
+                for i in 1..5 {
+                    let text = read(&folder, &i.to_string());
+                    assert_eq!(text, Some(format!("file {i}")), "{at}");
+                }
+                assert_eq!(read(&folder, "dir/deep").as_deref(), Some("deep"), "{at}");
+                assert_eq!(where_is(&folder, b"deep").len(), 1, "{at}");
+            }
+            assert_eq!((deletions(&tower), deletions(&pi)), (0, 0), "{at}");
+        }
+    }
+}

@@ -900,7 +900,10 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         self.guard_ref("is_paused", |e| Ok(e.meta()?.paused))
     }
 
-    /// Responds to a tripped mass-deletion brake (`ConfirmDeleted` or `Rescan`).
+    /// Responds to a tripped mass-deletion brake.
+    ///
+    /// [`DeletionBrakeDecision::BringBack`] only makes this member forget the missing files. The
+    /// next pulls find them at the others like in a new folder; what no other member has is gone.
     pub fn resolve_deletion_brake(
         &mut self,
         decision: DeletionBrakeDecision,
@@ -917,10 +920,11 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             }
             meta.pending_brake = None;
             meta.paused = false;
-            let batch = StoreBatch {
-                folder_meta: Some(meta),
-                ..StoreBatch::default()
-            };
+            let mut batch = StoreBatch::default();
+            if decision == DeletionBrakeDecision::BringBack {
+                e.forget_missing(&mut meta, &mut batch)?;
+            }
+            batch.folder_meta = Some(meta);
             e.store.apply_batch(batch)?;
 
             match decision {
@@ -931,11 +935,37 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                         ..ScanOptions::default()
                     },
                 ),
-                DeletionBrakeDecision::Rescan => {
+                DeletionBrakeDecision::Rescan | DeletionBrakeDecision::BringBack => {
                     e.scan_with_options_inner(now, ScanOptions::default())
                 }
             }
         })
+    }
+
+    /// Forgets everything that is missing on disk, as if it had never been here, and has the lists
+    /// of the other members read again. Nothing of it is a deletion, so no member loses a file.
+    fn forget_missing(&self, meta: &mut FolderMeta, batch: &mut StoreBatch) -> Result<()> {
+        let mut live_paths = Vec::new();
+        self.store.scan_records_in_order(&mut |rec| {
+            if !rec.deleted {
+                live_paths.push(rec.path);
+            }
+            Ok(true)
+        })?;
+        for path in live_paths {
+            if self.definitely_absent(&path)? {
+                batch.remove_records.push(path);
+            }
+        }
+        meta.pending_deletions.clear();
+        meta.deletion_window = None;
+        for (peer, mut cursor) in self.store.load_peer_cursors()? {
+            // The position itself stays: it is how a peer notices that it went back in time.
+            cursor.again_after = Some(0);
+            cursor.done_ahead.clear();
+            batch.set_peer_cursors.insert(peer, cursor);
+        }
+        Ok(())
     }
 
     /// Promotes any pending local deletions whose settle period has elapsed at `now` without
@@ -1744,7 +1774,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             let cursor_before_page = cursor.clone();
 
             let since_inc = cursor.incarnation;
-            let since_seq = cursor.seq;
+            let since_seq = cursor.again_after.unwrap_or(cursor.seq);
 
             let mut page = match peer.records_since(since_inc, since_seq, limit, cancel_ref) {
                 Ok(page) => {
@@ -1882,6 +1912,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
 
             if page.records.is_empty() {
                 cursor.incarnation = page.incarnation;
+                cursor.again_after = None;
                 cursor.last_seen_snapshot_seq =
                     cursor.last_seen_snapshot_seq.max(page.snapshot_seq);
                 cursor.last_synced_at = Some(now);
@@ -1916,13 +1947,16 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             let page_incarnation = page.incarnation;
             let chain_fps = page.chain_fingerprints;
 
-            // What an earlier pull did of this page before it stopped.
-            let mut seq_results: BTreeMap<u64, bool> = page
-                .records
-                .iter()
-                .map(|r| (r.seq, cursor.done_ahead.contains(&r.seq)))
-                .collect();
-            page.records.retain(|r| !cursor.done_ahead.contains(&r.seq));
+            // What an earlier pull did of this page before it stopped, and when the list is read
+            // again, everything but the files that this member no longer knows.
+            let mut seq_results: BTreeMap<u64, bool> = BTreeMap::new();
+            for r in &page.records {
+                let done = cursor.done_ahead.contains(&r.seq)
+                    || (r.seq <= cursor.seq
+                        && (r.deleted || self.store.get_record(&r.path)?.is_some()));
+                seq_results.insert(r.seq, done);
+            }
+            page.records.retain(|r| !seq_results[&r.seq]);
 
             let mut remaining_files = page.records.len() as u64;
             let mut remaining_bytes: u64 = page
@@ -2038,10 +2072,15 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 let inbound_baseline = cursor
                     .inbound_window_start_live_files
                     .max(current_live_files);
+                let deleted = distinct_inbound_deletes.len();
+                let brake = self.deletion_brake;
                 if !candidate_tombstones.is_empty()
-                    && self
-                        .deletion_brake
-                        .should_trip(distinct_inbound_deletes.len(), inbound_baseline)
+                    && (brake.should_trip(deleted, inbound_baseline)
+                        || brake.would_empty(
+                            deleted,
+                            candidate_tombstones.len(),
+                            current_live_files,
+                        ))
                 {
                     // Count ahead read-only through all remaining pending pages of this peer so
                     // the person sees the full deletion count and confirms ONCE per batch.
@@ -2690,7 +2729,9 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             cursor.last_synced_at = Some(now);
             cursor.last_error = None;
             cursor.last_error_at = None;
+            cursor.again_after = Some(contiguous_seq).filter(|again| *again < cursor.seq);
             if all_done && !page.has_more {
+                cursor.again_after = None;
                 cursor.done_ahead.clear();
                 cursor.seq = cursor.seq.max(page.snapshot_seq);
                 if let Some(&fp) = chain_fps.get(&cursor.seq) {
@@ -3701,6 +3742,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
         }
         cursor.incarnation = new_inc;
         cursor.done_ahead.clear();
+        cursor.again_after = None;
         cursor.seq = 0;
         cursor.applied_ack_seq = 0;
         cursor.acked_local_incarnation = 0;
@@ -4604,7 +4646,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
                 kind: ProblemKind::DeletionBrakeTripped,
                 peer: None,
                 sentence: format!(
-                    "Sync paused because {} of {} files disappeared at once; confirm whether they were really deleted or rescan.",
+                    "Sync paused because {} of {} files disappeared at once; confirm that they were really deleted, rescan, or bring them back from the other members.",
                     brake.deleted_count, brake.total_live_files
                 ),
             });
@@ -4810,7 +4852,7 @@ impl<F: SyncFs, S: IndexStore> SyncEngine<F, S> {
             let seq_unapplied = cursor_opt.map_or(0, |c| {
                 c.last_seen_snapshot_seq
                     .max(c.seq)
-                    .saturating_sub(c.applied_ack_seq)
+                    .saturating_sub(c.again_after.unwrap_or(c.applied_ack_seq))
             });
             let pending_incoming =
                 seq_unapplied.max(peer_held_count.saturating_add(peer_deferred_count));
@@ -5034,11 +5076,14 @@ fn recompute_peer_applied_ack(
         return;
     }
 
+    // What was acknowledged and is fetched again does not count: an acknowledgement that went back
+    // would look like a restored backup.
+    let acked = cursor.applied_ack_seq;
     let mut oldest: Option<(u64, Option<Hash>)> = None;
     for h in held_back {
         if h.from_peer == peer_id
             && h.peer_incarnation == cursor.incarnation
-            && h.peer_seq > 0
+            && h.peer_seq > acked
             && oldest.is_none_or(|(min_seq, _)| h.peer_seq < min_seq)
         {
             oldest = Some((h.peer_seq, h.prev_chain_fingerprint));
@@ -5047,7 +5092,7 @@ fn recompute_peer_applied_ack(
     for d in deferrals {
         if d.peer == peer_id
             && d.peer_incarnation == cursor.incarnation
-            && d.peer_seq > 0
+            && d.peer_seq > acked
             && oldest.is_none_or(|(min_seq, _)| d.peer_seq < min_seq)
         {
             oldest = Some((d.peer_seq, d.prev_chain_fingerprint));
