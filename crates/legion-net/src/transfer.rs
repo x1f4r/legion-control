@@ -2860,6 +2860,8 @@ impl Transfer<'_> {
                 }
             }
             check_not_same_or_subtree(from, to, source_stat, &there, true)?;
+            self.check_not_into_itself(from, to, source_stat, &there)
+                .await?;
         }
         let missing = match there.kind.as_str() {
             "missing" => true,
@@ -3402,6 +3404,33 @@ impl Transfer<'_> {
             "count": lost.len(),
         }))
         .with_machine(to.machine.clone()))
+    }
+
+    /// Refuses moving a folder onto or into itself under another name of its machine, whatever is
+    /// excluded: [`check_not_same_or_subtree`] does so for one name.
+    async fn check_not_into_itself(
+        &self,
+        from: &End,
+        to: &End,
+        source: &StatReply,
+        there: &StatReply,
+    ) -> Result<(), ErrorBody> {
+        if from.machine == to.machine || way_down((from, source), (to, there)).is_none() {
+            return Ok(());
+        }
+        let Some(one_machine) = self.one_machine(from, to).await? else {
+            return Ok(());
+        };
+        Err(ErrorBody::new(
+            ErrorCode::InvalidArgs,
+            format!(
+                "Cannot move {} to {}: {one_machine}the destination is the source or inside it.",
+                from.named(),
+                to.named()
+            ),
+        )
+        .with_hint("Choose a destination outside the source directory.")
+        .with_machine(from.machine.clone()))
     }
 
     /// What to say of two names that may lead to one running system: nothing of one and the same

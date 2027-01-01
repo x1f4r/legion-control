@@ -187,6 +187,11 @@ fn main() -> ExitCode {
         ),
         #[cfg(feature = "move-between-places")]
         (
+            "a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded",
+            a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded,
+        ),
+        #[cfg(feature = "move-between-places")]
+        (
             "a_background_move_needs_the_right_to_delete_the_source",
             a_background_move_needs_the_right_to_delete_the_source,
         ),
@@ -1907,6 +1912,54 @@ fn a_second_name_of_the_machine_does_not_hide_that_a_copy_hits_its_source() {
     ));
     assert_eq!(done["files_sent"], 2, "{done}");
     assert_eq!(fs::read(pi.home().join("p/src")).unwrap(), b"two");
+}
+
+#[cfg(feature = "move-between-places")]
+fn a_move_into_its_source_under_a_second_name_is_refused_whatever_is_excluded() {
+    let tower = node("tower");
+    let none = tower.home().join("none").to_string_lossy().into_owned();
+    fleet(
+        &tower,
+        &[
+            ("twin", &tower, "node", vec![]),
+            ("unsure", &tower, "boot", vec![none]),
+        ],
+    );
+    let src = tower.home().join("src");
+    // Names the listing leaves out, or that cannot be asked about.
+    let mut dirs = vec!["sub", "stuff.legion-part"];
+    if cfg!(unix) {
+        dirs.push("local:sub");
+    }
+    for dir in dirs {
+        write_all(&src, &[("a/file", "one"), (&format!("{dir}/a"), "two")]);
+        let before = tree_of(&src);
+        for (from, to) in [
+            ("twin:~/src", format!("~/src/{dir}")),
+            ("~/src", format!("twin:~/src/{dir}")),
+            ("twin:~/src", format!("~/src/{dir}/new/one")),
+            ("unsure:~/src", format!("~/src/{dir}")),
+            ("twin:~/src", "~/src".to_owned()),
+        ] {
+            for dry_run in [true, false] {
+                let error = refused(&transfer(
+                    &tower,
+                    json!({
+                        "from": from, "to": to, "move": true, "dry_run": dry_run,
+                        "exclude": [format!("{dir}/")],
+                    }),
+                    &[],
+                ));
+                assert_eq!(error["code"], "invalid_args", "{error}");
+                assert!(
+                    error["message"].as_str().unwrap().contains("one machine"),
+                    "{error}"
+                );
+                assert_eq!(tree_of(&src), before, "{from} to {to}");
+            }
+        }
+        fs::remove_dir_all(&src).unwrap();
+    }
 }
 
 fn a_dry_run_changes_nothing() {
