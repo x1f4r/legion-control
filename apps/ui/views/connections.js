@@ -8,6 +8,7 @@ import {
   Facts,
   findTool,
   LIST_HREF,
+  Outcome,
   OwnerSwitch,
   RoleChoice,
   subHref,
@@ -459,7 +460,7 @@ function DevicePage({
 
   return html`
     <div class="settings-page">
-      ${error ? html`<${Notice} error=${error} />` : null}
+      <${Outcome} of=${error}><${Notice} error=${error} /><//>
       ${state.explain
         ? html`
             <div class=${state.warn ? 'notice' : 'notice neutral'} role="status">
@@ -798,8 +799,8 @@ export function ConnectionsPage({
   }
 
   const messages = html`
-    ${error ? html`<${Notice} error=${error} />` : null}
-    ${notice ? html`<${Notice} title=${notice} kind="neutral" onDismiss=${() => setNotice(null)} />` : null}
+    <${Outcome} of=${error}><${Notice} error=${error} /><//>
+    <${Outcome} of=${notice}><${Notice} title=${notice} kind="neutral" onDismiss=${() => setNotice(null)} /><//>
   `;
 
   const nodes = linkState?.nodes || [];

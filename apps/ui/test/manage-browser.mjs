@@ -390,3 +390,17 @@ manageTest('a repair that fails after its screen was left is said', {}, async ({
   await letAnswer(page);
   await page.locator('.toast-banner.error', { hasText: 'Browser access on tower was not repaired.' }).waitFor();
 });
+
+manageTest('a failed save is said where the person is, not a screen above', {}, async ({ page, open, button }) => {
+  await open('checkup');
+  await page.setViewportSize({ width: 320, height: 568 });
+  await go(page, '#/settings/connections');
+  await page.getByRole('link', { name: /Work laptop/ }).click();
+  await page.getByLabel('Name').fill('Desk laptop');
+  await fail(page, 'device.set');
+  await button('Save').click();
+  const reason = page.locator('.settings-page .notice');
+  await reason.waitFor();
+  const { top, bottom } = await reason.evaluate((el) => el.getBoundingClientRect().toJSON());
+  assert.ok(top >= 0 && bottom <= 568, `the reason is at ${top} to ${bottom}`);
+});

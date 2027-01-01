@@ -282,6 +282,10 @@
   margin: 0 var(--row-px);
 }
 
+.hint + .settings-page {
+  margin-top: 16px;
+}
+
 .settings-page .field input[type="text"],
 .settings-page .field select,
 .pair-name input[type="text"] {

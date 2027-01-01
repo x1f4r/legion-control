@@ -5,6 +5,7 @@ import { leaveScreenFor } from '../../lib/history.js';
 import { nameFoundProjects } from '../../lib/manage.js';
 import { routeHref } from '../../lib/route.js';
 import { Notice } from '../common.js';
+import { Outcome } from '../connection-parts.js';
 import { sayLate } from '../kept.js';
 import { busyProject, cloneProject } from '../projects.js';
 import { FormSheet, Gaps, MachineSelect, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
@@ -110,7 +111,7 @@ export function AddProjectScreen(props) {
           enterkeyhint="search" onInput=${(e) => setFolder(e.currentTarget.value)} />
         <button type="submit" class="btn" disabled=${busy !== null || !isOn} aria-busy=${busy === 'look' ? 'true' : undefined}>Look</button>
       </form>
-      ${error && error.code !== unread?.code ? html`<${Notice} error=${error} />` : null}
+      <${Outcome} of=${error && error.code !== unread?.code ? error : null}><${Notice} error=${error} /><//>
       <${Gaps} machines=${shown ? [shown] : []} reads=${reads} onRetry=${refresh} />
       ${!found
         ? shown?.reachable || shown?.asking ? html`<${Waiting}>Looking for git folders…<//>` : null

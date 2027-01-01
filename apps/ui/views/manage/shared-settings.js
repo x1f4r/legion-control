@@ -5,6 +5,7 @@ import { html, useEffect, useState } from '../../vendor/preact-htm.js';
 import { plainErrorMessage } from '../../lib/errors.js';
 import { documentTitle, joinNames, summarizeSync, syncArgs, syncConsequence, syncFailures } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
+import { Outcome } from '../connection-parts.js';
 import { keepState, sayLate } from '../kept.js';
 import { Gaps, Headline, Waiting } from './parts.js';
 
@@ -98,11 +99,13 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
 
   return html`
     <div class="manage">
-      ${error ? html`<${Notice} error=${error} onRetry=${refresh} />` : null}
-      ${failures.map(
-        (f) => html`<${Notice} key=${`${f.machine}:${f.document}`}
-          title=${`${documentTitle(f.document)} on ${f.machine} stayed as it was`} hint=${plainErrorMessage(f.error, '', { technical })} technical=${true} />`,
-      )}
+      <${Outcome} of=${error || failures[0]}>
+        ${error ? html`<${Notice} error=${error} onRetry=${refresh} />` : null}
+        ${failures.map(
+          (f) => html`<${Notice} key=${`${f.machine}:${f.document}`}
+            title=${`${documentTitle(f.document)} on ${f.machine} stayed as it was`} hint=${plainErrorMessage(f.error, '', { technical })} technical=${true} />`,
+        )}
+      <//>
       ${alone
         ? html`<div class="empty">Settings are shared once there is a second machine.</div>`
         : sum

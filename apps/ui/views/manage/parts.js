@@ -5,6 +5,7 @@ import { html, useCallback, useEffect, useLayoutEffect, useRef, useState } from 
 import { describeGaps, joinNames, unexplainedFailures } from '../../lib/manage.js';
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { Notice, Sheet } from '../common.js';
+import { Outcome } from '../connection-parts.js';
 import { sayLate } from '../kept.js';
 
 const AT_ONCE = 6;
@@ -142,10 +143,6 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
   const [error, setError] = useState(null);
   const alive = useRef(true);
   const form = useRef(null);
-  const reason = useRef(null);
-  useLayoutEffect(() => {
-    if (error) reason.current.scrollIntoView({ block: 'nearest' });
-  }, [error]);
   useLayoutEffect(() => {
     // A keyboard that opens over the sheet hides what it asks for, so only a mouse gets the focus.
     if (window.matchMedia?.('(pointer: fine)').matches) form.current?.querySelector('input:not([type="radio"]), textarea')?.focus();
@@ -172,7 +169,7 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
       <form ref=${form} onSubmit=${send} noValidate>
         <div class="manage-fields">
           ${children}
-          ${error ? html`<div ref=${reason}><${Notice} error=${error} /></div>` : null}
+          <${Outcome} of=${error}><${Notice} error=${error} /><//>
         </div>
         <div class="actions">
           <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>

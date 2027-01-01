@@ -3,7 +3,7 @@
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { CopyButton, Notice, QrCode } from './common.js';
-import { Facts, LIST_HREF, OwnerSwitch, RoleChoice } from './connection-parts.js';
+import { Facts, LIST_HREF, Outcome, OwnerSwitch, RoleChoice } from './connection-parts.js';
 import { sayLate } from './kept.js';
 import { describeRolePlain } from '../lib/activity.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
@@ -651,7 +651,7 @@ export function InvitePage({
         </div>
       </div>
 
-      ${error ? html`<${Notice} error=${error} />` : null}
+      <${Outcome} of=${error}><${Notice} error=${error} /><//>
 
       <div class="page-actions">
         <button
