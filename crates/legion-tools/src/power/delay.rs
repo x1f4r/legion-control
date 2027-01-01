@@ -615,7 +615,7 @@ mod tests {
         assert_eq!(SystemCommands.busy(&record, &power), None);
 
         // An exclusive job whose launch was given up is settled, if that can be done.
-        let job = exclusive_launch(&root.path().join("state"), LONG_AGO);
+        let job = exclusive_launch(&root.path().join("state"), LONG_AGO, true);
         let lock = legion_os::lock::FileLock::try_lock_exclusive(job.join("lock")).unwrap();
         let busy = SystemCommands.busy(&record, &power).unwrap();
         assert!(busy.contains("may still run"), "{busy}");

@@ -42,9 +42,9 @@ use logs::{DEFAULT_LOG_LIMIT, DEFAULT_TAIL_LINES, MAX_LOG_LIMIT, MAX_TAIL_LINES}
 use store::{
     ExitOutcome, ExitRecord, JobRecord, LOCK_FILE, LOG_FILE, LaunchingState, ProgressFile,
     STARTED_FILE, StartOutcome, cancel_requested, command_summary, compare_newest_first,
-    create_exit_reserve, default_job_name, derive_status, derive_status_async, find_by_key,
-    generate_job_id, is_decided, job_dir, jobs_dir, jobs_lock_path, load_all_records, mark_started,
-    not_found_job, now_rfc3339, probe_lock, prune_retention, read_exit_record, read_job_record,
+    create_exit_reserve, default_job_name, derive_status_async, find_by_key, generate_job_id,
+    is_decided, job_dir, jobs_dir, jobs_lock_path, load_all_records, mark_started, not_found_job,
+    now_rfc3339, probe_lock, prune_retention, read_exit_record, read_job_record,
     read_progress_file, remove_exit_reserve, settle_start, start_unknown, validate_job_id,
     write_cancel_request, write_env_file, write_exit_record, write_job_record, write_progress_file,
 };
@@ -1943,15 +1943,15 @@ async fn cancel_job_internal(
         };
         if !tree_still_active {
             let dir_for_finalize = dir.clone();
-            let record = record.clone();
-            let state = blocking("job.cancel", move || {
+            let final_state = blocking("job.cancel", move || {
+                if let Some(exit) = read_exit_record(&dir_for_finalize) {
+                    return Ok(Some(JobState::from(exit.outcome)));
+                }
                 if probe_lock(&dir_for_finalize).1 {
-                    let now = jiff::Timestamp::now();
-                    let boot = current_boot.as_deref();
-                    return Ok(derive_status(&dir_for_finalize, &record, boot, now).state);
+                    return Ok(None);
                 }
                 if let Some(exit) = read_exit_record(&dir_for_finalize) {
-                    return Ok(JobState::from(exit.outcome));
+                    return Ok(Some(JobState::from(exit.outcome)));
                 }
                 let exit = ExitRecord {
                     outcome: ExitOutcome::Cancelled,
@@ -1967,20 +1967,28 @@ async fn cancel_job_internal(
                     error: None,
                 };
                 write_exit_record(&dir_for_finalize, &exit)?;
-                Ok(JobState::Cancelled)
+                Ok(Some(JobState::Cancelled))
             })
             .await?;
-            return Ok(CancelledJob {
-                id,
-                state,
-                survivors,
-            });
+            if let Some(state) = final_state {
+                return Ok(CancelledJob {
+                    id,
+                    state,
+                    survivors,
+                });
+            }
         }
     }
 
+    // Something of it is left. That is a run, unless its supervisor has not marked it yet.
+    let now = jiff::Timestamp::now();
+    let left = derive_status_async(&dir, &record, current_boot.as_deref(), now).await;
     Ok(CancelledJob {
         id: record.id,
-        state: JobState::Running,
+        state: match left.state {
+            JobState::Starting => JobState::Starting,
+            _ => JobState::Running,
+        },
         survivors,
     })
 }
