@@ -964,17 +964,17 @@ fn relayed_blocks_and_ranges_reach_the_target() {
     let ask = |request: Value, body: &[u8]| ask_within(None, "studio", request, body);
     let blocks = json!({"protocol": 1, "op": "blocks", "path": "~/f.bin", "block": BLOCK});
     let other = legion_xfer::hash::hash_bytes(b"other");
-    let stat_blocks = json!({
-        "protocol": 1, "op": "stat_blocks", "path": "~/f.bin",
+    let stat_with_blocks = json!({
+        "protocol": 1, "op": "stat", "path": "~/f.bin", "checksum": true, "blocks": true,
         "if_size": old.len(), "if_hash": other,
     });
     let reply = read_answer(&mut &ask(blocks.clone(), b"")[..]);
     assert_eq!(reply["size"], old.len());
     assert_eq!(reply["hashes"].as_str().unwrap().len(), 3 * 64);
-    let stat = read_answer(&mut &ask(stat_blocks.clone(), b"")[..]);
+    let stat = read_answer(&mut &ask(stat_with_blocks.clone(), b"")[..]);
     assert_eq!(stat["blocks"], reply["hashes"]);
     // A target may take longer for a line than it may be silent.
-    for request in [blocks, stat_blocks] {
+    for request in [blocks, stat_with_blocks] {
         let list = read_answer(&mut &ask_within(Some(1000), "attic", request, b"")[..]);
         let hashes = list["hashes"].as_str().unwrap_or_else(|| panic!("{list}"));
         assert_eq!(hashes.len().to_string(), longest);
@@ -1074,7 +1074,6 @@ fn what_an_older_relay_or_target_does_not_know_is_refused_and_not_misread() {
             ),
             (json!({"op": "get_ranges", "ranges": [[0, 4]]}), b""),
             (json!({"op": "blocks", "block": 64 * 1024}), b""),
-            (json!({"op": "stat_blocks"}), b""),
         ] {
             request["protocol"] = json!(1);
             request["path"] = json!("~/d/f.bin");
@@ -3480,7 +3479,7 @@ fn an_unread_list_of_blocks_stops_when_the_right_to_read_goes() {
     let pairing_id = "77777777888888889999999900000000";
     let size = 256 * 1024 * 1024_u64;
     let list = usize::try_from(size / (64 * 1024)).unwrap() * 64;
-    for op in ["blocks", "stat_blocks"] {
+    for op in ["blocks", "stat"] {
         direct_and_relayed(|relayed| {
             let route = Route::new(relayed, pairing_id);
             let file = fs::File::create(route.studio.home().join("big.bin")).unwrap();
@@ -3488,6 +3487,9 @@ fn an_unread_list_of_blocks_stops_when_the_right_to_read_goes() {
             let mut request = json!({ "protocol": 1, "op": op, "path": "~/big.bin" });
             if op == "blocks" {
                 request["block"] = json!(64 * 1024);
+            } else {
+                request["checksum"] = json!(true);
+                request["blocks"] = json!(true);
             }
             let (mut child, stdin, mut stdout) = route.open(pairing_id, request);
             drop(stdin);

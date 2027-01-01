@@ -413,7 +413,7 @@ fn helper(args: &[String]) -> ExitCode {
             let mut stdout = std::io::stdout().lock();
             let hello = json!({"protocol": 1, "capabilities": ["if_exists", "lock", "move", "probe", "rename"]});
             match op {
-                "stat" | "stat_blocks" => {
+                "stat" => {
                     writeln!(stdout, "{hello}").unwrap();
                     writeln!(
                         stdout,
@@ -681,7 +681,16 @@ fn helper(args: &[String]) -> ExitCode {
             });
             exit_of(child.wait().unwrap())
         }
-        "before-blocks" if subcommand == "stream" => common::stream_before_blocks(command),
+        // Counts how often it was connected to, too.
+        "before-blocks" if subcommand == "stream" => {
+            let mut counted = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(Path::new(home).join("connections"))
+                .unwrap();
+            counted.write_all(b".").unwrap();
+            common::stream_before_blocks(command)
+        }
         // Simulates an older v1 peer (before stream capabilities) by stripping `capabilities` from
         // the greeting line while forwarding everything else unchanged.
         "legacy-v1" if subcommand == "stream" => {
@@ -803,7 +812,11 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
     let mut line = String::new();
     input.read_line(&mut line).unwrap();
     let mut header: Value = serde_json::from_str(&line).unwrap();
-    let op = header["op"].as_str().unwrap().to_owned();
+    let op = match header["op"].as_str().unwrap() {
+        "stat" if header["blocks"] == true => "stat with blocks",
+        op => op,
+    }
+    .to_owned();
     match (behaviour, op.as_str()) {
         // Packs more than it was asked for: files it never listed.
         ("extra-entries", "pack") => header["names"] = json!(["readme.txt", ".env", "other.txt"]),
@@ -909,17 +922,18 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             return ExitCode::from(1);
         }
         // No list of its blocks gets across.
-        ("blocks-cut-short", "stat_blocks" | "blocks") => {
+        ("blocks-cut-short", "stat with blocks" | "blocks") => {
             println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
             print!("{{\"kind\":\"file\",\"size\":1");
             return ExitCode::from(1);
         }
         // Closes without an answer, or fails the way `behaviour` ends with, as a relay would say it.
-        ("blocks-closed", "stat_blocks") | ("ranges-closed", "patch" | "get_ranges") => {
+        ("blocks-closed", "stat with blocks") | ("ranges-closed", "patch" | "get_ranges") => {
             println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
             return ExitCode::from(1);
         }
-        ("blocks-unreachable", "stat_blocks") | ("patch-timeout" | "patch-cancelled", "patch") => {
+        ("blocks-unreachable", "stat with blocks")
+        | ("patch-timeout" | "patch-cancelled", "patch") => {
             let code = behaviour.rsplit('-').next().unwrap();
             println!("{}", json!({"protocol": 1, "capabilities": ["blocks"]}));
             println!(
@@ -988,10 +1002,10 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
         (
             "blocks-all-equal" | "blocks-too-few" | "blocks-garbled" | "blocks-other-size"
             | "blocks-other-file" | "blocks-denied",
-            "blocks" | "stat_blocks",
+            "blocks" | "stat with blocks",
         ) => {
-            // `stat_blocks` lists them as well, for a file of the size asked about.
-            let list = if op == "stat_blocks" {
+            // `stat` lists them as well, for a file of the size asked about.
+            let list = if op == "stat with blocks" {
                 "blocks"
             } else {
                 "hashes"
@@ -1005,8 +1019,8 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
                         }
                         "blocks-too-few" => reply[list] = json!(hashes[64..]),
                         "blocks-garbled" => reply[list] = json!("\u{e9}".repeat(hashes.len() / 2)),
-                        // These are lies `stat_blocks` has no room for, so it says nothing of blocks.
-                        _ if op == "stat_blocks" => {
+                        // These are lies `stat` has no room for, so it says nothing of blocks.
+                        _ if op == "stat with blocks" => {
                             drop(reply.as_object_mut().unwrap().remove(list))
                         }
                         "blocks-other-size" => reply["block"] = json!(1),
@@ -1781,7 +1795,7 @@ fn only_the_changed_blocks_of_a_big_file_are_sent() {
             .iter()
             .map(|line| line["tool"].clone())
             .collect();
-        assert_eq!(asked, ["stream.stat_blocks", "stream.get_ranges"]);
+        assert_eq!(asked, ["stream.stat", "stream.get_ranges"]);
     }
     // Both ends say what was asked of them, and by whom.
     let audit = stream_lines(&pi);
@@ -1814,6 +1828,11 @@ fn a_big_file_is_sent_whole_where_its_blocks_cannot_be_used() {
             let report = ok(&rpc.transfer(json!({"from": from, "to": to})));
             assert_eq!(report["bytes_sent"], BIG, "{older}: {report}");
             assert!(fs::read(target).unwrap() == new, "{older}");
+        }
+        // Two each time, to look and to send: blocks are not asked about by themselves.
+        if older == "before-blocks" {
+            let connections = fs::read_to_string(pi.home().join("connections")).unwrap();
+            assert_eq!(connections, "....");
         }
     }
 

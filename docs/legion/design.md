@@ -130,8 +130,7 @@ the last byte that node took:
 | `op` | Header | Then |
 | --- | --- | --- |
 | `manifest` | `{protocol, op, root, checksum?, exclude?}` | one JSON line per entry on stdout, then `{done, entries, skipped}` |
-| `stat` | `{protocol, op, path, checksum?, if_size?, if_hash?}` | one JSON line `{kind, size, mode?, hash?, mtime?, partial?, case_insensitive?}` on stdout |
-| `stat_blocks` | `{protocol, op, path, if_size?, if_hash?}` | what `stat` with `checksum` answers, and for a file of more than one block that was hashed and does not have the hash `if_hash` also `{block, blocks}`: the `hashes` that `blocks` would give of the whole file, from the same reading. `block` is the smallest length `blocks` allows for a file of that size (capability `blocks`) |
+| `stat` | `{protocol, op, path, checksum?, if_size?, if_hash?, blocks?}` | one JSON line `{kind, size, mode?, hash?, mtime?, partial?, case_insensitive?}` on stdout. With `blocks: true` it also has `{block, blocks}` for a file of more than one block that was hashed and does not have the hash `if_hash`: the `hashes` that `blocks` would give of the whole file, from the same reading. `block` is the smallest length `blocks` allows for a file of that size. They can be missing: from a node without the capability `blocks`, and when the file could not be read in blocks or kept changing |
 | `blocks` | `{protocol, op, path, block, length?}` | one JSON line `{size, mtime, block, hashes}` on stdout: for every `block` bytes of a regular file, or of its first `length` bytes, the BLAKE3 chaining value of that subtree of the file (not the hash of the bytes alone), 64 hex digits each with nothing between them. `block` is a power of two, at least 64 KiB, and large enough that there are at most 65536 blocks, so the line stays under about 4 MiB (capability `blocks`) |
 | `get` | `{protocol, op, path, offset?, length?, keep_open?}` | one JSON line `{size, offset, length, mtime, keep_open?}` on stdout, then `length` bytes from `offset` (to the end when `length` is absent; followed by `{"done": true}` when `keep_open` is true) |
 | `get_ranges` | `{protocol, op, path, ranges: [[offset, length], …]}` | the same line, then just the bytes of those ranges, one after the other. They are in order and apart from each other, at most 65536 of them (capability `blocks`) |
@@ -181,7 +180,7 @@ until it is placed, unless they had it open for writing already; then a write th
 the last one back is not noticed.
 
 The file operations are the same permission-checked operations as the `fs.*` tools (`fs.read` for
-`manifest`, `stat`, `stat_blocks`, `blocks`, `get`, `get_ranges` and `pack`; `fs.write` for `put`,
+`manifest`, `stat`, `blocks`, `get`, `get_ranges` and `pack`; `fs.write` for `put`,
 `patch` and `unpack`; `fs.remove` for `delete`), audited with door `stream`. A `patch` needs
 `fs.read` on its path as well, because its sender learns whether the old content has the hash they named: here, at every relay it
 passes, and until the end. It is looked at again once the result is hashed, before the file is
@@ -223,6 +222,7 @@ notice of a field it does not know: it would answer a few ranges with the whole 
 the whole file, or, as a relay, pass them on for a caller that may only write. An operation it does
 not know it refuses with `unsupported`, as a relay or as a target, and a transfer then does without.
 For the same reason `ranges` in any other operation is refused with `invalid_args`.
+Only `blocks` of `stat` is a field: an answer without it is as good, and an older node is asked once.
 
 Using distinct `relay` and `tunnel` operations and greeting capabilities (`stream.relay`,
 `stream.tunnel`, `stream.relay.tunnel`) ensures older nodes fail cleanly with `unsupported` rather
@@ -389,7 +389,7 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   length, and the result is renamed into place only after the whole-file hash matches.
 - One file whose destination already holds another version of it: only the blocks that changed are
   sent. Both ends hash their file in blocks of one size, which follows from the size of the new one.
-  The source does so in the same reading that gives the hash of the whole file (`stat_blocks`), so
+  The source does so in the same reading that gives the hash of the whole file (`stat` with `blocks`), so
   it reads its file once, and after that only what it sends. The destination does the same when the
   old file has the size of the new one; otherwise it reads its old file for the comparison alone
   (`blocks`), and of a longer one only the part the new one can share. Either way it reads the old
@@ -404,9 +404,9 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   to send; when less than a quarter of that is shared, or an end refuses or does not get its list
   across, the file is sent whole. So it is, too, when the ranges to send do not get across, or the
   old file changed meanwhile and the result has the wrong hash. `bytes_sent` counts the bytes of the
-  file that were sent, those of an attempt with just the changed blocks that failed included (when
-  the file was sent whole and what an earlier copy had left turns out not to be its start, only the
-  last attempt counts, as before); progress counts what the destination had already as done. Not in
+  file that were sent. Once the changed blocks alone were tried, those of every attempt count;
+  without that, when what an earlier copy had left turns out not to be the file's start, only those
+  of the last attempt do, as before. Progress counts what the destination had already as done. Not in
   it are the lists the ends exchange: 1 MiB of hashes for each GiB from each end that is another
   machine, at most 4 MiB, and less than 1 MiB of `ranges` to each when changes are scattered all
   over the file. A source on another machine sends its list with the hash, before it is known
