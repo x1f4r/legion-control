@@ -279,7 +279,8 @@ async function connectWebView(timeoutMs = 40000) {
       const res = await fetch(`http://127.0.0.1:${port}/json`);
       const targets = await res.json();
       if (targets.some((t) => t.type === 'page' && /tauri\.localhost|^http:\/\/localhost/.test(t.url))) {
-        browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+        // A WebView has no browser contexts, which Playwright's defaults try to set up.
+        browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
       }
     } catch {
       // Not ready yet.

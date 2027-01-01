@@ -313,7 +313,8 @@ async function connectWebView() {
 
   try {
     await waitForCdpEndpoint(port);
-    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+    // A WebView has no browser contexts, which Playwright's defaults try to set up.
+    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
     let page = null;
     const deadline = Date.now() + 20000;
     while (Date.now() < deadline) {
