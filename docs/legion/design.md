@@ -117,12 +117,12 @@ refusal, is `{"protocol": 1, "capabilities": ["blocks", "if_exists", "rename", "
 emit `{"protocol": 1}` without `capabilities`) so both ends agree on the protocol version and
 optional stream capabilities before bulk bytes move (waiting up to 60 seconds for the handshake and
 first reply, and 120 seconds without a byte after that, except active `tunnel` pipes which have no
-idle timeout). A long line, such as a list of blocks, may take longer than that as long as some of it
-keeps arriving, up to 30 minutes; a relay, which passes on whole lines, meanwhile writes the `busy`
-lines itself. While an operation works on something long
-it writes `{"busy": true}` every 10 seconds (every second during a `patch`) where a
-reply line is awaited. A transfer and a relay give up on a node that said nothing but that for 6
-hours, a relay counting from the last byte that node took:
+idle timeout). A long line, such as a list of blocks or a header with many ranges, may take longer
+than that as long as some of it keeps moving, up to 30 minutes; a relay, which passes on whole
+lines, meanwhile writes the `busy` lines itself. While an operation works on something long it
+writes `{"busy": true}` every 10 seconds (every second during a `patch`, and every 11 during a
+`put`, which asks with one more) where a reply line is awaited. A transfer and a relay give up on a
+node that said nothing but that for 6 hours, a relay counting from the last byte that node took:
 
 | `op` | Header | Then |
 | --- | --- | --- |

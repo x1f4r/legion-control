@@ -94,8 +94,8 @@ const FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 /// [`stream::HEARTBEAT`], well inside this, so only a stall runs it out.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// How long one line may take to arrive, as long as some of it keeps coming. The longest lists of
-/// blocks are about 4 MiB, which even 20 kbit/s carry in this time.
+/// How long one line may take to arrive or to be taken, as long as some of it keeps moving. The
+/// longest lists of blocks are about 4 MiB, which even 20 kbit/s carry in this time.
 pub(crate) const MOST_LINE: Duration = Duration::from_secs(30 * 60);
 
 /// How long an end whose input was cut off is given to clean up (an unpack removes the temporary
@@ -3996,7 +3996,8 @@ struct Conn {
     longest: usize,
     /// How many bytes of lines have been read, which bounds a listing as a whole.
     received: usize,
-    /// When the pipe was opened, which the first reply's time limit counts from.
+    /// When the pipe was opened, or last took some of the header, which the first reply's time limit
+    /// counts from.
     opened: tokio::time::Instant,
     /// Cancelled by a local in-process stream's auth watchdog if permissions/device are revoked
     /// while the stream is stalled.
@@ -4141,22 +4142,42 @@ impl Conn {
         };
         let mut line = header.to_string().into_bytes();
         line.push(b'\n');
-        let written = match tokio::time::timeout(FIRST_REPLY_TIMEOUT, conn.write(&line)).await {
-            Ok(written) => written,
-            Err(_) => {
-                let error = conn.stalled(FIRST_REPLY_TIMEOUT);
+        match conn.send_header(&line).await {
+            Ok(()) => Ok(conn),
+            Err(error) => {
                 conn.abort().await;
-                return Err(error);
+                Err(error)
             }
-        };
-        if let Err(error) = written {
-            let error = conn
-                .ended(&format!("before it took its header ({error})"))
-                .await;
-            conn.abort().await;
-            return Err(error);
         }
-        Ok(conn)
+    }
+
+    /// Writes the header, which can list so many ranges that a slow link takes minutes for it.
+    async fn send_header(&mut self, line: &[u8]) -> Result<(), ErrorBody> {
+        let opened = &mut self.opened;
+        let written = match self.writer.as_mut() {
+            Some(writer) => {
+                write_line(writer, line, FIRST_REPLY_TIMEOUT, || {
+                    *opened = tokio::time::Instant::now();
+                })
+                .await
+            }
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the input was already closed",
+            )),
+        };
+        match written {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(ErrorBody::new(
+                ErrorCode::Timeout,
+                format!("{} did not take its header: {error}.", self.machine),
+            )
+            .with_hint(format!("Check that {} is reachable.", self.machine))
+            .with_machine(self.machine.clone())),
+            Err(error) => Err(self
+                .ended(&format!("before it took its header ({error})"))
+                .await),
+        }
     }
 
     async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -4604,6 +4625,36 @@ enum Read {
 struct Longest {
     reply: usize,
     noise: usize,
+}
+
+/// Writes `line` whole, and calls `taken` whenever some of it was taken. Nothing may be for `idle`,
+/// nor may all of it take longer than [`MOST_LINE`].
+pub(crate) async fn write_line(
+    writer: &mut (impl AsyncWrite + Unpin),
+    line: &[u8],
+    idle: Duration,
+    mut taken: impl FnMut(),
+) -> std::io::Result<()> {
+    let late = |limit: Duration, what: &str| {
+        let message = format!("{what} within {} seconds", limit.as_secs_f32());
+        std::io::Error::new(std::io::ErrorKind::TimedOut, message)
+    };
+    let all = async {
+        let mut rest = line;
+        while !rest.is_empty() {
+            let written = tokio::time::timeout(idle, writer.write(rest)).await;
+            match written.map_err(|_| late(idle, "nothing of it was taken"))?? {
+                0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                written => rest = &rest[written..],
+            }
+            taken();
+        }
+        let flushed = tokio::time::timeout(idle, writer.flush()).await;
+        flushed.map_err(|_| late(idle, "the last of it was not taken"))?
+    };
+    tokio::time::timeout(MOST_LINE, all)
+        .await
+        .unwrap_or_else(|_| Err(late(MOST_LINE, "not all of it was taken")))
 }
 
 /// Reads one line into `line`, newline included, without taking more than `longest` allows, and
@@ -5553,6 +5604,47 @@ mod tests {
                 assert!(error.message.contains("one line"), "{error:?}");
                 assert_eq!(started.elapsed(), MOST_LINE);
             }
+        }
+    }
+
+    /// So do the ranges of a big file: these are every other block of 4 GiB.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_header_has_as_long_as_it_keeps_being_taken() {
+        let ranges: Vec<[u64; 2]> = (0..32_768).map(|at| [at * 131_072, 65_536]).collect();
+        let header = json!({"op": "patch", "ranges": ranges}).to_string() + "\n";
+        // 64 kbit/s, as little as keeps it from being a silence, and nothing at all.
+        for (piece, pause, limit) in [
+            (8 * 1024, 1, None),
+            (1, 59, Some(MOST_LINE)),
+            (0, 1, Some(FIRST_REPLY_TIMEOUT)),
+        ] {
+            let (mut conn, mut out, mut header_in) = conn("pi");
+            let length = header.len();
+            tokio::spawn(async move {
+                let mut left = length;
+                while left > 0 && piece > 0 {
+                    tokio::time::sleep(Duration::from_secs(pause)).await;
+                    let mut taken = vec![0; left.min(piece)];
+                    header_in.read_exact(&mut taken).await.unwrap();
+                    left -= taken.len();
+                }
+                // The time for the first answer starts when it was sent.
+                tokio::time::sleep(FIRST_REPLY_TIMEOUT - Duration::from_secs(10)).await;
+                out.write_all(HELLO).await.unwrap();
+                out.write_all(b"{\"ready\":true}\n").await.unwrap();
+                std::future::pending::<()>().await;
+            });
+            let started = tokio::time::Instant::now();
+            let sent = conn.send_header(header.as_bytes()).await;
+            let Some(limit) = limit else {
+                sent.unwrap();
+                assert!(started.elapsed() > FIRST_REPLY_TIMEOUT);
+                assert!(conn.first::<UnpackReady>().await.unwrap().ready);
+                continue;
+            };
+            let error = sent.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Timeout, "{error:?}");
+            assert_eq!(started.elapsed().as_secs(), limit.as_secs(), "{error:?}");
         }
     }
 

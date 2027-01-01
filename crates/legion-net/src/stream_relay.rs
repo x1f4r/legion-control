@@ -20,7 +20,8 @@ use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
 use legion_xfer::blocks::{ByteRange, MAX_BLOCKS, check_ranges, ranges_from, ranges_len};
 use serde_json::{Map, Value, json};
 use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader,
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+    BufReader as AsyncBufReader,
 };
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc as async_mpsc};
@@ -36,7 +37,7 @@ use crate::stream::{
     record_for_target, refuse_stray_ranges, reply_error, unsupported, validate_op_enabled,
 };
 use crate::stream_tunnel::{authorise_tunnel_relay, validate_tunnel_fields};
-use crate::transfer::MOST_LINE;
+use crate::transfer::{MOST_LINE, write_line};
 
 /// Maximum time to wait for a downstream node's opening `{"protocol": 1}` greeting line.
 const DOWNSTREAM_GREETING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1314,6 +1315,73 @@ async fn read_downstream_greeting(
     }
 }
 
+/// Tells whoever waits, when something long is on its way through this node, that it still is, as
+/// often as a target at work does.
+struct OnItsWay<'a, W: Write> {
+    output: &'a mut BufWriter<W>,
+    said: tokio::time::Instant,
+}
+
+impl<'a, W: Write> OnItsWay<'a, W> {
+    fn new(output: &'a mut BufWriter<W>) -> Self {
+        Self {
+            output,
+            said: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Some more of it came or went.
+    fn moved(&mut self) {
+        if self.said.elapsed() >= HEARTBEAT {
+            self.said = tokio::time::Instant::now();
+            // That it cannot be written shows when the answer is passed on.
+            let _ = line(self.output, &json!({"busy": true})).and_then(|()| self.output.flush());
+        }
+    }
+}
+
+/// Sends the header of a request on, which can list so many ranges that a slow link takes minutes.
+#[allow(clippy::too_many_arguments)]
+async fn send_downstream_header<W: Write>(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    header: &[u8],
+    host: &Host,
+    target: &str,
+    next_hop: &str,
+    options: &StreamServeOptions,
+    auth_check: &RelayAuthCheck,
+    output: &mut BufWriter<W>,
+) -> Result<(), ErrorBody> {
+    let idle = options.downstream_read_timeout;
+    let mut on_its_way = OnItsWay::new(output);
+    let sent = wait_downstream(
+        write_line(stdin, header, idle, || on_its_way.moved()),
+        // Both limits are kept by `write_line`.
+        Duration::MAX,
+        options.shutdown.as_ref(),
+        options.client_gone.as_ref(),
+        Some(auth_check.revoke_token()),
+        None,
+        None,
+    )
+    .await;
+    match sent {
+        DownstreamWait::Ready(Ok(())) => Ok(()),
+        DownstreamWait::Ready(Err(err)) => {
+            let code = match err.kind() {
+                io::ErrorKind::TimedOut => ErrorCode::Timeout,
+                _ => ErrorCode::Unreachable,
+            };
+            let message = format!("Could not send the stream request to {next_hop}: {err}.");
+            Err(ErrorBody::new(code, message).with_machine(next_hop))
+        }
+        DownstreamWait::Shutdown => Err(relay_shutdown_error(host.name())),
+        DownstreamWait::Revoked => Err(auth_check.denied_or_generic()),
+        DownstreamWait::ClientGone => Err(client_gone_error(host.name())),
+        DownstreamWait::TimedOut => Err(downstream_timeout_error(target, idle)),
+    }
+}
+
 enum ReplyLine {
     /// A non-busy, non-error JSON reply line (raw bytes ending in `\n`) and its parsed object.
     Json(Vec<u8>, Map<String, Value>),
@@ -1346,16 +1414,11 @@ async fn read_downstream_reply_forwarding_busy<W: Write>(
     let moved = progress.map_or(&only_read, |progress| &progress.made);
     loop {
         buf.clear();
-        // A line is passed on once it is whole. Until then whoever waits for it hears that it is
-        // on its way, as often as from a target at work.
-        let mut said = tokio::time::Instant::now();
+        // A line is passed on once it is whole.
+        let mut on_its_way = OnItsWay::new(output);
         let arriving = || {
             moved.notify_one();
-            if said.elapsed() >= HEARTBEAT {
-                said = tokio::time::Instant::now();
-                // That it cannot be written shows when the line is passed on.
-                let _ = line(output, &json!({"busy": true})).and_then(|()| output.flush());
-            }
+            on_its_way.moved();
         };
         let read_res = match wait_downstream(
             read_bounded_async_line(stdout, &mut buf, longest, arriving),
@@ -1517,40 +1580,21 @@ async fn relay_read_or_control<W: Write>(
     } = opened;
 
     let header_bytes = build_downstream_header(&inner_map, &principal, target, chained, next_hops);
-    let write_wait = wait_downstream(
-        async {
-            stdin.write_all(&header_bytes).await?;
-            stdin.flush().await
-        },
-        options.downstream_read_timeout,
-        options.shutdown.as_ref(),
-        options.client_gone.as_ref(),
-        Some(auth_check.revoke_token()),
-        None,
-        None,
+    let sent = send_downstream_header(
+        &mut stdin,
+        &header_bytes,
+        host,
+        target,
+        &next_hop,
+        options,
+        auth_check,
+        output,
     )
     .await;
     // Read/control operations carry no request body; half-close downstream stdin immediately.
     drop(stdin);
 
-    let write_err = match write_wait {
-        DownstreamWait::Ready(Ok(())) => None,
-        DownstreamWait::Ready(Err(err)) => Some(
-            ErrorBody::new(
-                ErrorCode::Unreachable,
-                format!("Could not send stream request to {next_hop}: {err}."),
-            )
-            .with_machine(&next_hop),
-        ),
-        DownstreamWait::Shutdown => Some(relay_shutdown_error(host.name())),
-        DownstreamWait::Revoked => Some(auth_check.denied_or_generic()),
-        DownstreamWait::ClientGone => Some(client_gone_error(host.name())),
-        DownstreamWait::TimedOut => Some(downstream_timeout_error(
-            target,
-            options.downstream_read_timeout,
-        )),
-    };
-    if let Some(error) = write_err {
+    if let Err(error) = sent {
         drop(stdout);
         guard.close(DOWNSTREAM_ABORT_GRACE).await;
         let _ = reply_error(output, &error);
@@ -2290,37 +2334,18 @@ async fn relay_keep_open_gets<W: Write>(
             chained,
             req.next_hops,
         );
-        let write_err = match wait_downstream(
-            async {
-                stdin.write_all(&header_bytes).await?;
-                stdin.flush().await
-            },
-            options.downstream_read_timeout,
-            options.shutdown.as_ref(),
-            options.client_gone.as_ref(),
-            Some(auth_check.revoke_token()),
-            None,
-            None,
+        let sent = send_downstream_header(
+            &mut stdin,
+            &header_bytes,
+            host,
+            target,
+            &next_hop,
+            options,
+            auth_check,
+            output,
         )
-        .await
-        {
-            DownstreamWait::Ready(Ok(())) => None,
-            DownstreamWait::Ready(Err(err)) => Some(
-                ErrorBody::new(
-                    ErrorCode::Unreachable,
-                    format!("Could not send stream get to {next_hop}: {err}."),
-                )
-                .with_machine(&next_hop),
-            ),
-            DownstreamWait::Shutdown => Some(relay_shutdown_error(host.name())),
-            DownstreamWait::Revoked => Some(auth_check.denied_or_generic()),
-            DownstreamWait::ClientGone => Some(client_gone_error(host.name())),
-            DownstreamWait::TimedOut => Some(downstream_timeout_error(
-                target,
-                options.downstream_read_timeout,
-            )),
-        };
-        if let Some(error) = write_err {
+        .await;
+        if let Err(error) = sent {
             let _ = reply_error(output, &error);
             record_for_target(
                 host,
@@ -2682,37 +2707,18 @@ async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
     } = opened;
 
     let header_bytes = build_downstream_header(&inner_map, &principal, target, chained, next_hops);
-    let header_err = match wait_downstream(
-        async {
-            stdin.write_all(&header_bytes).await?;
-            stdin.flush().await
-        },
-        options.downstream_read_timeout,
-        options.shutdown.as_ref(),
-        options.client_gone.as_ref(),
-        Some(auth_check.revoke_token()),
-        None,
-        None,
+    let sent = send_downstream_header(
+        &mut stdin,
+        &header_bytes,
+        host,
+        target,
+        &next_hop,
+        options,
+        auth_check,
+        output,
     )
-    .await
-    {
-        DownstreamWait::Ready(Ok(())) => None,
-        DownstreamWait::Ready(Err(err)) => Some(
-            ErrorBody::new(
-                ErrorCode::Unreachable,
-                format!("Could not send stream request to {next_hop}: {err}."),
-            )
-            .with_machine(&next_hop),
-        ),
-        DownstreamWait::Shutdown => Some(relay_shutdown_error(host.name())),
-        DownstreamWait::Revoked => Some(auth_check.denied_or_generic()),
-        DownstreamWait::ClientGone => Some(client_gone_error(host.name())),
-        DownstreamWait::TimedOut => Some(downstream_timeout_error(
-            target,
-            options.downstream_read_timeout,
-        )),
-    };
-    if let Some(error) = header_err {
+    .await;
+    if let Err(error) = sent {
         drop(stdin);
         drop(stdout);
         guard.close(DOWNSTREAM_ABORT_GRACE).await;
@@ -3707,6 +3713,63 @@ mod tests {
             } else {
                 assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
                 assert!(started.elapsed() < MOST_LINE + Duration::from_secs(5));
+            }
+        }
+    }
+
+    /// Nothing revokes what this looks at.
+    fn unchanging_auth_check(dir: &std::path::Path) -> (Host, RelayAuthCheck) {
+        let paths = Paths::under(dir.join("legion"));
+        let host = Host::new(paths.clone(), "relay");
+        let check = RelayAuthCheck::new(
+            &host,
+            Arc::new(ConfigStore::new(paths.config_dir())),
+            ActsAs::new(Some("owner"), None, "owner"),
+            &StreamServeOptions::default(),
+            RelayAuthTarget::Tool(("fs.read", Effect::Read), None),
+        );
+        (host, check)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_sends_a_long_header_on_as_long_as_it_keeps_being_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, auth_check) = unchanging_auth_check(dir.path());
+        let options = StreamServeOptions::default();
+        let header = vec![b' '; 614_110];
+        for (piece, limit) in [(4096, None), (0, Some(options.downstream_read_timeout))] {
+            let (mut stdin, mut target) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                let mut taken = vec![0; piece];
+                while piece > 0 && target.read_exact(&mut taken).await.is_ok() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                tokio::time::sleep(MOST_LINE).await;
+                drop(target);
+            });
+            let mut output = BufWriter::new(Vec::new());
+            let started = tokio::time::Instant::now();
+            let sent = send_downstream_header(
+                &mut stdin,
+                &header,
+                &host,
+                "studio",
+                "studio",
+                &options,
+                &auth_check,
+                &mut output,
+            )
+            .await;
+            let took = started.elapsed();
+            let said = String::from_utf8(output.into_inner().unwrap()).unwrap();
+            if let Some(limit) = limit {
+                assert_eq!(sent.unwrap_err().code, ErrorCode::Timeout);
+                assert_eq!(took.as_secs(), limit.as_secs());
+            } else {
+                sent.unwrap();
+                assert!(took > options.downstream_read_timeout, "{took:?}");
+                let times = said.matches("{\"busy\":true}\n").count() as u64;
+                assert_eq!(times, took.as_secs() / HEARTBEAT.as_secs(), "{said}");
             }
         }
     }
