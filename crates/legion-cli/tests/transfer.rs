@@ -1748,10 +1748,12 @@ fn a_big_file_is_sent_whole_where_its_blocks_cannot_be_used() {
     fs::write(&there, &old[..BIG / 2]).unwrap();
     let small = ok(&rpc.transfer(args("replace")));
     assert_eq!(small["bytes_sent"], BIG / 2, "{small}");
+    assert!(fs::read(&there).unwrap() == new[..BIG / 2]);
     fs::write(&here, &new).unwrap();
     fs::write(laptop.home().join("d/copy"), &old).unwrap();
     let local = ok(&rpc.transfer(json!({"from": "~/d/f", "to": "~/d/copy"})));
     assert_eq!(local["bytes_sent"], BIG, "{local}");
+    assert!(fs::read(laptop.home().join("d/copy")).unwrap() == new);
     #[cfg(unix)]
     {
         let real = pi.home().join("real");
@@ -1762,8 +1764,8 @@ fn a_big_file_is_sent_whole_where_its_blocks_cannot_be_used() {
         assert_eq!(linked["bytes_sent"], BIG, "{linked}");
         assert!(fs::symlink_metadata(&there).unwrap().is_file());
         assert!(fs::read(&real).unwrap() == old);
+        assert!(fs::read(&there).unwrap() == new);
     }
-    assert!(fs::read(&there).unwrap() == new);
     assert_eq!(names_in(&pi.home().join("d")), ["f"]);
 }
 
