@@ -329,7 +329,8 @@ pub(crate) async fn plan(
     if !fits_ssh(&Socket::next(&dir, &stem(&[], subcommand), None).path()) {
         return None;
     }
-    let args = std::iter::once("-G".to_owned()).chain(args.iter().cloned());
+    let question = ["-vv", "-G"].map(str::to_owned).into_iter();
+    let args = question.chain(args.iter().cloned());
     let limit = head_start(timeout).min(LOCAL_LIMIT);
     let output = run(RunOptions::new(CommandSpec::argv("ssh", args)).timeout(limit))
         .await
@@ -339,7 +340,11 @@ pub(crate) async fn plan(
     if resolved.contains(char::REPLACEMENT_CHARACTER) {
         return None;
     }
-    if !output.success() || output.stdout.truncated || !may_share(resolved) {
+    let notes = &output.stderr;
+    if !output.success() || output.stdout.truncated || notes.truncated {
+        return None;
+    }
+    if !may_share(resolved, std::env::home_dir().as_deref()) || can_change(&notes.text) {
         return None;
     }
     private_dir(&dir).ok()?;
@@ -457,7 +462,7 @@ fn takes_sockets(_socket: &Path) -> bool {
 
 /// Whether the configuration `ssh -G` printed leaves sharing to Legion, and a second session would
 /// get what a second connection would.
-fn may_share(resolved: &str) -> bool {
+fn may_share(resolved: &str, home: Option<&Path>) -> bool {
     let mut is_config = false;
     for line in resolved.lines() {
         let (key, value) = line.split_once(' ').unwrap_or((line, ""));
@@ -467,6 +472,7 @@ fn may_share(resolved: &str) -> bool {
                 true
             }
             "controlmaster"
+            | "canonicalizehostname"
             | "tunnel"
             | "forwardagent"
             | "forwardx11"
@@ -484,7 +490,7 @@ fn may_share(resolved: &str) -> bool {
             | "identityagent"
             | "securitykeyprovider"
             | "revokedhostkeys" => is_same_for_everybody(value),
-            "userknownhostsfile" | "globalknownhostsfile" => is_one_list(value),
+            "userknownhostsfile" | "globalknownhostsfile" => is_one_list(value, home),
             _ => true,
         };
         if !leaves_it {
@@ -501,12 +507,24 @@ fn is_same_for_everybody(path: &str) -> bool {
 }
 
 /// Whether `files` can only mean one list of files. `ssh -G` prints one file with a space in its
-/// name like two, so more than one are only taken if they are what `ssh` uses when nobody says.
-fn is_one_list(files: &str) -> bool {
+/// name like two, so more than one are only taken if they are what `ssh` uses when nobody says,
+/// which for a user is in `home`.
+fn is_one_list(files: &str, home: Option<&Path>) -> bool {
     let first = files.split(' ').next().unwrap_or_default();
-    let usual = first.ends_with("/known_hosts") || first == "/etc/ssh/ssh_known_hosts";
+    let usual = first == "/etc/ssh/ssh_known_hosts"
+        || home.is_some_and(|home| Path::new(first) == home.join(".ssh/known_hosts"));
     is_same_for_everybody(first)
         && (files == first || (usual && files == format!("{first} {first}2")))
+}
+
+/// Whether the `ssh` that connects can come to another configuration than the one that was asked a
+/// moment before, and so to another machine: a command in it decides, or the network this one is
+/// in. `notes` is what `ssh -vv -G` says about how it read the configuration.
+fn can_change(notes: &str) -> bool {
+    notes.lines().any(|line| {
+        line.contains("Executing command:")
+            || (line.contains("checking match for") && line.contains("localnetwork"))
+    })
 }
 
 /// Whether `path` is another one in another directory.
@@ -607,6 +625,7 @@ mod tests {
 
     #[test]
     fn a_configuration_that_shares_or_belongs_to_one_login_is_left_alone() {
+        let may_share = |resolved: &str| may_share(resolved, Some(Path::new("/home/me")));
         assert!(may_share(PLAIN));
         for usual in [
             "controlpath none",
@@ -647,6 +666,8 @@ mod tests {
             "userknownhostsfile /home/me/known known",
             "userknownhostsfile /home/me/known /home/me/others",
             "globalknownhostsfile /home/me/known  /home/me/known2",
+            "userknownhostsfile /a/known_hosts /a/known_hosts2",
+            "canonicalizehostname always",
             "controlpath no",
             "proxycommand false",
         ] {
@@ -660,6 +681,19 @@ mod tests {
         // Whatever printed this is not the `ssh` that is known here.
         assert!(!may_share(""));
         assert!(!may_share("usage: ssh [-46AaCfGgKkMNnqsTtVvXxYy]"));
+    }
+
+    #[test]
+    fn a_configuration_that_depends_on_the_moment_is_noticed() {
+        let plain = "debug1: Reading configuration data /home/me/.ssh/config\n\
+                     debug2: checking match for 'host pi' host pi originally pi\n";
+        assert!(!can_change(plain));
+        for more in [
+            "debug1: Executing command: 'at-home'",
+            "debug2: checking match for 'localnetwork 192.0.2.0/24' host pi originally pi",
+        ] {
+            assert!(can_change(&format!("{plain}{more}\n")), "{more}");
+        }
     }
 
     #[test]

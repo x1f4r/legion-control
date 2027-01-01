@@ -412,8 +412,10 @@ last use and takes no new sessions after ten.
   certificate, agent, ticket cache or known hosts file named by a variable or a relative path, which
   can be another one for the next caller, for several known hosts files other than the usual two,
   which `ssh -G` prints like one with a space in its name, for a `KnownHostsCommand` or
-  `PKCS11Provider`, and for a state directory that takes no sockets. `ssh -G` evaluates the
-  configuration, so a `Match exec` in it runs once more per call.
+  `PKCS11Provider`, and for a state directory that takes no sockets. Nor is anything shared where
+  the answer can be another one by the time `ssh` connects: with a `Match exec` (which runs once
+  more per call, for the question) or `Match localnetwork` that was looked at, or
+  `CanonicalizeHostname`.
 - What a node relays for paired devices over `legion stream`, and the HTTP door's reads from other
   machines, keep connections of their own.
 

@@ -204,10 +204,27 @@ impl Pair {
         processes(|args| args.starts_with(&needle))
     }
 
+    /// Stops what `sshd` runs for the connections there are, as if the network were gone.
+    fn silence(&self) -> Silent {
+        let silent = Silent(processes_of(&self.sshd.pid().to_string()));
+        assert!(!silent.0.is_empty());
+        Pair::signal("-STOP", &silent.0);
+        silent
+    }
+
     fn signal(signal: &str, pids: &[String]) {
         for pid in pids {
             let _ = Command::new("kill").args([signal, pid]).status();
         }
+    }
+}
+
+/// Stopped processes, which go on once this is dropped, so that none is left behind.
+struct Silent(Vec<String>);
+
+impl Drop for Silent {
+    fn drop(&mut self) {
+        Pair::signal("-CONT", &self.0);
     }
 }
 
@@ -258,7 +275,7 @@ fn calls_and_copies_that_follow_each_other_connect_once_each() {
     let calls = std::fs::read_to_string(&pair.calls).unwrap();
     let question = calls.lines().next().unwrap();
     assert!(
-        question.starts_with("-G ") && question.contains("legion rpc"),
+        question.starts_with("-vv -G ") && question.contains("legion rpc"),
         "{calls}"
     );
 
@@ -335,11 +352,9 @@ fn a_dead_connection_is_replaced_within_the_call() {
         assert_eq!(made(), 1, "{}", pair.sshd.logs());
 
         // The network is gone without a word: what was sent is never answered.
-        let silent = sessions();
-        assert!(!silent.is_empty());
-        Pair::signal("-STOP", &silent);
+        let silent = pair.silence();
         work(&pair);
-        Pair::signal("-CONT", &silent);
+        drop(silent);
         // The one that helped out was not shared, and the next is again.
         work(&pair);
         work(&pair);
@@ -360,9 +375,7 @@ fn a_caller_that_is_stopped_while_it_waits_warns_the_next() {
     for signal in ["-KILL", "-TERM", "-INT"] {
         let Some(pair) = Pair::new() else { return };
         pair.ask();
-        let silent = processes_of(&pair.sshd.pid().to_string());
-        assert!(!silent.is_empty());
-        Pair::signal("-STOP", &silent);
+        let silent = pair.silence();
         let mut caller = pair
             .command(&["meta.whoami", "--on", "pi"], "")
             .stdin(std::process::Stdio::null())
@@ -387,7 +400,7 @@ fn a_caller_that_is_stopped_while_it_waits_warns_the_next() {
             std::fs::symlink_metadata(socket).unwrap().is_dir(),
             "{signal}: it was given up"
         );
-        Pair::signal("-CONT", &silent);
+        drop(silent);
     }
 }
 
@@ -453,15 +466,13 @@ fn calls_go_through_where_no_socket_can_be_made() {
 fn callers_that_find_the_same_dead_connection_all_get_through() {
     let Some(pair) = Pair::new() else { return };
     pair.ask();
-    let silent = processes_of(&pair.sshd.pid().to_string());
-    assert!(!silent.is_empty());
-    Pair::signal("-STOP", &silent);
+    let silent = pair.silence();
     std::thread::scope(|scope| {
         for _ in 0..6 {
             scope.spawn(|| pair.ask());
         }
     });
-    Pair::signal("-CONT", &silent);
+    drop(silent);
     // What they leave behind is a connection that is good, or none.
     pair.ask();
     let made = pair.connections();
@@ -530,6 +541,9 @@ fn nothing_is_shared_where_it_was_switched_off_or_set_up_already() {
         "ForwardAgent yes",
         "IdentityFile ${HOME}/another",
         "PermitLocalCommand yes\n  LocalCommand true",
+        // What it says can be another thing by the time of the connection.
+        "Match exec true\n  Port 1",
+        "Match localnetwork 192.0.2.0/24\n  Port 1",
     ] {
         std::fs::write(&pair.ssh_config, format!("{config}  {own}\n")).unwrap();
         std::fs::write(&pair.calls, "").unwrap();
