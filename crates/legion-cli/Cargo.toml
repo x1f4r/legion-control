@@ -10,6 +10,10 @@ publish.workspace = true
 [features]
 default = []
 move-between-places = ["legion-net/move-between-places"]
+# `legion relay`, the relay server. Only a relay host needs it, and it brings a web server along.
+relay = ["dep:legion-relay"]
+# Hooks for the tests of the mesh. Never enabled in a shipped build.
+testing = ["legion-core/testing", "legion-wire/testing"]
 
 [[bin]]
 name = "legion"
@@ -19,8 +23,13 @@ path = "src/main.rs"
 legion-core.workspace = true
 legion-doors.workspace = true
 legion-net.workspace = true
+legion-node.workspace = true
 legion-os.workspace = true
+legion-relay = { workspace = true, optional = true }
+legion-ssh.workspace = true
+legion-term.workspace = true
 legion-tools.workspace = true
+legion-wire.workspace = true
 qrcode.workspace = true
 serde.workspace = true
 serde_json.workspace = true

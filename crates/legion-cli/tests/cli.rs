@@ -757,6 +757,64 @@ fn the_tools_between_machines_are_there_and_say_that_they_cannot_yet() {
 }
 
 #[test]
+fn commands_that_are_not_tools_are_listed_explained_and_say_that_they_cannot_yet() {
+    let home = Home::new();
+    let summary = home.run(&["--help"]);
+    assert_eq!(summary.code, 0, "{}", summary.stderr);
+    // Whether a person starts it, and whether its output belongs to another program, which must not
+    // find our words in it.
+    for (words, listed, aside) in [
+        ("node status", true, false),
+        ("relay", true, false),
+        ("term tower", true, false),
+        ("exec tower -- true --help", true, true),
+        ("connect tower", true, true),
+        ("ssh-config", true, false),
+        ("fwd list", true, false),
+        ("service list", true, false),
+        ("proxy", true, false),
+        ("web", true, false),
+        ("guest list", true, false),
+        ("join", true, false),
+        ("bridge", false, true),
+        ("sftp --as owner", false, true),
+        ("guard", false, true),
+        ("hold holder", false, true),
+    ] {
+        let line: Vec<&str> = words.split(' ').collect();
+        let name = line[0];
+        assert_eq!(
+            summary.stdout.contains(&format!("\n  legion {name} ")),
+            listed,
+            "{name}"
+        );
+        for asked in [vec!["help", name], vec![name, "--help"]] {
+            let help = home.run(&asked);
+            assert_eq!(help.code, 0, "{asked:?}: {}", help.stderr);
+            assert!(
+                help.stdout.starts_with("Usage:")
+                    && help.stdout.contains(&format!("legion {name}")),
+                "{asked:?}: {}",
+                help.stdout
+            );
+        }
+        let run = home.run(&line);
+        assert_eq!(run.code, 1, "{words}: {}", run.stderr);
+        if aside {
+            assert_eq!(run.stdout, "", "{words}");
+            assert!(run.stderr.contains("yet"), "{words}: {}", run.stderr);
+        } else {
+            assert_eq!(run.json()["code"], json!("unsupported"), "{words}");
+        }
+    }
+    for wrong in ["node", "node fly", "hold", "hold --help-me"] {
+        let run = home.run(&wrong.split(' ').collect::<Vec<_>>());
+        assert_eq!(run.code, 2, "{wrong}: {}", run.stderr);
+        assert_eq!(run.stdout, "", "{wrong}");
+    }
+}
+
+#[test]
 fn sys_and_doctor_new_args_fields_tool_count_and_legacy_call_shapes() {
     use std::time::{Duration, Instant};
 
