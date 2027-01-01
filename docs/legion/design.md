@@ -389,10 +389,11 @@ lives under `state/jobs/<id>/`.
   `job.cancel` settles it, and a reboot ends it. Once the launch is overdue, so does any `job.start`
   and, if the job is `exclusive`, a power action: it takes the lock and writes that record before it
   asks whether the machine is busy. Until then, and if that fails, the job keeps the machine busy.
-  The lock alone proves nothing, except for jobs of versions that did not write `started`: there it
-  is the only sign of a run, so such a job is settled with a request to cancel instead of the lock.
-  A supervisor of such a version refuses the flag `--marks-start`, which every launch carries, so it
-  never runs a job whose start nobody could see.
+  The lock alone proves nothing, except for jobs of versions that did not write `started`. They keep
+  the rule they were made with: once its launch is overdue without a lock file, such a job is
+  `interrupted` and frees its key and the machine, although its supervisor could still come and run
+  it. A supervisor of such a version refuses the flag `--marks-start`, which every launch carries,
+  so it never runs a job whose start nobody could see.
 
 ### Busy
 

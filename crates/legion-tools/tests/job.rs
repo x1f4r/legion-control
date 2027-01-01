@@ -1387,8 +1387,7 @@ async fn idempotent_key_deduplicates_conflicts_and_concurrent_starts() {
     assert_eq!(again["id"], json!(replaced_id));
     assert_eq!(again["existing"], json!(true));
 
-    // (b) Expired interrupted job whose supervisor never created `lock`. The retry records that it
-    // never runs, in case its supervisor still comes.
+    // (b) Expired interrupted job whose supervisor never created `lock`.
     let never_locked_dir = jobs_root.join("seed-never-locked");
     fs::create_dir_all(&never_locked_dir).unwrap();
     fs::write(
@@ -1422,9 +1421,6 @@ async fn idempotent_key_deduplicates_conflicts_and_concurrent_starts() {
     cleanup.track_job(&replaced2_id);
     assert_eq!(replaced2["existing"], json!(false), "{replaced2:#}");
     assert_ne!(replaced2_id, "seed-never-locked");
-    let settled: Value =
-        serde_json::from_slice(&fs::read(never_locked_dir.join("exit.json")).unwrap()).unwrap();
-    assert_eq!(settled["startup_failed"], json!(true), "{settled:#}");
     fixture
         .call("job.wait", json!({"id": replaced2_id, "timeout_s": 60}))
         .await

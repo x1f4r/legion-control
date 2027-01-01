@@ -203,6 +203,7 @@ async fn an_unmonitored_or_busy_machine_is_not_interrupted_without_force() {
 
 /// Nobody knows whether an exclusive job runs whose launch was given up. A power action finds out,
 /// and keeps a supervisor that comes later from running the job while the machine goes down.
+/// A job of an older version has ended once its launch is overdue, as it has for that version.
 #[tokio::test]
 async fn an_abandoned_launch_keeps_the_machine_busy_only_until_a_power_action_settles_it() {
     enum Left {
@@ -216,11 +217,11 @@ async fn an_abandoned_launch_keeps_the_machine_busy_only_until_a_power_action_se
         (true, LONG_AGO, Left::Nothing, true, false),
         (true, LONG_AGO, Left::HeldLock, false, true),
         (true, LONG_AGO, Left::RecordInTheWay, false, true),
-        // Of an older version, for which a lock file means that the job ran.
+        // Of an older version.
         (false, IN_TIME, Left::Nothing, false, true),
-        (false, LONG_AGO, Left::Nothing, true, false),
+        (false, LONG_AGO, Left::Nothing, true, true),
         (false, LONG_AGO, Left::HeldLock, false, true),
-        (false, LONG_AGO, Left::RecordInTheWay, false, false),
+        (false, LONG_AGO, Left::RecordInTheWay, true, true),
     ] {
         let fixture = Fixture::with_node_toml(RecordingActuator::new(), IDLE_WITH_SUDO);
         let state_dir = fixture.node.paths().state_dir().to_path_buf();
@@ -228,14 +229,23 @@ async fn an_abandoned_launch_keeps_the_machine_busy_only_until_a_power_action_se
         let exit = dir.join("exit.json");
 
         // Only looking settles nothing, but says what a real call does first.
-        let status = fixture.call("power.status", json!({})).await.unwrap();
-        assert_eq!(status["busy"]["state"], json!("busy"), "{status:#}");
-        let reason = status["busy"]["reasons"][0]["detail"].as_str().unwrap();
         let overdue = deadline == LONG_AGO;
-        assert_eq!(reason.contains("may still run"), overdue, "{reason}");
+        let state = if marks_start || !overdue {
+            "busy"
+        } else {
+            "idle"
+        };
+        let status = fixture.call("power.status", json!({})).await.unwrap();
+        assert_eq!(status["busy"]["state"], json!(state), "{status:#}");
         let dry = fixture.call("power.shutdown", json!({"dry_run": true}));
         let dry = dry.await.unwrap();
-        assert_eq!(dry["would_refuse"]["code"], json!("busy"), "{dry:#}");
+        if state == "busy" {
+            let reason = status["busy"]["reasons"][0]["detail"].as_str().unwrap();
+            assert_eq!(reason.contains("may still run"), overdue, "{reason}");
+            assert_eq!(dry["would_refuse"]["code"], json!("busy"), "{dry:#}");
+        } else {
+            assert_eq!(dry.get("would_refuse"), None, "{dry:#}");
+        }
         assert!(!exit.exists() && !dir.join("lock").exists());
 
         let lock = match left {
@@ -259,11 +269,17 @@ async fn an_abandoned_launch_keeps_the_machine_busy_only_until_a_power_action_se
             }
         }
 
+        // Nothing is written for a job of an older version.
+        if !marks_start {
+            assert!(!exit.is_file() && !dir.join("cancel").exists());
+            assert_eq!(dir.join("lock").exists(), lock.is_some());
+        }
+
         // The supervisor comes after all.
         drop(lock);
         if let Left::RecordInTheWay = left {
             let status = fixture.call("power.status", json!({})).await.unwrap();
-            assert_eq!(status["busy"]["state"], json!("busy"), "{status:#}");
+            assert_eq!(status["busy"]["state"], json!(state), "{status:#}");
             std::fs::remove_dir_all(&exit).unwrap();
         }
         let supervisor = ["job-supervise", "job-1", "--state-dir"].map(Into::into);
