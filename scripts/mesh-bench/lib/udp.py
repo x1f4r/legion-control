@@ -132,13 +132,30 @@ def ask(sock, question, stream, kind):
 def measure_down(sock, stream, packets, interval, size):
     arrivals = Arrivals()
     packet = ask(sock, ASK + stream + json.dumps([packets, interval, size]).encode(), stream, DATA)
+    if not packet:
+        return None
     end = time.monotonic() + packets * interval + PATIENCE
-    while packet:
-        if arrivals.take(packet) == packets - 1:
-            # The last one. Some that were sent before it may still come.
-            end = min(end, time.monotonic() + 1)
-        packet = receive(sock, stream, DATA, end - time.monotonic())
-    return arrivals.row(packets)
+    # What this program needs for a packet delays the next one, if that is there already. So the kernel
+    # watches the time from here on, and hands over only the head.
+    sock.settimeout(None)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, struct.pack("@ll", 1, 0))
+    head, ours = PACKET.size, DATA + stream
+    while True:
+        if packet and packet.startswith(ours):
+            if arrivals.take(packet) == packets - 1:
+                # The last one. Some that were sent before it may still come.
+                end = min(end, time.monotonic() + 1)
+        elif time.monotonic() > end:
+            return arrivals.row(packets)
+        try:
+            packet = sock.recv(head)
+        except BlockingIOError:
+            # Nothing came for a second.
+            packet = None
+        except OSError:
+            # The port is closed for now.
+            packet = None
+            time.sleep(0.01)
 
 
 def measure_up(sock, stream, packets, interval, size):
