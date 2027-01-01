@@ -12,6 +12,8 @@ depends=(
   'gdk-pixbuf2'
   'glib2'
   'glibc'
+  'gst-plugins-base'
+  'gst-plugins-good'
   'gtk3'
   'hicolor-icon-theme'
   'libgcc'
@@ -21,8 +23,8 @@ depends=(
 makedepends=('cargo')
 optdepends=(
   'legion: manage this machine directly over a local pipe'
-  'gst-plugins-base: in-app audio and video playback'
-  'gst-plugins-good: in-app audio and video playback'
+  'gst-libav: H.264, HEVC and AAC in videos and songs'
+  'gst-plugins-bad: AV1 videos'
 )
 options=('!debug' '!lto')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/legion-v${pkgver}.tar.gz")

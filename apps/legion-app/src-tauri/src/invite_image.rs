@@ -3,7 +3,7 @@
 //! this module.
 
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use serde::Serialize;
@@ -119,16 +119,34 @@ pub(crate) async fn scan_invite(
     updater: tauri::State<'_, SharedUpdater>,
 ) -> Result<ScanInviteResult, AppError> {
     let _guard = updater.0.track_external_operation();
-    let file = rfd::AsyncFileDialog::new()
-        .set_title("Open a Legion invite")
-        .add_filter("QR image", &["png", "jpg", "jpeg"])
-        .pick_file()
+    let file = choose_image()
         .await
         .ok_or_else(|| AppError::new(ErrorCode::Cancelled, "No image selected."))?;
-    let content = tokio::task::spawn_blocking(move || read_invite(file.path()))
+    let content = tokio::task::spawn_blocking(move || read_invite(&file))
         .await
         .map_err(|_| invalid_image())??;
     Ok(ScanInviteResult::Scanned { content })
+}
+
+async fn choose_image() -> Option<PathBuf> {
+    const TITLE: &str = "Open a Legion invite";
+    const NAME: &str = "QR image";
+    #[cfg(target_os = "linux")]
+    if let Some(paths) = crate::linux_desktop::choose_files(crate::linux_desktop::FileQuestion {
+        title: TITLE,
+        multiple: false,
+        only: Some((NAME, &["image/png", "image/jpeg"])),
+    })
+    .await
+    {
+        return paths.into_iter().next();
+    }
+    let file = rfd::AsyncFileDialog::new()
+        .set_title(TITLE)
+        .add_filter(NAME, &["png", "jpg", "jpeg"])
+        .pick_file()
+        .await?;
+    Some(file.path().to_path_buf())
 }
 
 fn invalid_image() -> AppError {

@@ -122,19 +122,34 @@ impl DesktopTransferPlatform {
     }
 }
 
+async fn choose_upload_files() -> Vec<PathBuf> {
+    const TITLE: &str = "Add files to machine";
+    #[cfg(target_os = "linux")]
+    if let Some(paths) = crate::linux_desktop::choose_files(crate::linux_desktop::FileQuestion {
+        title: TITLE,
+        multiple: true,
+        only: None,
+    })
+    .await
+    {
+        return paths;
+    }
+    rfd::AsyncFileDialog::new()
+        .set_title(TITLE)
+        .pick_files()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|handle| handle.path().to_path_buf())
+        .collect()
+}
+
 impl TransferPlatform for DesktopTransferPlatform {
     fn pick_upload_files(&self) -> BoxFuture<'_, Result<Vec<PickedUploadFile>, AppError>> {
         Box::pin(async move {
-            let handles = rfd::AsyncFileDialog::new()
-                .set_title("Add files to machine")
-                .pick_files()
-                .await;
-            let Some(handles) = handles else {
-                return Ok(Vec::new());
-            };
-            let mut out = Vec::with_capacity(handles.len());
-            for handle in handles {
-                let path = handle.path().to_path_buf();
+            let paths = choose_upload_files().await;
+            let mut out = Vec::with_capacity(paths.len());
+            for path in paths {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -230,13 +245,24 @@ impl TransferPlatform for DesktopTransferPlatform {
                 )
                 .with_hint("Download the file again if it was moved or removed."));
             }
-            open::that_detached(&path).map_err(|err| {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            return open::that_detached(&path).map_err(|err| {
                 AppError::new(
                     ErrorCode::Failed,
                     format!("Could not open {} in another app: {err}.", path.display()),
                 )
                 .with_hint("Download the file to save it instead.")
-            })
+            });
+            // Without the libraries of an AppImage, which would break the other app.
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            tokio::task::spawn_blocking(move || open_in_place_linux(&path))
+                .await
+                .map_err(|err| {
+                    AppError::new(
+                        ErrorCode::Internal,
+                        format!("The opener stopped unexpectedly: {err}."),
+                    )
+                })?
         })
     }
 

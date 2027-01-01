@@ -188,6 +188,13 @@ if [[ ! -e /opt/ready ]]; then
     build-essential \
     dpkg-dev \
     file \
+    gstreamer1.0-alsa \
+    gstreamer1.0-gl \
+    gstreamer1.0-libav \
+    gstreamer1.0-plugins-bad \
+    gstreamer1.0-plugins-base \
+    gstreamer1.0-plugins-good \
+    gstreamer1.0-pulseaudio \
     libayatana-appindicator3-dev \
     libgtk-3-dev \
     librsvg2-dev \
@@ -262,6 +269,29 @@ if [[ "$(/u22-cache/tauri-cli/bin/cargo-tauri --version 2>/dev/null || true)" !=
   CARGO_HOME=/u22-cache/tauri-install-cargo sh /workspace/legion-control/scripts/retry-fetch.sh -- \
     cargo install tauri-cli --version =2.12.6 --locked --force --root /u22-cache/tauri-cli
 fi
+
+# The AppImage brings its own GStreamer, which cannot load the plugins of a newer system. Without an
+# audio sink WebKit dies on the first song or video, so the image also carries what Legion plays.
+export GSTREAMER_PLUGINS_DIR=/opt/media-plugins
+rm -rf "$GSTREAMER_PLUGINS_DIR"
+mkdir "$GSTREAMER_PLUGINS_DIR"
+MEDIA_PLUGINS=(
+  # Sound, picture and camera of this computer.
+  alsa app audioconvert audiofx audioparsers audiorate audioresample autodetect coreelements
+  debugutilsbad gio opengl playback pulseaudio typefindfunctions video4linux2 videoconvert
+  videofilter videorate videoscale volume
+  # Files and the formats in them.
+  aom apetag avi flac flv icydemux id3demux isomp4 jpeg matroska mpegtsdemux mpg123 ogg opus
+  opusparse subenc subparse theora videoparsersbad vorbis vpx wavparse
+  # H.264, HEVC, AAC and AC-3: what phones, cameras and most films use.
+  libav
+)
+for plugin in "${MEDIA_PLUGINS[@]}"; do
+  cp "/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgst${plugin}.so" "$GSTREAMER_PLUGINS_DIR/"
+done
+# This libpulse starts a song that waited for 5 seconds 5 seconds late when PipeWire plays it. The
+# system's own goes with its sound server.
+export LINUXDEPLOY_EXCLUDED_LIBRARIES='libpulse*'
 
 cd /workspace/legion-control/apps/legion-app
 rm -rf src-tauri/target/release/bundle

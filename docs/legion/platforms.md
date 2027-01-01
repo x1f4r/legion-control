@@ -102,7 +102,7 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | Keys for places, full screen and zoom | No | No | Menu bar | Ctrl and F11 | Ctrl and F11 | The browser's own |
 | Background music and system controls | Native session | Native Now Playing | Media Session | Media Session | Media Session | Media Session |
 | Keep screen awake during video | Window flag | Idle timer | caffeinate | Display request | Portal or ScreenSaver | Screen Wake Lock |
-| Picture in picture | Native | WebKit | Web view | Web view | Web view | Browser API |
+| Picture in picture | Native | WebKit | Web view | Web view | No | Browser API |
 | Send files to a machine | Picker, share sheet | Not yet | Picker, drop | Picker, drop | Picker, drop | Picker, drop, paste |
 | Send a folder | Not yet | Not yet | Not yet | Not yet | Not yet | Drop |
 | Sending goes on with the app closed | Yes | Not yet | While it runs hidden | While it runs hidden | While it runs hidden | No, the page must stay open |
@@ -142,8 +142,9 @@ and any alternative here. An implementation gap stays open until it has an equiv
 ### Looking after the fleet
 
 These work the same in every client, because each one is a screen over tools that run on a node.
-They open from **Jump to** and from where they belong in Settings or on a machine, at `#/actions/<id>`. Each asks every machine that is on
-and names the ones it could not ask: off, too old, or closed to this device's role.
+They open from **Jump to** and from where they belong in Settings or on a machine, at
+`#/actions/<id>`. Each asks every machine that is on and names the ones it could not ask: off, too
+old, or closed to this device's role.
 
 | Ability | Screen | Tools |
 | --- | --- | --- |
@@ -170,6 +171,27 @@ and names the ones it could not ask: off, too old, or closed to this device's ro
 - **Left to the command line:** `meta.init`, `config.set_name`, `update.publish` and the doors
   themselves (`rpc`, `mcp`, `stream`, `gate`, `serve`). They set up a machine before a client can
   reach it, or are spoken by programs.
+
+### Linux desktops
+
+The app is tried on GNOME with Wayland and X11, from the `.deb` and the AppImage. What differs from
+the other desktops comes from WebKitGTK, the web view that Linux has:
+
+- **Formats.** WebKitGTK plays what the GStreamer plugins on the computer can. The `.deb` recommends
+  `gstreamer1.0-libav` (H.264, HEVC, AAC, AC-3) and `gstreamer1.0-plugins-bad` (AV1), the Arch
+  package offers `gst-libav` and `gst-plugins-bad`, and the AppImage brings its own. Without them
+  VP8, VP9, MP3, FLAC, Ogg and WAV still play. AVIF pictures need a WebKitGTK that was built with
+  libavif, which the one in Ubuntu is not. Download those, or open them in another app.
+- **Picture in picture.** WebKitGTK has no interface for it, so the button is absent.
+- **Media controls.** Title, artist, album, play, pause, previous and next work through MPRIS.
+  WebKitGTK passes the cover on only as an address that desktops do not load, names no desktop
+  entry, so that a general icon is shown, and cannot jump to a position from there.
+- **After a crash** of the web view the page comes back by itself, as it was. When it crashes again
+  within a minute, the start page opens, and a fourth crash in that minute leaves the window alone.
+- **Choosing files.** The desktop's own window opens through the portal, and GTK's where a desktop
+  has none.
+- **Title bar of the AppImage.** GTK draws it in its own style, with the buttons that the desktop
+  portal reports.
 
 ## Pairing a phone or tablet
 

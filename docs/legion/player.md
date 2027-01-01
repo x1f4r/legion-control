@@ -309,7 +309,7 @@ it. Music never uses picture in picture.
   mode on `<video>` wherever the system allows it.
 - **Desktop and browser.** Uses the standard Picture-in-Picture API (`document.pictureInPictureEnabled`
   and `requestPictureInPicture`), with the same row in the playback settings (absent when
-  unsupported) and `navigator.mediaSession` actions wired while the video plays.
+  unsupported, as on Linux, where WebKitGTK does not have it) and `navigator.mediaSession` actions wired while the video plays.
 - **Screen-on hold and stream lifetime.** Both follow the same rules as in full size: the screen
   stays on only while actively playing, and the content address is revoked when playback ends or
   when the small window is closed.

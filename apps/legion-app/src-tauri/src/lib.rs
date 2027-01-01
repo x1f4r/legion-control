@@ -10,6 +10,8 @@ pub mod content;
 mod invite_image;
 pub mod keep_screen_on;
 pub mod link_backend;
+#[cfg(target_os = "linux")]
+mod linux_desktop;
 #[cfg(target_os = "macos")]
 mod menu;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -483,6 +485,10 @@ fn build_main_webview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Web
                 reset_desktop_player_state(&term_app, win.as_ref());
             });
         });
+        let _ = window.with_webview(|webview| {
+            linux_desktop::recover_from_crashes(&webview.inner());
+        });
+        linux_desktop::match_title_bar();
     }
 
     #[cfg(target_os = "windows")]
@@ -573,6 +579,12 @@ pub fn run() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if should_defer_to_active_update(verify_only) {
         return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux_desktop::free_theme();
+        linux_desktop::set_name();
     }
 
     let builder = tauri::Builder::default();
