@@ -2258,6 +2258,59 @@ mod tests {
         assert_eq!(wait_timeout_of(None).unwrap(), Duration::from_secs(60));
     }
 
+    fn own_transfer(principal: &str, pairing_id: Option<&str>) -> TransferJobSpec {
+        TransferJobSpec {
+            name: "copy-mine".to_owned(),
+            title: "Copy a.txt to b.txt".to_owned(),
+            principal: principal.to_owned(),
+            device: None,
+            pairing_id: pairing_id.map(str::to_owned),
+            transfer_paths: vec!["~/a.txt".to_owned(), "~/b.txt".to_owned()],
+            transfer_has_remote: false,
+            transfer_local_from: Some("~/a.txt".to_owned()),
+            transfer_local_to: Some("~/b.txt".to_owned()),
+            transfer_move: false,
+            exclusive: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_refuses_a_principal_also_keeps_it_from_its_own_transfer_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(dir.path().join("home"));
+        let job = create_transfer_job(paths.state_dir(), own_transfer("phone", None))
+            .await
+            .unwrap();
+        let registry = crate::registry();
+        let cancel = registry.get("job.cancel").unwrap();
+        let may = |policy: &Policy, who: &str| {
+            cancel
+                .authorize(policy, who, None, &paths, &json!({"id": job.id}))
+                .map(|grant| grant.role().to_owned())
+                .map_err(|error| error.code)
+        };
+        let parse = |text: &str| {
+            legion_core::config::parse::<Policy>(Path::new("policy.toml"), text.as_bytes()).unwrap()
+        };
+
+        // A principal may cancel its own transfer although its role allows no job tools.
+        let writer =
+            parse("[principals.phone]\nrole = \"writer\"\n[roles.writer]\nallow = [\"fs.*\"]\n");
+        assert_eq!(may(&writer, "phone"), Ok("writer".to_owned()));
+        assert_eq!(may(&writer, "stranger"), Err(ErrorCode::Denied));
+
+        // Not where the role is refused as a whole, and not while nobody can say what it is.
+        let refused = parse(
+            "[principals.phone]\nrole = \"writer\"\n\
+             [roles.writer]\nallow = [\"fs.*\"]\ndeny = [\"effect:future\"]\n",
+        );
+        for policy in [&refused, &Policy::owner_only()] {
+            assert_eq!(may(policy, "phone"), Err(ErrorCode::Denied));
+            assert_eq!(may(policy, "stranger"), Err(ErrorCode::Denied));
+            assert_eq!(may(policy, "owner"), Ok("owner".to_owned()));
+        }
+    }
+
     #[tokio::test]
     async fn startup_timeout_refuses_exit_record_when_survivors_or_lock_remain() {
         let dead_handle = DetachHandle {

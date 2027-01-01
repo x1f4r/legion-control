@@ -301,6 +301,16 @@ impl Role {
         Role::default()
     }
 
+    /// The role of everybody but the owner while the file that gives out roles cannot be read.
+    /// `nobody` is allowed nothing by a rule, but a tool may still let it act on what is its own;
+    /// this one is denied everything by name, which no tool looks past.
+    fn refused() -> Role {
+        Role {
+            deny: vec![Rule::Tools("*".to_owned())],
+            ..Role::default()
+        }
+    }
+
     /// The rules in `allow` that cannot be read, which grant nothing.
     pub fn unread_allow(&self) -> &[UnreadRule] {
         &self.unread_allow
@@ -619,6 +629,7 @@ impl Policy {
         };
         let role = match role_name {
             OWNER => Role::owner(),
+            _ if self.stands_in => Role::refused(),
             NOBODY => Role::nobody(),
             name => self.roles.get(name).cloned().unwrap_or_else(Role::nobody),
         };
@@ -3663,7 +3674,11 @@ paths = ["~/projects/**"]
                 assert_eq!(error.code, ErrorCode::Denied);
                 assert!(error.message.contains("cannot be read"), "{error:?}");
                 assert!(policy.refused_role(who).is_some());
+                // Nor may it do what a tool lets a principal do that is not denied it by name.
+                assert!(policy.is_denied_by_name(who, "job.cancel"), "{who}");
+                assert!(!policy.could_allow_with_remote_effect(who, "job.cancel"));
             }
+            assert!(!policy.is_denied_by_name(&pinned, "job.cancel"));
         }
 
         // It is a policy a file could say, apart from why it is there.
