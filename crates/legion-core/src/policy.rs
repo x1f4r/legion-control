@@ -2461,6 +2461,9 @@ fn raw_fallback_resolved(path: &Path) -> Resolved {
 
 /// Whether a canonical path is what Windows calls a file that was deleted or replaced while it was
 /// open: it moves such a file to a hidden directory of the volume until the last handle is closed.
+///
+/// That directory counts wherever it is in the path, as a volume can be mounted in a directory of
+/// another one. `$Extend` is NTFS's own name, so a directory somebody called that is refused.
 fn names_deleted_file(path: &Path) -> bool {
     cfg!(windows) && in_deleted_directory(&path.to_string_lossy())
 }
@@ -2500,6 +2503,10 @@ fn resolve(path: &Path) -> Result<Resolved, Unresolved> {
 /// replaced without a break. Waiting in between did not help.
 const LOOKS_AGAIN: u8 = 64;
 
+/// The same for an error other than "not found". Windows has some for a file that is replaced, but a
+/// file that can never be opened gives them, too, and each look at it can be slow on a network drive.
+const LOOKS_AGAIN_AFTER_ERROR: u8 = 8;
+
 /// [`resolve`] with the call that asks the system for a path's real name, so a test can have a file
 /// replaced as often as it likes.
 fn resolve_with(
@@ -2510,6 +2517,13 @@ fn resolve_with(
     // The parts that do not exist, the last one first.
     let mut missing: Vec<OsString> = Vec::new();
     let mut vanish_retries = 0u8;
+    let mut error_retries = 0u8;
+    let replaced_all_the_time = |path: &Path| {
+        Unresolved::Unclear(
+            ErrorCode::Failed,
+            format!("{} is being replaced all the time", path.display()),
+        )
+    };
     loop {
         match std::fs::symlink_metadata(&existing) {
             Ok(_) => {
@@ -2517,10 +2531,7 @@ fn resolve_with(
                     // Another file took the name while this one was asked for its own.
                     Ok(resolved) if names_deleted_file(&resolved) => {
                         if vanish_retries == LOOKS_AGAIN {
-                            return Err(Unresolved::Unclear(
-                                ErrorCode::Failed,
-                                format!("{} is being replaced all the time", existing.display()),
-                            ));
+                            return Err(replaced_all_the_time(&existing));
                         }
                         vanish_retries += 1;
                     }
@@ -2533,9 +2544,19 @@ fn resolve_with(
                         });
                     }
                     Err(ref error)
-                        if vanish_retries < LOOKS_AGAIN && changed_meanwhile(&existing, error) =>
+                        if error.kind() == io::ErrorKind::NotFound
+                            && changed_meanwhile(&existing, error) =>
                     {
+                        if vanish_retries == LOOKS_AGAIN {
+                            return Err(replaced_all_the_time(&existing));
+                        }
                         vanish_retries += 1;
+                    }
+                    Err(ref error)
+                        if error_retries < LOOKS_AGAIN_AFTER_ERROR
+                            && changed_meanwhile(&existing, error) =>
+                    {
+                        error_retries += 1;
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         return Err(Unresolved::Unclear(
@@ -3449,11 +3470,44 @@ paths = ["~/projects/**"]
             // More than the 15 in a row that were seen.
             assert_eq!(resolve_after(30).unwrap().path(), file);
             assert_eq!(looks.get(), 31);
-            assert!(matches!(
-                resolve_after(u32::MAX),
-                Err(Unresolved::Unclear(..))
-            ));
+            let Err(Unresolved::Unclear(code, reason)) = resolve_after(u32::MAX) else {
+                panic!("a file without a name of its own was found");
+            };
+            assert_eq!(code, ErrorCode::Failed);
+            assert!(reason.contains("replaced all the time"), "{reason}");
             assert_eq!(looks.get(), u32::from(LOOKS_AGAIN) + 1);
+        }
+
+        // A file that can never be opened is given up on sooner.
+        let looks = std::cell::Cell::new(0);
+        let denied = resolve_with(&file, |_| {
+            looks.set(looks.get() + 1);
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert!(matches!(
+            denied,
+            Err(Unresolved::Unclear(ErrorCode::Failed, _))
+        ));
+        let again = if cfg!(windows) {
+            LOOKS_AGAIN_AFTER_ERROR
+        } else {
+            0
+        };
+        assert_eq!(looks.get(), u32::from(again) + 1);
+
+        // One such error late in a row of replacements does not end it.
+        #[cfg(windows)]
+        {
+            let looks = std::cell::Cell::new(0);
+            let found = resolve_with(&file, |path| {
+                looks.set(looks.get() + 1);
+                match looks.get() {
+                    20 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                    1..=30 => gone(),
+                    _ => dunce::canonicalize(path),
+                }
+            });
+            assert_eq!(found.unwrap().path(), file);
         }
     }
 
