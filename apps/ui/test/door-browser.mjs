@@ -257,6 +257,20 @@ doorTest('a token that was taken away asks for a new one', async ({ page, server
   assert.equal(await page.evaluate(() => localStorage.getItem('legion.door')), null);
 });
 
+doorTest('a new token entered while the machine is away is not taken', async ({ page, server, machine }) => {
+  const proxy = await startProxy(server.url);
+  try {
+    await signIn(page, proxy.url, machine.token);
+    await makeLink(page);
+    proxy.state.down = true;
+    const refused = await page.evaluate(() => window.link.setToken('lgn_wrong').then(() => null, (err) => err.code));
+    assert.equal(refused, 'unreachable');
+    assert.equal(await page.evaluate(() => localStorage.getItem('legion.token')), machine.token);
+  } finally {
+    await proxy.stop();
+  }
+});
+
 doorTest('sends chosen files whole, and goes on after the machine was away', async ({ page, server, machine, tracker }) => {
   const proxy = await startProxy(server.url);
   const inbox = path.join(machine.user, 'inbox');
@@ -327,13 +341,15 @@ doorTest('takes dropped and pasted files through the share screen', async ({ pag
   assert.deepEqual(await hand('dragover', [], { text: 'words' }), { taken: false, marked: false });
   assert.deepEqual(await hand('drop', [], { text: 'words' }), { taken: false, marked: false });
 
-  tracker.setStep('drop two files on the open folder');
+  tracker.setStep('drop files on the open folder');
   assert.deepEqual(await hand('dragover', ['a.txt']), { taken: true, marked: true });
-  assert.deepEqual(await hand('drop', ['a.txt', 'b.txt']), { taken: true, marked: false });
+  // A name like any other here. Windows would read a folder in it.
+  const odd = process.platform === 'win32' ? 'c_d.txt' : 'c\\d.txt';
+  assert.deepEqual(await hand('drop', ['a.txt', 'b.txt', 'c\\d.txt']), { taken: true, marked: false });
   await page.getByRole('button', { name: 'Send to tower' }).click();
   await page.getByRole('button', { name: 'Done' }).click();
   const inbox = path.join(machine.user, 'inbox');
-  assert.deepEqual(fs.readdirSync(inbox).sort(), ['a.txt', 'b.txt']);
+  assert.deepEqual(fs.readdirSync(inbox).sort(), ['a.txt', 'b.txt', odd]);
 
   tracker.setStep('paste a picture, but not into a text field');
   await page.evaluate(() => document.body.append(Object.assign(document.createElement('input'), { id: 'field' })));
