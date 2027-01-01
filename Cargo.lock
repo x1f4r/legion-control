@@ -1180,6 +1180,7 @@ name = "legion-doors"
 version = "0.2.2"
 dependencies = [
  "axum",
+ "flate2",
  "form_urlencoded",
  "http-body",
  "hyper",
@@ -1263,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "legion-pixels"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "image",
 ]
@@ -1298,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "legion-testkit"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64",
  "image",

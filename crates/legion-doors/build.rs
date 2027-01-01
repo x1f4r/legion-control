@@ -1,11 +1,16 @@
 //! Embeds the static web interface from `apps/ui` into `legion-doors` at compile time, skipping
-//! reference mockups, tests, and documentation, and computes a deterministic build ETag.
+//! reference mockups, tests, and documentation. Text is stored compressed, and the page names every
+//! script and style under a folder that is this build's own, so a browser can keep them.
 
+use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
 
 fn main() {
     if let Err(err) = generate() {
@@ -32,6 +37,9 @@ fn generate() -> Result<(), String> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
+    // What this script makes of the files is part of the build's identity: count up when it changes.
+    hasher.update(b"2\0");
+    let mut files = Vec::new();
     for (web_path, disk_path) in &entries {
         println!("cargo:rerun-if-changed={}", disk_path.display());
         let bytes =
@@ -40,43 +48,74 @@ fn generate() -> Result<(), String> {
         hasher.update(&[0]);
         hasher.update(&bytes);
         hasher.update(&[0]);
+        files.push((web_path.as_str(), bytes));
     }
     let digest = hasher.finalize();
-    let etag = format!("\"{}\"", hex_prefix(&digest, 16));
+    let build = hex_prefix(&digest, 16);
+    let pinned = format!("/ui-{build}");
+
+    let packed_dir = Path::new(&out_dir).join("ui");
+    fs::create_dir_all(&packed_dir).map_err(|e| format!("cannot create the ui folder: {e}"))?;
+
+    let mut source = format!(
+        "pub(crate) const BUILD: &str = {build:?};\n\
+         pub(crate) fn get(path: &str) -> Option<Asset> {{\n    match path {{\n"
+    );
+    for (index, (web_path, bytes)) in files.iter().enumerate() {
+        let mime = mime_for(web_path);
+        let (pattern, bytes) = if *web_path == "/index.html" {
+            let page = std::str::from_utf8(bytes).map_err(|e| format!("index.html: {e}"))?;
+            (
+                "\"/\" | \"/index.html\"".to_owned(),
+                Cow::Owned(pin_links(page, &pinned, &entries).into_bytes()),
+            )
+        } else {
+            (format!("{web_path:?}"), Cow::Borrowed(bytes))
+        };
+        // Pictures and fonts are compressed already.
+        let packed = !(mime.starts_with("image/png") || mime.starts_with("font/"));
+        let stored = if packed {
+            gzip(&bytes)?
+        } else {
+            bytes.into_owned()
+        };
+        let file = packed_dir.join(index.to_string());
+        fs::write(&file, stored).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        let file = file.to_string_lossy();
+        source.push_str(&format!(
+            "        {pattern} => Some(Asset {{ bytes: include_bytes!({file:?}), content_type: {mime:?}, packed: {packed} }}),\n"
+        ));
+    }
+    source.push_str("        _ => None,\n    }\n}\n");
 
     let out_file = Path::new(&out_dir).join("ui_assets.rs");
-    let mut file =
-        fs::File::create(&out_file).map_err(|e| format!("cannot create ui_assets.rs: {e}"))?;
+    fs::write(&out_file, source).map_err(|e| format!("cannot create ui_assets.rs: {e}"))
+}
 
-    writeln!(file, "pub(crate) const ETAG: &str = {etag:?};").map_err(|e| e.to_string())?;
-    writeln!(
-        file,
-        "pub(crate) fn get(path: &str) -> Option<(&'static [u8], &'static str)> {{"
-    )
-    .map_err(|e| e.to_string())?;
-    writeln!(file, "    match path {{").map_err(|e| e.to_string())?;
-    for (web_path, disk_path) in &entries {
-        let mime = mime_for(web_path);
-        let disk_str = disk_path.to_string_lossy();
-        if web_path == "/index.html" {
-            writeln!(
-                file,
-                "        \"/\" | \"/index.html\" => Some((include_bytes!({disk_str:?}), {mime:?})),"
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            writeln!(
-                file,
-                "        {web_path:?} => Some((include_bytes!({disk_str:?}), {mime:?})),"
-            )
-            .map_err(|e| e.to_string())?;
+/// Points the page's links to scripts, styles and fonts at this build's own folder, where a browser
+/// may keep them without asking again. Their relative imports stay in that folder.
+fn pin_links(page: &str, pinned: &str, entries: &[(String, PathBuf)]) -> String {
+    let mut page = page.to_owned();
+    for (web_path, _) in entries {
+        if [".js", ".css", ".woff2"]
+            .iter()
+            .any(|end| web_path.ends_with(end))
+        {
+            page = page.replace(
+                &format!("=\"{web_path}\""),
+                &format!("=\"{pinned}{web_path}\""),
+            );
         }
     }
-    writeln!(file, "        _ => None,").map_err(|e| e.to_string())?;
-    writeln!(file, "    }}").map_err(|e| e.to_string())?;
-    writeln!(file, "}}").map_err(|e| e.to_string())?;
+    page
+}
 
-    Ok(())
+fn gzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(bytes)
+        .and_then(|()| encoder.finish())
+        .map_err(|e| format!("cannot compress: {e}"))
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
