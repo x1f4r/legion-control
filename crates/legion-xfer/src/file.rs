@@ -566,7 +566,10 @@ struct Hashed {
 
 impl Hashed {
     fn open(path: &Path) -> Result<Self> {
-        let (mut file, _) = open_to_hash(path)?;
+        let mut file = match platform::open_unwritable(path) {
+            Some(file) => file,
+            None => open_to_hash(path)?.0,
+        };
         let (state, hash) = Self::read(&mut file).map_err(|e| classify_io(path, e))?;
         Ok(Self { file, hash, state })
     }
@@ -579,9 +582,23 @@ impl Hashed {
         Ok((state, hash))
     }
 
-    /// Fails unless `path` names this file and nothing about it changed since it was hashed.
-    fn check_named(&self, path: &Path) -> Result<()> {
-        if platform::symlink_file_state(path).ok() == Some(self.state) {
+    /// Fails unless `path` names this file and it still holds what was hashed.
+    fn check_named(&mut self, path: &Path) -> Result<()> {
+        let named = || platform::symlink_file_state(path).ok();
+        let now = named();
+        if now == Some(self.state) {
+            return Ok(());
+        }
+        // Its state also changes when it gets another mode or link, or somebody sets its times. That
+        // is no reason to refuse it, so what it holds is looked at once more.
+        let same_file =
+            |now: FileState| (now.0.dev, now.0.ino) == (self.state.0.dev, self.state.0.ino);
+        if now.is_some_and(same_file)
+            && let Ok((state, hash)) = Self::read(&mut self.file)
+            && hash == self.hash
+            && named() == Some(state)
+        {
+            self.state = state;
             return Ok(());
         }
         Err(Error::Conflict {
@@ -590,8 +607,17 @@ impl Hashed {
         })
     }
 
-    fn set_mode(&self, mode: u32) -> io::Result<()> {
-        platform::set_open_mode(&self.file, mode)
+    fn set_mode(&mut self, mode: u32) -> io::Result<()> {
+        platform::set_open_mode(&self.file, mode)?;
+        // That changes its ctime. With anything else changed as well it has to be hashed again.
+        if let Ok(now) = platform::open_file_state(&self.file) {
+            let mut expected = self.state;
+            (expected.0.ctime_secs, expected.0.ctime_nanos) = (now.0.ctime_secs, now.0.ctime_nanos);
+            if expected == now {
+                self.state = now;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -604,8 +630,8 @@ pub struct PutQuestions<'a> {
     /// not. When it is refused, nothing that holds the old file's bytes is left behind.
     pub may_read: Option<&'a mut dyn FnMut() -> Result<()>>,
     /// Whether whoever sends the file still waits for it. Asked once the file is whole and hashed.
-    /// However long the answer takes, only what was hashed is placed, right after it. When it is
-    /// refused, the partial file is kept.
+    /// However long the answer takes, only what was hashed is placed, right after it unless somebody
+    /// touched the partial file meanwhile. When it is refused, the partial file is kept.
     pub still_wanted: Option<&'a mut dyn FnMut() -> Result<()>>,
 }
 
@@ -776,6 +802,7 @@ impl PutSession {
 
         file.flush().map_err(|e| classify_io(&self.partial, e))?;
         file.sync_all().map_err(|e| classify_io(&self.partial, e))?;
+        // While it is open for writing, Windows would not open it so that nobody can write to it.
         drop(file);
         Ok((Hashed::open(&self.partial)?, written))
     }
@@ -808,7 +835,7 @@ impl PutSession {
         expected_hash: Hash,
         reader: R,
         mode: Option<u32>,
-        check_target: F,
+        mut check_target: F,
         questions: PutQuestions<'_>,
     ) -> Result<PutOutcome>
     where
@@ -838,7 +865,7 @@ impl PutSession {
             self.discard();
             return Err(refused);
         }
-        let (hashed, written) = received?;
+        let (mut hashed, written) = received?;
         let actual_hash = hashed.hash;
         if actual_hash != expected_hash {
             self.discard();
@@ -871,22 +898,30 @@ impl PutSession {
             return Err(classify_io(&self.partial, err));
         }
 
+        let mut changed = false;
         let outcome = match place_file_with_state(
             &self.state_dir,
             &self.partial,
             &self.target,
             self.if_exists,
-            check_target,
+            |candidate| {
+                check_target(candidate)?;
+                // It can take thousands of names to find one that is free.
+                hashed
+                    .check_named(&self.partial)
+                    .inspect_err(|_| changed = true)
+            },
         ) {
             Ok(outcome) => outcome,
             Err(err) => {
-                if self.ephemeral
-                    || matches!(
-                        err,
-                        Error::Exists { .. }
-                            | Error::Conflict { .. }
-                            | Error::PermissionDenied { .. }
-                    )
+                if !changed
+                    && (self.ephemeral
+                        || matches!(
+                            err,
+                            Error::Exists { .. }
+                                | Error::Conflict { .. }
+                                | Error::PermissionDenied { .. }
+                        ))
                 {
                     self.discard();
                 } else {
@@ -1479,10 +1514,7 @@ fn try_open_locked_partial(
                 });
             let existing_len = meta.len();
             if same_source && existing_len <= size {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .open(partial)
-                    .map_err(|e| classify_io(partial, e))?;
+                let mut file = open_partial_again(partial)?;
                 if platform::open_file_identity(&file).is_ok_and(|id| id.nlink > 1) {
                     return Ok(None);
                 }
@@ -1496,10 +1528,7 @@ fn try_open_locked_partial(
             if if_exists != IfExists::Replace {
                 return Ok(None);
             }
-            let mut file = OpenOptions::new()
-                .write(true)
-                .open(partial)
-                .map_err(|e| classify_io(partial, e))?;
+            let mut file = open_partial_again(partial)?;
             if platform::open_file_identity(&file).is_ok_and(|id| id.nlink > 1) {
                 return Ok(None);
             }
@@ -1518,6 +1547,20 @@ fn try_open_locked_partial(
             Ok(Some((part_lock, file, 0)))
         }
         Err(err) => Err(classify_io(partial, err)),
+    }
+}
+
+/// Opens a partial file whose lock is free. On Windows a process that was killed while it held both
+/// can give up the lock first, and [`platform::open_unwritable`] shuts writers out until it is gone.
+fn open_partial_again(partial: &Path) -> Result<File> {
+    let deadline = Instant::now() + TRANSIENT_UNLINK_RACE_WINDOW;
+    loop {
+        match OpenOptions::new().write(true).open(partial) {
+            Err(err) if is_windows_transient_unlink_race(&err) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            opened => return opened.map_err(|e| classify_io(partial, e)),
+        }
     }
 }
 
@@ -2682,15 +2725,12 @@ mod tests {
 
     #[test]
     fn only_the_file_that_was_hashed_is_placed() {
+        type Change = fn(&Path, &[u8]);
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let data = b"what was hashed";
         let other = b"what was not   ";
-        type Change = fn(&Path, &[u8]);
-        let changes: [(&str, Change); 3] = [
-            ("written to", |partial, other| {
-                fs::write(partial, other).unwrap();
-            }),
+        let changes: [(&str, Change); 2] = [
             ("replaced", |partial, other| {
                 let beside = partial.with_extension("new");
                 fs::write(&beside, other).unwrap();
@@ -2699,7 +2739,8 @@ mod tests {
                 let file = OpenOptions::new().write(true).open(&beside).unwrap();
                 file.set_modified(hashed).unwrap();
                 drop(file);
-                platform::replace_file(&beside, partial).unwrap();
+                fs::rename(partial, partial.with_extension("hashed")).unwrap();
+                fs::rename(&beside, partial).unwrap();
             }),
             ("removed", |partial, _| fs::remove_file(partial).unwrap()),
         ];
@@ -2707,8 +2748,6 @@ mod tests {
             let target = dir.path().join(format!("{what}.bin"));
             fs::write(&target, "old").unwrap();
             let (_, ended) = put_read_only(&state, &target, data, IfExists::Replace, || {
-                // Some file systems only count time in steps this long.
-                std::thread::sleep(Duration::from_millis(20));
                 change(&part_path(&target).unwrap(), other);
                 Ok(())
             });
@@ -2718,6 +2757,136 @@ mod tests {
             );
             assert_eq!(fs::read(&target).unwrap(), b"old", "{what}");
         }
+
+        // The check of a later name comes after the first one, and can take its time as well.
+        let target = dir.path().join("taken.bin");
+        fs::write(&target, "old").unwrap();
+        let hash = hash_bytes(data);
+        let size = data.len() as u64;
+        let partial = part_path(&target).unwrap();
+        let session =
+            PutSession::open_with_state(&state, &target, size, hash, IfExists::Rename).unwrap();
+        let ended = session.finish(hash, &data[..], None, |_| {
+            changes[0].1(&partial, other);
+            Ok(())
+        });
+        assert!(matches!(ended, Err(Error::Conflict { .. })), "{ended:?}");
+        assert!(!dir.path().join("taken (2).bin").exists());
+        assert_eq!(fs::read(&partial).unwrap(), other, "it was not its own");
+    }
+
+    /// Windows lets nobody write to it meanwhile. Elsewhere that shows, also when the time of the
+    /// last write is put back.
+    #[test]
+    fn a_partial_file_written_to_after_it_was_hashed_is_not_placed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let target = dir.path().join("f.bin");
+        fs::write(&target, "old").unwrap();
+        let data = b"what was hashed";
+        let (_, ended) = put_read_only(&state, &target, data, IfExists::Replace, || {
+            // Some file systems only count time in steps this long.
+            std::thread::sleep(Duration::from_millis(20));
+            let partial = part_path(&target).unwrap();
+            let written = fs::metadata(&partial).unwrap().modified().unwrap();
+            let file = OpenOptions::new().write(true).open(&partial);
+            assert_eq!(file.is_err(), cfg!(windows), "{file:?}");
+            if let Ok(mut file) = file {
+                file.write_all(b"what was not   ").unwrap();
+                file.set_modified(written).unwrap();
+            }
+            Ok(())
+        });
+        if cfg!(windows) {
+            ended.unwrap();
+            assert_eq!(fs::read(&target).unwrap(), data);
+        } else {
+            assert!(matches!(ended, Err(Error::Conflict { .. })), "{ended:?}");
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_partial_file_goes_on_once_whoever_held_it_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let target = dir.path().join("f.bin");
+        let (_, ended) = put_read_only(&state, &target, b"new", IfExists::Replace, gone);
+        assert!(ended.is_err());
+        let held = platform::open_unwritable(&part_path(&target).unwrap()).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let (offset, ended) = put_read_only(&state, &target, b"new", IfExists::Replace, || Ok(()));
+        ended.unwrap();
+        assert_eq!(offset, 3);
+        holder.join().unwrap();
+    }
+
+    /// A backup or an indexer may look at any file, and so may whoever it belongs to.
+    #[test]
+    fn a_partial_file_that_still_holds_the_same_is_placed_whatever_else_happened_to_it() {
+        type Touch = fn(&Path) -> Option<File>;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let touches: &[(&str, Touch)] = &[
+            ("read", |partial| File::open(partial).ok()),
+            #[cfg(unix)]
+            ("chmod", |partial| {
+                platform::set_mode(partial, 0o640).unwrap();
+                None
+            }),
+            #[cfg(unix)]
+            ("touch -a", |partial| {
+                let times = fs::FileTimes::new().set_accessed(SystemTime::UNIX_EPOCH);
+                File::open(partial).unwrap().set_times(times).unwrap();
+                None
+            }),
+            #[cfg(unix)]
+            ("ln", |partial| {
+                fs::hard_link(partial, partial.with_extension("link")).unwrap();
+                None
+            }),
+        ];
+        for (what, touch) in touches {
+            for if_exists in [IfExists::Replace, IfExists::Rename] {
+                let target = dir.path().join(format!("{what} {if_exists:?}.bin"));
+                fs::write(&target, "old").unwrap();
+                let hash = hash_bytes(b"new");
+                let session =
+                    PutSession::open_with_state(&state, &target, 3, hash, if_exists).unwrap();
+                let partial = part_path(&target).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                let mut held = None;
+                let mut asked = || {
+                    held = touch(&partial);
+                    Ok(())
+                };
+                let questions = PutQuestions {
+                    still_wanted: Some(&mut asked),
+                    ..PutQuestions::default()
+                };
+                let placed = session
+                    .finish_asking(hash, &b"new"[..], Some(0o600), |_| Ok(()), questions)
+                    .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                assert_eq!(fs::read(placed.path.unwrap()).unwrap(), b"new", "{what}");
+            }
+        }
+
+        // Somebody who could write to it all along keeps Windows from shutting others out.
+        let target = dir.path().join("open.bin");
+        let hash = hash_bytes(b"new");
+        let session =
+            PutSession::open_with_state(&state, &target, 3, hash, IfExists::Replace).unwrap();
+        let held = OpenOptions::new()
+            .write(true)
+            .open(part_path(&target).unwrap())
+            .unwrap();
+        session.finish(hash, &b"new"[..], None, |_| Ok(())).unwrap();
+        drop(held);
+        assert_eq!(fs::read(&target).unwrap(), b"new");
     }
 
     /// However receiving it ended, nothing stays of an old file that may not be read any more.

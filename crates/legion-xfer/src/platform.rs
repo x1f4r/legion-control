@@ -104,7 +104,7 @@ pub(crate) fn open_claim_identity(file: &File) -> io::Result<FileClaimIdentity> 
 }
 
 /// Tells a file apart from any other, and from itself once it was written to: what it is, how long,
-/// and when it last changed.
+/// and when it last changed. Windows only says when it was last written to, which can be set back.
 pub(crate) type FileState = (FileClaimIdentity, u64, Option<SystemTime>);
 
 /// The [`FileState`] of an open [`File`].
@@ -121,6 +121,26 @@ pub(crate) fn symlink_file_state(path: &Path) -> io::Result<FileState> {
         meta.len(),
         meta.modified().ok(),
     ))
+}
+
+/// Opens a file to read it while nobody can write to it, which others can still rename or delete.
+/// `None` where somebody has it open for writing, and on systems that have no such thing.
+#[cfg(windows)]
+pub(crate) fn open_unwritable(path: &Path) -> Option<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_DELETE: u32 = 4;
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)
+        .ok()
+}
+
+/// Nothing keeps others from writing to a file here.
+#[cfg(not(windows))]
+pub(crate) fn open_unwritable(_path: &Path) -> Option<File> {
+    None
 }
 
 /// Flushes directory metadata to durable storage on Unix after a rename or entry creation.

@@ -140,13 +140,15 @@ hours, a relay counting from the last byte that node took:
 | `relay` | `{protocol, op, on, request, as?, hops?}` | forwards the inner direct stream `request` to fleet machine `on` (serving locally when `on` names this node); the relay checks the caller's principal against its own policy without checking paths, then passes that principal on so the target enforces its own policy and path confinement; bounded buffers, hop cap, heartbeat pass-through, and audit logs on both nodes |
 | `tunnel` | `{protocol, op, as}` | accepts no destination fields; connects only to this node's own `sshd` (see below), replies `{"tunnel": true}` on stdout, then copies raw bytes bidirectionally with bounded buffers, live revocation checks, and no idle timeout |
 
-A `put` or `patch` replaces nothing once its sender has gone away, which can be long after the last byte
-arrived: what is left is to copy the rest of an old file, to sync and to hash. The node stops when it
-sees its output closed or cannot write a `busy` line, and asks once more right before it places the
-file, by writing one. Then it makes sure that the partial file is still the one it hashed, gives it
-its mode and renames it. What had arrived stays as the partial file, which only its owner can read
-and write, so the next one of the same file continues from it, and only places it when it was
-complete.
+A `put` or `patch` replaces nothing once its sender has gone away, which can be long after the last
+byte arrived: what is left is to copy the rest of an old file, to sync and to hash. The node stops
+when it sees its output closed or cannot write a `busy` line, and asks once more right before it
+places the file, by writing one. Then it makes sure that the partial file is still the one it
+hashed, gives it its mode and renames it. If anything about the file changed meanwhile, its mode or
+a link to it as well as its content, it is hashed once more, and only refused (`conflict`) when it
+holds something else or has another file's place. What had arrived stays as the partial file, which
+only its owner can read and write, so the next one of the same file continues from it, and only
+places it when it was complete.
 
 The question is only as good as the connection: a line that something on the way still takes counts
 as an answer. So the file can still be replaced when it comes to be placed
@@ -163,6 +165,14 @@ as an answer. So the file can still be replaced when it comes to be placed
 - when whoever runs the transfer is killed itself, so that it cannot stop its `ssh`: until the next
   line is due, which is a second for a `patch` and 10 for a `put`.
 - when the connection is lost without the other node being told, until its system gives up on it.
+- when somebody touches the partial file while the question is open: for as long as it then takes to
+  hash it once more, after which nobody is asked again.
+
+What was hashed is what is placed, except when somebody who can write to the partial file does so in
+the moment between that check and the rename, or within the same tick of the file system's clock as
+the last write before it was hashed (a few milliseconds on Linux). On Windows nobody can write to it
+from before it is hashed until it is placed, unless they had it open for writing already; then a
+write that puts the time of the last one back is not noticed.
 
 The file operations are the same permission-checked operations as the `fs.*` tools (`fs.read` for
 `manifest`, `stat`, `stat_blocks`, `blocks`, `get`, `get_ranges` and `pack`; `fs.write` for `put`,
