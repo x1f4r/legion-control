@@ -220,11 +220,11 @@ function itemsIcon(items) {
 export function shareSummaryLines(summary) {
   if (!summary) return null;
   if (summary.kind === 'link') {
-    const save = summary.saveName ? ` · saves as ${summary.saveName}` : '';
+    const save = summary.saveName ? `, saves as ${summary.saveName}` : '';
     return { icon: 'link', name: linkHost(summary.textPreview), more: '', sub: `Link${save}`, plain: true };
   }
   if (summary.kind === 'text') {
-    const save = summary.saveName ? ` · saves as ${summary.saveName}` : '';
+    const save = summary.saveName ? `, saves as ${summary.saveName}` : '';
     return { icon: 'doc', name: firstChars(summary.textPreview, TEXT_TITLE_CHARS), more: '', sub: `Text${save}`, plain: true };
   }
   const items = Array.isArray(summary.items) ? summary.items : [];
@@ -237,7 +237,7 @@ export function shareSummaryLines(summary) {
     icon: itemsIcon(items),
     name: items[0].name,
     more: ` and ${items.length - 1} more`,
-    sub: size ? `${items.length} items · ${size}` : `${items.length} items`,
+    sub: size ? `${items.length} items, ${size}` : `${items.length} items`,
   };
 }
 
@@ -365,7 +365,7 @@ function progressLine(state) {
   const { n, k, sentBytes, totalBytes, sizeKnown } = state;
   if (!sizeKnown) return `${k} of ${n} done`;
   const pair = formatBytePair(sentBytes, totalBytes);
-  return n > 1 ? `${pair} · ${k} of ${n} done` : pair;
+  return n > 1 ? `${pair}, ${k} of ${n} done` : pair;
 }
 
 /**
@@ -428,7 +428,7 @@ export function shareView(screen, ctx = {}) {
         const pair = screen.sizeKnown ? formatBytePair(screen.preparedBytes || 0, screen.totalBytes) : '';
         return Object.assign(view, {
           title: 'Preparing',
-          sentence: pair ? `${pair} · checking before sending` : 'Checking before sending',
+          sentence: pair ? `${pair}, checking before sending` : 'Checking before sending',
           progress: screen.sizeKnown
             ? {
                 value: (100 * (screen.preparedBytes || 0)) / screen.totalBytes,
@@ -500,11 +500,11 @@ export function shareView(screen, ctx = {}) {
       ], { tone: 'warn', closeLabel: 'Hide' });
     case 'done': {
       const renamed = Array.isArray(screen.renamed) ? screen.renamed : [];
-      const size = screen.sizeKnown ? ` · ${formatBytes(screen.totalBytes)}` : '';
+      const size = screen.sizeKnown ? `, ${formatBytes(screen.totalBytes)}` : '';
       const sentence =
         screen.n === 1 && ctx.firstName
-          ? `${ctx.firstName} · in ${folder}`
-          : `${screen.n} items${size} · in ${folder}`;
+          ? `${ctx.firstName} in ${folder}`
+          : `${screen.n} items${size} in ${folder}`;
       let detail = '';
       if (renamed.length === 1) {
         detail = `Saved as ${renamed[0].saved}, because ${renamed[0].original} already existed.`;

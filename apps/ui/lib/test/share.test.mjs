@@ -207,7 +207,7 @@ test('summary lines for one file, many files, unknown sizes, links, and text', (
     icon: 'image',
     name: 'IMG_2041.jpg',
     more: ' and 2 more',
-    sub: '3 items · 14 MB',
+    sub: '3 items, 14 MB',
   });
   const mixed = shareSummaryLines(summary(['clip.mp4', 'notes.pdf'], [9_000_000, null]));
   assert.equal(mixed.icon, 'doc');
@@ -217,7 +217,7 @@ test('summary lines for one file, many files, unknown sizes, links, and text', (
 
   const link = { ...summary([]), kind: 'link', count: 0, items: [], textPreview: 'https://docs.example/guide/start' };
   assert.deepEqual(shareSummaryLines(link), { icon: 'link', name: 'docs.example', more: '', sub: 'Link', plain: true });
-  assert.equal(shareSummaryLines({ ...link, saveName: 'docs.example.url' }).sub, 'Link · saves as docs.example.url');
+  assert.equal(shareSummaryLines({ ...link, saveName: 'docs.example.url' }).sub, 'Link, saves as docs.example.url');
 
   const long = 'a'.repeat(70);
   const text = { ...summary([]), kind: 'text', count: 0, items: [], textPreview: `  ${long}\n` };
@@ -374,7 +374,7 @@ test('sending strings: preparing, sending, waiting, notifications off', () => {
   const base = { n: 3, k: 1, totalBytes: 14_200_000, sentBytes: 6_100_000, sizeKnown: true };
   const preparing = shareView({ ...base, kind: 'sending', preparing: true, preparedBytes: 2_000_000, k: 0, sentBytes: 0 }, { machine: 'tower' });
   assert.equal(preparing.title, 'Preparing');
-  assert.equal(preparing.sentence, '2 of 14 MB · checking before sending');
+  assert.equal(preparing.sentence, '2 of 14 MB, checking before sending');
   assert.equal(preparing.progress.quiet, true);
   assert.equal(preparing.detail, 'You can leave. It keeps sending.');
   assert.deepEqual(preparing.bar.map((b) => b.label), ['Cancel', 'Hide']);
@@ -383,7 +383,7 @@ test('sending strings: preparing, sending, waiting, notifications off', () => {
 
   const sending = shareView({ ...base, kind: 'sending', preparing: false }, { machine: 'tower' });
   assert.equal(sending.title, 'Sending to tower');
-  assert.equal(sending.sentence, '6.1 of 14 MB · 1 of 3 done');
+  assert.equal(sending.sentence, '6.1 of 14 MB, 1 of 3 done');
   assert.equal(sending.progress.quiet, false);
   assert.equal(sending.progress.valueText, '6.1 of 14 megabytes');
   assert.equal(sending.announce, 'Sending to tower');
@@ -406,15 +406,15 @@ test('sending strings: preparing, sending, waiting, notifications off', () => {
 test('done strings: count, size, folder, one item, renamed', () => {
   const done = shareView({ kind: 'done', n: 3, k: 3, totalBytes: 14_200_000, sizeKnown: true, renamed: [] }, { machine: 'tower', dir: '~/Downloads' });
   assert.equal(done.title, 'Sent to tower');
-  assert.equal(done.sentence, '3 items · 14 MB · in Downloads');
+  assert.equal(done.sentence, '3 items, 14 MB in Downloads');
   assert.deepEqual(done.bar.map((b) => b.label), ['Show in Files', 'Done']);
   assert.equal(done.back, 'done');
 
   const one = shareView({ kind: 'done', n: 1, k: 1, totalBytes: 1, sizeKnown: true, renamed: [] }, { machine: 'tower', dir: '~/Pictures', firstName: 'IMG_2041.jpg' });
-  assert.equal(one.sentence, 'IMG_2041.jpg · in Pictures');
+  assert.equal(one.sentence, 'IMG_2041.jpg in Pictures');
 
   const noSize = shareView({ kind: 'done', n: 2, k: 2, sizeKnown: false, renamed: [] }, { machine: 'tower', dir: '~' });
-  assert.equal(noSize.sentence, '2 items · in Home');
+  assert.equal(noSize.sentence, '2 items in Home');
 
   const renamedOne = shareView(
     { kind: 'done', n: 1, k: 1, sizeKnown: false, renamed: [{ original: 'IMG_2041.jpg', saved: 'IMG_2041 (2).jpg' }] },

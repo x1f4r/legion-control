@@ -391,7 +391,7 @@ shareTest('Done remembers the machine, and Show in Files opens the folder', asyn
   await page.locator('.share-bar .btn.primary', { hasText: 'Send to tower' }).click();
   await runSend(page);
   await page.locator('.share-card-title', { hasText: 'Sent to tower' }).waitFor({ timeout: 15_000 });
-  assert.equal(await page.locator('.share-card-line').innerText(), '3 items · 14 MB · in Downloads');
+  assert.equal(await page.locator('.share-card-line').innerText(), '3 items, 14 MB in Downloads');
   const remembered = await page.evaluate(() => JSON.parse(localStorage.getItem('legion.share.v1')));
   assert.deepEqual(remembered, { machine: 'tower', dirByMachine: { tower: '~/Downloads' } });
   await page.getByRole('button', { name: 'Show in Files' }).click();
@@ -415,7 +415,7 @@ shareTest('a name that already exists, and Done', async ({ browser, tracker, err
   await page.locator('.share-bar .btn.primary').click();
   await runSend(page);
   await page.locator('.share-card-title', { hasText: 'Sent to pi' }).waitFor({ timeout: 15_000 });
-  assert.equal(await page.locator('.share-card-line').innerText(), 'IMG_2041.jpg · in Downloads');
+  assert.equal(await page.locator('.share-card-line').innerText(), 'IMG_2041.jpg in Downloads');
   assert.equal(await page.locator('.share-card-detail').innerText(), 'Saved as IMG_2041 (2).jpg, because IMG_2041.jpg already existed.');
   await shot(page, 'phone-done-renamed');
   await page.getByRole('button', { name: 'Done' }).click();
