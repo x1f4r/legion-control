@@ -1639,7 +1639,8 @@ impl Transfer<'_> {
     }
 
     /// Up-front tree-move probe checking whether `to_dir` (or its nearest existing ancestor when
-    /// `to_dir` does not exist yet) aliases `from_dir` or any subdirectory of `from_dir`.
+    /// `to_dir` does not exist yet) aliases `from_dir` or any subdirectory of `from_dir`. An error
+    /// means that it could not be told, and never that they are distinct.
     #[allow(clippy::too_many_arguments)]
     async fn probe_tree_root_upfront(
         &self,
@@ -1651,7 +1652,7 @@ impl Transfer<'_> {
         to_exists: bool,
         cache: &mut HashMap<(String, String), DirPairProof>,
     ) -> Result<bool, ErrorBody> {
-        let mut probe_conn = match self
+        let mut probe_conn = self
             .open_with_caps(
                 to,
                 json!({
@@ -1663,72 +1664,71 @@ impl Transfer<'_> {
                 }),
                 &[CAP_PROBE],
             )
-            .await
-        {
-            Ok(conn) => conn,
-            Err(_) => return Ok(false),
-        };
+            .await?;
         let created: ProbeReply = match probe_conn.first().await {
             Ok(reply) => reply,
-            Err(_) => {
+            Err(error) => {
                 probe_conn.abort().await;
-                return Ok(false);
+                return Err(error);
             }
         };
         let to_locality = created.effective_locality();
         let (Some(_probe_dir), Some(marker)) = (created.dir, created.marker) else {
             probe_conn.close().await;
-            return Ok(false);
-        };
-        let check_res: Result<ProbeReply, ErrorBody> = self
-            .request_required(
-                from,
-                json!({
-                    "op": "probe_read",
-                    "dir": from_dir,
-                    "marker": marker,
-                    "subdirs": from_subdirs,
-                }),
-                &[CAP_PROBE],
+            return Err(ErrorBody::new(
+                ErrorCode::Failed,
+                format!("No marker could be left in {to_dir} on {}.", to.machine),
             )
-            .await;
-        let held_confirmed = Self::confirm_held_probe(probe_conn).await;
-        if !held_confirmed {
-            return Ok(false);
+            .with_machine(to.machine.clone()));
+        };
+        // As many folders at once as names elsewhere, all while the one marker is held. The first
+        // question is asked of a tree without folders too, for it is about `from_dir` itself.
+        let mut rounds = batches(from_subdirs);
+        if rounds.is_empty() {
+            rounds.push(&[]);
         }
-        match check_res {
-            Ok(reply) => {
-                let from_locality = reply.effective_locality();
-                if let Some(reason) = Self::non_local_reason(to_dir, &to.machine, &to_locality) {
-                    if to_exists {
-                        cache.insert(
-                            (from_dir.to_owned(), to_dir.to_owned()),
-                            DirPairProof::Inconclusive(reason),
-                        );
-                    }
-                    return Ok(false);
-                }
-                if let Some(reason) =
-                    Self::non_local_reason(from_dir, &from.machine, &from_locality)
-                {
-                    if to_exists {
-                        cache.insert(
-                            (from_dir.to_owned(), to_dir.to_owned()),
-                            DirPairProof::Inconclusive(reason),
-                        );
-                    }
-                    return Ok(false);
-                }
-                if !reply.exists && to_exists {
-                    cache.insert(
-                        (from_dir.to_owned(), to_dir.to_owned()),
-                        DirPairProof::ProvenDistinct,
-                    );
-                }
-                Ok(reply.exists)
+        let mut answer = Ok(ProbeReply::default());
+        for subdirs in rounds {
+            answer = self
+                .request_required::<ProbeReply>(
+                    from,
+                    json!({
+                        "op": "probe_read",
+                        "dir": from_dir,
+                        "marker": marker,
+                        "subdirs": subdirs,
+                    }),
+                    &[CAP_PROBE],
+                )
+                .await;
+            if !matches!(&answer, Ok(reply) if !reply.exists) {
+                break;
             }
-            Err(_) => Ok(false),
         }
+        let held_confirmed = Self::confirm_held_probe(probe_conn).await;
+        let reply = answer?;
+        // Nobody else makes a marker of this name, so one that was seen proves it on any file
+        // system. Only one that was not seen proves nothing on those that may show it late.
+        if reply.exists {
+            return Ok(true);
+        }
+        if !held_confirmed {
+            return Err(ErrorBody::new(
+                ErrorCode::Failed,
+                format!("The marker in {to_dir} on {} did not last.", to.machine),
+            )
+            .with_machine(to.machine.clone()));
+        }
+        if to_exists {
+            let from_locality = reply.effective_locality();
+            let reason = Self::non_local_reason(to_dir, &to.machine, &to_locality)
+                .or_else(|| Self::non_local_reason(from_dir, &from.machine, &from_locality));
+            cache.insert(
+                (from_dir.to_owned(), to_dir.to_owned()),
+                reason.map_or(DirPairProof::ProvenDistinct, DirPairProof::Inconclusive),
+            );
+        }
+        Ok(false)
     }
 
     /// Acquires exclusive move locks on `from_paths` (on `from`) and `to_paths` (on `to`) in a
@@ -2892,7 +2892,7 @@ impl Transfer<'_> {
                 .filter(|e| e.kind == EntryKind::Dir)
                 .map(|e| e.path.clone())
                 .collect();
-            let same_or_subtree = self
+            let probed = self
                 .probe_tree_root_upfront(
                     from,
                     &from.path,
@@ -2902,9 +2902,15 @@ impl Transfer<'_> {
                     !missing,
                     &mut proof_cache,
                 )
-                .await?;
-            if same_or_subtree {
-                return Err(same_file_move_error(from, to));
+                .await;
+            match probed {
+                Ok(true) => return Err(same_file_move_error(from, to)),
+                Ok(false) => {}
+                // What is removed or replaced there to make room could be part of the source, long
+                // before each folder is looked at once more. Into a new directory nothing is, so
+                // there the copy is made and the source kept.
+                Err(error) if !missing => return Err(cannot_tell_apart_error(from, to, error)),
+                Err(_) => {}
             }
         }
         let dest = if missing {
@@ -3945,6 +3951,21 @@ fn same_file_move_error(from: &End, to: &End) -> ErrorBody {
     )
     .with_hint("Choose a different destination path, or rename within one machine.")
     .with_machine(from.machine.clone())
+}
+
+/// Refuses a move into a directory that may be the source or a part of it, for all that is known.
+fn cannot_tell_apart_error(from: &End, to: &End, error: ErrorBody) -> ErrorBody {
+    ErrorBody::new(
+        error.code,
+        format!(
+            "Cannot move {} to {}: it could not be checked whether the destination is a part of the source. {}",
+            from.named(),
+            to.named(),
+            error.message
+        ),
+    )
+    .with_hint("Nothing was changed. Try again, choose a destination that does not exist yet, or copy without move.")
+    .with_machine(error.machine.unwrap_or_else(|| to.machine.clone()))
 }
 
 /// Returns the parent directory of `path` in the path syntax the caller wrote.

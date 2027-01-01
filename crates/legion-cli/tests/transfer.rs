@@ -213,6 +213,11 @@ fn main() -> ExitCode {
         ),
         #[cfg(feature = "move-between-places")]
         (
+            "a_move_into_its_own_source_under_another_name_changes_nothing",
+            a_move_into_its_own_source_under_another_name_changes_nothing,
+        ),
+        #[cfg(feature = "move-between-places")]
+        (
             "crossing_moves_same_node_and_two_nodes_never_lose_data",
             crossing_moves_same_node_and_two_nodes_never_lose_data,
         ),
@@ -610,6 +615,32 @@ fn helper(args: &[String]) -> ExitCode {
             });
             exit_of(child.wait().unwrap())
         }
+        // Answers no `probe_read` that names more folders than the first argument says.
+        "few-probed" if subcommand == "stream" => {
+            let most: usize = extra[0].parse().unwrap();
+            let mut input = BufReader::new(std::io::stdin());
+            let mut header = Vec::new();
+            input.read_until(b'\n', &mut header).unwrap();
+            let asked: Value = serde_json::from_slice(&header).unwrap_or(Value::Null);
+            if asked["op"] == "probe_read" && asked["subdirs"].as_array().unwrap().len() > most {
+                println!(
+                    "{}",
+                    json!({"protocol": 1, "capabilities": ["if_exists", "lock", "move", "probe", "rename"]})
+                );
+                println!(
+                    "{}",
+                    json!({"error": {"code": "invalid_args", "message": "Too many folders."}})
+                );
+                return ExitCode::SUCCESS;
+            }
+            let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+            let mut child_in = child.stdin.take().unwrap();
+            child_in.write_all(&header).unwrap();
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut input, &mut child_in);
+            });
+            exit_of(child.wait().unwrap())
+        }
         // Makes `probe_write` return `{dir: null, marker: null, exists: false}` so directory
         // distinctness cannot be proven (proving move fails safe and keeps both copies).
         "inconclusive-probe" if subcommand == "stream" => {
@@ -788,6 +819,7 @@ fn helper(args: &[String]) -> ExitCode {
         | "unknown-fs-peer"
         | "unconfirmed-probe-peer"
         | "inconclusive-probe"
+        | "few-probed"
         | "pause-after-lock" => exit_of(command.status().unwrap()),
         other => {
             eprintln!("unknown helper mode {other}");
@@ -5320,6 +5352,56 @@ fn move_tree_shared_subfolder_and_inconclusive_probe_keep_source() {
             }),
             "skipped must name both folders that could not be told apart: {moved}"
         );
+    }
+}
+
+/// The fleet has a second name for the node itself, so that only the marker can show that the
+/// destination is a folder of the source. There is a file where the source has a folder, which would
+/// be removed to make room before anything is sent.
+#[cfg(feature = "move-between-places")]
+fn a_move_into_its_own_source_under_another_name_changes_nothing() {
+    let laptop = node("laptop");
+    let src = laptop.home().join("src");
+    let (named, twin) = ("~/src", "twin:~/src");
+    let same = "refer to the same";
+    let unknown = "could not be checked whether the destination is a part of the source";
+    for (mode, extra, folders, from, to, said) in [
+        ("node", None, 1, twin, named, same),
+        // It could not be asked, or was no answer.
+        ("few-probed", Some(0), 1, twin, named, unknown),
+        ("inconclusive-probe", None, 1, named, twin, unknown),
+        // It was seen, which is an answer wherever it was.
+        ("network-fs-peer", None, 1, named, twin, same),
+        ("unknown-fs-peer", None, 1, named, twin, same),
+        // It is gone by the time it is looked for, or just not yet.
+        (
+            "unconfirmed-probe-peer",
+            None,
+            1,
+            named,
+            twin,
+            "Cannot move",
+        ),
+        // It is in the last of more folders than are asked about at once.
+        ("few-probed", Some(20_000), 20_001, twin, named, same),
+    ] {
+        let extra = extra.iter().map(i32::to_string).collect();
+        fleet(&laptop, &[("twin", &laptop, mode, extra)]);
+        for at in 0..folders {
+            fs::create_dir_all(src.join(format!("a/{at}"))).unwrap();
+        }
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/a"), b"only here").unwrap();
+        let error = refused(&transfer(
+            &laptop,
+            json!({"from": from, "to": format!("{to}/sub"), "move": true}),
+            &[],
+        ));
+        let what = format!("{mode}, {folders} folders: {error}");
+        assert!(error["message"].as_str().unwrap().contains(said), "{what}");
+        assert_eq!(fs::read(src.join("sub/a")).unwrap(), b"only here", "{what}");
+        assert_eq!(names_in(&src), ["a", "sub"], "{what}");
+        assert_eq!(names_in(&src.join("sub")), ["a"], "{what}");
     }
 }
 
