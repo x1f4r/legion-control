@@ -2871,6 +2871,13 @@ impl TransferManager {
                             rec.transfer.finished = Some(now_rfc3339_utc());
                             rec.transfer.hash = Some(outcome.hash);
                             if let Some(local_path) = outcome.local_path {
+                                // Saved as "name (2)" when the name was taken.
+                                if !outcome.finalized_in_cache
+                                    && !local_path.starts_with("content://")
+                                    && let Some(saved) = Path::new(&local_path).file_name()
+                                {
+                                    rec.transfer.name = saved.to_string_lossy().into_owned();
+                                }
                                 rec.transfer.local_path = Some(local_path);
                             }
                             if rec.transfer.direction == TransferDirection::Download {
@@ -3969,10 +3976,14 @@ impl TransferManager {
                         consecutive_cancelled_no_progress = 0;
                         continue;
                     }
-                    // Older versions refuse a colon in the name on every system.
+                    // Older versions refuse a colon on every system, and a disk in a format of
+                    // Windows refuses what Windows does.
                     let safe_name = windows_file_name(&base_name);
-                    if err.code == legion_link::proto::ErrorCode::InvalidArgs
-                        && safe_name != base_name
+                    if matches!(
+                        err.code,
+                        legion_link::proto::ErrorCode::InvalidArgs
+                            | legion_link::proto::ErrorCode::Failed
+                    ) && safe_name != base_name
                     {
                         let (next_path, next_name, next_n) = self
                             .resolve_unique_remote_path(
@@ -5184,7 +5195,7 @@ mod tests {
         pub(super) advertise_cap_if_exists: bool,
         /// What `meta.version` names as the system; Linux when empty.
         os: &'static str,
-        refuses_colons: bool,
+        refuses_colons: Option<ProtoCode>,
         race_create_after_stat: std::collections::HashSet<String>,
         race_create_on_put_finish: std::collections::HashSet<String>,
         cancel_after_put_commit: bool,
@@ -5406,10 +5417,9 @@ mod tests {
                                 exists,
                             )
                         };
-                        if path.contains(':') && remote.lock().unwrap().refuses_colons {
-                            let err = json!({
-                                "error": ErrorBody::new(ProtoCode::InvalidArgs, "colon")
-                            });
+                        let refusal = remote.lock().unwrap().refuses_colons;
+                        if let Some(code) = refusal.filter(|_| path.contains(':')) {
+                            let err = json!({ "error": ErrorBody::new(code, "colon") });
                             let _ = server_out.write_all(format!("{err}\n").as_bytes()).await;
                             let _ = server_out.shutdown().await;
                             return;
@@ -7203,28 +7213,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_download_is_listed_under_the_name_it_was_saved_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Mutex::new(MockRemoteState::default()));
+        let path = "/home/me/a.txt";
+        remote
+            .lock()
+            .unwrap()
+            .files
+            .insert(path.into(), b"a".to_vec());
+        let backend: Arc<dyn Backend> = Arc::new(MockBackend::new(remote));
+        let platform = Arc::new(MockPlatform::new(dir.path()));
+        let mgr = TransferManager::load_or_new(dir.path(), backend, platform.clone());
+        for name in ["a.txt", "a (2).txt"] {
+            let id = mgr
+                .enqueue_download("tower".into(), path.into(), None, None, None, false)
+                .await
+                .unwrap();
+            let done = wait_for_state(&mgr, &id, |s| s == TransferState::Done).await;
+            assert_eq!(done.name, name);
+            assert!(platform.downloads_dir.join(name).is_file());
+        }
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
     async fn an_upload_keeps_its_name_unless_the_machine_runs_windows() {
         let own = [".env", "Scan 10:20.pdf", r"a\b.txt"];
-        for (os, dir, expected) in [
-            ("linux", "/home/me/in", own),
+        let no_colon = [".env", "Scan 10_20.pdf", r"a\b.txt"];
+        let on_windows = [".env", "Scan 10_20.pdf", "a_b.txt"];
+        for (os, refuses_colons, dir, expected) in [
+            ("linux", None, "/home/me/in", own),
+            // An older version, and a disk in a format of Windows.
             (
-                "older linux",
+                "linux",
+                Some(ProtoCode::InvalidArgs),
                 "/home/me/in",
-                [".env", "Scan 10_20.pdf", r"a\b.txt"],
+                no_colon,
             ),
-            ("windows", "~/in", [".env", "Scan 10_20.pdf", "a_b.txt"]),
-            (
-                "windows",
-                r"C:\Users\me\in",
-                [".env", "Scan 10_20.pdf", "a_b.txt"],
-            ),
+            ("linux", Some(ProtoCode::Failed), "/home/me/in", no_colon),
+            ("windows", None, "~/in", on_windows),
+            ("windows", None, r"C:\Users\me\in", on_windows),
         ] {
             let local = tempfile::tempdir().unwrap();
             let src = local.path().join("source");
             fs::write(&src, b"bytes").unwrap();
             let remote = Arc::new(Mutex::new(MockRemoteState::default()));
             remote.lock().unwrap().os = os;
-            remote.lock().unwrap().refuses_colons = os.starts_with("older");
+            remote.lock().unwrap().refuses_colons = refuses_colons;
             let backend: Arc<dyn Backend> = Arc::new(MockBackend::new(Arc::clone(&remote)));
             let platform = Arc::new(MockPlatform::new(local.path()));
             *platform.picked_files.lock().unwrap() = own
