@@ -19,7 +19,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
 const UI_ROOT = path.join(REPO_ROOT, 'apps', 'ui');
 const ICONS_PATH = path.join(UI_ROOT, 'icons.js');
-const STYLES_PATH = path.join(UI_ROOT, 'styles.css');
+
+// The styles the app itself loads, in its order.
+const STYLESHEETS = fs
+  .readFileSync(path.join(UI_ROOT, 'index.html'), 'utf8')
+  .match(/<link rel="stylesheet"[^>]*>/g)
+  .join('\n  ');
 
 const RING_ICONS = new Set(['power', 'refresh', 'sync', 'skip-back-10', 'skip-fwd-10']);
 const CENTER_TOLERANCE_PX = 0.35;
@@ -130,7 +135,7 @@ function buildIconsPageHtml(symbols, theme = 'dark') {
 <head>
   <meta charset="utf-8" />
   <title>Legion UI Contact Sheet — Icons (${escapeHtml(theme)})</title>
-  <link rel="stylesheet" href="/styles.css" />
+  ${STYLESHEETS}
   <style>
     html, body { height: auto; min-height: 100%; }
     body { padding: 24px; background: var(--bg); color: var(--text); }
@@ -293,7 +298,7 @@ const BUTTON_SPECS = [
     mediaBackdrop: true,
     absentLabel: 'absent (no disabled state)',
     render: () =>
-      `<button type="button" class="btn icon player-center-btn main" aria-label="Play">${iconMarkup('play')}</button>`,
+      `<button type="button" class="btn icon player-center-btn primary-transport" aria-label="Play">${iconMarkup('play')}</button>`,
   },
   {
     id: 'btn-player-settings',
@@ -301,7 +306,7 @@ const BUTTON_SPECS = [
     note: 'Playback settings, with the speed when it is not 1× (player: absent when N/A)',
     mediaBackdrop: true,
     absentLabel: 'absent (no disabled state)',
-    render: () => 
+    render: () =>
       `<button type="button" class="btn icon player-btn player-settings-btn" aria-label="Playback settings"><span class="player-rate">1.5×</span>${iconMarkup('gear')}</button>`,
   },
   {
@@ -427,7 +432,7 @@ const BUTTON_SPECS = [
 
 function buildButtonsPageHtml(symbols, theme) {
   const rows = BUTTON_SPECS.map((spec) => {
-    const backdropCls = spec.mediaBackdrop ? ' cs-cell-dark' : '';
+    const backdropCls = spec.mediaBackdrop ? ' viewer cs-cell-dark' : '';
     const disabledCell = spec.absentLabel
       ? `<span class="cs-absent-slot">${escapeHtml(spec.absentLabel)}</span>`
       : spec.render({ state: 'disabled' });
@@ -449,7 +454,7 @@ function buildButtonsPageHtml(symbols, theme) {
 <head>
   <meta charset="utf-8" />
   <title>Legion UI Contact Sheet — Buttons (${escapeHtml(theme)})</title>
-  <link rel="stylesheet" href="/styles.css" />
+  ${STYLESHEETS}
   <style>
     html, body { height: auto; min-height: 100%; }
     body { padding: 24px; background: var(--bg); color: var(--text); }
@@ -490,18 +495,15 @@ function buildButtonsPageHtml(symbols, theme) {
     .cs-spec-note { font: 11.5px/1.35 var(--sans); color: var(--dim); margin-top: 2px; }
     .cs-cell { text-align: center; background: var(--bg); }
     .cs-cell-dark {
-      background: #0d0e10;
-      color: #eceef0;
-      --accent: #b6f24a;
-      --accent-ink: #11160a;
-      --press-surface: rgb(255 255 255 / 0.16);
+      position: static;
+      display: table-cell;
     }
     .cs-pair { display: inline-flex; gap: 8px; align-items: center; }
     .cs-seg { width: 150px; margin: 0 auto; }
     .cs-tabs { margin: 0; justify-content: center; }
     .cs-filters { justify-content: center; }
     .cs-bar4 { width: 170px; margin: 0 auto; }
-    .cs-viewer-bar { padding: 4px; background: none; }
+    .cs-viewer-bar { position: static; padding: 4px; background: none; }
     .cs-swipe-group { display: inline-flex; height: 44px; border-radius: 8px; overflow: hidden; }
     .cs-top-wrap { display: inline-flex; align-items: center; justify-content: center; }
     .cs-top-wrap .btn.icon.back { margin: 0; color: var(--dim); }
@@ -649,12 +651,11 @@ function buildReviewIndexHtml({ measurements, outDir }) {
 }
 
 async function startServer(pages) {
-  const stylesBuf = fs.readFileSync(STYLES_PATH);
   const server = http.createServer((req, res) => {
     const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
-    if (pathname === '/styles.css') {
+    if (STYLESHEETS.includes(`href="${pathname}"`)) {
       res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
-      res.end(stylesBuf);
+      res.end(fs.readFileSync(path.join(UI_ROOT, pathname)));
       return;
     }
     if (Object.prototype.hasOwnProperty.call(pages, pathname)) {

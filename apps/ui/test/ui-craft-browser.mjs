@@ -7,12 +7,21 @@
 //    clipping, and shape-matched focus rings hold on icon, dismiss, resume, and swipe controls.
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   browserTest,
   launchBrowser,
   startStaticUiServer,
+  UI_ROOT,
   waitForLayoutSettled,
 } from './browser-helpers.mjs';
+
+// The styles the app itself loads, in its order.
+const STYLESHEETS = fs
+  .readFileSync(path.join(UI_ROOT, 'index.html'), 'utf8')
+  .match(/<link rel="stylesheet"[^>]*>/g)
+  .join('\n  ');
 
 function buildButtonFixtureHtml() {
   const icon = (name) => `<svg aria-hidden="true"><use href="#i-${name}"></use></svg>`;
@@ -22,7 +31,7 @@ function buildButtonFixtureHtml() {
   <meta charset="utf-8" />
   <title>UI Craft Button Fixture</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/styles.css" />
+  ${STYLESHEETS}
 </head>
 <body style="padding:24px;display:grid;gap:14px;align-content:start;">
   <svg class="sprite" aria-hidden="true">
@@ -71,7 +80,7 @@ function buildButtonFixtureHtml() {
   <div class="viewer" style="position:static;display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:16px;border-radius:12px;">
     <button type="button" class="btn icon player-center-btn" data-kind="player-center-btn" aria-label="Back 10s">${icon('skip-back-10')}</button>
     <button type="button" class="btn icon player-center-btn primary-transport" data-kind="player-center-main" aria-label="Play">${icon('play')}</button>
-    <button type="button" class="btn icon player-btn player-settings-btn" data-kind="player-settings-btn"><span class="player-rate">1.5×</span>${icon('gear')}</button>
+    <button type="button" class="btn icon player-btn player-settings-btn" data-kind="player-settings-btn" data-uses-before="1" aria-label="Playback settings">${icon('gear')}</button>
     <button type="button" class="btn icon music-ctl-btn" data-kind="music-ctl-btn" data-uses-before="1" aria-label="Next">${icon('next')}</button>
     <button type="button" class="btn icon music-play-btn" data-kind="music-play-btn" aria-label="Play">${icon('play')}</button>
     <div class="player-resume-chip inline">
@@ -83,7 +92,7 @@ function buildButtonFixtureHtml() {
       <button type="button" class="ov-unreported" data-kind="ov-unreported"><span>Not reported by studio: fan speed</span></button>
       <a class="ov-pending" href="#" data-kind="ov-pending"><span>Restarting in 2 min</span></a>
     </div>
-    <div class="viewer-bar" style="padding:0;background:none;">
+    <div class="viewer-bar" style="position:static;padding:0;background:none;">
       <div class="bar4" style="width:180px;">
         <button type="button" data-kind="viewer-bar4-btn">${icon('download')}Download</button>
         <button type="button" disabled data-disabled-kind="viewer-bar4-disabled">${icon('download')}Open in…</button>
