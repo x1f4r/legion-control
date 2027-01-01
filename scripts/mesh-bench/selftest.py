@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""Check that the networks of the bench are what profiles.conf says, and that they go away again.
+
+    sudo scripts/mesh-bench/selftest.py [profile...]      these profiles, or all of them
+    sudo scripts/mesh-bench/selftest.py sizes cases       four machines; what a case can rely on
+    sudo scripts/mesh-bench/selftest.py kill              ends of runs and networks by force
+    sudo scripts/mesh-bench/selftest.py baseline          ssh, for comparison with the mesh
+
+Without an argument it does all of this, in about ten minutes. Rate, delay and loss have to be within
+10 % of the wanted value. It compares the network settings of the host before and after as well.
+Not for a machine that is busy: what it finds then is the other work.
+"""
+
+import contextlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+NET, RUN = str(HERE / "net.sh"), str(HERE / "run.sh")
+PROBE = ["python3", "-I", "/run/bench/lib/probe.py"]
+STATE, GROUPS = Path("/run/legion-probe-bench"), Path("/sys/fs/cgroup")
+TOLERANCE = 0.10
+MESH_PORT, WEB = "41414", "443"
+
+failures = []
+
+
+def check(right, text):
+    print(f"{'ok  ' if right else 'FAIL'}  {text}", flush=True)
+    if not right:
+        failures.append(text)
+
+
+def near(found, wanted, text, unit):
+    if not isinstance(found, int | float):
+        check(False, f"{text}: nothing measured, wanted {wanted:g} {unit}")
+        return
+    check(abs(found - wanted) <= wanted * TOLERANCE, f"{text}: {found:.2f} {unit}, wanted {wanted:g}")
+
+
+def run(*command, timeout=180):
+    return subprocess.run(command, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, check=False)
+
+
+def need(*command):
+    result = run(*command)
+    if result.returncode != 0:
+        sys.exit(f"{' '.join(command)} failed:\n{result.stdout}{result.stderr}")
+    return result.stdout
+
+
+def profiles():
+    found = {}
+    for line in (HERE / "profiles.conf").read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            name, rate, rtt, loss, _queue, way = line.split()
+            found[name] = {"rate": float(rate), "rtt": float(rtt), "loss": float(loss), "way": way}
+    return found
+
+
+# --- What must not change, and what must not stay ---------------------------------------------------
+
+
+def host_settings():
+    """The network settings of the host, without the counters and clocks in them."""
+    commands = {
+        "addresses": ["ip", "-o", "addr"],
+        "links": ["ip", "-o", "link"],
+        "routes": ["ip", "route", "show", "table", "all"],
+        "rules": ["ip", "rule"],
+        "firewall": ["nft", "-s", "list", "ruleset"],
+        "queues": ["tc", "qdisc", "show"],
+    }
+    found = {name: re.sub(r"(valid_lft|preferred_lft|expires) \S+", "", run(*command).stdout) for name, command in commands.items()}
+    for name in ("net/ipv4/ip_forward", "net/ipv4/tcp_congestion_control", "net/ipv6/conf/default/disable_ipv6", "kernel/hostname"):
+        with contextlib.suppress(OSError):
+            found[name] = Path("/proc/sys", name).read_text()
+    for name in ("hosts", "passwd", "shadow", "resolv.conf"):
+        found[name] = Path("/etc", name).read_bytes()
+    return found
+
+
+def namespaces():
+    """Every namespace some process of this system is in."""
+    found = set()
+    for process in Path("/proc").glob("[0-9]*"):
+        for kind in ("net", "mnt", "pid", "uts"):
+            with contextlib.suppress(OSError):
+                found.add(os.readlink(process / "ns" / kind))
+    return found
+
+
+def groups(name):
+    return list(GROUPS.glob(f"legion-probe-bench.{name}_*"))
+
+
+def busy(name):
+    """Whether the laptop of a network has something to do."""
+    with contextlib.suppress(OSError):
+        return any((group / "laptop" / "cgroup.procs").read_text().strip() for group in groups(name))
+    return False
+
+
+def leftovers(name):
+    mounts = [line for line in Path("/proc/self/mountinfo").read_text().splitlines() if "legion-bench" in line or "/run/bench" in line]
+    # Somebody else may be at work with a run of their own.
+    empty = [STATE] if STATE.exists() and not any(STATE.iterdir()) else []
+    return [str(path) for path in [STATE / name, *groups(name)] if path.exists()] + empty + mounts
+
+
+def wait_until(true, seconds=5.0):
+    end = time.monotonic() + seconds
+    while not true() and time.monotonic() < end:
+        time.sleep(0.05)
+    return true()
+
+
+class Network:
+    """A network that is up for as long as a `with` lasts."""
+
+    def __init__(self, profile, machines=2):
+        self.profile, self.machines = profile, machines
+
+    def __enter__(self):
+        before = namespaces()
+        need(NET, "up", self.profile, str(self.machines))
+        self.namespaces = namespaces() - before
+        self.keeper = (STATE / self.profile / "keeper").read_text().strip()
+        for name in need(NET, "exec", self.profile, "--root", "relay", "ls", "/run/netns").split():
+            self.namespaces.add(f"net:[{need(NET, 'exec', self.profile, '--root', 'relay', 'stat', '-Lc', '%i', f'/run/netns/{name}').strip()}]")
+        self.background = []
+        return self
+
+    def on(self, machine, *command, root=True):
+        result = run(NET, "exec", self.profile, *(["--root"] if root else []), machine, *command)
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            return {"failed": (result.stdout + result.stderr).strip()[-300:]}
+
+    def probe(self, machine, *arguments):
+        return self.on(machine, *PROBE, *arguments)
+
+    def start(self, machine, *command):
+        process = subprocess.Popen([NET, "exec", self.profile, "--root", machine, *command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        self.background.append(process)
+        return process
+
+    def serve(self, machine, *ports):
+        self.start(machine, *PROBE, "serve", *ports)
+        self.probe(machine, "wait", "127.0.0.1", ports[-1])
+
+    def __exit__(self, *_):
+        need(NET, "down", self.profile)
+        for process in self.background:
+            process.wait(10)
+
+
+def gone(network, text):
+    """Nothing of a network is left: no process, no namespace, no mount and no directory."""
+    still = lambda: (network.namespaces & namespaces()) or leftovers(network.profile)  # noqa: E731
+    check(not still() or wait_until(lambda: not still()), f"{text} leaves nothing behind{f': {still()}' if still() else ''}")
+
+
+# --- The profiles -----------------------------------------------------------------------------------
+
+
+def line_checks(network, name, wanted, client, server, part, port=WEB):
+    """Round trip, rate and loss between two places. `part` is their share of the way between two machines."""
+    way = f"{name}: {client} to {server}"
+    rtt, loss = wanted["rtt"] * part, 100 * (1 - (1 - wanted["loss"] / 100) ** part)
+    only_web = wanted["way"] == "web"
+    if only_web:
+        near(network.probe(client, "connect", server, port).get("rtt"), rtt, f"{way}, round trip by TCP", "ms")
+    else:
+        answer = run(NET, "exec", name, "--root", client, "ping", "-n", "-c", "60", "-i", "0.05", server).stdout
+        times = sorted(float(value) for value in re.findall(r"time=([\d.]+)", answer))
+        near(times[len(times) // 2] if times else None, rtt, f"{way}, round trip by ping", "ms")
+    for direction in ("up", "down"):
+        # Time to fill the line first: many round trips where they are long.
+        skip = 1 + rtt / 30
+        found = network.probe(client, "tcp", direction, server, port, str(skip + 4), str(skip))
+        if wanted["loss"]:
+            # TCP takes loss for a full line and slows down, so here it only has to get through.
+            check(found.get("mbits", 0) > 1, f"{way}, TCP {direction}: {found.get('mbits', found)} Mbit/s in spite of the loss")
+        else:
+            near(found.get("mbits"), wanted["rate"], f"{way}, TCP {direction}", "Mbit/s")
+        if only_web:
+            continue
+        packets = int(wanted["rate"] * 1.5e6 * 3 / 8 / 1242)
+        found = network.probe(client, "udp", direction, server, port, str(wanted["rate"] * 1.5), str(packets), "1200")
+        near(found.get("mbits"), wanted["rate"] * (1 - loss / 100), f"{way}, UDP {direction} with more than fits", "Mbit/s")
+        # Enough packets that chance alone stays well inside the 10 %.
+        packets = 100_000 if loss else 15_000
+        found = network.probe(client, "udp", direction, server, port, str(wanted["rate"] / 2), str(packets), "60")
+        lost = 100 * (1 - found["received"] / packets) if "received" in found else None
+        if loss:
+            near(lost, loss, f"{way}, UDP {direction} lost", "%")
+        else:
+            check(lost == 0, f"{way}, UDP {direction} lost: {lost if lost is not None else found} %, wanted none")
+
+
+def packet_sizes(network, name, server):
+    """Larger ones than a wire takes would be counted, delayed and lost in one piece."""
+
+    def sent():
+        device = network.on("laptop", "ip", "-j", "-s", "link", "show", "eth0")[0]
+        return [device["stats64"]["tx"][what] for what in ("bytes", "packets")]
+
+    before = sent()
+    network.probe("laptop", "tcp", "up", server, WEB, "1", "0.5")
+    size = (sent()[0] - before[0]) / max(1, sent()[1] - before[1])
+    check(1400 < size <= 1514, f"{name}: a full stream is sent in packets of {size:.0f} bytes")
+
+
+def routers_checks(network, name, way):
+    """Two machines behind a router each try to reach each other directly."""
+    sides = [("tower", "laptop"), ("laptop", "tower")]
+    asking = [
+        subprocess.Popen([NET, "exec", name, "--root", me, *PROBE, "punch", "relay", WEB, "3478", me, other], stdout=subprocess.PIPE, text=True)
+        for me, other in sides
+    ]
+    for (me, other), process in zip(sides, asking, strict=True):
+        found = json.loads(process.communicate(timeout=60)[0])
+        ports = {seen.split(":")[1] if seen else None for seen in found["seen"]}
+        check(found["relay"] is not None, f"{name}: {me} reaches the relay by UDP")
+        if way == "strict":
+            check(len(ports) == 2, f"{name}: the router of {me} takes another port for each destination: {found['seen']}")
+            check(found["heard"] is None, f"{name}: no UDP from {other} gets to {me} directly{', but it does: ' + found['heard'] if found['heard'] else ''}")
+        else:
+            check(ports == {MESH_PORT}, f"{name}: the router of {me} keeps the port: {found['seen']}")
+            check(found["heard"] is not None, f"{name}: UDP from {other} gets to {me} directly once both have tried")
+    network.serve("tower", "22")
+    check(network.probe("laptop", "connect", "tower", "22").get("open"), f"{name}: TCP port 22 of tower is open to others, for the ssh cases")
+
+
+def web_checks(network, name):
+    network.serve("relay", "53", "80", "8443")
+    for port in (WEB, "53", "3478"):
+        check(network.probe("relay", "ask", "relay", port).get("seen"), f"{name}: the relay itself gets answers on UDP port {port}")
+        check(network.probe("laptop", "ask", "relay", port) == {"seen": None}, f"{name}: laptop gets no answer on UDP port {port}")
+    for port in ("80", "8443"):
+        check(network.probe("relay", "connect", "relay", port).get("open"), f"{name}: the relay itself gets to TCP port {port}")
+        check(network.probe("laptop", "connect", "relay", port).get("open") is False, f"{name}: laptop does not get to TCP port {port}")
+    for machine in ("tower", "laptop"):
+        check(network.probe(machine, "connect", "relay", WEB).get("open"), f"{name}: {machine} gets to TCP port 443")
+    network.serve("tower", "22")
+    for port in ("22", WEB):
+        check(network.probe("laptop", "connect", "tower", port).get("open") is False, f"{name}: laptop does not get to TCP port {port} of tower")
+    answer = run(NET, "exec", name, "--root", "laptop", "ping", "-n", "-c", "3", "-i", "0.2", "-W", "1", "relay").stdout
+    check(" 0 received" in answer, f"{name}: ping gets no answer")
+
+
+def ticks(network, label):
+    return network.probe("tower", "ticks", "127.0.0.1", WEB, label)
+
+
+def move_checks(network, name):
+    network.start("laptop", *PROBE, "tick", "tower", WEB, "moving")
+    time.sleep(1)
+    addresses = [ticks(network, "moving")[-1][1]]
+    for there in ("there", "back"):
+        inside = need(NET, "exec", name, "laptop", "hostname", "-I").split()
+        start = time.monotonic()
+        need(NET, "move", name)
+        took = time.monotonic() - start
+        time.sleep(1.5)
+        arrived = [(at - start, address) for at, address in ticks(network, "moving") if at > start and address != addresses[-1]]
+        now = need(NET, "exec", name, "laptop", "hostname", "-I").split()
+        check(len(now) == 1 and now != inside, f"{name}: laptop moved {there}, from {inside} to {now} in {took * 1000:.0f} ms")
+        check(
+            arrived and arrived[0][0] < 1,
+            f"{name}: its packets come from another address, {arrived[0][1]}, {arrived[0][0] * 1000:.0f} ms after the start"
+            if arrived
+            else f"{name}: no packet came from another address",
+        )
+        if arrived:
+            addresses.append(arrived[0][1])
+    check(len(addresses) == 3 and addresses[0] == addresses[2] != addresses[1], f"{name}: the addresses others see are {addresses}")
+
+
+def sleep_checks(network, name):
+    network.start("laptop", *PROBE, "tick", "tower", WEB, "sleeping")
+    network.serve("laptop", WEB)
+    time.sleep(0.5)
+    before = network.probe("tower", "connect", "laptop", WEB)
+    processes = need(NET, "exec", name, "laptop", "pgrep", "-f", "probe.py")
+    need(NET, "sleep", name, "laptop")
+    asleep = time.monotonic()
+    time.sleep(0.5)
+    during = network.probe("tower", "connect", "laptop", WEB)
+    answer = run(NET, "exec", name, "--root", "tower", "ping", "-n", "-c", "5", "-i", "0.2", "-W", "1", "laptop").stdout
+    time.sleep(max(0, asleep + 3 - time.monotonic()))
+    need(NET, "wake", name, "laptop")
+    awake = time.monotonic()
+    time.sleep(1)
+    times = [at for at, _ in ticks(network, "sleeping")]
+    # Packets that were on their way still arrive.
+    still = [at for at in times if asleep + 0.2 < at < awake]
+    again = [at - awake for at in times if at >= awake - 0.05]
+    check(before.get("open") and during.get("open") is False and " 0 received" in answer, f"{name}: a machine that sleeps does not answer")
+    check(not still, f"{name}: its programs stand still for {awake - asleep:.1f} s{f', but {len(still)} packets came' if still else ''}")
+    check(again and again[0] < 1, f"{name}: they go on {again[0] * 1000:.0f} ms after it wakes" if again else f"{name}: they do not go on")
+    after = need(NET, "exec", name, "laptop", "pgrep", "-f", "probe.py")
+    check(processes == after, f"{name}: they are the same processes as before")
+    check(network.probe("tower", "connect", "laptop", WEB).get("open"), f"{name}: and it answers again")
+
+
+def check_profile(name, wanted):
+    way = wanted["way"]
+    network = Network(name)
+    with network:
+        need(NET, "up", name)
+        check((STATE / name / "keeper").read_text().strip() == network.keeper, f"{name}: a second `up` keeps the network that is there")
+        network.serve("relay", WEB, "3478")
+        if way in ("nat", "strict", "web"):
+            server, part = "relay", 1 / 2
+        else:
+            server, part = "tower", 1
+            network.serve("tower", WEB)
+        packet_sizes(network, name, server)
+        line_checks(network, name, wanted, "laptop", server, part)
+        if way in ("nat", "strict"):
+            routers_checks(network, name, way)
+        if way == "web":
+            web_checks(network, name)
+        if way == "move":
+            move_checks(network, name)
+        if name == "sleep":
+            sleep_checks(network, name)
+    gone(network, f"{name}: `down`")
+    need(NET, "down", name)
+    gone(network, f"{name}: a second `down`")
+
+
+def check_sizes():
+    """Four machines all reach each other, on a local network and through their routers."""
+    for name in ("lan", "wan"):
+        network = Network(name, 4)
+        with network:
+            machines = ["tower", "laptop", "pi", "nas", "relay"]
+            silent = [
+                f"{one} to {other}"
+                for one in machines
+                for other in machines
+                if run(NET, "exec", name, "--root", one, "ping", "-n", "-c", "2", "-i", "0.2", "-W", "1", other).returncode
+            ]
+            check(not silent, f"{name}: four machines and the relay reach each other{f', but not {silent}' if silent else ''}")
+            check(need(NET, "exec", name, "pi", "hostname").strip() == "pi", f"{name}: a machine has its own host name")
+            account = need(NET, "exec", name, "pi", "sh", "-c", "id -un; echo ~; ls -A ~").split()
+            check(account == ["me", "/run/me", "tmp"], f"{name}: the account is `me` with an empty home: {account}")
+        gone(network, f"{name} with four machines: `down`")
+
+
+CASES = {
+    "untidy": """
+case_setup() {
+  echo "this is not a result"
+  on laptop touch left-behind
+  on laptop sh -c 'echo "$0"' "a home"
+  start laptop sleeper sleep 1000
+  bring /bin/true left-behind-too
+  start_root tower server python3 -I "$B/lib/probe.py" serve 443
+  wait_tcp laptop tower 443
+}
+case_run() {
+  # 2000 packets with 1200 bytes of content, 28 of UDP and IP, and a little talk around them.
+  on laptop python3 -I "$B/lib/measure.py" command --runs 2 -- python3 -I "$B/lib/probe.py" udp up tower 443 20 2000 1200 |
+    report time ms sent B received B
+  net_move laptop
+  net_sleep tower
+}
+""",
+    "tidy": """
+case_run() {
+  local left=0
+  if [[ "$(ls -A "$B/home/laptop") $(ls "$B/bin")" != "tmp " ]]; then left=1; fi
+  if on laptop pgrep -u me sleep; then left=2; fi
+  if [[ "$(on laptop hostname -I) $(address_of laptop)" != "192.168.10.12  192.168.10.12" ]]; then left=3; fi
+  on laptop ping -n -c 3 -i 0.2 tower >&2 || left=4
+  if [[ "$SETTING" != "a value" ]]; then left=5; fi
+  echo "$left" | report left times
+}
+""",
+    "fails": """
+case_run() {
+  echo 1 | report early ms
+  start laptop talker sh -c 'echo the last words; sleep 1000'
+  sleep 0.2
+  false
+  echo 2 | report late ms
+}
+""",
+    "elsewhere": """
+case_profiles() { [[ "$PROFILE" == lan ]]; }
+case_run() { echo 1 | report never ms; }
+""",
+}
+
+
+def check_cases():
+    """What README.md promises to somebody who writes a case, with cases beside the real ones."""
+    with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="legion-probe-bench-") as directory:
+        bench = Path(directory, "bench")
+        shutil.copytree(HERE, bench)
+        for name, text in CASES.items():
+            Path(bench, "cases", f"{name}.sh").write_text(text)
+        command = str(bench / "run.sh")
+
+        result = run(command, "move", "untidy", "tidy", "SETTING=a value")
+        rows = {}
+        with contextlib.suppress(ValueError):
+            rows = {(row["case"], row["metric"]): row for row in map(json.loads, result.stdout.splitlines())}
+        check(result.returncode == 0 and len(rows) == 4, f"cases: two in a row print 4 results and nothing else{'' if len(rows) == 4 else ': ' + result.stdout + result.stderr}")
+        sent = rows.get(("untidy", "sent"), {}).get("max", 0)
+        check(2_456_000 < sent < 2_462_000, f"cases: 2,456,000 bytes of UDP are counted as {sent:,} with what goes around them")
+        left = rows.get(("tidy", "left"), {}).get("max")
+        check(left == 0, f"cases: the second finds homes, programs and the network as new, and its setting{f' (check {left} in it failed)' if left else ''}")
+
+        result = run(command, "move", "fails")
+        check(result.returncode == 1 and not result.stdout, f"cases: one that fails ends with {result.returncode} and without a result")
+        check("the last words" in result.stderr, "cases: and shows what its programs have said")
+        result = run(command, "move", "elsewhere")
+        check(result.returncode == 3 and not result.stdout, f"cases: one that cannot run in the profile ends with {result.returncode}")
+        with (bench / "profiles.conf").open("a") as file:
+            file.write("broken  fast  21  0  100  public\n")
+        result = run(str(bench / "net.sh"), "up", "broken")
+        check(result.returncode == 1 and "failed at line" in result.stderr, "cases: a network that cannot be built says where it failed")
+        check(not leftovers("broken"), "cases: and leaves nothing behind")
+        for wrong in (["nowhere", "tidy"], ["move", "nothing"], ["move", "tidy", "MACHINES=5"], ["move"]):
+            result = run(command, *wrong)
+            check(result.returncode in (1, 2) and not result.stdout and result.stderr, f"cases: run.sh {' '.join(wrong)} is refused")
+
+
+# --- Ends by force ----------------------------------------------------------------------------------
+
+
+def check_kills():
+    before = namespaces()
+    bench = subprocess.Popen([RUN, "wan", "ssh-shared", "RUNS=100000"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    name = f"wan.{bench.pid}"
+    running = wait_until(lambda: busy(name), 20)
+    time.sleep(1)
+    network = Network(name)
+    network.namespaces = namespaces() - before
+    check(running and len(network.namespaces) > 3, f"kill: a run is under way in {len(network.namespaces)} namespaces")
+    bench.send_signal(signal.SIGKILL)
+    bench.wait()
+    start = time.monotonic()
+    gone(network, "kill: a run that is killed")
+    check(time.monotonic() - start < 3, f"kill: within {time.monotonic() - start:.1f} s")
+
+    bench = subprocess.Popen([RUN, "wan", "ssh-shared", "RUNS=100000"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    network = Network(f"wan.{bench.pid}")
+    wait_until(lambda: busy(f"wan.{bench.pid}"), 20)
+    network.namespaces = namespaces() - before
+    bench.send_signal(signal.SIGTERM)
+    status = bench.wait(10)
+    gone(network, "kill: a run that is told to stop")
+    check(status == 143, f"kill: and it ends with {status}")
+
+    for victim in ("keeper", "supervisor"):
+        network = Network("wan")
+        with network:
+            os.kill(int((STATE / "wan" / victim).read_text()), signal.SIGKILL)
+            ended = wait_until(lambda: not network.namespaces & namespaces())
+            check(ended, f"kill: without its {victim} a network is gone")
+        gone(network, f"kill: `down` after the {victim} was killed")
+
+    # Often enough to meet what goes wrong only now and then.
+    for _ in range(20):
+        need(NET, "up", "move", "4")
+        need(NET, "exec", "move", "laptop", "true")
+        need(NET, "down", "move")
+    network = Network("move")
+    network.namespaces = {name for name in namespaces() - before if name.startswith(("net:", "pid:"))} & bench_namespaces()
+    gone(network, "kill: up and down 20 times")
+
+    # While it is being built, at several moments.
+    for moment in (0.0, 0.05, 0.1, 0.2, 0.3):
+        up = subprocess.Popen([NET, "up", "wan"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        supervisor = STATE / "wan" / "supervisor"
+        wait_until(lambda file=supervisor: file.exists() and file.read_text().strip(), 5)
+        time.sleep(moment)
+        os.kill(int(supervisor.read_text()), signal.SIGKILL)
+        up.wait(60)
+        need(NET, "down", "wan")
+        network = Network("wan")
+        network.namespaces = {name for name in namespaces() - before if name.startswith(("net:", "pid:"))} & bench_namespaces()
+        gone(network, f"kill: a network whose supervisor is killed {moment * 1000:.0f} ms after it began")
+
+
+def bench_namespaces():
+    """The namespaces of processes that are the bench's own, by their command line."""
+    found = set()
+    for process in Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            if b"__keep" in (process / "cmdline").read_bytes():
+                found |= {os.readlink(process / "ns" / kind) for kind in ("net", "pid")}
+    return found
+
+
+def baseline():
+    print("The base line: ssh as it is, for comparison with the mesh.")
+    expected = {
+        "ssh-cold": "near 330 ms at 21 ms round trip",
+        "ssh-shared": "near 49 ms at 21 ms round trip",
+        "ssh-ctrl-c": "619 to 836 ms at 10 Mbit/s and 100 ms round trip",
+    }
+    for profile, cases in (("wan", ["ssh-cold", "ssh-shared"]), ("dsl", ["ssh-ctrl-c"])):
+        result = run(RUN, profile, *cases, timeout=400)
+        check(result.returncode == 0, f"baseline: {' and '.join(cases)} ran in the profile {profile}")
+        if result.returncode:
+            print(result.stderr)
+        for line in result.stdout.splitlines():
+            row = json.loads(line)
+            print(line)
+            if row["unit"] == "ms":
+                print(f"      {row['case']}: {row['p50']:.0f} ms; measured before the mesh was designed: {expected[row['case']]}")
+
+
+def main(names):
+    sys.stdout.reconfigure(line_buffering=True)
+    if os.geteuid() != 0:
+        sys.exit("selftest.py: this needs root: sudo scripts/mesh-bench/selftest.py")
+    wanted = profiles()
+    extra = {"sizes": check_sizes, "cases": check_cases, "kill": check_kills, "baseline": baseline}
+    names = names or [*wanted, *extra]
+    if unknown := [name for name in names if name not in wanted and name not in extra]:
+        sys.exit(f"selftest.py: unknown: {', '.join(unknown)}; there are: {', '.join([*wanted, *extra])}")
+    if up := need(NET, "list").split():
+        sys.exit(f"selftest.py: somebody uses the network {', '.join(up)}; take it down first: net.sh down")
+    before = host_settings()
+    try:
+        for name in names:
+            if name in extra:
+                extra[name]()
+            else:
+                check_profile(name, wanted[name])
+    finally:
+        run(NET, "down")
+    after = host_settings()
+    changed = [name for name in before if before[name] != after[name]]
+    check(not changed, f"the network settings of the host are as before{f', but not {changed}' if changed else ''}")
+    print(f"{len(failures)} failed" if failures else "all passed")
+    sys.exit(bool(failures))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
