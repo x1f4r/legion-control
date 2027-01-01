@@ -151,6 +151,12 @@ pub const HEARTBEAT: Duration = Duration::from_secs(10);
 /// line that cannot be written is how it learns that nobody waits for it any more.
 const PATCH_HEARTBEAT: Duration = Duration::from_secs(1);
 
+/// [`HEARTBEAT`] of a `put` of a whole file. Released apps give up at the 61st of these lines, and
+/// until now there was one every 10 seconds. There is one more now, with which a `put` asks whether
+/// the file is still wanted. At 11 seconds that is no more in all than it was from the 100th second
+/// on: 55 instead of 60 after the 10 minutes that those apps wait at most.
+const PUT_HEARTBEAT: Duration = Duration::from_secs(11);
+
 /// Maximum time a relayed stream waits between messages or data chunks from its downstream target.
 pub const DEFAULT_RELAY_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -3096,10 +3102,9 @@ fn put<R: Read + Send + 'static, W: Write>(
         Some(ranges) => ranges_len(&ranges_from(ranges, offset)),
         None => size - offset,
     };
-    // Released apps take at most 60 of these while they wait for a whole file to be placed.
     let every = match ranges {
         Some(_) => PATCH_HEARTBEAT,
-        None => HEARTBEAT,
+        None => PUT_HEARTBEAT,
     };
     let outcome = feed_while_wanted(
         input,
@@ -5528,6 +5533,16 @@ mod tests {
         case_insensitive: true,
         unicode_normalizing: true,
     };
+
+    /// Released apps count these lines over all of a `put`, its upload included, and give up at the
+    /// 61st. A node that wrote one every 10 seconds, and did not ask, set the measure.
+    #[test]
+    fn a_put_that_asks_is_no_more_often_busy_than_one_that_did_not() {
+        for seconds in 100..3600 {
+            let now = seconds / PUT_HEARTBEAT.as_secs() + 1;
+            assert!(now <= seconds / 10, "{now} lines in {seconds} seconds");
+        }
+    }
 
     #[test]
     fn classify_same_entry_covers_case_normalization_identities_and_aliases() {

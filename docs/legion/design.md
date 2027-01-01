@@ -160,10 +160,10 @@ as an answer. So the file can still be replaced when it comes to be placed
   lines on may take the question for that long.
 - through a relay, up to a second later than that: it looks every 0.1 seconds whether its caller is
   there, and then gives the connection to the next node up to 0.6 seconds to end. One on Windows
-  cannot look and learns it when it passes on a line: after up to a second of a `patch` or 10 of a
+  cannot look and learns it when it passes on a line: after up to a second of a `patch` or 11 of a
   `put`, or not before the file is placed.
 - when whoever runs the transfer is killed itself, so that it cannot stop its `ssh`: until the next
-  line is due, which is a second for a `patch` and 10 for a `put`.
+  line is due, which is a second for a `patch` and 11 for a `put`.
 - when the connection is lost without the other node being told, until its system gives up on it.
 - when somebody touches the partial file while the question is open: for as long as it then takes to
   hash it once more, after which nobody is asked again.
