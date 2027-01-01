@@ -1,5 +1,6 @@
 // Native app link: calls the Tauri 2 shell through window.__TAURI__.core.invoke and Channel.
 
+import { dropBrowserHabits } from '../lib/browser-habits.js';
 import {
   isRealMachineName,
   LOCAL_PIPE_CONNECTION,
@@ -149,6 +150,7 @@ export function createAppLink() {
   const unsupportedContentMachines = new Set();
   const contentSupportListeners = new Set();
   let hasLocalPipe = false;
+  if (!iosPlatform && !androidPlatform && tauriCore() && window.addEventListener) dropBrowserHabits();
   let localPipeNode = null;
   const appResumeListeners = new Set();
   const appSuspendListeners = new Set();
