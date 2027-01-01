@@ -304,7 +304,7 @@ impl McpDoor {
             )
         };
         format!(
-            "Legion gives you the tools of the machine it runs on, and through `on` those of the other machines it can reach. {whoami}: it says who you act as here, your role, the directories file tools are confined to, and the tools you may use. {on}: a machine's name, a list of names, or \"all\"; leave it out to act on this machine. A long list in an answer comes as a table, and the answer says how to read it. A failed call returns a JSON error object with a `code` to branch on and, usually, a `hint` saying what to do."
+            "Legion gives you the tools of the machine it runs on, and through `on` those of the other machines it can reach. {whoami}: it says who you act as here, your role, the directories file tools are confined to, and the tools you may use. {on}: a machine's name, a list of names, or \"all\"; leave it out to act on this machine. Long lists in an answer may come as tables, and the answer then says how to read them. A failed call returns a JSON error object with a `code` to branch on and, usually, a `hint` saying what to do."
         )
     }
 

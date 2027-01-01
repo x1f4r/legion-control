@@ -100,9 +100,9 @@ the tool's own form when
 - the tool's own data has an object with `rows`, as the answer of a database has, or a field called
   `tables`. So wherever the text in `tables` is, an object with `rows` is a table of this kind.
 
-A program that reads answers over MCP therefore has to look whether
-`tables` is there. The command line (`--json`) and the HTTP API always give the plain form, which is
-what the rest of this documentation shows.
+A program that reads answers over MCP therefore has to look whether `tables` is there. The command
+line (`--json`) and the HTTP API always give the plain form, which is what the rest of this
+documentation shows.
 
 A table makes each entry smaller, not the number of entries. For a directory of thousands, ask for
 less: `limit` and `offset` of `fs.list` page through it, and `fs.find` with `name`, `glob` or
