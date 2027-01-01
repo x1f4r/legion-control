@@ -118,7 +118,8 @@ emit `{"protocol": 1}` without `capabilities`) so both ends agree on the protoco
 optional stream capabilities before bulk bytes move (waiting up to 60 seconds for the handshake and
 first reply, and 120 seconds between messages or chunks, except active `tunnel` pipes which have no
 idle timeout). While an operation works on something long
-it writes `{"busy": true}` every 10 seconds where a reply line is awaited:
+it writes `{"busy": true}` every 10 seconds (every second during a `put` with `ranges`) where a
+reply line is awaited:
 
 | `op` | Header | Then |
 | --- | --- | --- |
@@ -132,6 +133,15 @@ it writes `{"busy": true}` every 10 seconds where a reply line is awaited:
 | `delete` | `{protocol, op, root, names: […]}` | `{removed, skipped}` on stdout |
 | `relay` | `{protocol, op, on, request, as?, hops?}` | forwards the inner direct stream `request` to fleet machine `on` (serving locally when `on` names this node); the relay checks the caller's principal against its own policy without checking paths, then passes that principal on so the target enforces its own policy and path confinement; bounded buffers, hop cap, heartbeat pass-through, and audit logs on both nodes |
 | `tunnel` | `{protocol, op, as}` | accepts no destination fields; connects only to this node's own `sshd` (see below), replies `{"tunnel": true}` on stdout, then copies raw bytes bidirectionally with bounded buffers, live revocation checks, and no idle timeout |
+
+A `put` replaces nothing once its sender has gone away, which can be long after the last byte
+arrived: what is left is to copy the rest of an old file, to sync and to hash. The node stops when it
+sees its output closed or cannot write a `busy` line, and asks once more right before it places the
+file, by writing one unless a whole file took less than a second. What had arrived stays as the
+partial file, so the next `put` of the same file continues from it, and only places it when it was
+complete. Two cases remain: the moment between that question and the rename, and a connection that
+is lost without either end being told, which looks alive until the system gives up on it. On
+Windows, which cannot see that an output was closed, a whole file sent through a relay is a third.
 
 The file operations are the same permission-checked operations as the `fs.*` tools (`fs.read` for
 `manifest`, `stat`, `blocks`, `get` and `pack`; `fs.write` for `put` and `unpack`; `fs.remove` for

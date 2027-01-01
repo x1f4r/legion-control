@@ -17,7 +17,8 @@
 //! before it and tell a refusal (`{"error": …}`) from data. While an operation works on something
 //! long (hashing a large file, listing a large tree, verifying what it received), it writes
 //! `{"busy": true}` every [`HEARTBEAT`] where a line is awaited, so a reader can give up on
-//! silence without giving up on work:
+//! silence without giving up on work. A line that cannot be written also tells a `put` that whoever
+//! sent the file is gone, and then it leaves the old file where it is:
 //!
 //! | `op` | Header | Reply |
 //! | --- | --- | --- |
@@ -48,7 +49,7 @@ use std::fs::{self, FileTimes};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -70,8 +71,8 @@ use legion_xfer::blocks::{
 };
 pub use legion_xfer::recover_pending_renames;
 use legion_xfer::{
-    CaseCollision, Entry, EntryKind, Hash, IfExists, ManifestOptions, PlacedFileMeta, PutSession,
-    RenameRecoveryScope, RenamedEntry, SkippedEntry, StreamCheckedError, Timestamp,
+    CaseCollision, Entry, EntryKind, Hash, IfExists, ManifestOptions, PlacedFileMeta, PutQuestions,
+    PutSession, RenameRecoveryScope, RenamedEntry, SkippedEntry, StreamCheckedError, Timestamp,
     case_insensitive, case_insensitive_in_dir, directory_contains_exact_name, move_no_replace_safe,
     pending_renames_dir, probe_dir_name_behavior, recover_pending_renames_checked,
     rename_intent_key, resolve_relative_path, unicode_normalizing, unicode_normalizing_in_dir,
@@ -138,6 +139,14 @@ pub const STREAM_CAPABILITIES: [&str; 6] = [
 
 /// How often an operation at work on something long says so, where a reply line is awaited.
 pub const HEARTBEAT: Duration = Duration::from_secs(10);
+
+/// [`HEARTBEAT`] of a `put` with `ranges`. It works on long after the last byte has arrived, and a
+/// line that cannot be written is how it learns that nobody waits for it any more.
+const PATCH_HEARTBEAT: Duration = Duration::from_secs(1);
+
+/// A `put` of a whole file that said nothing for this long asks before it places the file whether
+/// anybody still listens. A shorter one answers with just the lines it always did.
+const QUIET_PUT: Duration = Duration::from_secs(1);
 
 /// Maximum time a relayed stream waits between messages or data chunks from its downstream target.
 pub const DEFAULT_RELAY_READ_TIMEOUT: Duration = Duration::from_secs(120);
@@ -828,7 +837,8 @@ pub struct StreamServeOptions {
     /// ends a `keep_open` session cleanly.
     pub shutdown: Option<CancellationToken>,
     /// Optional signal cancelled when the upstream client closes its read side before the stream
-    /// ends, allowing relayed streams blocked on a stuck target to tear down promptly.
+    /// ends, allowing relayed streams blocked on a stuck target to tear down promptly, and a `put`
+    /// that has all it needs to leave the old file alone.
     pub client_gone: Option<CancellationToken>,
     /// Maximum time a relayed stream waits between messages or data chunks from its downstream
     /// target before failing both sides with `timeout`.
@@ -2283,7 +2293,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             host,
             config,
             grant,
-            pairing_id,
+            options,
             &path,
             size,
             &hash,
@@ -2833,7 +2843,7 @@ fn put<R: Read + Send + 'static, W: Write>(
     host: &Host,
     config: &Arc<ConfigStore>,
     grant: &Grant,
-    pairing_id: Option<&str>,
+    options: &StreamServeOptions,
     path: &str,
     size: u64,
     hash: &str,
@@ -2906,7 +2916,7 @@ fn put<R: Read + Send + 'static, W: Write>(
         host,
         Arc::clone(config),
         grant,
-        pairing_id,
+        options.pairing_id.as_deref(),
         "fs.write",
         Effect::Write,
         target.clone(),
@@ -2957,18 +2967,30 @@ fn put<R: Read + Send + 'static, W: Write>(
         Some(ranges) => ranges_len(&ranges_from(ranges, offset)),
         None => size - offset,
     };
-    let outcome = feed(
+    let (every, quiet) = match ranges {
+        Some(_) => (PATCH_HEARTBEAT, Duration::ZERO),
+        None => (HEARTBEAT, QUIET_PUT),
+    };
+    let outcome = feed_while_wanted(
         input,
         Some(expected),
         output,
         Some(check.clone()),
-        move |fed| {
+        Listening {
+            every,
+            quiet,
+            client_gone: options.client_gone.clone(),
+        },
+        move |fed, listener| {
             let patched = patch.is_some();
             let whole: Box<dyn Read> = match patch {
                 Some((ranges, old)) => Box::new(PatchedReader::new(old, fed, ranges, offset, size)),
                 None => Box::new(fed),
             };
-            let guarded = RecheckingReader::new(whole, check_for_feed.clone());
+            let guarded = WhileWanted {
+                inner: RecheckingReader::new(whole, check_for_feed.clone()),
+                listener: &listener,
+            };
             let mut policy_err: Option<ErrorBody> = None;
             let check_target = |candidate: &Path| {
                 if let Err(err) = grant_for_check
@@ -2990,18 +3012,28 @@ fn put<R: Read + Send + 'static, W: Write>(
                 }
                 Ok(())
             };
-            let res = if patched {
-                session.finish_patched(hash, guarded, mode, check_target, &mut || {
-                    check_for_feed
-                        .verify()
-                        .map_err(|source| legion_xfer::Error::PermissionDenied {
-                            path: asked_for.clone(),
-                            source,
-                        })
-                })
-            } else {
-                session.finish(hash, guarded, mode, check_target)
+            let mut still_allowed = || {
+                check_for_feed
+                    .verify()
+                    .map_err(|source| legion_xfer::Error::PermissionDenied {
+                        path: asked_for.clone(),
+                        source,
+                    })
             };
+            let mut still_wanted = || {
+                delay_placing_in_tests(&listener);
+                listener.ask().map_err(legion_xfer::Error::from)
+            };
+            let res = session.finish_asking(
+                hash,
+                guarded,
+                mode,
+                check_target,
+                PutQuestions {
+                    may_read: patched.then_some(&mut still_allowed),
+                    still_wanted: Some(&mut still_wanted),
+                },
+            );
             if let Some(denied) = check_for_feed.take_denied() {
                 return Err(denied);
             }
@@ -3047,6 +3079,21 @@ fn put<R: Read + Send + 'static, W: Write>(
             mtime: placed_mtime,
         },
     )
+}
+
+/// Holds back a debug build that a test asked to, until whoever sent the file is known to be gone.
+fn delay_placing_in_tests(listener: &Listener) {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("LEGION_TEST_PUT_PLACE_DELAY_MS")
+        && let Ok(ms) = raw.trim().parse()
+    {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while listener.check().is_ok() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = listener;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5013,6 +5060,85 @@ fn feed<R: Read + Send + 'static, W: Write, T: Send>(
     check: Option<StreamAuthCheck>,
     work: impl FnOnce(Fed) -> T + Send,
 ) -> Result<T, Failure> {
+    let listening = Listening {
+        every: HEARTBEAT,
+        quiet: QUIET_PUT,
+        client_gone: None,
+    };
+    feed_while_wanted(input, limit, output, check, listening, |fed, _| work(fed))
+}
+
+/// How [`feed_while_wanted`] finds out whether the other end still listens.
+struct Listening {
+    /// How often it is told that the work goes on.
+    every: Duration,
+    /// How long ago it may have been told something for [`Listener::ask`] to take its word for it.
+    quiet: Duration,
+    /// Cancelled when the other end is seen to close the stream.
+    client_gone: Option<CancellationToken>,
+}
+
+/// What work that [`feed_while_wanted`] runs knows about the end that waits for its answer.
+#[derive(Clone)]
+struct Listener {
+    /// Set when a line could not be written.
+    lost: Arc<AtomicBool>,
+    client_gone: Option<CancellationToken>,
+    /// Asks the thread that writes to say something now, and to answer whether that went well.
+    asks: mpsc::Sender<mpsc::Sender<()>>,
+}
+
+impl Listener {
+    /// Fails once the other end is known to be gone.
+    fn check(&self) -> io::Result<()> {
+        let closed = self
+            .client_gone
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled);
+        if closed || self.lost.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "whoever sent the file went away before it was in place",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::check`], but finds out.
+    fn ask(&self) -> io::Result<()> {
+        let (answer, answered) = mpsc::channel();
+        // No answer means that the thread stopped writing, which it notes before it does.
+        if self.asks.send(answer).is_ok() {
+            let _ = answered.recv();
+        }
+        self.check()
+    }
+}
+
+/// Ends the input with an error once nobody listens for the result any more. Most of what it reads
+/// can come from a file on this node, so that the input has ended says nothing.
+struct WhileWanted<'a, R> {
+    inner: R,
+    listener: &'a Listener,
+}
+
+impl<R: Read> Read for WhileWanted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.listener.check()?;
+        self.inner.read(buf)
+    }
+}
+
+/// [`feed`] for work that is to stop, and can ask, when nobody listens for its result any more.
+/// The thread scope waits for the work whatever happens to the stream, so it has to know itself.
+fn feed_while_wanted<R: Read + Send + 'static, W: Write, T: Send>(
+    input: &mut Option<BufReader<R>>,
+    limit: Option<u64>,
+    output: &mut W,
+    check: Option<StreamAuthCheck>,
+    listening: Listening,
+    work: impl FnOnce(Fed, Listener) -> T + Send,
+) -> Result<T, Failure> {
     let Some(mut reader) = input.take() else {
         return Err(Failure::Reply(ErrorBody::new(
             ErrorCode::Internal,
@@ -5058,18 +5184,71 @@ fn feed<R: Read + Send + 'static, W: Write, T: Send>(
         }
         drop(chunks);
     });
+    let (asks, asked) = mpsc::channel();
+    let listener = Listener {
+        lost: Arc::new(AtomicBool::new(false)),
+        client_gone: listening.client_gone,
+        asks,
+    };
+    let lost = Arc::clone(&listener.lost);
     std::thread::scope(|scope| {
-        let (done, finished) = mpsc::channel();
-        scope.spawn(move || {
-            let _ = done.send(work(Fed {
+        let worker = scope.spawn(move || {
+            let fed = Fed {
                 chunks: fed,
                 chunk: Vec::new(),
                 at: 0,
                 check,
-            }));
+                listener: listener.clone(),
+            };
+            work(fed, listener)
         });
-        wait_for(&finished, output)
+        let listened = listen(asked, listening.every, listening.quiet, &lost, output);
+        let done = worker.join();
+        listened?;
+        done.map_err(|_| Failure::Reply(stopped_without_an_answer()))
     })
+}
+
+/// Says that the work goes on, `every` so often and when it asks, until it drops its end of `asked`
+/// or a line cannot be written.
+fn listen<W: Write>(
+    asked: Receiver<mpsc::Sender<()>>,
+    every: Duration,
+    quiet: Duration,
+    lost: &AtomicBool,
+    output: &mut W,
+) -> Result<(), Failure> {
+    let mut said = Instant::now();
+    loop {
+        let answer = match asked.recv_timeout(every.saturating_sub(said.elapsed())) {
+            Ok(answer) if said.elapsed() < quiet => {
+                let _ = answer.send(());
+                continue;
+            }
+            Ok(answer) => Some(answer),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        // Before `asked` and `answer` are dropped, which is all that whoever asks gets to see.
+        say_busy(output).inspect_err(|_| lost.store(true, Ordering::SeqCst))?;
+        said = Instant::now();
+        if let Some(answer) = answer {
+            let _ = answer.send(());
+        }
+    }
+}
+
+fn say_busy<W: Write>(output: &mut W) -> Result<(), Failure> {
+    line(output, &json!({"busy": true}))
+        .and_then(|()| flush_retry(output))
+        .map_err(|error| Failure::Raw(gone(&error)))
+}
+
+fn stopped_without_an_answer() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Internal,
+        "The stream operation stopped without an answer.",
+    )
 }
 
 /// Waits for work to finish, saying it is busy every [`HEARTBEAT`].
@@ -5077,16 +5256,9 @@ fn wait_for<W: Write, T>(finished: &Receiver<T>, output: &mut W) -> Result<T, Fa
     loop {
         match finished.recv_timeout(HEARTBEAT) {
             Ok(result) => return Ok(result),
-            Err(RecvTimeoutError::Timeout) => {
-                line(output, &json!({"busy": true}))
-                    .and_then(|()| flush_retry(output))
-                    .map_err(|error| Failure::Raw(gone(&error)))?;
-            }
+            Err(RecvTimeoutError::Timeout) => say_busy(output)?,
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(Failure::Reply(ErrorBody::new(
-                    ErrorCode::Internal,
-                    "The stream operation stopped without an answer.",
-                )));
+                return Err(Failure::Reply(stopped_without_an_answer()));
             }
         }
     }
@@ -5098,6 +5270,7 @@ struct Fed {
     chunk: Vec<u8>,
     at: usize,
     check: Option<StreamAuthCheck>,
+    listener: Listener,
 }
 
 impl Read for Fed {
@@ -5109,6 +5282,7 @@ impl Read for Fed {
                     self.at = 0;
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    self.listener.check()?;
                     if let Some(ref check) = self.check {
                         let mut zero = 0u64;
                         check.maybe_recheck(&mut zero)?;

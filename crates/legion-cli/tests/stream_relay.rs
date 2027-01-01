@@ -65,6 +65,10 @@ fn main() -> ExitCode {
             losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed,
         ),
         (
+            "a_cancelled_put_leaves_the_old_file_direct_and_relayed",
+            a_cancelled_put_leaves_the_old_file_direct_and_relayed,
+        ),
+        (
             "a_relay_waits_for_a_target_that_is_busy_between_ranges",
             a_relay_waits_for_a_target_that_is_busy_between_ranges,
         ),
@@ -572,6 +576,16 @@ fn read_json_line<R: BufRead>(reader: &mut R) -> Value {
     serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON line {line:?}: {e}"))
 }
 
+/// The next line that says more than that the node is at work.
+fn read_answer<R: BufRead>(reader: &mut R) -> Value {
+    loop {
+        let line = read_json_line(reader);
+        if line != json!({ "busy": true }) {
+            return line;
+        }
+    }
+}
+
 fn read_greeting<R: BufRead>(reader: &mut R) -> Value {
     let g = read_json_line(reader);
     assert_eq!(g["protocol"], json!(1), "bad greeting: {g}");
@@ -952,7 +966,7 @@ fn a_relay_lets_only_a_caller_it_lets_read_put_ranges() {
         drop(stdin);
         let mut said = read_json_line(&mut stdout);
         if said.get("offset").is_some() {
-            said = read_json_line(&mut stdout);
+            said = read_answer(&mut stdout);
         }
         child.wait().unwrap();
         said
@@ -1020,6 +1034,64 @@ fn losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed() {
             assert_eq!(files_in(target.parent().unwrap()), ["f.bin"]);
         }
     });
+}
+
+/// The handset goes away after all of its bytes have arrived, and before the file is in place.
+fn a_cancelled_put_leaves_the_old_file_direct_and_relayed() {
+    let pairing_id = "66666666777777778888888899999999";
+    let old = make_deterministic_bytes(1024 * 1024, 23);
+    let mut new = old.clone();
+    let changed = 512 * 1024;
+    new[changed] ^= 1;
+    let case = |relayed: bool, ranges: bool| {
+        let route = Route::new(relayed, pairing_id);
+        let target = route.studio.home().join("put/f.bin");
+        let partial = route.studio.home().join("put/f.bin.legion-part");
+        write_home_file(&route.studio, "put/f.bin", &old);
+        let mut request = json!({
+            "protocol": 1, "op": "put", "path": "~/put/f.bin", "size": new.len(),
+            "hash": blake3_hex(&new),
+        });
+        let mut body = &new[..];
+        if ranges {
+            request["ranges"] = json!([[changed, 1]]);
+            body = &new[changed..=changed];
+        }
+        let what = format!("relayed {relayed}, ranges {ranges}");
+
+        let mut command = gate_stream(route.entry(), pairing_id);
+        command.env("LEGION_TEST_PUT_PLACE_DELAY_MS", "10000");
+        let (mut child, mut stdin, mut stdout) =
+            route.start(command.spawn().unwrap(), request.clone());
+        assert_eq!(read_json_line(&mut stdout)["offset"], json!(0), "{what}");
+        stdin.write_all(body).unwrap();
+        stdin.flush().unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while fs::metadata(&partial).map_or(0, |meta| meta.len()) < new.len() as u64 {
+            assert!(Instant::now() < deadline, "{what}: it never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // What a transfer that is cancelled does to the far end: its connection closes.
+        drop((stdin, stdout));
+        let _ = wait_child_exit_within(&mut child, PATIENCE);
+        route.wait_for_target_exit();
+        assert!(fs::read(&target).unwrap() == old, "{what}");
+        assert!(fs::read(&partial).unwrap() == new, "{what}");
+
+        let (mut child, stdin, mut stdout) = route.open(pairing_id, request);
+        let offset = read_json_line(&mut stdout)["offset"].clone();
+        assert_eq!(offset, json!(new.len()), "{what}");
+        drop(stdin);
+        let mut said = String::new();
+        stdout.read_to_string(&mut said).unwrap();
+        assert!(said.contains("\"ok\":true"), "{what}: {said}");
+        child.wait().unwrap();
+        assert!(fs::read(&target).unwrap() == new, "{what}");
+    };
+    direct_and_relayed(|relayed| case(relayed, true));
+    // A whole file says too little on the way for a relay that has to write to learn of it.
+    #[cfg(unix)]
+    direct_and_relayed(|relayed| case(relayed, false));
 }
 
 fn a_relay_waits_for_a_target_that_is_busy_between_ranges() {
@@ -2953,7 +3025,7 @@ fn revoke_during_upload(
     std::thread::scope(|scope| {
         let (done, until) = mpsc::channel();
         scope.spawn(move || trickle(stdin, &bytes[sent..], &until));
-        let (reply, polls) = counting_polls(|| read_json_line(&mut stdout));
+        let (reply, polls) = counting_polls(|| read_answer(&mut stdout));
         let status = wait_revoked_exit(&mut child);
         assert!(!status.success(), "a revoked upload must exit non-zero");
         drop(done);

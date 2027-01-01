@@ -557,6 +557,19 @@ impl Drop for PutSession {
     }
 }
 
+/// What [`PutSession::finish_asking`] asks before it goes on, each of which ends it when refused.
+#[derive(Default)]
+pub struct PutQuestions<'a> {
+    /// For a reader that gives part of the file about to be replaced, which whoever sends the rest
+    /// must be allowed to read. Asked once the result is hashed, before the file is placed or the
+    /// hash is said to match or not. When it is refused, or would be when the input ends early,
+    /// nothing that holds the old file's bytes is left behind.
+    pub may_read: Option<&'a mut dyn FnMut() -> Result<()>>,
+    /// Whether whoever sends the file still waits for it. Asked of a file that is whole and has the
+    /// right hash, immediately before it is placed. When it is refused, the partial file is kept.
+    pub still_wanted: Option<&'a mut dyn FnMut() -> Result<()>>,
+}
+
 impl PutSession {
     /// Prepares to receive a file of `size` bytes with BLAKE3 digest `expected_hash` at `target`
     /// under `if_exists`, storing lock, partial metadata, and claim records under the default
@@ -690,40 +703,32 @@ impl PutSession {
         R: Read,
         F: FnMut(&Path) -> Result<()>,
     {
-        self.finish_with(expected_hash, reader, mode, check_target, None)
+        self.finish_asking(
+            expected_hash,
+            reader,
+            mode,
+            check_target,
+            PutQuestions::default(),
+        )
     }
 
-    /// [`Self::finish`] for a `reader` that gives part of the file about to be replaced, which
-    /// whoever sends the rest must be allowed to read. `may_read` is asked once the result is
-    /// hashed, before the file is placed or the hash is said to match or not. When it refuses, or
-    /// does when the input ends early, nothing that holds the old file's bytes is left behind.
-    pub fn finish_patched<R, F>(
-        self,
-        expected_hash: Hash,
-        reader: R,
-        mode: Option<u32>,
-        check_target: F,
-        may_read: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<PutOutcome>
-    where
-        R: Read,
-        F: FnMut(&Path) -> Result<()>,
-    {
-        self.finish_with(expected_hash, reader, mode, check_target, Some(may_read))
-    }
-
-    fn finish_with<R, F>(
+    /// [`Self::finish`], asking `questions` on the way to placing the file.
+    pub fn finish_asking<R, F>(
         mut self,
         expected_hash: Hash,
         mut reader: R,
         mode: Option<u32>,
         check_target: F,
-        mut may_read: Option<&mut dyn FnMut() -> Result<()>>,
+        questions: PutQuestions<'_>,
     ) -> Result<PutOutcome>
     where
         R: Read,
         F: FnMut(&Path) -> Result<()>,
     {
+        let PutQuestions {
+            mut may_read,
+            still_wanted,
+        } = questions;
         if expected_hash != self.expected_hash {
             return Err(Error::Conflict {
                 path: self.target.clone(),
@@ -824,6 +829,12 @@ impl PutSession {
             self.release_canonical_lock(true);
             self.committed = true;
             return Err(err);
+        }
+
+        // The last thing before the old file is gone. The partial file is whole and stays, so who
+        // asks again gets it placed without sending anything.
+        if let Some(still_wanted) = still_wanted {
+            still_wanted()?;
         }
 
         let outcome = match place_file_with_state(

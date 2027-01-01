@@ -102,10 +102,13 @@ impl Ran {
         )
     }
 
+    /// The replies, without the lines that only say that the node is at work, which may come
+    /// between them at any time.
     fn lines(&self) -> Vec<Value> {
         self.replies()
             .lines()
             .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .filter(|line| *line != json!({"busy": true}))
             .collect()
     }
 
@@ -764,6 +767,105 @@ fn losing_the_right_to_read_ends_a_put_with_ranges_without_a_verdict() {
             1
         );
     }
+}
+
+/// An output that takes nothing any more once `gone` is set.
+struct HangsUp {
+    gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl io::Write for HangsUp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.gone.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whoever goes away with the last byte sent has cancelled: what they asked for is not done behind
+/// their back, and asking again goes on from what arrived.
+#[test]
+fn a_put_that_nobody_waits_for_any_more_leaves_the_old_file() {
+    std::thread::scope(|scope| {
+        // With and without ranges, and learnt from a line that cannot be written or from the door.
+        for (ranges, told) in [(true, false), (true, true), (false, false), (false, true)] {
+            scope.spawn(move || {
+                let node = Node::new();
+                let old = blocky();
+                let target = node.home().join("projects/f.bin");
+                let partial = node.home().join("projects/f.bin.legion-part");
+                fs::write(&target, &old).unwrap();
+                let mut new = old.clone();
+                new[BLOCK] ^= 1;
+                let mut header = put_ranges(&new, &json!([[BLOCK, 10]]));
+                header["protocol"] = json!(STREAM_PROTOCOL);
+                let (sent, body) = if ranges {
+                    (BLOCK, new[BLOCK..BLOCK + 10].to_vec())
+                } else {
+                    header.as_object_mut().unwrap().remove("ranges");
+                    (0, new.clone())
+                };
+                let output = HangsUp {
+                    gone: std::sync::Arc::default(),
+                };
+                let (gone, door) = (output.gone.clone(), CancellationToken::new());
+                let options = StreamServeOptions {
+                    client_gone: Some(door.clone()),
+                    ..StreamServeOptions::default()
+                };
+                let input = Interrupted {
+                    first: Cursor::new(format!("{header}\n").into_bytes()),
+                    then: Some(move || {
+                        if told {
+                            door.cancel();
+                        } else {
+                            gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                            // Longer than a put of a whole file may be silent before it asks.
+                            std::thread::sleep(Duration::from_millis(1100));
+                        }
+                    }),
+                    rest: Cursor::new(body.clone()),
+                };
+                let what = format!("ranges {ranges}, told {told}");
+                let served = serve_with_options(
+                    &node.host,
+                    None,
+                    Door::Stream,
+                    None,
+                    options,
+                    input,
+                    output,
+                );
+                assert!(served.is_err(), "{what}");
+                assert!(fs::read(&target).unwrap() == old, "{what}");
+                let kept = fs::read(&partial).unwrap();
+                assert!(new.starts_with(&kept), "{what}");
+                if told {
+                    // It does not even finish copying.
+                    assert!(kept.len() < new.len(), "{what}");
+                }
+
+                let missing = if ranges {
+                    &body[(kept.len().max(sent) - sent).min(body.len())..]
+                } else {
+                    &body[kept.len()..]
+                };
+                let again = node.run(None, &header, missing);
+                assert_eq!(
+                    again.ok().lines()[0],
+                    json!({"offset": kept.len()}),
+                    "{what}"
+                );
+                assert!(fs::read(&target).unwrap() == new, "{what}");
+                assert!(!partial.exists(), "{what}");
+            });
+        }
+    });
 }
 
 #[test]
