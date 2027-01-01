@@ -107,7 +107,8 @@ fixed log line.
   so CSS `env(safe-area-inset-*)` clears the Dynamic Island/notch and home indicator on iPhone and
   status/home bars on iPad, and follows system light/dark appearance automatically. Both iPhone and
   iPad are supported (`TARGETED_DEVICE_FAMILY = "1,2"`, deployment target iOS 15.0, all four
-  orientations on iPad). The interface's own edge swipe goes back, so `wry`'s back gesture stays off.
+  orientations on iPad). The page's text follows the text size in iOS's settings, from 80 % to
+  200 %. The interface's own edge swipe goes back, so `wry`'s back gesture stays off.
 - **Calls between Rust and Swift:** `src/ios_bridge.rs` sends JSON messages to
   `gen/apple/Sources/legion-app/NativeBridge.swift` and gets answers and events back: picking,
   sharing and showing files, files from other apps, notifications, background time, the network

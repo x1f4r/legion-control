@@ -96,6 +96,7 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | Send files from this device | Picker or another app's share sheet | Picker or another app's share sheet | Picker | Picker | Picker | Not yet |
 | Open a file in another app | App chooser | Share sheet | Default app | Default app | Default app | Download it |
 | Transfers after leaving the app | Until done | About half a minute, then on return | While the window is hidden | While the window is hidden | While the window is hidden | No |
+| Text size from the system | Yes | Yes | App setting | App setting | App setting | Browser zoom |
 | Automatic app updates | APK when permitted | Apple distribution | App bundle | Per-user installer | AppImage only | Reload from node |
 
 - **Local control and pairing.** Mobile apps run in a sandbox without the node's system access.

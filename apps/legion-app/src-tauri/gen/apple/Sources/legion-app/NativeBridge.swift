@@ -32,6 +32,7 @@ final class LegionNativeBridge: NSObject {
   private var receive: Receive?
   private let webViews = NSHashTable<WKWebView>.weakObjects()
   private let network = NWPathMonitor()
+  private var textSizeWatched = false
 
   func install(_ receive: @escaping Receive) {
     self.receive = receive
@@ -115,8 +116,21 @@ final class LegionNativeBridge: NSObject {
 
   // MARK: - The page
 
+  /// Lets the page's text follow the text size chosen in Settings, as it does on Android.
   func attach(to webView: WKWebView) {
     webViews.add(webView)
+    webView.configuration.userContentController.addUserScript(
+      WKUserScript(source: textSizeScript(), injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    )
+    if !textSizeWatched {
+      textSizeWatched = true
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(textSizeChanged),
+        name: UIContentSizeCategory.didChangeNotification,
+        object: nil
+      )
+    }
   }
 
   /// Runs `name` as an event of the page's window.
@@ -132,6 +146,17 @@ final class LegionNativeBridge: NSObject {
     for webView in webViews.allObjects {
       webView.evaluateJavaScript(script, completionHandler: nil)
     }
+  }
+
+  /// Text grows to twice its size, which is also where Android stops.
+  private func textSizeScript() -> String {
+    let scale = UIFontMetrics(forTextStyle: .body).scaledValue(for: 100) / 100
+    let percent = Int((min(max(scale, 0.8), 2) * 100).rounded())
+    return "document.documentElement.style.webkitTextSizeAdjust = '\(percent)%'"
+  }
+
+  @objc private func textSizeChanged() {
+    evaluate(textSizeScript())
   }
 }
 
