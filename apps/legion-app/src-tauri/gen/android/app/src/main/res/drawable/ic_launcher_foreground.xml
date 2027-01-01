@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The mark of apps/ui/icons/legion.svg, inside the circle every launcher shape keeps. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="1.125"
+        android:scaleY="1.125"
+        android:translateX="17.438"
+        android:translateY="18">
+        <path
+            android:fillColor="@color/mark_ink"
+            android:pathData="M17,19h6v23h11.42a11,11 0 0,0 0,6h-17.42zM12.5,19a7.5,7.5 0 1,1 15,0a7.5,7.5 0 1,1 -15,0zM12.5,45a7.5,7.5 0 1,1 15,0a7.5,7.5 0 1,1 -15,0z" />
+        <path
+            android:fillColor="@color/mark_live"
+            android:pathData="M37.5,45a7.5,7.5 0 1,1 15,0a7.5,7.5 0 1,1 -15,0z" />
+    </group>
+</vector>

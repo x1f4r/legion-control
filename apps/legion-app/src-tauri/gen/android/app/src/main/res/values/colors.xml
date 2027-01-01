@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The bg, text and live tokens of apps/ui/styles.css, light here and dark in values-night. -->
 <resources>
-    <color name="legion_bg_dark">#FF0D0E10</color>
-    <color name="legion_bg_light">#FFF3F2EE</color>
-    <color name="ic_launcher_background">#FF0D0E10</color>
+    <color name="legion_bg">#FFFFFFFF</color>
+    <color name="legion_text">#FF1B1C1F</color>
+    <color name="legion_live">#FF17895A</color>
+    <!-- The launcher icon is the same in both. -->
+    <color name="mark_ground">#FF1E2023</color>
+    <color name="mark_ink">#FFF1F2F4</color>
+    <color name="mark_live">#FF4FC78D</color>
 </resources>

@@ -299,6 +299,7 @@ class MusicPlaybackService : MediaSessionService() {
       .setChannelName(R.string.app_name)
       .setNotificationId(MEDIA_NOTIFICATION_ID)
       .build()
+      .apply { setSmallIcon(R.drawable.ic_notification) }
     setMediaNotificationProvider(notificationProvider)
 
     val loadControl = DefaultLoadControl.Builder()
@@ -1005,7 +1006,8 @@ class MusicPlaybackService : MediaSessionService() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
     val notification = NotificationCompat.Builder(this, CHANNEL_MUSIC_ALERTS)
-      .setSmallIcon(R.mipmap.ic_launcher)
+      .setSmallIcon(R.drawable.ic_notification)
+      .setColor(ContextCompat.getColor(this, R.color.mark_ground))
       .setContentTitle("Playback stopped")
       .setContentText(message)
       .setStyle(NotificationCompat.BigTextStyle().bigText(message))

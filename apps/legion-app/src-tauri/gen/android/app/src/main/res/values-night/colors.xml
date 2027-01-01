@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="legion_bg">#FF17181B</color>
+    <color name="legion_text">#FFF1F2F4</color>
+    <color name="legion_live">#FF4FC78D</color>
+</resources>

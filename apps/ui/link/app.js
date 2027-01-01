@@ -1214,6 +1214,7 @@ export function createAppLink() {
   function signalReady() {
     if (readySent) return;
     readySent = true;
+    if (typeof window !== 'undefined') window.__LEGION_ANDROID__?.ready?.();
     let fired = false;
     const fire = () => {
       if (fired) return;
