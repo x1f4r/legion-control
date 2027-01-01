@@ -331,13 +331,8 @@
 
 /* ── Sheets with a form ─────────────────────────────────────────────────────────────────────── */
 
-.manage-choices {
+.manage-sheet .choices {
   margin-top: 16px;
-}
-
-.manage-choices legend {
-  padding: 0 0 4px;
-  font: 500 var(--text-sub) var(--sans);
 }
 
 .manage-sheet .input[aria-invalid="true"] {

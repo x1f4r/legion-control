@@ -324,6 +324,11 @@
   gap: 2px;
 }
 
+.choices legend {
+  padding: 0 0 4px;
+  font: 500 var(--text-sub) var(--sans);
+}
+
 .choice {
   cursor: pointer;
 }

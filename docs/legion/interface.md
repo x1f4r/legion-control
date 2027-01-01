@@ -186,6 +186,11 @@ Every screen draws these with the components in `views/common.js`, so they look 
   keys, Home, End and typing move through it. `MenuPopup` opens the same menu at a pointer.
 - **`Sheet`** hangs on its handle on a phone: pull it down and it goes. In a wide window it is a
   dialog. Escape and a press beside it close it.
+  The `.actions` it ends with stay in view while the rest scrolls. A part that takes the place of
+  the first page is a `step`: the button that opens it has its name as `data-step` and gets the
+  focus back.
+- **`Choices`** is one of several, as rows, chips or a segmented control. Tab reaches the chosen one
+  and the arrow keys choose another. Where each needs a line of explanation, it is `ChoiceList`.
 - **`SwipeRow`** follows the finger and rests open or closed. A swipe is only ever a shortcut: what
   it offers is also reachable without one.
 - **`Loading`** holds still bars where rows will be. They appear after a moment, and a screen reader

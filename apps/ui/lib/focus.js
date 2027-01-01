@@ -59,13 +59,14 @@ function twin(key, root) {
   return [...root.querySelectorAll(CONTROLS)].find((el) => usable(el) && keyOf(el) === key) || null;
 }
 
-const inDialog = (place) => Boolean(place.dialog && visible(place.dialog));
+/** The last place that is not in a dialog that has closed. */
+const lastOpen = (seen) => seen.findLast((place) => !place.dialog || visible(place.dialog));
 
 /** Where the focus belongs now, or null while its control only waits for an answer. */
 function nextPlace(seen, root) {
-  const lost = seen.at(-1);
-  if (inDialog(lost)) {
-    if (visible(lost.el)) return null;
+  const lost = lastOpen(seen);
+  if (lost?.dialog) {
+    if (visible(lost.el)) return usable(lost.el) ? lost.el : null;
     // Beside a row that went, but never on what a dialog asks next.
     return (lost.list?.isConnected && neighbour(lost)) || lost.dialog;
   }
@@ -97,16 +98,15 @@ export function keepFocus(root, skip = () => false) {
   function check() {
     timer = 0;
     const last = seen.at(-1);
-    if (!isLost() || !last || (skip() && !inDialog(last))) return;
-    if (usable(last.el)) {
-      // It only waited for an answer. Otherwise a press beside everything let go of the focus on purpose.
-      if (last.waited) last.el.focus({ preventScroll: true });
-      else seen = [];
+    if (!isLost() || !last || (skip() && !lastOpen(seen)?.dialog)) return;
+    // A press beside everything lets go of the focus on purpose.
+    if (usable(last.el) && !last.waited) {
+      seen = [];
       return;
     }
     const place = nextPlace(seen, root);
     if (!place) {
-      last.waited = true;
+      last.waited = true; // for an answer
       return;
     }
     if (!place.matches(CONTROLS) && !place.hasAttribute('tabindex')) place.tabIndex = -1;
