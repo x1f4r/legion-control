@@ -24,7 +24,7 @@ import { sendWithinMachine } from '../lib/files-local.js';
 import { formatBytes, formatRelativeTime, primaryDisk } from '../lib/format.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import { useMenu } from './files-menu.js';
-import { Notice, Sheet } from './common.js';
+import { Notice, Sheet, writeClipboard } from './common.js';
 import { FileName, FileNameList, FileNameSingle } from './file-name.js';
 import { sayLate } from './kept.js';
 
@@ -93,15 +93,7 @@ function CopyAction({ text, label }) {
     const timer = window.setTimeout(() => setSaid(''), 1400);
     return () => window.clearTimeout(timer);
   }, [said]);
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
-      setSaid('Copied');
-    } catch {
-      // A page over plain http has no clipboard, and a browser may refuse it.
-      setSaid('Could not copy');
-    }
-  }
+  const copy = async () => setSaid((await writeClipboard(text)) ? 'Copied' : 'Could not copy');
   return html`
     <${SheetAction} icon=${said === 'Copied' ? 'check' : 'copy'} label=${said || label} onClick=${copy} />
   `;
@@ -163,14 +155,17 @@ export function SendToSheet({
     return [...onlineOthers, ...offline, ...sourceOnline];
   }, [machines, sourceMachine]);
 
+  // Only files can be downloaded.
+  const files = items.filter((item) => item.kind !== 'dir');
+
   const defaultDest = useMemo(() => {
     const firstOnlineOther = orderedMachines.find((m) => m.reachable && m.name !== sourceMachine);
     if (firstOnlineOther) return firstOnlineOther.name;
     const firstOnline = orderedMachines.find((m) => m.reachable);
     if (firstOnline) return firstOnline.name;
-    if (caps?.hasDownload) return '__device__';
+    if (caps?.hasDownload && files.length > 0) return '__device__';
     return '';
-  }, [orderedMachines, sourceMachine, caps?.hasDownload]);
+  }, [orderedMachines, sourceMachine, caps?.hasDownload, files.length]);
 
   const [dest, setDest] = useState(initialDest || defaultDest);
   const [destDirByMachine, setDestDirByMachine] = useState(() => (initialDest && initialDir ? { [initialDest]: initialDir } : {}));
@@ -344,8 +339,6 @@ export function SendToSheet({
       ? items[0].name || baseFileName(items[0].path)
       : `${items.length} items`;
   const title = `Send ${what}`;
-  // Only files can be downloaded.
-  const files = items.filter((item) => item.kind !== 'dir');
 
   // The sheet is closed by the time a machine refuses, so the edge of the window says it.
   function sayNotSent(failed, asked, happened, error) {
@@ -407,7 +400,8 @@ export function SendToSheet({
       return;
     }
 
-    recordRecentDestination(safeStorage(), destMachine, targetDir);
+    // `~` is offered anyway, and remembered it would stand beside the same folder's real path.
+    if (targetDir !== '~') recordRecentDestination(safeStorage(), destMachine, targetDir);
 
     // Same-machine Move uses `fs.move` and same-machine Copy uses `fs.copy` — instant, no job.
     if (destMachine === sourceMachine && ((isMove && sourceCaps?.hasMove) || (!isMove && sourceCaps?.hasCopy))) {
@@ -701,9 +695,8 @@ export function SendToSheet({
                                   kind: 'transfer',
                                   label: `send ${what} to ${m.name}`,
                                   forgettable: true,
-                                  onContinue: () => {
-                                    setDest(m.name);
-                                  },
+                                  // Waking takes minutes. Another machine picked meanwhile stays picked.
+                                  onContinue: () => setDest((now) => (now === dest ? m.name : now)),
                                 })}
                             >
                               ${waking ? 'Waking…' : 'Wake'}

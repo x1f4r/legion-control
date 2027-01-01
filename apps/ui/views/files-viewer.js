@@ -35,7 +35,7 @@ import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { TEXT_CHUNK_BYTES, textPage } from '../lib/text-reader.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
-import { Meter, Sheet } from './common.js';
+import { Meter, Sheet, writeClipboard } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import { sayLate } from './kept.js';
 import { MusicPlayer, VideoPlayer } from './player.js';
@@ -183,15 +183,7 @@ function CopyRow({ text, label }) {
     const timer = window.setTimeout(() => setSaid(''), 1400);
     return () => window.clearTimeout(timer);
   }, [said]);
-  return menuRow(said || label, async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setSaid('Copied');
-    } catch {
-      // A page over plain http has no clipboard, and a browser may refuse it.
-      setSaid('Could not copy');
-    }
-  });
+  return menuRow(said || label, async () => setSaid((await writeClipboard(text)) ? 'Copied' : 'Could not copy'));
 }
 
 export function FilesViewer({
@@ -416,7 +408,7 @@ export function FilesViewer({
       noticeTimerRef.current = null;
     }
     setViewerNotice({ key: activeFileKeyRef.current, text, tone });
-    if (tone !== 'error') {
+    if (tone === 'neutral') {
       noticeTimerRef.current = window.setTimeout(() => {
         noticeTimerRef.current = null;
         setViewerNotice((prev) => (prev && prev.text === text ? null : prev));
@@ -852,7 +844,7 @@ export function FilesViewer({
       if (openingInPlaceKeyRef.current === targetKey) return;
       openingInPlaceKeyRef.current = targetKey;
     }
-    const ask = {};
+    const ask = { key: targetKey };
     openAskRef.current = ask;
     const startedAt = Date.now();
     const holdOpeningLabel = async () => {
@@ -979,7 +971,7 @@ export function FilesViewer({
 
   async function handleCancelOpen() {
     const id = activeOpen.transferId;
-    if (openAskRef.current) openAskRef.current.cancelled = true;
+    if (openAskRef.current?.key === fileKey) openAskRef.current.cancelled = true;
     setOpenState(makeIdleOpenState(fileKey));
     if (id && typeof link?.transferControl === 'function') {
       try {
@@ -1019,6 +1011,7 @@ export function FilesViewer({
     if (!can.download || downloadingKeyRef.current === targetKey) return;
     downloadingKeyRef.current = targetKey;
     setOpenState((prev) => (prev.status === 'error' ? makeIdleOpenState(targetKey) : prev));
+    showViewerNotice('Starting the download…', 'waiting');
     try {
       await link.download({ machine, path, name, size: effectiveEntry.size, mime: effectiveEntry.mime });
       if (activeFileKeyRef.current !== targetKey) return;
@@ -1026,6 +1019,7 @@ export function FilesViewer({
       showViewerNotice(link.kind === 'http' ? 'Downloading.' : 'Downloading. See Activity.');
     } catch (err) {
       if (err?.code !== 'cancelled') sayFailed(`${name} was not downloaded.`, err);
+      else if (activeFileKeyRef.current === targetKey) setViewerNotice(null);
     } finally {
       if (downloadingKeyRef.current === targetKey) downloadingKeyRef.current = null;
     }
@@ -2565,13 +2559,14 @@ export function FilesViewer({
       note = {
         text: viewerNotice.text,
         error: viewerNotice.tone === 'error',
+        late: viewerNotice.tone === 'waiting',
         actions: [],
-        dismiss: () => setViewerNotice(null),
+        dismiss: viewerNotice.tone === 'waiting' ? null : () => setViewerNotice(null),
       };
     }
     if (!note) return null;
     return html`
-      <div class=${note.error ? 'viewer-open-banner error' : 'viewer-open-banner'} role=${note.error ? 'alert' : 'status'}>
+      <div class=${`viewer-open-banner${note.error ? ' error' : ''}${note.late ? ' late' : ''}`} role=${note.error ? 'alert' : 'status'}>
         <span class="viewer-open-banner-copy">
           ${note.text}
           ${note.hint ? html`<small>${note.hint}</small>` : null}
