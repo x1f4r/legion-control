@@ -44,6 +44,6 @@ else
     release+=" --config profile.dev.package.$(basename "$crate").debug-assertions=false"
   done
   lint "$release" aarch64-unknown-linux-musl x86_64-apple-darwin x86_64-pc-windows-msvc
-  lint '--package legion-link --package legion-content --package legion-update --lib --features legion-link/ssh' aarch64-apple-ios aarch64-linux-android
+  lint '--package legion-link --package legion-content --package legion-update --package legion-wire --package legion-mesh --lib --features legion-link/ssh,legion-link/mesh' aarch64-apple-ios aarch64-linux-android
 fi
 exit "$status"
