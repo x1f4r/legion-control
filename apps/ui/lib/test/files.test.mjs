@@ -397,11 +397,24 @@ test('path helpers, crumbs, and fallback history stepping handle Unix and Window
   assert.equal(parentFilePath('C:\\Users\\me\\Photos'), 'C:\\Users\\me');
   assert.equal(parentFilePath('C:\\Users'), 'C:\\');
   assert.equal(parentFilePath('C:\\'), null);
+  assert.equal(parentFilePath('\\\\nas\\media\\Films'), '\\\\nas\\media');
+  for (const top of ['\\\\nas\\media', '\\\\nas\\media\\', '\\\\nas']) assert.equal(parentFilePath(top), null, top);
 
   assert.equal(joinFilePath('/home/me', 'Holiday'), '/home/me/Holiday');
   assert.equal(joinFilePath('/', 'etc'), '/etc');
   assert.equal(joinFilePath('C:\\Users\\me', 'Photos'), 'C:\\Users\\me\\Photos');
   assert.equal(buildTransferDestination('/home/me/Films', '/home/me/Videos/Arrival.mp4'), '/home/me/Films/Arrival.mp4');
+
+  assert.deepEqual(splitFileCrumbs(null, '\\\\nas\\media\\Films\\2026'), [
+    { label: '\\\\nas\\media', path: '\\\\nas\\media' },
+    { label: 'Films', path: '\\\\nas\\media\\Films' },
+    { label: '2026', path: '\\\\nas\\media\\Films\\2026' },
+  ]);
+  assert.deepEqual(splitFileCrumbs(null, 'D:\\Films\\2026').map((crumb) => crumb.path), [
+    'D:\\',
+    'D:\\Films',
+    'D:\\Films\\2026',
+  ]);
 
   const plainCrumbs = splitFileCrumbs('tower', '/home/me/Videos/Holiday', { technical: false });
   assert.deepEqual(

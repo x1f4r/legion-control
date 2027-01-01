@@ -26,6 +26,7 @@ import {
 import { pictureContainerSet } from './picture-containers.mjs';
 import './activity-browser.mjs';
 import './door-browser.mjs';
+import './contrast-browser.mjs';
 import './files-browser.mjs';
 import './folder-navigation-browser.mjs';
 import './text-reader-browser.mjs';

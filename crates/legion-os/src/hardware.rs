@@ -11,6 +11,7 @@
 mod linux;
 mod macos;
 mod nvidia;
+mod windows;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -36,6 +37,10 @@ pub use macos::{
 pub use nvidia::{
     default_nvidia_gpu_command, default_nvidia_pmon_procs_command, parse_nvidia_gpus,
     parse_nvidia_pmon_procs,
+};
+pub use windows::{
+    WindowsAdapter, WindowsGpuCounters, classify_windows_gpus, describe_windows_gpus,
+    parse_windows_gpu_process_memory,
 };
 
 /// Default time limit for each independent hardware probe.
@@ -343,6 +348,10 @@ struct ProbeSlots {
     nvidia_pmon: ProbeSlot,
     #[cfg(target_os = "macos")]
     macos_gpu: ProbeSlot,
+    #[cfg(windows)]
+    windows_gpu: ProbeSlot,
+    #[cfg(windows)]
+    windows_gpu_procs: ProbeSlot,
     #[cfg(any(target_os = "linux", windows))]
     battery: ProbeSlot,
 }
@@ -364,6 +373,10 @@ impl ProbeSlots {
             nvidia_pmon: NVIDIA_PMON_SLOT.clone(),
             #[cfg(target_os = "macos")]
             macos_gpu: MACOS_GPU_SLOT.clone(),
+            #[cfg(windows)]
+            windows_gpu: WINDOWS_GPU_SLOT.clone(),
+            #[cfg(windows)]
+            windows_gpu_procs: WINDOWS_GPU_PROCS_SLOT.clone(),
             #[cfg(any(target_os = "linux", windows))]
             battery: BATTERY_SLOT.clone(),
         }
@@ -620,31 +633,32 @@ async fn probe_gpus_for_os(
     #[cfg(windows)]
     {
         let _ = (sys_root, macos_gpu_cmd);
-        match run_probe_command_guarded_outcome(
-            &slots.nvidia_gpu,
-            nvidia_cmd,
-            timeout,
-            PROBE_CAPTURE_LIMIT,
-        )
-        .await
-        {
-            ProbeOutcome::Done(Some(text)) => (parse_nvidia_gpus(&text), Vec::new()),
-            ProbeOutcome::Done(None) => (Vec::new(), Vec::new()),
-            ProbeOutcome::Busy => (
-                Vec::new(),
-                vec![Unreported {
-                    part: UnreportedPart::GpuLoad,
-                    reason: UnreportedReason::Busy,
-                }],
+        let (nvidia, adapters) = tokio::join!(
+            run_probe_command_guarded_outcome(
+                &slots.nvidia_gpu,
+                nvidia_cmd,
+                timeout,
+                PROBE_CAPTURE_LIMIT,
             ),
-            ProbeOutcome::TimedOut => (
-                Vec::new(),
-                vec![Unreported {
-                    part: UnreportedPart::GpuLoad,
-                    reason: UnreportedReason::TimedOut,
-                }],
+            run_guarded_probe_outcome(&slots.windows_gpu, "windows-gpus", timeout, || {
+                Some(windows::probe::gpus())
+            }),
+        );
+        let (nvidia, nvidia_status) = match nvidia {
+            ProbeOutcome::Done(text) => (
+                text.map(|text| parse_nvidia_gpus(&text))
+                    .unwrap_or_default(),
+                ProbeStatus::Done,
             ),
-        }
+            ProbeOutcome::Busy => (Vec::new(), ProbeStatus::Busy),
+            ProbeOutcome::TimedOut => (Vec::new(), ProbeStatus::TimedOut),
+        };
+        let (adapters, adapters_status) = match adapters {
+            ProbeOutcome::Done(gpus) => (gpus.unwrap_or_default(), ProbeStatus::Done),
+            ProbeOutcome::Busy => (Vec::new(), ProbeStatus::Busy),
+            ProbeOutcome::TimedOut => (Vec::new(), ProbeStatus::TimedOut),
+        };
+        classify_windows_gpus(nvidia, nvidia_status, adapters, adapters_status)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -901,6 +915,10 @@ static NVIDIA_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 static NVIDIA_PMON_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(target_os = "macos")]
 static MACOS_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+#[cfg(windows)]
+static WINDOWS_GPU_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
+#[cfg(windows)]
+static WINDOWS_GPU_PROCS_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 #[cfg(any(target_os = "linux", windows))]
 static BATTERY_SLOT: LazyLock<ProbeSlot> = LazyLock::new(ProbeSlot::new);
 
@@ -962,6 +980,18 @@ async fn probe_gpu_process_memory_with_slots(
     #[cfg(windows)]
     {
         let _ = sys_root;
+        // Windows counts this for every vendor. `nvidia-smi pmon` knows it only for cards that no
+        // desktop runs on, so it is asked where Windows has no such counter.
+        if let ProbeOutcome::Done(Some(counted)) = run_guarded_probe_outcome(
+            &slots.windows_gpu_procs,
+            "windows-gpu-procs",
+            timeout,
+            windows::probe::process_memory,
+        )
+        .await
+        {
+            return parse_windows_gpu_process_memory(&counted);
+        }
         match run_probe_command_guarded_outcome(
             &slots.nvidia_pmon,
             cmd,

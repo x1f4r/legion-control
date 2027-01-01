@@ -20,11 +20,12 @@ guessed and never zero as a stand-in.
   nothing: no CPU sampling sleep without `cpu`, no GPU probes without `gpus`, no disk listing
   without `disks`.
 - `cpu.temperature_c`: the processor's package temperature.
-- `gpus[]` carries `id` (`nvidia:0`, `drm:card1`, `apple:0`), `vendor`, `temperature_c`, `power_w`,
-  `memory_shared` (`true` when the card shares system memory, with `memory_total` absent and
-  `memory_used` holding current in-use bytes), `fan_pct`, and `fan_rpm`. Graphics cards that are
-  not NVIDIA are listed where the system exposes them (Linux `/sys/class/drm`, macOS `ioreg`), with
-  whichever metrics the driver gives.
+- `gpus[]` carries `id` (`nvidia:0`, `drm:card1`, `apple:0`, `gpu:0` on Windows), `vendor`,
+  `temperature_c`, `power_w`, `memory_shared` (`true` when the card shares system memory, with
+  `memory_total` absent and `memory_used` holding current in-use bytes), `fan_pct`, and `fan_rpm`.
+  Graphics cards that are not NVIDIA are listed where the system exposes them (Linux
+  `/sys/class/drm`, macOS `ioreg`, Windows performance counters), with whichever metrics the driver
+  gives.
 - `sensors`: `{temperatures, fans}`, omitted when both lists are empty. `temperatures` holds up to
   16 non-CPU, non-GPU readings (`{chip, label?, kind, temperature_c}` with `kind` one of `disk`,
   `board`, `other`); NVMe drives are named by controller (`nvme0`, `nvme1`, …) with their drive
@@ -47,9 +48,12 @@ and shows at least one active, non-suspended NVIDIA card), and asks `nvidia-smi`
 through `/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator` (512 KiB capture limit; `memory_shared` is
 set only for Apple silicon and Intel integrated GPUs) and the battery through `pmset -g batt`;
 temperatures and fans there stay absent and are reported under `unreported` (`not_exposed`) rather
-than read through private interfaces. Windows reads the battery through `GetSystemPowerStatus` and
-NVIDIA cards through `nvidia-smi`; CPU temperature and chassis fans are reported under `unreported`
-(`not_exposed`).
+than read through private interfaces. Windows reads the battery through `GetSystemPowerStatus`, and
+graphics cards of any vendor from what Task Manager reads: the graphics kernel for name, memory,
+temperature and fan, and the `GPU Engine` and `GPU Adapter Memory` performance counters for load
+(the busiest engine over two samples 250 ms apart) and memory in use. Cards `nvidia-smi` knows are
+taken from there, since it also gives power. `GPU Process Memory` counts memory per process. CPU
+temperature and chassis fans are reported under `unreported` (`not_exposed`).
 
 Each source is a separate probe with its own one-second limit and single-flight guard (`ProbeSlot`),
 including disk listing (which falls back to local-only mounts on Linux if a FUSE or network mount
