@@ -422,6 +422,11 @@ textarea {
   -webkit-line-clamp: 2;
 }
 
+/* A note beside the name comes and goes, and moves nothing. */
+.top.sub:has(> .file-note) h1 {
+  -webkit-line-clamp: 1;
+}
+
 .top.sub .btn.icon {
   margin-block: 0;
 }
@@ -2803,8 +2808,8 @@ input[type="search"]::-webkit-search-cancel-button {
   align-self: center;
   max-height: none;
   min-width: 0;
-  max-width: min(460px, 72%);
-  margin: 0 0 0 6px;
+  max-width: min(460px, 56%);
+  margin: -6px 0 -6px 6px;
   padding: 0 2px 0 10px;
   gap: 4px;
   overflow: visible;
@@ -2813,7 +2818,6 @@ input[type="search"]::-webkit-search-cancel-button {
   box-shadow: none;
   animation: none;
 }
-.split-title .file-note { margin-block: -6px; }
 .file-note .btn { padding-inline: 8px; }
 .file-note > span {
   display: -webkit-box;
@@ -2851,7 +2855,7 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 @container shell (max-width: 379px) {
   .top .file-note:has(.transfer-detail) { max-width: calc(100% - 144px); }
-  .top .file-note { margin: 0; gap: 0; }
+  .top .file-note { margin-left: 0; gap: 0; }
   .file-note .btn { padding-inline: 4px; }
 }
 .file-note b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

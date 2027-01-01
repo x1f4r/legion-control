@@ -591,6 +591,7 @@ a[data-entry-path] {
 .grid .cell.folder,
 .grid .cell:has(> .cell-icon) {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   aspect-ratio: auto;
 }
 
