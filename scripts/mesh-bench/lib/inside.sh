@@ -12,7 +12,9 @@ source /run/bench/lib/bench.sh
 command="$1"
 shift
 case "$command" in
-  on) has_machine "$1"; become "$1" env "${@:2}" ;;
+  # To change the user makes the kernel forget that this is to end with the one who asked. Who has lost
+  # its parent outside by then has the keeper as its parent, and not none at all.
+  on) has_machine "$1"; become "$1" setpriv --pdeathsig TERM sh -c '[ "$PPID" = 0 ] || exit 143; exec env "$@"' - "${@:2}" ;;
   root_on) has_machine "$1"; become_root "$@" ;;
   move) net_move "$1" ;;
   sleep) net_sleep "$1" ;;

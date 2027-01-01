@@ -111,6 +111,16 @@ def busy(name):
     return False
 
 
+def in_laptop(name):
+    """The names of the programs that run on the laptop of a network."""
+    found = []
+    for group in groups(name):
+        for number in (group / "laptop" / "cgroup.procs").read_text().split():
+            with contextlib.suppress(OSError):
+                found.append(Path("/proc", number, "comm").read_text().strip())
+    return found
+
+
 def leftovers(name):
     mounts = [line for line in Path("/proc/self/mountinfo").read_text().splitlines() if "legion-bench" in line or "/run/bench" in line]
     empty = []
@@ -593,6 +603,22 @@ def check_kills():
     status = bench.wait(10)
     gone(network, "kill: a run that is told to stop")
     check(status == 143, f"kill: and it ends with {status}")
+
+    # Without --root a program changes its user on the way, and has to end all the same.
+    need(NET, "up", "wan")
+    for user in ([], ["--root"]):
+        for sent in (signal.SIGKILL, signal.SIGTERM, signal.SIGHUP):
+            program = subprocess.Popen([NET, "exec", "wan", *user, "laptop", "sleep", "1000"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            began = wait_until(lambda: in_laptop("wan") == ["sleep"])
+            program.send_signal(sent)
+            program.wait(10)
+            wait_until(lambda: not in_laptop("wan"), 2)
+            left = in_laptop("wan")
+            check(began and not left, f"kill: a program that `exec{' --root' if user else ''}` runs ends with it after {sent.name}{f', but there is {left}' if left else ''}")
+            if left:
+                need(NET, "down", "wan")
+                need(NET, "up", "wan")
+    need(NET, "down", "wan")
 
     for victim in ("keeper", "supervisor"):
         network = Network("wan")
