@@ -274,6 +274,7 @@ async function connectWebView(timeoutMs = 40000) {
   const port = await findFreePort();
   adb(['forward', `tcp:${port}`, `localabstract:${socket}`]);
   let browser = null;
+  let why = '';
   while (Date.now() < deadline && !browser) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/json`);
@@ -281,13 +282,16 @@ async function connectWebView(timeoutMs = 40000) {
       if (targets.some((t) => t.type === 'page' && /tauri\.localhost|^http:\/\/localhost/.test(t.url))) {
         // A WebView has no browser contexts, which Playwright's defaults try to set up.
         browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
+      } else {
+        why = `pages: ${JSON.stringify(targets.map((t) => `${t.type} ${t.url}`))}`;
       }
-    } catch {
+    } catch (err) {
       // Not ready yet.
+      why = err.message;
     }
     if (!browser) await sleep(250);
   }
-  assert.ok(browser, 'could not attach to the WebView');
+  assert.ok(browser, `could not attach to the WebView: ${why}`);
   let page = null;
   while (Date.now() < deadline && !page) {
     for (const ctx of browser.contexts()) {
