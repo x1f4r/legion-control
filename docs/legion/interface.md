@@ -41,6 +41,22 @@ It is quiet: a screen shows the thing it is about, and the chrome stays out of t
 Styles live in `styles.css` (tokens, shell, shared controls) and one file per area in `css/`. Use
 the tokens; a colour, size or duration written by hand is a mistake.
 
+## Finding your way
+
+- **Three places:** Machines, Files and Activity, with Settings beside them. The bar (phone) and the
+  rail (wide window) show the same three everywhere, also inside a machine.
+- **A machine** has the same tabs on every size: Overview, Files, Command, Services, Projects and
+  Activity. Power is a button in its header that opens a menu; `#/machines/<name>/power` opens it.
+- **Jump to** (Ctrl+K, Command+K on a Mac) finds machines, places, settings and actions by name,
+  and single tools when Technical details is on. Entries come from `jumpIndex` in `lib/actions.js`.
+  Only what this device may do is listed. `#/actions` shows the same index as a page.
+- **Menus** come from `views/menu.js`: a popover beside its button, a sheet on a phone. Back closes
+  them, and what was chosen runs after the menu's own history entry has gone.
+- **Scroll** is remembered per place (`scrollPlace` in `lib/route.js`).
+- **The title bar** of a window that draws its own (`data-titlebar="overlay"`) keeps the top
+  `--titlebar` clear at the left for the system's buttons. Headers and the rail carry
+  `data-tauri-drag-region`.
+
 ## Icons
 
 All icons live as `<symbol id="i-...">` definitions in `apps/ui/icons.js` on a `24 × 24` grid.
