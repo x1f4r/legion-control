@@ -237,6 +237,39 @@ test('refreshFleetProgressive shows local node first, pings once per remote, and
   );
 });
 
+test('refreshFleetProgressive shows a new machine at once and passes newer figures on together', async () => {
+  let load = 10;
+  const names = ['tower', 'pi', 'studio'];
+  const link = {
+    async call(tool, args = {}) {
+      // Every answer arrives on its own, as it does from real machines.
+      await new Promise((r) => setTimeout(r, 1 + Math.random() * 4));
+      if (tool === 'fleet.list') return { node: 'tower', machines: names.map((name) => ({ name, this_node: name === 'tower' })) };
+      if (tool === 'fleet.ping') return { results: [{ machine: args.machines[0], reachable: true, os: 'linux' }] };
+      if (tool === 'sys.info') return { os: { family: 'linux' }, cpu: { usage_pct: load } };
+      if (tool === 'job.list') return { jobs: [] };
+      if (tool === 'power.status') return { system: 'linux', busy: { state: 'idle' } };
+      return { version: '0.1.0' };
+    },
+  };
+  const refresh = async (initialMachines) => {
+    const shown = [];
+    const last = await refreshFleetProgressive({ link, localNode: 'tower', initialMachines, onUpdate: (snap) => shown.push(snap) });
+    assert.equal(shown.at(-1), last);
+    return { shown, last };
+  };
+
+  const first = await refresh([]);
+  const outline = (snap) => snap.machines.map((m) => `${m.name} ${m.status} ${Boolean(m.sys)}`).join();
+  const steps = new Set(first.shown.map(outline));
+  assert.ok(steps.size >= 4, 'each machine appears by itself');
+
+  load = 90;
+  const second = await refresh(first.last.machines);
+  assert.ok(second.shown.length <= 2, `a refresh of known machines drew ${second.shown.length} times`);
+  assert.ok(second.last.machines.every((m) => m.sys.cpu.usage_pct === 90));
+});
+
 test('callWithTimeout aborts a slow call independently without hanging', async () => {
   const link = {
     call(_tool, _args, { signal }) {

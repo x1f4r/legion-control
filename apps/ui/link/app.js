@@ -1277,8 +1277,10 @@ export function createAppLink() {
     const calledLocalPipe =
       hasLocalPipe && (wireOn === LOCAL_PIPE_CONNECTION || wireOn === null);
 
-    const channel = core && typeof core.Channel === 'function' ? new core.Channel() : null;
-    if (channel && typeof onEvent === 'function') {
+    // Only for a caller that shows events: a phone never lets go of a channel once it has one.
+    const channel =
+      typeof onEvent === 'function' && typeof core?.Channel === 'function' ? new core.Channel() : null;
+    if (channel) {
       channel.onmessage = (evt) => {
         try {
           const normalizedEvt =

@@ -13,6 +13,8 @@ export const PING_CLIENT_TIMEOUT_MS = 6_000;
 export const DETAIL_TIMEOUT_MS = 5_000;
 export const MAX_CONCURRENT_PINGS = 8;
 export const OFFLINE_RECHECK_MS = 2 * 60 * 1000;
+/** How long fresher figures of machines already on screen wait for each other. */
+export const PAINT_TOGETHER_MS = 100;
 
 function makeTimeoutError(timeoutMs, machine) {
   const secs = Math.max(1, Math.round(timeoutMs / 1000));
@@ -250,6 +252,10 @@ async function runPool(items, concurrency, worker) {
  * 2. Paints this node as soon as it answers, and lists every configured remote as `asking`.
  * 3. Sends one `fleet.ping` per remote machine in parallel; only answering machines receive
  *    per-machine `sys.info`, `job.list`, and `power.status` calls, each with its own timeout.
+ *
+ * `onUpdate` draws the whole interface again, and a refresh has four answers per machine. What a
+ * person would see appear (a machine, whether it is on, its first figures) is passed on at once;
+ * newer figures in rows that already have some are passed on together.
  */
 export async function refreshFleetProgressive({
   link,
@@ -287,6 +293,9 @@ export async function refreshFleetProgressive({
   );
   let here = localPending ? PENDING_LOCAL_MACHINE_NAME : localNode;
   let activeCachedAt = cachedAt;
+  // What the caller already shows, so a refresh that finds nothing new to show draws once.
+  let shown = map.size > 0 ? outline() : null;
+  let paintTimer = null;
 
   if (here && !map.has(here)) {
     map.set(
@@ -316,9 +325,27 @@ export async function refreshFleetProgressive({
     };
   }
 
-  function emit(settled = false) {
-    if (signal?.aborted) return;
-    if (typeof onUpdate === 'function') onUpdate(snapshot(settled));
+  function outline() {
+    let text = '';
+    for (const m of map.values()) {
+      text += `${m.name}\0${m.status}\0${m.reachable}\0${m.thisNode}\0${m.nodeNamePending}\0${Boolean(m.sys)}\n`;
+    }
+    return text;
+  }
+
+  function paint() {
+    if (paintTimer !== null) {
+      clearTimeout(paintTimer);
+      paintTimer = null;
+    }
+    if (signal?.aborted || typeof onUpdate !== 'function') return;
+    shown = outline();
+    onUpdate(snapshot());
+  }
+
+  function emit() {
+    if (shown !== outline()) paint();
+    else if (paintTimer === null) paintTimer = setTimeout(() => paint(), PAINT_TOGETHER_MS);
   }
 
   function settleLocalName(candidate) {
@@ -367,7 +394,7 @@ export async function refreshFleetProgressive({
     if (typeof onLocalNodeResolved === 'function') {
       onLocalNodeResolved(realName);
     }
-    emit(false);
+    emit();
     return true;
   }
 
@@ -382,7 +409,7 @@ export async function refreshFleetProgressive({
       });
     const next = updater(prev);
     map.set(key, next);
-    emit(false);
+    emit();
     return next;
   }
 
@@ -586,7 +613,7 @@ export async function refreshFleetProgressive({
       remoteNames.push(name);
     }
   }
-  emit(false);
+  emit();
 
   // When a peer answered `fleet.list`, fetch live details for that answering peer directly too.
   const answeringPeerPromise = answeredByPeer
@@ -689,6 +716,7 @@ export async function refreshFleetProgressive({
   }
 
   activeCachedAt = null;
+  if (paintTimer !== null) clearTimeout(paintTimer);
   const finalSnap = snapshot(true);
   if (typeof onUpdate === 'function') onUpdate(finalSnap);
   if (typeof onSettled === 'function') onSettled(finalSnap);

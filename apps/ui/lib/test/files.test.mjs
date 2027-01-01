@@ -915,6 +915,34 @@ test('createThumbQueue batches at most 32 paths and retries busy errors with exp
   qOldAudio.dispose();
 });
 
+test('createThumbQueue keeps two batches out at most and never asks for rows scrolled past meanwhile', async () => {
+  const asked = [];
+  const answers = [];
+  const q = createThumbQueue({
+    machine: 'tower',
+    link: {
+      call: (_tool, args) => {
+        asked.push(...args.paths);
+        return new Promise((resolve) => answers.push(() => resolve({ thumbs: [] })));
+      },
+    },
+    thumbCache: createThumbCache(),
+    debounceMs: 0,
+    batchGapMs: 0,
+  });
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+  for (let i = 0; i < 20; i += 1) {
+    if (i >= 5) q.dequeue(`/p/${i - 5}.jpg`);
+    q.enqueue({ path: `/p/${i}.jpg` });
+    await tick();
+  }
+  assert.deepEqual(asked, ['/p/0.jpg', '/p/1.jpg']);
+  answers.shift()();
+  await tick();
+  assert.deepEqual(asked.slice(2), ['/p/15.jpg', '/p/16.jpg', '/p/17.jpg', '/p/18.jpg', '/p/19.jpg']);
+  q.dispose();
+});
+
 test('createThumbQueue pauses queued flushes and retry backoff while hidden and resumes once visible', async () => {
   const timers = new Map();
   let nextTimerId = 1;

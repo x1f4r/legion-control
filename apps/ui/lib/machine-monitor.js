@@ -1164,8 +1164,6 @@ function defaultClock() {
     now: () => Date.now(),
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: (id) => clearTimeout(id),
-    setInterval: (fn, ms) => setInterval(fn, ms),
-    clearInterval: (id) => clearInterval(id),
   };
 }
 
@@ -1225,6 +1223,7 @@ export function createOverviewPoller({
   function setMode(next) {
     if (mode === next) return;
     mode = next;
+    clearStaleTimer(); // Live and relaxed wait differently long.
     if (typeof onModeChange === 'function') onModeChange(mode);
   }
 
@@ -1264,7 +1263,7 @@ export function createOverviewPoller({
 
   function clearStaleTimer() {
     if (staleTimer !== null) {
-      c.clearInterval(staleTimer);
+      c.clearTimeout(staleTimer);
       staleTimer = null;
     }
   }
@@ -1289,18 +1288,21 @@ export function createOverviewPoller({
     }
   }
 
+  /** One timer for the moment the values turn old, instead of looking every second. */
   function ensureStaleTimer() {
-    if (staleTimer === null) {
-      staleTimer = c.setInterval(() => {
-        if (!isVisible()) {
-          noteHidden();
-          stopTimers();
-          abortInFlight();
-          return;
-        }
-        checkStale();
-      }, 1000);
-    }
+    if (staleTimer !== null || stale) return;
+    const left = lastFreshAt + staleLimit() - c.now();
+    staleTimer = c.setTimeout(() => {
+      staleTimer = null;
+      if (!isVisible()) {
+        noteHidden();
+        stopTimers();
+        abortInFlight();
+        return;
+      }
+      checkStale();
+      ensureStaleTimer();
+    }, Math.max(left + 1, 1000));
   }
 
   function schedule() {

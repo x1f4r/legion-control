@@ -717,6 +717,50 @@ test('the poller never overlaps, goes stale after 15 s, and asks nothing while h
   assert.equal(clock.pending(), 0);
 });
 
+test('a minute of live values wakes the page for the ticks and little else', async () => {
+  const clock = createFakeClock();
+  let wakes = 0;
+  const counting = {
+    ...clock,
+    setTimeout: (fn, ms) =>
+      clock.setTimeout(() => {
+        wakes += 1;
+        fn();
+      }, ms),
+  };
+  const { poller, state } = makePoller(counting, { answer: () => true });
+  poller.start({ immediate: true });
+  await clock.advance(60_000);
+  assert.equal(state.calls.length, 13);
+  assert.ok(wakes <= 20, `${wakes} wake-ups`);
+
+  // Back from relaxed to live, a machine that stops answering is old after the live limit again.
+  await clock.advance(140_000);
+  assert.equal(poller.getState().mode, 'relaxed');
+  state.input = clock.now();
+  poller.noteInput();
+  await clock.advance(5_000);
+  assert.equal(poller.getState().mode, 'live');
+  assert.equal(poller.getState().stale, false);
+  poller.stop();
+  assert.equal(clock.pending(), 0);
+});
+
+test('a machine that goes quiet right after relaxing ends is shown as old within seconds', async () => {
+  const clock = createFakeClock();
+  let quiet = false;
+  const { poller, state } = makePoller(clock, { answer: () => (quiet ? new Promise(() => {}) : true) });
+  poller.start({ immediate: true });
+  await clock.advance(200_000);
+  assert.equal(poller.getState().mode, 'relaxed');
+  quiet = true;
+  state.input = clock.now();
+  poller.noteInput();
+  await clock.advance(16_000);
+  assert.equal(poller.getState().stale, true);
+  poller.stop();
+});
+
 test('the poller relaxes after three idle minutes, pauses after fifteen, and wakes on input', async () => {
   const clock = createFakeClock();
   const { poller, state } = makePoller(clock, { answer: () => true });

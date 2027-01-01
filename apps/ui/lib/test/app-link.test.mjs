@@ -47,6 +47,43 @@ test('createAppLink uses a distinct random call ID prefix per page load', async 
   }
 });
 
+test('createAppLink opens an event channel only for a call that shows events', async () => {
+  const calls = [];
+  const prevWindow = globalThis.window;
+  let channels = 0;
+  globalThis.window = {
+    __TAURI__: {
+      core: {
+        invoke(command, payload) {
+          calls.push(payload);
+          payload.onEvent?.onmessage?.({ event: 'stdout', text: 'hello' });
+          return Promise.resolve({ ok: true });
+        },
+        Channel: class FakeChannel {
+          constructor() {
+            channels += 1;
+            this.onmessage = null;
+          }
+        },
+      },
+    },
+  };
+  try {
+    const link = createAppLink();
+    for (let i = 0; i < 3; i += 1) await link.call('sys.info', {}, { on: 'tower' });
+    assert.equal(channels, 0);
+    assert.ok(calls.every((payload) => !('onEvent' in payload)));
+
+    const events = [];
+    await link.call('sh.exec', { command: 'true' }, { on: 'tower', onEvent: (evt) => events.push(evt.text) });
+    assert.equal(channels, 1);
+    assert.deepEqual(events, ['hello']);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
 test('createAppLink uses origin-scoped Android bridge for deviceModel and local network permission', async () => {
   const prevWindow = globalThis.window;
   let requested = 0;
@@ -1389,9 +1426,19 @@ test('createForegroundResumeController runs session invalidation on native resum
   visibility = 'visible';
   assert.equal(await ctrl.handleVisibilityChange(), true);
   assert.equal(invalidations, 2);
-  assert.equal(capsInvalidated, 2);
+  assert.equal(capsInvalidated, 1, 'what machines can do is still known after a short time away');
   assert.equal(refreshes, 2);
   assert.equal(updateChecks, 2);
+
+  clock += 2000;
+  visibility = 'hidden';
+  await ctrl.handleVisibilityChange();
+  clock += 4 * 60_000;
+  await ctrl.handleVisibilityChange();
+  clock += 2 * 60_000;
+  visibility = 'visible';
+  assert.equal(await ctrl.handleVisibilityChange(), true);
+  assert.equal(capsInvalidated, 2, 'after minutes away it is asked again');
 
   // 4) While resume recovery is mid-flight re-establishing sessions, background auto-install hook
   // must NOT fire and onResumingChange reflects the active window accurately.
