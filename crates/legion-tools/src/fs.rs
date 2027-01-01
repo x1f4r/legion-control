@@ -589,8 +589,13 @@ impl OwnDirFilter {
     /// Builds a filter for `ctx`: empty for roles with `effect:admin`, and matching Legion's
     /// configuration/state directories plus secret locations not explicitly opted into via `paths`.
     pub(crate) fn for_ctx(ctx: &Ctx) -> OwnDirFilter {
+        OwnDirFilter::for_grant(ctx.grant())
+    }
+
+    /// Like [`OwnDirFilter::for_ctx`] for a grant on its own.
+    pub(crate) fn for_grant(grant: &legion_core::Grant) -> OwnDirFilter {
         OwnDirFilter {
-            inner: ctx.grant().protected_filter(),
+            inner: grant.protected_filter(),
         }
     }
 
@@ -605,6 +610,12 @@ impl OwnDirFilter {
             Some(seen) => self.inner.blocked_seen(path, seen).is_some(),
             None => self.inner.is_blocked(path),
         }
+    }
+
+    /// Whether a protected location is directly in `dir` or around it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn guards_names_in(&self, dir: &Path) -> bool {
+        self.inner.guards_names_in(dir)
     }
 
     /// Whether this filter has no protected locations to skip and no fail-closed condition.

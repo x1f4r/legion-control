@@ -32,7 +32,7 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use legion_os::file_id::PathIdentity;
 use legion_proto::{Effect, ErrorBody, ErrorCode, ToolSpec};
@@ -1348,6 +1348,7 @@ impl Grant {
             explicit_roots,
             has_identities,
             fail_closed_reason,
+            last_dir: Mutex::new(None),
         }
     }
 
@@ -2041,6 +2042,18 @@ pub struct ProtectedFilter {
     explicit_roots: Vec<ExplicitRoot>,
     has_identities: bool,
     fail_closed_reason: Option<(Place, String)>,
+    /// Of the directory the last entry was in: a walk asks about one entry after another.
+    last_dir: Mutex<Option<Arc<NearDir>>>,
+}
+
+/// Which protected places can have an entry of one directory in them, going by its name. In nearly
+/// every directory that is none.
+#[derive(Debug)]
+struct NearDir {
+    dir: PathBuf,
+    /// One for each of [`ProtectedFilter::entries`].
+    near: Vec<bool>,
+    any: bool,
 }
 
 #[derive(Debug)]
@@ -2070,6 +2083,15 @@ impl ProtectedEntry {
     fn holds(&self, path: &Names<'_>) -> bool {
         path.within(&self.resolved_names, Platform::HOST)
             || path.within(&self.raw_names, Platform::HOST)
+    }
+
+    /// Whether [`ProtectedEntry::holds`] can be true of any entry directly in `dir`.
+    fn may_hold_entry_of(&self, dir: &Names<'_>) -> bool {
+        [&self.resolved_names, &self.raw_names].iter().any(|place| {
+            place.names.len() <= dir.names.len() + 1
+                && place.volume == dir.volume
+                && same_names(&place.names, &dir.names, Platform::HOST)
+        })
     }
 }
 
@@ -2102,6 +2124,7 @@ impl ProtectedFilter {
             explicit_roots: Vec::new(),
             has_identities: false,
             fail_closed_reason: None,
+            last_dir: Mutex::new(None),
         }
     }
 
@@ -2129,6 +2152,34 @@ impl ProtectedFilter {
     pub fn blocked_seen(&self, path: &Path, seen: Seen) -> Option<(Place, &str)> {
         let mut ignored = 0usize;
         self.blocked_counting(path, Some(seen), &mut ignored)
+    }
+
+    /// Whether a protected place is directly in `dir`, or around it, so that a search which passes
+    /// an entry over for its name should still say that it kept out of that place.
+    pub fn guards_names_in(&self, dir: &Path) -> bool {
+        self.fail_closed_reason.is_some() || self.near(dir).any
+    }
+
+    fn near(&self, dir: &Path) -> Arc<NearDir> {
+        let mut last = self.last_dir.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(near) = last.as_ref()
+            && near.dir.as_os_str() == dir.as_os_str()
+        {
+            return Arc::clone(near);
+        }
+        let names = Names::split(dir, Platform::HOST);
+        let near: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| entry.may_hold_entry_of(&names))
+            .collect();
+        let near = Arc::new(NearDir {
+            dir: dir.to_path_buf(),
+            any: near.contains(&true),
+            near,
+        });
+        *last = Some(Arc::clone(&near));
+        near
     }
 
     /// Like [`ProtectedFilter::blocked`], counting every filesystem call performed so tests can
@@ -2242,15 +2293,23 @@ impl ProtectedFilter {
             None
         };
 
-        let names = Names::split(path, Platform::HOST);
-        for entry in &self.entries {
+        let near = plain_parent(path).map(|dir| self.near(dir));
+        let names = near
+            .as_ref()
+            .is_none_or(|near| near.any)
+            .then(|| Names::split(path, Platform::HOST));
+        for (index, entry) in self.entries.iter().enumerate() {
             #[cfg(unix)]
             let id_match = entry.dev_ino.is_some() && entry.dev_ino == dev_ino;
             #[cfg(not(unix))]
             let id_match =
                 entry.identity.is_some() && entry.identity.as_deref() == entry_handle.as_ref();
 
-            if !id_match && !entry.holds(&names) {
+            let held = || {
+                near.as_ref().is_none_or(|near| near.near[index])
+                    && names.as_ref().is_some_and(|names| entry.holds(names))
+            };
+            if !id_match && !held() {
                 continue;
             }
             if entry.place == Place::Secret {
@@ -3015,14 +3074,29 @@ impl<'a> Names<'a> {
 
     /// Whether this is `root` or lies under it, whether or not either exists.
     fn within(&self, root: &Names<'_>, platform: Platform) -> bool {
-        self.volume == root.volume
-            && self.names.len() >= root.names.len()
-            && root
-                .names
-                .iter()
-                .zip(&self.names)
-                .all(|(root, name)| same_name_ignoring_existence(root, name, platform))
+        self.names.len() >= root.names.len()
+            && self.volume == root.volume
+            && same_names(&root.names, &self.names, platform)
     }
+}
+
+/// The directory of a path that is written as the directory, one separator and a name.
+fn plain_parent(path: &Path) -> Option<&Path> {
+    let (dir, name) = (path.parent()?, path.file_name()?);
+    let whole = path.as_os_str().as_encoded_bytes();
+    let rest = whole.get(dir.as_os_str().len()..)?;
+    let rest = match rest.split_first() {
+        Some((first, rest)) if Platform::HOST.separates(*first) => rest,
+        _ => rest,
+    };
+    (rest == name.as_encoded_bytes()).then_some(dir)
+}
+
+/// Whether two paths have the same names as far as both go.
+fn same_names(a: &[Cow<'_, [u8]>], b: &[Cow<'_, [u8]>], platform: Platform) -> bool {
+    a.iter()
+        .zip(b)
+        .all(|(a, b)| same_name_ignoring_existence(a, b, platform))
 }
 
 /// Pure in-memory prefix check comparing a raw `path` against a resolved protected `root`.
@@ -5220,6 +5294,17 @@ role = "wide"
                     let name = path.strip_prefix(home).unwrap().to_str().unwrap();
                     blocked.push(name.replace('\\', "/"));
                 }
+            }
+        }
+        assert!(filter.guards_names_in(home));
+        assert!(filter.guards_names_in(&home.join(".ssh/deep")));
+        assert!(!filter.guards_names_in(&home.join("projects")));
+        // However a path is written, and whichever directory was asked about before.
+        for written in [".ssh/.", ".ssh//id", "./.ssh/id", ".ssh/a/../b", ".ssh/"] {
+            for before in ["projects/x", ".ssh/x", "x"] {
+                filter.blocked(&home.join(before));
+                let path = PathBuf::from(format!("{}/{written}", home.display()));
+                assert!(filter.blocked(&path).is_some(), "{written} after {before}");
             }
         }
         for name in [".ssh", ".netrc", "projects/copy"] {

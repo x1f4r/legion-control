@@ -114,7 +114,7 @@ fn build_walker(
     sort_per_dir: bool,
     max_depth: Option<usize>,
     cross_filesystems: bool,
-    own_dirs: OwnDirFilter,
+    own_dirs: Arc<OwnDirFilter>,
     skipped: Arc<Mutex<Vec<String>>>,
 ) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
@@ -376,17 +376,21 @@ struct FindStep {
     candidate: Option<(PathBuf, EntryKind)>,
 }
 
-/// On unrestricted Linux walks, reject nonmatching leaves before allocating a path
-/// or consulting ignore files. Always check directories, including nonmatching ones.
+/// On Linux, reject nonmatching leaves before allocating a path or consulting ignore files.
+/// Always check directories, including nonmatching ones, and every name in a directory with a
+/// protected place, so that the search can say what it left out.
 /// The incremental matcher comes from the same builder as the general walk and
 /// applies hidden, parent, nested ignore, whitelist and depth rules.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn name_walk<'a>(
     builder: &'a WalkBuilder,
     root: &'a Path,
     root_device: Option<platform::DeviceId>,
     words: &'a [String],
     ascii: bool,
+    own_dirs: &'a OwnDirFilter,
+    skipped: &'a Mutex<Vec<String>>,
     stop: impl Fn() -> bool + 'a,
 ) -> Option<impl Iterator<Item = FindStep> + 'a> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -394,10 +398,15 @@ fn name_walk<'a>(
     struct Directory {
         path: PathBuf,
         file: Option<fs::File>,
+        guarded: bool,
         pending: VecDeque<(PathBuf, EntryKind)>,
     }
     impl Directory {
-        fn open(path: &Path, device: &Option<platform::DeviceId>) -> Option<Self> {
+        fn open(
+            path: &Path,
+            device: &Option<platform::DeviceId>,
+            own_dirs: &OwnDirFilter,
+        ) -> Option<Self> {
             let file = fs::File::options()
                 .read(true)
                 .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
@@ -409,12 +418,13 @@ fn name_walk<'a>(
             Some(Self {
                 path: path.to_owned(),
                 file: Some(file),
+                guarded: !own_dirs.is_empty() && own_dirs.guards_names_in(path),
                 pending: VecDeque::new(),
             })
         }
     }
 
-    let mut stack = vec![Directory::open(root, &root_device)?];
+    let mut stack = vec![Directory::open(root, &root_device, own_dirs)?];
     let mut matcher = builder.build_matchers().pop()?;
     let mut buffer = Vec::with_capacity(64 * 1024);
     let mut directories = 0usize;
@@ -441,6 +451,7 @@ fn name_walk<'a>(
                 }
                 let Some(kind) = kind else { return true };
                 if kind == EntryKind::Dir
+                    || dir.guarded
                     || name_matches_words(&name.to_string_lossy(), words, ascii)
                 {
                     dir.pending.push_back((dir.path.join(name), kind));
@@ -465,8 +476,15 @@ fn name_walk<'a>(
         if matched.is_ignore() {
             return Some(step);
         }
+        if own_dirs.is_blocked(&path) {
+            skipped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(path_to_string(&path));
+            return Some(step);
+        }
         if matched.should_descend()
-            && let Some(child) = Directory::open(&path, &root_device)
+            && let Some(child) = Directory::open(&path, &root_device, own_dirs)
         {
             stack.push(child);
             directories += 1;
@@ -557,7 +575,7 @@ async fn find(ctx: &Ctx, args: FindArgs) -> Result<FindResult, ToolError> {
     };
 
     let root = check_fs_path(ctx.grant(), &args.path, Access::Read)?;
-    let own_dirs = OwnDirFilter::for_ctx(ctx);
+    let own_dirs = Arc::new(OwnDirFilter::for_ctx(ctx));
     let machine = ctx.node_name().to_owned();
     let kind_filter = args.kind;
     let categories = args.categories;
@@ -605,7 +623,7 @@ async fn find(ctx: &Ctx, args: FindArgs) -> Result<FindResult, ToolError> {
         // buffering and sorting a 200,000-entry directory before yielding entry #1 would blow past
         // short `budget_ms` limits. Pass `sort` for deterministic ordering.
         #[cfg(target_os = "linux")]
-        let fast_names = own_dirs.is_empty() && !name_words.is_empty();
+        let fast_names = !name_words.is_empty();
         let builder = build_walker(
             &root,
             respect_ignore,
@@ -613,7 +631,7 @@ async fn find(ctx: &Ctx, args: FindArgs) -> Result<FindResult, ToolError> {
             false,
             max_depth,
             cross_filesystems,
-            own_dirs,
+            Arc::clone(&own_dirs),
             Arc::clone(&skipped_buf),
         );
         let standard_walk = || {
@@ -644,6 +662,8 @@ async fn find(ctx: &Ctx, args: FindArgs) -> Result<FindResult, ToolError> {
                 device,
                 &name_words,
                 all_words_ascii,
+                &own_dirs,
+                &skipped_buf,
                 || cancel.is_cancelled() || Instant::now() >= deadline,
             )
         } else {
@@ -921,7 +941,7 @@ async fn grep(ctx: &Ctx, args: GrepArgs) -> Result<GrepResult, ToolError> {
         })?;
     let glob = args.glob.as_deref().map(GlobFilter::compile).transpose()?;
     let root = check_fs_path(ctx.grant(), &args.path, Access::Read)?;
-    let own_dirs = OwnDirFilter::for_ctx(ctx);
+    let own_dirs = Arc::new(OwnDirFilter::for_ctx(ctx));
     let context = usize::try_from(args.context).unwrap_or(0);
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     let respect_ignore = args.ignore;
@@ -1274,14 +1294,37 @@ mod tests {
             fs::write(dir.join("hit"), "").unwrap();
         }
         symlink(&nested, root.join("hit-link")).unwrap();
+        // Protected by name in the root, and by identity or as a link's target elsewhere.
+        fs::write(root.join("token"), "").unwrap();
+        fs::hard_link(root.join("token"), nested.join("hit-copy")).unwrap();
+        symlink(root.join("token"), nested.join("hit-token")).unwrap();
+        fs::create_dir(root.join("keys")).unwrap();
+        fs::write(root.join("keys/hit"), "").unwrap();
+        let policy: legion_core::Policy = serde_json::from_value(serde_json::json!({
+            "secrets": [root.join("token"), root.join("keys")],
+            "roles": {"phone": {"allow": ["effect:read"]}},
+            "principals": {"phone": {"role": "phone"}},
+        }))
+        .unwrap();
+        let paths = legion_core::Paths::under(tmp.path().join("legion")).with_home(tmp.path());
+        let confined = policy.grant("phone", &paths);
         let words = ["hit".to_owned()];
-        for (ignore, hidden, depth) in [
-            (true, false, None),
-            (true, true, Some(1)),
-            (true, true, Some(2)),
-            (false, true, None),
-            (false, false, None),
+        for (ignore, hidden, depth, confine) in [
+            (true, true, None, true),
+            (false, true, Some(1), true),
+            (false, false, None, true),
+            (true, false, None, false),
+            (true, true, Some(1), false),
+            (true, true, Some(2), false),
+            (false, true, None, false),
+            (false, false, None, false),
         ] {
+            let own_dirs = Arc::new(if confine {
+                OwnDirFilter::for_grant(&confined)
+            } else {
+                OwnDirFilter::allow_all_for_test()
+            });
+            let skipped = Arc::new(Mutex::new(Vec::new()));
             let builder = build_walker(
                 &root,
                 ignore,
@@ -1289,8 +1332,8 @@ mod tests {
                 false,
                 depth,
                 false,
-                OwnDirFilter::allow_all_for_test(),
-                Arc::default(),
+                Arc::clone(&own_dirs),
+                Arc::clone(&skipped),
             );
             let expected: Vec<_> = builder
                 .build()
@@ -1305,8 +1348,20 @@ mod tests {
                     )
                 })
                 .collect();
+            let expected_skipped = std::mem::take(&mut *skipped.lock().unwrap());
+            assert_eq!(confine, !expected_skipped.is_empty());
             let device = platform::device_id(&root, &fs::metadata(&root).unwrap());
-            let actual: Vec<_> = name_walk(&builder, &root, device, &words, true, || false)
+            let walk = name_walk(
+                &builder,
+                &root,
+                device,
+                &words,
+                true,
+                &own_dirs,
+                &skipped,
+                || false,
+            );
+            let actual: Vec<_> = walk
                 .unwrap()
                 .filter_map(|step| step.candidate)
                 .filter(|(path, _)| {
@@ -1315,8 +1370,9 @@ mod tests {
                 .collect();
             assert_eq!(
                 actual, expected,
-                "ignore={ignore} hidden={hidden} depth={depth:?}"
+                "ignore={ignore} hidden={hidden} depth={depth:?} confine={confine}"
             );
+            assert_eq!(*skipped.lock().unwrap(), expected_skipped);
         }
     }
 
