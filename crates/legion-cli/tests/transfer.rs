@@ -931,21 +931,22 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
         // sends something that is no hash, or means another size of block.
         (
             "blocks-all-equal" | "blocks-too-few" | "blocks-garbled" | "blocks-other-size"
-            | "blocks-other-file",
-            "blocks",
+            | "blocks-other-file" | "blocks-denied",
+            "blocks" | "stat",
         ) => {
+            // `stat` lists them as well, for a file of the size asked about.
+            let list = if op == "stat" { "blocks" } else { "hashes" };
             for line in replies.lines() {
                 let mut reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                if let Some(hashes) = reply["hashes"].as_str().map(str::to_owned) {
+                if let Some(hashes) = reply[list].as_str().map(str::to_owned) {
                     match behaviour {
                         "blocks-all-equal" => {
-                            reply["hashes"] =
-                                json!(fs::read_to_string(home.join("lie.txt")).unwrap());
+                            reply[list] = json!(fs::read_to_string(home.join("lie.txt")).unwrap());
                         }
-                        "blocks-too-few" => reply["hashes"] = json!(hashes[64..]),
-                        "blocks-garbled" => {
-                            reply["hashes"] = json!("\u{e9}".repeat(hashes.len() / 2))
-                        }
+                        "blocks-too-few" => reply[list] = json!(hashes[64..]),
+                        "blocks-garbled" => reply[list] = json!("\u{e9}".repeat(hashes.len() / 2)),
+                        // These are lies `stat` has no room for, so it says nothing of blocks.
+                        _ if op == "stat" => drop(reply.as_object_mut().unwrap().remove(list)),
                         "blocks-other-size" => reply["block"] = json!(1),
                         _ => reply["size"] = json!(1),
                     }
@@ -1634,7 +1635,7 @@ fn only_the_changed_blocks_of_a_big_file_are_sent() {
         ("in the middle", edit(5_000_000), BLOCK),
         ("in the last block", edit(BIG - 1), BIG % BLOCK),
         ("appended", appended, BIG % BLOCK + 100_000),
-        ("cut short", cut_short.clone(), cut_short.len() % BLOCK),
+        ("cut short", cut_short, 0),
         ("cut at a block", cut_at_a_block, 0),
     ];
     let (here, there, far) = (
@@ -1684,6 +1685,22 @@ fn only_the_changed_blocks_of_a_big_file_are_sent() {
             assert_eq!(last["bytes_done"], new.len(), "{last}");
             assert_eq!(last["bytes_total"], new.len(), "{last}");
         }
+    }
+    // Of a far longer old file only as much is read as the new one has: in blocks of this size a
+    // file this long would not be compared at all.
+    #[cfg(unix)]
+    {
+        fs::write(&here, edit(5_000_000)).unwrap();
+        fs::write(&far, &old).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&far)
+            .unwrap()
+            .set_len(5 << 30)
+            .unwrap();
+        let report = ok(&rpc.transfer(json!({"from": "~/d/f", "to": "tower:~/d/f"})));
+        assert_eq!(report["bytes_sent"], BLOCK, "{report}");
+        assert!(fs::read(&far).unwrap() == edit(5_000_000));
     }
     // Both ends say what was asked of them, and by whom.
     let audit = stream_lines(&pi);
@@ -1773,11 +1790,13 @@ fn changed_blocks_are_never_taken_on_a_peers_word() {
     let old = data(BIG, 7);
     let mut new = old.clone();
     new[5_000_000] ^= 1;
+    let scratch = tempfile::tempdir().unwrap();
     let hashes = |bytes: &[u8]| -> String {
-        bytes
-            .chunks(BLOCK)
-            .map(|block| legion_xfer::hash::hash_bytes(block).to_hex())
-            .collect()
+        let path = scratch.path().join("f");
+        fs::write(&path, bytes).unwrap();
+        legion_xfer::blocks::FileBlocks::read(&path, BLOCK as u64, u64::MAX)
+            .unwrap()
+            .hashes
     };
     let whole = BIG as u64;
     // What the destination does, and how many bytes are sent: the whole file, after the one block

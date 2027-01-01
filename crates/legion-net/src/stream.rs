@@ -22,8 +22,8 @@
 //! | `op` | Header | Reply |
 //! | --- | --- | --- |
 //! | `manifest` | `{root, checksum?, exclude?}` | one line per entry, then `{done, entries, skipped}` |
-//! | `stat` | `{path, checksum?, if_size?}` | `{kind, size, mode?, hash?, mtime?, partial?, …}` |
-//! | `blocks` | `{path, block}` | `{size, mtime, block, hashes}`: the hash of every `block` bytes of a file |
+//! | `stat` | `{path, checksum?, if_size?, if_hash?, block?}` | `{kind, size, mode?, hash?, mtime?, partial?, blocks?, …}` |
+//! | `blocks` | `{path, block, length?}` | `{size, mtime, block, hashes}`: the hash of every `block` bytes of a file, or of its start |
 //! | `get` | `{path, offset?, length?, ranges?}` | `{size, offset, length, mtime}`, then `length` bytes starting at `offset`, or just `ranges` |
 //! | `put` | `{path, size, hash, offset?, mode?, mtime?, ranges?}` | `{offset}`; reads the rest, or what `ranges` hold of it; `{ok, size, hash}` |
 //! | `pack` | `{root, names}` | `{ready, skipped}`, then a tar stream of those names |
@@ -296,11 +296,17 @@ pub(crate) enum Op {
         if_size: Option<u64>,
         #[serde(default)]
         if_hash: Option<String>,
+        /// Asks for what `blocks` would say as well when the hash turns out not to be `if_hash`,
+        /// which saves reading the file once more for it.
+        #[serde(default)]
+        block: Option<u64>,
     },
-    /// The hash of every `block` bytes of a regular file.
+    /// The hash of every `block` bytes of a regular file, or of its first `length` bytes.
     Blocks {
         path: String,
         block: u64,
+        #[serde(default)]
+        length: Option<u64>,
     },
     /// With `ranges`, each `[offset, length]` of them is sent instead of `length` bytes from
     /// `offset`.
@@ -560,6 +566,10 @@ pub(crate) struct StatReply {
     /// Whether the path as given (before following the final link) is a symbolic link.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_symlink: bool,
+    /// The file's blocks as [`BlocksReply::hashes`] has them, when the request named a `block` and
+    /// the file was hashed and has another hash than it named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<String>,
 }
 
 /// The line that ends a `manifest`.
@@ -577,11 +587,12 @@ pub(crate) struct ManifestDone {
 /// The line that answers `blocks`.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct BlocksReply {
+    /// The whole file's, however much of it was hashed.
     pub size: u64,
     pub mtime: Timestamp,
     /// The block length asked for.
     pub block: u64,
-    /// The BLAKE3 hash of each block in order, 64 hex digits each with nothing between them.
+    /// What BLAKE3 makes of each block in order ([`FileBlocks::hashes`]).
     pub hashes: String,
 }
 
@@ -2207,16 +2218,26 @@ fn run<R: Read + Send + 'static, W: Write>(
             checksum,
             if_size,
             if_hash,
+            block,
         } => stat(
             host,
+            config,
+            pinned,
+            as_principal,
+            pairing_id,
             grant,
             &path,
             checksum,
             if_size,
             if_hash.as_deref(),
+            block,
             output,
         ),
-        Op::Blocks { path, block } => blocks(
+        Op::Blocks {
+            path,
+            block,
+            length,
+        } => blocks(
             host,
             config,
             pinned,
@@ -2225,6 +2246,7 @@ fn run<R: Read + Send + 'static, W: Write>(
             grant,
             &path,
             block,
+            length,
             output,
         ),
         Op::Get {
@@ -2463,19 +2485,29 @@ fn write_listing<W: Write>(
     flush_retry(output)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stat<W: Write>(
     host: &Host,
+    config: &ConfigStore,
+    pinned: Option<&str>,
+    as_principal: Option<&str>,
+    pairing_id: Option<&str>,
     grant: &Grant,
     path: &str,
     checksum: bool,
     if_size: Option<u64>,
     if_hash: Option<&str>,
+    block: Option<u64>,
     output: &mut W,
 ) -> Result<(), Failure> {
     // The partial file a `put` to this path would continue sits beside the path as given, a link
     // kept as a link, and is only looked at when it may be read itself and matches the expected
     // source size and hash. Sidecar metadata/locks live in the node's state directory.
     let given = grant.check_path(path, Access::Read)?;
+    if let Some(block) = block {
+        check_block_len(block)?;
+    }
+    let asked_for = path;
     let state_dir = host.paths.state_dir();
     let is_symlink = fs::symlink_metadata(&given).is_ok_and(|meta| meta.file_type().is_symlink());
     let expected_hash = if_hash.and_then(|s| s.parse::<Hash>().ok());
@@ -2553,19 +2585,39 @@ fn stat<W: Write>(
         }
     } else if kind.is_file() {
         let hash = checksum && if_size.is_none_or(|size| size == found.len());
-        let options = ManifestOptions {
-            checksum: hash,
-            exclude: Vec::new(),
-        };
-        let listed =
-            busy(output, || legion_xfer::manifest::build(&path, &options))?.map_err(xfer_error)?;
+        let (listed, read) = busy(output, || {
+            // A file that cannot be read in blocks is hashed as it is without them.
+            let read = block
+                .filter(|_| hash && expected_hash.is_some())
+                .and_then(|block| FileBlocks::read_whole(&path, block).ok().flatten());
+            let options = ManifestOptions {
+                checksum: hash && read.is_none(),
+                exclude: Vec::new(),
+            };
+            legion_xfer::manifest::build(&path, &options).map(|listed| (listed, read))
+        })?
+        .map_err(xfer_error)?;
         let entry = listed.entries.into_iter().next();
+        // Both must be of the same state of the file, or it goes without a hash, as one that
+        // cannot be read does.
+        let (blocks, whole) = read
+            .filter(|(blocks, _)| {
+                entry
+                    .as_ref()
+                    .is_some_and(|entry| (entry.size, entry.mtime) == (blocks.size, blocks.mtime))
+            })
+            .unzip();
+        let blocks = blocks.filter(|_| whole != expected_hash);
+        if blocks.is_some() {
+            recheck_get_access(host, config, pinned, as_principal, pairing_id, asked_for)?;
+        }
         StatReply {
             kind: "file".to_owned(),
             size: entry.as_ref().map_or(found.len(), |entry| entry.size),
             mode: entry.as_ref().and_then(|entry| entry.mode),
             mtime: entry.as_ref().map(|entry| entry.mtime),
-            hash: entry.and_then(|entry| entry.hash),
+            hash: whole.or(entry.and_then(|entry| entry.hash)),
+            blocks: blocks.map(|blocks| blocks.hashes),
             partial: partial(),
             case_insensitive: case_insensitive(&path),
             unicode_normalizing: unicode_normalizing(&path),
@@ -2597,6 +2649,20 @@ fn stat<W: Write>(
     reply(output, &answer)
 }
 
+/// Refuses a block length that no list of hashes is made for.
+fn check_block_len(block: u64) -> Result<(), ErrorBody> {
+    if block >= MIN_BLOCK_LEN && block.is_power_of_two() {
+        return Ok(());
+    }
+    Err(ErrorBody::new(
+        ErrorCode::InvalidArgs,
+        format!("A file cannot be compared in blocks of {block} bytes."),
+    )
+    .with_hint(format!(
+        "block is a power of two and at least {MIN_BLOCK_LEN}."
+    )))
+}
+
 /// The hash of every block of a file. A hash says something about what the file holds, so this is
 /// held to what a `get` of the whole file is, and checked once more when the answer is ready.
 #[allow(clippy::too_many_arguments)]
@@ -2609,21 +2675,13 @@ fn blocks<W: Write>(
     grant: &Grant,
     path: &str,
     block: u64,
+    length: Option<u64>,
     output: &mut W,
 ) -> Result<(), Failure> {
     let checked = grant.check_path(path, Access::Read)?;
-    if block < MIN_BLOCK_LEN || !block.is_power_of_two() {
-        return Err(Failure::Reply(
-            ErrorBody::new(
-                ErrorCode::InvalidArgs,
-                format!("A file cannot be compared in blocks of {block} bytes."),
-            )
-            .with_hint(format!(
-                "block is a power of two and at least {MIN_BLOCK_LEN}."
-            )),
-        ));
-    }
-    let read = busy(output, || FileBlocks::read(&checked, block))?.map_err(xfer_error)?;
+    check_block_len(block)?;
+    let length = length.unwrap_or(u64::MAX);
+    let read = busy(output, || FileBlocks::read(&checked, block, length))?.map_err(xfer_error)?;
     recheck_get_access(host, config, pinned, as_principal, pairing_id, path)?;
     reply(
         output,

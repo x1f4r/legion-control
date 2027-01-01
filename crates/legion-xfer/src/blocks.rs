@@ -13,7 +13,7 @@ use std::path::Path;
 use legion_os::open_regular::{OpenRegularError, open_regular_read};
 
 use crate::error::{Error, Result, classify_io};
-use crate::hash::hash_blocks;
+use crate::hash::{Hash, hash_blocks, hash_of_blocks};
 use crate::manifest::Timestamp;
 use crate::platform;
 
@@ -37,49 +37,67 @@ pub fn block_len(size: u64) -> u64 {
         .max(MIN_BLOCK_LEN)
 }
 
-/// The hash of every block of a file.
+/// The hash of every block of a file, or of the start of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileBlocks {
     /// The file's length when it was opened.
     pub size: u64,
     /// The file's modification time when it was opened.
     pub mtime: Timestamp,
-    /// The BLAKE3 hash of each block in order, 64 hex digits each with nothing between them. The
-    /// last block may be short.
+    /// What BLAKE3 makes of each block in order, 64 hex digits each with nothing between them. The
+    /// last block may be short. It is the block's chaining value at its place in the file and not
+    /// the hash of its bytes alone, so that the same reading gives the whole file's hash too.
     pub hashes: String,
 }
 
 impl FileBlocks {
-    /// Hashes the regular file at `path` in blocks of `block` bytes. Refuses a block length that
-    /// would give more than [`MAX_BLOCKS`].
-    pub fn read(path: &Path, block: u64) -> Result<Self> {
+    /// Hashes the first `length` bytes of the regular file at `path`, or all it has, in blocks of
+    /// `block` bytes. Refuses a block length that would give more than [`MAX_BLOCKS`].
+    pub fn read(path: &Path, block: u64, length: u64) -> Result<Self> {
+        Self::read_and_hash(path, block, length).map(|(blocks, _)| blocks)
+    }
+
+    /// Hashes a whole file in blocks and as a whole while reading it once. Nothing for a file of
+    /// one block, and for one that grew meanwhile.
+    pub fn read_whole(path: &Path, block: u64) -> Result<Option<(Self, Hash)>> {
+        let (blocks, whole) = Self::read_and_hash(path, block, u64::MAX)?;
+        Ok(whole.map(|hash| (blocks, hash)))
+    }
+
+    fn read_and_hash(path: &Path, block: u64, length: u64) -> Result<(Self, Option<Hash>)> {
         let conflict = |reason: String| Error::Conflict {
             path: path.to_path_buf(),
             reason,
         };
         let (file, meta) = open_regular(path)?;
         let size = meta.len();
-        if block < MIN_BLOCK_LEN || size.div_ceil(block) > MAX_BLOCKS {
+        let length = length.min(size);
+        if block < MIN_BLOCK_LEN || !block.is_power_of_two() || length.div_ceil(block) > MAX_BLOCKS
+        {
             return Err(conflict(format!(
-                "its {size} bytes cannot be compared in blocks of {block} bytes"
+                "{length} bytes of it cannot be compared in blocks of {block} bytes"
             )));
         }
-        let hashes = hash_blocks(&file, size, block)
+        let values = hash_blocks(&file, length, block)
             .map_err(|err| classify_io(path, err))?
             .ok_or_else(|| conflict("it shrank while it was read".to_owned()))?;
-        let mut hex = String::with_capacity(hashes.len() * HASH_HEX_LEN);
-        for hash in hashes {
-            hex.push_str(&hash.to_hex());
+        // A byte past the end means it grew, and then this is not the hash of what it holds.
+        let all = length == size && matches!(platform::read_at(&file, &mut [0u8; 1], size), Ok(0));
+        let whole = all.then(|| hash_of_blocks(&values, size, block)).flatten();
+        let mut hex = String::with_capacity(values.len() * HASH_HEX_LEN);
+        for value in values {
+            hex.push_str(&Hash::from_bytes(value).to_hex());
         }
-        Ok(Self {
+        let blocks = Self {
             size,
             mtime: Timestamp::from_metadata(&meta),
             hashes: hex,
-        })
+        };
+        Ok((blocks, whole))
     }
 }
 
-/// Whether `hashes` has one hash for each block of a file of `size` bytes. What the hashes say
+/// Whether `hashes` has one hash for each block of `size` bytes. What the hashes say
 /// needs no check: a wrong one costs bytes or fails the whole file's hash, nothing else.
 pub fn hashes_cover(hashes: &str, size: u64, block: u64) -> bool {
     usize::try_from(size.div_ceil(block))
@@ -290,10 +308,10 @@ mod tests {
         fs::write(&new_path, new).unwrap();
         let size = new.len() as u64;
         let (a, b) = (
-            FileBlocks::read(&old_path, B).unwrap(),
-            FileBlocks::read(&new_path, B).unwrap(),
+            FileBlocks::read(&old_path, B, size).unwrap(),
+            FileBlocks::read(&new_path, B, size).unwrap(),
         );
-        assert!(hashes_cover(&a.hashes, a.size, B));
+        assert!(hashes_cover(&a.hashes, a.size.min(size), B));
         assert!(hashes_cover(&b.hashes, b.size, B));
         let ranges = changed_ranges(&b.hashes, &a.hashes, size, B);
         check_ranges(&ranges, size).unwrap();
@@ -328,7 +346,7 @@ mod tests {
             (
                 "cut in a block",
                 old[..(4 * B) as usize + 5].to_vec(),
-                vec![(4 * B, 5)],
+                vec![],
             ),
             ("nothing left", vec![], vec![]),
         ];
@@ -370,9 +388,43 @@ mod tests {
         let path = dir.path().join("sparse");
         let file = File::create(&path).unwrap();
         file.set_len(B * MAX_BLOCKS + 1).unwrap();
-        assert!(FileBlocks::read(&path, B).is_err());
-        assert!(FileBlocks::read(&path, 1).is_err());
-        assert!(FileBlocks::read(dir.path(), B).is_err());
+        assert!(FileBlocks::read(&path, B, u64::MAX).is_err());
+        assert!(FileBlocks::read(&path, 1, 1).is_err());
+        assert!(FileBlocks::read(&path, 3 * B, 1).is_err());
+        assert!(FileBlocks::read(dir.path(), B, 1).is_err());
+        // Only what is asked for counts, and only that is read.
+        let start = FileBlocks::read(&path, B, B + 1).unwrap();
+        assert_eq!(start.size, B * MAX_BLOCKS + 1);
+        assert!(hashes_cover(&start.hashes, B + 1, B));
+    }
+
+    #[test]
+    fn one_reading_gives_the_blocks_and_the_hash_of_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        // From 16 MiB on it is hashed on several threads, each taking 4 MiB at a time.
+        let big = bytes(20 * 1024 * 1024 + 7, 3);
+        for len in [B + 1, 2 * B, 7 * B + 1024, big.len() as u64] {
+            let data = &big[..len as usize];
+            fs::write(&path, data).unwrap();
+            for block in [B, 4 * B] {
+                let read = FileBlocks::read_whole(&path, block).unwrap();
+                if len <= block {
+                    assert!(read.is_none(), "{len} in {block}");
+                    continue;
+                }
+                let (blocks, hash) = read.unwrap();
+                assert_eq!(hash, crate::hash::hash_bytes(data), "{len} in {block}");
+                assert_eq!(
+                    blocks,
+                    FileBlocks::read(&path, block, u64::MAX).unwrap(),
+                    "{len} in {block}"
+                );
+                assert!(hashes_cover(&blocks.hashes, len, block));
+            }
+        }
+        fs::write(&path, b"").unwrap();
+        assert!(FileBlocks::read_whole(&path, B).unwrap().is_none());
     }
 
     #[test]

@@ -851,7 +851,7 @@ fn relayed_blocks_and_ranges_reach_the_target() {
     for home in [&tower, &studio] {
         write_device_policy(home, "allow = [\"fs.read\", \"fs.write\"]\n");
     }
-    // So many blocks that the list of their hashes is longer than any other reply.
+    // So many blocks that the list of them is longer than any other reply.
     let big = studio.home().join("big.bin");
     let size = 20_000 * BLOCK as u64;
     fs::File::create(&big).unwrap().set_len(size).unwrap();
@@ -882,6 +882,17 @@ fn relayed_blocks_and_ranges_reach_the_target() {
     let reply: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(reply["size"], size);
     assert_eq!(reply["hashes"].as_str().unwrap().len(), 20_000 * 64);
+    let other = legion_xfer::hash::hash_bytes(b"other");
+    let out = ask(
+        json!({
+            "protocol": 1, "op": "stat", "path": "~/big.bin", "checksum": true,
+            "if_size": size, "if_hash": other, "block": BLOCK,
+        }),
+        b"",
+    );
+    let stat: Value =
+        serde_json::from_slice(out.split(|byte| *byte == b'\n').rev().nth(1).unwrap()).unwrap();
+    assert_eq!(stat["blocks"], reply["hashes"]);
 
     let out = ask(
         json!({"protocol": 1, "op": "get", "path": "~/f.bin", "ranges": [[0, 3], [BLOCK, 4]]}),

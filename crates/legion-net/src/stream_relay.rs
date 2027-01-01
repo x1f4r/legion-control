@@ -44,8 +44,9 @@ const MAX_NOISE_LINES: usize = 64;
 const MAX_NOISE_BYTES: usize = 64 * 1024;
 /// Maximum reply line length forwarded from downstream (e.g. `manifest` lines, `GetReady`, errors).
 const MAX_REPLY_LINE: usize = 1024 * 1024;
-/// Maximum length of the reply to `blocks`: a hash of 64 digits for each block, and what is around.
-const MAX_BLOCKS_LINE: usize = (MAX_BLOCKS as usize) * 64 + 1024;
+/// Maximum length of a reply that lists a file's blocks: a hash of 64 digits for each, and what any
+/// other reply may have around them.
+const MAX_BLOCKS_LINE: usize = (MAX_BLOCKS as usize) * 64 + MAX_REPLY_LINE;
 /// Maximum `{"done": true}` trailer line length on a `keep_open` `get`.
 const MAX_DONE_LINE: usize = 1024;
 /// Bounded grace period when tearing down a downstream stream process after normal completion or
@@ -1541,7 +1542,7 @@ async fn relay_read_or_control<W: Write>(
     }
 
     let longest_reply = match inner_op {
-        Op::Blocks { .. } => MAX_BLOCKS_LINE,
+        Op::Blocks { .. } | Op::Stat { block: Some(_), .. } => MAX_BLOCKS_LINE,
         _ => MAX_REPLY_LINE,
     };
     let first_reply = read_downstream_reply_forwarding_busy(

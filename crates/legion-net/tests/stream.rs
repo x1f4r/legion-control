@@ -487,17 +487,53 @@ fn blocks_hashes_each_block_for_whoever_may_read_the_file() {
     let ran = node.run(Some("agent:x"), &ask("~/projects/f.bin", BLOCK), b"");
     let (line, rest) = ran.ok().first();
     assert!(rest.is_empty());
-    let expected: String = data
-        .chunks(BLOCK)
-        .map(|block| hash(block).replace("blake3:", ""))
-        .collect();
-    assert_eq!(line["hashes"], json!(expected));
+    let file = node.home().join("projects/f.bin");
+    let listed = |length: u64| {
+        let read = legion_xfer::blocks::FileBlocks::read(&file, BLOCK as u64, length).unwrap();
+        json!(read.hashes)
+    };
+    assert_eq!(line["hashes"], listed(u64::MAX));
+    assert_eq!(line["hashes"].as_str().unwrap().len(), 4 * 64);
     assert_eq!(line["size"], json!(data.len()));
     assert_eq!(line["block"], json!(BLOCK));
     assert!(line["mtime"]["secs"].is_i64(), "{line}");
     let audit = node.last_audit();
     assert_eq!(audit["tool"], "stream.blocks");
     assert_eq!(audit["args"]["path"], "~/projects/f.bin");
+
+    // Of the start of a file, without the rest counting for anything but its size.
+    let mut start = ask("~/projects/f.bin", BLOCK);
+    start["length"] = json!(BLOCK + 1);
+    let (line, _) = node.run(None, &start, b"").ok().first();
+    assert_eq!(line["hashes"], listed(BLOCK as u64 + 1));
+    assert_eq!(line["size"], json!(data.len()));
+
+    // `stat` says the same of a file it hashes, when that is not the file that was asked about.
+    let stat = |path: &str, size: usize, hash: String| json!({"op": "stat", "path": path, "checksum": true, "if_size": size, "if_hash": hash, "block": BLOCK});
+    let same = "~/projects/f.bin";
+    let (line, _) = node
+        .run(
+            Some("agent:x"),
+            &stat(same, data.len(), hash(b"other")),
+            b"",
+        )
+        .ok()
+        .first();
+    assert_eq!(line["blocks"], listed(u64::MAX));
+    assert_eq!(line["hash"], json!(hash(&data)));
+    for other in [
+        stat(same, data.len(), hash(&data)),
+        stat(same, data.len() + 1, hash(b"other")),
+    ] {
+        let (line, _) = node.run(Some("agent:x"), &other, b"").ok().first();
+        assert!(line.get("blocks").is_none(), "{line}");
+    }
+    let elsewhere = stat("~/other/f.bin", data.len(), hash(b"other"));
+    node.run(Some("agent:x"), &elsewhere, b"")
+        .refused(ErrorCode::Denied);
+    let mut wrong = stat(same, data.len(), hash(b"other"));
+    wrong["block"] = json!(1);
+    node.run(None, &wrong, b"").refused(ErrorCode::InvalidArgs);
 
     // The same walls as for a `get`: the role's paths, Legion's own files, secrets, the role.
     node.run(Some("agent:x"), &ask("~/other/f.bin", BLOCK), b"")

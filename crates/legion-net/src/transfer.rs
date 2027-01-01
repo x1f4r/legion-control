@@ -2146,21 +2146,17 @@ impl Transfer<'_> {
         let size = source.size;
         let if_exists = IfExists::from(args.if_exists);
         let mut target = to.clone();
-        let (mut there, to_caps): (StatReply, HashSet<String>) = self
-            .request_with_caps(
-                to,
-                json!({"op": "stat", "path": to.path, "checksum": true, "if_size": size, "if_hash": hash}),
-                &[],
-            )
-            .await?;
+        let mut look = json!({"op": "stat", "path": to.path, "checksum": true, "if_size": size, "if_hash": hash});
+        // A file of the same size is hashed there now, and what its blocks hold comes with it.
+        if if_exists == IfExists::Replace && (from.remote || to.remote) && size >= LEAST_COMPARED {
+            look["block"] = json!(block_len(size));
+        }
+        let (mut there, to_caps): (StatReply, HashSet<String>) =
+            self.request_with_caps(to, look.clone(), &[]).await?;
         if there.kind == "dir" || ends_in_separator(&to.path) {
             target = to.with_path(join(&to.path, file_name(&from.path)));
-            there = self
-                .request(
-                    &target,
-                    json!({"op": "stat", "path": target.path, "checksum": true, "if_size": size, "if_hash": hash}),
-                )
-                .await?;
+            look["path"] = json!(target.path);
+            there = self.request(&target, look.clone()).await?;
         }
         Self::check_peer_capabilities(from, from_caps, &target, &to_caps, if_exists, args)?;
         let mut proof_cache: HashMap<(String, String), DirPairProof> = HashMap::new();
@@ -2516,27 +2512,50 @@ impl Transfer<'_> {
         {
             return None;
         }
-        let block = block_len(size.max(old_size));
-        let ask = |end: &End| {
-            let header = json!({"op": "blocks", "path": end.path, "block": block});
-            let end = end.clone();
-            async move { self.request::<BlocksReply>(&end, header).await }
+        let block = block_len(size);
+        // `stat` has read a file of the same size already. Of a longer one only the part the new
+        // file can share is read.
+        let known = there
+            .blocks
+            .clone()
+            .filter(|hashes| old_size == size && hashes_cover(hashes, size, block));
+        let old = async {
+            match known {
+                Some(hashes) => Ok(hashes),
+                None => self.hashes(to, there, block, size).await,
+            }
         };
-        let (new, old) = tokio::try_join!(ask(from), ask(to)).ok()?;
-        // Each list must be of the file `stat` described, and whole: nothing else a peer could say
-        // there is taken on trust, since the destination checks the hash of the whole file.
-        let describes = |reply: &BlocksReply, file: &StatReply| {
-            reply.size == file.size
-                && Some(reply.mtime) == file.mtime
-                && reply.block == block
-                && hashes_cover(&reply.hashes, file.size, block)
-        };
-        if !describes(&new, source) || !describes(&old, there) {
-            return None;
-        }
-        let ranges = changed_ranges(&new.hashes, &old.hashes, size, block);
+        let (new, old) = tokio::try_join!(self.hashes(from, source, block, size), old).ok()?;
+        let ranges = changed_ranges(&new, &old, size, block);
         let sent = left_to_send(size, offset, Some(&ranges));
         (left - sent >= left / 4).then_some(ranges)
+    }
+
+    /// What the blocks of the first `length` bytes of `file` at `end` hold. The list must be of the
+    /// file `stat` described, and whole: nothing else a peer could say there is taken on trust,
+    /// since the destination checks the hash of the whole file.
+    async fn hashes(
+        &self,
+        end: &End,
+        file: &StatReply,
+        block: u64,
+        length: u64,
+    ) -> Result<String, ErrorBody> {
+        let reply: BlocksReply = self
+            .request(
+                end,
+                json!({"op": "blocks", "path": end.path, "block": block, "length": length}),
+            )
+            .await?;
+        if reply.size == file.size
+            && Some(reply.mtime) == file.mtime
+            && reply.block == block
+            && hashes_cover(&reply.hashes, file.size.min(length), block)
+        {
+            Ok(reply.hashes)
+        } else {
+            Err(changed(end))
+        }
     }
 
     /// Sends one file, or just `ranges` of it to a destination that holds the rest in its old
