@@ -2762,9 +2762,12 @@ fn stat<W: Write>(
 type ReadWhole = (FileBlocks, Hash);
 
 /// What a manifest says of the file at `path`, and what `read` found in it, both of the same state of
-/// the file. When it changed meanwhile, if only its time, it is read once more. One that changes
-/// again, or cannot be read in blocks, is hashed as it is without them, and then a file that is being
-/// written to shows only in the transfer, which checks its size and the hash of what arrived.
+/// the file. When it changed meanwhile, if only its time, it is read once more.
+///
+/// One that changes again, or cannot be read in blocks, is hashed as it is without them. What is
+/// written to it then shows in the transfer, which checks the size and the hash of what arrived. The
+/// time was looked at before the hash, so it can be too old for the content and never too new, and a
+/// later sync sends the file again instead of leaving it out.
 fn look_at_file(
     path: &Path,
     hash: bool,
@@ -2778,8 +2781,9 @@ fn look_at_file(
         legion_xfer::manifest::build(path, &options).map(|listed| listed.entries.into_iter().next())
     };
     for _ in 0..2 {
+        // One that grew or shrank under the reading gives nothing either.
         let Some(read) = hash.then(&mut read).flatten() else {
-            break;
+            continue;
         };
         let entry = list(false)?;
         if entry
@@ -5588,7 +5592,15 @@ mod tests {
             let time = SystemTime::now() + Duration::from_secs(60 * minutes);
             file.set_modified(time).unwrap();
         };
-        for (changes, appended) in [(0, ""), (1, ""), (1, "more"), (2, ""), (2, "more")] {
+        // In the last one it grows before its end is read, and there is nothing to say of it.
+        for (changes, appended, grown) in [
+            (0, "", false),
+            (1, "", false),
+            (1, "more", false),
+            (2, "", false),
+            (2, "more", false),
+            (1, "more", true),
+        ] {
             fs::write(&path, &old).unwrap();
             let mut reads = 0u64;
             let (entry, read) = look_at_file(&path, true, || {
@@ -5599,11 +5611,14 @@ mod tests {
                     file.write_all(appended.as_bytes()).unwrap();
                     drop(file);
                     touch(reads);
+                    if grown {
+                        return None;
+                    }
                 }
                 read
             })
             .unwrap();
-            let what = format!("{changes} changes, {appended:?} appended");
+            let what = format!("{changes} changes, {appended:?} appended, grown {grown}");
             assert_eq!(read.is_some(), changes < 2, "{what}");
             let now = fs::read(&path).unwrap();
             let entry = entry.unwrap();
