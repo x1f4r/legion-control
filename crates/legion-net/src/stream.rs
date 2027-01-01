@@ -3140,12 +3140,14 @@ fn put<R: Read + Send + 'static, W: Write>(
                 Ok(())
             };
             let still_allowed = || {
-                check_for_feed
-                    .verify()
-                    .map_err(|source| legion_xfer::Error::PermissionDenied {
+                // Once refused it stays so, and there is little time to say so in which to look again.
+                let mut due = u64::MAX;
+                check_for_feed.maybe_recheck(&mut due).map_err(|source| {
+                    legion_xfer::Error::PermissionDenied {
                         path: asked_for.clone(),
                         source,
-                    })
+                    }
+                })
             };
             let mut may_read = || still_allowed();
             let mut still_wanted = || {

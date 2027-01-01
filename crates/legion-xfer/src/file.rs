@@ -14,7 +14,7 @@ use crate::error::{Error, Result, classify_io};
 use crate::hash::{Hash, hash_file, hash_open_file, open_to_hash};
 use crate::manifest::Timestamp;
 use crate::path::validate_target_filename;
-use crate::platform;
+use crate::platform::{self, FileState};
 
 /// Suffix appended to a target filename while a single-file [`put`] is in progress.
 pub const PART_SUFFIX: &str = ".legion-part";
@@ -557,17 +557,55 @@ impl Drop for PutSession {
     }
 }
 
+/// A file that was hashed, held open until it is placed.
+struct Hashed {
+    file: File,
+    hash: Hash,
+    state: FileState,
+}
+
+impl Hashed {
+    fn open(path: &Path) -> Result<Self> {
+        let (mut file, _) = open_to_hash(path)?;
+        let (state, hash) = Self::read(&mut file).map_err(|e| classify_io(path, e))?;
+        Ok(Self { file, hash, state })
+    }
+
+    /// The state from before it was read, which a write meanwhile changes.
+    fn read(file: &mut File) -> io::Result<(FileState, Hash)> {
+        let state = platform::open_file_state(file)?;
+        file.rewind()?;
+        let (hash, _) = hash_open_file(file, state.1, |_| Ok(()))?;
+        Ok((state, hash))
+    }
+
+    /// Fails unless `path` names this file and nothing about it changed since it was hashed.
+    fn check_named(&self, path: &Path) -> Result<()> {
+        if platform::symlink_file_state(path).ok() == Some(self.state) {
+            return Ok(());
+        }
+        Err(Error::Conflict {
+            path: path.to_path_buf(),
+            reason: "the partial file changed after it was hashed".to_string(),
+        })
+    }
+
+    fn set_mode(&self, mode: u32) -> io::Result<()> {
+        platform::set_open_mode(&self.file, mode)
+    }
+}
+
 /// What [`PutSession::finish_asking`] asks before it goes on, each of which ends it when refused.
 #[derive(Default)]
 pub struct PutQuestions<'a> {
     /// For a reader that gives part of the file about to be replaced, which whoever sends the rest
-    /// must be allowed to read. Asked once the result is hashed and `still_wanted` has answered,
-    /// before the file is placed or the hash is said to match or not. When it is refused, or would
-    /// be when the input ends early, nothing that holds the old file's bytes is left behind.
+    /// must be allowed to read. Asked in every case, whether the file was received or not, after
+    /// `still_wanted` has answered and before the file is placed or the hash is said to match or
+    /// not. When it is refused, nothing that holds the old file's bytes is left behind.
     pub may_read: Option<&'a mut dyn FnMut() -> Result<()>>,
-    /// Whether whoever sends the file still waits for it. Asked once the file is whole and hashed,
-    /// with nothing but quick checks between the answer and the file being placed. However long the
-    /// answer takes, only what was hashed is placed. When it is refused, the partial file is kept.
+    /// Whether whoever sends the file still waits for it. Asked once the file is whole and hashed.
+    /// However long the answer takes, only what was hashed is placed, right after it. When it is
+    /// refused, the partial file is kept.
     pub still_wanted: Option<&'a mut dyn FnMut() -> Result<()>>,
 }
 
@@ -691,6 +729,57 @@ impl PutSession {
         self.committed = true;
     }
 
+    /// Writes the remaining bytes from `reader` to the partial file and hashes all of it. Gives the
+    /// number of bytes written, too.
+    fn receive(&mut self, mut reader: impl Read) -> Result<(Hashed, u64)> {
+        let mut file = self.file.take().ok_or_else(|| Error::Conflict {
+            path: self.partial.clone(),
+            reason: "partial file handle was already closed".to_string(),
+        })?;
+        let remaining = self.size - self.offset;
+        let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
+        let mut written = 0u64;
+
+        while written < remaining {
+            let to_read = usize::try_from(remaining - written)
+                .unwrap_or(buf.len())
+                .min(buf.len());
+            let n = match reader.read(&mut buf[..to_read]) {
+                Ok(0) => {
+                    let _ = file.flush();
+                    return Err(Error::Io {
+                        path: Some(self.partial.clone()),
+                        source: io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "stream ended after {} of {} bytes",
+                                self.offset.saturating_add(written),
+                                self.size
+                            ),
+                        ),
+                    });
+                }
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = file.flush();
+                    return Err(Error::Io {
+                        path: None,
+                        source: err,
+                    });
+                }
+            };
+            file.write_all(&buf[..n])
+                .map_err(|e| classify_io(&self.partial, e))?;
+            written += n as u64;
+        }
+
+        file.flush().map_err(|e| classify_io(&self.partial, e))?;
+        file.sync_all().map_err(|e| classify_io(&self.partial, e))?;
+        drop(file);
+        Ok((Hashed::open(&self.partial)?, written))
+    }
+
     /// Reads the remaining `size - offset` bytes from `reader`, verifies `expected_hash`, applies
     /// `mode`, and atomically commits according to `if_exists`.
     pub fn finish<R, F>(
@@ -717,7 +806,7 @@ impl PutSession {
     pub fn finish_asking<R, F>(
         mut self,
         expected_hash: Hash,
-        mut reader: R,
+        reader: R,
         mode: Option<u32>,
         check_target: F,
         questions: PutQuestions<'_>,
@@ -727,7 +816,7 @@ impl PutSession {
         F: FnMut(&Path) -> Result<()>,
     {
         let PutQuestions {
-            mut may_read,
+            may_read,
             still_wanted,
         } = questions;
         if expected_hash != self.expected_hash {
@@ -736,82 +825,21 @@ impl PutSession {
                 reason: "expected hash passed to finish does not match session hash".to_string(),
             });
         }
-        let mut file = self.file.take().ok_or_else(|| Error::Conflict {
-            path: self.partial.clone(),
-            reason: "partial file handle was already closed".to_string(),
-        })?;
-        let remaining = self.size - self.offset;
-        let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
-        let mut written = 0u64;
-
-        while written < remaining {
-            let to_read = usize::try_from(remaining - written)
-                .unwrap_or(buf.len())
-                .min(buf.len());
-            let n = match reader.read(&mut buf[..to_read]) {
-                Ok(0) => {
-                    let _ = file.flush();
-                    drop(file);
-                    if let Some(may_read) = &mut may_read
-                        && let Err(refused) = may_read()
-                    {
-                        self.discard();
-                        return Err(refused);
-                    }
-                    return Err(Error::Io {
-                        path: Some(self.partial.clone()),
-                        source: io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!(
-                                "stream ended after {} of {} bytes",
-                                self.offset.saturating_add(written),
-                                self.size
-                            ),
-                        ),
-                    });
-                }
-                Ok(n) => n,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    let _ = file.flush();
-                    drop(file);
-                    if let Some(may_read) = &mut may_read
-                        && (err.kind() == io::ErrorKind::PermissionDenied || may_read().is_err())
-                    {
-                        self.discard();
-                    }
-                    return Err(Error::Io {
-                        path: None,
-                        source: err,
-                    });
-                }
-            };
-            if let Err(err) = file.write_all(&buf[..n]) {
-                drop(file);
-                return Err(classify_io(&self.partial, err));
-            }
-            written += n as u64;
-        }
-
-        file.flush().map_err(|e| classify_io(&self.partial, e))?;
-        file.sync_all().map_err(|e| classify_io(&self.partial, e))?;
-        // Close the data handle (required before rename on Windows) while keeping `self.part_lock`
-        // held until after hash verification and atomic placement finish.
-        drop(file);
-
-        let (mut whole, meta) = open_to_hash(&self.partial)?;
-        let to_hash =
-            platform::open_file_state(&whole).map_err(|e| classify_io(&self.partial, e))?;
-        let (actual_hash, _) = hash_open_file(&mut whole, meta.len(), |_| Ok(()))
-            .map_err(|e| classify_io(&self.partial, e))?;
-        let wanted = still_wanted.map_or(Ok(()), |still_wanted| still_wanted());
-        // Hashing a big file, and the answer, take long enough for the right to read to go meanwhile.
-        if let Some(may_read) = &mut may_read
+        let received = self.receive(reader);
+        let wanted = match (&received, still_wanted) {
+            (Ok(_), Some(still_wanted)) => still_wanted(),
+            _ => Ok(()),
+        };
+        // To receive and hash a big file, and the answer, take long enough for the right to read to
+        // go meanwhile.
+        if let Some(may_read) = may_read
             && let Err(refused) = may_read()
         {
             self.discard();
             return Err(refused);
         }
+        let (hashed, written) = received?;
+        let actual_hash = hashed.hash;
         if actual_hash != expected_hash {
             self.discard();
             return Err(Error::HashMismatch {
@@ -835,20 +863,13 @@ impl PutSession {
         };
         // It is placed by name, which others can write to or give to another file while it waits for
         // an answer.
-        if platform::symlink_file_state(&self.partial).ok() != Some(to_hash) {
-            return Err(Error::Conflict {
-                path: self.partial.clone(),
-                reason: "the partial file changed after it was hashed".to_string(),
-            });
-        }
+        hashed.check_named(&self.partial)?;
         // Not before it is sure to be placed: a partial file that stays must stay private, and
         // writable for the next attempt.
-        if let Err(err) = platform::set_open_mode(&whole, final_mode) {
+        if let Err(err) = hashed.set_mode(final_mode) {
             self.discard();
             return Err(classify_io(&self.partial, err));
         }
-        // Windows renames no open file.
-        drop(whole);
 
         let outcome = match place_file_with_state(
             &self.state_dir,
@@ -869,7 +890,7 @@ impl PutSession {
                 {
                     self.discard();
                 } else {
-                    let _ = platform::set_mode(&self.partial, 0o600);
+                    let _ = hashed.set_mode(0o600);
                 }
                 return Err(err);
             }
@@ -2696,6 +2717,74 @@ mod tests {
                 "{what}: {ended:?}"
             );
             assert_eq!(fs::read(&target).unwrap(), b"old", "{what}");
+        }
+    }
+
+    /// However receiving it ended, nothing stays of an old file that may not be read any more.
+    #[test]
+    fn a_partial_file_goes_with_the_right_to_read_whatever_ended_it() {
+        struct Ending<'a>(&'a [u8], Box<dyn FnMut() -> io::Result<usize> + 'a>);
+        impl Read for Ending<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(buf)?;
+                if self.0.is_empty() {
+                    (self.1)()?;
+                }
+                Ok(n)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let mut endings = vec!["it ends early", "it breaks off", "other"];
+        // Windows gives no name away while the file that had it is open.
+        if cfg!(unix) {
+            endings.push("it cannot be opened");
+        }
+        for what in endings {
+            for allowed in [true, false] {
+                let target = dir.path().join(format!("{what} {allowed}.bin"));
+                fs::write(&target, "old").unwrap();
+                let partial = part_path(&target).unwrap();
+                let hash = hash_bytes(b"old and new");
+                let session =
+                    PutSession::open_with_state(&state, &target, 11, hash, IfExists::Replace)
+                        .unwrap();
+                let body: &[u8] = match what {
+                    "it ends early" | "it breaks off" => b"old and",
+                    "other" => b"something el",
+                    _ => b"old and new",
+                };
+                let reader = Ending(
+                    &body[..body.len().min(11)],
+                    Box::new(|| match what {
+                        "it breaks off" => Err(io::ErrorKind::ConnectionReset.into()),
+                        // Something else is there when it is to be hashed.
+                        "it cannot be opened" => {
+                            fs::remove_file(&partial)?;
+                            fs::create_dir(&partial)?;
+                            Ok(0)
+                        }
+                        _ => Ok(0),
+                    }),
+                );
+                let mut asked = 0;
+                let mut may_read = || {
+                    asked += 1;
+                    if allowed { Ok(()) } else { gone() }
+                };
+                let questions = PutQuestions {
+                    may_read: Some(&mut may_read),
+                    ..PutQuestions::default()
+                };
+                let ended = session.finish_asking(hash, reader, None, |_| Ok(()), questions);
+                assert!(ended.is_err(), "{what}, {allowed}");
+                assert_eq!(asked, 1, "{what}, {allowed}");
+                assert_eq!(fs::read(&target).unwrap(), b"old", "{what}, {allowed}");
+                let stays = matches!(what, "it ends early" | "it breaks off") && allowed;
+                if what != "it cannot be opened" {
+                    assert_eq!(partial.exists(), stays, "{what}, {allowed}");
+                }
+            }
         }
     }
 
