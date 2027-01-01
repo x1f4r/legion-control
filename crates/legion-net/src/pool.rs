@@ -2384,7 +2384,12 @@ impl Fleet {
                 timeout,
                 |opened| !matches!(opened, Err(OpenError::Unreachable { .. })),
             );
-            let opened = match Box::pin(first).await {
+            // Who is cancelled learned nothing about the connection, so that must not count as an
+            // answer to either of them.
+            let first = unless_cancelled(cancel, machine, Box::pin(first))
+                .await
+                .map_err(OpenError::Cancelled)?;
+            let opened = match first {
                 First::Reused(opened) => return opened,
                 First::Fresh(opened) => Some(opened),
                 First::Dead => None,

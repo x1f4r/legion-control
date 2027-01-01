@@ -355,37 +355,40 @@ fn a_dead_connection_is_replaced_within_the_call() {
 }
 
 #[test]
-fn a_caller_that_is_killed_while_it_waits_warns_the_next() {
-    let Some(pair) = Pair::new() else { return };
-    pair.ask();
-    let silent = processes_of(&pair.sshd.pid().to_string());
-    assert!(!silent.is_empty());
-    Pair::signal("-STOP", &silent);
-    // A hook with a time limit, which is shorter than a dead connection is waited for.
-    let mut caller = pair
-        .command(&["meta.whoami", "--on", "pi"], "")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let [socket] = &pair.sockets()[..] else {
-        panic!("{:?}", pair.sockets())
-    };
-    let started = std::time::Instant::now();
-    while mode(socket) == 0o600 && started.elapsed().as_secs() < 30 {
-        std::thread::sleep(std::time::Duration::from_millis(5));
+fn a_caller_that_is_stopped_while_it_waits_warns_the_next() {
+    // A time limit ends a hook with `TERM`, which `legion` takes as a wish to cancel the call.
+    for signal in ["-KILL", "-TERM", "-INT"] {
+        let Some(pair) = Pair::new() else { return };
+        pair.ask();
+        let silent = processes_of(&pair.sshd.pid().to_string());
+        assert!(!silent.is_empty());
+        Pair::signal("-STOP", &silent);
+        let mut caller = pair
+            .command(&["meta.whoami", "--on", "pi"], "")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let [socket] = &pair.sockets()[..] else {
+            panic!("{:?}", pair.sockets())
+        };
+        let started = std::time::Instant::now();
+        while mode(socket) == 0o600 && started.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Pair::signal(signal, &[caller.id().to_string()]);
+        caller.wait().unwrap();
+        // Nobody else may open it all the same.
+        assert_eq!(mode(socket), 0o700, "{signal}");
+        assert_eq!(pair.sockets(), std::slice::from_ref(socket), "{signal}");
+        pair.ask();
+        assert!(
+            std::fs::symlink_metadata(socket).unwrap().is_dir(),
+            "{signal}: it was given up"
+        );
+        Pair::signal("-CONT", &silent);
     }
-    caller.kill().unwrap();
-    caller.wait().unwrap();
-    // Nobody else may open it all the same.
-    assert_eq!(mode(socket), 0o700);
-    pair.ask();
-    assert!(
-        std::fs::symlink_metadata(socket).unwrap().is_dir(),
-        "it was given up"
-    );
-    Pair::signal("-CONT", &silent);
 }
 
 #[test]
