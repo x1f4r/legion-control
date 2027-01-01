@@ -250,6 +250,7 @@ export function parseRoute(hash) {
       allTools: false,
       tool: null,
       action: segments[1] || null,
+      ...(segments[1] && segments[2] ? { item: segments[2] } : {}),
     };
   }
 
@@ -335,6 +336,7 @@ export function routeHref(route) {
     if (route.allTools) {
       return route.tool ? `#/actions/all/${enc(route.tool)}` : '#/actions/all';
     }
+    if (route.action && route.item) return `#/actions/${enc(route.action)}/${enc(route.item)}`;
     return route.action ? `#/actions/${enc(route.action)}` : '#/actions';
   }
   if (route.section === 'tools') {
