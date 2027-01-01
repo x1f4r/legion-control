@@ -92,7 +92,7 @@ and any alternative here. An implementation gap stays open until it has an equiv
 | Pair with an invite | Camera or text | Camera or text | QR image or text | QR image or text | QR image or text | Token instead |
 | Background music and system controls | Native session | Native Now Playing | Media Session | Media Session | Media Session | Media Session |
 | Keep screen awake during video | Window flag | Idle timer | caffeinate | Display request | Portal or ScreenSaver | Screen Wake Lock |
-| Picture in picture | Native | WebKit | Web view | Web view | Web view | Browser API |
+| Picture in picture | Native | WebKit | Web view | Web view | No | Browser API |
 | Automatic app updates | APK when permitted | Apple distribution | App bundle | Per-user installer | AppImage only | Reload from node |
 
 - **Local control and pairing.** Mobile apps run in a sandbox without the node's system access.
@@ -108,6 +108,25 @@ and any alternative here. An implementation gap stays open until it has an equiv
   when the last window closes. Linux packages stay under package manager control. Android may
   require installer confirmation. Apple controls iOS and iPadOS installation, and the browser
   receives its interface from the node.
+
+### Linux desktops
+
+The app is tried on GNOME with Wayland and X11, from the `.deb` and the AppImage. What differs from
+the other desktops comes from WebKitGTK, the web view that Linux has:
+
+- **Formats.** WebKitGTK plays what the GStreamer plugins on the computer can. The `.deb` recommends
+  `gstreamer1.0-libav` (H.264, HEVC, AAC, AC-3) and `gstreamer1.0-plugins-bad` (AV1), the Arch
+  package offers `gst-libav` and `gst-plugins-bad`, and the AppImage brings its own. Without them
+  VP8, VP9, MP3, FLAC, Ogg and WAV still play. AVIF pictures need a WebKitGTK that was built with
+  libavif, which the one in Ubuntu is not. Download those, or open them in another app.
+- **Picture in picture.** WebKitGTK has no interface for it, so the button is absent.
+- **Media controls.** Title, artist, album, play, pause, previous and next work through MPRIS.
+  WebKitGTK passes the cover on only as an address that desktops do not load, names no desktop
+  entry, so that a general icon is shown, and cannot jump to a position from there.
+- **After a crash** of the web view the page comes back by itself, as it was. When it crashes again
+  within a minute, the start page opens, and a fourth crash in that minute leaves the window alone.
+- **Title bar of the AppImage.** GTK draws it in its own style, with the buttons that the desktop
+  portal reports.
 
 ## Pairing a phone or tablet
 

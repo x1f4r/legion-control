@@ -113,8 +113,8 @@ not already present so Legion can reach remote machines. As on Debian and Ubuntu
 `legion-serve.service` user unit is disabled by default; enable it with
 `systemctl --user enable --now legion-serve.service` (plus `sudo loginctl enable-linger "$USER"` to
 start it at boot before any login). If you prefer not to build `legion-app`
-from source, the Linux `.AppImage` also runs on Arch: it brings its own GTK and WebKitGTK, uses the
-graphics and font libraries a desktop install already has, and needs `fuse3` (or `fuse2`) for the
+from source, the Linux `.AppImage` also runs on Arch: it brings its own GTK, WebKitGTK and
+codecs, uses the graphics and font libraries a desktop install already has, and needs `fuse3` (or `fuse2`) for the
 `fusermount` program it mounts itself with. To remove `legion`, disable the user unit first if you enabled it
 (`systemctl --user disable --now legion-serve.service`), then run `sudo pacman -R legion` (your
 configuration under `~/.config/legion` and state under `~/.local/state/legion` are kept). As with
