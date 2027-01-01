@@ -184,7 +184,8 @@ pub(crate) enum First<T> {
 /// Opens something over the connection that was there and, when that takes longer than
 /// `head_start`, over a new one as well. Gives the first that `reached` the machine and drops the
 /// other. Silence can mean a dead connection or a machine that is slow to start `legion`, and this
-/// way neither has to be told from the other.
+/// way neither has to be told from the other. If the new one fails, the machine is most likely gone,
+/// so the silent one gets no more than another `head_start`.
 pub(crate) async fn first<T>(
     reused: impl Future<Output = T>,
     head_start: Duration,
@@ -208,11 +209,11 @@ pub(crate) async fn first<T>(
             First::Fresh(fresh.await)
         },
         answer = &mut fresh => {
-            if !reached(&answer) {
-                let late = reused.await;
-                if reached(&late) {
-                    return First::Reused(late);
-                }
+            if !reached(&answer)
+                && let Ok(late) = tokio::time::timeout(head_start, reused).await
+                && reached(&late)
+            {
+                return First::Reused(late);
             }
             First::Fresh(answer)
         }
@@ -616,8 +617,10 @@ mod tests {
         assert_eq!(race(Err(1), Ok(5)).await, (First::Dead, 1));
         assert_eq!(race(Err(3), Ok(5)).await, (First::Fresh(true), 7));
         // No new one is to be had.
-        assert_eq!(race(Ok(9), Err(1)).await, (First::Reused(true), 9));
-        assert_eq!(race(Err(9), Err(1)).await, (First::Fresh(false), 9));
+        assert_eq!(race(Ok(4), Err(1)).await, (First::Reused(true), 4));
+        assert_eq!(race(Err(4), Err(1)).await, (First::Fresh(false), 4));
+        // Nor is there an answer: the machine is gone, which is not waited for until the end.
+        assert_eq!(race(Ok(99), Err(1)).await, (First::Fresh(false), 5));
     }
 
     #[test]
