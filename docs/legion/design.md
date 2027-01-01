@@ -404,11 +404,13 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   to send; when less than a quarter of that is shared, or an end refuses or does not get its list
   across, the file is sent whole. So it is, too, when the ranges to send do not get across, or the
   old file changed meanwhile and the result has the wrong hash. `bytes_sent` counts the bytes of the
-  file that were sent, those of an attempt that failed included; progress counts what the
-  destination had already as done. Not in it are the lists the ends exchange: 1 MiB of hashes for
-  each GiB from each end that is another machine, at most 4 MiB, and less than 1 MiB of `ranges` to
-  each when changes are scattered all over the file. A source on another machine sends its list with
-  the hash, before it is known whether there is anything to compare it with.
+  file that were sent, those of an attempt with just the changed blocks that failed included (when
+  the file was sent whole and what an earlier copy had left turns out not to be its start, only the
+  last attempt counts, as before); progress counts what the destination had already as done. Not in
+  it are the lists the ends exchange: 1 MiB of hashes for each GiB from each end that is another
+  machine, at most 4 MiB, and less than 1 MiB of `ranges` to each when changes are scattered all
+  over the file. A source on another machine sends its list with the hash, before it is known
+  whether there is anything to compare it with.
   The comparison is not free. An old file of the same size was read for its hash before, too, but
   one of another size is now read where it was not, and where little is shared that gains nothing.
   With 1 GiB, a link of 50 MB/s and a fast disk that is lost in the rest (22.2 and 22.3 s with

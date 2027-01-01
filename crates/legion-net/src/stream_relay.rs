@@ -1382,6 +1382,28 @@ async fn send_downstream_header<W: Write>(
     }
 }
 
+/// Passes on a reply that can be some megabytes long, such as a list of blocks, for as long as the
+/// caller may have it.
+async fn pass_on_checked<W: Write>(
+    reply: &[u8],
+    host: &Host,
+    auth_check: &RelayAuthCheck,
+    output: &mut BufWriter<W>,
+) -> Result<(), ErrorBody> {
+    let mut since_check = 0;
+    for chunk in reply.chunks(OUTPUT_BUFFER) {
+        auth_check
+            .maybe_recheck_async(&mut since_check, None)
+            .await?;
+        output
+            .write_all(chunk)
+            .and_then(|()| output.flush())
+            .map_err(|err| machine_or(gone(&err), host.name()))?;
+        since_check += chunk.len() as u64;
+    }
+    Ok(())
+}
+
 enum ReplyLine {
     /// A non-busy, non-error JSON reply line (raw bytes ending in `\n`) and its parsed object.
     Json(Vec<u8>, Map<String, Value>),
@@ -1714,9 +1736,10 @@ async fn relay_read_or_control<W: Write>(
     };
 
     let outcome: Result<(), ErrorBody> = match inner_op {
+        Op::StatBlocks { .. } | Op::Blocks { .. } => {
+            pass_on_checked(&first_raw, host, auth_check, output).await
+        }
         Op::Stat { .. }
-        | Op::StatBlocks { .. }
-        | Op::Blocks { .. }
         | Op::Delete { .. }
         | Op::Rename { .. }
         | Op::ProbeRead { .. }
@@ -3729,6 +3752,33 @@ mod tests {
             RelayAuthTarget::Tool(("fs.read", Effect::Read), None),
         );
         (host, check)
+    }
+
+    /// The caller loses its right while it takes the second of many pieces, and takes more after.
+    #[tokio::test]
+    async fn a_long_reply_is_not_passed_on_to_the_end_once_the_right_is_gone() {
+        struct Caller(Arc<Mutex<usize>>, CancellationToken);
+        impl Write for Caller {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let mut taken = self.0.lock().unwrap();
+                *taken += buf.len();
+                if *taken > OUTPUT_BUFFER {
+                    self.1.cancel();
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (host, auth_check) = unchanging_auth_check(dir.path());
+        let taken = Arc::new(Mutex::new(0));
+        let caller = Caller(Arc::clone(&taken), auth_check.revoke_token().clone());
+        let reply = vec![b'0'; 20 * OUTPUT_BUFFER];
+        let passed = pass_on_checked(&reply, &host, &auth_check, &mut BufWriter::new(caller)).await;
+        assert_eq!(passed.unwrap_err().code, ErrorCode::Denied);
+        assert_eq!(*taken.lock().unwrap(), 2 * OUTPUT_BUFFER);
     }
 
     /// Whoever waits hears nothing of a line before it is whole, and would take that for a stall.
