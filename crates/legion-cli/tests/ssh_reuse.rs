@@ -80,13 +80,7 @@ impl Pair {
         let program = env!("CARGO_BIN_EXE_legion");
         tower.write_config("node.toml", "name = \"tower\"\n");
         pi.write_config("node.toml", "name = \"pi\"\n");
-        tower.write_config(
-            "fleet.toml",
-            &format!(
-                "[machines.pi]\nssh = \"pi\"\nprogram = \"{program}\"\n\
-                 [machines.other]\nssh = \"other\"\nprogram = \"{program}\"\n"
-            ),
-        );
+        tower.write_config("fleet.toml", &fleet_of(program));
         Some(Pair {
             tower,
             pi,
@@ -228,6 +222,14 @@ impl Pair {
             let _ = Command::new("kill").args([signal, pid]).status();
         }
     }
+}
+
+/// Both names for `pi`, where `program` is `legion`.
+fn fleet_of(program: &str) -> String {
+    format!(
+        "[machines.pi]\nssh = \"pi\"\nprogram = \"{program}\"\n\
+         [machines.other]\nssh = \"other\"\nprogram = \"{program}\"\n"
+    )
 }
 
 /// Stopped processes, which go on once this is dropped, so that none is left behind.
@@ -426,6 +428,33 @@ fn a_machine_that_is_slow_to_answer_keeps_its_connection() {
     pair.ask();
     assert_eq!(pair.holders(), holders);
     assert_eq!(pair.sockets().len(), 1);
+}
+
+#[test]
+fn a_machine_without_legion_does_not_collect_connections() {
+    let Some(pair) = Pair::new() else { return };
+    pair.ask();
+    pair.copy("hello");
+    let holders = pair.holders();
+    pair.tower
+        .write_config("fleet.toml", &fleet_of("/nonexistent/legion"));
+    let from = pair.tower.home().join("hello.txt");
+    for _ in 0..3 {
+        let run = pair.legion(&["meta.whoami", "--on", "pi"]);
+        assert_ne!(run.code, 0, "{}", run.stdout);
+        let run = pair.legion(&["cp", from.to_str().unwrap(), "pi:/nonexistent/hello"]);
+        assert_ne!(run.code, 0, "{}", run.stdout);
+    }
+    assert_eq!(pair.holders(), holders);
+    assert!(pair.given_up().is_empty());
+
+    // It is installed again, and the connections are as good as before.
+    pair.tower
+        .write_config("fleet.toml", &fleet_of(env!("CARGO_BIN_EXE_legion")));
+    let before = pair.connections();
+    pair.ask();
+    pair.copy("hello again");
+    assert_eq!(pair.connections(), before, "{}", pair.sshd.logs());
 }
 
 #[test]

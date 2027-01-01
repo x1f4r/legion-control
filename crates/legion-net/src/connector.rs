@@ -25,6 +25,9 @@ use crate::reuse::Shared;
 /// The output of a connector process, after what was read of it to see whether it greets.
 pub type PipeReader = Chain<Cursor<Vec<u8>>, ChildStdout>;
 
+/// How long a process may take to end after its output did.
+const ENDS_WITHIN: Duration = Duration::from_millis(500);
+
 /// The most that is read while a greeting is waited for, as in a transfer.
 const MOST_BEFORE_GREETING: usize = 64 * 1024;
 
@@ -159,6 +162,13 @@ impl Pipe {
     pub(crate) async fn greets_within(&mut self, limit: Duration) -> bool {
         let greeting = reads_greeting(&mut self.stdout, &mut self.said);
         tokio::time::timeout(limit, greeting).await == Ok(true)
+    }
+
+    /// Whether it ended because what it ran on the other machine did, as where `legion` is not
+    /// installed. `ssh` itself ends with 255 when it has no connection.
+    pub(crate) async fn ended_there(&mut self) -> bool {
+        let (code, _) = self.handle.collect_exit_info(ENDS_WITHIN).await;
+        code.is_some_and(|code| code != 255)
     }
 
     /// Splits the pipe into its raw stdin, stdout, and process lifecycle handle.

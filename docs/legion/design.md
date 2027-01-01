@@ -406,7 +406,7 @@ last use and takes no new sessions after ten.
   answered, so no call runs twice, and all of it has to fit the connect timeout; a transfer waits up
   to 60 seconds for the first to answer, as it did for the only one.
 - The one that lost is given up by putting an empty directory in the place of its socket: sessions
-  over it go on, and it ends after them. `ssh` removes its socket by name when it ends and could
+  over it go on, and it ends two minutes after them. `ssh` removes its socket by name when it ends and could
   remove that of its successor, so the directory keeps the name taken for a day.
 - Nothing is added where the SSH configuration for the target sets `ControlMaster` or `ControlPath`,
   goes through a `ProxyJump` or `ProxyCommand`, or asks for something that belongs to one login:

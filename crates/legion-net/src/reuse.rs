@@ -267,8 +267,8 @@ pub(crate) enum First<T> {
     Reused(T),
     /// A new one that shares nothing, after the other was silent for too long, or failed.
     Fresh(T),
-    /// None: the connection that was there failed before it was time to try a new one.
-    Dead,
+    /// None: this is how the connection that was there failed before it was time to try a new one.
+    Dead(T),
 }
 
 /// Opens something over the connection that was there and, when that takes longer than `alone`,
@@ -287,7 +287,7 @@ async fn first<T>(
         return if reached(&answer) {
             First::Reused(answer)
         } else {
-            First::Dead
+            First::Dead(answer)
         };
     }
     let mut fresh = pin!(fresh);
@@ -871,7 +871,7 @@ mod tests {
         assert_eq!(race(Ok(6), Ok(5)).await, (First::Reused(true), 6));
         assert_eq!(race(Ok(99), Ok(5)).await, (First::Fresh(true), 7));
         // It fails at once, or only after a new one was begun.
-        assert_eq!(race(Err(1), Ok(5)).await, (First::Dead, 1));
+        assert_eq!(race(Err(1), Ok(5)).await, (First::Dead(false), 1));
         assert_eq!(race(Err(3), Ok(5)).await, (First::Fresh(true), 7));
         // No new one is to be had.
         assert_eq!(race(Ok(4), Err(1)).await, (First::Reused(true), 4));

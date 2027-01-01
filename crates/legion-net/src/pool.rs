@@ -1045,7 +1045,7 @@ impl Fleet {
                         SINGLE_SYSTEM_TIMEOUT,
                         |opened| matches!(opened, Ok((_, true))),
                     );
-                    match unless_cancelled(&cancel, machine, Box::pin(first)).await? {
+                    let opened = match unless_cancelled(&cancel, machine, Box::pin(first)).await? {
                         First::Reused(opened) => {
                             return opened.map_err(|err| err.with_machine(machine)).map(
                                 |(mut pipe, _)| {
@@ -1056,23 +1056,42 @@ impl Fleet {
                         }
                         First::Fresh(opened) => {
                             found.retire();
-                            let (pipe, greets) = opened.map_err(|err| err.with_machine(machine))?;
-                            // One that ended says why to whoever reads it.
-                            if !greets && Instant::now() >= silent_at {
-                                return Err(ErrorBody::new(
-                                    ErrorCode::Timeout,
-                                    format!(
-                                        "{machine} did not answer a stream within {} seconds.",
-                                        STREAM_GREETING_TIMEOUT.as_secs()
-                                    ),
-                                )
-                                .with_machine(machine));
+                            Some(opened)
+                        }
+                        First::Dead(mut opened) => {
+                            let there = match &mut opened {
+                                Ok((pipe, _)) => pipe.ended_there().await,
+                                Err(_) => false,
+                            };
+                            if there {
+                                // The connection is good, and only worth giving up if `legion`
+                                // starts over a new one.
+                                let again = Box::pin(greets(None));
+                                let again = unless_cancelled(&cancel, machine, again).await?;
+                                if matches!(again, Ok((_, true))) {
+                                    found.retire();
+                                }
+                                Some(again)
+                            } else {
+                                shared = found.retire();
+                                None
                             }
-                            return Ok(pipe);
                         }
-                        First::Dead => {
-                            shared = found.retire();
+                    };
+                    if let Some(opened) = opened {
+                        let (pipe, greets) = opened.map_err(|err| err.with_machine(machine))?;
+                        // One that ended says why to whoever reads it.
+                        if !greets && Instant::now() >= silent_at {
+                            return Err(ErrorBody::new(
+                                ErrorCode::Timeout,
+                                format!(
+                                    "{machine} did not answer a stream within {} seconds.",
+                                    STREAM_GREETING_TIMEOUT.as_secs()
+                                ),
+                            )
+                            .with_machine(machine));
                         }
+                        return Ok(pipe);
                     }
                 }
                 spawn(shared.as_ref()).map(|mut pipe| {
@@ -2378,25 +2397,40 @@ impl Fleet {
             Err(_) => None,
         };
         if let Some(found) = shared.take_if(|shared| shared.was_there()) {
+            let reached = |opened: &Result<Session, OpenError>| {
+                !matches!(opened, Err(OpenError::Unreachable { .. }))
+            };
             let first = found.first(
                 Box::pin(open(Some(&found))),
                 Box::pin(open(None)),
                 timeout,
-                |opened| !matches!(opened, Err(OpenError::Unreachable { .. })),
+                reached,
             );
             // Who is cancelled learned nothing about the connection, so that must not count as an
             // answer to either of them.
             let first = unless_cancelled(cancel, machine, Box::pin(first))
                 .await
                 .map_err(OpenError::Cancelled)?;
-            let opened = match first {
+            let (opened, is_dead) = match first {
                 First::Reused(opened) => return opened,
-                First::Fresh(opened) => Some(opened),
-                First::Dead => None,
+                First::Fresh(opened) => (Some(opened), true),
+                // `ssh` got there, but what it ran ended, as where `legion` is not installed. A
+                // login can know more than the one before, so a new one is asked as well, but the
+                // old one is good unless that works. Or each call would leave one more behind.
+                First::Dead(Err(OpenError::Unreachable {
+                    retry_other_os: true,
+                    ..
+                })) => {
+                    let opened = Box::pin(open(None)).await;
+                    let works = opened.is_ok();
+                    (Some(opened), works)
+                }
+                First::Dead(_) => (None, true),
             };
-            // The connection is dead, or older than what was installed or changed on the machine
-            // since. Nothing but a greeting was sent over it, so a new one may be asked.
-            shared = found.retire();
+            // Nothing but a greeting was sent over it, so a new one may be asked.
+            if is_dead {
+                shared = found.retire();
+            }
             if let Some(opened) = opened {
                 return opened;
             }
