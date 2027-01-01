@@ -5329,7 +5329,8 @@ role = "phone_admin"
     }
 }
 
-/// Two devices that act as the same principal, `phone`, on a node that can reach a second one.
+/// Devices that act as the same principal, `phone`, on a node that can reach a second one. One of
+/// them, `next-phone`, was paired by `lost-phone`.
 struct SharedPrincipal {
     node: Home,
     /// Kept so that the second node's files outlive the sessions that reach it.
@@ -5339,11 +5340,14 @@ struct SharedPrincipal {
 
 const LOST_PHONE: &str = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5";
 const KEPT_PHONE: &str = "b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6";
+const NEXT_PHONE: &str = "c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7";
 
 impl SharedPrincipal {
     fn new() -> SharedPrincipal {
         use legion_tools::device::authkeys::{ForcedCommandShell, PinnedHome, format_device_line};
-        use legion_tools::device::registry::{DevicesFile, FleetDevice, next_updated_timestamp};
+        use legion_tools::device::registry::{
+            DevicesFile, FleetDevice, PairedBy, next_updated_timestamp,
+        };
 
         const POLICY: &str = "default = \"owner\"\n\n\
              [roles.operator]\n\
@@ -5379,9 +5383,10 @@ impl SharedPrincipal {
         let now = next_updated_timestamp(None).unwrap();
         let mut devices = DevicesFile::default();
         let mut lines = String::new();
-        for (name, id, seed) in [
-            ("lost-phone", LOST_PHONE, 0xa5_u8),
-            ("kept-phone", KEPT_PHONE, 0xb6_u8),
+        for (name, id, seed, paired_by) in [
+            ("lost-phone", LOST_PHONE, 0xa5_u8, None),
+            ("kept-phone", KEPT_PHONE, 0xb6_u8, None),
+            ("next-phone", NEXT_PHONE, 0xc7_u8, Some(LOST_PHONE)),
         ] {
             let public_key = ed25519_public_key_from_seed(&[seed; 32]);
             let line = format_device_line(
@@ -5406,7 +5411,10 @@ impl SharedPrincipal {
                     role: None,
                     paired_at: now.clone(),
                     paired_on: "tower".to_owned(),
-                    paired_by: None,
+                    paired_by: paired_by.map(|creator| PairedBy {
+                        principal: "phone".to_owned(),
+                        device: Some(creator.to_owned()),
+                    }),
                     confirmed_by: None,
                     confirmed_at: None,
                     updated_at: now.clone(),
@@ -5453,6 +5461,10 @@ impl SharedPrincipal {
                 removed_on: "tower".to_owned(),
             },
         );
+        self.write_devices();
+    }
+
+    fn write_devices(&self) {
         self.node
             .write_config("devices.toml", &self.devices.to_toml_string());
     }
@@ -5484,47 +5496,58 @@ fn every_request() -> Vec<(&'static str, &'static str, Value)> {
     ]
 }
 
-#[test]
-fn a_removed_device_can_ask_for_nothing_on_a_session_it_still_has_open() {
-    let mut fleet = SharedPrincipal::new();
-    let mut lost = fleet.open("lost-phone", LOST_PHONE);
-    let mut kept = fleet.open("kept-phone", KEPT_PHONE);
+/// Asks for everything and checks that all of it is answered.
+fn assert_served(session: &mut common::Session, when: &str) {
     for (what, method, params) in every_request() {
-        for session in [&mut lost, &mut kept] {
-            let id = json!(format!("before: {what}"));
-            session.send_json(&rpc_request(id.clone(), method, params.clone()));
-            let (reply, _) = session.reply_to(&id);
-            assert!(reply.get("error").is_none(), "{what}: {reply}");
-        }
+        let id = json!(format!("{when}: {what}"));
+        session.send_json(&rpc_request(id.clone(), method, params));
+        let (reply, _) = session.reply_to(&id);
+        assert!(reply.get("error").is_none(), "{when}: {what}: {reply}");
     }
+}
 
-    fleet.remove_lost_phone_and_leave_its_session_open();
-
+/// Asks for everything and checks that all of it is denied for a reason that says `why`.
+fn assert_denied(session: &mut common::Session, when: &str, why: &str) {
     let mut served = Vec::new();
     for (what, method, params) in every_request() {
-        let id = json!(format!("after: {what}"));
-        lost.send_json(&rpc_request(id.clone(), method, params.clone()));
-        let (reply, _) = lost.reply_to(&id);
+        let id = json!(format!("{when}: {what}"));
+        session.send_json(&rpc_request(id.clone(), method, params));
+        let (reply, _) = session.reply_to(&id);
         // A call on several machines is answered with one outcome for each.
         let errors: Vec<&Value> = match reply["result"]["results"].as_object() {
             Some(results) => results.values().map(|result| &result["error"]).collect(),
             None => vec![&reply["error"]["data"]],
         };
-        if errors.is_empty() || errors.iter().any(|error| error["code"] != json!("denied")) {
+        let denied = |error: &&Value| {
+            error["code"] == json!("denied")
+                && error["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(why))
+        };
+        if errors.is_empty() || !errors.iter().all(denied) {
             served.push(format!("{what}: {reply}"));
         }
-        kept.send_json(&rpc_request(id.clone(), method, params));
-        let (reply, _) = kept.reply_to(&id);
-        assert!(
-            reply.get("error").is_none(),
-            "the other device of the same principal keeps {what}: {reply}"
-        );
     }
     assert!(
         served.is_empty(),
-        "the removed device was still served:\n{}",
+        "{when}: not denied as {why:?}:\n{}",
         served.join("\n")
     );
+}
+
+#[test]
+fn a_removed_device_can_ask_for_nothing_on_a_session_it_still_has_open() {
+    let mut fleet = SharedPrincipal::new();
+    let mut lost = fleet.open("lost-phone", LOST_PHONE);
+    let mut kept = fleet.open("kept-phone", KEPT_PHONE);
+    for session in [&mut lost, &mut kept] {
+        assert_served(session, "before");
+    }
+
+    fleet.remove_lost_phone_and_leave_its_session_open();
+
+    assert_denied(&mut lost, "after", "removed");
+    assert_served(&mut kept, "the other device of the same principal");
 
     // A refusal is recorded like any other, as the principal the device acted as.
     let refused: Vec<Value> = fleet
@@ -5548,9 +5571,51 @@ fn a_removed_device_can_ask_for_nothing_on_a_session_it_still_has_open() {
 }
 
 #[test]
+fn a_device_that_may_not_connect_any_more_can_ask_for_nothing_on_its_open_session() {
+    let mut fleet = SharedPrincipal::new();
+    let mut next = fleet.open("next-phone", NEXT_PHONE);
+    let mut kept = fleet.open("kept-phone", KEPT_PHONE);
+    assert_served(&mut next, "before");
+
+    // Other machines disagree about who the device is, or about its role.
+    for (why, conflict, role_conflict) in [
+        ("conflicting immutable identity", true, false),
+        ("conflicting role updates", false, true),
+    ] {
+        let entry = fleet.devices.devices.get_mut(NEXT_PHONE).unwrap();
+        (entry.conflict, entry.role_conflict) = (conflict, role_conflict);
+        fleet.write_devices();
+        assert_denied(&mut next, why, why);
+        assert_served(&mut kept, why);
+    }
+    let entry = fleet.devices.devices.get_mut(NEXT_PHONE).unwrap();
+    (entry.conflict, entry.role_conflict) = (false, false);
+    fleet.write_devices();
+    assert_served(&mut next, "resolved");
+
+    // The device that paired it is removed, so nobody vouches for it until the owner does.
+    fleet.remove_lost_phone_and_leave_its_session_open();
+    assert_denied(&mut next, "quarantined", "quarantined");
+    assert_served(&mut kept, "a device that the removed one did not pair");
+
+    let removed_at = fleet.devices.removed[LOST_PHONE].removed_at.clone();
+    let confirmed_at =
+        legion_tools::device::registry::next_updated_timestamp(Some(&removed_at)).unwrap();
+    let entry = fleet.devices.devices.get_mut(NEXT_PHONE).unwrap();
+    entry.confirmed_by = Some("owner".to_owned());
+    entry.confirmed_at = Some(confirmed_at);
+    fleet.write_devices();
+    assert_served(&mut next, "confirmed");
+    assert_eq!(next.finish(), 0);
+    assert_eq!(kept.finish(), 0);
+}
+
+#[test]
 fn calls_a_removed_device_has_running_are_stopped_here_and_elsewhere() {
     let mut fleet = SharedPrincipal::new();
     let mut lost = fleet.open("lost-phone", LOST_PHONE);
+    // Paired by the one that is removed, which quarantines it.
+    let mut next = fleet.open("next-phone", NEXT_PHONE);
     let mut kept = fleet.open("kept-phone", KEPT_PHONE);
     let argv = if cfg!(windows) {
         json!([
@@ -5567,7 +5632,7 @@ fn calls_a_removed_device_has_running_are_stopped_here_and_elsewhere() {
         ("there", json!("pi")),
         ("everywhere", json!("all")),
     ];
-    for session in [&mut lost, &mut kept] {
+    for session in [&mut lost, &mut next, &mut kept] {
         for (id, on) in &calls {
             let mut params = json!({"tool": "exec.run", "args": {"argv": argv}});
             if !on.is_null() {
@@ -5591,25 +5656,27 @@ fn calls_a_removed_device_has_running_are_stopped_here_and_elsewhere() {
 
     fleet.remove_lost_phone_and_leave_its_session_open();
 
-    let mut stopped = std::collections::BTreeMap::new();
-    while stopped.len() < calls.len() {
-        let message = lost.next();
-        if let Some(id) = message["id"].as_str() {
-            stopped.insert(id.to_owned(), message);
+    for (session, why) in [(&mut lost, "removed"), (&mut next, "quarantined")] {
+        let mut stopped = std::collections::BTreeMap::new();
+        while stopped.len() < calls.len() {
+            let message = session.next();
+            if let Some(id) = message["id"].as_str() {
+                stopped.insert(id.to_owned(), message);
+            }
         }
-    }
-    let results = &stopped["everywhere"]["result"]["results"];
-    for (what, error) in [
-        ("here", &stopped["here"]["error"]["data"]),
-        ("there", &stopped["there"]["error"]["data"]),
-        ("everywhere, here", &results["tower"]["error"]),
-        ("everywhere, there", &results["pi"]["error"]),
-    ] {
-        assert_eq!(error["code"], json!("denied"), "{what}: {stopped:?}");
-        assert!(
-            error["message"].as_str().unwrap().contains("stopped"),
-            "{what}: {error}"
-        );
+        let results = &stopped["everywhere"]["result"]["results"];
+        for (what, error) in [
+            ("here", &stopped["here"]["error"]["data"]),
+            ("there", &stopped["there"]["error"]["data"]),
+            ("everywhere, here", &results["tower"]["error"]),
+            ("everywhere, there", &results["pi"]["error"]),
+        ] {
+            assert_eq!(error["code"], json!("denied"), "{what}: {stopped:?}");
+            let message = error["message"].as_str().unwrap();
+            for part in [why, "exec.run", "stopped"] {
+                assert!(message.contains(part), "{what}: {error}");
+            }
+        }
     }
 
     // The other device's commands run on until it cancels them itself.

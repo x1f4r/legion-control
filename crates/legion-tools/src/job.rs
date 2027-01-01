@@ -312,7 +312,7 @@ fn transfer_record_still_authorized(
         if devices.removed.contains_key(pid) || !devices.devices.contains_key(pid) {
             return false;
         }
-        if crate::device::registry::quarantined_devices(devices).contains_key(pid) {
+        if crate::device::registry::held_back_device(devices, pid).is_some() {
             return false;
         }
     }
@@ -2309,6 +2309,36 @@ mod tests {
             assert_eq!(may(policy, "stranger"), Err(ErrorCode::Denied));
             assert_eq!(may(policy, "owner"), Ok("owner".to_owned()));
         }
+    }
+
+    #[tokio::test]
+    async fn a_transfer_job_ends_with_what_keeps_its_device_from_connecting() {
+        use crate::device::registry::{DevicesFile, next_updated_timestamp};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().join("legion")).with_home(dir.path().join("home"));
+        let pairing = "0c".repeat(16);
+        let job = create_transfer_job(paths.state_dir(), own_transfer("owner", Some(&pairing)))
+            .await
+            .unwrap();
+        let record = read_job_record(&job.dir, &job.id).unwrap();
+        let now = next_updated_timestamp(None).unwrap();
+        let key = crate::device::keys::ed25519_public_key_from_seed(&[0x0c; 32]);
+        let may_go_on = |flags: &str| {
+            let text = format!(
+                "version = 1\n\n[devices.{pairing}]\nname = \"phone\"\npublic_key = \"{key}\"\n\
+                 principal = \"owner\"\npaired_at = \"{now}\"\npaired_on = \"tower\"\n\
+                 updated_at = \"{now}\"\nupdated_on = \"tower\"\n\
+                 name_updated_at = \"{now}\"\nname_updated_on = \"tower\"\n\
+                 role_updated_at = \"{now}\"\nrole_updated_on = \"tower\"\n{flags}"
+            );
+            let devices: DevicesFile =
+                legion_core::config::parse(Path::new("devices.toml"), text.as_bytes()).unwrap();
+            transfer_record_still_authorized(&paths, &Policy::default(), Some(&devices), &record)
+        };
+        assert!(may_go_on(""));
+        assert!(!may_go_on("conflict = true\n"));
+        assert!(!may_go_on("role_conflict = true\n"));
     }
 
     #[tokio::test]

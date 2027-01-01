@@ -47,7 +47,7 @@ pub trait ToolSource: Send + Sync + 'static {
 }
 
 /// Says whether the paired device with a pairing identifier may still use the session it has open:
-/// an error when it was removed, or when that cannot be told.
+/// an error when it was removed or is held back, or when that cannot be told.
 pub type PairingCheck = fn(&Paths, &ConfigStore, &str) -> Result<(), ErrorBody>;
 
 /// Every tool a node offers, by name, and every configuration document `meta.doctor` checks.
@@ -249,9 +249,9 @@ impl Registry {
         &self.documents
     }
 
-    /// Sets how the node finds out whether a paired device was removed, which it does for every call
-    /// of a session with a pairing identifier ([`Node::check_pairing`](crate::Node::check_pairing))
-    /// and while the call runs.
+    /// Sets how the node finds out whether a paired device may still use it, which it does for every
+    /// call of a session with a pairing identifier
+    /// ([`Node::check_pairing`](crate::Node::check_pairing)) and while the call runs.
     ///
     /// `finish` names the tools whose calls run to their end although the device that made them is
     /// removed meanwhile. That is for the tool that removes devices: cut off in the middle, a
