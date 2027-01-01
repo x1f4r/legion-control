@@ -209,6 +209,8 @@ const CAPABILITY_TOOLS = new Set(['meta.version', 'meta.whoami', 'meta.tools']);
 
 export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS } = {}) {
   let token = readToken();
+  // Counts sign-ins and sign-outs, so that an earlier sign-in answered late is not taken.
+  let signIns = 0;
   let doorSupportsContent = false;
   let localNodeName = '';
   let localNodeBuild = '';
@@ -533,7 +535,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     if (!res.ok) throw toError(parsed, res.status);
     if (localNodeName) clearContentUnsupported([localNodeName]);
     const list = Array.isArray(parsed?.tools) ? parsed.tools : [];
-    cachedLocalTools = list;
+    if (current === (token || readToken())) cachedLocalTools = list;
     return list;
   }
 
@@ -584,7 +586,12 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     return resolved;
   }
 
-  const state = () => connect(token || readToken());
+  async function state() {
+    const bearer = token || readToken();
+    const answer = await connect(bearer);
+    // Who was signed in when this was asked may not be any more.
+    return bearer === (token || readToken()) ? answer : state();
+  }
 
   /** Who `bearer` is here. Only the token this browser holds may stand on what was known of it. */
   async function connect(bearer) {
@@ -642,6 +649,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         machine: null,
       };
     }
+    const mine = (signIns += 1);
     const nextState = await connect(trimmed);
     if (!nextState.ready) {
       throw (
@@ -652,6 +660,9 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
           machine: null,
         }
       );
+    }
+    if (mine !== signIns) {
+      throw { code: 'cancelled', message: 'This sign-in was stopped.', hint: 'Enter the token again.', machine: null };
     }
     const previous = token || readToken();
     if (trimmed !== previous) {
@@ -671,6 +682,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
   }
 
   async function forget() {
+    signIns += 1;
     dropWork();
     token = '';
     writeToken('');
@@ -815,11 +827,24 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
 
   const incoming = createIncoming({ uploads });
 
+  /** Another tab signed in or forgot this browser. What this one shows belongs to who was there before. */
+  function followOtherTab({ key }) {
+    if (key !== TOKEN_KEY && key !== null) return;
+    const previous = token;
+    token = readToken();
+    if (!previous || token === previous) return;
+    signIns += 1;
+    dropWork();
+    if (!token) writeLastNode(null);
+    window.location.reload();
+  }
+
   /** Ties the link to the page that shows it. */
   function attachToPage() {
     guardUnload(uploads);
     watchFiles(incoming.offer);
     window.addEventListener('online', uploads.retryNow);
+    window.addEventListener('storage', followOtherTab);
   }
 
   return {

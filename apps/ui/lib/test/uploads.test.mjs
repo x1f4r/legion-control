@@ -407,3 +407,14 @@ test('cancelling a folder makes no further folders, and never ends as done', asy
     assert.deepEqual(ended, []);
   }
 });
+
+test('files picked by someone who signed out meanwhile go nowhere', async () => {
+  const machine = fakeMachine();
+  let choose;
+  const { uploads } = start(machine, { pick: () => new Promise((resolve) => (choose = resolve)) });
+  const asked = uploads.upload({ machine: 'tower', dir: '~' });
+  uploads.clear();
+  choose([fileOf('x', bytesOf(1))]);
+  assert.equal(await asked, null);
+  assert.deepEqual(machine.calls, []);
+});

@@ -131,6 +131,108 @@ test('files dropped before signing in are still there after it', async () => {
   });
 });
 
+/** Holds back what the door answers until `release` is called. */
+function holdDoor(door) {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  door.before = () => held;
+  return () => {
+    door.before = async () => {};
+    release();
+  };
+}
+
+test('a sign-in still waiting when the person forgets this browser signs nobody in', async () => {
+  await atDoor(known, async (link, door) => {
+    const release = holdDoor(door);
+    const asked = assert.rejects(link.setToken(NEW), { code: 'cancelled' });
+    await until(() => door.calls.length === 2);
+    await link.forget();
+    release();
+    await asked;
+    assert.deepEqual([...door.store], []);
+    await assert.rejects(link.call('meta.whoami'), { status: 401 });
+  });
+});
+
+test('of two sign-ins the later one counts, whichever is answered first', async () => {
+  await atDoor({}, async (link, door) => {
+    const release = holdDoor(door);
+    const first = assert.rejects(link.setToken(OLD), { code: 'cancelled' });
+    await until(() => door.calls.length === 2);
+    door.before = async () => {};
+    await link.setToken(NEW);
+    release();
+    await first;
+    assert.equal(door.store.get('legion.token'), NEW);
+    assert.equal(JSON.parse(door.store.get('legion.door')).principal, NEW);
+  });
+});
+
+test('what was asked as the last person is not answered to the next', async () => {
+  await atDoor(known, async (link, door) => {
+    const release = holdDoor(door);
+    const asked = link.state();
+    await until(() => door.calls.length === 2);
+    await link.forget();
+    release();
+    assert.equal((await asked).ready, false);
+  });
+});
+
+/** What a browser tells every other tab when one of them changes the storage they share. */
+function otherTab(door, token) {
+  if (token) door.store.set('legion.token', token);
+  else door.store.clear();
+  window.dispatchEvent(Object.assign(new Event('storage'), { key: 'legion.token', newValue: token }));
+}
+
+for (const [name, token] of [
+  ['forgetting this browser', null],
+  ['another token', NEW],
+]) {
+  test(`${name} in another tab ends the work of this one and opens it anew`, async () => {
+    await atDoor(known, async (link, door) => {
+      link.attachToPage();
+      drop('dropped.txt');
+      await until(() => link.share.pending());
+      const release = holdDoor(door);
+      const signingIn = assert.rejects(link.setToken(token ? OLD : NEW), { code: 'cancelled' });
+      await link.upload({ machine: 'tower', dir: '~', files: [new File(['x'], 'a.txt')] });
+      await until(() => door.calls.length === 3);
+      otherTab(door, token);
+      assert.equal(door.reloads, 1);
+      assert.deepEqual(await link.transfers(), []);
+      assert.equal(await link.share.pending(), null);
+      release();
+      await signingIn;
+      assert.equal(door.store.get('legion.token'), token ?? undefined);
+
+      const before = door.calls.length;
+      await link.call('meta.whoami').catch(() => {});
+      assert.deepEqual(door.calls.slice(before).map((call) => call.bearer), token ? [NEW] : []);
+    });
+  });
+}
+
+test('other tabs leave this one alone when its token stays or it had none', async () => {
+  await atDoor(known, async (link, door) => {
+    link.attachToPage();
+    window.dispatchEvent(Object.assign(new Event('storage'), { key: 'legion.settings', newValue: '{}' }));
+    otherTab(door, OLD);
+    assert.equal(door.reloads, 0);
+  });
+  await atDoor({}, async (link, door) => {
+    link.attachToPage();
+    drop('dropped.txt');
+    await until(() => link.share.pending());
+    otherTab(door, NEW);
+    assert.equal(door.reloads, 0);
+    assert.equal((await link.share.pending()).count, 1);
+    assert.equal((await link.state()).nodes[0].principal, NEW);
+  });
+});
+
 const cutOff = () => new Response('{"size":', { status: 200, headers: { 'content-type': 'application/json' } });
 
 test('an answer that cannot be read is a lost one, never a success', async () => {

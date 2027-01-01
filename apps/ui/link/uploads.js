@@ -132,6 +132,7 @@ export function createUploads({
   let jobs = [];
   const listeners = new Set();
   let sequence = 0;
+  let clears = 0;
   let sending = 0;
   const places = [];
   let chunkBytes = FIRST_CHUNK_BYTES;
@@ -473,8 +474,10 @@ export function createUploads({
    * which needs the click that led here; `folder` makes it pick a folder.
    */
   async function upload({ machine, dir, files = null, folder = false } = {}) {
+    const before = clears;
     const groups = groupUploads(files || (await pick({ folder })));
-    if (groups.length === 0) return null;
+    // Whoever opened the picker may have signed out before choosing.
+    if (groups.length === 0 || before !== clears) return null;
     const mine = connection();
     const batch = `browser-batch-${(sequence += 1)}`;
     const ids = groups.map((group) => {
@@ -551,6 +554,7 @@ export function createUploads({
     clear() {
       const stopped = jobs;
       jobs = [];
+      clears += 1;
       for (const job of stopped) {
         job.cancelled = true;
         wakeUp(job);
