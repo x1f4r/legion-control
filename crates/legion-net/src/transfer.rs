@@ -1306,13 +1306,10 @@ impl Transfer<'_> {
         to: &End,
         args: &TransferArgs,
     ) -> Result<TransferReport, ErrorBody> {
-        let (source, from_caps): (StatReply, HashSet<String>) = self
-            .request_with_caps(
-                from,
-                json!({"op": "stat", "path": from.path, "checksum": true}),
-                &[],
-            )
-            .await?;
+        // A file is read for its hash here. What its blocks hold comes with that, before it is known
+        // whether there is anything to compare them with, as reading it again costs far more.
+        let compare = may_compare(from, to, args.if_exists.into());
+        let (source, from_caps) = self.look(from, json!({}), compare).await?;
         match source.kind.as_str() {
             "file" => self.file(from, to, &source, &from_caps, args).await,
             "dir" => self.tree(from, to, &source, &from_caps, args).await,
@@ -2360,7 +2357,7 @@ impl Transfer<'_> {
             && from_caps.contains(CAP_BLOCKS)
             && to_caps.contains(CAP_BLOCKS)
         {
-            self.changed_blocks(from, source, &target, &there, partial.unwrap_or(0))
+            self.changed_blocks(source, &target, &there, partial.unwrap_or(0))
                 .await
         } else {
             None
@@ -2507,7 +2504,6 @@ impl Transfer<'_> {
     /// to send less, so nothing that goes wrong here fails the transfer.
     async fn changed_blocks(
         &self,
-        from: &End,
         source: &StatReply,
         to: &End,
         there: &StatReply,
@@ -2524,18 +2520,18 @@ impl Transfer<'_> {
             return None;
         }
         let block = block_len(size);
-        // `stat` has read a file of the same size already. Of a longer one only the part the new
-        // file can share is read.
-        let known = there.blocks.clone().filter(|hashes| {
-            old_size == size && there.block == Some(block) && hashes_cover(hashes, size, block)
-        });
-        let old = async {
-            match known {
-                Some(hashes) => Ok(hashes),
-                None => self.hashes(to, there, block, size).await,
-            }
+        let listed = |file: &StatReply| {
+            file.blocks.clone().filter(|hashes| {
+                file.size == size && file.block == Some(block) && hashes_cover(hashes, size, block)
+            })
         };
-        let (new, old) = tokio::try_join!(self.hashes(from, source, block, size), old).ok()?;
+        let new = listed(source)?;
+        // A file of the same size was read for its hash as well. Of a longer one only the part the
+        // new file can share is read.
+        let old = match listed(there) {
+            Some(hashes) => hashes,
+            None => self.hashes(to, there, block, size).await.ok()?,
+        };
         let ranges = changed_ranges(&new, &old, size, block);
         let sent = left_to_send(size, offset, Some(&ranges));
         (left - sent >= left / 4).then_some(ranges)

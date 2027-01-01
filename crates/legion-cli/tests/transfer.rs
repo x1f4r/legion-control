@@ -408,7 +408,7 @@ fn helper(args: &[String]) -> ExitCode {
             let mut stdout = std::io::stdout().lock();
             let hello = json!({"protocol": 1, "capabilities": ["if_exists", "lock", "move", "probe", "rename"]});
             match op {
-                "stat" => {
+                "stat" | "stat_blocks" => {
                     writeln!(stdout, "{hello}").unwrap();
                     writeln!(
                         stdout,
@@ -1738,6 +1738,24 @@ fn only_the_changed_blocks_of_a_big_file_are_sent() {
         let report = ok(&rpc.transfer(json!({"from": "~/d/f", "to": "tower:~/d/f"})));
         assert_eq!(report["bytes_sent"], BLOCK, "{report}");
         assert!(fs::read(&far).unwrap() == edit(5_000_000));
+    }
+    // A source is read twice, for its hash and its blocks at once and then for what is sent, whether
+    // the old file has its size or another.
+    for longer in [false, true] {
+        fs::write(&there, edit(5_000_000)).unwrap();
+        fs::write(&here, &old).unwrap();
+        if longer {
+            let file = fs::File::options().append(true).open(&here).unwrap();
+            file.set_len(2 * BIG as u64).unwrap();
+        }
+        let before = stream_lines(&pi).len();
+        let report = ok(&rpc.transfer(json!({"from": "pi:~/d/f", "to": "~/d/f"})));
+        assert_eq!(report["bytes_sent"], BLOCK, "{report}");
+        let asked: Vec<Value> = stream_lines(&pi)[before..]
+            .iter()
+            .map(|line| line["tool"].clone())
+            .collect();
+        assert_eq!(asked, ["stream.stat_blocks", "stream.get_ranges"]);
     }
     // Both ends say what was asked of them, and by whom.
     let audit = stream_lines(&pi);

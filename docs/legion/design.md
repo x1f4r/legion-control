@@ -354,8 +354,11 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
 - One file: resumable. The destination keeps a partial file, the transfer continues from its
   length, and the result is renamed into place only after the whole-file hash matches.
 - One file whose destination already holds another version of it: only the blocks that changed are
-  sent. Both ends hash their file in blocks of one size (`blocks`, or `stat_blocks` where the old
-  file is hashed anyway), of a longer old file only the part the new one can share. Blocks at the same
+  sent. Both ends hash their file in blocks of one size, which follows from the size of the new one.
+  The source does so in the same reading that gives the hash of the whole file (`stat_blocks`), so
+  it reads its file twice, as for any transfer: once for the hash and once for what it sends. So
+  does the destination when the old file has the size of the new one; otherwise it reads its old
+  file for the comparison alone (`blocks`), and of a longer one only the part the new one can share. Blocks at the same
   place are compared, and the destination puts the new file together in its partial file from the
   ranges that arrive and its own old file, which it opens once. So an edit in place or an append
   costs what it touched, while content that moved within the file is sent again. Everything after
@@ -367,9 +370,10 @@ changes until the file says `busy = "none"` in so many words: not knowing is not
   of that is shared, or an end refuses, the file is sent whole. So it is, too, when the old file
   changed meanwhile and the result has the wrong hash. `bytes_sent` counts the bytes of the file
   that were sent, those of an attempt that failed included; progress counts what the destination had
-  already as done. Not in it are the lists the ends exchange: 1 MiB of hashes for each GiB compared
-  from each end that is another machine, at most 4 MiB, and less than 1 MiB of `ranges` to each when
-  changes are scattered all over the file.
+  already as done. Not in it are the lists the ends exchange: 1 MiB of hashes for each GiB from each
+  end that is another machine, at most 4 MiB, and less than 1 MiB of `ranges` to each when changes
+  are scattered all over the file. A source on another machine sends its list with the hash, before
+  it is known whether there is anything to compare it with.
   The comparison is not free. An old file of the same size was read for its hash before, too, but
   one of another size is now read where it was not, and where little is shared that gains nothing.
   With 1 GiB, a link of 50 MB/s and a fast disk that is lost in the rest (22.2 and 22.3 s with
