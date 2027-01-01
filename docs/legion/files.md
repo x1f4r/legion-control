@@ -529,8 +529,9 @@ The interface's content security policy grows by exactly what this needs: `img-s
   authorised and recorded, and work with every node that has the `fs` tools. Up to 1 MiB is one
   `fs.write` with `mode: "create"`. A larger file grows in pieces of up to 2.75 MiB, sized to take
   about 1.5 seconds each, in a hidden `.legion-put-<random>.legion-part` beside its destination, and
-  `fs.move` gives it its name when every byte is there. A taken name becomes `name (2).ext`. When an
-  answer is lost, `fs.stat` says how much arrived before anything is sent again. The size is checked
+  `fs.move` gives it its name when every byte is there. A taken name becomes `name (2).ext`, and
+  a backslash in a name becomes `_` unless the machine says it does not run Windows. When an answer
+  is lost, `fs.stat` says how much arrived before anything is sent again. The size is checked
   after every piece and at the end; unlike the app there is no BLAKE3 comparison. A folder is one row
   in Activity, and never merges into one of the same name. Closing the page ends its uploads, so the
   browser asks first.

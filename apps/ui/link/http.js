@@ -344,10 +344,11 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     }
   }
 
-  async function call(tool, args = {}, options = {}) {
+  const call = (tool, args, options) => callAs(token || readToken(), tool, args, options);
+
+  async function callAs(bearer, tool, args = {}, options = {}) {
     const { on, onEvent, signal } = options || {};
-    const current = token || readToken();
-    if (!current) {
+    if (!bearer) {
       throw {
         code: 'denied',
         message: 'This browser does not have a token yet.',
@@ -370,7 +371,7 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${current}`,
+            Authorization: `Bearer ${bearer}`,
             'Content-Type': 'application/json',
             Accept: wantStream ? 'text/event-stream' : 'application/json',
           },
@@ -577,13 +578,16 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
     return resolved;
   }
 
-  async function state() {
+  const state = () => connect(token || readToken());
+
+  /** Who `bearer` is here. Only the token this browser holds may stand on what was known of it. */
+  async function connect(bearer) {
+    const isHeld = () => bearer === (token || readToken());
     const asked = fetchHealth();
-    const current = token || readToken();
-    if (!current) {
+    if (!bearer) {
       return { ready: false, nodes: [], needs: 'token', health: await asked };
     }
-    const calls = Promise.all([call('meta.whoami', {}), call('meta.version', {}).catch(() => null)]);
+    const calls = Promise.all([callAs(bearer, 'meta.whoami'), callAs(bearer, 'meta.version').catch(() => null)]);
     calls.catch(() => {});
     const health = await asked;
     try {
@@ -602,22 +606,24 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         protocol: version?.protocol ?? 1,
         whoami,
       };
-      writeLastNode(node);
-      keepInterface();
+      // Not when the person forgot this browser while the machine was answering.
+      if (isHeld()) keep(node);
       return { ready: true, needs: null, health, nodes: [node] };
     } catch (err) {
-      const last = err?.code === 'unreachable' ? readLastNode() : null;
+      const last = err?.code === 'unreachable' && isHeld() ? readLastNode() : null;
       if (last) {
         localNodeName = last.node;
         localNodeBuild = last.build ? String(last.build) : '';
         return { ready: true, needs: null, health, nodes: [{ ...last, reachable: false }] };
       }
-      if (err && err.status === 401) {
-        writeLastNode(null);
-        return { ready: false, nodes: [], needs: 'token', health, error: err };
-      }
+      if (err?.status === 401 && isHeld()) writeLastNode(null);
       return { ready: false, nodes: [], needs: 'token', health, error: err };
     }
+  }
+
+  function keep(node) {
+    writeLastNode(node);
+    keepInterface();
   }
 
   async function setToken(nextToken) {
@@ -630,13 +636,8 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         machine: null,
       };
     }
-    const previous = token;
-    token = trimmed;
-    writeToken(trimmed);
-    const nextState = await state();
+    const nextState = await connect(trimmed);
     if (!nextState.ready) {
-      token = previous;
-      writeToken(previous);
       throw (
         nextState.error || {
           code: 'denied',
@@ -646,12 +647,26 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
         }
       );
     }
+    const previous = token || readToken();
+    if (trimmed !== previous) {
+      if (previous) dropWork();
+      token = trimmed;
+      writeToken(trimmed);
+      keep(nextState.nodes[0]);
+    }
     return nextState;
   }
 
-  async function forget() {
-    token = '';
+  /** Files someone chose are never sent in the name of whoever signs in next. */
+  function dropWork() {
+    uploads.clear();
+    incoming.clear();
     cachedLocalTools = null;
+  }
+
+  async function forget() {
+    dropWork();
+    token = '';
     writeToken('');
     writeLastNode(null);
     await forgetInterface();
@@ -785,7 +800,10 @@ export function createHttpLink({ retryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS }
   const browserImmersive = createBrowserImmersive();
 
   const uploads = createUploads({
-    call,
+    connection() {
+      const bearer = token || readToken();
+      return (...args) => callAs(bearer, ...args);
+    },
     async pick(options) {
       const files = await pickFiles(options);
       if (files.length > 0) askToNotify();

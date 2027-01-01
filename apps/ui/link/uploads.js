@@ -113,17 +113,19 @@ const PAUSED = Symbol('paused');
 const notWhole = () => ({ code: 'conflict', message: 'The file did not arrive whole.', hint: 'Try again.' });
 
 /**
- * @param {{ call: Function, pick?: typeof pickFiles, now?: () => number, wait?: (ms: number) => Promise<void>, onSettled?: (items: object[]) => void }} options
+ * @param {{ call?: Function, connection?: () => Function, pick?: typeof pickFiles, now?: () => number, wait?: (ms: number) => Promise<void>, onSettled?: (items: object[]) => void }} options
+ *   `connection` gives the `call` of whoever is signed in now, which an upload keeps to its end.
  *   `onSettled` hears about a batch once nothing of it is left to do.
  */
 export function createUploads({
   call,
+  connection = () => call,
   pick = pickFiles,
   now = () => Date.now(),
   wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   onSettled = null,
 }) {
-  const jobs = [];
+  let jobs = [];
   const listeners = new Set();
   let sequence = 0;
   let sending = 0;
@@ -152,6 +154,7 @@ export function createUploads({
 
   function setState(job, state, extra = {}) {
     Object.assign(job.item, { state, error: null, rate: null }, extra);
+    if (!jobs.includes(job)) return;
     if (TERMINAL.has(state)) job.item.finished = new Date(now()).toISOString();
     notify();
     if (!TERMINAL.has(state)) return;
@@ -159,8 +162,16 @@ export function createUploads({
     if (state !== 'cancelled' && batch.every((other) => TERMINAL.has(other.item.state))) {
       onSettled?.(batch.map((other) => ({ ...other.item })));
     }
-    const finished = jobs.filter((other) => TERMINAL.has(other.item.state));
-    for (const old of finished.slice(0, Math.max(0, finished.length - KEEP_FINISHED))) jobs.splice(jobs.indexOf(old), 1);
+    trimHistory(job.item.batch);
+  }
+
+  /** Drops what ended longest ago, a whole batch at a time: how one went is told from all of it. */
+  function trimHistory(latest) {
+    const kept = new Set([latest]);
+    for (const { item } of jobs) if (!TERMINAL.has(item.state)) kept.add(item.batch);
+    const ended = jobs.filter(({ item }) => !kept.has(item.batch));
+    for (const { item } of ended.slice(-KEEP_FINISHED)) kept.add(item.batch);
+    jobs = jobs.filter(({ item }) => kept.has(item.batch));
   }
 
   function wakeUp(job) {
@@ -183,7 +194,7 @@ export function createUploads({
   }
 
   const tool = (job, name, args) =>
-    call(name, args, { on: job.item.machine, signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
+    job.call(name, args, { on: job.item.machine, signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
 
   /** Calls a tool whose repetition does no harm until it answers. */
   async function ask(job, name, args) {
@@ -335,6 +346,26 @@ export function createUploads({
     }
   }
 
+  /**
+   * Windows reads a backslash in a name as a separator, so `..\` would lead out of the chosen
+   * folder. To other systems it is a character like any other, and there it stays.
+   */
+  async function makeNamesSafe(job) {
+    const { group } = job;
+    const paths = [...group.files.map((entry) => entry.parts), ...(group.dirs || [])];
+    if (![[group.name], ...paths].some((parts) => parts.some((part) => part.includes('\\')))) return;
+    try {
+      const { os } = await ask(job, 'meta.version', {});
+      if (os && os !== 'windows') return;
+    } catch (err) {
+      // A role may hide which system it is. Then the names have to be safe on any.
+      if (err?.code !== 'denied') throw err;
+    }
+    checkpoint(job);
+    group.name = group.name.replaceAll('\\', '_');
+    for (const parts of paths) parts.forEach((part, i) => (parts[i] = part.replaceAll('\\', '_')));
+  }
+
   async function sendFolder(job) {
     if (!job.root) {
       const name = await withFreeName(job.group.name, { folder: true }, (candidate) =>
@@ -381,6 +412,7 @@ export function createUploads({
     try {
       job.rateFrom = { at: now(), bytes: job.item.bytes_done };
       setState(job, 'running');
+      await makeNamesSafe(job);
       if (job.group.folder) {
         await sendFolder(job);
       } else {
@@ -415,11 +447,13 @@ export function createUploads({
   async function upload({ machine, dir, files = null, folder = false } = {}) {
     const groups = groupUploads(files || (await pick({ folder })));
     if (groups.length === 0) return null;
+    const mine = connection();
     const batch = `browser-batch-${(sequence += 1)}`;
     const ids = groups.map((group) => {
       const id = `browser-up-${(sequence += 1)}`;
       const loose = group.folder ? null : group.files[0].file;
       jobs.push({
+        call: mine,
         group,
         dir: dir || '~',
         root: null,
@@ -484,6 +518,17 @@ export function createUploads({
     onTransferEvent(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+    /** Stops every upload and forgets it, when whoever started them is no longer signed in. */
+    clear() {
+      const stopped = jobs;
+      jobs = [];
+      for (const job of stopped) {
+        job.cancelled = true;
+        wakeUp(job);
+        if (!job.started) removeParts(job);
+      }
+      notify();
     },
     /** Asks again at once wherever an upload waits for a lost connection. */
     retryNow: () => jobs.forEach(wakeUp),
