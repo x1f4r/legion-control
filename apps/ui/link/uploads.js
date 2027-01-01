@@ -47,7 +47,11 @@ async function toBase64(blob) {
   return btoa(text);
 }
 
-const entryOf = (file, parts) => ({ file, parts, sent: 0, done: false, part: null });
+/**
+ * One file on its way. `part` is its partial file, `maybe` the name it may have taken when the
+ * answer to that was lost, and `name` the one it has.
+ */
+const entryOf = (file, parts) => ({ file, parts, sent: 0, done: false, part: null, maybe: null, name: null });
 
 /**
  * Sorts what a person chose into what becomes one row each: a loose file, or a whole folder.
@@ -256,7 +260,8 @@ export function createUploads({
     }
   }
 
-  async function sendSmall(job, { file }, dir, name) {
+  async function sendSmall(job, entry, dir, name) {
+    const { file } = entry;
     const content = await read(file);
     return withFreeName(name, {}, async (candidate) => {
       const path = joinFilePath(dir, candidate);
@@ -267,23 +272,32 @@ export function createUploads({
           if (written?.size !== file.size) throw notWhole();
           return;
         } catch (err) {
-          if (err?.code === 'exists' && attempt > 0) {
+          if (err?.code === 'exists' && entry.maybe === candidate) {
             // The answer to an earlier try was lost. If that try worked, the file is already there.
             const there = await ask(job, 'fs.read', { path, length: SMALL_FILE_BYTES, encoding: 'base64' });
             if (there?.content === content && (await sizeOnDisk(job, path)) === file.size) return;
           }
           if (!isLost(err)) throw err;
+          entry.maybe = candidate;
           await backOff(job, attempt, err);
         }
       }
     });
   }
 
-  async function sendLarge(job, entry, dir, name) {
+  /** Sends a large file to its partial file and gives it its name, which this returns. */
+  async function place(job, entry, dir, name) {
     const { file } = entry;
     let offset = 0;
-    if (entry.part) offset = (await sizeOnDisk(job, entry.part)) ?? 0;
-    else entry.part = joinFilePath(dir, `.legion-put-${randomId()}.legion-part`);
+    if (entry.part) {
+      const size = await sizeOnDisk(job, entry.part);
+      // Nothing else uses the partial file's name, so once it is gone the move happened.
+      if (size === null && entry.maybe) return entry.maybe;
+      offset = size ?? 0;
+    } else {
+      entry.part = joinFilePath(dir, `.legion-put-${randomId()}.legion-part`);
+      entry.maybe = null;
+    }
     const { part } = entry;
     for (let attempt = 0; offset < file.size; ) {
       checkpoint(job);
@@ -309,7 +323,7 @@ export function createUploads({
       progress(job, entry, offset);
     }
     if (offset !== file.size) throw notWhole();
-    const finalName = await withFreeName(name, {}, async (candidate) => {
+    return withFreeName(name, {}, async (candidate) => {
       const path = joinFilePath(dir, candidate);
       for (let attempt = 0; ; attempt += 1) {
         checkpoint(job);
@@ -317,16 +331,26 @@ export function createUploads({
           await tool(job, 'fs.move', { from: part, to: path, overwrite: false });
           return;
         } catch (err) {
-          // Nothing else uses the partial file's name, so once it is gone the move happened.
           if (attempt > 0 && (await sizeOnDisk(job, part)) === null) return;
           if (!isLost(err)) throw err;
+          entry.maybe = candidate;
           await backOff(job, attempt, err);
         }
       }
     });
+  }
+
+  async function sendLarge(job, entry, dir, name) {
+    // Kept until it is checked: a file that has its name must not be sent again.
+    entry.name ??= await place(job, entry, dir, name);
     entry.part = null;
-    // A piece that was sent twice because its answer came late would show here.
-    if ((await sizeOnDisk(job, joinFilePath(dir, finalName))) !== file.size) throw notWhole();
+    const finalName = entry.name;
+    const size = await sizeOnDisk(job, joinFilePath(dir, finalName));
+    if (size !== entry.file.size) {
+      // A piece that was sent twice because its answer came late would show here.
+      entry.name = null;
+      throw notWhole();
+    }
     return finalName;
   }
 

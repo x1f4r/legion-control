@@ -342,6 +342,39 @@ test('a name keeps every backslash on Unix, also one in front that hides a paren
   assert.ok(machine.dirs.has('/home/me/folder/\\..'));
 });
 
+test('trying again after the file took its name does not send it a second time', async () => {
+  for (const [what, size, lostFrom] of [
+    ['the check of a large file', 2 * MIB, { tool: 'fs.stat', when: 'before' }],
+    ['the move of a large file', 2 * MIB, { tool: 'fs.move', when: 'after' }],
+    ['the write of a small file', 10, { tool: 'fs.write', when: 'after' }],
+  ]) {
+    let down = false;
+    let armed = true;
+    const machine = fakeMachine({
+      before(c) {
+        if (armed && lostFrom.when === 'before' && c.tool === lostFrom.tool) down = true;
+        if (down) throw offline;
+      },
+      after(c) {
+        if (armed && lostFrom.when === 'after' && c.tool === lostFrom.tool) down = true;
+        if (down) throw offline;
+      },
+    });
+    const bytes = bytesOf(size);
+    const { uploads, settled } = start(machine);
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [fileOf('x', bytes)] });
+    assert.equal((await settled(id)).error.code, 'unreachable', what);
+    assert.deepEqual([...machine.files.keys()], ['~/x'], what);
+    down = false;
+    armed = false;
+    await uploads.transferControl(id, 'resume');
+    const item = await settled(id);
+    assert.deepEqual([item.state, item.path], ['done', '~/x'], what);
+    assert.deepEqual([...machine.files.keys()], ['~/x'], what);
+    assert.ok(machine.files.get('~/x').equals(Buffer.from(bytes)), what);
+  }
+});
+
 test('an upload whose size the machine does not confirm is not done', async () => {
   for (const size of [10, 2 * MIB]) {
     for (const answer of [null, {}, { size: size - 1 }]) {
