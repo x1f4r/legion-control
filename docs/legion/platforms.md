@@ -109,6 +109,13 @@ and any alternative here. An implementation gap stays open until it has an equiv
   require installer confirmation. Apple controls iOS and iPadOS installation, and the browser
   receives its interface from the node.
 
+- **Windows.** An ordinary program cannot read the temperature of the processor or the fans of the
+  case, and there is no load average, so [machine figures](machines.md) leave them out. Sleep needs
+  PsShutdown from Sysinternals or a command of your own in `[power] sleep`, since a request through
+  the Windows API can be refused without an error. In the app, the keys with which the browser
+  inside WebView2 reloads, prints or saves a page do nothing, scroll bars lie over the page
+  (WebView2 125 and later), and contrast themes are followed.
+
 ## Pairing a phone or tablet
 
 A device pairs with a node once. The device makes its own ed25519 key and the private half never
