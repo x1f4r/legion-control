@@ -3172,11 +3172,25 @@ impl Route {
         (child, stdin, stdout)
     }
 
-    /// Waits until the stream on `studio` that `tower` had opened is gone, too.
+    /// Waits until the stream on `studio` that `tower` had opened is gone, too, and holds no partial
+    /// file any more.
     fn wait_for_target_exit(&self) {
         #[cfg(unix)]
         if let Some(tower) = &self.tower {
             wait_pid_dead_within(&tower.home().join(TARGET_PID), PROMPTLY);
+        }
+        // Windows has no such pid to wait for. While the partial file is held, whoever sends the
+        // same file again gets one of their own, and starts over.
+        let deadline = Instant::now() + PATIENCE;
+        let locks = self.studio.state().join("xfer/part");
+        for name in files_in(&locks) {
+            let lock = locks.join(&name);
+            while name.ends_with(".lock")
+                && legion_xfer::try_lock_state_file(&lock).unwrap().is_none()
+            {
+                assert!(Instant::now() < deadline, "{name} is still held");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }
