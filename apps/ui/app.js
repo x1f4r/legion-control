@@ -74,17 +74,14 @@ import {
   shouldCheckOnResume,
 } from './lib/updates.js';
 import { createWakeController, setDefaultWakeController } from './lib/wake.js';
+import { ActionsView, FilesDock, FilesView, FilesViewer, loadOtherViews, SettingsView } from './lazy.js';
 import { createLink } from './link/index.js';
-import { ActionsView } from './views/actions.js';
 import { ActivityView } from './views/activity.js';
 import { MachineName, Notice, Sheet, WakeSheet } from './views/common.js';
-import { FilesDock, FilesView } from './views/files.js';
-import { FilesViewer } from './views/files-viewer.js';
 import { CommandComposer } from './views/machine.js';
 import { MachinesView } from './views/machines.js';
 import { MiniPlayer } from './views/music-mini.js';
 import { ScrollContainer } from './views/scroll-container.js';
-import { SettingsView } from './views/settings.js';
 import { ShareFlow } from './views/share.js';
 import { StartView } from './views/start.js';
 
@@ -1428,6 +1425,11 @@ function App() {
     },
     [link, capsStore, sessionCache, persistentCache, applyLocalNodeMigration, refreshFleet, triggerLearnInBackground, checkUpdatesQuietly],
   );
+
+  // Once the first screen is up, load what the other screens need.
+  useEffect(() => {
+    if (!booting) loadOtherViews();
+  }, [booting]);
 
   const linkReadyRef = useRef(Boolean(linkState?.ready));
   linkReadyRef.current = Boolean(linkState?.ready);
