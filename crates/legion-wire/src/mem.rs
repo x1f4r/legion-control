@@ -11,8 +11,10 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep, sleep_until};
 
+use crate::BoxFuture;
 use crate::code::Ended;
 use crate::dial::ResetCode;
 
@@ -65,11 +67,15 @@ impl State {
     }
 }
 
-pub(crate) struct Shared(Mutex<State>);
+pub(crate) struct Shared {
+    state: Mutex<State>,
+    /// Told whenever `broken` or `stopped` is set.
+    ended: Notify,
+}
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Ends this direction from outside, at both of its ends.
@@ -84,6 +90,7 @@ impl Shared {
         }
         state.broken.get_or_insert(ended);
         state.wake();
+        self.ended.notify_waiters();
     }
 }
 
@@ -110,16 +117,19 @@ pub(crate) fn pipe(
     writer: ResetCode,
     reader: ResetCode,
 ) -> (MemWrite, MemRead) {
-    let shared = Arc::new(Shared(Mutex::new(State {
-        parts: VecDeque::new(),
-        len: 0,
-        room: room.max(1),
-        finished: None,
-        broken: None,
-        stopped: None,
-        reader: None,
-        writer: None,
-    })));
+    let shared = Arc::new(Shared {
+        state: Mutex::new(State {
+            parts: VecDeque::new(),
+            len: 0,
+            room: room.max(1),
+            finished: None,
+            broken: None,
+            stopped: None,
+            reader: None,
+            writer: None,
+        }),
+        ended: Notify::new(),
+    });
     (
         MemWrite {
             shared: Arc::clone(&shared),
@@ -133,6 +143,28 @@ pub(crate) fn pipe(
             waiting: None,
         },
     )
+}
+
+/// Comes back once the other end of a stream broke off what `recv` reads or stopped what `send`
+/// writes, or the connection is gone.
+pub(crate) fn broken(recv: &MemRead, send: &MemWrite) -> BoxFuture<'static, Ended> {
+    let (from, to) = (Arc::clone(&recv.shared), Arc::clone(&send.shared));
+    Box::pin(async move {
+        loop {
+            // Each hears of everything from here on, before it is first asked.
+            let (broke, stopped) = (from.ended.notified(), to.ended.notified());
+            // Never both locked at once: the other end asks for them the other way round.
+            let now = from.state().broken;
+            let now = now.or_else(|| to.state().stopped);
+            if let Some(ended) = now {
+                return ended;
+            }
+            tokio::select! {
+                () = broke => {}
+                () = stopped => {}
+            }
+        }
+    })
 }
 
 impl MemWrite {
@@ -278,5 +310,6 @@ impl Drop for MemRead {
         state.parts.clear();
         // The room is not given back: nothing is written here any more.
         state.wake();
+        self.shared.ended.notify_waiters();
     }
 }

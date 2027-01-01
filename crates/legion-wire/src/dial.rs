@@ -11,8 +11,8 @@ use legion_proto::{ErrorBody, ErrorCode, HelloResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::code::Code;
-use crate::mem::{self, Delay};
+use crate::code::{Code, Ended};
+use crate::mem::{self, Delay, MemRead, MemWrite};
 use crate::{BoxFuture, BoxRead, BoxWrite, PeerKey, clean};
 
 /// What a stream is for: its first byte.
@@ -128,6 +128,10 @@ pub struct StreamIo {
     pub send: BoxWrite,
     /// The code for a half that is dropped early.
     pub reset_with: ResetCode,
+    /// Comes back once the stream broke: the other side reset what it sends or stopped what it gets,
+    /// or the connection is gone. It tells so however much is still unread, and stays silent after a
+    /// clean end. Only the task that reads may wait for it, since a QUIC stream wakes no other.
+    pub broken: BoxFuture<'static, Ended>,
 }
 
 impl StreamIo {
@@ -138,17 +142,18 @@ impl StreamIo {
         let (here, there) = mem::pipe(buffer, delay.clone(), ours.clone(), theirs.clone());
         let (back, back_here) = mem::pipe(buffer, delay, theirs.clone(), ours.clone());
         (
-            StreamIo {
-                recv: Box::new(back_here),
-                send: Box::new(here),
-                reset_with: ours,
-            },
-            StreamIo {
-                recv: Box::new(there),
-                send: Box::new(back),
-                reset_with: theirs,
-            },
+            StreamIo::in_memory(back_here, here, ours),
+            StreamIo::in_memory(there, back, theirs),
         )
+    }
+
+    pub(crate) fn in_memory(recv: MemRead, send: MemWrite, reset_with: ResetCode) -> StreamIo {
+        StreamIo {
+            broken: mem::broken(&recv, &send),
+            recv: Box::new(recv),
+            send: Box::new(send),
+            reset_with,
+        }
     }
 }
 
@@ -465,6 +470,7 @@ mod tests {
             recv,
             mut send,
             reset_with,
+            ..
         } = near;
         send.write_all(b"half a message").await.unwrap();
         reset_with.set(Code::Cancelled);
@@ -477,6 +483,41 @@ mod tests {
         drop(recv);
         let error = far.send.write_all(b"y").await.unwrap_err();
         assert_eq!(ended(&error), Some(&Ended::stream(Code::Cancelled)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_break_is_told_although_nobody_reads() {
+        async fn told(io: &mut StreamIo) -> Option<Ended> {
+            let second = Duration::from_secs(1);
+            tokio::time::timeout(second, &mut io.broken).await.ok()
+        }
+        let cancelled = Some(Ended::stream(Code::Cancelled));
+
+        // Its writer goes, with everything still unread, while somebody waits for it.
+        let (mut near, mut far) = StreamIo::pair(64);
+        near.send.write_all(&[1; 64]).await.unwrap();
+        assert_eq!(told(&mut far).await, None);
+        near.reset_with.set(Code::Cancelled);
+        let (ended, ()) = tokio::join!(told(&mut far), async { drop(near.send) });
+        assert_eq!(ended, cancelled);
+
+        // Its reader goes.
+        let (near, mut far) = StreamIo::pair(64);
+        near.reset_with.set(Code::Cancelled);
+        drop(near.recv);
+        assert_eq!(told(&mut far).await, cancelled);
+
+        // A clean end is none, also once both ends are gone.
+        let (mut near, mut far) = StreamIo::pair(64);
+        near.send.write_all(b"all of it").await.unwrap();
+        far.send.shutdown().await.unwrap();
+        near.recv.read_to_end(&mut Vec::new()).await.unwrap();
+        let mut all = Vec::new();
+        let (ended, read) = tokio::join!(near.send.shutdown(), far.recv.read_to_end(&mut all));
+        ended.unwrap();
+        read.unwrap();
+        drop(near);
+        assert_eq!(told(&mut far).await, None);
     }
 
     #[tokio::test]

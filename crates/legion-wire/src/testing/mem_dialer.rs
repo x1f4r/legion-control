@@ -143,18 +143,10 @@ impl MemDialer {
         self.opened.fetch_add(1, Ordering::Relaxed);
         tokio::spawn((self.serve)(
             kind,
-            StreamIo {
-                recv: Box::new(far_recv),
-                send: Box::new(far_send),
-                reset_with: far,
-            },
+            StreamIo::in_memory(far_recv, far_send, far),
         ));
         Ok(Opened {
-            io: StreamIo {
-                recv: Box::new(recv),
-                send: Box::new(send),
-                reset_with: near,
-            },
+            io: StreamIo::in_memory(recv, send, near),
             facts: Arc::clone(&lock(&self.facts)),
             binding: MemDialer::BINDING,
             datagrams,
@@ -430,6 +422,7 @@ mod tests {
                 dialer.cut_all();
             }
             assert_eq!(far.await.unwrap(), Some(expected));
+            assert_eq!((&mut stream.io.broken).await, expected);
             let error = stream.io.recv.read_u8().await.unwrap_err();
             assert_eq!(ended(&error), Some(&expected));
             let error = stream.io.send.write_all(b"more").await.unwrap_err();

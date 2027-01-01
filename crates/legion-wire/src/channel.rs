@@ -228,11 +228,13 @@ pub fn channel(
     });
     let (data, ready) = mpsc::channel(1);
     let (pieces, waiting) = mpsc::channel(PIECES);
+    let dropped = CancellationToken::new();
     tokio::spawn(read_all(io.recv, data, Arc::clone(&shared)));
     tokio::spawn(write_all(
         FrameWriter::new(io.send, zip),
         Gatherer::new(gather),
         waiting,
+        dropped.clone(),
         Arc::clone(&shared),
     ));
     let handle = Arc::new(Handle(shared));
@@ -246,6 +248,7 @@ pub fn channel(
             pieces: PollSender::new(pieces),
             asked: None,
             closed: false,
+            dropped,
             handle: Arc::clone(&handle),
         },
         ChannelEnd(handle),
@@ -344,6 +347,7 @@ async fn write_all(
     mut out: FrameWriter<BoxWrite>,
     gatherer: Gatherer,
     pieces: mpsc::Receiver<Piece>,
+    dropped: CancellationToken,
     shared: Arc<Shared>,
 ) {
     let mut end = shared.end.subscribe();
@@ -352,6 +356,8 @@ async fn write_all(
         // The program has ended and takes nothing more.
         _ = end.wait_for(Option::is_some) => Ok(true),
         () = shared.aborted.cancelled() => return,
+        // Heard here and not behind the pieces, which wait while the far side takes nothing.
+        () = dropped.cancelled() => return,
         wrote = write_frames(&mut out, gatherer, pieces) => wrote,
     };
     match wrote {
@@ -473,8 +479,19 @@ impl AsyncRead for ChannelReader {
 pub struct ChannelWriter {
     pieces: PollSender<Piece>,
     asked: Option<oneshot::Receiver<()>>,
+    /// The end of the input was handed over.
     closed: bool,
+    /// Cancelled when the writer is dropped before that.
+    dropped: CancellationToken,
     handle: Arc<Handle>,
+}
+
+impl Drop for ChannelWriter {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.dropped.cancel();
+        }
+    }
 }
 
 impl ChannelWriter {
@@ -647,9 +664,9 @@ enum Why {
 
 /// Copies between a stream and a program until the program has ended, and says END.
 ///
-/// If the stream breaks, the program is stopped at once: nobody gets its answer. The same happens
-/// when `gone` is cancelled, which means that the peer has lost its right to be here, and then it is
-/// told so.
+/// If the stream breaks, the program is stopped at once, also while it does not take its input:
+/// nobody gets its answer. The same happens when `gone` is cancelled, which means that the peer has
+/// lost its right to be here, and then it is told so.
 pub async fn serve_child(
     io: StreamIo,
     child: ChildIo,
@@ -685,6 +702,8 @@ pub async fn serve_child(
             }
             Why::Broke(error.to_string())
         }
+        // The stream is not read while the program does not take its input.
+        ended = io.broken => Why::Broke(WireError::End(ended).to_string()),
         sent = program.send_output(&mut out, Gatherer::new(gather)) => match sent {
             Ok(code) => Why::Exit(code),
             Err(error) => Why::Broke(error.to_string()),

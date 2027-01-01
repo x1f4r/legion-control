@@ -497,6 +497,56 @@ async fn a_cut_stops_the_program_at_once() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_cut_stops_a_program_that_takes_no_input_as_well() {
+    let mut runs_on = Vec::new();
+    // What the near side can still send, and what fills every place on the way.
+    for size in [200_000, 4 * MAX_DATA] {
+        for abort in [false, true] {
+            let (near, far) = StreamIo::pair(BUFFER);
+            let child = fake(stubborn);
+            let (served, _progress, _gone) = serve(far, child.io, Gather::Block);
+            let (_reader, mut writer, end_of) = channel(near, Gather::Block, Zip::Off);
+            let input = vec![0; size];
+            let sent = timeout(Duration::from_secs(1), async {
+                writer.write_all(&input).await.unwrap();
+                writer.flush().await.unwrap();
+                sleep(Duration::from_millis(20)).await;
+            });
+            assert_eq!(sent.await.is_ok(), size == 200_000);
+            assert!(!served.is_finished());
+            if abort {
+                end_of.abort();
+            } else {
+                drop(writer);
+            }
+            match timeout(Duration::from_secs(2), served).await {
+                Ok(end) => {
+                    assert!(matches!(end.unwrap(), End::Cut(_)));
+                    assert_eq!(child.stopped.load(Ordering::Relaxed), 1);
+                }
+                Err(_) => runs_on.push((size, abort)),
+            }
+        }
+    }
+    assert!(runs_on.is_empty(), "not stopped: {runs_on:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_that_was_dropped_half_way_is_still_one() {
+    let ((_reader, mut writer, _end), mut far) = pair_with(Gather::Block, Zip::Off);
+    writer.write_all(&[0; BUFFER * 2]).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(50), writer.shutdown())
+            .await
+            .is_err()
+    );
+    drop(writer);
+    let input = far.frames.next().await.unwrap().unwrap();
+    assert_eq!((input.tag, input.body.len()), (tag::DATA, BUFFER * 2));
+    assert_eq!(far.frames.next().await.unwrap().unwrap().tag, tag::EOF);
+}
+
 #[tokio::test]
 async fn a_cut_is_noticed_while_output_waits_for_a_reader() {
     let (near, far) = StreamIo::pair(1024);
