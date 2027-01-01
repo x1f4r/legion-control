@@ -446,7 +446,7 @@ fn scale_100k_and_500k_benchmark() {
     }
 }
 
-fn bench_real_disk_root() -> tempfile::TempDir {
+pub fn bench_real_disk_root() -> tempfile::TempDir {
     // Always benchmark on a real disk volume (never accidental `/tmp` tmpfs).
     if let Ok(dir) = std::env::var("LEGION_SYNC_BENCH_DIR") {
         std::fs::create_dir_all(&dir).unwrap();

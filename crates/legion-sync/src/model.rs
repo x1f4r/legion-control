@@ -811,6 +811,10 @@ pub struct PeerCursor {
     pub incarnation: u64,
     /// Highest contiguous sequence number pulled from `(peer, incarnation)`.
     pub seq: u64,
+    /// Changes after [`Self::seq`] that are done, because a pull stopped in the middle of their
+    /// page. Some are applied anew each time they come, so without this such a page would not end.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub done_ahead: BTreeSet<u64>,
     /// Highest sequence number in `(peer, incarnation)` that has been fully applied (never past
     /// the oldest unapplied held-back or deferred record from this peer/incarnation).
     #[serde(default)]
@@ -987,6 +991,9 @@ pub struct FetchOptions {
     pub timeout: Duration,
     /// Optional cancellation flag checked during streaming reads.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Set by whoever waits for the engine while a pull has it. The pull then stops after the next
+    /// piece, keeps what it has, and says so in [`crate::PullReport::yielded`].
+    pub yield_requested: Option<Arc<AtomicBool>>,
     /// Optional monotonic clock override for deterministic idle-timeout checks.
     pub clock: Option<FetchClock>,
 }
@@ -997,6 +1004,7 @@ impl Default for FetchOptions {
             offset: 0,
             timeout: DEFAULT_FETCH_TIMEOUT,
             cancel: None,
+            yield_requested: None,
             clock: None,
         }
     }
@@ -1009,6 +1017,7 @@ impl FetchOptions {
             offset,
             timeout,
             cancel,
+            yield_requested: None,
             clock: None,
         }
     }
@@ -1023,6 +1032,13 @@ impl FetchOptions {
     /// Returns `true` if cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
         self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Returns `true` if someone waits for the engine that runs this transfer.
+    pub fn should_yield(&self) -> bool {
+        self.yield_requested
             .as_ref()
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     }

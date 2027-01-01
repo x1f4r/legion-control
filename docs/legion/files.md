@@ -769,7 +769,11 @@ across sooner when others are off.
   held back (capped at 4,096 per peer) without stalling unrelated files and reported back in the
   handshake. Files stream with a 60-second idle timeout, cancellation, ranged resume, and a
   declared-size+1 read cap into write-ahead staged temps (`.legion-sync/tmp` or beside the target
-  `.legion-*.tmp` on separate mounts). Hash-matched delete+create applies as a local rename; new
+  `.legion-*.tmp` on separate mounts). What has arrived of a file of 1 MiB or more stays when the
+  link, the member or Legion itself stops, and the next pull asks only for the rest; the whole file
+  is checked against its hash before it is placed, and if that fails it is fetched once from the
+  start. A part that nobody continues for 7 days is removed. A long pull makes way when a scan
+  waits: it stops after the next piece and the next pull goes on there. Hash-matched delete+create applies as a local rename; new
   files group-commit per page. Replacements and deletions use non-replacing renames or atomic swaps
   (`renameat2`, `renamex_np`, `ReplaceFileW`/`MoveFileExW`, or claim-then-rename), verifying
   displaced bytes in at most two reads and rescuing unseen saves as conflict copies. Deleted
@@ -778,7 +782,8 @@ across sooner when others are off.
   another node's disk.
 - **Serving, policy, ignores, and runner.** A node serves only listed members, inside the folder,
   while its marker is valid, never `.legion-sync/`, verifying disk stat before streaming and
-  queuing stale paths for re-hashing. `sync.toml` merges entry by entry; nested sync folders are
+  queuing stale paths for re-hashing. Serving and status go on while the folder is scanned or
+  pulled. `sync.toml` merges entry by entry; nested sync folders are
   refused; `legion sync run` watches, scans, pulls with backoff, and reconciles on boot/wake. Fixed
   ignores are strictly `.legion-sync` (case-folded and NFKC-normalized), OS litter (`.DS_Store`,
   `Thumbs.db`, `desktop.ini`), and in-flight temps (`*.legion-part`, `.legion-*.tmp`); `.git` is

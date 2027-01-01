@@ -8,6 +8,7 @@ mod conflict_resolutions;
 mod crash_kill;
 mod deletion_brake;
 mod index_damage;
+mod long_pull;
 mod membership_and_rollback;
 mod perf_scale;
 mod placement_races;

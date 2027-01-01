@@ -59,14 +59,17 @@ const META_KEY_LIVE_FILES: &str = "live_file_count";
 
 /// Durable [`IndexStore`] implementation backed by a single `redb` database file.
 pub struct RedbIndexStore {
-    db: Database,
+    db: Arc<Database>,
     schema_version: u32,
     path_label: String,
     /// The stored `folder_meta` entry, decoded on first read. Only [`IndexStore::apply_batch`]
-    /// writes that entry, through `&mut self`, and it empties this first, so a value found here
-    /// always matches the table.
-    folder_meta: Mutex<Option<Arc<FolderMeta>>>,
+    /// writes that entry, and it empties this once the write is done. Reading the table and
+    /// filling this happen under one lock, so an old value cannot come back after that.
+    folder_meta: Arc<Mutex<Option<Arc<FolderMeta>>>>,
 }
+
+/// Pages that `redb` keeps in memory. Its own default is a gigabyte for each folder.
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -154,7 +157,7 @@ fn sync_parent_dir_if_exists(_path: &Path) -> Result<()> {
 
 fn open_database(path: &Path, flush: Flush) -> std::result::Result<Database, redb::DatabaseError> {
     match flush {
-        Flush::Disk => Database::open(path),
+        Flush::Disk => Database::builder().set_cache_size(CACHE_BYTES).open(path),
         #[cfg(feature = "testing")]
         Flush::Skip => page_cache_only::open(path, false),
     }
@@ -165,7 +168,7 @@ fn create_database(
     flush: Flush,
 ) -> std::result::Result<Database, redb::DatabaseError> {
     match flush {
-        Flush::Disk => Database::create(path),
+        Flush::Disk => Database::builder().set_cache_size(CACHE_BYTES).create(path),
         #[cfg(feature = "testing")]
         Flush::Skip => page_cache_only::open(path, true),
     }
@@ -192,7 +195,9 @@ mod page_cache_only {
             .truncate(false)
             .open(path)
             .map_err(redb::StorageError::from)?;
-        Database::builder().create_with_backend(PageCacheOnly(FileBackend::new(file)))
+        Database::builder()
+            .set_cache_size(super::CACHE_BYTES)
+            .create_with_backend(PageCacheOnly(FileBackend::new(file)))
     }
 
     impl StorageBackend for PageCacheOnly {
@@ -508,12 +513,22 @@ impl RedbIndexStore {
             }
 
             Ok(Self {
-                db,
+                db: Arc::new(db),
                 schema_version,
                 path_label: path_label.clone(),
-                folder_meta: Mutex::new(None),
+                folder_meta: Arc::default(),
             })
         })
+    }
+
+    /// Another view of the same open index, for reading beside the engine that writes it.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            schema_version: self.schema_version,
+            path_label: self.path_label.clone(),
+            folder_meta: self.folder_meta.clone(),
+        }
     }
 
     /// Stamps `schema_version` directly into `META_TABLE` (intended for tests verifying
@@ -1103,7 +1118,15 @@ impl IndexStore for RedbIndexStore {
 
     fn apply_batch(&mut self, batch: StoreBatch) -> Result<()> {
         let label = self.path_label.clone();
-        catch_redb(&label, || self.apply_batch_inner(batch))
+        let changes_meta = batch.folder_meta.is_some();
+        let done = catch_redb(&label, || self.apply_batch_inner(batch));
+        if changes_meta {
+            *self
+                .folder_meta
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        done
     }
 }
 
@@ -1116,14 +1139,16 @@ impl RedbIndexStore {
         limit: PageLimit,
     ) -> Result<RecordsPage> {
         let cap = limit.clamped();
-        let txn = self
-            .db
-            .begin_read()
-            .map_err(|e| storage_err("begin read", e))?;
+        // Before the records: the engine may write in between, and a page that promised more than
+        // it holds would make the caller skip the rest.
         let (incarnation, snapshot_seq, head_fingerprint) =
             self.load_shared_meta()?.map_or((0, 0, None), |m| {
                 (m.incarnation, m.local_seq, m.head_fingerprint)
             });
+        let txn = self
+            .db
+            .begin_read()
+            .map_err(|e| storage_err("begin read", e))?;
 
         let effective_since = if since_incarnation == incarnation {
             since_seq
@@ -1224,12 +1249,6 @@ impl RedbIndexStore {
     fn apply_batch_inner(&mut self, batch: StoreBatch) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
-        }
-        if batch.folder_meta.is_some() {
-            *self
-                .folder_meta
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner) = None;
         }
         let txn = self
             .db

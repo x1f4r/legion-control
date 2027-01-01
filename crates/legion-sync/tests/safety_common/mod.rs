@@ -133,6 +133,7 @@ pub struct HookFs {
     pub log: RefCell<Vec<String>>,
     pub no_exchange: bool,
     pub force_local_staging: bool,
+    pub free_space: Option<u64>,
     pub no_replace_backup: bool,
     pub simulate_replace_with_backup: bool,
     pub capabilities_override: Option<FsCapabilities>,
@@ -148,6 +149,7 @@ impl HookFs {
             log: RefCell::new(Vec::new()),
             no_exchange: false,
             force_local_staging: false,
+            free_space: None,
             no_replace_backup: false,
             simulate_replace_with_backup: false,
             capabilities_override: None,
@@ -446,7 +448,7 @@ impl SyncFs for HookFs {
     }
     fn available_space_for(&self, rel_path: &str) -> legion_sync::Result<Option<u64>> {
         self.w("available_space_for", rel_path, |f| {
-            f.available_space_for(rel_path)
+            Ok(self.free_space.or(f.available_space_for(rel_path)?))
         })
     }
     fn needs_local_staging(&self, rel_path: &str) -> legion_sync::Result<bool> {

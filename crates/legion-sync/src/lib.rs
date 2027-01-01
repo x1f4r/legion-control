@@ -89,7 +89,9 @@ pub mod traits;
 pub mod version;
 
 pub use apply::{ApplyOutcome, RecoveryReport};
-pub use engine::{DEFAULT_PAGE_LIMIT, FOLDER_MARKER_PROBLEM_SENTENCE, PullReport, SyncEngine};
+pub use engine::{
+    DEFAULT_PAGE_LIMIT, FOLDER_MARKER_PROBLEM_SENTENCE, PullReport, SyncEngine, SyncReader,
+};
 pub use error::{FsErrorKind, INDEX_DAMAGED_PROBLEM_SENTENCE, Result, SyncError};
 #[cfg(feature = "testing")]
 pub use flush::testing;

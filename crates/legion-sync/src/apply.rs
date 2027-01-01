@@ -21,7 +21,7 @@ use crate::model::{
     ProblemKind, RecordProvenance, RestoreStrategy, SyncProblem, random_hex_token,
 };
 use crate::path::{
-    IgnoreMatcher, ancestors, check_symlink_target_contained, conflict_copy_path,
+    IgnoreMatcher, ancestors, basename, check_symlink_target_contained, conflict_copy_path,
     is_legion_inflight_name, is_os_litter_name, parent_path, restore_copy_path, validate_sync_path,
 };
 use crate::reconcile::{
@@ -37,6 +37,11 @@ use crate::version::VersionVector;
 
 /// Maximum number of ranged resume attempts on a transient read error during one file fetch.
 const MAX_FETCH_RESUMES: usize = 2;
+/// Files from this size on keep what has arrived when a fetch stops, also over a restart. Sending
+/// a smaller one again costs less than remembering it.
+const PARTIAL_MIN_BYTES: u64 = 1024 * 1024;
+/// How long a partial file waits for its rest before the space counts for more.
+const PARTIAL_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
 /// Maximum number of open staged writers held before syncing and placing a group-commit chunk.
 const GROUP_STAGE_MAX_FILES: usize = 128;
 /// Maximum total staged bytes held before syncing and placing a group-commit chunk.
@@ -76,6 +81,8 @@ pub struct BatchApplyResult {
     pub deferred: Vec<(u64, String, String)>,
     /// Single records held back due to local space or placement failure (`(seq, path, problem)`).
     pub held_back_local: Vec<(u64, String, SyncProblem)>,
+    /// Why the batch ended before its last record. Everything above still happened.
+    pub stopped: Option<SyncError>,
 }
 
 /// Summary of work performed by [`recover_pending`] on startup or after an immediate mid-apply
@@ -216,9 +223,11 @@ fn format_human_bytes(bytes: u64) -> String {
     }
 }
 
-fn check_free_space_for_file<F: SyncFs>(
+fn check_free_space_for_file<F: SyncFs, S: IndexStore>(
     fs: &F,
+    store: &S,
     path: &str,
+    hash: Option<Hash>,
     size: u64,
     peer_id: &str,
 ) -> Result<Option<SyncProblem>> {
@@ -236,7 +245,13 @@ fn check_free_space_for_file<F: SyncFs>(
     }) else {
         return Ok(None);
     };
-    if avail < required_free_space_bytes(size) {
+    // What is here of the file already takes no more space.
+    let here = match hash.map(|h| partial_of(fs, store, path, h, size)) {
+        Some(Ok(Some((_, here)))) => here,
+        Some(Err(err)) if err.is_crash() => return Err(err),
+        _ => 0,
+    };
+    if avail < required_free_space_bytes(size).saturating_sub(here) {
         return Ok(Some(SyncProblem {
             path: path.to_string(),
             kind: ProblemKind::NoSpace,
@@ -500,6 +515,7 @@ fn recover_pending_at<F: SyncFs, S: IndexStore>(
     for tmp_name in staged_tmps {
         match fs.stat_tmp(&tmp_name) {
             Ok(None) => {}
+            Ok(Some(meta)) if is_partial(&tmp_name) && !is_old_partial(&meta, now) => continue,
             Ok(Some(_)) => match fs.remove_tmp(&tmp_name) {
                 Ok(()) => report.cleaned_tmp_files += 1,
                 Err(err) if err.is_crash() => return Err(err),
@@ -1840,14 +1856,21 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                 continue;
             };
 
-            if let Some(prob) = check_free_space_for_file(fs, &path, target.size, peer.member_id())?
-            {
+            if let Some(prob) = check_free_space_for_file(
+                fs,
+                store,
+                &path,
+                target.hash,
+                target.size,
+                peer.member_id(),
+            )? {
                 out.held_back_local.push((remote_seq, path, prob));
                 continue;
             }
 
-            let tmp_name = match alloc_tmp_name_for(fs, "fetch", &path) {
+            let tmp_name = match alloc_fetch_tmp(fs, store, &path, expected_hash, target.size) {
                 Ok(t) => t,
+                Err(err) if err.is_crash() => return Err(err),
                 Err(err) => {
                     if let Some(prob) =
                         classify_local_placement_problem(&path, target.size, peer.member_id(), &err)
@@ -1876,8 +1899,27 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
             Vec::with_capacity(chunk_specs.len());
         for (remote_seq, target, expected_hash, tmp_name) in chunk_specs {
             let path = target.path.clone();
-            if let Some(prob) = check_free_space_for_file(fs, &path, target.size, peer.member_id())?
+            if out.stopped.is_none()
+                && !(staged.is_empty() && placed.is_empty())
+                && fetch_opts.should_yield()
             {
+                out.stopped = Some(cancelled_fetch(&path));
+            }
+            if out.stopped.is_some() {
+                // Not begun this time. Only a partial file of an earlier fetch can be there.
+                if !is_partial(&tmp_name) {
+                    tmps_to_unregister.push(tmp_name);
+                }
+                continue;
+            }
+            if let Some(prob) = check_free_space_for_file(
+                fs,
+                store,
+                &path,
+                target.hash,
+                target.size,
+                peer.member_id(),
+            )? {
                 tmps_to_unregister.push(tmp_name);
                 out.held_back_local.push((remote_seq, path, prob));
                 continue;
@@ -1894,35 +1936,23 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                 Ok(writer) => {
                     staged.push((remote_seq, target, tmp_name, writer));
                 }
-                Err(err) if is_peer_file_changed_error(&err) => {
-                    discard_batch_tmp(fs, tmp_name, &mut tmps_to_unregister)?;
-                    out.deferred.push((remote_seq, path, err.to_string()));
-                }
                 Err(err) => {
-                    discard_batch_tmp(fs, tmp_name, &mut tmps_to_unregister)?;
-                    if let Some(prob) =
+                    if !keeps_partial(&tmp_name, &err) {
+                        discard_batch_tmp(fs, tmp_name, &mut tmps_to_unregister)?;
+                    }
+                    if err.is_crash() {
+                        return Err(err);
+                    }
+                    if is_peer_file_changed_error(&err) {
+                        out.deferred.push((remote_seq, path, err.to_string()));
+                    } else if let Some(prob) =
                         classify_local_placement_problem(&path, target.size, peer.member_id(), &err)
                     {
                         out.held_back_local.push((remote_seq, path, prob));
-                        continue;
+                    } else {
+                        // What has arrived whole is still placed, or it would be sent again.
+                        out.stopped = Some(err);
                     }
-                    for (_, _, tmp, writer) in staged {
-                        drop(writer);
-                        discard_batch_tmp(fs, tmp, &mut tmps_to_unregister)?;
-                    }
-                    if !err.is_crash() {
-                        let _ = flush_group_commit_records(
-                            fs,
-                            store,
-                            peer.member_id(),
-                            &mut placed,
-                            &synced_parents,
-                            &mut tmps_to_unregister,
-                            &mut needs_rescan_paths,
-                            &mut out,
-                        );
-                    }
-                    return Err(err);
                 }
             }
         }
@@ -1940,6 +1970,9 @@ pub fn apply_new_files_group_commit<F: SyncFs, S: IndexStore>(
                 &mut out,
                 now,
             )?;
+        }
+        if out.stopped.is_some() {
+            break;
         }
     }
 
@@ -2225,7 +2258,9 @@ fn apply_fetch<F: SyncFs, S: IndexStore>(
     // a separate mount/subvolume) before touching the live tree, setting target mtime + mode on
     // the staged file BEFORE placement.
     let (staged_tmp, staged_meta) = if target.kind == EntryKind::File {
-        if let Some(prob) = check_free_space_for_file(fs, &path, target.size, peer.member_id())? {
+        if let Some(prob) =
+            check_free_space_for_file(fs, store, &path, target.hash, target.size, peer.member_id())?
+        {
             return Ok(ApplyOutcome::HoldBackLocal(prob));
         }
         let expected_hash = target.hash.ok_or_else(|| SyncError::CorruptData {
@@ -3013,9 +3048,14 @@ fn apply_conflict_local_loses<F: SyncFs, S: IndexStore>(
     // 1. Pre-check free space and fetch remote winner into `.legion-sync/tmp/` (or beside the
     // destination on a separate mount) and prepare metadata before placement.
     let (winner_tmp, winner_staged_meta) = if winner_record.kind == EntryKind::File {
-        if let Some(prob) =
-            check_free_space_for_file(fs, &orig_path, winner_record.size, peer.member_id())?
-        {
+        if let Some(prob) = check_free_space_for_file(
+            fs,
+            store,
+            &orig_path,
+            winner_record.hash,
+            winner_record.size,
+            peer.member_id(),
+        )? {
             return Ok(ApplyOutcome::HoldBackLocal(prob));
         }
         let expected_hash = winner_record.hash.ok_or_else(|| SyncError::CorruptData {
@@ -3480,9 +3520,14 @@ fn apply_conflict_remote_loses<F: SyncFs, S: IndexStore>(
     // 1. Pre-check free space and fetch remote loser into `.legion-sync/tmp/` (or beside the
     // conflict path on a separate mount) and set metadata before placement.
     let (loser_tmp, loser_staged_meta) = if loser_record.kind == EntryKind::File {
-        if let Some(prob) =
-            check_free_space_for_file(fs, &conflict_path, loser_record.size, peer.member_id())?
-        {
+        if let Some(prob) = check_free_space_for_file(
+            fs,
+            store,
+            &conflict_path,
+            loser_record.hash,
+            loser_record.size,
+            peer.member_id(),
+        )? {
             return Ok(ApplyOutcome::HoldBackLocal(prob));
         }
         let expected_hash = loser_record.hash.ok_or_else(|| SyncError::CorruptData {
@@ -5553,8 +5598,8 @@ fn is_peer_file_changed_error(err: &SyncError) -> bool {
 /// Fetches `remote_path` into `.legion-sync/tmp/` (or beside `local_dest_path` when it resides
 /// on a different mount/subvolume), registering the tmp filename in `STAGED_TMPS` BEFORE
 /// creation, capping reads strictly at `expected_size + 1` bytes, enforcing idle timeouts &
-/// cancellation, supporting ranged resume on mid-stream interruptions, and verifying the
-/// full-file BLAKE3 digest.
+/// cancellation, supporting ranged resume on mid-stream interruptions and after an earlier fetch
+/// that stopped, and verifying the full-file BLAKE3 digest.
 #[allow(clippy::too_many_arguments)]
 fn fetch_and_verify_to_tmp<F: SyncFs, S: IndexStore>(
     fs: &F,
@@ -5568,7 +5613,7 @@ fn fetch_and_verify_to_tmp<F: SyncFs, S: IndexStore>(
     mode: Option<u32>,
     base_opts: &FetchOptions,
 ) -> Result<(String, Option<FsMeta>)> {
-    let tmp_name = alloc_tmp_name_for(fs, "fetch", local_dest_path)?;
+    let tmp_name = alloc_fetch_tmp(fs, store, local_dest_path, expected_hash, expected_size)?;
     register_staged_tmp(store, &tmp_name)?;
     let writer = match fetch_and_verify_into_named_tmp_staged(
         fs,
@@ -5581,7 +5626,7 @@ fn fetch_and_verify_to_tmp<F: SyncFs, S: IndexStore>(
     ) {
         Ok(w) => w,
         Err(err) => {
-            if !err.is_crash() {
+            if !err.is_crash() && !keeps_partial(&tmp_name, &err) {
                 discard_staged_tmp(fs, store, Some(&tmp_name))?;
             }
             return Err(err);
@@ -5655,10 +5700,164 @@ fn fetch_and_verify_into_named_tmp_staged<F: SyncFs>(
     expected_hash: Hash,
     base_opts: &FetchOptions,
 ) -> Result<Box<dyn SyncWrite>> {
+    let mut here = if is_partial(tmp_name) {
+        fs.stat_tmp(tmp_name)?.map_or(0, |m| m.size)
+    } else {
+        0
+    };
+    loop {
+        let err = match fetch_from(
+            fs,
+            peer,
+            remote_path,
+            tmp_name,
+            expected_size,
+            expected_hash,
+            here,
+            base_opts,
+        ) {
+            Ok(writer) => return Ok(writer),
+            Err(err) => err,
+        };
+        if !keeps_partial(tmp_name, &err) {
+            let _ = fs.remove_tmp(tmp_name);
+        }
+        if matches!(
+            err,
+            SyncError::HashMismatch { .. } | SyncError::SizeMismatch { .. }
+        ) {
+            if here > 0 {
+                // The part from the earlier fetch may be what is wrong: a power cut can leave it
+                // with the right length and the wrong bytes.
+                here = 0;
+                continue;
+            }
+            peer.report_hash_mismatch(remote_path);
+        }
+        return Err(err);
+    }
+}
+
+fn cancelled_fetch(remote_path: &str) -> SyncError {
+    SyncError::Cancelled {
+        operation: format!("fetch {remote_path}"),
+    }
+}
+
+const PARTIAL_PREFIX: &str = ".legion-sync-part-";
+
+/// Whether a staged name is that of a large download, which may outlive the fetch that began it.
+fn is_partial(tmp_name: &str) -> bool {
+    basename(tmp_name).starts_with(PARTIAL_PREFIX)
+}
+
+/// Whether what has arrived stays for the next fetch after `err`: the link or the peer stopped,
+/// and nothing says that the bytes are wrong or that the disk does not take them.
+fn keeps_partial(tmp_name: &str, err: &SyncError) -> bool {
+    is_partial(tmp_name)
+        && matches!(
+            err,
+            SyncError::Cancelled { .. }
+                | SyncError::Timeout { .. }
+                | SyncError::PeerUnavailable { .. }
+                | SyncError::NotFound { .. }
+                | SyncError::Conflict { .. }
+        )
+}
+
+fn is_old_partial(meta: &FsMeta, now: Timestamp) -> bool {
+    now.secs.saturating_sub(meta.mtime.secs) > PARTIAL_MAX_AGE_SECS
+}
+
+/// The staged name for `live_rel` with this content, before the part that says with which. The
+/// name alone finds the file again, so nothing else has to be stored with it.
+fn partial_stem<F: SyncFs>(fs: &F, live_rel: &str) -> Result<String> {
+    let path = blake3::hash(live_rel.as_bytes()).to_hex();
+    beside_if_needed(fs, format!("{PARTIAL_PREFIX}{}-", &path[..16]), live_rel)
+}
+
+/// The name and size of what an earlier fetch of `live_rel` with this content left.
+fn partial_of<F: SyncFs, S: IndexStore>(
+    fs: &F,
+    store: &S,
+    live_rel: &str,
+    hash: Hash,
+    size: u64,
+) -> Result<Option<(String, u64)>> {
+    if size < PARTIAL_MIN_BYTES {
+        return Ok(None);
+    }
+    let name = format!("{}{}.tmp", partial_stem(fs, live_rel)?, hash.to_hex());
+    if !store.list_staged_tmps()?.contains(&name) {
+        return Ok(None);
+    }
+    Ok(fs.stat_tmp(&name)?.map(|m| (name, m.size)))
+}
+
+/// Chooses the staged name for a fetch of `live_rel`, which for a large file is the one that an
+/// earlier fetch of the same content used, and removes what was begun of an older content.
+fn alloc_fetch_tmp<F: SyncFs, S: IndexStore>(
+    fs: &F,
+    store: &mut S,
+    live_rel: &str,
+    hash: Hash,
+    size: u64,
+) -> Result<String> {
+    if size < PARTIAL_MIN_BYTES {
+        return alloc_tmp_name_for(fs, "fetch", live_rel);
+    }
+    let stem = partial_stem(fs, live_rel)?;
+    let name = format!("{stem}{}.tmp", hash.to_hex());
+    let mut registered = false;
+    for staged in store.list_staged_tmps()? {
+        if staged == name {
+            registered = true;
+        } else if staged.starts_with(&stem) {
+            discard_staged_tmp(fs, store, Some(&staged))?;
+        }
+    }
+    match fs.stat_tmp(&name)? {
+        // Not provably a download of ours, so it is neither continued nor overwritten.
+        Some(meta) if !registered || meta.kind != EntryKind::File => {
+            alloc_tmp_name_for(fs, "fetch", live_rel)
+        }
+        Some(meta) if meta.size > size => {
+            fs.remove_tmp(&name)?;
+            Ok(name)
+        }
+        _ => Ok(name),
+    }
+}
+
+/// Removes large downloads that nobody has continued for a week.
+pub(crate) fn remove_old_partials<F: SyncFs, S: IndexStore>(
+    fs: &F,
+    store: &mut S,
+    now: Timestamp,
+) -> Result<()> {
+    for tmp in store.list_staged_tmps()? {
+        if is_partial(&tmp) && fs.stat_tmp(&tmp)?.is_some_and(|m| is_old_partial(&m, now)) {
+            discard_staged_tmp(fs, store, Some(&tmp))?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_from<F: SyncFs>(
+    fs: &F,
+    peer: &dyn Peer,
+    remote_path: &str,
+    tmp_name: &str,
+    expected_size: u64,
+    expected_hash: Hash,
+    here: u64,
+    base_opts: &FetchOptions,
+) -> Result<Box<dyn SyncWrite>> {
     let mut last_progress = ProgressClock::start(base_opts.clock.as_ref());
     let max_bytes = expected_size.saturating_add(1);
     let mut hasher = blake3::Hasher::new();
-    let mut bytes_written: u64 = 0;
+    let mut bytes_written = here;
     let mut resume_attempts: usize = 0;
     let mut small_buf = [0u8; 512];
     let mut large_buf: Vec<u8> = if max_bytes > small_buf.len() as u64 {
@@ -5674,14 +5873,13 @@ fn fetch_and_verify_into_named_tmp_staged<F: SyncFs>(
 
     let final_writer = 'outer: loop {
         if base_opts.is_cancelled() {
-            let _ = fs.remove_tmp(tmp_name);
-            return Err(SyncError::Cancelled {
-                operation: format!("fetch {remote_path}"),
-            });
+            return Err(cancelled_fetch(remote_path));
+        }
+        if here > 0 && bytes_written == expected_size {
+            break fs.open_tmp_append(tmp_name)?;
         }
         let idle = last_progress.elapsed();
         if idle > base_opts.timeout {
-            let _ = fs.remove_tmp(tmp_name);
             return Err(SyncError::Timeout {
                 operation: format!("fetch {remote_path}"),
                 detail: format!("stalled for more than {:?}", base_opts.timeout),
@@ -5691,38 +5889,21 @@ fn fetch_and_verify_into_named_tmp_staged<F: SyncFs>(
         let mut opts =
             FetchOptions::at_offset(bytes_written, remaining_timeout, base_opts.cancel.clone());
         opts.clock = base_opts.clock.clone();
+        opts.yield_requested = base_opts.yield_requested.clone();
 
-        let mut reader = match peer.fetch_file(remote_path, expected_hash, &opts) {
-            Ok(r) => r,
-            Err(err) => {
-                let _ = fs.remove_tmp(tmp_name);
-                return Err(err);
-            }
-        };
+        let mut reader = peer.fetch_file(remote_path, expected_hash, &opts)?;
 
         let mut writer = if bytes_written == 0 {
             fs.create_tmp(tmp_name)?
         } else {
-            match fs.open_tmp_append(tmp_name) {
-                Ok(w) => w,
-                Err(err) => {
-                    let _ = fs.remove_tmp(tmp_name);
-                    return Err(err);
-                }
-            }
+            fs.open_tmp_append(tmp_name)?
         };
 
         loop {
             if base_opts.is_cancelled() {
-                drop(writer);
-                let _ = fs.remove_tmp(tmp_name);
-                return Err(SyncError::Cancelled {
-                    operation: format!("fetch {remote_path}"),
-                });
+                return Err(cancelled_fetch(remote_path));
             }
             if last_progress.elapsed() > base_opts.timeout {
-                drop(writer);
-                let _ = fs.remove_tmp(tmp_name);
                 return Err(SyncError::Timeout {
                     operation: format!("fetch {remote_path}"),
                     detail: format!("stalled for more than {:?}", base_opts.timeout),
@@ -5732,9 +5913,6 @@ fn fetch_and_verify_into_named_tmp_staged<F: SyncFs>(
             let remaining_cap = max_bytes.saturating_sub(bytes_written);
             if remaining_cap == 0 {
                 // Already read `expected_size + 1` bytes — stop immediately without reading more!
-                drop(writer);
-                let _ = fs.remove_tmp(tmp_name);
-                peer.report_hash_mismatch(remote_path);
                 return Err(SyncError::SizeMismatch {
                     path: remote_path.to_string(),
                     expected: expected_size,
@@ -5746,8 +5924,6 @@ fn fetch_and_verify_into_named_tmp_staged<F: SyncFs>(
             match reader.read(&mut buf[..to_read]) {
                 Ok(0) => {
                     if last_progress.elapsed() > base_opts.timeout {
-                        drop(writer);
-                        let _ = fs.remove_tmp(tmp_name);
                         return Err(SyncError::Timeout {
                             operation: format!("fetch {remote_path}"),
                             detail: format!("stalled for more than {:?}", base_opts.timeout),
@@ -5757,8 +5933,6 @@ fn fetch_and_verify_into_named_tmp_staged<F: SyncFs>(
                 }
                 Ok(n) => {
                     if last_progress.elapsed() > base_opts.timeout {
-                        drop(writer);
-                        let _ = fs.remove_tmp(tmp_name);
                         return Err(SyncError::Timeout {
                             operation: format!("fetch {remote_path}"),
                             detail: format!("stalled for more than {:?}", base_opts.timeout),
@@ -5766,27 +5940,35 @@ fn fetch_and_verify_into_named_tmp_staged<F: SyncFs>(
                     }
                     last_progress.reset();
                     if let Err(err) = writer.write_all(&buf[..n]) {
-                        drop(writer);
-                        let _ = fs.remove_tmp(tmp_name);
                         return Err(SyncError::from_io(Some(remote_path.to_string()), err));
                     }
-                    hasher.update(&buf[..n]);
+                    if here == 0 {
+                        hasher.update(&buf[..n]);
+                    }
                     bytes_written = bytes_written.saturating_add(n as u64);
                     if bytes_written > expected_size {
-                        drop(writer);
-                        let _ = fs.remove_tmp(tmp_name);
-                        peer.report_hash_mismatch(remote_path);
                         return Err(SyncError::SizeMismatch {
                             path: remote_path.to_string(),
                             expected: expected_size,
                             actual: bytes_written,
                         });
                     }
+                    // Only after something arrived, so that every pull gets further.
+                    if is_partial(tmp_name)
+                        && bytes_written < expected_size
+                        && base_opts.should_yield()
+                    {
+                        return Err(cancelled_fetch(remote_path));
+                    }
+                }
+                // A peer that watches the request itself. A link that gives nothing is broken.
+                Err(_)
+                    if is_partial(tmp_name) && bytes_written > here && base_opts.should_yield() =>
+                {
+                    return Err(cancelled_fetch(remote_path));
                 }
                 Err(err) => {
                     if last_progress.elapsed() > base_opts.timeout {
-                        drop(writer);
-                        let _ = fs.remove_tmp(tmp_name);
                         return Err(SyncError::Timeout {
                             operation: format!("fetch {remote_path}"),
                             detail: format!("stalled for more than {:?}", base_opts.timeout),
@@ -5798,8 +5980,6 @@ fn fetch_and_verify_into_named_tmp_staged<F: SyncFs>(
                         resume_attempts += 1;
                         continue 'outer;
                     }
-                    drop(writer);
-                    let _ = fs.remove_tmp(tmp_name);
                     return Err(SyncError::PeerUnavailable {
                         member: peer.member_id().to_string(),
                         detail: format!("failed reading '{remote_path}': {err}"),
@@ -5809,17 +5989,12 @@ fn fetch_and_verify_into_named_tmp_staged<F: SyncFs>(
         }
 
         if let Err(err) = writer.flush() {
-            drop(writer);
-            let _ = fs.remove_tmp(tmp_name);
             return Err(SyncError::from_io(Some(remote_path.to_string()), err));
         }
         break writer;
     };
 
     if bytes_written != expected_size {
-        drop(final_writer);
-        let _ = fs.remove_tmp(tmp_name);
-        peer.report_hash_mismatch(remote_path);
         return Err(SyncError::SizeMismatch {
             path: remote_path.to_string(),
             expected: expected_size,
@@ -5827,11 +6002,13 @@ fn fetch_and_verify_into_named_tmp_staged<F: SyncFs>(
         });
     }
 
-    let actual_hash = Hash::from_bytes(*hasher.finalize().as_bytes());
+    // What an earlier fetch left was not hashed on its way in, so the whole file is read once.
+    let actual_hash = if here == 0 {
+        Hash::from_bytes(*hasher.finalize().as_bytes())
+    } else {
+        fs.hash_tmp(tmp_name)?.0
+    };
     if actual_hash != expected_hash {
-        drop(final_writer);
-        let _ = fs.remove_tmp(tmp_name);
-        peer.report_hash_mismatch(remote_path);
         return Err(SyncError::HashMismatch {
             path: remote_path.to_string(),
             expected: expected_hash,
@@ -6571,7 +6748,10 @@ fn apply_live_metadata<F: SyncFs>(
 }
 
 fn alloc_tmp_name_for<F: SyncFs>(fs: &F, prefix: &str, live_rel: &str) -> Result<String> {
-    let flat = next_tmp_name(prefix);
+    beside_if_needed(fs, next_tmp_name(prefix), live_rel)
+}
+
+fn beside_if_needed<F: SyncFs>(fs: &F, flat: String, live_rel: &str) -> Result<String> {
     if fs.needs_local_staging(live_rel)? {
         match parent_path(live_rel) {
             Some(parent) => Ok(format!("{parent}/{flat}")),
