@@ -416,7 +416,7 @@ async function pairViaUi(page, invite, deviceName) {
   await inviteTextarea.fill(invite);
   await inviteTextarea.blur();
   await sleep(300);
-  const pairBtn = page.getByRole('button', { name: 'Pair device' });
+  const pairBtn = page.getByRole('button', { name: /^Pair (with tower|device)$/ });
   await pairBtn.scrollIntoViewIfNeeded();
   await pairBtn.click();
 }

@@ -542,7 +542,7 @@ async function pairOwner(page) {
   await inviteBox.fill(invite);
   await inviteBox.blur();
   await sleep(300);
-  await page.getByRole('button', { name: 'Pair device' }).click();
+  await page.getByRole('button', { name: /^Pair (with tower|device)$/ }).click();
   for (const machine of ['tower', 'pi']) {
     await page.locator('a.machine', { hasText: machine }).first().waitFor({ state: 'visible', timeout: 45000 });
   }
@@ -662,21 +662,31 @@ async function severalFilesWithAStream(page) {
   await dotsOnFirstLine(page, 'choose');
   await shots(page, 'choose-three');
 
-  // A font size change recreates the activity: the held share must come back in the new page.
+  // A new text size reaches the page where it is, without a new activity.
   log('Larger text');
-  await markStale(page);
+  const textSize = () =>
+    page.locator('.share-title').evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  const usual = await textSize();
   shell('settings put system font_scale 2.0');
   await sleep(2500);
-  page = await reconnect();
+  assert.ok((await textSize()) > usual * 1.5, 'the page did not follow the larger text');
   await waitChoose(page);
   await noSidewaysScroll(page, 'choose at 200% text');
   await dotsOnFirstLine(page, 'choose at 200% text');
   await shot(page, 'choose-three-large-text');
-  await markStale(page);
   shell('settings put system font_scale 1.0');
   await sleep(2500);
-  page = await reconnect();
-  await waitChoose(page);
+  assert.equal(await textSize(), usual);
+
+  // A new display size recreates the activity: the held share must come back in the new page.
+  log('Another display size');
+  for (const density of ['480', 'reset']) {
+    await markStale(page);
+    shell(`wm density ${density}`);
+    await sleep(2500);
+    page = await reconnect();
+    await waitChoose(page);
+  }
   assert.equal(await page.getByRole('radio', { name: /^tower\b/ }).getAttribute('aria-checked'), 'true', 'the choice was lost');
 
   await press(page, 'Send to tower');
