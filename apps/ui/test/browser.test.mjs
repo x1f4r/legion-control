@@ -24,6 +24,7 @@ import {
   waitForMediaReady,
 } from './browser-helpers.mjs';
 import { pictureContainerSet } from './picture-containers.mjs';
+import './access-browser.mjs';
 import './activity-browser.mjs';
 import './door-browser.mjs';
 import './contrast-browser.mjs';

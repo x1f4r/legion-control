@@ -94,7 +94,7 @@ accessTest('moving the focused file hands the focus to its neighbour', DESK, asy
   const sheet = page.locator('.sheet');
   await sheet.getByText('Another folder on this machine').click();
   await sheet.getByRole('button', { name: 'Move', exact: true }).click();
-  await sheet.locator('.actions .btn.primary').click();
+  await sheet.locator('.btn.primary').click();
   await sheet.waitFor({ state: 'detached' });
   await file.waitFor({ state: 'detached' });
   await page.waitForFunction(() => document.activeElement?.dataset.entryPath);
