@@ -154,6 +154,13 @@ if [[ -n "${LEGION_APP_APPIMAGE:-}" ]]; then
   if grep -Eq 'GLIBC_|cannot open shared object file' <<<"$IMG_VER_OUT"; then
     fail "AppImage emitted loader/GLIBC errors: $IMG_VER_OUT"
   fi
+
+  step "Checking that the AppImage brings what plays sound and video"
+  su -s /bin/bash me -c 'cd && ./legion-app.AppImage --appimage-extract "usr/lib/gstreamer-1.0/*"' >/dev/null
+  for plugin in autodetect coreelements isomp4 matroska mpg123 playback pulseaudio vpx; do
+    test -f "/home/me/squashfs-root/usr/lib/gstreamer-1.0/libgst${plugin}.so" ||
+      fail "the AppImage misses the GStreamer plugin ${plugin}, so a video would stop the app"
+  done
 fi
 
 step "Removing legion-app package cleanly"

@@ -5,6 +5,9 @@
     "category": "Utility",
     "longDescription": "Desktop controller for Legion nodes and fleets.",
     "linux": {
+      "appimage": {
+        "bundleMediaFramework": true
+      },
       "deb": {
         "desktopTemplate": "linux/legion-app.desktop"
       }
