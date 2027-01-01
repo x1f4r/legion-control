@@ -11,7 +11,7 @@ const NEVER_DISABLED_BUTTON_CLASSES = [
   'chip-btn',
   'update-note-dismiss',
   'player-center-btn',
-  'player-speed-btn',
+  'player-settings-btn',
   'player-resume-btn',
   'music-ctl-btn',
   'music-mode-btn',

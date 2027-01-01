@@ -102,7 +102,7 @@ export function stripFileExtension(name) {
 }
 
 /**
- * Resolves the title and optional "artist · album" subtitle for the music screen.
+ * Resolves the title and optional "artist, album" subtitle for the music screen.
  * Without tags, title is the file name without its ending and subtitle is empty.
  * Never produces placeholder text such as "Unknown artist".
  */
@@ -111,7 +111,7 @@ export function formatMusicDisplay(tags, fileName) {
   const cleanArtist = typeof tags?.artist === 'string' ? tags.artist.trim() : '';
   const cleanAlbum = typeof tags?.album === 'string' ? tags.album.trim() : '';
   const title = cleanTitle || stripFileExtension(fileName) || String(fileName || '');
-  const subtitle = [cleanArtist, cleanAlbum].filter(Boolean).join(' · ');
+  const subtitle = [cleanArtist, cleanAlbum].filter(Boolean).join(', ');
   return { title, subtitle };
 }
 

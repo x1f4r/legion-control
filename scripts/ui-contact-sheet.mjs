@@ -296,12 +296,13 @@ const BUTTON_SPECS = [
       `<button type="button" class="btn icon player-center-btn main" aria-label="Play">${iconMarkup('play')}</button>`,
   },
   {
-    id: 'btn-player-speed',
-    label: '.btn.player-speed-btn',
-    note: 'Video speed selector (player: absent when N/A)',
+    id: 'btn-player-settings',
+    label: '.btn.icon.player-settings-btn',
+    note: 'Playback settings, with the speed when it is not 1× (player: absent when N/A)',
     mediaBackdrop: true,
     absentLabel: 'absent (no disabled state)',
-    render: () => `<button type="button" class="btn player-speed-btn">1.5×</button>`,
+    render: () => 
+      `<button type="button" class="btn icon player-btn player-settings-btn" aria-label="Playback settings"><span class="player-rate">1.5×</span>${iconMarkup('gear')}</button>`,
   },
   {
     id: 'btn-music-ctl',

@@ -107,7 +107,7 @@ browserTest(
 
     // 1. Rules: NO native `controls` attribute, NO `[disabled]` control anywhere, every control is a named button,
     // slider has spoken aria-valuetext, every control is >= 44x44 CSS px, times use sans tabular-nums with U+2212,
-    // and speed button is plain text without a border or box background.
+    // and the settings button is a bare icon without a border or box background.
     const rulesAudit = await page.evaluate(() => {
       const viewer = document.querySelector('.viewer');
       const videosWithControls = viewer.querySelectorAll('video[controls], audio[controls]').length;
@@ -126,8 +126,8 @@ browserTest(
           height: Math.round(r.height * 10) / 10,
         };
       });
-      const speedBtn = viewer.querySelector('.player-speed-btn');
-      const speedStyle = speedBtn ? getComputedStyle(speedBtn) : null;
+      const settingsBtn = viewer.querySelector('.player-settings-btn');
+      const settingsStyle = settingsBtn ? getComputedStyle(settingsBtn) : null;
       const timesEl = viewer.querySelector('.player-times');
       const timesStyle = timesEl ? getComputedStyle(timesEl) : null;
       const remainingText = timesEl?.children?.[1]?.textContent || '';
@@ -140,8 +140,9 @@ browserTest(
         hasSlider: Boolean(slider),
         valueText,
         controlSizes,
-        speedBorderWidth: speedStyle?.borderTopWidth || '',
-        speedBg: speedStyle?.backgroundColor || '',
+        settingsBorderWidth: settingsStyle?.borderTopWidth || '',
+        settingsBg: settingsStyle?.backgroundColor || '',
+        hasRate: Boolean(viewer.querySelector('.player-rate')),
         timesFont: timesStyle?.fontFamily || '',
         timesVariant: timesStyle?.fontVariantNumeric || '',
         timesLetterSpacing: timesStyle?.letterSpacing || '',
@@ -158,12 +159,13 @@ browserTest(
     for (const c of rulesAudit.controlSizes) {
       assert.ok(c.width >= 44 && c.height >= 44, `Video control "${c.label}" too small: ${c.width}x${c.height}`);
     }
-    assert.equal(rulesAudit.speedBorderWidth, '0px');
-    assert.equal(rulesAudit.speedBg, 'rgba(0, 0, 0, 0)');
+    assert.equal(rulesAudit.settingsBorderWidth, '0px');
+    assert.equal(rulesAudit.settingsBg, 'rgba(0, 0, 0, 0)');
+    assert.equal(rulesAudit.hasRate, false, 'the speed is shown only when it is not normal');
     assert.equal(rulesAudit.timesVariant, 'tabular-nums');
     assert.equal(rulesAudit.timesLetterSpacing, 'normal');
     assert.equal(rulesAudit.remainingText.codePointAt(0), 0x2212);
-    assert.equal(rulesAudit.thumbBg, 'rgb(182, 242, 74)');
+    assert.equal(rulesAudit.thumbBg, 'rgb(241, 242, 244)');
 
     // On first video in folder: Next is present, Previous is ABSENT (never disabled).
     assert.equal(await page.locator('.viewer button[aria-label="Next video"]').count(), 1);
@@ -320,8 +322,10 @@ browserTest(
     assert.equal(dragResult.afterUp, 1);
 
     // 5. Speed menu works (`1.5×`) and `M` toggles mute.
-    await page.locator('.viewer button.player-speed-btn').click();
+    await page.locator('.viewer button[aria-label="Playback settings"]').click();
+    await page.locator('.video-setting', { hasText: 'Speed' }).click();
     await page.locator('.player-speed-menu button', { hasText: '1.5×' }).click();
+    assert.equal(await page.locator('.player-settings-btn .player-rate').textContent(), '1.5×');
     assert.equal(
       await page.evaluate(() => document.querySelector('.viewer video.viewer-video').playbackRate),
       1.5,
@@ -364,7 +368,7 @@ browserTest(
       'revocation of Beach.mp4 URL on close',
     );
 
-    // 6b. Resume chip ("Resumed at ... · Start over") appears when a >= 10 min file has a saved position, and Start over resets it.
+    // 6b. Resume chip ("Resumed at ..., Start over") appears when a >= 10 min file has a saved position, and Start over resets it.
     await page.goto(`${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FMusic%2FAlbum`, {
       waitUntil: 'domcontentloaded',
     });
@@ -417,7 +421,7 @@ browserTest(
       await page.locator('.mini-player').waitFor({ state: 'detached' });
     }
 
-    // Reopen Episode 12.mp3 -> resumes at 2:05 with "Resumed at 2:05 · Start over" chip.
+    // Reopen Episode 12.mp3 -> resumes at 2:05 with "Resumed at 2:05, Start over" chip.
     await page.locator('.list a.row', { hasText: 'Episode 12.mp3' }).click();
     await page.locator('.player-resume-chip').waitFor({ timeout: 5000 });
     const chipText = await page.locator('.player-resume-chip').innerText();
@@ -537,7 +541,7 @@ browserTest(
 
     // Back from settings keeps the current video and full screen.
     await page.getByLabel('Playback settings', { exact: true }).click();
-    await page.locator('.video-setting', { hasText: 'Playback speed' }).click();
+    await page.locator('.video-setting', { hasText: 'Speed' }).click();
     await page.evaluate(() => window.history.back());
     await page.locator('.video-settings').waitFor({ state: 'detached' });
     await page.locator('.viewer button[aria-label="Exit full screen"]').waitFor();
@@ -545,7 +549,7 @@ browserTest(
     // Back leaves full screen and stays on Beach.mp4 (never reopens Arrival.mp4).
     await page.evaluate(() => window.history.back());
     await page.locator('.viewer button[aria-label="Full screen"]').waitFor({ timeout: 5000 });
-    assert.equal(await page.locator('.player-top .name').textContent(), 'Beach.mp4');
+    assert.equal(await page.locator('.player-top .name').getAttribute('aria-label'), 'Beach.mp4');
 
     // Second Back closes the viewer cleanly.
     await page.evaluate(() => window.history.back());
@@ -767,7 +771,7 @@ browserTest(
     await page.locator('.list a.row', { hasText: '01 - Morning Light.flac' }).click();
     await page.locator('.music-screen').waitFor();
     await page.locator('.music-title', { hasText: 'Morning Light' }).waitFor();
-    await page.locator('.music-subtitle', { hasText: 'Klara · Early Hours' }).waitFor();
+    await page.locator('.music-subtitle', { hasText: 'Klara, Early Hours' }).waitFor();
     await page.locator('img.music-cover').waitFor();
     await page.locator('.music-backdrop img').waitFor();
 
@@ -812,8 +816,8 @@ browserTest(
       });
       return { x: playRect.x, bg: playStyle.backgroundColor, color: playStyle.color, sizes };
     });
-    assert.equal(firstPlayBox.bg, 'rgb(182, 242, 74)');
-    assert.equal(firstPlayBox.color, 'rgb(17, 22, 10)');
+    assert.equal(firstPlayBox.bg, 'rgb(241, 242, 244)');
+    assert.equal(firstPlayBox.color, 'rgb(23, 24, 27)');
     for (const c of firstPlayBox.sizes) {
       assert.ok(c.width >= 44 && c.height >= 44, `Music control "${c.label}" too small: ${c.width}x${c.height}`);
     }
@@ -904,28 +908,30 @@ browserTest(
       Math.abs(lastTrackAudit.playX - firstPlayBox.x) < 0.5,
       `Play button shifted on last track without Next: ${firstPlayBox.x} -> ${lastTrackAudit.playX}`,
     );
-    assert.equal(lastTrackAudit.tileColor, 'rgb(157, 164, 173)');
+    const [red, green, blue] = lastTrackAudit.tileColor.match(/[\d.]+/g).map(Number);
+    const spread = (Math.max(red, green, blue) - Math.min(red, green, blue)) / (red > 1 ? 255 : 1);
+    assert.ok(spread < 0.05, `The tile without a cover stays neutral, got ${lastTrackAudit.tileColor}`);
     const untaggedText = await page.locator('.viewer').innerText();
     assert.equal(untaggedText.includes('Unknown artist'), false);
 
     // System light mode (prefers-color-scheme: light with default system theme) AND explicit light theme
-    // still render bright dark-surface accent (#b6f24a fill, #11160a ink) on the music Play button and scrubber.
+    // still render the dark-surface accent (light fill, dark ink) on the music Play button and scrubber.
     await page.emulateMedia({ colorScheme: 'light' });
     const lightSystemColors = await page.evaluate(() => ({
       playBg: getComputedStyle(document.querySelector('.music-play-btn')).backgroundColor,
       playInk: getComputedStyle(document.querySelector('.music-play-btn')).color,
       thumbBg: getComputedStyle(document.querySelector('.player-scrub-thumb')).backgroundColor,
     }));
-    assert.equal(lightSystemColors.playBg, 'rgb(182, 242, 74)');
-    assert.equal(lightSystemColors.playInk, 'rgb(17, 22, 10)');
-    assert.equal(lightSystemColors.thumbBg, 'rgb(182, 242, 74)');
+    assert.equal(lightSystemColors.playBg, 'rgb(241, 242, 244)');
+    assert.equal(lightSystemColors.playInk, 'rgb(23, 24, 27)');
+    assert.equal(lightSystemColors.thumbBg, 'rgb(241, 242, 244)');
     await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
     const lightExplicitColors = await page.evaluate(() => ({
       playBg: getComputedStyle(document.querySelector('.music-play-btn')).backgroundColor,
       playInk: getComputedStyle(document.querySelector('.music-play-btn')).color,
     }));
-    assert.equal(lightExplicitColors.playBg, 'rgb(182, 242, 74)');
-    assert.equal(lightExplicitColors.playInk, 'rgb(17, 22, 10)');
+    assert.equal(lightExplicitColors.playBg, 'rgb(241, 242, 244)');
+    assert.equal(lightExplicitColors.playInk, 'rgb(23, 24, 27)');
     await page.evaluate(() => document.documentElement.removeAttribute('data-theme'));
     await page.emulateMedia({ colorScheme: 'dark' });
 
@@ -1486,7 +1492,7 @@ browserTest(
 
     // Press N in full screen -> lands on unplayable `Concert (H.264).mp4` error fallback screen.
     await page.keyboard.press('n');
-    await page.locator('.viewer-top .name', { hasText: 'Concert (H.264).mp4' }).waitFor({ timeout: 5000 });
+    await page.locator('.viewer .name', { hasText: 'Concert (H.264).mp4' }).waitFor({ timeout: 5000 });
     await page.locator('.viewer-stage .said').waitFor({ timeout: 5000 });
 
     // Top bar has Back, name, Exit full screen, and More options (not stranded in full screen!).
@@ -2470,7 +2476,7 @@ browserTest(
       await taggedRow.click();
       await page.locator('.music-screen').waitFor();
       await page.locator('.music-title', { hasText: 'Harbor Fog' }).waitFor();
-      await page.locator('.music-subtitle', { hasText: 'Maren · North Coast' }).waitFor();
+      await page.locator('.music-subtitle', { hasText: 'Maren, North Coast' }).waitFor();
       const taggedTagsResp = await taggedTagsRespPromise;
       const taggedHighResResp = await taggedHighResRespPromise;
       assert.equal(taggedTagsResp.status(), 200);
@@ -2869,7 +2875,8 @@ browserTest(
       // 2. Hold for 2x: choose 1.5x, play, hide overlay -> pointer hold 350 ms engages 2x, pill shown,
       //    overlay stays hidden, release restores 1.5x (not 1x) and fades pill in 120 ms.
       tracker.setStep('hold for 2x while playing');
-      await page.locator('.player-speed-btn').click();
+      await page.locator('.player-settings-btn').click();
+      await page.locator('.video-setting', { hasText: 'Speed' }).click();
       await tracker.waitForLocator(page.locator('.player-speed-menu button', { hasText: '1.5×' }), '1.5x speed menu item');
       await page.locator('.player-speed-menu button', { hasText: '1.5×' }).click();
       await page.locator('.viewer button[aria-label="Play"]').click();
@@ -3295,10 +3302,10 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     await page.locator('.video-settings').waitFor();
     await page.evaluate(() => history.back());
     await page.locator('.video-settings').waitFor({ state: 'detached' });
-    assert.equal(await page.locator('.player-top .name').textContent(), 'Arrival.mp4');
+    assert.equal(await page.locator('.player-top .name').getAttribute('aria-label'), 'Arrival.mp4');
     await gear.focus();
     await page.keyboard.press('Enter');
-    await setting('Playback speed').click();
+    await setting('Speed').click();
     const rate = page.locator('.video-rate input');
     await rate.press('ArrowRight');
     assert.equal(await video.evaluate((v) => v.playbackRate), 1.05);
@@ -3312,12 +3319,15 @@ browserTest('Player: playback settings, timer, keyboard focus and opt-in autopla
     });
     await video.evaluate((v) => { v.addTextTrack('captions', 'English', 'en'); });
     await gear.tap();
-    await page.getByLabel('Captions').selectOption({ label: 'English' });
+    await setting('Captions').tap();
+    await page.locator('.video-choices').getByRole('button', { name: 'English', exact: true }).tap();
     assert.equal(await video.evaluate((v) => v.textTracks[0].mode), 'showing');
+    await gear.tap();
+    assert.match(await setting('Captions').innerText(), /English/);
     await setting('Double-tap').tap();
     await page.getByText('20 seconds', { exact: true }).tap();
     await gear.tap();
-    await setting('Playback shortcuts').tap();
+    await setting('Shortcuts').tap();
     await page.getByLabel('Back to playback settings').tap();
     assert.match(await setting('Double-tap').innerText(), /20 seconds/);
     const loop = setting('Loop video');
@@ -3412,7 +3422,11 @@ browserTest('Player: active playback choices retain contrast on hover and press 
     const page = tracker.attach(await browser.newPage({ colorScheme: 'light', viewport: { width: 1100, height: 720 } }));
     await page.goto(server.url + '/?mock=browser-fs#/files/tower/%2Fhome%2Fme%2FVideos%2FHoliday');
     await page.locator('.grid a.cell[aria-label="Arrival.mp4"]').click();
-    await page.locator('.player-speed-btn').click();
+    const openSpeed = async () => {
+      await page.locator('.player-settings-btn').click();
+      await page.locator('.video-setting', { hasText: 'Speed' }).click();
+    };
+    await openSpeed();
     await page.evaluate(() => { document.documentElement.dataset.accent = 'blue'; });
     const selection = page.locator('.video-settings button[aria-pressed=true]');
     const colors = () => selection.evaluate((el) => {
@@ -3424,14 +3438,14 @@ browserTest('Player: active playback choices retain contrast on hover and press 
     assert.deepEqual(await colors(), initial);
     await page.mouse.down();
     assert.deepEqual(await colors(), initial);
-    assert.deepEqual(initial, ['rgb(111, 199, 255)', 'rgb(8, 23, 34)']);
+    assert.deepEqual(initial, ['rgb(122, 180, 245)', 'rgb(11, 23, 36)']);
     await page.mouse.up();
     await page.waitForFunction(() => !history.state?.legionPlaybackSettings);
-    await page.locator('.player-speed-btn').click();
+    await openSpeed();
     const close = page.getByLabel('Close playback settings');
     await close.hover();
     await page.mouse.down();
-    assert.equal(await close.evaluate((el) => getComputedStyle(el, '::before').backgroundColor), 'rgba(255, 255, 255, 0.16)');
+    assert.equal(await close.evaluate((el) => getComputedStyle(el, '::before').backgroundColor), 'rgba(255, 255, 255, 0.22)');
     await page.mouse.up();
   } finally {
     await browser.close();
@@ -3449,7 +3463,7 @@ browserTest('Player: platform fullscreen exit with settings open leaves a single
     await arrival.click();
     await page.getByLabel('Full screen', { exact: true }).click();
     await page.waitForFunction(() => history.state?.legionFullscreen);
-    await page.locator('.player-speed-btn').click();
+    await page.locator('.player-settings-btn').click();
     await page.locator('.video-settings').waitFor();
     await page.evaluate(() => document.exitFullscreen());
     await page.locator('.video-settings').waitFor({ state: 'detached' });
