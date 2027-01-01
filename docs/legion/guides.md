@@ -388,8 +388,9 @@ service is stopped, stalled, or the machine is heavily loaded. Legion refuses to
 the SSH session's job by default because the job would be killed as soon as SSH disconnects. To
 recover:
 
-1. Check `job.status` (or `job.list`) first: if the launch timed out after Windows already started
-   the request, confirm whether the job is running or marked failed before retrying.
+1. Check `job.status` (or `job.list`) first. If Windows did start the job although the launch
+   reported an error, `job.start` returns it as started, with the error as a warning. A job marked
+   failed to start never runs later, even if Windows gets to it after all.
 2. On the Windows machine, check the WMI service from an elevated PowerShell prompt and start it if
    stopped:
 
