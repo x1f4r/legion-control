@@ -1005,6 +1005,11 @@ export function isWindowsPath(filePath) {
   return typeof filePath === 'string' && (/^[A-Za-z]:[\\/]/.test(filePath) || /^[A-Za-z]:$/.test(filePath) || filePath.startsWith('\\\\'));
 }
 
+/** The share a UNC path lies on, such as `\\nas\media`. The server above it is no folder. */
+function uncShare(filePath) {
+  return filePath.match(/^\\\\[^\\]+\\+[^\\]+/)?.[0] || null;
+}
+
 export function baseFileName(filePath) {
   if (!filePath || typeof filePath !== 'string') return '';
   if (filePath === '/' || filePath === '~') return filePath;
@@ -1020,6 +1025,7 @@ export function parentFilePath(filePath) {
   if (/^[A-Za-z]:\\?$/.test(filePath)) return null;
   if (isWindowsPath(filePath)) {
     const cleaned = filePath.replace(/\\+$/, '');
+    if (cleaned.startsWith('\\\\') && (uncShare(cleaned) || cleaned) === cleaned) return null;
     const idx = cleaned.lastIndexOf('\\');
     if (idx <= 2) return `${cleaned.slice(0, 2)}\\`;
     return cleaned.slice(0, idx);
@@ -1071,10 +1077,12 @@ export function splitFileCrumbs(machine, fullPath, { technical = false, homePath
       }
       return crumbs;
     }
-    const parts = norm.split(/\\+/).filter(Boolean);
-    let acc = '';
+    const share = uncShare(norm);
+    if (share) crumbs.push({ label: share, path: share });
+    const parts = norm.slice(share ? share.length : 0).split(/\\+/).filter(Boolean);
+    let acc = share || '';
     for (let i = 0; i < parts.length; i += 1) {
-      acc = i === 0 ? `${parts[i]}\\` : `${acc}${acc.endsWith('\\') ? '' : '\\'}${parts[i]}`;
+      acc = i === 0 && !share ? `${parts[i]}\\` : `${acc}${acc.endsWith('\\') ? '' : '\\'}${parts[i]}`;
       crumbs.push({ label: parts[i], path: acc });
     }
     return crumbs;
