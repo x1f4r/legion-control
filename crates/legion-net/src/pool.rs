@@ -811,20 +811,22 @@ impl Fleet {
         ctx: &Ctx,
         machine: &str,
         op: &str,
-        underlying_tool: &str,
-        underlying_effect: Effect,
+        underlying: &[(&str, Effect)],
         recorded_args: &Value,
     ) -> Result<Pipe, ErrorBody> {
         let audit_tool = format!("stream.{op}");
+        let mut required = vec![("fs.transfer", Some(Effect::Write))];
+        required.extend(
+            underlying
+                .iter()
+                .map(|(tool, effect)| (*tool, Some(*effect))),
+        );
         self.open_pipe_checked(
             ctx,
             machine,
             Subcommand::Stream,
             &audit_tool,
-            &[
-                ("fs.transfer", Some(Effect::Write)),
-                (underlying_tool, Some(underlying_effect)),
-            ],
+            &required,
             recorded_args,
         )
         .await

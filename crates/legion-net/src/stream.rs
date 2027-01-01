@@ -469,6 +469,17 @@ impl Op {
     pub(crate) fn authorised_as(&self) -> (&'static str, Effect) {
         op_tool(self.name()).unwrap_or(("fs.write", Effect::Write))
     }
+
+    /// What else the operation needs besides [`Self::authorised_as`]. A `put` with `ranges` says
+    /// whether the file it replaces holds what its sender claims, so writing is not enough for it.
+    pub(crate) fn also_needs(&self) -> Option<(&'static str, Effect)> {
+        match self {
+            Op::Put {
+                ranges: Some(_), ..
+            } => Some(("fs.read", Effect::Read)),
+            _ => None,
+        }
+    }
 }
 
 /// Maps a stream header's `op` name to the file tool and effect it corresponds to.
@@ -1726,6 +1737,8 @@ struct StreamAuthCheck {
     path: PathBuf,
     access: Access,
     create_kind: Option<CreateKind>,
+    /// Whether `path` must stay readable too, whatever else is done to it.
+    also_read: bool,
     last_check: Arc<Mutex<Instant>>,
     denied: Arc<Mutex<Option<ErrorBody>>>,
 }
@@ -1778,9 +1791,16 @@ impl StreamAuthCheck {
             path,
             access,
             create_kind,
+            also_read: false,
             last_check: Arc::new(Mutex::new(Instant::now())),
             denied: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Holds the caller to `fs.read` on the path as well, in every check from here on.
+    fn and_read(mut self) -> Self {
+        self.also_read = true;
+        self
     }
 
     fn verify_once(&self) -> Result<(), ErrorBody> {
@@ -1798,6 +1818,16 @@ impl StreamAuthCheck {
         let checked = live_grant.check_path(&self.path, self.access)?;
         if let Some(kind) = self.create_kind {
             live_grant.check_create(&checked, kind, true)?;
+        }
+        if self.also_read {
+            let spec = ToolSpec {
+                name: "fs.read".to_owned(),
+                effect: Effect::Read,
+                ..spec
+            };
+            policy
+                .authorize(&self.principal, &spec, &self.paths)?
+                .check_path(&self.path, Access::Read)?;
         }
         Ok(())
     }
@@ -2798,8 +2828,20 @@ fn put<R: Read + Send + 'static, W: Write>(
             ));
         }
     }
+    let mut check = StreamAuthCheck::with_config(
+        host,
+        Arc::clone(config),
+        grant,
+        pairing_id,
+        "fs.write",
+        Effect::Write,
+        target.clone(),
+        Access::Write,
+        Some(CreateKind::File),
+    );
     // What `ranges` leaves out comes from the file being replaced. Whoever sends chooses what that
-    // is, and hears whether the result has the hash they named, so they must be allowed to read it.
+    // is, and hears whether the result has the hash they named, so they must be allowed to read it,
+    // and that until they hear it.
     let patch = match ranges {
         Some(ranges) => {
             if if_exists != IfExists::Replace {
@@ -2814,20 +2856,10 @@ fn put<R: Read + Send + 'static, W: Write>(
                     format!("The ranges of the put cannot be used: {reason}."),
                 )
             })?;
-            let may_read = StreamAuthCheck::with_config(
-                host,
-                Arc::clone(config),
-                grant,
-                pairing_id,
-                "fs.read",
-                Effect::Read,
-                target.clone(),
-                Access::Read,
-                None,
-            );
-            may_read.verify_once()?;
+            check = check.and_read();
+            check.verify_once()?;
             let old = OldFile::open(&target, ranges, size).map_err(xfer_error)?;
-            Some((ranges, old, may_read))
+            Some((ranges, old))
         }
         None => None,
     };
@@ -2845,18 +2877,8 @@ fn put<R: Read + Send + 'static, W: Write>(
     let offset = session.offset();
     reply(output, &PutReady { offset })?;
     let grant_for_check = grant.clone();
-    let check = StreamAuthCheck::with_config(
-        host,
-        Arc::clone(config),
-        grant,
-        pairing_id,
-        "fs.write",
-        Effect::Write,
-        target.clone(),
-        Access::Write,
-        Some(CreateKind::File),
-    );
     let check_for_feed = check.clone();
+    let asked_for = target.clone();
     let expected = match ranges {
         Some(ranges) => ranges_len(&ranges_from(ranges, offset)),
         None => size - offset,
@@ -2867,17 +2889,14 @@ fn put<R: Read + Send + 'static, W: Write>(
         output,
         Some(check.clone()),
         move |fed| {
-            let may_read = patch.as_ref().map(|(_, _, may_read)| may_read.clone());
+            let patched = patch.is_some();
             let whole: Box<dyn Read> = match patch {
-                Some((ranges, old, may_read)) => Box::new(RecheckingReader::new(
-                    PatchedReader::new(old, fed, ranges, offset, size),
-                    may_read,
-                )),
+                Some((ranges, old)) => Box::new(PatchedReader::new(old, fed, ranges, offset, size)),
                 None => Box::new(fed),
             };
             let guarded = RecheckingReader::new(whole, check_for_feed.clone());
             let mut policy_err: Option<ErrorBody> = None;
-            let res = session.finish(hash, guarded, mode, |candidate| {
+            let check_target = |candidate: &Path| {
                 if let Err(err) = grant_for_check
                     .check_path(candidate, Access::Write)
                     .and_then(|checked| {
@@ -2896,11 +2915,20 @@ fn put<R: Read + Send + 'static, W: Write>(
                     });
                 }
                 Ok(())
-            });
-            if let Some(denied) = check_for_feed
-                .take_denied()
-                .or_else(|| may_read.and_then(|check| check.take_denied()))
-            {
+            };
+            let res = if patched {
+                session.finish_patched(hash, guarded, mode, check_target, &mut || {
+                    check_for_feed
+                        .verify()
+                        .map_err(|source| legion_xfer::Error::PermissionDenied {
+                            path: asked_for.clone(),
+                            source,
+                        })
+                })
+            } else {
+                session.finish(hash, guarded, mode, check_target)
+            };
+            if let Some(denied) = check_for_feed.take_denied() {
                 return Err(denied);
             }
             match (res, policy_err) {

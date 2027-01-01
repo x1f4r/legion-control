@@ -290,13 +290,19 @@ fn authorise_relay(
     policy
         .authorize_name(&principal, tool, Some(effect), host.paths())
         .map_err(|error| (Some(principal.clone()), machine_or(error, host.name())))?;
+    if let Some((tool, effect)) = inner_op.also_needs() {
+        policy
+            .authorize_name(&principal, tool, Some(effect), host.paths())
+            .map_err(|error| (Some(principal.clone()), machine_or(error, host.name())))?;
+    }
     Ok(principal)
 }
 
 /// Authorisation rule re-checked live by [`RelayAuthCheck`].
 #[derive(Clone, Copy)]
 pub(crate) enum RelayAuthTarget {
-    Tool(&'static str, Effect),
+    /// The tool an operation amounts to, and what else it needs ([`Op::also_needs`]).
+    Tool((&'static str, Effect), Option<(&'static str, Effect)>),
     Tunnel,
 }
 
@@ -387,16 +393,18 @@ impl RelayAuthCheck {
             .resolve(as_principal.as_deref(), self.pinned.as_deref())
             .map_err(|err| machine_or(err, &self.host_name))?;
         match self.target {
-            RelayAuthTarget::Tool(tool, effect) => {
-                let spec = ToolSpec {
-                    name: tool.to_owned(),
-                    description: String::new(),
-                    effect,
-                    input_schema: json!({"type": "object"}),
-                };
-                let _ = policy
-                    .authorize(&principal, &spec, &self.paths)
-                    .map_err(|err| machine_or(err, &self.host_name))?;
+            RelayAuthTarget::Tool(needed, also) => {
+                for (tool, effect) in [Some(needed), also].into_iter().flatten() {
+                    let spec = ToolSpec {
+                        name: tool.to_owned(),
+                        description: String::new(),
+                        effect,
+                        input_schema: json!({"type": "object"}),
+                    };
+                    let _ = policy
+                        .authorize(&principal, &spec, &self.paths)
+                        .map_err(|err| machine_or(err, &self.host_name))?;
+                }
             }
             RelayAuthTarget::Tunnel => {
                 if self.pairing_id.is_none() {
@@ -867,8 +875,7 @@ pub(crate) fn serve_relay_remote_spawned<R: Read + Send + 'static, W: Write>(
     let auth_target = if matches!(inner_op, Op::Tunnel) {
         RelayAuthTarget::Tunnel
     } else {
-        let (tool_name, tool_effect) = inner_op.authorised_as();
-        RelayAuthTarget::Tool(tool_name, tool_effect)
+        RelayAuthTarget::Tool(inner_op.authorised_as(), inner_op.also_needs())
     };
     let auth_check = RelayAuthCheck::new(
         host,
@@ -3621,7 +3628,7 @@ mod tests {
             Some("alice"),
             None,
             &StreamServeOptions::default(),
-            RelayAuthTarget::Tool("fs.read", Effect::Read),
+            RelayAuthTarget::Tool(("fs.read", Effect::Read), None),
         );
 
         // Warm cached config passes repeatedly.

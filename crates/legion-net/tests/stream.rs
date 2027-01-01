@@ -673,6 +673,54 @@ impl<F: FnOnce()> Read for Interrupted<F> {
     }
 }
 
+/// Whoever loses the right to read while the last of the ranges is awaited hears nothing of whether
+/// the old file is what they said, and no file with its bytes is left where they could write on.
+#[test]
+fn losing_the_right_to_read_ends_a_put_with_ranges_without_a_verdict() {
+    // Whether the rest never comes, or comes at once, before the grant is looked at again by time.
+    for (stalls, right) in [(true, true), (false, true), (false, false)] {
+        let node = Node::new();
+        let may = |effects: &str| {
+            format!("[principals.mover]\nrole = \"r\"\n\n[roles.r]\nallow = [{effects}]\n")
+        };
+        node.policy(&may("\"effect:read\", \"effect:write\""));
+        let old = blocky();
+        let target = node.home().join("projects/f.bin");
+        fs::write(&target, &old).unwrap();
+        let mut new = old.clone();
+        new[2 * BLOCK] ^= 1;
+        let mut header = put_ranges(&new, &json!([[2 * BLOCK, 10]]));
+        header["protocol"] = json!(STREAM_PROTOCOL);
+        if !right {
+            header["hash"] = json!(hash(b"a guess"));
+        }
+        let (policy, write_only) = (node.config().join("policy.toml"), may("\"effect:write\""));
+        let input = Interrupted {
+            first: Cursor::new(format!("{header}\n").into_bytes()),
+            then: Some(move || {
+                fs::write(policy, write_only).unwrap();
+                if stalls {
+                    // Far longer than it takes to notice; the thread ends with the test program.
+                    // Unnoticed, the rest comes after all and the put works.
+                    std::thread::sleep(std::time::Duration::from_secs(120));
+                }
+            }),
+            rest: Cursor::new(new[2 * BLOCK..2 * BLOCK + 10].to_vec()),
+        };
+        let mut output = Vec::new();
+        let error = serve(&node.host, Some("mover"), input, &mut output).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Denied, "{error:?}");
+        assert!(!error.message.contains("hash"), "{error:?}");
+        let details = error.details.as_ref().unwrap();
+        assert!(details.get("actual").is_none(), "{error:?}");
+        assert!(fs::read(&target).unwrap() == old);
+        assert_eq!(
+            fs::read_dir(node.home().join("projects")).unwrap().count(),
+            1
+        );
+    }
+}
+
 #[test]
 fn an_old_file_that_changes_during_a_put_with_ranges_fails_its_hash() {
     for shrinks in [false, true] {

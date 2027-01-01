@@ -135,11 +135,13 @@ it writes `{"busy": true}` every 10 seconds where a reply line is awaited:
 
 The file operations are the same permission-checked operations as the `fs.*` tools (`fs.read` for
 `manifest`, `stat`, `blocks`, `get` and `pack`; `fs.write` for `put` and `unpack`; `fs.remove` for
-`delete`), audited with door `stream`. A `put` with `ranges` needs `fs.read` on its path as well:
-its sender learns whether the old content has the hash they named. The audit log keeps the number of
-ranges, not the list. A `tunnel` grants no access on its own, as everything inside the pipe
-is authenticated by the target's `sshd` against the caller's own key and forced command; the rules
-below decide only who may open one and where it may lead:
+`delete`), audited with door `stream`. A `put` with `ranges` needs `fs.read` on its path as well,
+because its sender learns whether the old content has the hash they named: here, at every relay it
+passes, and until the end. It is looked at again once the result is hashed, before the file is
+placed or anything is said of the hash, and when it is gone the partial file goes too. The audit log
+keeps the number of ranges, not the list. A `tunnel` grants no access on its own, as everything
+inside the pipe is authenticated by the target's `sshd` against the caller's own key and forced
+command; the rules below decide only who may open one and where it may lead:
 
 - **Who may open one.** A tunnel is always wrapped in `relay`, and which rule applies follows from
   how the session reached the machine, never from the request's own fields such as `hops`. A

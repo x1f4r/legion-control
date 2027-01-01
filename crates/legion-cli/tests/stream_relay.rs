@@ -57,6 +57,14 @@ fn main() -> ExitCode {
             relayed_blocks_and_ranges_reach_the_target,
         ),
         (
+            "a_relay_lets_only_a_caller_it_lets_read_put_ranges",
+            a_relay_lets_only_a_caller_it_lets_read_put_ranges,
+        ),
+        (
+            "losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed",
+            losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed,
+        ),
+        (
             "relayed_stat_manifest_pack_unpack_delete_and_local_self",
             relayed_stat_manifest_pack_unpack_delete_and_local_self,
         ),
@@ -874,6 +882,105 @@ fn relayed_blocks_and_ranges_reach_the_target() {
             .any(|line| line["args"]["request"]["ranges"] == json!(1)),
         "{audit:?}"
     );
+}
+
+/// What the handset or a relay is told of a put with ranges says what the old file holds, so a relay
+/// that lets its caller only write does not pass one on, whatever the target would allow.
+fn a_relay_lets_only_a_caller_it_lets_read_put_ranges() {
+    let tower = node("tower");
+    let studio = node("studio");
+    tower.write_config("fleet.toml", &fleet_entry_for_node("studio", &studio));
+    write_device_policy(&studio, "allow = [\"fs.read\", \"fs.write\"]\n");
+    write_home_file(&studio, "f.bin", b"old bytes");
+    let put = |ranges: Option<Value>, body: &[u8]| -> Value {
+        let mut request = json!({
+            "protocol": 1, "op": "put", "path": "~/f.bin", "size": 9,
+            "hash": legion_xfer::hash::hash_bytes(b"new bytes"),
+        });
+        if let Some(ranges) = ranges {
+            request["ranges"] = ranges;
+        }
+        let mut child = spawn_stream(&tower, Some("device"));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let _ = read_greeting(&mut stdout);
+        write_json_line(
+            &mut stdin,
+            &json!({"protocol": 1, "op": "relay", "on": "studio", "request": request}),
+        );
+        // A refusal can come before all of it is taken.
+        let _ = stdin.write_all(body);
+        drop(stdin);
+        let mut said = read_json_line(&mut stdout);
+        if said.get("offset").is_some() {
+            said = read_json_line(&mut stdout);
+        }
+        child.wait().unwrap();
+        said
+    };
+    let ranges = || Some(json!([[0, 3]]));
+
+    write_device_policy(&tower, "allow = [\"fs.write\"]\n");
+    for (ranges, body) in [(ranges(), &b"new"[..]), (Some(json!([])), b"")] {
+        let refused = put(ranges, body);
+        assert_eq!(refused["error"]["code"], "denied", "{refused}");
+        assert_eq!(refused["error"]["machine"], "tower", "{refused}");
+    }
+    assert!(audit_entries(&studio).is_empty(), "it reached the target");
+    assert_eq!(fs::read(studio.home().join("f.bin")).unwrap(), b"old bytes");
+    // The relay that allows it changes nothing for a target that does not.
+    write_device_policy(&tower, "allow = [\"fs.read\", \"fs.write\"]\n");
+    write_device_policy(&studio, "allow = [\"fs.write\"]\n");
+    let refused = put(ranges(), b"new");
+    assert_eq!(refused["error"]["code"], "denied", "{refused}");
+    assert_eq!(refused["error"]["machine"], "studio", "{refused}");
+    // With both, and for a whole file with just the right to write, it works.
+    write_device_policy(&studio, "allow = [\"fs.read\", \"fs.write\"]\n");
+    let done = put(ranges(), b"new");
+    assert_eq!(done["ok"], json!(true), "{done}");
+    assert_eq!(fs::read(studio.home().join("f.bin")).unwrap(), b"new bytes");
+    write_device_policy(&tower, "allow = [\"fs.write\"]\n");
+    let done = put(None, b"new bytes");
+    assert_eq!(done["ok"], json!(true), "{done}");
+}
+
+/// Only the machine the handset talks to takes the right to read away, and leaves it the right to
+/// write, while the last of the ranges is still to come.
+fn losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed() {
+    let pairing_id = "55555555666666667777777788888888";
+    let old = make_deterministic_bytes(4 * 1024 * 1024, 17);
+    let mut new = old.clone();
+    let changed = 2 * 1024 * 1024;
+    for byte in &mut new[changed..] {
+        *byte ^= 1;
+    }
+    direct_and_relayed(|relayed| {
+        let route = Route::new(relayed, pairing_id);
+        let target = route.studio.home().join("put/f.bin");
+        write_home_file(&route.studio, "put/f.bin", &old);
+        let (reply, polls) = revoke_during_upload(
+            &route,
+            pairing_id,
+            json!({
+                "protocol": 1,
+                "op": "put",
+                "path": "~/put/f.bin",
+                "size": new.len(),
+                "hash": blake3_hex(&new),
+                "ranges": [[changed, 1000], [changed + 1000, new.len() - changed - 1000]],
+            }),
+            &new[changed..],
+            256 * 1024,
+            |_| true,
+            |machine| write_device_role_policy(machine, pairing_id, "allow = [\"fs.write\"]"),
+        );
+        assert_eq!(reply["error"]["code"], "denied", "{relayed}: {reply}");
+        assert!(polls < REVOKED_POLLS, "{relayed}: after {polls} waits");
+        assert!(fs::read(&target).unwrap() == old, "{relayed}");
+        if !relayed {
+            assert_eq!(files_in(target.parent().unwrap()), ["f.bin"]);
+        }
+    });
 }
 
 fn relayed_stat_manifest_pack_unpack_delete_and_local_self() {

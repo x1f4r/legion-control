@@ -670,14 +670,55 @@ impl PutSession {
         self.part_lock.take();
     }
 
+    /// Removes the partial file, so the next transfer starts over.
+    fn discard(&mut self) {
+        let _ = fs::remove_file(&self.partial);
+        self.release_canonical_lock(true);
+        self.committed = true;
+    }
+
     /// Reads the remaining `size - offset` bytes from `reader`, verifies `expected_hash`, applies
     /// `mode`, and atomically commits according to `if_exists`.
     pub fn finish<R, F>(
+        self,
+        expected_hash: Hash,
+        reader: R,
+        mode: Option<u32>,
+        check_target: F,
+    ) -> Result<PutOutcome>
+    where
+        R: Read,
+        F: FnMut(&Path) -> Result<()>,
+    {
+        self.finish_with(expected_hash, reader, mode, check_target, None)
+    }
+
+    /// [`Self::finish`] for a `reader` that gives part of the file about to be replaced, which
+    /// whoever sends the rest must be allowed to read. `may_read` is asked once the result is
+    /// hashed, before the file is placed or the hash is said to match or not. When it refuses, or
+    /// does when the input ends early, nothing that holds the old file's bytes is left behind.
+    pub fn finish_patched<R, F>(
+        self,
+        expected_hash: Hash,
+        reader: R,
+        mode: Option<u32>,
+        check_target: F,
+        may_read: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<PutOutcome>
+    where
+        R: Read,
+        F: FnMut(&Path) -> Result<()>,
+    {
+        self.finish_with(expected_hash, reader, mode, check_target, Some(may_read))
+    }
+
+    fn finish_with<R, F>(
         mut self,
         expected_hash: Hash,
         mut reader: R,
         mode: Option<u32>,
         check_target: F,
+        mut may_read: Option<&mut dyn FnMut() -> Result<()>>,
     ) -> Result<PutOutcome>
     where
         R: Read,
@@ -705,6 +746,12 @@ impl PutSession {
                 Ok(0) => {
                     let _ = file.flush();
                     drop(file);
+                    if let Some(may_read) = &mut may_read
+                        && let Err(refused) = may_read()
+                    {
+                        self.discard();
+                        return Err(refused);
+                    }
                     return Err(Error::Io {
                         path: Some(self.partial.clone()),
                         source: io::Error::new(
@@ -722,6 +769,11 @@ impl PutSession {
                 Err(err) => {
                     let _ = file.flush();
                     drop(file);
+                    if let Some(may_read) = &mut may_read
+                        && (err.kind() == io::ErrorKind::PermissionDenied || may_read().is_err())
+                    {
+                        self.discard();
+                    }
                     return Err(Error::Io {
                         path: None,
                         source: err,
@@ -742,10 +794,15 @@ impl PutSession {
         drop(file);
 
         let actual_hash = hash_file(&self.partial)?;
+        // Hashing a big file takes long enough for the right to read to go meanwhile.
+        if let Some(may_read) = &mut may_read
+            && let Err(refused) = may_read()
+        {
+            self.discard();
+            return Err(refused);
+        }
         if actual_hash != expected_hash {
-            let _ = fs::remove_file(&self.partial);
-            self.release_canonical_lock(true);
-            self.committed = true;
+            self.discard();
             return Err(Error::HashMismatch {
                 path: self.target.clone(),
                 expected: expected_hash,

@@ -3978,27 +3978,24 @@ impl Conn {
                         .with_machine(ctx.node_name())
                 })?
                 .to_owned();
-            let (underlying_tool, underlying_effect) = stream::op_tool(&op).ok_or_else(|| {
+            let underlying = stream::op_tool(&op).ok_or_else(|| {
                 ErrorBody::new(
                     ErrorCode::Internal,
                     format!("Stream header has unknown op {op:?}."),
                 )
                 .with_machine(ctx.node_name())
             })?;
+            let mut needed = vec![underlying];
+            if op == "put" && header.get("ranges").is_some() {
+                needed.push(("fs.read", Effect::Read));
+            }
             let mut recorded = header.clone();
             stream::shorten_ranges(&mut recorded);
             // The other node decides whether the caller may act as this principal, as it does
             // for a forwarded call.
             header["as"] = json!(ctx.principal());
             let pipe = fleet
-                .open_stream_pipe(
-                    ctx,
-                    &end.machine,
-                    &op,
-                    underlying_tool,
-                    underlying_effect,
-                    &recorded,
-                )
+                .open_stream_pipe(ctx, &end.machine, &op, &needed, &recorded)
                 .await?;
             let (stdin, stdout, handle) = pipe.into_parts();
             (
