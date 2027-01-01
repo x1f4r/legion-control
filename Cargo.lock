@@ -2207,6 +2207,8 @@ name = "legion-doors"
 version = "0.2.1"
 dependencies = [
  "axum",
+ "blake3",
+ "bytes",
  "form_urlencoded",
  "http-body",
  "hyper",
@@ -2215,6 +2217,7 @@ dependencies = [
  "legion-content",
  "legion-core",
  "legion-tools",
+ "legion-wire",
  "rmcp",
  "serde",
  "serde_json",
