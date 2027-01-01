@@ -518,9 +518,9 @@ fn blocks_hashes_each_block_for_whoever_may_read_the_file() {
     assert_eq!(line["hashes"], listed(BLOCK as u64 + 1));
     assert_eq!(line["size"], json!(data.len()));
 
-    // `stat_blocks` says the same of a file it hashes, when that is not the file that was asked
+    // `stat` says the same of a file it hashes, when that is not the file that was asked
     // about, in blocks of the length for a file of that size.
-    let stat = |path: &str, size: usize, hash: String| json!({"op": "stat_blocks", "path": path, "if_size": size, "if_hash": hash});
+    let stat = |path: &str, size: usize, hash: String| json!({"op": "stat", "path": path, "checksum": true, "blocks": true, "if_size": size, "if_hash": hash});
     let same = "~/projects/f.bin";
     let (line, _) = node
         .run(
@@ -533,7 +533,7 @@ fn blocks_hashes_each_block_for_whoever_may_read_the_file() {
     assert_eq!(line["blocks"], listed(u64::MAX));
     assert_eq!(line["block"], json!(BLOCK));
     assert_eq!(line["hash"], json!(hash(&data)));
-    let unasked = json!({"op": "stat_blocks", "path": same});
+    let unasked = json!({"op": "stat", "path": same, "checksum": true, "blocks": true});
     let (line, _) = node.run(None, &unasked, b"").ok().first();
     assert_eq!(line["blocks"], listed(u64::MAX));
     let plain = json!({"op": "stat", "path": same, "checksum": true});

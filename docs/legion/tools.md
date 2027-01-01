@@ -2,7 +2,8 @@
 
 Every operation Legion performs is a tool with a name, an effect, and a JSON Schema for its
 arguments. The command line, MCP, HTTP, and RPC doors expose the same registry, so a tool listed
-here behaves identically through every door.
+here behaves identically through every door. Only MCP gives long lists another form, as
+[tables](agents.md#long-lists-come-as-tables).
 
 Run `legion tools` on any machine to see its live registry (including any local extensions in
 `tools.d/`), or `legion help <tool>` for one tool's schema.
