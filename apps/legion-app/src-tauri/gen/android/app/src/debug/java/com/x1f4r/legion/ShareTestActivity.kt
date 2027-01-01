@@ -17,7 +17,7 @@ import android.util.Log
  * Extras: `count` files (default 3), `size` bytes each (default 200000), `pipe` the index of one
  * item served as a stream (default none), `single` true for SEND with one EXTRA_STREAM instead of
  * SEND_MULTIPLE, `prefix` to name the items `<prefix>-1.bin`, `<prefix>-2.bin` and so on instead of
- * camera-style names, `revoke` true to make every later open fail (sends nothing), `allow` true to
+ * camera-style names, `names` to name the items exactly, split at `|`, `revoke` true to make every later open fail (sends nothing), `allow` true to
  * undo that.
  */
 class ShareTestActivity : Activity() {
@@ -33,7 +33,8 @@ class ShareTestActivity : Activity() {
   }
 
   private fun share(extras: Bundle) {
-    val count = extras.getInt("count", 3).coerceIn(1, 600)
+    val names = extras.getString("names")?.split('|').orEmpty()
+    val count = if (names.isEmpty()) extras.getInt("count", 3).coerceIn(1, 600) else names.size
     val size = extras.getLong("size", extras.getInt("size", 200_000).toLong()).coerceAtLeast(0L)
     val pipeIndex = extras.getInt("pipe", -1)
     val single = extras.getBoolean("single", false) || count == 1
@@ -41,6 +42,7 @@ class ShareTestActivity : Activity() {
     val uris = (0 until count).map { n ->
       val pipe = n == pipeIndex
       val name = when {
+        names.isNotEmpty() -> names[n]
         prefix.isNotEmpty() -> "$prefix-${n + 1}.bin"
         pipe -> "clip-${n + 1}.mp4"
         else -> "IMG_${2041 + n}.jpg"

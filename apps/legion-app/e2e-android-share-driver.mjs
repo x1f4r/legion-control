@@ -481,10 +481,11 @@ function shareText(text) {
   shell(`am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT ${quote(text)} -n ${SHARE_TARGET}`);
 }
 
-function shareFiles({ count = 3, size = 200000, pipe = -1, prefix = '', single = false } = {}) {
+function shareFiles({ count = 3, size = 200000, pipe = -1, prefix = '', names = [], single = false } = {}) {
   const extras = [`--ei count ${count}`, `--el size ${size}`];
   if (pipe >= 0) extras.push(`--ei pipe ${pipe}`);
   if (prefix) extras.push(`--es prefix ${prefix}`);
+  if (names.length) extras.push(`--es names ${quote(names.join('|'))}`);
   if (single) extras.push('--ez single true');
   wake();
   shell(`am start -n ${HELPER} ${extras.join(' ')}`);
@@ -655,6 +656,84 @@ async function oneFile(page) {
   log('the default folder was created by the first send');
   await press(page, 'Done');
   await shareClosed(page);
+}
+
+// Taps `text` in another app's window, such as the system's file picker.
+async function tapOutside(text, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  let seen = [];
+  while (Date.now() < deadline) {
+    let xml = '';
+    try {
+      shell('uiautomator dump /sdcard/legion-ui.xml');
+      xml = shell('cat /sdcard/legion-ui.xml');
+    } catch {
+      // The window was still moving.
+    }
+    const nodes = [...xml.matchAll(/<node [^>]*>/g)].map(([tag]) => ({
+      text: (tag.match(/ text="([^"]*)"/) || [])[1] ?? '',
+      bounds: (tag.match(/ bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/) || []).slice(1).map(Number),
+    }));
+    const hit = nodes.find((n) => n.text.trim() === text.trim() && n.bounds.length === 4);
+    if (hit) {
+      const [x1, y1, x2, y2] = hit.bounds;
+      shell(`input tap ${Math.round((x1 + x2) / 2)} ${Math.round((y1 + y2) / 2)}`);
+      return;
+    }
+    seen = nodes.map((n) => n.text).filter(Boolean);
+    await sleep(500);
+  }
+  throw new Error(`"${text}" never showed outside Legion; saw ${JSON.stringify(seen)}`);
+}
+
+async function uploadedNotification(name) {
+  const deadline = Date.now() + 15000;
+  let titles = [];
+  while (Date.now() < deadline) {
+    titles = notificationsOfApp().map((n) => n.title);
+    if (titles.includes(`Uploaded ${name}`)) return;
+    await sleep(500);
+  }
+  throw new Error(`no "Uploaded ${name}" notification; titles ${JSON.stringify(titles)}`);
+}
+
+async function namesStayAsTheyAre(page) {
+  log('Files keep their own names: a leading dot, a colon, spaces around');
+  const names = ['.env', 'Scan 10:20.pdf', ' spaced out .txt '];
+  shareFiles({ names, size: 40000 });
+  await waitChoose(page);
+  await shot(page, 'choose-names');
+  await sendTo(page, 'tower');
+  await waitCard(page, /^Sent to tower$/, 60000, { failOn: /^Couldn't|^This |can no longer be read/ });
+  log(`on tower: ${JSON.stringify(listNames('tower', 'Downloads'))}`);
+  names.forEach((name, i) => assertHelperItem('tower', `Downloads/${name}`, i, 40000));
+  await press(page, 'Done');
+  await shareClosed(page);
+
+  log('The same names in the "Uploaded" notification');
+  const dir = landed('tower', 'named');
+  fs.mkdirSync(dir);
+  for (const [i, name] of names.entries()) {
+    const uri = `content://com.x1f4r.sharetest.files/file/${i}/40000/${encodeURIComponent(name)}`;
+    await invoke(page, 'transfer_upload_test_files', { machine: 'tower', dir, files: [{ name, uri, size: 40000 }] });
+    await uploadedNotification(name);
+    assertHelperItem('tower', `named/${name}`, i, 40000);
+  }
+
+  log('A file with spaces in its name, chosen in the system picker');
+  const picked = ' picked  by hand.txt';
+  const local = path.join(RUN_DIR, 'picked.txt');
+  fs.writeFileSync(local, 'chosen in the system picker\n'.repeat(50));
+  adb(['push', local, '/data/local/tmp/picked.txt']);
+  shell(`cp /data/local/tmp/picked.txt ${quote(`/sdcard/Download/${picked}`)}`);
+  shell('content call --uri content://media --method scan_volume --arg external_primary');
+  const upload = invoke(page, 'transfer_upload', { machine: 'tower', dir, handles: null });
+  upload.catch(() => {});
+  await tapOutside(picked);
+  const result = await upload;
+  assert.equal(result?.ids?.length, 1, `unexpected upload result: ${JSON.stringify(result)}`);
+  await uploadedNotification(picked);
+  assertSameFile('tower', `named/${picked}`, local);
 }
 
 async function severalFilesWithAStream(page) {
@@ -1028,6 +1107,7 @@ async function runPhoneSuite() {
   await pairOwner(page);
   page = await textAndLinks(page);
   await oneFile(page);
+  await namesStayAsTheyAre(page);
   page = await severalFilesWithAStream(page);
   await oneNotificationForTwenty(page);
   await unreachableThenRetry(page);
