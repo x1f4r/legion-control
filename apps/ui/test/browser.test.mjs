@@ -34,6 +34,7 @@ import './links-after-rename-browser.mjs';
 import './live-refresh-browser.mjs';
 import './long-names-browser.mjs';
 import './machine-browser.mjs';
+import './machine-files-browser.mjs';
 import './manage-browser.mjs';
 import './machine-overview-browser.mjs';
 import './player-background-browser.mjs';
