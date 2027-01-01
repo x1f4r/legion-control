@@ -119,10 +119,13 @@ optional stream capabilities before bulk bytes move (waiting up to 60 seconds fo
 first reply, and 120 seconds without a byte after that, except active `tunnel` pipes which have no
 idle timeout). A long line, such as a list of blocks or a header with many ranges, may take longer
 than that as long as some of it keeps moving, up to 30 minutes; a relay, which passes on whole
-lines, meanwhile writes the `busy` lines itself. While an operation works on something long it
-writes `{"busy": true}` every 10 seconds (every second during a `patch`, and every 11 during a
-`put`, which asks with one more) where a reply line is awaited. A transfer and a relay give up on a
-node that said nothing but that for 6 hours, a relay counting from the last byte that node took:
+lines, meanwhile writes the `busy` lines itself. For a header that is what the program that carries
+it takes, and `ssh` takes even the longest (about 600 kB) at once. Over `ssh` it so has to arrive
+within those 120 seconds, which takes 5 kB/s; if it does not, the file is sent whole. While an
+operation works on something long it writes `{"busy": true}` every 10 seconds (every second during a
+`patch`, and every 11 during a `put`, which asks with one more) where a reply line is awaited. A
+transfer and a relay give up on a node that said nothing but that for 6 hours, a relay counting from
+the last byte that node took:
 
 | `op` | Header | Then |
 | --- | --- | --- |
@@ -170,9 +173,12 @@ as an answer. So the file can still be replaced when it comes to be placed
 
 What was hashed is what is placed, except when somebody who can write to the partial file does so in
 the moment between that check and the rename, or within the same tick of the file system's clock as
-the last write before it was hashed (a few milliseconds on Linux). On Windows nobody can write to it
-from before it is hashed until it is placed, unless they had it open for writing already; then a
-write that puts the time of the last one back is not noticed.
+the last write before it was hashed (a few milliseconds on Linux). Nor does it show when somebody
+writes through a shared memory mapping that they had already written through, since the file's times
+need not change again then. Only processes that may write to the partial file, which is private to
+the node's user, can do any of this. On Windows nobody can write to it from before it is hashed
+until it is placed, unless they had it open for writing already; then a write that puts the time of
+the last one back is not noticed.
 
 The file operations are the same permission-checked operations as the `fs.*` tools (`fs.read` for
 `manifest`, `stat`, `stat_blocks`, `blocks`, `get`, `get_ranges` and `pack`; `fs.write` for `put`,
