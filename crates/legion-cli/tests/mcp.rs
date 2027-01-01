@@ -1032,6 +1032,112 @@ fn a_result_is_sent_once_as_compact_json() {
 }
 
 #[test]
+fn a_long_list_is_a_table_for_agents_and_plain_everywhere_else() {
+    let home = Home::new();
+    home.write_config("node.toml", "name = \"tower\"\n");
+    let music = home.home().join("music");
+    std::fs::create_dir_all(music.join("old")).unwrap();
+    for at in 0..40 {
+        std::fs::write(music.join(format!("song {at}.flac")), "x".repeat(at)).unwrap();
+    }
+    std::fs::create_dir_all(home.legion_home().join("config/tools.d")).unwrap();
+    for at in 0..20 {
+        home.write_config(
+            &format!("tools.d/ops.step{at}.toml"),
+            &format!("name = \"ops.step{at}\"\ndescription = \"Runs a step.\"\neffect = \"exec\"\nrun = [\"true\"]\n"),
+        );
+    }
+    let plain = home.run(&["fs.list", "path=~/music", "--json"]).json();
+    let entries = plain["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 41);
+
+    for (args, call) in [
+        (
+            &[][..],
+            ("fs_list", json!({"path": "~/music", "on": "tower"})),
+        ),
+        (
+            &["--compact"][..],
+            (
+                "legion_read",
+                json!({"tool": "fs.list", "args": {"path": "~/music"}}),
+            ),
+        ),
+    ] {
+        let (mut mcp, _) = Mcp::initialized(&home, args);
+        let answer = ok(&mcp.call(call.0, call.1));
+        let note = answer["tables"].as_str().unwrap();
+        for word in ["columns", "usual", "prefix", "also", "null"] {
+            assert!(note.contains(word), "{note}");
+        }
+        assert!(answer.to_string().len() * 2 < plain.to_string().len());
+        assert_eq!(answer["total"], plain["total"]);
+        let table = &answer["entries"];
+        let rows = table["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), entries.len());
+        // What the next call needs of each entry, read the way the note says.
+        let at = |name: &str| {
+            let columns = table["columns"].as_array().unwrap();
+            columns.iter().position(|column| column == name).unwrap()
+        };
+        for (row, entry) in rows.iter().zip(entries) {
+            let path = row[at("path")].as_str().unwrap();
+            let prefix = table["prefix"]["path"].as_str().unwrap();
+            assert_eq!(json!(format!("{prefix}{path}")), entry["path"]);
+            assert_eq!(json!(path), entry["name"]);
+            let kind = row.get(at("kind")).unwrap_or(&table["usual"]["kind"]);
+            assert_eq!(*kind, entry["kind"]);
+        }
+        assert_eq!(table["also"]["name"], json!("the last part of path"));
+
+        if call.0 == "legion_read" {
+            // What the door says of the tools keeps its form, however many there are.
+            let tools = ok(&mcp.call("legion_tools", json!({"effect": "exec"})));
+            assert!(tools["tools"].as_array().unwrap().len() > 20, "{tools}");
+        }
+        assert_eq!(mcp.finish().0, 0);
+    }
+}
+
+#[test]
+fn only_this_door_can_say_that_an_answer_has_tables() {
+    let home = Home::new();
+    let sign = |result: &Value| result["_meta"]["com.x1f4r.legion/tables"].clone();
+    let entries: Vec<Value> = (0..50)
+        .map(|at| json!({"path": format!("/srv/music/song {at}.flac"), "category": "audio"}))
+        .collect();
+    for (args, inline) in [
+        (&[][..], false),
+        (&[][..], true),
+        (&["--compact"][..], false),
+    ] {
+        let mut mcp = if inline {
+            Mcp::inline(&home, args)
+        } else {
+            Mcp::initialized(&home, args).0
+        };
+        let mut echo = |answer: &Value| {
+            if args.is_empty() {
+                mcp.call("test_echo", answer.clone())
+            } else {
+                mcp.call("legion_call", json!({"tool": "test.echo", "args": answer}))
+            }
+        };
+        let made = echo(&json!({"entries": entries}));
+        assert_eq!(sign(&made), json!(true), "{made}");
+
+        // A tool that gives back that very answer as its own data sends the same text.
+        let stored = echo(&ok(&made));
+        assert_eq!(stored["content"], made["content"]);
+        assert_eq!(sign(&stored), Value::Null, "{stored}");
+
+        let plain = echo(&json!({"entries": []}));
+        assert_eq!(sign(&plain), Value::Null, "{plain}");
+        assert_eq!(mcp.finish().0, 0);
+    }
+}
+
+#[test]
 fn hints_point_at_what_an_mcp_client_has() {
     let home = Home::new();
     home.write_config("node.toml", "name = \"tower\"\n");
