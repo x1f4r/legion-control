@@ -466,6 +466,13 @@ fn put_says_where_to_start_verifies_and_renames() {
 
 const BLOCK: usize = 64 * 1024;
 
+/// A header from [`put_ranges`], for sending the whole file instead.
+fn without_ranges(mut header: Value) -> Value {
+    header["op"] = json!("put");
+    header.as_object_mut().unwrap().remove("ranges");
+    header
+}
+
 /// Three blocks and a bit, no two alike.
 fn blocky() -> Vec<u8> {
     (0..(3 * BLOCK + 100) as u32)
@@ -475,7 +482,7 @@ fn blocky() -> Vec<u8> {
 
 /// A `put` of `new` over `~/projects/f.bin` that sends just `ranges`.
 fn put_ranges(new: &[u8], ranges: &Value) -> Value {
-    json!({"op": "put", "path": "~/projects/f.bin", "size": new.len(), "hash": hash(new), "ranges": ranges})
+    json!({"op": "patch", "path": "~/projects/f.bin", "size": new.len(), "hash": hash(new), "ranges": ranges})
 }
 
 #[test]
@@ -511,8 +518,9 @@ fn blocks_hashes_each_block_for_whoever_may_read_the_file() {
     assert_eq!(line["hashes"], listed(BLOCK as u64 + 1));
     assert_eq!(line["size"], json!(data.len()));
 
-    // `stat` says the same of a file it hashes, when that is not the file that was asked about.
-    let stat = |path: &str, size: usize, hash: String| json!({"op": "stat", "path": path, "checksum": true, "if_size": size, "if_hash": hash, "block": BLOCK});
+    // `stat_blocks` says the same of a file it hashes, when that is not the file that was asked
+    // about, in blocks of the length for a file of that size.
+    let stat = |path: &str, size: usize, hash: String| json!({"op": "stat_blocks", "path": path, "if_size": size, "if_hash": hash});
     let same = "~/projects/f.bin";
     let (line, _) = node
         .run(
@@ -523,7 +531,15 @@ fn blocks_hashes_each_block_for_whoever_may_read_the_file() {
         .ok()
         .first();
     assert_eq!(line["blocks"], listed(u64::MAX));
+    assert_eq!(line["block"], json!(BLOCK));
     assert_eq!(line["hash"], json!(hash(&data)));
+    let unasked = json!({"op": "stat_blocks", "path": same});
+    let (line, _) = node.run(None, &unasked, b"").ok().first();
+    assert_eq!(line["blocks"], listed(u64::MAX));
+    let plain = json!({"op": "stat", "path": same, "checksum": true});
+    let (line, _) = node.run(None, &plain, b"").ok().first();
+    assert_eq!(line["hash"], json!(hash(&data)));
+    assert!(line.get("blocks").is_none(), "{line}");
     for other in [
         stat(same, data.len(), hash(&data)),
         stat(same, data.len() + 1, hash(b"other")),
@@ -534,9 +550,6 @@ fn blocks_hashes_each_block_for_whoever_may_read_the_file() {
     let elsewhere = stat("~/other/f.bin", data.len(), hash(b"other"));
     node.run(Some("agent:x"), &elsewhere, b"")
         .refused(ErrorCode::Denied);
-    let mut wrong = stat(same, data.len(), hash(b"other"));
-    wrong["block"] = json!(1);
-    node.run(None, &wrong, b"").refused(ErrorCode::InvalidArgs);
 
     // The same walls as for a `get`: the role's paths, Legion's own files, secrets, the role.
     node.run(Some("agent:x"), &ask("~/other/f.bin", BLOCK), b"")
@@ -576,7 +589,8 @@ fn get_sends_just_the_ranges_asked_for() {
     let node = Node::new();
     let data = blocky();
     fs::write(node.home().join("projects/f.bin"), &data).unwrap();
-    let get = |ranges: Value| json!({"op": "get", "path": "~/projects/f.bin", "ranges": ranges});
+    let get =
+        |ranges: Value| json!({"op": "get_ranges", "path": "~/projects/f.bin", "ranges": ranges});
 
     let ran = node.run(None, &get(json!([[10, 5], [100_000, 70_000]])), b"");
     let (line, rest) = ran.ok().first();
@@ -598,10 +612,45 @@ fn get_sends_just_the_ranges_asked_for() {
         node.run(None, &get(wrong), b"")
             .refused(ErrorCode::Conflict);
     }
-    let mut kept_open = get(json!([[0, 1]]));
-    kept_open["keep_open"] = json!(true);
-    let ran = node.run(None, &kept_open, b"");
-    assert_eq!(ran.first().0["error"]["code"], "invalid_args");
+}
+
+/// Taking no notice of them would send a whole file for a few ranges, or take those for the file.
+#[test]
+fn ranges_are_refused_by_an_operation_that_has_none() {
+    let node = Node::new();
+    let old = blocky();
+    let target = node.home().join("projects/f.bin");
+    fs::write(&target, &old).unwrap();
+    let mut new = old.clone();
+    new[0] ^= 1;
+    let put = put_ranges(&new, &json!([[0, 10]]));
+    for (op, ranges) in [
+        ("put", json!([[0, 10]])),
+        ("put", json!(null)),
+        ("get", json!([])),
+    ] {
+        for relayed in [false, true] {
+            let mut header = put.clone();
+            header["op"] = json!(op);
+            header["ranges"] = ranges.clone();
+            header["protocol"] = json!(STREAM_PROTOCOL);
+            if relayed {
+                // To the node itself, which is as far as it would get.
+                header = json!({"op": "relay", "on": "tower", "request": header});
+            }
+            let error = node
+                .run(None, &header, &new[..10])
+                .refused(ErrorCode::InvalidArgs);
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("takes no ranges"),
+                "{error}"
+            );
+            assert!(fs::read(&target).unwrap() == old);
+        }
+    }
 }
 
 #[test]
@@ -654,8 +703,7 @@ fn put_with_ranges_is_refused_before_it_writes_anything() {
     node.policy(WRITE_ONLY);
     node.run(Some("dropper"), &put_ranges(&old, &json!([])), b"")
         .refused(ErrorCode::Denied);
-    let mut plain = put_ranges(&old, &all);
-    plain.as_object_mut().unwrap().remove("ranges");
+    let plain = without_ranges(put_ranges(&old, &all));
     node.run(Some("dropper"), &plain, &old).ok();
 
     for wrong in [json!([[5, 5], [0, 5]]), json!([[0, old.len() + 1]])] {
@@ -807,7 +855,7 @@ fn a_put_that_nobody_waits_for_any_more_leaves_the_old_file() {
                 let (sent, body) = if ranges {
                     (BLOCK, new[BLOCK..BLOCK + 10].to_vec())
                 } else {
-                    header.as_object_mut().unwrap().remove("ranges");
+                    header = without_ranges(header);
                     (0, new.clone())
                 };
                 let output = HangsUp {
@@ -915,7 +963,7 @@ fn losing_the_right_to_act_as_another_ends_what_was_started_as_them() {
         match what {
             "get" => header = json!({"op": "get", "path": "~/projects/f.bin"}),
             "put" => {
-                header.as_object_mut().unwrap().remove("ranges");
+                header = without_ranges(header);
                 body = new.clone();
             }
             _ => {}

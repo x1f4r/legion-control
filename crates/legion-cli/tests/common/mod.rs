@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitCode, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -427,4 +427,78 @@ pub fn require_real_binary() -> bool {
         && !trimmed.eq_ignore_ascii_case("0")
         && !trimmed.eq_ignore_ascii_case("false")
         && !trimmed.eq_ignore_ascii_case("no")
+}
+
+/// What a node from before blocks could be compared makes of a stream's header: the same without the
+/// fields it does not know, which it takes no notice of, or the error it refuses it with. It looks
+/// at what a relay is to pass on in the same way.
+pub fn read_before_blocks(header: &Value) -> Result<Value, Value> {
+    const KNOWN: [(&str, &[&str]); 9] = [
+        ("manifest", &["root", "checksum", "exclude"]),
+        ("stat", &["path", "checksum", "if_size", "if_hash"]),
+        ("get", &["path", "offset", "length", "keep_open"]),
+        (
+            "put",
+            &["path", "size", "hash", "mode", "mtime", "if_exists"],
+        ),
+        ("pack", &["root", "names"]),
+        ("unpack", &["root", "entries", "if_exists"]),
+        ("delete", &["root", "names"]),
+        ("rename", &["from", "to"]),
+        ("relay", &["on", "request", "hops"]),
+    ];
+    let op = header["op"].as_str().unwrap();
+    let Some((_, fields)) = KNOWN.iter().find(|(known, _)| *known == op) else {
+        return Err(json!({"error": {
+            "code": "unsupported",
+            "message": format!("This node does not know the stream operation {op}."),
+            "machine": "before",
+        }}));
+    };
+    let mut read = header.clone();
+    read.as_object_mut()
+        .unwrap()
+        .retain(|key, _| ["protocol", "op", "as"].contains(&&**key) || fields.contains(&&**key));
+    if op == "relay" {
+        // What it passes on is the request as it came.
+        read_before_blocks(&header["request"])?;
+    }
+    Ok(read)
+}
+
+/// Runs `legion stream`, which `command` starts, as a node from before blocks could be compared
+/// would.
+pub fn stream_before_blocks(mut command: Command) -> ExitCode {
+    let mut out = std::io::stdout().lock();
+    let greeting = json!({
+        "protocol": 1,
+        "capabilities": ["if_exists", "rename", "stream.relay", "stream.tunnel", "stream.relay.tunnel"],
+    });
+    writeln!(out, "{greeting}").unwrap();
+    out.flush().unwrap();
+    let mut input = BufReader::new(std::io::stdin());
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    let header = match read_before_blocks(&serde_json::from_str(&line).unwrap()) {
+        Ok(header) => header,
+        Err(refusal) => {
+            writeln!(out, "{refusal}").unwrap();
+            return ExitCode::from(1);
+        }
+    };
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child_in = child.stdin.take().unwrap();
+    writeln!(child_in, "{header}").unwrap();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut input, &mut child_in);
+    });
+    let mut replies = BufReader::new(child.stdout.take().unwrap());
+    replies.read_line(&mut String::new()).unwrap();
+    let _ = std::io::copy(&mut replies, &mut out);
+    out.flush().unwrap();
+    ExitCode::from(u8::from(!child.wait().unwrap().success()))
 }

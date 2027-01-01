@@ -265,7 +265,8 @@ fn helper(args: &[String]) -> ExitCode {
             let mut input = BufReader::new(std::io::stdin().lock());
             let mut header = Vec::new();
             input.read_until(b'\n', &mut header).unwrap();
-            let cut = header.starts_with(b"{\"op\":\"put\"") && !marker.exists();
+            let sends = [&b"{\"op\":\"put\""[..], b"{\"op\":\"patch\""];
+            let cut = sends.iter().any(|start| header.starts_with(start)) && !marker.exists();
             let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
             let mut child_in = child.stdin.take().unwrap();
             child_in.write_all(&header).unwrap();
@@ -675,6 +676,7 @@ fn helper(args: &[String]) -> ExitCode {
             });
             exit_of(child.wait().unwrap())
         }
+        "before-blocks" if subcommand == "stream" => common::stream_before_blocks(command),
         // Simulates an older v1 peer (before stream capabilities) by stripping `capabilities` from
         // the greeting line while forwarding everything else unchanged.
         "legacy-v1" if subcommand == "stream" => {
@@ -775,6 +777,7 @@ fn helper(args: &[String]) -> ExitCode {
         | "slow"
         | "evil"
         | "legacy-v1"
+        | "before-blocks"
         | "hold-put"
         | "network-fs-peer"
         | "unknown-fs-peer"
@@ -842,14 +845,14 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             return ExitCode::from(1);
         }
         // The file about to be replaced is edited in place, once its blocks were compared.
-        ("old-file-changes", "put") if header.get("ranges").is_some() => {
+        ("old-file-changes", "patch") => {
             let path = home.join(header["path"].as_str().unwrap().trim_start_matches("~/"));
             let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
             file.seek(SeekFrom::Start(5 * 1024 * 1024)).unwrap();
             file.write_all(b"somebody else's").unwrap();
         }
         // So it is here, and then the input ends before the block that is sent.
-        ("old-file-changes-and-stops", "put") if header.get("ranges").is_some() => {
+        ("old-file-changes-and-stops", "patch") => {
             let path = home.join(header["path"].as_str().unwrap().trim_start_matches("~/"));
             let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
             file.seek(SeekFrom::Start(700_000)).unwrap();
@@ -877,7 +880,7 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             return ExitCode::from(1);
         }
         // Its principal loses the right to read once the blocks were compared.
-        ("loses-read", "put") if header.get("ranges").is_some() => {
+        ("loses-read", "patch") => {
             fs::write(
                 home.join("../legion/config/policy.toml"),
                 "[principals.mover]\nrole = \"drop\"\n\n[roles.drop]\nallow = [\"effect:write\"]\n",
@@ -885,7 +888,7 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
             .unwrap();
         }
         // A block of its file that is to be sent is edited in place once the blocks were compared.
-        ("source-changes", "get") if header.get("ranges").is_some() => {
+        ("source-changes", "get_ranges") => {
             let path = home.join(header["path"].as_str().unwrap().trim_start_matches("~/"));
             let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
             file.seek(SeekFrom::Start(5_000_000)).unwrap();
@@ -960,10 +963,14 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
         (
             "blocks-all-equal" | "blocks-too-few" | "blocks-garbled" | "blocks-other-size"
             | "blocks-other-file" | "blocks-denied",
-            "blocks" | "stat",
+            "blocks" | "stat_blocks",
         ) => {
-            // `stat` lists them as well, for a file of the size asked about.
-            let list = if op == "stat" { "blocks" } else { "hashes" };
+            // `stat_blocks` lists them as well, for a file of the size asked about.
+            let list = if op == "stat_blocks" {
+                "blocks"
+            } else {
+                "hashes"
+            };
             for line in replies.lines() {
                 let mut reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 if let Some(hashes) = reply[list].as_str().map(str::to_owned) {
@@ -973,8 +980,10 @@ fn evil(behaviour: &str, home: &Path, mut command: Command) -> ExitCode {
                         }
                         "blocks-too-few" => reply[list] = json!(hashes[64..]),
                         "blocks-garbled" => reply[list] = json!("\u{e9}".repeat(hashes.len() / 2)),
-                        // These are lies `stat` has no room for, so it says nothing of blocks.
-                        _ if op == "stat" => drop(reply.as_object_mut().unwrap().remove(list)),
+                        // These are lies `stat_blocks` has no room for, so it says nothing of blocks.
+                        _ if op == "stat_blocks" => {
+                            drop(reply.as_object_mut().unwrap().remove(list))
+                        }
                         "blocks-other-size" => reply["block"] = json!(1),
                         _ => reply["size"] = json!(1),
                     }
@@ -1732,7 +1741,7 @@ fn only_the_changed_blocks_of_a_big_file_are_sent() {
     }
     // Both ends say what was asked of them, and by whom.
     let audit = stream_lines(&pi);
-    for tool in ["stream.blocks", "stream.get", "stream.put"] {
+    for tool in ["stream.blocks", "stream.get_ranges", "stream.patch"] {
         assert!(
             audit
                 .iter()
@@ -1747,21 +1756,22 @@ fn a_big_file_is_sent_whole_where_its_blocks_cannot_be_used() {
     let mut new = old.clone();
     new[5_000_000] ^= 1;
 
-    // A peer that does not know the operation, in both directions.
-    let (laptop, pi) = big_file_nodes("legacy-v1", vec![]);
-    let mut rpc = laptop.caller();
-    let (here, there) = (laptop.home().join("d/f"), pi.home().join("d/f"));
-    for (from, to, source, target) in [
-        ("~/d/f", "pi:~/d/f", &here, &there),
-        ("pi:~/d/f", "~/d/f", &there, &here),
-    ] {
-        fs::write(source, &new).unwrap();
-        fs::write(target, &old).unwrap();
-        let report = ok(&rpc.transfer(json!({"from": from, "to": to})));
-        assert_eq!(report["bytes_sent"], BIG, "{report}");
-        assert!(fs::read(target).unwrap() == new);
+    // A peer that does not know the operation, or does not say that it does, in both directions.
+    for older in ["before-blocks", "legacy-v1"] {
+        let (laptop, pi) = big_file_nodes(older, vec![]);
+        let mut rpc = laptop.caller();
+        let (here, there) = (laptop.home().join("d/f"), pi.home().join("d/f"));
+        for (from, to, source, target) in [
+            ("~/d/f", "pi:~/d/f", &here, &there),
+            ("pi:~/d/f", "~/d/f", &there, &here),
+        ] {
+            fs::write(source, &new).unwrap();
+            fs::write(target, &old).unwrap();
+            let report = ok(&rpc.transfer(json!({"from": from, "to": to})));
+            assert_eq!(report["bytes_sent"], BIG, "{older}: {report}");
+            assert!(fs::read(target).unwrap() == new, "{older}");
+        }
     }
-    drop(rpc);
 
     let (laptop, pi) = big_file_nodes("node", vec![]);
     let mut rpc = laptop.caller();

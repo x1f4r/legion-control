@@ -31,7 +31,7 @@ use crate::stream::{
     Header, Host, NextHeader, OPS, OUTPUT_BUFFER, Op, PutReady, QUEUED_CHUNKS,
     RECHECK_INTERVAL_BYTES, RECHECK_INTERVAL_TIME, RECHECK_POLL_INTERVAL, STREAM_PROTOCOL,
     StreamServeOptions, check_pairing_not_revoked, gone, machine_or, read_next_header,
-    record_for_target, reply_error, unsupported, validate_op_enabled,
+    record_for_target, refuse_stray_ranges, reply_error, unsupported, validate_op_enabled,
 };
 use crate::stream_tunnel::{authorise_tunnel_relay, validate_tunnel_fields};
 use crate::transfer::MOST_BUSY;
@@ -240,6 +240,7 @@ pub(crate) fn parse_relay_inner(
             .with_machine(host.name()));
         }
     }
+    refuse_stray_ranges(fields).map_err(|err| err.with_machine(host.name()))?;
     let inner_op: Op = serde_json::from_value(request.clone()).map_err(|error| {
         ErrorBody::new(
             ErrorCode::InvalidArgs,
@@ -976,8 +977,13 @@ pub(crate) fn serve_relay_remote_spawned<R: Read + Send + 'static, W: Write>(
     }
 
     handle.block_on(async move {
+        let declared = match &inner_op {
+            Op::Put { size, .. } => Some((*size, None)),
+            Op::Patch { size, ranges, .. } => Some((*size, Some(ranges.as_slice()))),
+            _ => None,
+        };
         let res = match &inner_op {
-            Op::Put { size, ranges, .. } => {
+            Op::Put { .. } | Op::Patch { .. } | Op::Unpack { .. } => {
                 relay_write_spawned(
                     host,
                     &config,
@@ -989,29 +995,7 @@ pub(crate) fn serve_relay_remote_spawned<R: Read + Send + 'static, W: Write>(
                     &on,
                     principal,
                     &audit_tool,
-                    Some((*size, ranges.as_deref())),
-                    inner_map,
-                    next_hops,
-                    recorded,
-                    started,
-                    input,
-                    &mut output,
-                )
-                .await
-            }
-            Op::Unpack { .. } => {
-                relay_write_spawned(
-                    host,
-                    &config,
-                    &relay_fleet.fleet,
-                    door,
-                    device,
-                    options,
-                    &auth_check,
-                    &on,
-                    principal,
-                    &audit_tool,
-                    None,
+                    declared,
                     inner_map,
                     next_hops,
                     recorded,
@@ -1539,7 +1523,7 @@ async fn relay_read_or_control<W: Write>(
     }
 
     let longest_reply = match inner_op {
-        Op::Blocks { .. } | Op::Stat { block: Some(_), .. } => MAX_BLOCKS_LINE,
+        Op::Blocks { .. } | Op::StatBlocks { .. } => MAX_BLOCKS_LINE,
         _ => MAX_REPLY_LINE,
     };
     let first_reply = read_downstream_reply_forwarding_busy(
@@ -1641,6 +1625,7 @@ async fn relay_read_or_control<W: Write>(
 
     let outcome: Result<(), ErrorBody> = match inner_op {
         Op::Stat { .. }
+        | Op::StatBlocks { .. }
         | Op::Blocks { .. }
         | Op::Delete { .. }
         | Op::Rename { .. }
@@ -1661,7 +1646,7 @@ async fn relay_read_or_control<W: Write>(
                 pump_manifest_lines(&mut stdout, host, target, options, auth_check, output).await
             }
         }
-        Op::Get { .. } => {
+        Op::Get { .. } | Op::GetRanges { .. } => {
             let ready: Result<GetReady, _> = serde_json::from_value(Value::Object(first_fields));
             match ready {
                 Ok(ready) => {
@@ -1698,7 +1683,12 @@ async fn relay_read_or_control<W: Write>(
                 pump_bytes_to_eof(&mut stdout, host, target, options, auth_check, output).await
             }
         }
-        Op::Put { .. } | Op::Unpack { .. } | Op::Relay { .. } | Op::Tunnel | Op::Lock { .. } => {
+        Op::Put { .. }
+        | Op::Patch { .. }
+        | Op::Unpack { .. }
+        | Op::Relay { .. }
+        | Op::Tunnel
+        | Op::Lock { .. } => {
             unreachable!()
         }
     };
@@ -2587,7 +2577,7 @@ async fn relay_keep_open_gets<W: Write>(
 /// dedicated OS thread into a bounded channel so target death or relay-side revocation mid-upload
 /// closes both sides immediately without blocking on stdin.
 ///
-/// `declared` is a `put`'s size and the ranges of it that are sent, when not all of it is.
+/// `declared` is the size of a `put` or a `patch`, and the ranges of it that are sent for the latter.
 #[allow(clippy::too_many_arguments)]
 async fn relay_write_spawned<R: Read + Send + 'static, W: Write>(
     host: &Host,

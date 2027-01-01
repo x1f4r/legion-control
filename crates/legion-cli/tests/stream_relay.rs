@@ -57,6 +57,10 @@ fn main() -> ExitCode {
             relayed_blocks_and_ranges_reach_the_target,
         ),
         (
+            "what_an_older_relay_or_target_does_not_know_is_refused_and_not_misread",
+            what_an_older_relay_or_target_does_not_know_is_refused_and_not_misread,
+        ),
+        (
             "a_relay_lets_only_a_caller_it_lets_read_put_ranges",
             a_relay_lets_only_a_caller_it_lets_read_put_ranges,
         ),
@@ -184,6 +188,17 @@ fn helper(args: &[String]) -> ExitCode {
                 let status = cmd.status().expect("spawn legion node");
                 ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8)
             }
+        }
+        Some("node-before-blocks") => {
+            // Args: node-before-blocks <legion_home> <user_home> <subcommand> [--as <principal>]
+            let mut cmd = Command::new(LEGION_BIN);
+            cmd.args(&args[3..])
+                .env("LEGION_HOME", &args[1])
+                .env("HOME", &args[2])
+                .env("USERPROFILE", &args[2])
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_STATE_HOME");
+            common::stream_before_blocks(cmd)
         }
         Some("node-pid") => {
             // Args: node-pid <pid_file> <legion_home> <user_home> <subcommand>
@@ -899,8 +914,8 @@ fn relayed_blocks_and_ranges_reach_the_target() {
     let other = legion_xfer::hash::hash_bytes(b"other");
     let out = ask(
         json!({
-            "protocol": 1, "op": "stat", "path": "~/big.bin", "checksum": true,
-            "if_size": size, "if_hash": other, "block": BLOCK,
+            "protocol": 1, "op": "stat_blocks", "path": "~/big.bin",
+            "if_size": size, "if_hash": other,
         }),
         b"",
     );
@@ -909,7 +924,7 @@ fn relayed_blocks_and_ranges_reach_the_target() {
     assert_eq!(stat["blocks"], reply["hashes"]);
 
     let out = ask(
-        json!({"protocol": 1, "op": "get", "path": "~/f.bin", "ranges": [[0, 3], [BLOCK, 4]]}),
+        json!({"protocol": 1, "op": "get_ranges", "path": "~/f.bin", "ranges": [[0, 3], [BLOCK, 4]]}),
         b"",
     );
     assert!(out.ends_with(&[b'\n', 1, 1, 1, 1, 1, 1, 1]), "{out:?}");
@@ -918,7 +933,7 @@ fn relayed_blocks_and_ranges_reach_the_target() {
     new[BLOCK..BLOCK + 4].copy_from_slice(b"four");
     let out = ask(
         json!({
-            "protocol": 1, "op": "put", "path": "~/f.bin", "size": new.len(),
+            "protocol": 1, "op": "patch", "path": "~/f.bin", "size": new.len(),
             "hash": legion_xfer::hash::hash_bytes(&new), "ranges": [[BLOCK, 4]],
         }),
         b"four",
@@ -937,6 +952,88 @@ fn relayed_blocks_and_ranges_reach_the_target() {
     );
 }
 
+/// Of a relay and its target, one is from before blocks could be compared. It would take `ranges` in
+/// an operation it knows for the whole file, and a relay would ask for no more than `fs.write`.
+fn what_an_older_relay_or_target_does_not_know_is_refused_and_not_misread() {
+    let old = vec![1u8; 3 * 64 * 1024];
+    let mut new = old.clone();
+    new[..4].copy_from_slice(b"four");
+    for older_relay in [true, false] {
+        let (tower, studio) = (node("tower"), node("studio"));
+        write_device_policy(&studio, "allow = [\"fs.read\", \"fs.write\"]\n");
+        // The older relay lets its caller only write, which is no reason for it to refuse.
+        let may = if older_relay {
+            "allow = [\"fs.write\"]\n"
+        } else {
+            "allow = [\"fs.read\", \"fs.write\"]\n"
+        };
+        write_device_policy(&tower, may);
+        write_home_file(&studio, "d/f.bin", &old);
+        let homes = |home: &Home| {
+            [
+                legion_home_of(home).to_string_lossy().into_owned(),
+                home.home().to_string_lossy().into_owned(),
+            ]
+        };
+        let entry = if older_relay {
+            fleet_entry_for_node("studio", &studio)
+        } else {
+            let [state, user] = homes(&studio);
+            fleet_entry_for_helper("studio", "node-before-blocks", &[&state, &user])
+        };
+        tower.write_config("fleet.toml", &entry);
+        let ask = |request: Value, body: &[u8]| -> Value {
+            let mut child = if older_relay {
+                let [state, user] = homes(&tower);
+                Command::new(self_exe())
+                    .args([HELPER_FLAG, "node-before-blocks", &state, &user])
+                    .args(["stream", "--as", "device"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            } else {
+                spawn_stream(&tower, Some("device"))
+            };
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let _ = read_json_line(&mut stdout);
+            write_json_line(
+                &mut stdin,
+                &json!({"protocol": 1, "op": "relay", "on": "studio", "request": request}),
+            );
+            let _ = stdin.write_all(body);
+            drop(stdin);
+            let said = read_answer(&mut stdout);
+            child.wait().unwrap();
+            said
+        };
+        let hash = legion_xfer::hash::hash_bytes(&new);
+        for (mut request, body) in [
+            (
+                json!({"op": "patch", "size": new.len(), "hash": hash, "ranges": [[0, 4]]}),
+                &b"four"[..],
+            ),
+            (json!({"op": "get_ranges", "ranges": [[0, 4]]}), b""),
+            (json!({"op": "blocks", "block": 64 * 1024}), b""),
+            (json!({"op": "stat_blocks"}), b""),
+        ] {
+            request["protocol"] = json!(1);
+            request["path"] = json!("~/d/f.bin");
+            let refused = ask(request.clone(), body);
+            let what = format!("older relay {older_relay}: {request}: {refused}");
+            assert_eq!(refused["error"]["code"], "unsupported", "{what}");
+            assert!(
+                fs::read(studio.home().join("d/f.bin")).unwrap() == old,
+                "{what}"
+            );
+            assert_eq!(files_in(&studio.home().join("d")), ["f.bin"], "{what}");
+        }
+        assert!(audit_entries(&studio).is_empty(), "it reached the target");
+    }
+}
+
 /// What the handset or a relay is told of a put with ranges says what the old file holds, so a relay
 /// that lets its caller only write does not pass one on, whatever the target would allow.
 fn a_relay_lets_only_a_caller_it_lets_read_put_ranges() {
@@ -951,6 +1048,7 @@ fn a_relay_lets_only_a_caller_it_lets_read_put_ranges() {
             "hash": legion_xfer::hash::hash_bytes(b"new bytes"),
         });
         if let Some(ranges) = ranges {
+            request["op"] = json!("patch");
             request["ranges"] = ranges;
         }
         let mut child = spawn_stream(&tower, Some("device"));
@@ -1016,7 +1114,7 @@ fn losing_the_right_to_read_ends_a_put_of_ranges_direct_and_relayed() {
             pairing_id,
             json!({
                 "protocol": 1,
-                "op": "put",
+                "op": "patch",
                 "path": "~/put/f.bin",
                 "size": new.len(),
                 "hash": blake3_hex(&new),
@@ -1054,6 +1152,7 @@ fn a_cancelled_put_leaves_the_old_file_direct_and_relayed() {
         });
         let mut body = &new[..];
         if ranges {
+            request["op"] = json!("patch");
             request["ranges"] = json!([[changed, 1]]);
             body = &new[changed..=changed];
         }
@@ -1113,6 +1212,7 @@ fn a_relay_waits_for_a_target_that_is_busy_between_ranges() {
             "hash": legion_xfer::hash::hash_bytes(b""),
         });
         if ranges {
+            request["op"] = json!("patch");
             request["ranges"] = json!([[0, length]]);
         }
         let mut child = spawn_stream_with_timeout(&tower, Some("device"), Some(timeout_ms));

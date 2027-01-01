@@ -2146,17 +2146,13 @@ impl Transfer<'_> {
         let size = source.size;
         let if_exists = IfExists::from(args.if_exists);
         let mut target = to.clone();
-        let mut look = json!({"op": "stat", "path": to.path, "checksum": true, "if_size": size, "if_hash": hash});
+        let mut look = json!({"if_size": size, "if_hash": hash});
         // A file of the same size is hashed there now, and what its blocks hold comes with it.
-        if if_exists == IfExists::Replace && (from.remote || to.remote) && size >= LEAST_COMPARED {
-            look["block"] = json!(block_len(size));
-        }
-        let (mut there, to_caps): (StatReply, HashSet<String>) =
-            self.request_with_caps(to, look.clone(), &[]).await?;
+        let compare = may_compare(from, to, if_exists) && size >= LEAST_COMPARED;
+        let (mut there, to_caps) = self.look(to, look.clone(), compare).await?;
         if there.kind == "dir" || ends_in_separator(&to.path) {
             target = to.with_path(join(&to.path, file_name(&from.path)));
-            look["path"] = json!(target.path);
-            there = self.request(&target, look.clone()).await?;
+            (there, _) = self.look(&target, look.clone(), compare).await?;
         }
         Self::check_peer_capabilities(from, from_caps, &target, &to_caps, if_exists, args)?;
         let mut proof_cache: HashMap<(String, String), DirPairProof> = HashMap::new();
@@ -2360,7 +2356,7 @@ impl Transfer<'_> {
             IfExists::Fail | IfExists::Skip | IfExists::Rename => {}
         }
         let partial = there.partial.filter(|len| *len <= size);
-        let ranges = if if_exists == IfExists::Replace
+        let ranges = if may_compare(from, &target, if_exists)
             && from_caps.contains(CAP_BLOCKS)
             && to_caps.contains(CAP_BLOCKS)
         {
@@ -2408,7 +2404,8 @@ impl Transfer<'_> {
             // away meanwhile, or may not be read after all), so send the file whole. What it may
             // have left is continued like any other partial file, and like any other may turn out
             // not to be the start of this one.
-            look["checksum"] = json!(false);
+            look["op"] = json!("stat");
+            look["path"] = json!(target.path);
             partial = self
                 .request::<StatReply>(&target, look)
                 .await
@@ -2518,9 +2515,7 @@ impl Transfer<'_> {
     ) -> Option<Vec<ByteRange>> {
         let (size, old_size) = (source.size, there.size);
         let left = size - offset;
-        // Within this node, sending costs no more than comparing does.
-        if !(from.remote || to.remote)
-            || there.kind != "file"
+        if there.kind != "file"
             || there.is_symlink
             // Comparing reads the whole file at both ends, whatever is already there.
             || left < LEAST_COMPARED.max(size / 4)
@@ -2531,10 +2526,9 @@ impl Transfer<'_> {
         let block = block_len(size);
         // `stat` has read a file of the same size already. Of a longer one only the part the new
         // file can share is read.
-        let known = there
-            .blocks
-            .clone()
-            .filter(|hashes| old_size == size && hashes_cover(hashes, size, block));
+        let known = there.blocks.clone().filter(|hashes| {
+            old_size == size && there.block == Some(block) && hashes_cover(hashes, size, block)
+        });
         let old = async {
             match known {
                 Some(hashes) => Ok(hashes),
@@ -2545,6 +2539,27 @@ impl Transfer<'_> {
         let ranges = changed_ranges(&new, &old, size, block);
         let sent = left_to_send(size, offset, Some(&ranges));
         (left - sent >= left / 4).then_some(ranges)
+    }
+
+    /// What is at `end`, with the hash of a file, and with its blocks too if they are to be compared.
+    /// A node from before blocks could be asked for refuses that, and is asked without.
+    async fn look(
+        &self,
+        end: &End,
+        mut header: Value,
+        compare: bool,
+    ) -> Result<(StatReply, HashSet<String>), ErrorBody> {
+        header["path"] = json!(end.path);
+        if compare {
+            header["op"] = json!("stat_blocks");
+            match self.request_with_caps(end, header.clone(), &[]).await {
+                Err(error) if error.code == ErrorCode::Unsupported => {}
+                answer => return answer,
+            }
+        }
+        header["op"] = json!("stat");
+        header["checksum"] = json!(true);
+        self.request_with_caps(end, header, &[]).await
     }
 
     /// What the blocks of the first `length` bytes of `file` at `end` hold. The list must be of the
@@ -2601,20 +2616,21 @@ impl Transfer<'_> {
         }
         let mut header =
             json!({"op": "put", "path": to.path, "size": size, "hash": hash, "offset": offset});
+        let mut req_caps: Vec<&str> = Vec::new();
+        if let Some(ranges) = ranges {
+            header["op"] = json!("patch");
+            header["ranges"] = json!(ranges);
+            req_caps.push(CAP_BLOCKS);
+        }
         if let Some(mode) = source_file.mode {
             header["mode"] = json!(mode);
         }
         if let Some(mtime) = source_file.mtime {
             header["mtime"] = json!(mtime);
         }
-        let mut req_caps: Vec<&str> = Vec::new();
         if if_exists != IfExists::Replace {
             header["if_exists"] = json!(if_exists);
             req_caps.push(CAP_IF_EXISTS);
-        }
-        if let Some(ranges) = ranges {
-            header["ranges"] = json!(ranges);
-            req_caps.push(CAP_BLOCKS);
         }
         let mut dest = self.open_with_caps(to, header, &req_caps).await?;
         let started: PutReady = match dest.first().await {
@@ -2690,13 +2706,17 @@ impl Transfer<'_> {
         offset: u64,
         ranges: Option<&[ByteRange]>,
     ) -> Result<(Conn, GetReady), ErrorBody> {
-        let mut header = json!({"op": "get", "path": from.path, "offset": offset});
-        let mut req_caps: Vec<&str> = Vec::new();
-        if let Some(ranges) = ranges {
-            header["ranges"] = json!(ranges_from(ranges, offset));
-            req_caps.push(CAP_BLOCKS);
-        }
-        let mut source = self.open_with_caps(from, header, &req_caps).await?;
+        let (header, req_caps): (Value, &[&str]) = match ranges {
+            Some(ranges) => (
+                json!({"op": "get_ranges", "path": from.path, "ranges": ranges_from(ranges, offset)}),
+                &[CAP_BLOCKS],
+            ),
+            None => (
+                json!({"op": "get", "path": from.path, "offset": offset}),
+                &[],
+            ),
+        };
+        let mut source = self.open_with_caps(from, header, req_caps).await?;
         match source.first::<GetReady>().await {
             Ok(ready) => Ok((source, ready)),
             Err(error) => {
@@ -3797,6 +3817,12 @@ fn changed(from: &End) -> ErrorBody {
     .with_machine(from.machine.clone())
 }
 
+/// Whether an older version of a file at the destination may be used to send less of it. Within one
+/// node sending costs no more than comparing does, and only `replace` has a file to take parts from.
+fn may_compare(from: &End, to: &End, if_exists: IfExists) -> bool {
+    if_exists == IfExists::Replace && (from.remote || to.remote)
+}
+
 /// How many bytes are sent of a file of `size` from `offset` on: all, or what `ranges` hold.
 fn left_to_send(size: u64, offset: u64, ranges: Option<&[ByteRange]>) -> u64 {
     match ranges {
@@ -4021,9 +4047,7 @@ impl Conn {
                 .with_machine(ctx.node_name())
             })?;
             let mut needed = vec![underlying];
-            if op == "put" && header.get("ranges").is_some() {
-                needed.push(("fs.read", Effect::Read));
-            }
+            needed.extend(stream::op_also_needs(&op));
             let mut recorded = header.clone();
             stream::shorten_ranges(&mut recorded);
             // The other node decides whether the caller may act as this principal, as it does
