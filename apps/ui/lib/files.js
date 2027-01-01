@@ -1256,8 +1256,8 @@ export function buildTransferDestination(destDir, sourcePath) {
  * The toast for a Move or Copy within one machine, once the machine has answered. `attempted`
  * names the items the machine was asked to move or copy, and `done` of them succeeded; `skipped`
  * names items that were already in the folder, so nothing was asked for them. `error` is the
- * first failure, put in the app's plain words. A failure, or nothing at all, never reads as
- * success.
+ * first failure, put in the app's plain words, and `unsure` says that an answer was lost. A failure,
+ * or nothing at all, never reads as success.
  */
 export function localSendResultToast({
   isMove,
@@ -1265,6 +1265,7 @@ export function localSendResultToast({
   attempted = [],
   skipped = [],
   done = 0,
+  unsure = false,
   error = null,
   technical = false,
   deviceNoun = 'device',
@@ -1290,8 +1291,9 @@ export function localSendResultToast({
 
   const failed = done < attempted.length;
   let headline = `${past} ${nameOf(attempted)} to ${folderName}.`;
-  if (failed && done === 0) headline = `Could not ${isMove ? 'move' : 'copy'} ${nameOf(attempted)}.`;
-  else if (failed) headline = `${past} ${done} of ${attempted.length} items to ${folderName}.`;
+  if (unsure && done === 0) headline = `${nameOf(attempted)} may not have been ${past.toLowerCase()}.`;
+  else if (failed && done === 0) headline = `Could not ${isMove ? 'move' : 'copy'} ${nameOf(attempted)}.`;
+  else if (failed) headline = `${past} ${unsure ? 'at least ' : ''}${done} of ${attempted.length} items to ${folderName}.`;
   const reason = failed ? plainErrorMessage(error, '', { technical, deviceNoun }) : '';
   return {
     message: [headline, reason, alreadyThere].filter(Boolean).join(' '),
