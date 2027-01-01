@@ -168,10 +168,13 @@ accessTest('a command stays with the machine it was typed for', DESK, async (pag
 });
 
 accessTest('text at twice the size keeps its words', PHONE, async (page, open, tracker) => {
-  for (const hash of ['#/machines/tower', '#/settings', '#/settings/history']) {
-    tracker.setStep(hash);
+  for (const [width, hash] of [390, 320].flatMap((w) =>
+    ['#/machines/tower', '#/machines/tower/command', '#/settings', '#/settings/history'].map((h) => [w, h]),
+  )) {
+    tracker.setStep(`${hash} at ${width}`);
+    await page.setViewportSize({ width, height: 640 });
     await open(hash);
-    await page.locator('main .seg, main .ov-full').first().waitFor();
+    await page.locator('main .seg, main .ov-full, .composer-keep').first().waitFor();
     await page.evaluate(() => {
       for (const [k, v] of [['base', 30], ['sub', 26], ['small', 23], ['title', 44], ['heading', 36]]) {
         document.documentElement.style.setProperty(`--text-${k}`, `${v}px`);
@@ -179,7 +182,7 @@ accessTest('text at twice the size keeps its words', PHONE, async (page, open, t
     });
     await page.waitForTimeout(200);
     const cut = await page.evaluate(() =>
-      [...document.querySelectorAll('main :is(.seg button, .ov-label, .ov-value, .ov-figure, .manage-entry .title, .state)')]
+      [...document.querySelectorAll(':is(main :is(.seg button, .ov-label, .ov-value, .ov-aside, .ov-figure, .manage-entry .title, .state), .composer-keep)')]
         .filter((el) => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > window.innerWidth + 1)
         .map((el) => el.textContent.trim()),
     );
@@ -202,4 +205,27 @@ accessTest('every accent takes a finger', PHONE, async (page, open) => {
   const sizes = await page.locator('.swatch').evaluateAll((list) => list.map((el) => [el.offsetWidth, el.offsetHeight]));
   assert.ok(sizes.length > 3);
   for (const [w, h] of sizes) assert.ok(w >= 44 && h >= 44, `${w} x ${h}`);
+});
+
+accessTest('deleting from the menu of a file hands the focus to its neighbour', DESK, async (page, open) => {
+  for (const [hash, name] of [['#/files/tower/~', 'Videos'], ['#/machines/tower/files', 'Music']]) {
+    const row = page.locator(`a[data-entry-path$="/${name}"]`);
+    await open(hash, 'multi');
+    await row.click({ button: 'right' });
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await page.locator('.sheet .btn.danger').click();
+    await row.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement?.dataset.entryPath);
+  }
+});
+
+accessTest('Back in the header returns to the folder it left', PHONE, async (page, open) => {
+  for (const hash of ['#/files/tower/~', '#/machines/tower/files']) {
+    await open(hash, 'multi');
+    await page.locator('a[data-entry-path$="/docs"]').press('Enter');
+    await page.waitForFunction(() => window.location.hash.endsWith('docs'));
+    await page.locator('.top .back').press('Enter');
+    await settled(page, hash);
+    await page.waitForFunction(() => document.activeElement?.dataset.entryPath?.endsWith('/docs'));
+  }
 });

@@ -377,7 +377,7 @@ test('sending strings: preparing, sending, waiting, notifications off', () => {
   assert.equal(preparing.sentence, '2 of 14 MB, checking before sending');
   assert.equal(preparing.progress.quiet, true);
   assert.equal(preparing.detail, 'You can leave. It keeps sending.');
-  assert.deepEqual(preparing.bar.map((b) => b.label), ['Cancel', 'Hide']);
+  assert.deepEqual(preparing.bar.map((b) => b.label), ['Cancel']);
   assert.equal(preparing.back, 'hide');
   assert.equal(preparing.closeLabel, 'Hide');
 
@@ -470,7 +470,7 @@ test('problem strings and the one way forward each offers', () => {
   const p7 = shareView({ kind: 'wifi' }, ctx);
   assert.equal(p7.title, 'Waiting for Wi-Fi');
   assert.equal(p7.sentence, 'Large transfers wait for Wi-Fi. You can change this in Settings.');
-  assert.deepEqual(p7.bar.map((b) => b.label), ['Cancel', 'Hide']);
+  assert.deepEqual(p7.bar.map((b) => b.label), ['Cancel']);
 
   const p8 = shareView({ kind: 'paused_android' }, ctx);
   assert.equal(p8.title, 'Paused by Android');

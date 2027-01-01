@@ -2899,7 +2899,7 @@ function FolderBrowser({
 
   function restoreCursor(returning = false) {
     if (!focusedFile?.current) return;
-    if (document.activeElement !== document.body && !(returning && document.activeElement.matches('.nav a:not([aria-current])'))) return;
+    if (document.activeElement !== document.body && !(returning && document.activeElement.matches('.nav a:not([aria-current]), .top .back'))) return;
     browserRootRef.current?.querySelector(`a[data-entry-path="${CSS.escape(focusedFile.current)}"]`)?.focus({ preventScroll: true });
   }
 
@@ -5175,6 +5175,9 @@ export function FilesView({
     [machineCapsFor, onRequestConfirm, activeFolderMachine, resolvedFolderPath, capsStore, folderChanges, link, filesActions, route.viewer, loadFavourites, onToast, musicController, musicState],
   );
 
+  /** The row that takes the focus once these are gone from the open folder. */
+  const neighbourOf = (items) => nextAfterDelete(folderOrder(folderEntries, filesState.resolvedViewMode).ordered, items);
+
   // Wire bulk selection actions triggered from the shell dock.
   useEffect(() => {
     filesActions.registerHandlers({
@@ -5192,8 +5195,7 @@ export function FilesView({
         filesActions.endSelect();
       },
       onBulkDelete(machine, items) {
-        const { ordered } = folderOrder(folderEntries, filesState.resolvedViewMode);
-        requestDelete(machine, items, nextAfterDelete(ordered, items));
+        requestDelete(machine, items, neighbourOf(items));
       },
     });
   }, [filesActions, startDownload, toggleStar, requestDelete, folderEntries, filesState.resolvedViewMode]);
@@ -5793,7 +5795,7 @@ export function FilesView({
               onDownload=${(item) => startDownload(viewer.machine, [item])}
               onOpenExternally=${(item) => startOpenExternally(viewer.machine, item)}
               onRename=${(item) => filesActions.openSheet({ kind: 'rename', machine: viewer.machine, entry: item })}
-              onDelete=${(items) => requestDelete(viewer.machine, items)}
+              onDelete=${(items) => requestDelete(viewer.machine, items, neighbourOf(items))}
             />
           `
         : null}
@@ -5879,7 +5881,7 @@ export function FilesView({
                 onTogglePin=${(item) => togglePin(sheet.machine, item)}
                 onRename=${(item) =>
                   filesActions.openSheet({ kind: 'rename', machine: sheet.machine, entry: item })}
-                onDelete=${(items) => requestDelete(sheet.machine, items)}
+                onDelete=${(items) => requestDelete(sheet.machine, items, neighbourOf(items))}
                 onClose=${filesActions.closeSheet}
               />
             `;

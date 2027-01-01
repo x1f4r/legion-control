@@ -166,7 +166,8 @@
 }
 
 .composer-keep {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   justify-content: flex-start;
   gap: 8px;
   margin: 0;

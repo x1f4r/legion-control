@@ -417,10 +417,8 @@ export function shareView(screen, ctx = {}) {
         { action: 'close', label: 'Close', primary: true },
       ], final);
     case 'sending': {
-      const hideBar = [
-        { action: 'cancel', label: 'Cancel' },
-        { action: 'hide', label: 'Hide', primary: true },
-      ];
+      // Back hides it. The note says that it goes on.
+      const hideBar = [{ action: 'cancel', label: 'Cancel' }];
       const notes = ctx.notifications === false
         ? 'Notifications are off, so progress shows only here.'
         : 'You can leave. It keeps sending.';
@@ -484,10 +482,7 @@ export function shareView(screen, ctx = {}) {
       return Object.assign(view, {
         title: 'Waiting for Wi-Fi',
         sentence: 'Large transfers wait for Wi-Fi. You can change this in Settings.',
-        bar: [
-          { action: 'cancel', label: 'Cancel' },
-          { action: 'hide', label: 'Hide', primary: true },
-        ],
+        bar: [{ action: 'cancel', label: 'Cancel' }],
         back: 'hide',
         closeLabel: 'Hide',
         tone: 'warn',

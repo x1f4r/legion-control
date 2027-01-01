@@ -435,8 +435,9 @@ function ShareScreen({ link, summary, machines, capsStore, technical, deviceNoun
   }, []);
 
   useLayoutEffect(() => {
-    headingRef.current?.focus({ preventScroll: true });
-  }, []);
+    // Also when the button that was pressed goes with its screen.
+    if (!rootRef.current?.contains(document.activeElement)) headingRef.current?.focus({ preventScroll: true });
+  }, [screen.kind]);
 
   // Focus stays inside; Escape is Back; Enter sends from the machine list.
   const onKeyDown = useCallback(

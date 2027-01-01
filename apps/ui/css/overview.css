@@ -78,7 +78,7 @@
 /* What it is doing: a large figure and the line it is the end of, side by side. */
 .ov-dials {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 112px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, calc(var(--text-title) * 4.3)), 1fr));
   gap: 22px 24px;
 }
 
@@ -95,7 +95,8 @@
 .ov-reading {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 0 8px;
   min-height: calc(var(--text-title) * 1.25);
   white-space: nowrap;
 }

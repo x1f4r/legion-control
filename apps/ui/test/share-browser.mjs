@@ -366,6 +366,7 @@ shareTest('Back while sending hides, and the send carries on', async ({ browser,
   await page.evaluate(() => window.__LEGION_MOCK_SHARE__.manual(true));
   await page.keyboard.press('Enter');
   await page.locator('.share-card').waitFor();
+  assert.ok(await page.evaluate(() => document.activeElement.matches('.share-title')), 'the pressed row is gone, the heading has the focus');
   assert.equal(await page.locator('.share-head .btn').getAttribute('aria-label'), 'Hide');
   await applyState(page, STATES[0][1]);
   await page.locator('.share-live', { hasText: 'Preparing' }).waitFor();

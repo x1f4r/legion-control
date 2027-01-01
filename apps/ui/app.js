@@ -64,6 +64,7 @@ import {
 import {
   applySettingsToRoot,
   detectDeviceNoun,
+  formatPairSyncNotice,
   readSettings,
   settingsPageTitle,
   writeSettings,
@@ -1448,7 +1449,10 @@ function App() {
           );
         }
         hydrateRef.current(next);
-        showToastRef.current(node ? `Paired with ${node}` : 'Paired');
+        // The notice on the next screen already says so.
+        if (!(onPairingScreen && formatPairSyncNotice(next?.last_paired))) {
+          showToastRef.current(node ? `Paired with ${node}` : 'Paired');
+        }
       },
       onBackgroundOutcome: ({ kind, message, error, retryable, restorable }) => {
         if (kind === 'already_paired') {
