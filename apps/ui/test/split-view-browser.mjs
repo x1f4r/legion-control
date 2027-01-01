@@ -407,6 +407,9 @@ const TABS = [
       assert.equal(await page.locator('.split-left .machine-figures').count(), 3, 'every machine that is on has its figures');
     },
     expectRightFactAlignedWithList: false,
+    // The machine's state is in its title, so its Overview starts at the label row.
+    expectMatchingFirstTop: false,
+    expectRightLabel: false,
   },
   {
     name: 'files',
@@ -620,9 +623,9 @@ edgeCaseTest(
     assertNear(emptyMidX, bodyMidX, 24, 'empty right pane sentence horizontally centred');
     await maybeShot(edgePage, 'files-empty-right');
 
-    // Also verify Activity empty right pane when no item is chosen.
+    // Activity shows its first item by itself, so its right pane is empty only when nothing has run.
     tracker.setStep('activity empty right @ 1440x900');
-    await edgePage.goto(`${server.url}/?mock#/activity`, { waitUntil: 'domcontentloaded' });
+    await edgePage.goto(`${server.url}/?mock=empty#/activity`, { waitUntil: 'domcontentloaded' });
     await tracker.waitForLocator(
       edgePage.locator('.split-right .split-empty', { hasText: 'Choose an item on the left.' }),
       'activity empty right message',

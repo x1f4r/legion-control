@@ -147,10 +147,11 @@ export function createWakeController({
     if (waiter.done) return;
     waiter.done = true;
     try {
-      if (typeof waiter.onContinue === 'function') {
-        await waiter.onContinue({ woke: result.woke, inBackground });
-      }
-      if (inBackground && typeof onBackgroundComplete === 'function') {
+      // `false` is work that did not start and has said so itself.
+      const started =
+        typeof waiter.onContinue !== 'function' ||
+        (await waiter.onContinue({ woke: result.woke, inBackground })) !== false;
+      if (started && inBackground && typeof onBackgroundComplete === 'function') {
         onBackgroundComplete({
           machine: waiter.machineName,
           kind: waiter.kind,

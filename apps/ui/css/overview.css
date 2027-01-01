@@ -580,11 +580,6 @@
     grid-area: 2 / 1;
   }
 
-  /* In the split view the label row above already says "Using it now". */
-  .split-body .has-programs .ov-using-label {
-    display: none;
-  }
-
   .ov-thead {
     display: flex;
     align-items: center;
@@ -656,44 +651,18 @@
   }
 }
 
-/* The split view's label row, on the same grid as the Overview below it: the machine's state over
-   the readings, "Using it now" over the programs. */
-.ov-split-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  container: ovlabel / inline-size;
-}
-
-.ov-split-inner {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-items: baseline;
-}
-
-.ov-split-now {
-  display: flex;
-  min-width: 0;
-}
-
-.split-label .ov-split-now .machine-state {
-  margin: 0;
-  padding: 0 var(--row-px);
-}
-
-.ov-split-using {
-  display: none;
-  padding: 0 var(--row-px);
-}
-
-@container ovlabel (min-width: 680px) {
-  .has-programs .ov-split-inner {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    column-gap: 24px;
-  }
-
-  .has-programs .ov-split-using {
-    display: block;
-  }
+/* The state of a machine beside its name, in a wide window. The name keeps its width as long as it
+   can; the state gives way and is cut. */
+.pane-title .machine-state {
+  flex: 1 1 0;
+  min-width: 5em;
+  overflow: hidden;
+  color: var(--dim);
+  font: 400 var(--text-sub)/1.5 var(--sans);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 @media (prefers-reduced-motion: reduce) {

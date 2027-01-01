@@ -337,6 +337,20 @@
   .item-wrap .more-button {
     margin-inline-start: auto;
   }
+
+  /* Its buttons go below the name only where large text leaves the name no room beside them. */
+  .item-fold {
+    flex-wrap: wrap;
+  }
+
+  .item-fold > .item-open {
+    flex: 1000 1 8.5em;
+  }
+
+  .item-fold > .item-actions {
+    flex: 1 0 auto;
+    justify-content: flex-end;
+  }
 }
 
 /* ── One action ─────────────────────────────────────────────────────────────────────────────── */

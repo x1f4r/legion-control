@@ -22,8 +22,12 @@ test('a project says its branch, its changes and its folder, or where else it is
 });
 
 test('a finished command says how it ended only when that is news', () => {
-  const done = { status: 'done', exitCode: 0, durationMs: 1500 };
+  const done = { status: 'succeeded', exitCode: 0, durationMs: 1500 };
   assert.doesNotMatch(runMeta(done, false), /exit|Failed/);
-  assert.match(runMeta({ ...done, exitCode: 2 }, false), /^Failed, /);
-  assert.match(runMeta({ ...done, exitCode: 2 }, true), /^exit 2, /);
+  const failed = { ...done, status: 'failed', exitCode: 2 };
+  assert.match(runMeta(failed, false), /^Failed, /);
+  assert.match(runMeta(failed, true), /^exit 2, /);
+  const killed = { ...done, status: 'failed', exitCode: null, signal: 9 };
+  assert.match(runMeta(killed, false), /^Failed, /);
+  assert.match(runMeta(killed, true), /^signal 9, /);
 });

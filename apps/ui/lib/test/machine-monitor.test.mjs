@@ -341,6 +341,7 @@ test('two cards are labelled by name, and a card with no figures is not drawn', 
   assert.equal(all.find((l) => l.id === 'gpu:drm:card1:memory').label, 'Radeon 780M memory');
   assert.ok(!all.some((l) => l.id.startsWith('gpu:drm:card2')));
   assert.equal(formatOverviewStateLine(sys), 'Busy');
+  assert.equal(formatOverviewStateLine(null), 'On', 'nothing is known yet');
 });
 
 test('built-in graphics the node names only by maker reads as built-in graphics, with no bar', () => {

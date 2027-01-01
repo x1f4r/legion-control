@@ -30,13 +30,18 @@ async function load(link, on) {
 async function work({ link, on, name, doing, run }) {
   const ctrl = new AbortController();
   works.patch(on, { ctrl, busy: { name, doing }, failure: null, output: null });
+  const late = (error = null) =>
+    works.watched(on) ||
+    sayLate(`${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} did not work.`, error);
   try {
-    works.patch(on, { output: { name, ...(await run(ctrl.signal)) } });
+    const output = { name, ...(await run(ctrl.signal)) };
+    works.patch(on, { output });
+    if (output.failed) late();
     await load(link, on);
   } catch (error) {
     if (error?.code !== 'cancelled') {
       works.patch(on, { failure: { name, error } });
-      if (!works.watched(on)) sayLate(`${doing.replace('…', '')}${doing.startsWith('Running') ? ' for' : ''} ${name} did not work.`, error);
+      late(error);
     }
   } finally {
     works.patch(on, { ctrl: null, busy: null });
@@ -135,7 +140,9 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
       const job = res?.job || res?.id;
       if (job) return { text: `Started ${task}`, job };
       const said = text || `${res?.stdout || ''}${res?.stderr || ''}`;
-      return { text: said || `${task} finished.`, failed: Boolean(res?.exit_code) };
+      // A task ended by a signal, or stopped for running too long, has no exit code.
+      const failed = Boolean(res?.exit_code || res?.signal || res?.timed_out);
+      return { text: said || `${task} ${failed ? 'did not finish' : 'finished'}.`, failed };
     });
 
   function actionsFor(project) {
@@ -236,7 +243,7 @@ export function ProjectsTab({ machine, link, allowedSet, onOpenJob, onRegisterRe
                             : null}
                         </span>
                       </div>
-                      ${failure?.name === p.name ? html`<${Notice} error=${failure.error} />` : null}
+                      ${failure?.name === p.name ? html`<${Notice} error=${failure.error} onDismiss=${() => works.patch(on, { failure: null })} />` : null}
                       ${said?.job
                         ? html`
                             <div class="item-more run-job" role="status">

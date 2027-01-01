@@ -523,12 +523,17 @@ export async function refreshFleetProgressive({
   // Kick off local node details and fleet.list concurrently without waiting for any remote machine.
   const localPromise = fetchMachineDetails(here, true);
   const listPromise = callWithTimeout(link, 'fleet.list', {}, { signal }, detailTimeoutMs).catch(
-    capturePairingError({ node: here, machines: [] }),
+    capturePairingError(null),
   );
 
-  const fleetList = await listPromise;
+  const listAnswer = await listPromise;
   if (signal?.aborted) return null;
   if (fatalError) throw fatalError;
+  // A list that did not come does not say that the machines are gone.
+  const fleetList = listAnswer || {
+    node: here,
+    machines: Array.from(map.values(), (m) => ({ name: m.name, this_node: m.name === here, mac: m.canWake })),
+  };
 
   // If the link learned the local node's real name during fleet.list (or a local-pipe fleet.list
   // returned it directly), settle "This computer" into that real name before reconciling rows.

@@ -146,7 +146,8 @@ export function isOverviewBusy(sysInfo) {
  * the machine says about itself (jobs, agents), which counts as much as its load.
  */
 export function formatOverviewStateLine(sysInfo, { busy = false } = {}) {
-  const status = busy || isOverviewBusy(sysInfo) ? 'Busy' : 'Idle';
+  // Without figures all that is known is that it answers, as its row in the list says too.
+  const status = busy || isOverviewBusy(sysInfo) ? 'Busy' : sysInfo ? 'Idle' : 'On';
   if (sysInfo && Number.isFinite(sysInfo.uptime_s) && sysInfo.uptime_s >= 0) {
     const up = formatFriendlyUptime(sysInfo.uptime_s);
     if (up) return `${status}, on for ${up}`;

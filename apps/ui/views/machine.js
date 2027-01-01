@@ -3,12 +3,13 @@
 import { machineRefused } from '../lib/activity.js';
 import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Notice } from './common.js';
-import { ActivityDetail, ActivityGroups, useLiveTransferPolling } from './activity.js';
+import { ActivityDetail, ActivityGroups, notStopped, useAction, useLiveTransferPolling } from './activity.js';
 import { leaveOverlay } from './menu.js';
 import { CommandComposer, CommandStream } from './command.js';
 import { OverviewTab } from './machine-overview.js';
 import { ProjectsTab } from './projects.js';
 import { ServicesTab } from './services.js';
+import { callWithTimeout, DETAIL_TIMEOUT_MS } from '../lib/fleet.js';
 import { MACHINE_TABS, routeHref } from '../lib/route.js';
 
 const TAB_LABELS = {
@@ -149,24 +150,40 @@ function MachineActivityTab({
 }) {
   const [jobs, setJobs] = useState(null);
   const [error, setError] = useState(null);
+  const [act, actionNotice] = useAction();
+  const flightRef = useRef(null);
   const on = machine.name;
   const canCancel = allowedSet ? allowedSet.has('job.cancel') : true;
 
+  // Each question takes the place of the one still out, so an older answer never comes last.
   async function load() {
-    setError(null);
+    flightRef.current?.abort();
+    const ctrl = new AbortController();
+    flightRef.current = ctrl;
     try {
-      const res = await link.call('job.list', { limit: 50 }, { on });
+      const res = await callWithTimeout(
+        link,
+        'job.list',
+        { limit: 50 },
+        { on, signal: ctrl.signal },
+        DETAIL_TIMEOUT_MS,
+      );
+      if (ctrl.signal.aborted) return;
       const list = Array.isArray(res?.jobs)
         ? res.jobs.map((j) => ({ ...j, machine: machine.name }))
         : [];
       setJobs(list);
+      setError(null);
       if (onObserveTransferJobs && list.length > 0) {
         onObserveTransferJobs(list);
       }
     } catch (err) {
-      setError(err);
+      if (!ctrl.signal.aborted) setError(err);
+    } finally {
+      if (flightRef.current === ctrl) flightRef.current = null;
     }
   }
+  useEffect(() => () => flightRef.current?.abort(), []);
 
   // `transferStartSeq` moves when this interface starts a transfer, so a job that registers after
   // this list loaded still shows up.
@@ -174,7 +191,8 @@ function MachineActivityTab({
     load();
   }, [machine.name, jobId, transferStartSeq]);
 
-  useLiveTransferPolling(jobId ? null : jobs, link, load, machine.name);
+  // Nothing is asked again while the machine still owes an answer.
+  useLiveTransferPolling(jobId ? null : jobs, link, () => flightRef.current || load(), machine.name);
 
   // What was started here from elsewhere: the fleet is asked all the time, this list is not.
   const running = (Array.isArray(machine.jobs) ? machine.jobs : []).map((job) => job.id).sort().join();
@@ -188,20 +206,17 @@ function MachineActivityTab({
     return onRegisterRefresh(() => load());
   }, [onRegisterRefresh, jobId, machine.name]);
 
-  async function handleStop(job) {
-    setError(null);
-    try {
+  const handleStop = (job) =>
+    act(async () => {
       await link.call('job.cancel', { id: job.id }, { on });
       await load();
       if (onRefreshFleet) onRefreshFleet();
-    } catch (err) {
-      setError(err);
-    }
-  }
+    }, notStopped(job, on));
 
   if (jobId) {
     return html`
       <${ActivityDetail}
+        key=${jobId}
         machineName=${machine.name}
         nodeName=${nodeInfo?.node}
         jobId=${jobId}
@@ -220,7 +235,8 @@ function MachineActivityTab({
 
   return html`
     <div>
-      ${error ? html`<${Notice} error=${error} onRetry=${jobs ? null : load} />` : null}
+      ${actionNotice}
+      ${error ? html`<${Notice} error=${error} onRetry=${load} />` : null}
       ${error && !jobs ? null : html`<${ActivityGroups}
         jobs=${jobs}
         includeMachine=${false}
@@ -288,7 +304,6 @@ export function MachineDetail({
         allowedSet=${allowedSet}
         technical=${technical}
         wide=${wide}
-        hideWideChrome=${wide}
         wakePending=${wakePending}
         capsStore=${capsStore}
         onRegisterRefresh=${onRegisterRefresh}

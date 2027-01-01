@@ -5,6 +5,7 @@ import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm
 import { Icon } from '../icons.js';
 import { ConfirmButton, Empty, Loading, Notice, Output, ProgressBar } from './common.js';
 import { FileName, FileNameList } from './file-name.js';
+import { sayLate } from './kept.js';
 import { SplitView } from './split-view.js';
 import {
   combineActivity,
@@ -44,6 +45,10 @@ const DETAIL_RETRY_MS = 3000;
 const LOG_TAIL_LINES = 500;
 const LOG_PAGE_BYTES = 65_536;
 const LOG_PAGES_PER_POLL = 16;
+/** How long a slower machine may still change which item a wide window opens with. */
+const SETTLE_MS = 700;
+
+const jobKey = (job) => `${job.machine || ''}:${job.id}`;
 
 function targetFor(machineName, nodeName) {
   return machineName || nodeName || undefined;
@@ -72,8 +77,8 @@ function Elapsed({ since }) {
 /**
  * Reloads a job list while something on it runs, so progress and the final state stay current:
  * every second for a transfer, and every few seconds for a command while the page is seen. Stops
- * while the app is suspended (hidden or in the background) and loads once on resume. `key` restarts
- * the timer when the list's scope changes.
+ * while the app is suspended (hidden or in the background). On the way back the app reads the whole
+ * screen again, so this only goes on counting. `key` restarts the timer when the list's scope changes.
  */
 export function useLiveTransferPolling(jobs, link, reload, key = '') {
   const reloadRef = useRef(reload);
@@ -103,16 +108,46 @@ export function useLiveTransferPolling(jobs, link, reload, key = '') {
       );
     };
     startTimer();
-    const unsubscribe = subscribeForegroundVisibility(link, ({ visible }) => {
+    const unsubscribe = subscribeForegroundVisibility(link, () => {
       if (canPoll()) startTimer();
       else stopTimer();
-      if (visible) reloadRef.current();
     });
     return () => {
       unsubscribe();
       stopTimer();
     };
   }, [live, key, link]);
+}
+
+/**
+ * Runs what a button asked for, and gives the notice for when it did not work. That one stays until
+ * it is read or the next try: the list loading again says nothing about it. Whoever has left the
+ * screen by then hears `late` and the reason at the edge of the window.
+ */
+export function useAction() {
+  const [error, setError] = useState(null);
+  const hereRef = useRef(true);
+  useEffect(
+    () => () => {
+      hereRef.current = false;
+    },
+    [],
+  );
+  async function run(act, late) {
+    setError(null);
+    try {
+      await act();
+    } catch (err) {
+      if (hereRef.current) setError(err);
+      else sayLate(late, err);
+    }
+  }
+  return [run, error ? html`<${Notice} error=${error} onDismiss=${() => setError(null)} />` : null];
+}
+
+/** What to say about a job that could not be stopped, once its list is gone. */
+export function notStopped(job, machine) {
+  return `Could not stop ${friendlyJobName(job)} on ${machine}.`;
 }
 
 // ── One job ──────────────────────────────────────────────────────────────────────────────────
@@ -151,6 +186,7 @@ function createLogReader(link, jobId, on) {
   };
 }
 
+/** One job. Give it a `key` of its machine and id: nothing of one job belongs to the next. */
 export function ActivityDetail({
   machineName,
   nodeName,
@@ -166,6 +202,7 @@ export function ActivityDetail({
   const [status, setStatus] = useState(null);
   const [log, setLog] = useState({ text: '', start: 0, loaded: false });
   const [error, setError] = useState(null);
+  const [act, actionNotice] = useAction();
   const [stopping, setStopping] = useState(false);
   const [fetchingEarlier, setFetchingEarlier] = useState(false);
   const readerRef = useRef(null);
@@ -261,30 +298,24 @@ export function ActivityDetail({
 
   async function onStop() {
     setStopping(true);
-    setError(null);
-    try {
+    await act(async () => {
       await link.call('job.cancel', { id: jobId }, { on });
-      const st = await link.call('job.status', { id: jobId }, { on });
-      setStatus(st);
+      // It is stopped. Where this answer is lost, the next poll brings it.
+      const st = await link.call('job.status', { id: jobId }, { on }).catch(() => null);
+      if (st) setStatus(st);
       if (onChanged) onChanged();
-    } catch (err) {
-      setError(err);
-    } finally {
-      setStopping(false);
-    }
+    }, notStopped({ ...status, command: status.cmd }, machineName));
+    setStopping(false);
   }
 
   async function onEarlier() {
     const reader = readerRef.current;
     setFetchingEarlier(true);
-    try {
+    await act(async () => {
       await reader.earlier();
       if (readerRef.current === reader) setLog({ text: reader.text, start: reader.start, loaded: true });
-    } catch (err) {
-      if (readerRef.current === reader) setError(err);
-    } finally {
-      setFetchingEarlier(false);
-    }
+    }, `Could not load earlier output from ${machineName}.`);
+    setFetchingEarlier(false);
   }
 
   const notice = !error
@@ -315,6 +346,7 @@ export function ActivityDetail({
   return html`
     <div class="job">
       ${error?.code === 'not_found' ? null : notice}
+      ${actionNotice}
       <div class="list job-head">
         ${showTitle ? html`<h2>${friendlyJobName(job)}</h2>` : null}
         <div class="job-line">
@@ -409,7 +441,7 @@ function JobFacts({ job, machine }) {
 
 // ── Rows ─────────────────────────────────────────────────────────────────────────────────────
 
-// The word at the end of a job's row: nothing where it is simply finished.
+// How a job stands, in a word: nothing where it is simply finished.
 function jobWord(job, technical) {
   if (job.kind === 'transfer') {
     if (isActiveJob(job)) return { label: transferProgressWord(job.progress) || 'Starting', cls: 'running' };
@@ -423,6 +455,12 @@ function jobTitle(job, technical) {
   return technical ? job.command || job.name || job.id : friendlyJobName(job);
 }
 
+/** How something past went stands in one place on every row: in front of when it was. */
+function PastWord({ word }) {
+  return word.label ? html`<span class=${`state ${word.cls}`}>${word.label}</span>${' '}` : null;
+}
+
+// One line, cut in the middle where it is too long: the end of a file's name says what it is.
 function FittedTitle({ title, technical, before, after }) {
   return html`
     <${FileName}
@@ -430,7 +468,7 @@ function FittedTitle({ title, technical, before, after }) {
       name=${title}
       before=${before}
       after=${after}
-      lines=${2}
+      lines=${1}
       titleOnHover=${false}
     />
   `;
@@ -475,24 +513,22 @@ export function ActivityRow({
         class=${selected ? 'row selected' : 'row'}
         href=${href}
         aria-current=${selected ? 'true' : undefined}
-        aria-label=${isTransfer ? title : undefined}
+        aria-label=${isTransfer ? [title, live ? '' : word.label, sub, reason].filter(Boolean).join(', ') : undefined}
         title=${isTransfer ? title : undefined}
       >
         <span class="body">
           ${isTransfer
             ? html`<${FittedTitle} title=${title} technical=${technical} before=${beforeTitle} after=${afterTitle} />`
             : html`<span class=${technical ? 'title mono' : 'title'}>${title}</span>`}
-          ${sub ? html`<span class=${reason ? 'sub wrap' : 'sub'}>${sub}</span>` : null}
+          ${sub
+            ? html`<span class=${reason ? 'sub wrap' : 'sub'}>${active ? null : html`<${PastWord} word=${word} />`}${sub}</span>`
+            : null}
           ${reason ? html`<span class="sub wrap">${reason}</span>` : null}
         </span>
         ${live
           ? html`<${LiveLine} progress=${job.progress} word=${word} />`
-          : word.label
-            ? html`
-                <span class=${`state ${word.cls}`}>
-                  ${active ? html`<${Elapsed} since=${job.created} />` : word.label}
-                </span>
-              `
+          : active
+            ? html`<span class=${`state ${word.cls}`}><${Elapsed} since=${job.created} /></span>`
             : null}
       </a>
       ${active && canCancel && onStop
@@ -555,7 +591,6 @@ export function DeviceTransferRow({
     `;
   }
 
-  // With buttons beside it, the word moves into the line under the name, where there is room for it.
   const controls = canControl && (moving || resumable);
   return html`
     <div
@@ -567,20 +602,12 @@ export function DeviceTransferRow({
       <div class="row">
         <span class="body">
           ${heading}
-          ${sub || (controls && !live)
-            ? html`
-                <span class=${live ? 'sub' : 'sub wrap'}>
-                  ${controls && !live ? html`<span class=${`state ${word.cls}`}>${word.label}</span>${' '}` : null}${sub}
-                </span>
-              `
+          ${sub || !live
+            ? html`<span class=${live ? 'sub' : 'sub wrap'}>${live ? null : html`<${PastWord} word=${word} />`}${sub}</span>`
             : null}
           ${problem ? html`<span class="sub wrap">${problem}</span>` : null}
         </span>
-        ${live
-          ? html`<${LiveLine} progress=${transfer} word=${word} still=${st !== 'running'} />`
-          : word.label && !controls
-            ? html`<span class=${`state ${word.cls}`}>${word.label}</span>`
-            : null}
+        ${live ? html`<${LiveLine} progress=${transfer} word=${word} still=${st !== 'running'} />` : null}
       </div>
       ${controls
         ? html`
@@ -642,7 +669,7 @@ export function ActivityGroups({
         (group, idx) => html`
           <div key=${group.key}>
             ${!(hideFirstLabel && idx === 0) ? html`<p class="label">${group.label}</p>` : null}
-            <${FileNameList} className="list" lines=${2}>
+            <${FileNameList} className="list" lines=${1}>
               ${group.items.map((item, i) => {
                 const beforeTitle = nameOf(group.items[i - 1]);
                 const afterTitle = nameOf(group.items[i + 1]);
@@ -662,7 +689,7 @@ export function ActivityGroups({
                     />
                   `;
                 }
-                const key = `${item.machine || ''}:${item.id}`;
+                const key = jobKey(item);
                 return html`
                   <${ActivityRow}
                     key=${key}
@@ -726,12 +753,14 @@ export function ActivityView({
   // What each machine last said, and how its last answer went: `{ jobs, truncated, error }`.
   const [answers, setAnswers] = useState({});
   const [settled, setSettled] = useState(false);
-  const [actionError, setActionError] = useState(null);
+  const [act, actionNotice] = useAction();
   const [depth, setDepth] = useState(0);
   const [deepening, setDeepening] = useState(false);
   const [filter, setFilter] = useState('');
   const flights = useRef(new Map());
   const depthRef = useRef(0);
+  const openedRef = useRef('');
+  const firstShownRef = useRef(0);
   const localNode = nodeInfo?.node || 'this node';
   const technical = Boolean(settings?.technical);
   const canCancel = allowedSet ? allowedSet.has('job.cancel') : true;
@@ -812,25 +841,18 @@ export function ActivityView({
     targetKey,
   );
 
-  async function handleStopJob(job) {
-    setActionError(null);
-    try {
+  const handleStopJob = (job) =>
+    act(async () => {
       await link.call('job.cancel', { id: job.id }, { on: targetFor(job.machine, localNode) });
       await ask(job.machine);
       if (onRefreshFleet) onRefreshFleet();
-    } catch (err) {
-      setActionError(err);
-    }
-  }
+    }, notStopped(job, job.machine));
 
-  async function handleControlTransfer(id, action) {
-    setActionError(null);
-    try {
-      await link.transferControl(id, action);
-    } catch (err) {
-      setActionError(err);
-    }
-  }
+  const handleControlTransfer = (id, action) =>
+    act(
+      () => link.transferControl(id, action),
+      `Could not ${action} ${deviceTransfers.find((t) => t.id === id)?.name || 'the transfer'}.`,
+    );
 
   async function showOlder() {
     depthRef.current = Math.min(depth + 1, LIST_LIMITS.length - 1);
@@ -841,6 +863,19 @@ export function ActivityView({
   }
 
   const hasSelected = Boolean(route.machine && route.jobId);
+  const listed = useMemo(() => groupActivity(jobs || []).flatMap((group) => group.items), [jobs]);
+  let selected = hasSelected
+    ? listed.find((job) => job.machine === route.machine && job.id === route.jobId) || { machine: route.machine, id: route.jobId }
+    : null;
+  if (hasSelected || !wide) openedRef.current = '';
+  else {
+    // A wide window opens with the first item. After a moment for every machine to answer it stays
+    // with that one, so something newer never takes the page away from who is reading it.
+    if (listed.length > 0) firstShownRef.current ||= Date.now();
+    const stays = Date.now() - firstShownRef.current > SETTLE_MS;
+    selected = (stays && listed.find((job) => jobKey(job) === openedRef.current)) || listed[0] || null;
+    openedRef.current = selected ? jobKey(selected) : '';
+  }
   const everything = useMemo(
     () => (jobs === null ? null : combineActivity(jobs, deviceTransfers)),
     [jobs, deviceTransfers],
@@ -887,9 +922,10 @@ export function ActivityView({
   `;
   const detail = (showTitle) => html`
     <${ActivityDetail}
-      machineName=${route.machine}
+      key=${jobKey(selected)}
+      machineName=${selected.machine}
       nodeName=${localNode}
-      jobId=${route.jobId}
+      jobId=${selected.id}
       link=${link}
       allowedSet=${allowedSet}
       technical=${technical}
@@ -897,7 +933,7 @@ export function ActivityView({
       onObserveTransferJobs=${onObserveTransferJobs}
       onRegisterRefresh=${wide ? null : onRegisterRefresh}
       onChanged=${() => {
-        ask(route.machine);
+        ask(selected.machine);
         if (onRefreshFleet) onRefreshFleet();
       }}
     />
@@ -907,7 +943,7 @@ export function ActivityView({
 
   const listPane = html`
     <section>
-      ${actionError ? html`<${Notice} error=${actionError} onDismiss=${() => setActionError(null)} />` : null}
+      ${actionNotice}
       ${!wide && canFilter && everything ? html`<div class="act-filter">${filterInput}</div>` : null}
       ${nothingCame
         ? html`<${Notice} error=${answers[silent[0]].error} onRetry=${() => load(targetNames)} />`
@@ -922,8 +958,8 @@ export function ActivityView({
               deviceNoun=${deviceNoun}
               canCancel=${canCancel}
               canControlTransfers=${canControlTransfers}
-              selectedKey=${wide && hasSelected ? `${route.machine}:${route.jobId}` : ''}
-              hideFirstLabel=${wide && !actionError}
+              selectedKey=${wide && selected ? jobKey(selected) : ''}
+              hideFirstLabel=${wide}
               hrefForJob=${(job) => routeHref({ section: 'activity', machine: job.machine, jobId: job.id })}
               onStopJob=${handleStopJob}
               onControlTransfer=${handleControlTransfer}
@@ -948,7 +984,6 @@ export function ActivityView({
 
   if (!wide) return listPane;
 
-  const selectedJob = hasSelected && jobs?.find((j) => j.machine === route.machine && j.id === route.jobId);
   return html`
     <${SplitView}
       leftTitle="Activity"
@@ -957,11 +992,11 @@ export function ActivityView({
       leftLabelFact=${firstGroup?.key === 'running' ? String(firstGroup.items.length) : null}
       leftBody=${listPane}
       onLeftRefresh=${refreshActivityList}
-      rightTitle=${hasSelected ? (selectedJob ? friendlyJobName(selectedJob) : 'Activity') : null}
-      rightLabel=${hasSelected ? html`<span class="split-label-text over-rows">${route.machine}</span>` : null}
+      rightTitle=${selected ? (selected.state ? friendlyJobName(selected) : 'Activity') : null}
+      rightLabel=${selected ? html`<span class="split-label-text over-rows">${selected.machine}</span>` : null}
       onRightRefresh=${onScreenRefresh}
-      rightEmpty=${!hasSelected ? 'Choose an item on the left.' : null}
-      rightBody=${hasSelected ? detail(false) : null}
+      rightEmpty=${jobs && !selected ? 'Choose an item on the left.' : null}
+      rightBody=${selected ? detail(false) : null}
     />
   `;
 }
