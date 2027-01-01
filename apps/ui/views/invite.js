@@ -3,7 +3,8 @@
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { CopyButton, Notice, QrCode } from './common.js';
-import { Facts, LIST_HREF, OwnerSwitch, RoleChoice } from './connection-parts.js';
+import { Facts, LIST_HREF, Outcome, OwnerSwitch, RoleChoice } from './connection-parts.js';
+import { sayLate } from './kept.js';
 import { describeRolePlain } from '../lib/activity.js';
 import { isForegroundVisible, subscribeForegroundVisibility } from '../lib/resume.js';
 import {
@@ -38,6 +39,10 @@ export function InvitePage({
   // A new function with every render of the app, which must not start the wait again.
   const onDevicePairedRef = useRef(onDevicePaired);
   onDevicePairedRef.current = onDevicePaired;
+  const shown = useRef(true);
+  useEffect(() => () => {
+    shown.current = false;
+  }, []);
   const availableNodes = useMemo(
     () => (linkState?.nodes || []).map((n) => n?.node).filter(Boolean),
     [linkState],
@@ -63,6 +68,8 @@ export function InvitePage({
   });
   const [targetWhoami, setTargetWhoami] = useState(null);
   const [targetDevices, setTargetDevices] = useState([]);
+  const [attempt, setAttempt] = useState(0);
+  const tryAgain = () => setAttempt((n) => n + 1);
 
   useEffect(() => {
     if (!targetNode || (!capsStore && typeof link.tools !== 'function')) {
@@ -111,7 +118,7 @@ export function InvitePage({
     return () => {
       alive = false;
     };
-  }, [link, capsStore, targetNode]);
+  }, [link, capsStore, targetNode, attempt]);
 
   const targetToolsReady = catalog.status === 'ready' && catalog.node === targetNode;
   const activeTools = targetToolsReady ? catalog.tools : [];
@@ -160,7 +167,8 @@ export function InvitePage({
   const [allowOwner, setAllowOwner] = useState(false);
   const [nodeRoles, setNodeRoles] = useState(null);
   const [policy, setPolicy] = useState(null);
-  const [rolesStatus, setRolesStatus] = useState('idle'); // 'idle' | 'loading' | 'ready' | 'refused'
+  const [rolesStatus, setRolesStatus] = useState('idle'); // 'idle' | 'loading' | 'ready' | 'refused' | 'failed'
+  const [rolesError, setRolesError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [inviteRes, setInviteRes] = useState(null);
@@ -199,7 +207,12 @@ export function InvitePage({
             setRolesStatus('refused');
             return;
           }
-          // Fall through to policy.toml only when device.roles is not supported/unknown.
+          if (err?.code !== 'unknown_tool') {
+            setRolesError(err);
+            setRolesStatus(roleProp ? 'failed' : 'idle');
+            return;
+          }
+          // An older Legion has no such tool. Its roles are in policy.toml.
         }
       }
 
@@ -218,10 +231,11 @@ export function InvitePage({
           setPolicy(null);
           setRolesStatus(roleProp ? 'refused' : 'idle');
         }
-      } catch {
+      } catch (err) {
         if (!alive) return;
         setPolicy(null);
-        setRolesStatus(roleProp ? 'refused' : 'idle');
+        setRolesError(err);
+        setRolesStatus(!roleProp ? 'idle' : err?.code === 'denied' ? 'refused' : 'failed');
       }
     }
 
@@ -252,7 +266,9 @@ export function InvitePage({
     () => roleOptions.find((opt) => opt.name === role.trim()) || null,
     [roleOptions, role],
   );
-  const usesRoleName = Boolean(hasNameProp && roleProp && role.trim());
+  // Until the roles are known, an invite would silently share an existing identity.
+  const rolesPending = Boolean(roleProp) && ['idle', 'loading', 'failed'].includes(rolesStatus);
+  const usesRoleName = Boolean(hasNameProp && roleProp && (role.trim() || rolesPending));
   const activeLabel = usesRoleName ? deviceLabel : principal;
   const wantsOwner = Boolean(
     hasAllowOwner &&
@@ -295,11 +311,14 @@ export function InvitePage({
         const before = beforeDeviceKeysRef.current;
         const added =
           devices.find((d) => !before.has(deviceKey(d))) ||
-          devices.find(
-            (d) =>
-              (inviteRes.principal && d?.principal === inviteRes.principal) ||
-              (inviteRes.requestedLabel && d?.name === inviteRes.requestedLabel),
-          ) ||
+          // A device that was on the list already may have used it, but only while it was valid:
+          // an invite also goes from the list when it runs out.
+          (Date.now() < inviteRes.expiresAt &&
+            devices.find(
+              (d) =>
+                (inviteRes.principal && d?.principal === inviteRes.principal) ||
+                (inviteRes.requestedLabel && d?.name === inviteRes.requestedLabel),
+            )) ||
           null;
         if (!added) return;
 
@@ -378,7 +397,7 @@ export function InvitePage({
   async function onCreate(e) {
     e.preventDefault();
     const who = activeLabel.trim();
-    if (!who || !targetNode || !targetToolsReady || !inviteSpec) return;
+    if (rolesPending || !who || !targetNode || !targetToolsReady || !inviteSpec) return;
     setBusy(true);
     setError(null);
     setPairedDelivery(null);
@@ -412,7 +431,8 @@ export function InvitePage({
         roleDescription: selectedRoleOption?.description || null,
       });
     } catch (err) {
-      setError(err);
+      if (shown.current) setError(err);
+      else sayLate(`No invite was made on ${targetNode}.`, err);
     } finally {
       setBusy(false);
     }
@@ -456,7 +476,6 @@ export function InvitePage({
           ? html`
               <div class="invite-expired" role="status">
                 <strong>This invite has expired</strong>
-                <span>Nobody used it, so nothing was let in.</span>
               </div>
             `
           : html`
@@ -528,6 +547,7 @@ export function InvitePage({
                 <${Notice}
                   title=${`Could not read what ${where} supports right now.`}
                   hint=${technical && catalog.error?.message ? catalog.error.message : null}
+                  onRetry=${tryAgain}
                 />
               `
             : html`<${Notice} title=${`${where} does not offer device invites for this account.`} />`}
@@ -568,6 +588,8 @@ export function InvitePage({
                     title=${`This device may not see the roles on ${where}; ask the owner.`}
                   />
                 `
+              : rolesStatus === 'failed'
+                ? html`<${Notice} error=${rolesError} onRetry=${tryAgain} />`
               : roleOptions.length > 0
                 ? html`
                     <${RoleChoice}
@@ -586,7 +608,7 @@ export function InvitePage({
                       onChange=${chooseRole}
                     />
                   `
-                : rolesStatus === 'loading'
+                : rolesPending
                   ? html`<div class="list-wait" aria-hidden="true"></div>`
                   : html`
                       <label class="field">
@@ -629,13 +651,13 @@ export function InvitePage({
         </div>
       </div>
 
-      ${error ? html`<${Notice} error=${error} />` : null}
+      <${Outcome} of=${error}><${Notice} error=${error} /><//>
 
       <div class="page-actions">
         <button
           type="submit"
           class="btn primary"
-          disabled=${busy || !activeLabel.trim() || !targetNode || (wantsOwner && !allowOwner)}
+          disabled=${busy || rolesPending || !activeLabel.trim() || !targetNode || (wantsOwner && !allowOwner)}
         >
           ${busy ? 'Making invite…' : 'Make invite'}
         </button>

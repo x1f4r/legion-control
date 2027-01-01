@@ -375,25 +375,29 @@
   -webkit-user-select: all;
 }
 
-/* A long form scrolls. Its buttons stay, and so does the reason they did not work. */
-.manage-foot {
-  position: sticky;
-  bottom: calc(-1 * var(--sheet-end));
-  z-index: 1;
-  margin: 18px 0 calc(-1 * var(--sheet-end));
-  padding-block: 12px var(--sheet-end);
-  background: var(--surface);
+/* The fields of a long form scroll between its title and its buttons, so nothing is ever under
+   those. Where there is no room even for that, the whole sheet scrolls. */
+.manage-form {
+  display: flex;
+  flex-direction: column;
 }
 
-.manage-foot > .notice {
-  margin: 0 0 12px;
+.manage-form > form {
+  display: contents;
 }
 
-.manage-foot > .actions {
-  margin: 0;
+.manage-form > h2,
+.manage-form .actions {
+  flex: none;
 }
 
-/* What has the focus stops above them. */
-.manage-sheet {
-  scroll-padding-bottom: 96px;
+.manage-fields {
+  flex: 0 1 auto;
+  min-height: calc(var(--tap) * 2);
+  margin-inline: -12px;
+  padding-inline: 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 8px;
+  overflow-wrap: anywhere;
 }

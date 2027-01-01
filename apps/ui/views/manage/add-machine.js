@@ -21,6 +21,8 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
   const [form, setForm] = useState(null);
   const [joining, setJoining] = useState(null);
   const alive = useRef(true);
+  // The machine pressed last, which is the one whose sheet opens.
+  const asked = useRef(null);
   useEffect(() => () => {
     alive.current = false;
   }, []);
@@ -51,12 +53,25 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
   }, [openItem?.name]);
 
   async function edit(machine) {
+    asked.current = machine.name;
     let entry = { found: false, simple: false, keep: {} };
+    let unread = null;
     if (may('config.read')) {
-      const read = await link.call('config.read', { document: 'fleet.toml' }, { on: node }).catch(() => null);
-      entry = readMachineEntry(read?.content, machine.name);
+      try {
+        const read = await link.call('config.read', { document: 'fleet.toml' }, { on: node });
+        entry = readMachineEntry(read?.content, machine.name);
+      } catch (err) {
+        unread = err;
+      }
     }
-    if (alive.current) setForm({ machine, entry });
+    if (!alive.current || asked.current !== machine.name) return;
+    asked.current = null;
+    setForm({ machine, entry, unread });
+  }
+
+  function openNew(name = '', address = '') {
+    asked.current = null;
+    setForm({ machine: null, entry: null, name, address });
   }
 
   async function join(args) {
@@ -91,7 +106,8 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
 
   const taken = (listed || []).map((m) => m.name);
   const nearby = (found || []).filter((c) => canJoinFleet(c) && !taken.includes(c.name));
-  const mayAdd = may('fleet.add');
+  // A name that is taken would be replaced, so nothing is added before the fleet is known.
+  const mayAdd = may('fleet.add') && Boolean(listed);
 
   return html`
     <div class="manage">
@@ -112,20 +128,22 @@ export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRe
                       </span>
                       ${mayAdd
                         ? html`<button type="button" class="btn small" aria-label=${`Add ${c.name}`}
-                            onClick=${() => setForm({ machine: null, entry: null, name: c.name, address: c.ssh })}>Add</button>`
+                            onClick=${() => openNew(c.name, c.ssh)}>Add</button>`
                         : null}
                     </div>
                   `,
                 )}
               </div>
             `
-          : html`<p class="manage-gaps">${findError
-              ? 'Tailscale does not answer here, so machines cannot be found by themselves.'
-              : 'Every machine on your tailnet is already in the fleet.'}</p>`}
+          : error
+            ? null
+            : html`<p class="manage-gaps">${findError
+                ? 'Tailscale does not answer here, so machines cannot be found by themselves.'
+                : 'Every machine on your tailnet is already in the fleet.'}</p>`}
       ${mayAdd
         ? html`<div class="manage-actions">
             <button type="button" class=${nearby.length ? 'btn' : 'btn primary'}
-              onClick=${() => setForm({ machine: null, entry: null, name: '', address: '' })}>Add by address</button>
+              onClick=${() => openNew()}>Add by address</button>
           </div>`
         : null}
 
@@ -188,6 +206,7 @@ function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
     return html`
       <${Sheet} title=${machine.name} onClose=${onClose} className="manage-sheet">
         <p>${describeEntry(machine)}</p>
+        ${form.unread ? html`<${Notice} error=${form.unread} />` : null}
         <div class="actions">
           <button type="button" class="btn" onClick=${onClose}>Close</button>
           ${onRemove ? html`<button type="button" class="btn danger" onClick=${onRemove}>Remove</button>` : null}

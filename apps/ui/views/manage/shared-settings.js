@@ -1,48 +1,54 @@
 // Shared settings: machines, roles, projects, favourites and paired devices that every machine
 // keeps a copy of. Shows only what differs, and settles it.
 
-import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
+import { html, useEffect, useState } from '../../vendor/preact-htm.js';
+import { plainErrorMessage } from '../../lib/errors.js';
 import { documentTitle, joinNames, summarizeSync, syncArgs, syncConsequence, syncFailures } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
-import { sayLate } from '../kept.js';
+import { Outcome } from '../connection-parts.js';
+import { keepState, sayLate } from '../kept.js';
 import { Gaps, Headline, Waiting } from './parts.js';
 
-export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
+/** By machine, how it stands and what runs: `{ sum, error, failures, busy }`. */
+const works = keepState();
+/** Counts the looks: an answer that a later one overtook is from before the last change. */
+let looks = 0;
+
+export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
   const node = nodeInfo?.node;
-  const [sum, setSum] = useState(null);
-  const [error, setError] = useState(null);
-  const [failures, setFailures] = useState([]);
-  const [busy, setBusy] = useState('look');
+  const { sum = null, error = null, failures = [], busy = null } = works.use(node, (state) => Boolean(state.busy));
+  const put = (change) => works.patch(node, change);
   const [choosing, setChoosing] = useState(null);
-  const alive = useRef(true);
-  useEffect(() => () => {
-    alive.current = false;
-  }, []);
 
   async function look() {
+    const mine = ++looks;
     const result = await link.call('fleet.sync', { direction: 'status' }, { on: node });
     const next = summarizeSync(result);
-    if (alive.current) setSum(next);
+    if (mine === looks) put({ sum: next });
     return next;
   }
+  /** Does `work`, which returns the copies that failed, and looks again. One thing at a time. */
   async function act(id, work) {
-    setBusy(id);
-    setError(null);
+    const { busy: before } = works.get(node);
+    if (before && (before !== 'look' || id === 'look')) return;
+    put({ busy: id, error: null, failures: [] });
+    let failed = [];
+    let broke = null;
     try {
-      await work();
+      failed = await work();
     } catch (err) {
-      if (alive.current) setError(err);
-      else if (id !== 'look') sayLate('The settings were not made the same.', err);
-    } finally {
-      if (alive.current) setBusy(null);
+      broke = err;
     }
-  }
-  async function refresh() {
-    await act('look', async () => {
-      setFailures([]);
-      await look();
+    const why = broke || failed[0]?.error;
+    if (why && !works.watched(node)) sayLate('The settings were not made the same.', why);
+    await look().catch((err) => {
+      broke = broke || err;
     });
+    // A look that was under way when something else began has nothing more to say.
+    if (works.get(node).busy === id) put({ busy: null, error: broke, failures: failed });
+    if (id !== 'look') onRefreshFleet?.();
   }
+  const refresh = () => act('look', () => []);
   useEffect(() => {
     refresh();
   }, [link, node]);
@@ -63,9 +69,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConf
       const documents = rows.filter((r) => r.move === 'send').map((r) => r.document);
       if (documents.length) failed.push(...(await copy(machine, documents, 'send')));
     }
-    if (alive.current) setFailures(failed);
-    await look();
-    onRefreshFleet?.();
+    return failed;
   }
 
   function ask(title, consequences, label, work) {
@@ -83,12 +87,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConf
   }
 
   function settleOne(machine, row, move, options) {
-    return act(`${machine}:${row.document}`, async () => {
-      const failed = await copy(machine, [row.document], move, options);
-      if (alive.current) setFailures(failed);
-      await look();
-      onRefreshFleet?.();
-    });
+    return act(`${machine}:${row.document}`, () => copy(machine, [row.document], move, options));
   }
   function settle(machine, row, move) {
     const [from, to] = move === 'get' ? [machine, sum.here] : [sum.here, machine];
@@ -103,11 +102,13 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, onRequestConf
 
   return html`
     <div class="manage">
-      ${error ? html`<${Notice} error=${error} onRetry=${refresh} />` : null}
-      ${failures.map(
-        (f) => html`<${Notice} key=${`${f.machine}:${f.document}`}
-          title=${`${documentTitle(f.document)} on ${f.machine} stayed as it was`} message=${f.error.message} hint=${f.error.hint} />`,
-      )}
+      <${Outcome} of=${error || failures[0]}>
+        ${error ? html`<${Notice} error=${error} onRetry=${refresh} />` : null}
+        ${failures.map(
+          (f) => html`<${Notice} key=${`${f.machine}:${f.document}`}
+            title=${`${documentTitle(f.document)} on ${f.machine} stayed as it was`} hint=${plainErrorMessage(f.error, '', { technical })} technical=${true} />`,
+        )}
+      <//>
       ${alone
         ? html`<div class="empty">Settings are shared once there is a second machine.</div>`
         : sum

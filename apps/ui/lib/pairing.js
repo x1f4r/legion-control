@@ -378,11 +378,12 @@ export function createPairingController({
           notice: null,
         });
         if (!onScreen && typeof onBackgroundOutcome === 'function') {
+          const words = describePairFailure(err, { node });
           onBackgroundOutcome({
             kind: 'error',
-            error: err,
+            error: words ? { message: [words.title, words.hint].join('. ') } : err,
             node: node || err?.machine || '',
-            retryable: Boolean(trimmed),
+            retryable: !words || words.retry,
             startedScreen: screen,
           });
         }

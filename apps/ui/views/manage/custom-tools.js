@@ -1,6 +1,6 @@
 // Your tools: commands saved under a name, which every door of Legion can then run.
 
-import { html, useState } from '../../vendor/preact-htm.js';
+import { html, useRef, useState } from '../../vendor/preact-htm.js';
 import { buildToolDefinition, parseAsks, toolDisplayName, toToolName } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
 import { ToolDetail } from '../tools.js';
@@ -24,6 +24,7 @@ export function CustomToolsScreen(props) {
   const [running, setRunning] = useState(null);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState(null);
+  const asked = useRef(null);
 
   if (waiting) return html`<div class="manage"><${Waiting}>Reading your tools…<//></div>`;
 
@@ -33,23 +34,30 @@ export function CustomToolsScreen(props) {
   const empty = groups.length === 0 && [...reads.values()].some((r) => r.value);
   const places = [...reads.keys()].filter((m) => mayUse(props, m, 'ext.define'));
 
-  async function open(machine, tool) {
+  /** Asks for what a sheet shows. Only the tool pressed last opens one, and its row says a failure. */
+  async function ask(machine, name, work) {
+    const mine = `${machine}:${name}`;
+    asked.current = mine;
     setError(null);
     try {
+      const show = await work();
+      if (asked.current !== mine) return;
+      asked.current = null;
+      show();
+    } catch (err) {
+      if (asked.current === mine) setError({ id: mine, err });
+    }
+  }
+  const open = (machine, tool) =>
+    ask(machine, tool.name, async () => {
       const entry = await capsStore.ensure(machine, { force: !capsStore.hasToolInCatalog(machine, tool.name) });
-      setRunning({ machine, tool, spec: entry.toolMap.get(tool.name) || null });
-    } catch (err) {
-      setError(err);
-    }
-  }
-  async function edit(machine, name) {
-    setError(null);
-    try {
-      setEditing({ machine, shown: await link.call('ext.show', { name }, { on: machine }) });
-    } catch (err) {
-      setError(err);
-    }
-  }
+      return () => setRunning({ machine, tool, spec: entry.toolMap.get(tool.name) || null });
+    });
+  const edit = (machine, name) =>
+    ask(machine, name, async () => {
+      const shown = await link.call('ext.show', { name }, { on: machine });
+      return () => setEditing({ machine, shown });
+    });
   async function changed(machine) {
     capsStore.invalidate(machine);
     await reload([machine]);
@@ -57,7 +65,6 @@ export function CustomToolsScreen(props) {
 
   return html`
     <div class="manage">
-      ${error ? html`<${Notice} error=${error} />` : null}
       ${groups.map(
         ({ machine, tools, broken }) => html`
           <section key=${machine}>
@@ -71,6 +78,7 @@ export function CustomToolsScreen(props) {
                       <span class="sub wrap">${t.description}</span>
                     </span>
                   </button>
+                  ${error?.id === `${machine}:${t.name}` ? html`<${Notice} error=${error.err} />` : null}
                 `,
               )}
               ${broken.map(
@@ -93,7 +101,10 @@ export function CustomToolsScreen(props) {
         : null}
       ${places.length > 0
         ? html`<div class=${empty ? 'manage-actions centred' : 'manage-actions'}>
-            <button type="button" class="btn primary" onClick=${() => setEditing({ machine: places.includes(nodeInfo?.node) ? nodeInfo.node : places[0], shown: null })}>New tool</button>
+            <button type="button" class="btn primary" onClick=${() => {
+              asked.current = null;
+              setEditing({ machine: places.includes(nodeInfo?.node) ? nodeInfo.node : places[0], shown: null });
+            }}>New tool</button>
           </div>`
         : null}
       <${Gaps} machines=${machines} reads=${reads} pending=${pending} onRetry=${reload} />

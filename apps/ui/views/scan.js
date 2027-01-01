@@ -23,6 +23,8 @@ function ScanSheet({ readFrame, openImage, onDone }) {
   const [live, setLive] = useState(false);
   const [note, setNote] = useState('');
   const [problem, setProblem] = useState('');
+  // Kept apart from what the camera sees, which changes with every look.
+  const [imageProblem, setImageProblem] = useState('');
   const [fromImage, setFromImage] = useState('');
   const doneRef = useRef(onDone);
   doneRef.current = onDone;
@@ -91,11 +93,12 @@ function ScanSheet({ readFrame, openImage, onDone }) {
   }, [camera, fromImage, readFrame]);
 
   async function pickImage() {
+    setImageProblem('');
     try {
       const invite = await openImage();
       if (invite) setFromImage(invite);
     } catch (error) {
-      if (error?.code !== 'cancelled') setNote(error?.message || 'Could not read the image.');
+      if (error?.code !== 'cancelled') setImageProblem(error?.message || 'Could not read the image.');
     }
   }
 
@@ -117,7 +120,7 @@ function ScanSheet({ readFrame, openImage, onDone }) {
       <div class=${live && !problem ? 'scan-view live' : 'scan-view'}>
         <video ref=${videoRef} muted playsinline aria-label="Camera"></video>
         ${problem ? html`<p role="alert">${problem}</p>` : html`<i class="scan-frame" aria-hidden="true"></i>`}
-        <span class="scan-note" role="status">${note}</span>
+        <span class="scan-note" role="status">${imageProblem || note}</span>
       </div>
       ${cameras.length > 1
         ? html`

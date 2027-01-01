@@ -5,6 +5,8 @@ import { html, useCallback, useEffect, useLayoutEffect, useRef, useState } from 
 import { describeGaps, joinNames, unexplainedFailures } from '../../lib/manage.js';
 import { extractInviteRoles, normalizeNodeRoles, parsePolicyForInvite, splitRoleDescription } from '../../lib/settings.js';
 import { Notice, Sheet } from '../common.js';
+import { Outcome } from '../connection-parts.js';
+import { sayLate } from '../kept.js';
 
 const AT_ONCE = 6;
 
@@ -16,6 +18,7 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
   const [reads, setReads] = useState(() => new Map());
   const alive = useRef(true);
   const asked = useRef(new Set());
+  const turns = useRef(new Map());
   const latest = useRef(null);
   latest.current = { capsStore, tool, args, optional };
   useEffect(() => () => {
@@ -37,13 +40,15 @@ export function useFleetRead({ capsStore, machines, tool, args, optional, onRegi
       while (queue.length > 0) {
         const name = queue.shift();
         const { capsStore: store, tool: toolName, args: toolArgs, optional: drop } = latest.current;
+        // An answer that was overtaken is from before the last change, so only the newest counts.
+        const turn = (turns.current.get(name) || 0) + 1;
+        turns.current.set(name, turn);
         put(name, { busy: true });
-        try {
-          const { value } = await store.call(toolName, toolArgs || {}, { on: name, optional: drop || [] });
-          put(name, { busy: false, value, error: null });
-        } catch (error) {
-          put(name, { busy: false, error });
-        }
+        const read = await store.call(toolName, toolArgs || {}, { on: name, optional: drop || [] }).then(
+          ({ value }) => ({ value, error: null }),
+          (error) => ({ error }),
+        );
+        if (turns.current.get(name) === turn) put(name, { busy: false, ...read });
       }
     }
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, queue.length) }, worker));
@@ -154,23 +159,24 @@ export function FormSheet({ title, submit, onSubmit, onClose, children, ready = 
       await onSubmit();
     } catch (err) {
       if (alive.current) setError(err);
+      else sayLate('That was not saved.', err);
     } finally {
       if (alive.current) setBusy(false);
     }
   }
   return html`
-    <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet">
+    <${Sheet} title=${title} onClose=${busy ? () => {} : onClose} className="manage-sheet manage-form">
       <form ref=${form} onSubmit=${send} noValidate>
-        ${children}
-        <div class="manage-foot">
-          ${error ? html`<${Notice} error=${error} />` : null}
-          <div class="actions">
-            <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
-            <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || !ready}
-              aria-busy=${busy ? 'true' : undefined}>
-              ${submit}
-            </button>
-          </div>
+        <div class="manage-fields">
+          ${children}
+          <${Outcome} of=${error}><${Notice} error=${error} /><//>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
+          <button type="submit" class=${danger ? 'btn danger' : 'btn primary'} disabled=${busy || !ready}
+            aria-busy=${busy ? 'true' : undefined}>
+            ${submit}
+          </button>
         </div>
       </form>
     <//>
@@ -216,6 +222,18 @@ export function SelectField({ label, value, options, onChange }) {
   `;
 }
 
+/** Which machine a screen is about. The chosen one stays in the list when it goes off. */
+export function MachineSelect({ names, value, every = false, onChange }) {
+  const shown = [...new Set([...names, value].filter(Boolean))];
+  if (shown.length < 2 && !(every && value)) return null;
+  return html`
+    <select class="input plain" aria-label="Machine" value=${value} onChange=${(e) => onChange(e.currentTarget.value)}>
+      ${every ? html`<option value="">Every machine</option>` : null}
+      ${shown.map((name) => html`<option key=${name} value=${name}>${name}</option>`)}
+    </select>
+  `;
+}
+
 /** One choice out of a few that each need a line of explanation. */
 export function ChoiceList({ label, options, value, onChange }) {
   const [name] = useState(() => `manage-choice-${++fieldCount}`);
@@ -240,6 +258,7 @@ export function ChoiceList({ label, options, value, onChange }) {
 /** The roles this device may hand out on `machine`, weakest first as the node lists them. */
 export function useRoles({ link, machine, tools }) {
   const [state, setState] = useState({ machine: null, roles: null, error: null });
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
     (async () => {
@@ -260,11 +279,12 @@ export function useRoles({ link, machine, tools }) {
     return () => {
       live = false;
     };
-  }, [link, machine]);
+  }, [link, machine, attempt]);
   const current = state.machine === machine ? state : { roles: null, error: null };
   return {
     error: current.error,
     roles: current.roles,
+    readRoles: () => setAttempt((n) => n + 1),
     // The same words as where a paired device gets its access.
     options: (current.roles || []).map((r) => {
       const { title, detail } = splitRoleDescription(r.description, r.name);

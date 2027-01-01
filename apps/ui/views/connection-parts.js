@@ -1,6 +1,6 @@
 // What the pages under Settings > Connections are built from.
 
-import { html } from '../vendor/preact-htm.js';
+import { html, useLayoutEffect, useRef } from '../vendor/preact-htm.js';
 import { routeHref } from '../lib/route.js';
 import { splitRoleDescription } from '../lib/settings.js';
 
@@ -16,6 +16,15 @@ export function findTool(tools, name, allowedSet = null) {
 }
 
 // ── Shared pieces ────────────────────────────────────────────────────────────────────────────
+
+/** What came of a press, brought into view each time `of` changes: the button can be a screen away. */
+export function Outcome({ of, children }) {
+  const ref = useRef(null);
+  useLayoutEffect(() => {
+    if (of) ref.current.scrollIntoView({ block: 'nearest' });
+  }, [of]);
+  return of ? html`<div ref=${ref}>${children}</div>` : null;
+}
 
 /** Names and values. `rows` are `[name, value, { mono }]`; empty values are left out. */
 export function Facts({ rows }) {

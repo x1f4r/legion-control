@@ -1,11 +1,12 @@
 // Settings: connections, appearance, the machine list and updates. On a phone they are one page to
 // scroll, with only Connections behind a row; in a wide window they are a list and a pane.
 
-import { html, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
 import { CopyButton, Notice } from './common.js';
 import { Facts, ValueRow } from './connection-parts.js';
 import { ConnectionsPage } from './connections.js';
+import { sayLate } from './kept.js';
 import { ManageScreen } from '../lazy.js';
 import { SplitView } from './split-view.js';
 import { findActionById, hasManageScreen } from '../lib/actions.js';
@@ -46,11 +47,11 @@ function ChoiceRow({ name, options, value, onChange }) {
   `;
 }
 
-function SwitchRow({ name, checked, onChange }) {
+function SwitchRow({ name, checked, disabled = false, onChange }) {
   return html`
     <label class="row switch row-switch">
       <span class="title">${name}</span>
-      <input type="checkbox" checked=${Boolean(checked)} onChange=${(e) => onChange(e.target.checked)} />
+      <input type="checkbox" checked=${Boolean(checked)} disabled=${disabled} onChange=${(e) => onChange(e.target.checked)} />
     </label>
   `;
 }
@@ -157,6 +158,12 @@ function hasUpdater(link, updateState) {
   );
 }
 
+const NOT_DONE = {
+  install: 'The update was not installed.',
+  check: 'Legion could not look for an update.',
+  auto: 'Automatic updates were not changed.',
+};
+
 function UpdateSettings({
   link,
   nodeInfo,
@@ -170,6 +177,10 @@ function UpdateSettings({
 }) {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState(null);
+  const shown = useRef(true);
+  useEffect(() => () => {
+    shown.current = false;
+  }, []);
   const updater = hasUpdater(link, updateState);
   const summary = describeUpdateSummary(updater ? updateState : null, {
     doorKind: updater ? 'app' : link?.kind || 'http',
@@ -185,7 +196,8 @@ function UpdateSettings({
     try {
       await work();
     } catch (err) {
-      setError(err);
+      if (shown.current) setError(err);
+      else sayLate(NOT_DONE[what], err);
     } finally {
       setBusy('');
     }
@@ -262,6 +274,7 @@ function UpdateSettings({
             <${SwitchRow}
               name="Update automatically"
               checked=${updateState?.auto_update}
+              disabled=${Boolean(busy)}
               onChange=${(on) => run('auto', onSetAutoUpdate && (() => onSetAutoUpdate(on)))}
             />
           `

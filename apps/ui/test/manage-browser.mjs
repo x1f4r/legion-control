@@ -343,10 +343,92 @@ manageTest('the buttons of a long form stay in view', { viewport: { width: 320, 
   await page.waitForTimeout(400);
   const save = await sheet.locator('button[type="submit"]').boundingBox();
   assert.ok(save.y + save.height <= 568, JSON.stringify(save));
-  const room = await sheet.evaluate((el) => {
-    el.scrollTop = el.scrollHeight;
-    const last = [...el.querySelectorAll('form > :not(.manage-foot)')].at(-1).getBoundingClientRect();
-    return el.querySelector('.manage-foot').getBoundingClientRect().top - last.bottom;
+  // Every field that gets the focus is between the title and the buttons, also once the reason a
+  // save failed takes room of its own. Of a tall one that is the line with the caret.
+  const hidden = () =>
+    sheet.evaluate((el) => {
+      const from = el.querySelector('.manage-fields').getBoundingClientRect().top;
+      const to = el.querySelector('form > .actions').getBoundingClientRect().top;
+      return [...el.querySelectorAll('.manage-fields :is(input, textarea)')].filter((field) => {
+        field.focus();
+        const box = field.getBoundingClientRect();
+        return box.top < from || Math.min(box.bottom, box.top + 40) > to;
+      }).length;
+    });
+  assert.equal(await hidden(), 0);
+  await sheet.locator('input[type="text"]').nth(0).fill('site.build');
+  await sheet.locator('input[type="text"]').nth(1).fill('Builds it');
+  await sheet.locator('textarea').fill('make build');
+  await fail(page, 'ext.define');
+  await button('Save', sheet).click();
+  await sheet.locator('.notice').waitFor();
+  assert.equal(await hidden(), 0);
+});
+
+manageTest('coming back from a file finds the search and the machine it was for', {}, async ({ page, open, button }) => {
+  await open('text-search/tower');
+  await page.locator('.manage select').selectOption('');
+  await page.getByPlaceholder('Words in a file').fill('menu');
+  await button('Search', page.locator('.manage')).click();
+  await page.locator('.manage mark').first().waitFor();
+  const before = await page.locator('.manage section').allTextContents();
+  await go(page, '#/settings/about');
+  await page.locator('.manage').waitFor({ state: 'detached' });
+  await page.goBack();
+  await page.locator('.manage mark').first().waitFor();
+  assert.equal(await page.locator('.manage select').inputValue(), '');
+  assert.deepEqual(await page.locator('.manage section').allTextContents(), before);
+});
+
+manageTest('a repair that fails after its screen was left is said', {}, async ({ page, open, button }) => {
+  await open('checkup');
+  await holdAnswer(page, 'svc.start');
+  await button('Start: Browser access on tower').click();
+  await go(page, '#/settings/about');
+  await page.locator('.manage').waitFor({ state: 'detached' });
+  await fail(page, 'svc.start');
+  await letAnswer(page);
+  await page.locator('.toast-banner.error', { hasText: 'Browser access on tower was not repaired.' }).waitFor();
+});
+
+manageTest('a failed save is said where the person is, not a screen above', {}, async ({ page, open, button }) => {
+  await open('checkup');
+  await page.setViewportSize({ width: 320, height: 568 });
+  await go(page, '#/settings/connections');
+  await page.getByRole('link', { name: /Work laptop/ }).click();
+  await page.getByLabel('Name').fill('Desk laptop');
+  await fail(page, 'device.set');
+  await button('Save').click();
+  const reason = page.locator('.settings-page .notice');
+  await reason.waitFor();
+  const { top, bottom } = await reason.evaluate((el) => el.getBoundingClientRect().toJSON());
+  assert.ok(top >= 0 && bottom <= 568, `the reason is at ${top} to ${bottom}`);
+});
+
+manageTest('asking one machine again does not drop one that has not answered yet', {}, async ({ page, open, button }) => {
+  await open('text-search');
+  await fail(page, 'pi:fs.grep');
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = ({ tool, on }) => (tool === 'fs.grep' && on === 'studio' ? new Promise(() => {}) : null);
   });
-  assert.ok(room >= 0, `${room}`);
+  await page.getByPlaceholder('Words in a file').fill('menu');
+  await button('Search', page.locator('.manage')).click();
+  await page.locator('.manage .notice').waitFor();
+  await page.evaluate(() => {
+    window.__LEGION_MOCK_CALL_GATE__ = null;
+  });
+  await button('Try again').click();
+  await page.locator('.manage section .label', { hasText: 'studio' }).waitFor();
+});
+
+manageTest('no token is made before the names a machine has are known', {}, async ({ page, open, button }) => {
+  await open('checkup');
+  await fail(page, 'token.list');
+  await go(page, '#/settings/tokens');
+  // A name that is taken would change what the token with that name may do.
+  await page.locator('.manage .notice').waitFor();
+  assert.equal(await button('Make a token').count(), 0);
+  await fail(page);
+  await button('Try again').click();
+  await button('Make a token').waitFor();
 });

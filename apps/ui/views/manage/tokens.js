@@ -26,7 +26,8 @@ export function TokensScreen(props) {
     .map(([machine, read]) => ({ machine, tokens: read.value?.tokens || [] }))
     .filter((g) => g.tokens.length > 0);
   const empty = groups.length === 0 && [...reads.values()].some((r) => r.value);
-  const places = [...reads.keys()].filter((m) => mayUse(props, m, 'token.add'));
+  // Making one sets what its name may do, so it waits until the names a machine already has are known.
+  const places = [...reads].filter(([m, read]) => read.value && mayUse(props, m, 'token.add')).map(([m]) => m);
 
   function remove(machine, token) {
     onRequestConfirm({
@@ -95,7 +96,7 @@ function TokenForm({ link, tools, places, node, taken, onClose, onDone }) {
   const [name, setName] = useState('');
   const [lasts, setLasts] = useState('30');
   const [role, setRole] = useState(null);
-  const { roles, options, error } = useRoles({ link, machine, tools });
+  const { roles, options, error, readRoles } = useRoles({ link, machine, tools });
   const chosen = (roles || []).some((r) => r.name === role) ? role : roles?.[0]?.name || null;
   const problem = (taken[machine] || []).includes(name) ? `${machine} already has a token called ${name}` : null;
 
@@ -125,7 +126,7 @@ function TokenForm({ link, tools, places, node, taken, onClose, onDone }) {
         </div>
       </div>
       ${error
-        ? html`<${Notice} error=${error} />`
+        ? html`<${Notice} error=${error} onRetry=${readRoles} />`
         : roles
           ? html`<${ChoiceList} label="May" options=${options} value=${chosen} onChange=${setRole} />`
           : html`<${Waiting}>Reading the roles…<//>`}
