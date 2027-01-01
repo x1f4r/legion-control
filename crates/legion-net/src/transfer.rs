@@ -2569,17 +2569,19 @@ impl Transfer<'_> {
     }
 
     /// What is at `end`, with the hash of a file, and with its blocks too if they are to be compared.
-    /// They only serve to send less, so a node that has no such operation, or does not get its answer
-    /// across, is asked without.
+    /// They only serve to send less: an older node says nothing of them, and one that does not get
+    /// its answer across is asked without.
     async fn look(
         &self,
         end: &End,
         mut header: Value,
         compare: bool,
     ) -> Result<(StatReply, HashSet<String>), ErrorBody> {
+        header["op"] = json!("stat");
         header["path"] = json!(end.path);
+        header["checksum"] = json!(true);
         if compare {
-            header["op"] = json!("stat_blocks");
+            header["blocks"] = json!(true);
             let mut conn = self.open(end, header.clone()).await?;
             let answer = conn.first().await;
             let caps = conn.capabilities.clone();
@@ -2595,19 +2597,15 @@ impl Transfer<'_> {
                     let of_blocks = matches!(
                         error.code,
                         // The last is what a relay says of a node that closed without an answer.
-                        ErrorCode::Unsupported
-                            | ErrorCode::Timeout
-                            | ErrorCode::Failed
-                            | ErrorCode::Unreachable
+                        ErrorCode::Timeout | ErrorCode::Failed | ErrorCode::Unreachable
                     );
                     if !(greeted && of_blocks) {
                         return Err(error);
                     }
                 }
             }
+            header["blocks"] = json!(false);
         }
-        header["op"] = json!("stat");
-        header["checksum"] = json!(true);
         self.request_with_caps(end, header, &[]).await
     }
 

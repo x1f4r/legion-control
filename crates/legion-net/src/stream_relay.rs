@@ -1635,7 +1635,7 @@ async fn relay_read_or_control<W: Write>(
     }
 
     let longest_reply = match inner_op {
-        Op::Blocks { .. } | Op::StatBlocks { .. } => MAX_BLOCKS_LINE,
+        Op::Blocks { .. } | Op::Stat { blocks: true, .. } => MAX_BLOCKS_LINE,
         _ => MAX_REPLY_LINE,
     };
     let first_reply = read_downstream_reply_forwarding_busy(
@@ -1736,7 +1736,7 @@ async fn relay_read_or_control<W: Write>(
     };
 
     let outcome: Result<(), ErrorBody> = match inner_op {
-        Op::StatBlocks { .. } | Op::Blocks { .. } => {
+        Op::Blocks { .. } | Op::Stat { blocks: true, .. } => {
             pass_on_checked(&first_raw, host, auth_check, output).await
         }
         Op::Stat { .. }
