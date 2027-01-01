@@ -368,7 +368,7 @@ filesTabTest(
     await sendSheet.waitFor({ state: 'hidden' });
     // Non-blocking toast confirms transfer started while user remains free to browse (no em-dash).
     const copyToast = page.locator('.toast-banner', {
-      hasText: 'Copying 2 items to pi. Watch progress in Activity.',
+      hasText: 'Copying 2 items to pi.',
     });
     await copyToast.waitFor();
     assert.ok(!(await copyToast.innerText()).includes('—'), 'Toast wording must not contain an em-dash');
@@ -1051,7 +1051,7 @@ browserTest(
         await tracker.waitForLocator(uploadToast, 'upload toast banner');
         const uploadText = await uploadToast.innerText();
         assert.ok(
-          uploadText.includes('Uploading to tower. Watch progress in Activity.'),
+          uploadText.includes('Uploading to tower.'),
           `Unexpected upload toast text: ${uploadText}`,
         );
         assert.ok(!uploadText.includes('—'), `Upload toast must not contain an em-dash: ${uploadText}`);
@@ -1084,7 +1084,7 @@ browserTest(
         await tracker.waitForLocator(dlToast, 'download toast banner');
         const dlText = await dlToast.innerText();
         assert.ok(
-          dlText.includes('Downloading Passport.pdf. Watch progress in Activity.'),
+          dlText.includes('Downloading Passport.pdf.'),
           `Unexpected download toast text: ${dlText}`,
         );
         assert.ok(!dlText.includes('—'), `Download toast must not contain an em-dash: ${dlText}`);
@@ -1116,7 +1116,7 @@ browserTest(
         await sendSheet.getByRole('button', { name: 'Copy to pi' }).click();
         await sendSheet.waitFor({ state: 'hidden' });
         const sendToast = page.locator('.toast-banner', {
-          hasText: 'Copying Passport.pdf to pi. Watch progress in Activity.',
+          hasText: 'Copying Passport.pdf to pi.',
         });
         await tracker.waitForLocator(sendToast, 'send-to toast banner');
         await assertToastDoesNotCoverFirstRow(page, 'narrow send-to toast');
@@ -1178,7 +1178,7 @@ browserTest(
       await page.locator('.dock button[aria-label="More"]').click();
       await page.locator('.sheet button.row', { hasText: /Add from this/ }).click();
       await tracker.waitForLocator(
-        page.locator('.toast-banner', { hasText: 'Uploading to tower. Watch progress in Activity.' }),
+        page.locator('.toast-banner', { hasText: 'Uploading to tower.' }),
         'upload started toast',
       );
       const toastShownAt = Date.now();
@@ -1201,7 +1201,7 @@ browserTest(
       await page.locator('.dock button[aria-label="More"]').click();
       await page.locator('.sheet button.row', { hasText: /Add from this/ }).click();
       await tracker.waitForLocator(
-        page.locator('.toast-banner', { hasText: 'Uploading to tower. Watch progress in Activity.' }),
+        page.locator('.toast-banner', { hasText: 'Uploading to tower.' }),
         'failing upload started toast',
       );
       const failToast = page.locator('.toast-banner.error', {
@@ -1232,7 +1232,7 @@ browserTest(
         await widePage.locator('.files-wide-tools button[aria-label="More"]').click();
         await widePage.locator('.sheet button.row', { hasText: /Add from this/ }).click();
         await tracker.waitForLocator(
-          widePage.locator('.toast-banner', { hasText: 'Uploading to tower. Watch progress in Activity.' }),
+          widePage.locator('.toast-banner', { hasText: 'Uploading to tower.' }),
           'wide upload toast banner',
         );
         await assertToastDoesNotCoverFirstRow(widePage, 'wide upload toast');

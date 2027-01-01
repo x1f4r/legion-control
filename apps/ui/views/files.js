@@ -5010,9 +5010,14 @@ export function FilesView({
         }
         onToast(
           list.length === 1
-            ? `Downloading ${list[0].name || baseFileName(list[0].path)}. Watch progress in Activity.`
-            : `Downloading ${list.length} items. Watch progress in Activity.`,
-          { actionLabel: 'Activity', actionHref: '#/activity', summary: 'Downloading', transferIds },
+            ? `Downloading ${list[0].name || baseFileName(list[0].path)}.`
+            : `Downloading ${list.length} items.`,
+          {
+            // The browser keeps its own list of downloads; they are not in Activity.
+            ...(link?.kind === 'http' ? {} : { actionLabel: 'Activity', actionHref: '#/activity' }),
+            summary: 'Downloading',
+            transferIds,
+          },
         );
       }
     },
@@ -5034,10 +5039,10 @@ export function FilesView({
                 ? [res.id]
                 : [];
           if (onToast) {
-            onToast(`Uploading to ${machine}. Watch progress in Activity.`, {
+            onToast(`Uploading to ${machine}.`, {
               actionLabel: 'Activity',
               actionHref: '#/activity',
-              summary: `Upload → ${machine}`,
+              summary: `Uploading to ${machine}`,
               transferIds,
             });
           }

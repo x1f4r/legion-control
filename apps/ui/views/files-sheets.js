@@ -333,8 +333,8 @@ export function SendToSheet({
           transferIdsPromise,
           message:
             startedNames.length === 1
-              ? `Downloading ${startedNames[0]}. Watch progress in Activity.`
-              : `Downloading ${startedNames.length} items. Watch progress in Activity.`,
+              ? `Downloading ${startedNames[0]}.`
+              : `Downloading ${startedNames.length} items.`,
         });
       }
       return;
@@ -428,7 +428,7 @@ export function SendToSheet({
         kind: 'transfer',
         transferJobsPromise,
         summary: `${verb} to ${destMachine}`,
-        message: `${verb} ${what} to ${destMachine}. Watch progress in Activity.`,
+        message: `${verb} ${what} to ${destMachine}.`,
       });
     }
   }
