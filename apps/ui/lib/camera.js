@@ -1,8 +1,8 @@
 // The camera as a pairing screen needs it: whether there is one, and what it sees as small grey
 // pictures. Reading the code out of them is the native app's work.
 
-/** Longest side of a picture sent for reading. An invite is a dense code, so not much less. */
-const FRAME_SIDE = 960;
+/** Most pixels along one side of what is read. */
+const FRAME_SIDE = 1080;
 const PICKED_KEY = 'legion.camera.v1';
 
 /** True when this page can ask for a camera and the computer has one. */
@@ -16,10 +16,14 @@ export async function hasCamera(nav = navigator) {
   }
 }
 
-/** Size of the picture to read for a camera picture of this size. */
-export function frameSize(width, height, side = FRAME_SIDE) {
-  const scale = Math.min(1, side / Math.max(width, height, 1));
-  return [Math.round(width * scale), Math.round(height * scale)];
+/**
+ * The part of a camera picture to read: the square in its middle, where the frame on screen is, and
+ * the side to draw it at. An invite is a dense code, so its pixels are only given up when there are
+ * more than a camera's usual ones.
+ */
+export function readSquare(width, height, most = FRAME_SIDE) {
+  const side = Math.min(width, height);
+  return { x: (width - side) >> 1, y: (height - side) >> 1, side, size: Math.min(side, most) };
 }
 
 /** One brightness byte for each pixel of an RGBA picture, in base64. */
@@ -70,7 +74,7 @@ export function writePickedCamera(storage, id) {
 
 /** Starts the chosen camera, or any when it is gone or none was chosen. */
 export async function openCamera(id, media = navigator.mediaDevices) {
-  const video = { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'environment' };
+  const video = { width: { ideal: 1920 }, height: { ideal: 1080 }, facingMode: 'environment' };
   if (id) {
     try {
       return await media.getUserMedia({ audio: false, video: { ...video, deviceId: { exact: id } } });

@@ -2382,6 +2382,8 @@ export function createAppLink() {
 
   const link = {
     kind: 'app',
+    // Known here, so that a small window does not make a phone of a computer.
+    deviceNoun: desktopPlatform ? 'computer' : null,
     supportsContent: true,
     supportsContentFor,
     onContentSupportChange,
@@ -2682,9 +2684,12 @@ export function createAppLink() {
         throw formatError(err);
       });
     link.share = {
+      // Said in another way than what an app on a phone gave away.
+      ownFiles: desktopPlatform,
       pending: async () => {
         const held = await shareCall('share_pending');
-        if (!held || held.sent || !desktopPlatform) return held;
+        if (!held?.id) return null;
+        if (held.sent || !desktopPlatform) return held;
         // Files dropped while a folder is open are most likely meant for it.
         const open = parseRoute(window.location.hash);
         const folder = open.section === 'files' && open.view === 'folder' && open.machine && open.path;

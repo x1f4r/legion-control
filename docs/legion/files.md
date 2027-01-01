@@ -534,7 +534,8 @@ The interface's content security policy grows by exactly what this needs: `img-s
   after every piece and at the end; unlike the app there is no BLAKE3 comparison. A folder is one row
   in Activity, and never merges into one of the same name. Closing the page ends its uploads, so the
   browser asks first.
-- **Share to Legion** (Android app): Legion appears in Android's share sheet (an `activity-alias`
+- **Share to Legion** (Android app; desktops hand files over through
+  `transfers/desktop_share.rs`, see [platforms](platforms.md)): Legion appears in Android's share sheet (an `activity-alias`
   for `SEND` and `SEND_MULTIPLE`, no new activity). Everything an intent carries is untrusted: only
   `content:` addresses from another app are taken (never `file:`, never Legion's own provider), at
   most 500 items. Each item is opened at once and its descriptor held, so the send survives the

@@ -1193,6 +1193,12 @@ mod tests {
             desktop.lines().any(|line| line.trim() == "Name=Legion"),
             "desktop template should keep Name=Legion for application launchers"
         );
+        assert!(
+            desktop
+                .lines()
+                .any(|line| line.trim() == "Exec={{exec}} %F"),
+            "desktop template should pass the files of \"Open with\" on"
+        );
         Ok(())
     }
 

@@ -27,6 +27,9 @@ export function createIncoming({
   }
 
   const share = {
+    // Their person's own, not what another app gave away.
+    ownFiles: true,
+
     async pending() {
       if (!held) return null;
       const { id, groups, sent, open } = held;

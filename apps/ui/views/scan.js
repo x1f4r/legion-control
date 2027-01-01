@@ -1,6 +1,6 @@
 // Scanning an invite with the camera of a computer. Phones have a scanner of their own.
 
-import { cameraProblem, frameSize, lumaBase64, openCamera, readPickedCamera, writePickedCamera } from '../lib/camera.js';
+import { cameraProblem, readSquare, lumaBase64, openCamera, readPickedCamera, writePickedCamera } from '../lib/camera.js';
 import { inviteTargetNode } from '../lib/pairing.js';
 import { html, render, useEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Sheet } from './common.js';
@@ -39,12 +39,12 @@ function ScanSheet({ readFrame, openImage, onDone }) {
       const video = videoRef.current;
       if (over || !video) return;
       if (video.videoWidth && !document.hidden) {
-        const [width, height] = frameSize(video.videoWidth, video.videoHeight);
-        canvas.width = width;
-        canvas.height = height;
-        pen.drawImage(video, 0, 0, width, height);
+        const { x, y, side, size } = readSquare(video.videoWidth, video.videoHeight);
+        canvas.width = size;
+        canvas.height = size;
+        pen.drawImage(video, x, y, side, side, 0, 0, size, size);
         try {
-          const seen = await readFrame({ width, height, luma: lumaBase64(pen.getImageData(0, 0, width, height).data) });
+          const seen = await readFrame({ width: size, height: size, luma: lumaBase64(pen.getImageData(0, 0, size, size).data) });
           if (over) return;
           if (seen?.invite) {
             doneRef.current(seen.invite);
@@ -105,7 +105,7 @@ function ScanSheet({ readFrame, openImage, onDone }) {
       <${Sheet} title=${`Pair with ${inviteTargetNode(fromImage) || 'this machine'}?`} onClose=${() => onDone('')}>
         <div class="actions">
           <button type="button" class="btn" onClick=${() => onDone('')}>Cancel</button>
-          <button type="button" class="btn primary full" onClick=${() => onDone(fromImage)}>Pair</button>
+          <button type="button" class="btn primary" onClick=${() => onDone(fromImage)}>Pair</button>
         </div>
       <//>
     `;
@@ -117,13 +117,13 @@ function ScanSheet({ readFrame, openImage, onDone }) {
       <div class=${live && !problem ? 'scan-view live' : 'scan-view'}>
         <video ref=${videoRef} muted playsinline aria-label="Camera"></video>
         ${problem ? html`<p role="alert">${problem}</p>` : html`<i class="scan-frame" aria-hidden="true"></i>`}
+        <span class="scan-note" role="status">${note}</span>
       </div>
-      <p class="scan-note" role="status">${note}</p>
       ${cameras.length > 1
         ? html`
-            <label class="field">
-              <span>Camera</span>
+            <div class="field">
               <select
+                aria-label="Camera"
                 value=${active}
                 onChange=${(e) => {
                   writePickedCamera(storage(), e.target.value);
@@ -132,12 +132,12 @@ function ScanSheet({ readFrame, openImage, onDone }) {
               >
                 ${cameras.map((c, i) => html`<option key=${c.deviceId} value=${c.deviceId}>${c.label || `Camera ${i + 1}`}</option>`)}
               </select>
-            </label>
+            </div>
           `
         : null}
       <div class="actions">
         <button type="button" class="btn" onClick=${() => onDone('')}>Cancel</button>
-        <button type="button" class="btn" onClick=${pickImage}>Open an image</button>
+        <button type="button" class=${problem ? 'btn primary' : 'btn'} onClick=${pickImage}>Open an image</button>
       </div>
     <//>
   `;

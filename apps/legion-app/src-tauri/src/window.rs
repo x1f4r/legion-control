@@ -221,6 +221,9 @@ fn ground(dark: bool) -> Color {
     Color(r, g, b, 0xff)
 }
 
+/// A position on no screen, for a window whose place was never known.
+const NOWHERE: (i32, i32) = (-100_000, -100_000);
+
 /// True on a session where the system does not say where a window is, nor lets it choose.
 fn placeless() -> bool {
     cfg!(target_os = "linux")
@@ -257,9 +260,10 @@ pub(crate) fn prepare<'a>(
     builder
 }
 
-/// Left and top inset of the close button on macOS.
+/// Where the close button sits on macOS: in the middle of the 38 px strip `styles.css` keeps free
+/// (`--titlebar`), as far from the left edge as from the top, and all three over the 76 px rail.
 #[cfg(target_os = "macos")]
-const TRAFFIC_LIGHTS: (f64, f64) = (18.0, 24.0);
+const TRAFFIC_LIGHTS: (f64, f64) = (12.0, 21.0);
 
 /// Puts the new window where it was, in its colours, and shows it.
 pub(crate) fn finish(window: &WebviewWindow) {
@@ -350,11 +354,34 @@ fn remember_soon(window: &WebviewWindow) {
             return;
         };
         memory.settling.store(false, Ordering::Release);
-        remember(&window, &memory);
+        // The size comes from GTK on Linux, which answers on its own thread only.
+        let here = window.clone();
+        let _ = window.run_on_main_thread(move || remember(&here));
     });
 }
 
-fn remember(window: &WebviewWindow, memory: &WindowMemory) {
+/// The size to ask for to get this window again, in logical pixels.
+fn page_size(window: &WebviewWindow) -> Option<(f64, f64)> {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::GtkWindowExt;
+        // With a title bar of its own, as on Wayland, the inner size counts that bar and the shadow,
+        // and the window would grow by them at every start.
+        let (width, height) = window.gtk_window().ok()?.size();
+        Some((f64::from(width), f64::from(height)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let scale = window.scale_factor().ok()?;
+        let size = window.inner_size().ok()?.to_logical::<f64>(scale);
+        Some((size.width, size.height))
+    }
+}
+
+fn remember(window: &WebviewWindow) {
+    let Some(memory) = window.try_state::<WindowMemory>() else {
+        return;
+    };
     if window.is_minimized().unwrap_or(true)
         || window.is_fullscreen().unwrap_or(true)
         || !window.is_visible().unwrap_or(false)
@@ -364,14 +391,21 @@ fn remember(window: &WebviewWindow, memory: &WindowMemory) {
     let maximized = window.is_maximized().unwrap_or(false);
     let place = (!maximized)
         .then(|| {
-            let scale = window.scale_factor().ok()?;
-            let size = window.inner_size().ok()?.to_logical::<f64>(scale);
-            let at = window.outer_position().ok()?;
+            let (width, height) = page_size(window)?;
+            let (x, y) = if placeless() {
+                memory
+                    .get()
+                    .place
+                    .map_or(NOWHERE, |place| (place.x, place.y))
+            } else {
+                let at = window.outer_position().ok()?;
+                (at.x, at.y)
+            };
             Some(Place {
-                x: at.x,
-                y: at.y,
-                width: size.width,
-                height: size.height,
+                x,
+                y,
+                width,
+                height,
             })
         })
         .flatten();
@@ -586,6 +620,14 @@ mod tests {
         assert_eq!(fit(None, &[LAPTOP], DEFAULT), (DEFAULT, Some((360, 160))));
         let small = Some(place(0, 0, 900.0, 600.0));
         assert_eq!(fit(small, &[], DEFAULT), ((900.0, 600.0), None));
+        // From Wayland only the size is known.
+        let size_only = Some(place(NOWHERE.0, NOWHERE.1, 800.0, 600.0));
+        assert_eq!(fit(size_only, &[LAPTOP], DEFAULT).0, (800.0, 600.0));
+        assert!(
+            fit(size_only, &[LAPTOP], DEFAULT)
+                .1
+                .is_some_and(|at| at.0 > 0 && at.1 > 0)
+        );
     }
 
     #[test]

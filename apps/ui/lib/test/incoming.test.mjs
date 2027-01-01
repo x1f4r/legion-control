@@ -37,6 +37,7 @@ function setup(hash = '#/files/tower/~/Photos') {
 
 test('dropped files wait for the share screen, with the open folder as where they most likely go', async () => {
   const { offer, share, shown } = setup();
+  assert.equal(share.ownFiles, true);
   assert.equal(await share.pending(), null);
   offer([]);
   assert.equal(shown(), 0);
