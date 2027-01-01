@@ -37,6 +37,10 @@ needs() {
   done
   ((${#missing[@]} == 0)) || die "not installed: ${missing[*]}"
   [[ -f /sys/fs/cgroup/cgroup.controllers ]] || die "this needs the unified control groups (cgroup v2)"
+  # The kernel loads its modules by itself, but the kernels of some clouds come without this one.
+  if [[ ! -d /sys/module/sch_netem ]] && command -v modprobe >/dev/null && ! modprobe -qn sch_netem; then
+    die "this kernel has no module sch_netem; on Ubuntu it is in the package linux-modules-extra-$(uname -r)"
+  fi
 }
 
 # The line of a profile in profiles.conf: rate, rtt, loss, queue, way.

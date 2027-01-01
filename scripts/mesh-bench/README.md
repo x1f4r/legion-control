@@ -16,7 +16,9 @@ To look around in a network by hand:
     sudo scripts/mesh-bench/net.sh down nat
 
 It takes Linux 5.16 or later with cgroup v2, `iproute2`, `nftables`, `util-linux`, `procps`, `ping` and
-Python 3.10; the cases for ssh also take the OpenSSH client and server, `rsync` and `tar`.
+Python 3.10; the cases for ssh also take the OpenSSH client and server, `rsync` and `tar`. The kernel
+needs the module `sch_netem`, which Ubuntu's kernels for clouds, and with them the runners of GitHub, may
+have only in the package `linux-modules-extra-$(uname -r)`.
 
 ## What is in a network
 
