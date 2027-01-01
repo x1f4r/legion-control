@@ -2702,13 +2702,22 @@ fn stat<W: Write>(
         let hash = checksum && if_size.is_none_or(|size| size == found.len());
         // Derived here, so that whoever asks need not know the size first.
         let block = block_len(found.len());
-        let (entry, read) = busy(output, || {
+        let (entry, mtime, read) = busy(output, || {
+            let list = |checksum| {
+                let options = ManifestOptions {
+                    checksum,
+                    exclude: Vec::new(),
+                };
+                legion_xfer::manifest::build(&path, &options)
+                    .map(|listed| listed.entries.into_iter().next())
+            };
             // A file of one block is hashed as it is without them.
-            look_at_file(&path, hash, || {
+            let read = || {
                 (with_blocks && found.len() > block)
                     .then(|| FileBlocks::read_whole(&path, block).ok().flatten())
                     .flatten()
-            })
+            };
+            look_at_file(hash, list, read)
         })?
         .map_err(xfer_error)?;
         let (blocks, whole) = read.unzip();
@@ -2717,7 +2726,7 @@ fn stat<W: Write>(
             kind: "file".to_owned(),
             size: entry.as_ref().map_or(found.len(), |entry| entry.size),
             mode: entry.as_ref().and_then(|entry| entry.mode),
-            mtime: entry.as_ref().map(|entry| entry.mtime),
+            mtime,
             hash: whole.or(entry.and_then(|entry| entry.hash)),
             block: blocks.as_ref().map(|_| block),
             blocks: blocks.map(|blocks| blocks.hashes),
@@ -2761,39 +2770,33 @@ fn stat<W: Write>(
 /// A file's blocks, and the hash of the whole from the same reading.
 type ReadWhole = (FileBlocks, Hash);
 
-/// What a manifest says of the file at `path`, and what `read` found in it, both of the same state of
-/// the file. When it changed meanwhile, if only its time, it is read once more.
+/// What `list` says of a file, with its hash when asked, the time of what was hashed, and what `read`
+/// found in it. When the file changed while it was read in blocks, if only its time, it is read once
+/// more. One that changes again, or cannot be read in blocks, is hashed without them.
 ///
-/// One that changes again, or cannot be read in blocks, is hashed as it is without them. What is
-/// written to it then shows in the transfer, which checks the size and the hash of what arrived. The
-/// time was looked at before the hash, so it can be too old for the content and never too new, and a
-/// later sync sends the file again instead of leaving it out.
+/// When it changed during that too, nobody knows which time belongs to the hash, and it is given
+/// none. A copy that got the wrong one could pass for another version of the file, and a later sync
+/// would leave it out. Whether size and hash belong together shows in the transfer.
 fn look_at_file(
-    path: &Path,
     hash: bool,
+    mut list: impl FnMut(bool) -> legion_xfer::Result<Option<Entry>>,
     mut read: impl FnMut() -> Option<ReadWhole>,
-) -> legion_xfer::Result<(Option<Entry>, Option<ReadWhole>)> {
-    let list = |checksum| {
-        let options = ManifestOptions {
-            checksum,
-            exclude: Vec::new(),
-        };
-        legion_xfer::manifest::build(path, &options).map(|listed| listed.entries.into_iter().next())
-    };
+) -> legion_xfer::Result<(Option<Entry>, Option<Timestamp>, Option<ReadWhole>)> {
+    let state = |entry: &Option<Entry>| entry.as_ref().map(|entry| (entry.size, entry.mtime));
     for _ in 0..2 {
         // One that grew or shrank under the reading gives nothing either.
         let Some(read) = hash.then(&mut read).flatten() else {
             continue;
         };
         let entry = list(false)?;
-        if entry
-            .as_ref()
-            .is_some_and(|entry| (entry.size, entry.mtime) == (read.0.size, read.0.mtime))
-        {
-            return Ok((entry, Some(read)));
+        if state(&entry) == Some((read.0.size, read.0.mtime)) {
+            return Ok((entry, Some(read.0.mtime), Some(read)));
         }
     }
-    Ok((list(hash)?, None))
+    let entry = list(hash)?;
+    let steady = !hash || state(&list(false)?) == state(&entry);
+    let mtime = entry.as_ref().map(|entry| entry.mtime);
+    Ok((entry, mtime.filter(|_| steady), None))
 }
 
 /// Refuses a block length that no list of hashes is made for.
@@ -5580,42 +5583,58 @@ mod tests {
     };
 
     /// Hashing a big file takes a while. When it changes meanwhile, if only its time, what is said of
-    /// it is what it holds afterwards, with its blocks unless it changes each time it is read.
+    /// it is what it holds afterwards, with its blocks unless it changes each time it is read. Only
+    /// one that changes under the last hash as well has no time, as it may not be that of the hash.
     #[test]
     fn a_file_that_changes_while_its_blocks_are_read_is_still_hashed() {
+        use std::cell::Cell;
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.bin");
         let block = MIN_BLOCK_LEN;
         let old = vec![1; 3 * usize::try_from(block).unwrap()];
-        let touch = |minutes: u64| {
-            let file = fs::File::options().write(true).open(&path).unwrap();
-            let time = SystemTime::now() + Duration::from_secs(60 * minutes);
-            file.set_modified(time).unwrap();
+        let list = |checksum| {
+            let options = ManifestOptions {
+                checksum,
+                exclude: Vec::new(),
+            };
+            legion_xfer::manifest::build(&path, &options).map(|mut listed| listed.entries.pop())
         };
-        // In the last one it grows before its end is read, and there is nothing to say of it.
+        // In `grown` the file grows before its end is read, and there is nothing to say of it.
         for (changes, appended, grown) in [
             (0, "", false),
             (1, "", false),
             (1, "more", false),
+            (1, "more", true),
             (2, "", false),
             (2, "more", false),
-            (1, "more", true),
+            (3, "", false),
         ] {
             fs::write(&path, &old).unwrap();
-            let mut reads = 0u64;
-            let (entry, read) = look_at_file(&path, true, || {
-                let read = FileBlocks::read_whole(&path, block).unwrap();
-                reads += 1;
-                if reads <= changes {
-                    let mut file = fs::File::options().append(true).open(&path).unwrap();
-                    file.write_all(appended.as_bytes()).unwrap();
-                    drop(file);
-                    touch(reads);
-                    if grown {
-                        return None;
-                    }
+            let readings = Cell::new(0);
+            let change = || {
+                readings.set(readings.get() + 1);
+                if readings.get() > changes {
+                    return false;
                 }
-                read
+                let mut file = fs::File::options().append(true).open(&path).unwrap();
+                file.write_all(appended.as_bytes()).unwrap();
+                drop(file);
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                let time = SystemTime::now() + Duration::from_secs(60 * readings.get());
+                file.set_modified(time).unwrap();
+                true
+            };
+            let hashed = |checksum| {
+                let listed = list(checksum);
+                if checksum {
+                    change();
+                }
+                listed
+            };
+            let (entry, mtime, read) = look_at_file(true, hashed, || {
+                let read = FileBlocks::read_whole(&path, block).unwrap();
+                read.filter(|_| !change() || !grown)
             })
             .unwrap();
             let what = format!("{changes} changes, {appended:?} appended, grown {grown}");
@@ -5623,8 +5642,8 @@ mod tests {
             let now = fs::read(&path).unwrap();
             let entry = entry.unwrap();
             assert_eq!(entry.size, now.len() as u64, "{what}");
-            let (after, _) = look_at_file(&path, false, || None).unwrap();
-            assert_eq!(entry.mtime, after.unwrap().mtime, "{what}");
+            let after = list(false).unwrap().unwrap().mtime;
+            assert_eq!(mtime, (changes < 3).then_some(after), "{what}");
             if let Some((blocks, _)) = &read {
                 let whole = FileBlocks::read(&path, block, u64::MAX).unwrap();
                 assert_eq!(blocks.hashes, whole.hashes, "{what}");
