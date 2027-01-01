@@ -92,9 +92,15 @@ export function RoleChoice({ options, value, onChange, disabled = false, showNam
   `;
 }
 
+/** Sentences below each other, as one paragraph of names and rights is hard to check. */
+export const Lines = ({ of }) => of.map((line) => html`<span class="fact-line" key=${line}>${line}</span>`);
+
+/** Comes up under what was chosen, where a form may end, and holds its button back: so it is shown. */
 export function OwnerSwitch({ checked, onChange }) {
+  const ref = useRef(null);
+  useLayoutEffect(() => ref.current.scrollIntoView({ block: 'nearest' }), []);
   return html`
-    <label class="row switch row-switch owner-switch">
+    <label ref=${ref} class="row switch row-switch owner-switch">
       <span class="body">
         <span class="title">Allow full owner access</span>
         <span class="sub wrap">It could also change who may do what, and remove you.</span>

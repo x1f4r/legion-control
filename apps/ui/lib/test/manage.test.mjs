@@ -141,7 +141,8 @@ test('making all the same says every machine something reaches, also by way of t
     pi: { 'policy.toml': 'changed_there', 'devices.toml': 'changed_there', 'projects.toml': 'changed_there' },
   });
   assert.deepEqual(describePlan(planSync(sum), sum), [
-    'Every device paired with pi gets into tower and den.',
+    'Every device paired with pi gets the same access to tower and den.',
+    'A device that was removed on one of them is removed on all.',
     'tower and den follow the roles set on pi.',
     'Projects from pi also go to den.',
   ]);
@@ -164,8 +165,8 @@ test('two different newer copies are left to the person, and lists are joined bo
   const both = syncOf({ pi: { 'devices.toml': 'both', 'favorites.toml': 'both', 'policy.toml': 'both' } });
   assert.deepEqual(both.machines[0].rows.map((r) => r.move), ['join', 'join', 'choose']);
   assert.deepEqual(describePlan(planSync(both), both), [
-    'Every device paired with pi gets into tower.',
-    'Every device paired with tower gets into pi.',
+    'Every device paired with pi gets the same access to tower.',
+    'Every device paired with tower gets the same access to pi.',
     'A device that was removed on one of them is removed on all.',
   ]);
 });
@@ -292,7 +293,6 @@ test('a custom tool is built from plain words and keeps what the form does not s
   assert.deepEqual(again.params, { who: { type: 'integer' } });
 });
 
-test('found words are marked as typed, signs and all', () => {
 test('a command saved as separate words keeps them apart when it is edited', () => {
   const run = ['say', "it's two words", '$HOME', ''];
   const line = toCommandLine(run);
@@ -301,6 +301,7 @@ test('a command saved as separate words keeps them apart when it is edited', () 
   assert.deepEqual(buildToolDefinition({ name: 'x', description: 'x', command: line, effect: 'exec', asks: [] }, { run }).run, run);
 });
 
+test('found words are marked as typed, signs and all', () => {
   assert.deepEqual(splitHits('a (b) A (B)', '(b)').filter((p) => p.hit).map((p) => p.text), ['(b)', '(B)']);
   assert.equal(trimLine(`${'x'.repeat(80)}menu`, 'menu'), `…${'x'.repeat(24)}menu`);
   assert.equal(trimLine('   menu', 'menu'), 'menu');

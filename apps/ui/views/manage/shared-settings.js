@@ -5,7 +5,7 @@ import { html, useEffect, useState } from '../../vendor/preact-htm.js';
 import { plainErrorMessage } from '../../lib/errors.js';
 import { agreedSends, describePlan, describeRename, joinNames, planRow, planSync, readCopies, summarizeSync, syncArgs } from '../../lib/manage.js';
 import { Notice, Sheet } from '../common.js';
-import { Outcome } from '../connection-parts.js';
+import { Lines, Outcome } from '../connection-parts.js';
 import { keepState, sayLate } from '../kept.js';
 import { Gaps, Headline, Waiting } from './parts.js';
 
@@ -82,9 +82,9 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
 
   function ask(id, title, label, plan) {
     const work = () => act(id, () => carryOut(plan));
-    const summary = describePlan(plan, sum).join(' ');
-    if (!summary) return work();
-    return onRequestConfirm({ title, summary, confirmLabel: label, danger: false, onConfirm: work });
+    const lines = describePlan(plan, sum);
+    if (!lines.length) return work();
+    return onRequestConfirm({ title, summary: html`<${Lines} of=${lines} />`, confirmLabel: label, danger: false, onConfirm: work });
   }
   function settle(machine, row) {
     const title = `${ROW_LABELS[row.move]} ${row.title.toLowerCase()}${row.move === 'send' ? ` to ${machine}` : row.move === 'get' ? ` from ${machine}` : ''}?`;
@@ -96,6 +96,8 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
   }
 
   if (!sum && !error) return html`<div class="manage"><${Waiting}>Comparing…<//></div>`;
+  const hasOpenDevices = (machine) =>
+    sum.machines.some((m) => m.machine === machine && m.rows.some((r) => r.document === 'devices.toml'));
   const maySettle = allowedSet ? allowedSet.has('fleet.sync') : true;
   const open = sum ? sum.open : 0;
   const plan = sum ? planSync(sum) : [];
@@ -185,6 +187,7 @@ export function SharedSettingsScreen({ link, nodeInfo, allowedSet, technical, on
               <p>
                 Changed on ${sum.here} and on ${choosing.machine}. The other copy is replaced and kept as a backup.
                 ${choosing.row.document === 'policy.toml' ? ' Both then follow the roles you keep.' : ''}
+                ${choosing.row.document === 'policy.toml' && hasOpenDevices(choosing.machine) ? ' A device that only the other one knows loses its access there until you share the paired devices.' : ''}
                 ${sum.renames[choosing.machine] ? ` If you keep ${sum.here}, ${describeRename(sum.renames[choosing.machine], choosing.machine)}` : ''}
               </p>
               <div class="actions">

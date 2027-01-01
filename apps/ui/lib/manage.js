@@ -316,11 +316,10 @@ export function describePlan(plan, sum) {
       for (const machine of from) receivers.set(machine, [...new Set([...(receivers.get(machine) || []), to])]);
     }
     for (const [from, to] of receivers) lines.push(words(from, joinNames(to), to.length > 1));
-    return receivers.size;
   }
   const of = (document) => plan.filter((c) => c.document === document);
-  const sources = say(of('devices.toml'), (from, to) => `Every device paired with ${from} gets into ${to}.`);
-  if (sources > 1) lines.push('A device that was removed on one of them is removed on all.');
+  say(of('devices.toml'), (from, to) => `Every device paired with ${from} gets the same access to ${to}.`);
+  if (lines.length) lines.push('A device that was removed on one of them is removed on all.');
   say(of('policy.toml'), (from, to, many) => `${to} ${many ? 'follow' : 'follows'} the roles set on ${from}.`);
   for (const document of new Set(plan.map((c) => c.document))) {
     const title = documentTitle(document);
@@ -804,11 +803,11 @@ export function parseAsks(text) {
     .filter(Boolean);
   return [...new Set(names)];
 }
+
 /** A command saved as separate words, as one line that a shell takes apart into the same words. */
 export function toCommandLine(run) {
   return run.map((word) => (/^([\w@%+=:,./-]+|[A-Z]:[\w.\\-]+)$/i.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`)).join(' ');
 }
-
 
 /** Arguments for ext.define, keeping everything of `shown` the form does not offer. */
 export function buildToolDefinition({ name, description, command, effect, asks }, shown = null) {

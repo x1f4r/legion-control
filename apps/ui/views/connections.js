@@ -7,6 +7,7 @@ import { CodeText, Notice, PassingNote, SwipeRow } from './common.js';
 import {
   Facts,
   findTool,
+  Lines,
   LIST_HREF,
   Outcome,
   OwnerSwitch,
@@ -403,14 +404,15 @@ function DevicePage({
     shown.current = false;
   }, []);
 
-  // A device that waits for approval is listed without access. What it gets is on file.
+  // A device that waits for approval is listed without the access it gets. That is on file, or as
+  // listed when it shares its name with something else. `undefined` until read, '' when it cannot be.
   const waits = Boolean(device?.quarantined);
   const [onFile, setOnFile] = useState(undefined);
   useEffect(() => {
     if (!waits) return undefined;
     let live = true;
     link.call('config.read', { document: 'devices.toml' }, { on: node || undefined }).then(
-      (read) => live && setOnFile(recordedDeviceRole(read?.content, device.id)),
+      (read) => live && setOnFile(recordedDeviceRole(read?.content, device.id) || device.role),
       () => live && setOnFile(''),
     );
     return () => {
@@ -444,6 +446,7 @@ function DevicePage({
   const change = buildDeviceSetArgs(device, { name, role, ownerStrength, allowOwner });
 
   const isStrong = (name) => name === 'owner' || Boolean(roles.find((r) => r.name === name)?.ownerStrength);
+  const maybeStrong = isStrong(onFile) || ![NO_ACCESS, ...roles].some((r) => r.name === onFile);
   async function run(what, args) {
     setBusy(what);
     setError(null);
@@ -465,7 +468,7 @@ function DevicePage({
     const now = device.unconfirmed
       ? 'It never finished pairing.'
       : `It loses access to ${alone ? node : 'your machines'}.`;
-    const off = alone || device.unconfirmed ? [] : others.filter((m) => !m.reachable).map((m) => m.name);
+    const off = alone || device.unconfirmed ? [] : others.filter((m) => !m.reachable && !m.asking).map((m) => m.name);
     const more = [
       off.length ? `${joinNames(off)} ${off.length === 1 ? 'is' : 'are'} off and will let it in until settings are shared.` : '',
       isStrong(device.role) ? 'Devices it let in keep their access.' : '',
@@ -504,12 +507,12 @@ function DevicePage({
               ${technical && device.status ? html`<span class="mono">${device.status}</span>` : null}
               ${state.kind === 'approve' && canSet
                 ? html`
-                    ${onFile && isStrong(onFile) ? html`<${OwnerSwitch} checked=${allowOwner} onChange=${setAllowOwner} />` : null}
+                    ${onFile !== undefined && maybeStrong ? html`<${OwnerSwitch} checked=${allowOwner} onChange=${setAllowOwner} />` : null}
                     <div class="actions">
                       <button
                         type="button"
                         class="btn primary small"
-                        disabled=${Boolean(busy) || onFile === undefined || (isStrong(onFile) && !allowOwner)}
+                        disabled=${Boolean(busy) || onFile === undefined || (maybeStrong && !allowOwner)}
                         aria-busy=${busy === 'confirm' ? 'true' : undefined}
                         onClick=${() => run('confirm', { ...buildDeviceRemoveArgs(device), confirm: true })}
                       >
@@ -571,7 +574,7 @@ function DevicePage({
         rows=${[
           !canSet && ['Name', device.name],
           waits
-            ? ['Access once allowed', onFile === '' ? 'What it had before' : onFile && shortAccess(onFile, roleDescriptions)]
+            ? ['Access once allowed', onFile === '' ? 'Could not be read' : onFile && shortAccess(onFile, roleDescriptions)]
             : !canSetRole && ['Access', describeIncomingDevice({ role: device.role }, { roleDescriptions, node }).value],
           ['Paired', device.added ? formatRelativeTime(device.added) : null],
           ['Paired on', device.paired_on && device.paired_on !== node ? device.paired_on : null],
@@ -823,7 +826,7 @@ export function ConnectionsPage({
       const document = 'devices.toml';
       onRequestConfirm({
         title: `Share the device list with ${to}?`,
-        summary: describePlan(planRow(sum, to, { document, move: 'send' }), sum).join(' '),
+        summary: html`<${Lines} of=${describePlan(planRow(sum, to, { document, move: 'send' }), sum)} />`,
         confirmLabel: 'Share',
         danger: false,
         onConfirm: async () => {
@@ -832,7 +835,7 @@ export function ConnectionsPage({
             const said = readCopies(await sync(syncArgs(to, [document], 'send')));
             const failed = said.find((r) => r.bad && r.document);
             if (failed) throw failed.error;
-            setNotice([`${from} shared its device list with ${to}.`, ...said.map((r) => `${r.title}.`)].join(' '));
+            setNotice([`${from} shared its device list with ${to}.`, ...said.flatMap((r) => [`${r.title}.`, r.hint || r.error?.message])].filter(Boolean).join(' '));
             shared = true;
             if (typeof link.learn === 'function') await link.learn().catch(() => {});
             await readAgain();
