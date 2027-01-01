@@ -328,3 +328,16 @@ test('a backslash in a name never becomes a separator on Windows, and stays else
     ['~', '~/trip', '~/trip/..\\..\\empty', '~/trip/day\\1'],
   ]);
 });
+
+test('a name keeps every backslash on Unix, also one in front that hides a parent', async () => {
+  const machine = fakeMachine();
+  const { uploads, settled } = start(machine);
+  const files = [
+    { file: fileOf('x', bytesOf(1)), path: 'folder/\\../file' },
+    { file: fileOf('x', bytesOf(1)), path: '\\..' },
+  ];
+  const { ids } = await uploads.upload({ machine: 'tower', dir: '/home/me', files });
+  for (const id of ids) assert.equal((await settled(id)).error, null);
+  assert.deepEqual([...machine.files.keys()].sort(), ['/home/me/\\..', '/home/me/folder/\\../file']);
+  assert.ok(machine.dirs.has('/home/me/folder/\\..'));
+});

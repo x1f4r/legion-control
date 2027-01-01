@@ -1019,6 +1019,8 @@ export function baseFileName(filePath) {
   if (!filePath || typeof filePath !== 'string') return '';
   if (filePath === '/' || filePath === '~') return filePath;
   if (/^[A-Za-z]:\\?$/.test(filePath)) return filePath.slice(0, 2);
+  // To Unix a backslash is a character like any other.
+  if (/^~?\//.test(filePath)) return filePath.replace(/\/+$/, '').split('/').pop();
   const cleaned = filePath.replace(/[/\\]+$/, '');
   const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
   return idx === -1 ? cleaned : cleaned.slice(idx + 1);
@@ -1043,7 +1045,7 @@ export function parentFilePath(filePath) {
 }
 
 export function joinFilePath(dir, name) {
-  const cleanName = String(name || '').replace(/^[/\\]+/, '');
+  const cleanName = String(name || '').replace(isWindowsPath(dir) ? /^[/\\]+/ : /^\/+/, '');
   if (!dir) return cleanName;
   if (!cleanName) return dir;
   if (isWindowsPath(dir)) {
@@ -1244,11 +1246,13 @@ export function sortDescription({ sort = 'name', order = 'asc' } = {}) {
 }
 
 /**
- * Computes destination path when sending an item to a destination folder.
+ * Computes destination path when sending an item to a destination folder. Windows would read a
+ * backslash in a Unix name as a separator, and `~` may be on Windows.
  */
 export function buildTransferDestination(destDir, sourcePath) {
+  const dir = destDir || '~';
   const name = baseFileName(sourcePath);
-  return joinFilePath(destDir || '~', name);
+  return joinFilePath(dir, dir.startsWith('/') ? name : name.replaceAll('\\', '_'));
 }
 
 /**

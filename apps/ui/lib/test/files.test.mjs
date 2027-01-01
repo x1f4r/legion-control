@@ -405,6 +405,18 @@ test('path helpers, crumbs, and fallback history stepping handle Unix and Window
   assert.equal(joinFilePath('C:\\Users\\me', 'Photos'), 'C:\\Users\\me\\Photos');
   assert.equal(buildTransferDestination('/home/me/Films', '/home/me/Videos/Arrival.mp4'), '/home/me/Films/Arrival.mp4');
 
+  // A backslash separates folders on Windows only. Elsewhere it is part of a name.
+  assert.equal(joinFilePath('/home/me', '\\..'), '/home/me/\\..');
+  assert.equal(joinFilePath('~', '\\a'), '~/\\a');
+  assert.equal(joinFilePath('C:\\Users', '\\me'), 'C:\\Users\\me');
+  assert.equal(baseFileName('/home/me/a\\b.txt'), 'a\\b.txt');
+  assert.equal(baseFileName('/home/me/a\\'), 'a\\');
+  assert.equal(baseFileName('C:/Users/me/'), 'me');
+  assert.equal(buildTransferDestination('/srv', '/home/me/x\\..'), '/srv/x\\..');
+  for (const dir of ['C:\\in', '~']) {
+    assert.equal(buildTransferDestination(dir, '/home/me/..\\..\\x'), joinFilePath(dir, '.._.._x'), dir);
+  }
+
   assert.deepEqual(splitFileCrumbs(null, '\\\\nas\\media\\Films\\2026'), [
     { label: '\\\\nas\\media', path: '\\\\nas\\media' },
     { label: 'Films', path: '\\\\nas\\media\\Films' },
