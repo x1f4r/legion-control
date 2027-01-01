@@ -393,14 +393,16 @@ export function createUploads({
 
   async function sendFolder(job) {
     if (!job.root) {
-      const name = await withFreeName(job.group.name, { folder: true }, (candidate) =>
-        tool(job, 'fs.mkdir', { path: joinFilePath(job.dir, candidate), parents: false }),
-      );
+      const name = await withFreeName(job.group.name, { folder: true }, (candidate) => {
+        checkpoint(job);
+        return tool(job, 'fs.mkdir', { path: joinFilePath(job.dir, candidate), parents: false });
+      });
       job.root = joinFilePath(job.dir, name);
       Object.assign(job.item, { name, path: job.root });
     }
     const made = new Map();
     const folderFor = (parts) => {
+      checkpoint(job);
       const path = parts.reduce(joinFilePath, job.root);
       if (parts.length > 0 && !made.has(path)) made.set(path, ask(job, 'fs.mkdir', { path, parents: true }));
       return Promise.resolve(made.get(path)).then(() => path);
@@ -444,6 +446,7 @@ export function createUploads({
         const name = await send(job, job.group.files[0], job.dir, job.group.name);
         Object.assign(job.item, { name, path: joinFilePath(job.dir, name) });
       }
+      if (job.cancelled) throw CANCELLED;
       job.started = false;
       setState(job, 'done', { bytes_done: job.item.bytes_total });
     } catch (err) {

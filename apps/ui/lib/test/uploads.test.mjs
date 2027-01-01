@@ -390,3 +390,20 @@ test('an upload whose size the machine does not confirm is not done', async () =
     }
   }
 });
+
+test('cancelling a folder makes no further folders, and never ends as done', async () => {
+  for (const blocked of [1, 3]) {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const machine = fakeMachine({ before: (c) => (c.tool === 'fs.mkdir' && c.number === blocked ? held : undefined) });
+    const ended = [];
+    const { uploads, settled } = start(machine, { onSettled: (items) => ended.push(items) });
+    const { id } = await uploads.upload({ machine: 'tower', dir: '~', files: [{ path: 'trip/a/' }, { path: 'trip/b/' }] });
+    while (machine.calls.length < blocked) await new Promise((resolve) => setTimeout(resolve, 1));
+    await uploads.transferControl(id, 'cancel');
+    release();
+    assert.equal((await settled(id)).state, 'cancelled');
+    assert.equal(machine.calls.length, blocked);
+    assert.deepEqual(ended, []);
+  }
+});
