@@ -1,6 +1,6 @@
 // Friendly Actions catalog mapping everyday tasks onto real Legion tools and machine screens.
 
-export const ACTION_GROUPS = ['Power', 'Files', 'Run', 'Projects', 'Services', 'Fleet'];
+export const ACTION_GROUPS = ['Power', 'Files', 'Run', 'Projects', 'Services', 'Fleet', 'Access'];
 
 export const ACTION_DEFS = [
   {
@@ -60,6 +60,15 @@ export const ACTION_DEFS = [
     targetFilter: 'none',
   },
   {
+    id: 'text-search',
+    group: 'Files',
+    title: 'Search in files',
+    summary: 'Find words inside files',
+    tool: 'fs.grep',
+    mode: 'screen',
+    targetFilter: 'none',
+  },
+  {
     id: 'command',
     group: 'Run',
     title: 'Command',
@@ -70,13 +79,13 @@ export const ACTION_DEFS = [
     targetFilter: 'on',
   },
   {
-    id: 'update',
+    id: 'custom-tools',
     group: 'Run',
-    title: 'Update Legion',
-    summary: 'Get the latest version',
-    tool: 'meta.update',
-    mode: 'tool',
-    targetFilter: 'on',
+    title: 'Your tools',
+    summary: 'Commands saved under a name',
+    tool: 'ext.list',
+    mode: 'screen',
+    targetFilter: 'none',
   },
   {
     id: 'projects',
@@ -89,6 +98,15 @@ export const ACTION_DEFS = [
     targetFilter: 'on',
   },
   {
+    id: 'add-project',
+    group: 'Projects',
+    title: 'Add a project',
+    summary: 'Find git folders, or clone one',
+    tool: 'proj.discover',
+    mode: 'screen',
+    targetFilter: 'none',
+  },
+  {
     id: 'services',
     group: 'Services',
     title: 'Services',
@@ -99,21 +117,66 @@ export const ACTION_DEFS = [
     targetFilter: 'on',
   },
   {
-    id: 'ping',
+    id: 'checkup',
     group: 'Fleet',
-    title: 'Check machines',
-    summary: 'See which machines answer',
-    tool: 'fleet.ping',
-    mode: 'tool',
+    title: 'Check-up',
+    summary: 'Find what needs a look',
+    tool: 'meta.doctor',
+    mode: 'screen',
+    targetFilter: 'none',
+  },
+  {
+    id: 'update',
+    group: 'Fleet',
+    title: 'Update Legion',
+    summary: 'Every machine at once',
+    tool: 'meta.update',
+    mode: 'screen',
     targetFilter: 'none',
   },
   {
     id: 'add-machine',
     group: 'Fleet',
     title: 'Add a machine',
-    summary: 'Connect another computer to the fleet',
+    summary: 'Connect another computer',
     tool: 'fleet.add',
-    mode: 'tool',
+    mode: 'screen',
+    targetFilter: 'none',
+  },
+  {
+    id: 'sync',
+    group: 'Fleet',
+    title: 'Shared settings',
+    summary: 'Keep every machine the same',
+    tool: 'fleet.sync',
+    mode: 'screen',
+    targetFilter: 'none',
+  },
+  {
+    id: 'agents',
+    group: 'Access',
+    title: 'AI agents',
+    summary: 'Let coding agents use Legion',
+    tool: 'agent.list',
+    mode: 'screen',
+    targetFilter: 'none',
+  },
+  {
+    id: 'tokens',
+    group: 'Access',
+    title: 'Browser access',
+    summary: 'Sign in without the app',
+    tool: 'token.list',
+    mode: 'screen',
+    targetFilter: 'none',
+  },
+  {
+    id: 'history',
+    group: 'Access',
+    title: 'History',
+    summary: 'Who did what, and where',
+    tool: 'audit.tail',
+    mode: 'screen',
     targetFilter: 'none',
   },
 ];

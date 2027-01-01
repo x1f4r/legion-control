@@ -1,0 +1,113 @@
+// Update Legion: which version every machine runs, and bringing them all to the newest.
+
+import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
+import { describeUpdate, summarizeVersions } from '../../lib/manage.js';
+import { Notice } from '../common.js';
+import { Gaps, Headline, mayUse, useFleetRead, Waiting } from './parts.js';
+
+export function VersionsScreen(props) {
+  const { link, capsStore, snapshot, nodeInfo, technical, onRegisterRefresh, onRefreshFleet } = props;
+  const machines = snapshot?.machines || [];
+  const versions = useFleetRead({ capsStore, machines, tool: 'meta.version' });
+  const checks = useFleetRead({ capsStore, machines, tool: 'meta.update', args: { dry_run: true } });
+  const [runs, setRuns] = useState({});
+  const [all, setAll] = useState(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    const off = onRegisterRefresh?.(() => Promise.all([versions.reload(), checks.reload()]));
+    return off;
+  }, [onRegisterRefresh, versions.reload, checks.reload]);
+  useEffect(() => () => {
+    alive.current = false;
+  }, []);
+
+  if (versions.waiting) return html`<div class="manage"><${Waiting}>Asking each machine…<//></div>`;
+
+  const rows = [...versions.reads].map(([machine, read]) => {
+    const check = checks.reads.get(machine);
+    return { machine, build: read.value?.build, error: read.error, run: runs[machine], ...describeUpdate(read.value, check?.value, check?.error) };
+  }).filter((row) => !row.error);
+  const ready = rows.filter((r) => r.state === 'new' && mayUse(props, r.machine, 'meta.update') && r.run?.state !== 'done');
+  const newest = rows.find((r) => r.next)?.next;
+  const checking = rows.some((r) => r.state === 'checking');
+
+  async function update(machine) {
+    setRuns((prev) => ({ ...prev, [machine]: { state: 'busy' } }));
+    try {
+      const result = await link.call('meta.update', {}, { on: machine });
+      if (alive.current) setRuns((prev) => ({ ...prev, [machine]: { state: 'done', version: result?.installed_version, note: result?.note } }));
+      capsStore.invalidate(machine);
+    } catch (error) {
+      if (alive.current) setRuns((prev) => ({ ...prev, [machine]: { state: 'failed', error } }));
+    }
+  }
+
+  // One after the other, and last the machine every other one is reached through.
+  async function updateAll() {
+    setAll(true);
+    const names = ready.map((r) => r.machine).sort((a, b) => Number(a === nodeInfo?.node) - Number(b === nodeInfo?.node));
+    for (const name of names) await update(name);
+    if (alive.current) setAll(false);
+    onRefreshFleet?.();
+  }
+
+  const updating = Object.values(runs).some((r) => r.state === 'busy');
+  return html`
+    <div class="manage">
+      <${Headline}
+        busy=${checking}
+        action=${ready.length > 1 || all
+          ? html`
+              <button type="button" class="btn primary" disabled=${all || updating} onClick=${updateAll}>
+                ${all ? 'Updating…' : 'Update all'}
+              </button>
+            `
+          : null}
+      >
+        ${summarizeVersions(rows, ready.length > 0 ? newest : null)}
+      <//>
+      <div class="list">
+        ${rows.map((row) => html`<${VersionRow} key=${row.machine} row=${row} technical=${technical}
+          can=${mayUse(props, row.machine, 'meta.update')} locked=${all || updating} only=${ready.length === 1}
+          onUpdate=${async () => {
+            await update(row.machine);
+            onRefreshFleet?.();
+          }} />`)}
+      </div>
+      <${Gaps} machines=${machines} reads=${versions.reads} pending=${versions.pending} />
+    </div>
+  `;
+}
+
+function VersionRow({ row, can, locked, only, technical, onUpdate }) {
+  const { machine, state, current, next, run } = row;
+  const line =
+    run?.state === 'done'
+      ? `Updated to ${run.version || next}`
+      : run?.state === 'busy'
+        ? `Updating to ${next}…`
+        : state === 'new'
+          ? `${current}, can become ${next}`
+          : state === 'package'
+            ? `${current}, updated by ${row.manager}`
+            : current;
+  return html`
+    <div class="row">
+      <span class="body">
+        <span class="title">${machine}</span>
+        <span class="sub wrap">${line}${technical && row.build ? html` <span class="mono">${row.build.slice(0, 12)}</span>` : null}</span>
+        ${run?.note ? html`<span class="sub wrap">${run.note}</span>` : null}
+        ${run?.state === 'failed' ? html`<${Notice} error=${run.error} />` : null}
+        ${row.problem && !run ? html`<${Notice} error=${row.problem} kind="neutral" />` : null}
+      </span>
+      ${state === 'new' && can && run?.state !== 'done'
+        ? html`
+            <button type="button" class=${only ? 'btn small primary' : 'btn small'} disabled=${locked}
+              aria-label=${`Update ${machine}`} onClick=${onUpdate}>
+              ${run?.state === 'busy' ? 'Updating…' : run?.state === 'failed' ? 'Try again' : 'Update'}
+            </button>
+          `
+        : null}
+    </div>
+  `;
+}

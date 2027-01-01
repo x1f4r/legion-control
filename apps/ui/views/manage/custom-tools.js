@@ -1,0 +1,182 @@
+// Your tools: commands saved under a name, which every door of Legion can then run.
+
+import { html, useState } from '../../vendor/preact-htm.js';
+import { buildToolDefinition, parseAsks, toolDisplayName, toToolName } from '../../lib/manage.js';
+import { Notice, Sheet } from '../common.js';
+import { ToolDetail } from '../tools.js';
+import { ChoiceList, FormSheet, Gaps, mayUse, SelectField, TextField, useFleetRead, Waiting } from './parts.js';
+
+// The words for what a tool may do decide which roles may run it, so they are said plainly.
+const EFFECTS = [
+  { value: 'read', label: 'Only looks', detail: 'Everyone who may look can run it' },
+  { value: 'write', label: 'Changes files' },
+  { value: 'exec', label: 'Does more', detail: 'Only for those who may run commands' },
+  { value: 'destroy', label: 'Deletes something', detail: 'Asks before it runs' },
+  { value: 'power', label: 'Switches a machine off', detail: 'Asks before it runs' },
+  { value: 'admin', label: 'Changes Legion itself' },
+];
+
+export function CustomToolsScreen(props) {
+  const { link, capsStore, snapshot, nodeInfo, technical, onRequestConfirm, onEnsureAwake, onRegisterRefresh } = props;
+  const machines = snapshot?.machines || [];
+  const { reads, reload, waiting, pending } = useFleetRead({ capsStore, machines, tool: 'ext.list', onRegisterRefresh });
+  const [editing, setEditing] = useState(null);
+  const [running, setRunning] = useState(null);
+  const [error, setError] = useState(null);
+
+  if (waiting) return html`<div class="manage"><${Waiting}>Reading your tools…<//></div>`;
+
+  const groups = [...reads]
+    .map(([machine, read]) => ({ machine, tools: read.value?.tools || [], broken: read.value?.broken || [] }))
+    .filter((g) => g.tools.length + g.broken.length > 0);
+  const places = [...reads.keys()].filter((m) => mayUse(props, m, 'ext.define'));
+
+  async function open(machine, tool) {
+    setError(null);
+    try {
+      const entry = await capsStore.ensure(machine, { force: !capsStore.hasToolInCatalog(machine, tool.name) });
+      setRunning({ machine, tool, spec: entry.toolMap.get(tool.name) || null });
+    } catch (err) {
+      setError(err);
+    }
+  }
+  async function edit(machine, name) {
+    setError(null);
+    try {
+      setEditing({ machine, shown: await link.call('ext.show', { name }, { on: machine }) });
+    } catch (err) {
+      setError(err);
+    }
+  }
+  async function changed(machine) {
+    capsStore.invalidate(machine);
+    await reload([machine]);
+  }
+
+  return html`
+    <div class="manage">
+      ${error ? html`<${Notice} error=${error} />` : null}
+      ${groups.map(
+        ({ machine, tools, broken }) => html`
+          <section key=${machine}>
+            <p class="label">${machine}</p>
+            <div class="list">
+              ${tools.map(
+                (t) => html`
+                  <button key=${t.name} type="button" class="row" onClick=${() => open(machine, t)}>
+                    <span class="body">
+                      <span class="title">${technical ? t.name : toolDisplayName(t.name)}</span>
+                      <span class="sub wrap">${t.description}</span>
+                    </span>
+                  </button>
+                `,
+              )}
+              ${broken.map(
+                (b) => html`
+                  <div key=${b.file} class="row manage-finding">
+                    <span class="manage-mark bad" aria-hidden="true"></span>
+                    <span class="body">
+                      <span class="title">${b.file.split(/[\\/]/).pop()}</span>
+                      <span class="sub wrap">${b.reason}${b.line ? ` (line ${b.line})` : ''}</span>
+                    </span>
+                  </div>
+                `,
+              )}
+            </div>
+          </section>
+        `,
+      )}
+      ${groups.length === 0 && [...reads.values()].some((r) => r.value)
+        ? html`<div class="empty">Save a command under a name, and you and your agents can run it from anywhere.</div>`
+        : null}
+      ${places.length > 0
+        ? html`<div class=${groups.length ? 'manage-actions' : 'manage-actions centred'}>
+            <button type="button" class="btn primary" onClick=${() => setEditing({ machine: places.includes(nodeInfo?.node) ? nodeInfo.node : places[0], shown: null })}>New tool</button>
+          </div>`
+        : null}
+      <${Gaps} machines=${machines} reads=${reads} pending=${pending} />
+
+      ${running
+        ? html`
+            <${Sheet} title=${technical ? running.tool.name : toolDisplayName(running.tool.name)} onClose=${() => setRunning(null)} className="manage-sheet">
+              ${running.spec
+                ? html`<${ToolDetail} tool=${running.spec} allowed=${mayUse(props, running.machine, running.tool.name)}
+                    initialTarget=${running.machine} hideTargetPicker=${true} nodeInfo=${nodeInfo} machines=${machines}
+                    runningJobs=${snapshot?.runningJobs || []} link=${link} technical=${technical}
+                    onRequestConfirm=${onRequestConfirm} onEnsureAwake=${onEnsureAwake} />`
+                : html`<p>${running.machine} does not offer it right now.</p>`}
+              <div class="actions">
+                ${mayUse(props, running.machine, 'ext.define')
+                  ? html`<button type="button" class="btn" onClick=${() => {
+                      edit(running.machine, running.tool.name);
+                      setRunning(null);
+                    }}>Edit</button>`
+                  : null}
+                <button type="button" class="btn" onClick=${() => setRunning(null)}>Close</button>
+              </div>
+            <//>
+          `
+        : null}
+      ${editing
+        ? html`<${ToolForm} key=${editing.shown?.name || 'new'} ...${editing} places=${places} link=${link}
+            taken=${Object.fromEntries(groups.map((g) => [g.machine, g.tools.map((t) => t.name)]))}
+            onClose=${() => setEditing(null)}
+            onRemove=${editing.shown && mayUse(props, editing.machine, 'ext.remove')
+              ? () =>
+                  onRequestConfirm({
+                    title: `Remove ${toolDisplayName(editing.shown.name)}?`,
+                    summary: `It is gone from ${editing.machine}, and other machines keep their copy.`,
+                    confirmLabel: 'Remove',
+                    async onConfirm() {
+                      await link.call('ext.remove', { name: editing.shown.name }, { on: editing.machine });
+                      setEditing(null);
+                      await changed(editing.machine);
+                    },
+                  })
+              : null}
+            onDone=${async (machine) => {
+              setEditing(null);
+              await changed(machine);
+            }} />`
+        : null}
+    </div>
+  `;
+}
+
+function ToolForm({ machine: first, shown, places, taken, link, onClose, onRemove, onDone }) {
+  const [machine, setMachine] = useState(first);
+  const [title, setTitle] = useState(shown ? toolDisplayName(shown.name) : '');
+  const [description, setDescription] = useState(shown?.description || '');
+  const [command, setCommand] = useState(shown?.cmd || (shown?.run || []).join(' '));
+  const [asks, setAsks] = useState(Object.keys(shown?.params || {}).join(', '));
+  const [effect, setEffect] = useState(shown?.effect || 'exec');
+  const name = shown ? shown.name : toToolName(title);
+  const clash = !shown && (taken[machine] || []).includes(name) ? `${machine} already has it` : null;
+  const values = parseAsks(asks);
+  return html`
+    <${FormSheet}
+      title=${shown ? toolDisplayName(shown.name) : 'New tool'}
+      submit="Save"
+      ready=${Boolean(name && description.trim() && command.trim() && !clash)}
+      onClose=${onClose}
+      onSubmit=${async () => {
+        await link.call('ext.define', buildToolDefinition({ name, description, command, effect, asks }, shown), { on: machine });
+        await onDone(machine);
+      }}
+    >
+      ${shown
+        ? null
+        : html`
+            <${TextField} label="Name" value=${title} placeholder="Free the GPU" onInput=${setTitle} problem=${clash}
+              hint=${name ? html`<span class="mono">${name}</span>` : null} />
+            <${SelectField} label="On" value=${machine} options=${places.map((m) => ({ value: m, label: m }))} onChange=${setMachine} />
+          `}
+      <${TextField} label="What it does" value=${description} onInput=${setDescription} autocapitalize="sentences" spellcheck=${true} />
+      <${TextField} label="Command" value=${command} onInput=${setCommand} area=${true} plain=${false} />
+      <${TextField} label="Asks for" value=${asks} placeholder="branch, message" onInput=${setAsks}
+        hint=${values.length ? html`The command reads ${values.map((v, i) => html`${i ? ', ' : ''}<code>LEGION_ARG_${v.toUpperCase()}</code>`)}` : null} />
+      <${ChoiceList} label="What it may do" options=${EFFECTS} value=${effect} onChange=${setEffect} />
+      ${onRemove ? html`<button type="button" class="btn quiet manage-remove" onClick=${onRemove}>Remove this tool</button>` : null}
+    <//>
+  `;
+}

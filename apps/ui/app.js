@@ -76,6 +76,7 @@ import {
 import { createWakeController, setDefaultWakeController } from './lib/wake.js';
 import { createLink } from './link/index.js';
 import { ActionsView } from './views/actions.js';
+import { hasManageScreen, ManageScreen } from './views/manage/index.js';
 import { ActivityView } from './views/activity.js';
 import { MachineName, Notice, Sheet, WakeSheet } from './views/common.js';
 import { FilesDock, FilesView } from './views/files.js';
@@ -2401,6 +2402,11 @@ function App() {
         window.location.hash = '#/actions/all';
         return;
       }
+      // A screen opened for one machine was opened from there.
+      if (route.item && window.history.length > 1) {
+        window.history.back();
+        return;
+      }
       window.location.hash = '#/actions';
       return;
     }
@@ -3371,6 +3377,24 @@ function App() {
                               onRefreshFleet=${() => refreshFleet(nodeInfo)}
                             />
                           `
+                        : route.section === 'actions' && hasManageScreen(findActionById(route.action, tools, allowedSet), snapshot?.machines)
+                          ? html`
+                              <${ManageScreen}
+                                action=${route.action}
+                                item=${route.item}
+                                link=${link}
+                                capsStore=${capsStore}
+                                snapshot=${snapshot}
+                                nodeInfo=${nodeInfo}
+                                tools=${tools}
+                                allowedSet=${allowedSet}
+                                technical=${Boolean(settings.technical)}
+                                onRequestConfirm=${openConfirm}
+                                onRegisterRefresh=${registerScreenRefresh}
+                                onRefreshFleet=${() => refreshFleet(nodeInfo)}
+                                onEnsureAwake=${ensureAwakeMachine}
+                              />
+                            `
                         : route.section === 'actions'
                           ? html`
                               <${ActionsView}

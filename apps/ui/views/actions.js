@@ -11,7 +11,9 @@ import { ToolDetail, ToolsView } from './tools.js';
 
 const taskIcon = {
   sleep: 'timer', wake: 'power', restart: 'refresh', shutdown: 'power', browse: 'files', copy: 'copy',
-  command: 'actions', update: 'download', projects: 'archive', services: 'gear', ping: 'activity', 'add-machine': 'link',
+  command: 'actions', update: 'download', projects: 'archive', services: 'gear', 'add-machine': 'link',
+  checkup: 'check', sync: 'sync', agents: 'send', tokens: 'open-external', history: 'timer', 'custom-tools': 'star',
+  'add-project': 'download', 'text-search': 'search',
 };
 
 function ActionDetail({

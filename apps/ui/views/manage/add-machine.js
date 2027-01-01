@@ -1,0 +1,291 @@
+// Add a machine: the ones Tailscale knows first, then any address. Also where a machine's address
+// and wake address are changed, and where it leaves the fleet.
+
+import { html, useEffect, useRef, useState } from '../../vendor/preact-htm.js';
+import { canJoinFleet, machineProblems, nameFromAddress, readMachineEntry, toMachineName } from '../../lib/manage.js';
+import { routeHref } from '../../lib/route.js';
+import { Notice, Sheet } from '../common.js';
+import { FormSheet, TextField, Waiting } from './parts.js';
+
+const MACHINE_ACTION = 'add-machine';
+
+export function AddMachineScreen({ item = null, link, nodeInfo, allowedSet, onRequestConfirm, onRegisterRefresh, onRefreshFleet }) {
+  const node = nodeInfo?.node;
+  const may = (tool) => (allowedSet ? allowedSet.has(tool) : true);
+  const [listed, setListed] = useState(null);
+  const [found, setFound] = useState(null);
+  const [findError, setFindError] = useState(null);
+  const [error, setError] = useState(null);
+  const [form, setForm] = useState(null);
+  const [joining, setJoining] = useState(null);
+  const alive = useRef(true);
+  useEffect(() => () => {
+    alive.current = false;
+  }, []);
+
+  async function load() {
+    await Promise.all([
+      link.call('fleet.list', {}, { on: node }).then(
+        (r) => alive.current && (setListed(r?.machines || []), setError(null)),
+        (err) => alive.current && setError(err),
+      ),
+      may('fleet.discover')
+        ? link.call('fleet.discover', {}, { on: node }).then(
+            (r) => alive.current && (setFound(r?.candidates || []), setFindError(null)),
+            (err) => alive.current && (setFound([]), setFindError(err)),
+          )
+        : setFound([]),
+    ]);
+  }
+  useEffect(() => {
+    load();
+  }, [link, node]);
+  useEffect(() => onRegisterRefresh?.(load), [onRegisterRefresh, link, node]);
+
+  // A link from a machine's own screen opens that machine.
+  const openItem = item && listed ? listed.find((m) => m.name === item) : null;
+  useEffect(() => {
+    if (openItem) edit(openItem);
+  }, [openItem?.name]);
+
+  async function edit(machine) {
+    let entry = { found: false, simple: false, keep: {} };
+    if (may('config.read')) {
+      const read = await link.call('config.read', { document: 'fleet.toml' }, { on: node }).catch(() => null);
+      entry = readMachineEntry(read?.content, machine.name);
+    }
+    if (alive.current) setForm({ machine, entry });
+  }
+
+  async function join(args) {
+    await link.call('fleet.add', args, { on: node });
+    if (!alive.current) return;
+    setForm(null);
+    setJoining(args.name);
+    load();
+  }
+
+  function closeForm() {
+    setForm(null);
+    if (item) window.location.hash = routeHref({ section: 'actions', action: MACHINE_ACTION });
+  }
+
+  function remove(name) {
+    onRequestConfirm({
+      title: `Remove ${name} from the fleet?`,
+      summary: `${node} no longer lists it. Nothing on ${name} is deleted, and it can be added again.`,
+      confirmLabel: 'Remove',
+      async onConfirm() {
+        await link.call('fleet.remove', { name }, { on: node });
+        closeForm();
+        await load();
+        onRefreshFleet?.();
+      },
+    });
+  }
+
+  const taken = (listed || []).map((m) => m.name);
+  const nearby = (found || []).filter((c) => canJoinFleet(c) && !taken.includes(c.name));
+  const mayAdd = may('fleet.add');
+
+  return html`
+    <div class="manage">
+      ${error ? html`<${Notice} error=${error} />` : null}
+      ${found === null
+        ? html`<${Waiting} rows=${2}>Looking on your tailnet…<//>`
+        : nearby.length > 0
+          ? html`
+              <p class="label">On your tailnet</p>
+              <div class="list">
+                ${nearby.map(
+                  (c) => html`
+                    <div key=${c.ssh} class="row">
+                      <span class=${c.online ? 'dot' : 'dot off'} aria-hidden="true"></span>
+                      <span class="body">
+                        <span class="title">${c.name}</span>
+                        <span class="sub">${c.online ? osName(c.os) : `${osName(c.os)}, off`}</span>
+                      </span>
+                      ${mayAdd
+                        ? html`<button type="button" class="btn small" aria-label=${`Add ${c.name}`}
+                            onClick=${() => setForm({ machine: null, entry: null, name: c.name, address: c.ssh })}>Add</button>`
+                        : null}
+                    </div>
+                  `,
+                )}
+              </div>
+            `
+          : html`<p class="manage-gaps">${findError
+              ? 'Tailscale does not answer here, so machines cannot be found by themselves.'
+              : 'Every machine on your tailnet is already in the fleet.'}</p>`}
+      ${mayAdd
+        ? html`<div class="manage-actions">
+            <button type="button" class=${nearby.length ? 'btn' : 'btn primary'}
+              onClick=${() => setForm({ machine: null, entry: null, name: '', address: '' })}>Add by address</button>
+          </div>`
+        : null}
+
+      ${listed?.length
+        ? html`
+            <p class="label">In the fleet</p>
+            <div class="list">
+              ${listed.map((m) => {
+                const body = html`
+                  <span class="body">
+                    <span class="title">${m.name}</span>
+                    <span class="sub">${describeEntry(m)}</span>
+                  </span>
+                `;
+                return mayAdd || may('fleet.remove')
+                  ? html`<button key=${m.name} type="button" class="row" onClick=${() => edit(m)}>${body}</button>`
+                  : html`<div key=${m.name} class="row">${body}</div>`;
+              })}
+            </div>
+          `
+        : null}
+
+      ${form
+        ? html`<${MachineForm} key=${form.machine?.name || form.address} form=${form} taken=${taken} mayAdd=${mayAdd}
+            onRemove=${form.machine && may('fleet.remove') ? () => remove(form.machine.name) : null}
+            onClose=${closeForm} onSave=${join} />`
+        : null}
+      ${joining
+        ? html`<${JoinSheet} key=${joining} name=${joining} link=${link} node=${node} mayInstall=${may('fleet.install')} maySync=${may('fleet.sync')}
+            onClose=${() => {
+              setJoining(null);
+              if (item) window.location.hash = routeHref({ section: 'actions', action: MACHINE_ACTION });
+              onRefreshFleet?.();
+            }} />`
+        : null}
+    </div>
+  `;
+}
+
+const osName = (os) => ({ linux: 'Linux', macos: 'macOS', windows: 'Windows' })[os] || os || 'Unknown system';
+
+function describeEntry(m) {
+  if (m.this_node) return 'This machine';
+  if (m.via) return `Through ${m.via}`;
+  const targets = (m.systems || []).map((s) => (Array.isArray(s.target) ? s.target.join(' ') : s.target));
+  return targets.filter(Boolean).join(', ');
+}
+
+function MachineForm({ form, taken, mayAdd, onRemove, onClose, onSave }) {
+  const { machine, entry } = form;
+  const first = machine?.systems?.[0]?.target;
+  const wasAddress = machine ? (typeof first === 'string' ? first : '') : form.address;
+  const [address, setAddress] = useState(wasAddress || '');
+  const [name, setName] = useState(machine?.name || form.name || '');
+  const [named, setNamed] = useState(Boolean(machine || form.name));
+  const [mac, setMac] = useState(machine?.mac || '');
+  const [tried, setTried] = useState(false);
+
+  if (machine && (!mayAdd || !entry.simple || !wasAddress)) {
+    return html`
+      <${Sheet} title=${machine.name} onClose=${onClose} className="manage-sheet">
+        <p>${describeEntry(machine)}</p>
+        <div class="actions">
+          <button type="button" class="btn" onClick=${onClose}>Close</button>
+          ${onRemove ? html`<button type="button" class="btn danger" onClick=${onRemove}>Remove</button>` : null}
+        </div>
+      <//>
+    `;
+  }
+
+  const problems = machineProblems({ name, address, mac }, machine ? [] : taken);
+  const show = tried ? problems : {};
+  async function save() {
+    setTried(true);
+    if (Object.keys(problems).length) return;
+    const args = { ...(entry?.keep || {}), name, ssh: address.trim() };
+    if (mac.trim()) args.mac = mac.trim().replace(/-/g, ':').toLowerCase();
+    if (machine?.wake_via?.length) args.wake_via = machine.wake_via;
+    await onSave(args);
+  }
+  return html`
+    <${FormSheet} title=${machine ? machine.name : 'Add a machine'} submit=${machine ? 'Save' : 'Add'} busyLabel=${machine ? 'Saving…' : 'Adding…'}
+      onSubmit=${save} onClose=${onClose}>
+      <${TextField} label="Address" value=${address} placeholder="me@studio.example" inputmode="url" problem=${show.address}
+        onInput=${(v) => {
+          setAddress(v);
+          if (!named) setName(nameFromAddress(v));
+        }} />
+      ${machine
+        ? null
+        : html`<${TextField} label="Name" value=${name} problem=${show.name}
+            onInput=${(v) => {
+              setNamed(v !== '');
+              setName(toMachineName(v));
+            }} />`}
+      <${TextField} label="Wake address" value=${mac} placeholder="02:00:00:00:00:01" problem=${show.mac}
+        hint="The network card’s MAC address. Only needed to switch it on from here." onInput=${setMac} />
+      ${onRemove ? html`<button type="button" class="btn quiet manage-remove" onClick=${onRemove}>Remove from the fleet</button>` : null}
+    <//>
+  `;
+}
+
+// After a machine is added: does it answer, is Legion on it, and what is left to do.
+function JoinSheet({ name, link, node, mayInstall, maySync, onClose }) {
+  const [state, setState] = useState({ phase: 'ping' });
+  const alive = useRef(true);
+  const put = (next) => alive.current && setState(next);
+  async function ping() {
+    put({ phase: 'ping' });
+    try {
+      const result = await link.call('fleet.ping', { machines: [name], timeout_s: 15 }, { on: node });
+      const answer = (result?.results || [])[0];
+      put(answer?.reachable ? { phase: 'ready', version: answer.version } : { phase: 'silent', error: answer?.error });
+    } catch (error) {
+      put({ phase: 'silent', error });
+    }
+  }
+  async function install() {
+    put({ phase: 'install' });
+    try {
+      const result = await link.call('fleet.install', { machine: name }, { on: node });
+      put({ phase: 'ready', version: result?.installed_version, problems: result?.problems || [] });
+    } catch (error) {
+      put({ phase: 'silent', error, tried: true });
+    }
+  }
+  useEffect(() => {
+    ping();
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const busy = state.phase === 'ping' || state.phase === 'install';
+  const title =
+    state.phase === 'ping'
+      ? `Reaching ${name}…`
+      : state.phase === 'install'
+        ? `Installing Legion on ${name}…`
+        : state.phase === 'ready'
+          ? `${name} is ready`
+          : `${name} is added but does not answer`;
+  return html`
+    <${Sheet} title=${title} onClose=${onClose} className="manage-sheet">
+      <div class="manage-join" role="status">
+        ${busy ? html`<p>${state.phase === 'install' ? 'This can take a minute.' : 'Up to 15 seconds.'}</p>` : null}
+        ${state.phase === 'ready' ? html`<p>It runs Legion ${state.version}.${maySync ? ' Share your settings so the other machines know it too.' : ''}</p>` : null}
+        ${(state.problems || []).map((p, i) => html`<${Notice} key=${i} error=${p} kind="neutral" />`)}
+        ${state.phase === 'silent'
+          ? html`
+              ${state.error ? html`<${Notice} error=${{ ...state.error, machine: null }} technical=${true} />` : null}
+              ${state.tried || !mayInstall ? null : html`<p>If Legion is not on it yet, it can be installed over SSH.</p>`}
+            `
+          : null}
+      </div>
+      <div class="actions">
+        <button type="button" class="btn" onClick=${onClose}>${busy ? 'Continue in the background' : 'Done'}</button>
+        ${state.phase === 'silent' ? html`<button type="button" class="btn" onClick=${ping}>Try again</button>` : null}
+        ${state.phase === 'silent' && mayInstall
+          ? html`<button type="button" class="btn primary" onClick=${install}>Install Legion</button>`
+          : null}
+        ${state.phase === 'ready' && maySync
+          ? html`<a class="btn primary" href=${routeHref({ section: 'actions', action: 'sync' })}>Share settings</a>`
+          : null}
+      </div>
+    <//>
+  `;
+}

@@ -13,12 +13,12 @@ const SAMPLE_TOOLS = [
   { name: 'meta.update', effect: 'admin' },
   { name: 'proj.list', effect: 'read' },
   { name: 'svc.list', effect: 'read' },
-  { name: 'fleet.ping', effect: 'read' },
+  { name: 'meta.doctor', effect: 'read' },
   { name: 'fleet.add', effect: 'admin' },
 ];
 
 test('buildActionGroups hides groups with no allowed actions and marks partial disallowed ones cleanly', () => {
-  const allowed = new Set(['power.sleep', 'power.wake', 'power.restart', 'power.shutdown', 'fs.list', 'exec.run']);
+  const allowed = new Set(['power.sleep', 'power.wake', 'power.restart', 'power.shutdown', 'fs.list', 'exec.run', 'meta.doctor']);
   const groups = buildActionGroups({
     tools: SAMPLE_TOOLS,
     allowedSet: allowed,
@@ -26,10 +26,10 @@ test('buildActionGroups hides groups with no allowed actions and marks partial d
   });
   assert.deepEqual(
     groups.map((g) => g.group),
-    ['Power', 'Files', 'Run'],
+    ['Power', 'Files', 'Run', 'Fleet'],
   );
-  const runGroup = groups.find((g) => g.group === 'Run');
-  const update = runGroup.items.find((i) => i.id === 'update');
+  const fleetGroup = groups.find((g) => g.group === 'Fleet');
+  const update = fleetGroup.items.find((i) => i.id === 'update');
   assert.equal(update.allowed, false);
   assert.equal(update.reason, 'Only an owner can do this');
 
