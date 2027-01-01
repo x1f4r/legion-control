@@ -4,29 +4,74 @@ import { DOUBLE_TAP_STEPS, formatSpeed, PLAYBACK_SPEEDS } from '../lib/player.js
 import { Sheet } from './common.js';
 
 const titles = {
-  settings: 'Playback settings',
-  speed: 'Playback speed',
-  skip: 'Double-tap to seek',
+  settings: 'Playback',
+  speed: 'Speed',
+  captions: 'Captions',
   sleep: 'Sleep timer',
-  guide: 'Playback shortcuts',
+  skip: 'Double-tap to seek',
+  guide: 'Shortcuts',
 };
 
-function Setting({ icon, label, value, checked, onClick }) {
+const SLEEP_MINUTES = [5, 10, 15, 30, 45, 60];
+
+function has(query) {
+  return typeof window.matchMedia === 'function' && window.matchMedia(query).matches;
+}
+
+// Everything the keyboard and the fingers can do, one line each, for what this device has.
+function shortcuts(skip) {
+  const keys = [
+    ['Space or K', 'Play or pause'],
+    ['J and L', 'Skip 10 seconds'],
+    ['0 to 9', 'Jump to 0 to 90%'],
+    ['< and >', 'Slower, faster'],
+    ['F', 'Full screen'],
+    ['Z', 'Zoom to fill'],
+    ['M', 'Mute'],
+    ['N and P', 'Next, previous'],
+  ];
+  const touches = [
+    ['Double-tap a side', `Skip ${skip} seconds`],
+    ['Hold', 'Play at 2×'],
+    ['Drag sideways', 'Seek, higher up is finer'],
+    ['Pinch in full screen', 'Zoom to fill'],
+  ];
+  const pointer = has('(any-hover: hover)');
+  const finger = has('(any-pointer: coarse)');
+  return [
+    ...(finger || !pointer ? touches : []),
+    ...(pointer || !finger ? keys : []),
+    ['Tap the time', 'Time left or length'],
+  ];
+}
+
+function Setting({ label, value, checked, more = false, className = '', onClick }) {
   const toggle = typeof checked === 'boolean';
   return html`
-    <button type="button" class="video-setting" onClick=${onClick}
+    <button type="button" class=${`video-setting ${className}`} onClick=${onClick}
       role=${toggle ? 'switch' : undefined} aria-checked=${toggle ? String(checked) : undefined}>
-      <${Icon} name=${icon} />
       <span>${label}</span>
-      ${toggle
-        ? html`<span class="video-switch" aria-hidden="true"></span>`
-        : html`<span class="video-setting-value">${value}</span><${Icon} name="back" />`}
+      ${value ? html`<span class="video-setting-value">${value}</span>` : null}
+      ${toggle ? html`<span class="video-switch" aria-hidden="true"></span>` : null}
+      ${more ? html`<${Icon} name="back" />` : null}
     </button>
+  `;
+}
+
+// One of several: the chosen one is filled.
+function Choices({ items, onPick }) {
+  return html`
+    <div class="video-choices">
+      ${items.map(([value, label, chosen]) => html`
+        <button type="button" key=${value} aria-pressed=${String(chosen)} onClick=${() => onPick(value)}>${label}</button>
+      `)}
+    </div>
   `;
 }
 
 export function VideoSettings({
   page, open, onClose, prefs, update, applyRate, loop, setLoop, sleep, setSleep, dims, tracks,
+  pipMode, onTogglePip,
 }) {
   const content = useRef(null);
   // Android Back calls WebView.goBack(). Give the entire settings sheet a single
@@ -63,7 +108,8 @@ export function VideoSettings({
   }, [page]);
 
   const sleepLabel = sleep ? new Date(sleep).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'Off';
-  const skip = page === 'skip';
+  const captions = tracks.map((t, i) => [i, t.label || t.language || `Track ${i + 1}`, t.mode === 'showing']);
+  const shownCaptions = captions.find(([, , showing]) => showing);
   return html`
     <${Sheet} title=${titles[page]} className=${page === 'settings' ? 'video-settings' : 'video-settings subpage'} onClose=${onClose}>
       <div ref=${content}>
@@ -75,39 +121,32 @@ export function VideoSettings({
           <${Icon} name="close" />
         </button>
         ${page === 'settings' && html`
-          <div class="video-source">
-            <${Icon} name="video" /> Original quality
-            <span>${dims.width > 0 ? `${dims.width} × ${dims.height}` : ''}</span>
-          </div>
-          <${Setting} icon="speed" label="Playback speed" value=${formatSpeed(prefs.speed)} onClick=${() => open('speed')} />
-          <${Setting} icon="fast-forward" label="Double-tap to seek" value=${`${prefs.skip} seconds`} onClick=${() => open('skip')} />
-          <${Setting} icon="timer" label="Sleep timer" value=${sleepLabel} onClick=${() => open('sleep')} />
+          <${Setting} label="Speed" value=${formatSpeed(prefs.speed)} more onClick=${() => open('speed')} />
           ${tracks.length > 0 && html`
-            <label class="video-setting">
-              <${Icon} name="doc" /> Captions
-              <select value=${String(tracks.findIndex((t) => t.mode === 'showing'))}
-                onChange=${(e) => {
-                  const active = Number(e.currentTarget.value);
-                  tracks.forEach((t, i) => { t.mode = i === active ? 'showing' : 'disabled'; });
-                }}>
-                <option value="-1">Off</option>
-                ${tracks.map((t, i) => html`<option value=${i}>${t.label || t.language || `Track ${i + 1}`}</option>`)}
-              </select>
-            </label>
+            <${Setting} label="Captions" value=${shownCaptions ? shownCaptions[1] : 'Off'} more onClick=${() => open('captions')} />
           `}
-          <div class="video-rule"></div>
-          <${Setting} icon="repeat-1" label="Loop video" checked=${loop} onClick=${() => setLoop(!loop)} />
-          <${Setting} icon="next" label="Autoplay next video" checked=${prefs.autoplay}
+          <${Setting} label="Sleep timer" value=${sleepLabel} more onClick=${() => open('sleep')} />
+          <${Setting} label="Double-tap to seek" value=${`${prefs.skip} seconds`} more onClick=${() => open('skip')} />
+          <${Setting} label="Loop video" checked=${loop} onClick=${() => setLoop(!loop)} />
+          <${Setting} label="Autoplay next video" checked=${prefs.autoplay}
             onClick=${() => {
               if (!prefs.autoplay) setLoop(false);
               update({ autoplay: !prefs.autoplay });
             }} />
-          <${Setting} icon="actions" label="Playback shortcuts" onClick=${() => open('guide')} />
+          ${pipMode && html`<${Setting} className="player-pip-btn" label="Picture in picture" onClick=${onTogglePip} />`}
+          <${Setting} label="Shortcuts" more onClick=${() => open('guide')} />
+          ${dims.width > 0 && html`
+            <div class="video-setting video-source">
+              <span>Quality</span>
+              <span class="video-setting-value">Original, ${dims.width} × ${dims.height}</span>
+            </div>
+          `}
         `}
         ${page === 'speed' && html`
           <div class="video-rate">
             <output>${formatSpeed(prefs.speed)}</output>
             <input type="range" min="0.25" max="2" step="0.05" value=${prefs.speed}
+              ref=${(el) => el?.style.setProperty('--v', `${((prefs.speed - 0.25) / 1.75) * 100}%`)}
               aria-label="Fine playback speed" aria-valuetext=${formatSpeed(prefs.speed)}
               onInput=${(e) => applyRate(Number(e.currentTarget.value))} />
           </div>
@@ -118,31 +157,25 @@ export function VideoSettings({
             `)}
           </div>
         `}
-        ${(skip || page === 'sleep') && html`
-          <div class="video-choices">
-            ${(skip ? DOUBLE_TAP_STEPS : [5, 10, 15, 30, 45, 60]).map((n) => html`
-              <button type="button" key=${n} aria-pressed=${skip ? String(n === prefs.skip) : undefined}
-                onClick=${() => {
-                  if (skip) update({ skip: n });
-                  else setSleep(Date.now() + n * 60000);
-                  onClose();
-                }}>${n} ${skip ? 'seconds' : 'minutes'}</button>
-            `)}
-          </div>
-          ${!skip && sleep && html`
-            <button type="button" class="video-setting" onClick=${() => { setSleep(null); onClose(); }}>
-              <${Icon} name="close" /> Cancel timer for ${sleepLabel}
-            </button>
-          `}
+        ${page === 'captions' && html`
+          <${Choices} items=${[[-1, 'Off', !shownCaptions], ...captions]}
+            onPick=${(chosen) => {
+              tracks.forEach((t, i) => { t.mode = i === chosen ? 'showing' : 'disabled'; });
+              onClose();
+            }} />
+        `}
+        ${page === 'skip' && html`
+          <${Choices} items=${DOUBLE_TAP_STEPS.map((n) => [n, `${n} seconds`, n === prefs.skip])}
+            onPick=${(n) => { update({ skip: n }); onClose(); }} />
+        `}
+        ${page === 'sleep' && html`
+          ${sleep && html`<p class="video-note">Pauses at ${sleepLabel}</p>`}
+          <${Choices} items=${[[0, 'Off', !sleep], ...SLEEP_MINUTES.map((n) => [n, `${n} minutes`, false])]}
+            onPick=${(n) => { setSleep(n ? Date.now() + n * 60000 : null); onClose(); }} />
         `}
         ${page === 'guide' && html`
           <dl class="video-guide">
-            <dt>Keyboard</dt><dd>J and L skip 10 seconds. K pauses or plays. 0–9 jump to 0–90%. Use ${'<'} and ${'>'} to change speed, F for full screen.</dd>
-            <dt>Double-tap either side</dt><dd>Go back or forward ${prefs.skip} seconds. Keep tapping to skip farther.</dd>
-            <dt>Hold while playing</dt><dd>Speed up to 2× until you let go.</dd>
-            <dt>Drag across the picture</dt><dd>With controls visible, slide to seek. Move up for finer control.</dd>
-            <dt>Pinch in full screen</dt><dd>Switch between the whole picture and a cropped view that fills the screen.</dd>
-            <dt>Tap the time</dt><dd>Switch between time left and total duration.</dd>
+            ${shortcuts(prefs.skip).map(([how, what]) => html`<div key=${how}><dt>${how}</dt><dd>${what}</dd></div>`)}
           </dl>
         `}
       </div>

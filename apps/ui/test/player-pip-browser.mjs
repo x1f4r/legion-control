@@ -214,18 +214,22 @@ browserTest(
           minReadyState: 1,
         });
 
+        await page.locator('.player-settings-btn').click();
+        await page.locator('.video-settings .video-setting', { hasText: 'Sleep timer' }).waitFor();
         assert.equal(
-          await page.locator('.viewer-top.player-top .player-pip-btn').count(),
+          await page.locator('.player-pip-btn').count(),
           0,
           'PiP button must be absent (never disabled) when document.pictureInPictureEnabled is false',
         );
+        await page.keyboard.press('Escape');
+        await page.locator('.video-settings').waitFor({ state: 'detached' });
         await page.locator('.viewer-top.player-top button[aria-label="Close"]').click();
         await tracker.waitForLocator(page.locator('.viewer'), 'video viewer closed', { state: 'detached' });
 
         await ctx.close();
       }
 
-      // 2. Supported browser: PiP button sits right next to More, enters/leaves preserving position
+      // 2. Supported browser: PiP sits in the playback settings, enters/leaves preserving position
       //    and play state, updates MediaSession, closes PiP on viewer close, and is absent on Music.
       {
         tracker.setStep('supported browser PiP lifecycle');
@@ -280,43 +284,26 @@ browserTest(
           minReadyState: 1,
         });
 
-        const pipBtn = page.locator('.viewer-top.player-top .player-pip-btn');
-        await tracker.waitForLocator(pipBtn, 'video top-bar PiP button');
+        const openSettings = async () => {
+          await page.locator('.player-settings-btn').click();
+          await tracker.waitForLocator(page.locator('.video-settings .player-pip-btn'), 'PiP row in playback settings');
+        };
+        const pipBtn = page.locator('.video-settings').getByRole('button', { name: 'Picture in picture', exact: true });
+        await openSettings();
         await waitForLayoutSettled(page, 2);
 
-        // Verify PiP button sits directly next to More with zero overlap and never disabled.
-        const topBarCheck = await page.evaluate(() => {
-          const top = document.querySelector('.viewer-top.player-top');
-          const pip = top?.querySelector('.player-pip-btn');
-          const more = top?.querySelector('button[aria-label="More options"]');
-          if (!pip || !more) return null;
-          const pipRect = pip.getBoundingClientRect();
-          const moreRect = more.getBoundingClientRect();
-          return {
-            disabled: pip.disabled,
-            ariaLabel: pip.getAttribute('aria-label'),
-            ariaPressed: pip.getAttribute('aria-pressed'),
-            directlyBeforeMore: pip.nextElementSibling === more,
-            pipRight: pipRect.right,
-            moreLeft: moreRect.left,
-            pipWidth: pipRect.width,
-            pipHeight: pipRect.height,
-          };
-        });
-        assert.ok(topBarCheck, 'expected both PiP and More buttons in video top bar');
-        assert.equal(topBarCheck.disabled, false);
-        assert.equal(topBarCheck.ariaLabel, 'Picture in picture');
-        assert.equal(topBarCheck.ariaPressed, 'false');
-        assert.equal(topBarCheck.directlyBeforeMore, true, 'PiP button must sit directly next to More');
-        assert.ok(
-          topBarCheck.pipRight <= topBarCheck.moreLeft + 1,
-          `PiP button overlapped More: ${topBarCheck.pipRight} > ${topBarCheck.moreLeft}`,
-        );
+        // The row is never disabled, big enough to hit, and there is only one of it.
+        assert.equal(await page.locator('.player-pip-btn').count(), 1);
+        const pipRow = await pipBtn.evaluate((el) => ({ disabled: el.disabled, height: el.offsetHeight }));
+        assert.equal(pipRow.disabled, false);
+        assert.ok(pipRow.height >= 44, `PiP row too low: ${pipRow.height}`);
 
         if (PIP_SHOTS_DIR) {
           fs.mkdirSync(PIP_SHOTS_DIR, { recursive: true });
           await page.screenshot({ path: path.join(PIP_SHOTS_DIR, 'browser-video-pip-button.png') });
         }
+        await page.keyboard.press('Escape');
+        await page.locator('.video-settings').waitFor({ state: 'detached' });
 
         // Start playback and seek to a known position before entering PiP.
         await page.evaluate(async () => {
@@ -352,8 +339,10 @@ browserTest(
         assert.equal(beforePip.paused, false);
         assert.equal(beforePip.msTitle, 'Arrival.mp4');
 
-        // Enter PiP via the top-bar button -> preserves position and play state.
+        // Enter PiP from the settings -> preserves position and play state, and the settings close.
+        await openSettings();
         await pipBtn.click();
+        await page.locator('.video-settings').waitFor({ state: 'detached' });
         await tracker.waitForLocator(page.locator('.viewer.pip-active .player-video-wrap.pip-active'), 'entered web PiP');
         const duringPip = await page.evaluate(() => {
           const v = document.querySelector('.player-video-wrap video');
@@ -403,6 +392,7 @@ browserTest(
         assert.equal(afterLeave.hasWrapClass, false);
 
         // Re-enter PiP and close viewer -> closing exits PiP cleanly.
+        await openSettings();
         await pipBtn.click();
         await tracker.waitForFn(
           page,
@@ -579,7 +569,8 @@ browserTest(
       });
       await page.locator('.list a.row', { hasText: 'transfer-sample.bin' }).click();
       await tracker.waitForLocator(page.locator('.viewer'), 'transfer-sample.bin viewer');
-      await page.locator('.viewer-bar button', { hasText: 'Send to' }).click();
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      await page.locator('.viewer-menu button', { hasText: 'Send to' }).click();
       const sendSheet = page.locator('.sheet');
       await tracker.waitForLocator(sendSheet, 'Send to sheet');
       await sendSheet.getByRole('button', { name: 'Copy to pi' }).click();
@@ -733,7 +724,8 @@ browserTest(
       });
       await page.locator('.list a.row', { hasText: 'transfer-sample.bin' }).click();
       await tracker.waitForLocator(page.locator('.viewer'), 'transfer-sample.bin viewer');
-      await page.locator('.viewer-bar button', { hasText: 'Send to' }).click();
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      await page.locator('.viewer-menu button', { hasText: 'Send to' }).click();
       const sendSheet = page.locator('.sheet');
       await tracker.waitForLocator(sendSheet, 'Send to sheet');
       await sendSheet.getByRole('button', { name: 'Copy to pi' }).click();
@@ -849,7 +841,8 @@ browserTest(
       });
       await page.locator('.list a.row', { hasText: 'transfer-sample.bin' }).click();
       await tracker.waitForLocator(page.locator('.viewer'), 'transfer-sample.bin viewer');
-      await page.locator('.viewer-bar button', { hasText: 'Send to' }).click();
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      await page.locator('.viewer-menu button', { hasText: 'Send to' }).click();
       const sendSheet = page.locator('.sheet');
       await tracker.waitForLocator(sendSheet, 'Send to sheet');
       await sendSheet.getByRole('button', { name: 'Copy to pi' }).click();

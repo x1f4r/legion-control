@@ -9,7 +9,7 @@ import {
   saveReaderSettings,
 } from '../lib/text-reader.js';
 
-export function TextReader({ first, positionKey, read, storage, prose }) {
+export function TextReader({ first, positionKey, read, storage, prose, toolsOpen = false }) {
   const [settings] = useState(() => readReaderSettings(storage));
   const [size, setSize] = useState(settings.fontSize);
   const latestSize = useRef(size);
@@ -267,35 +267,22 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
   }
 
   const shown = drag ?? seeking ?? percent;
-  const label = start
-    ? `Showing ${formatBytes(start)}–${formatBytes(end)} of ${formatBytes(total)}`
-    : `Showing ${formatBytes(end)} of ${formatBytes(total)}`;
   return html`
-    <div class="viewer-text-bar">
-      ${scrollable ? html`<span class="reader-percent">${shown}%</span>
-      <input
-        type="range" min="0" max="100" step="1" value=${shown}
-        aria-label="Reading position" aria-valuetext=${`${shown}%`}
-        tabindex="0"
-        onPointerDown=${(e) => { dragStart.current = e.currentTarget.value; }}
-        onInput=${(e) => setDrag(e.currentTarget.valueAsNumber)}
-        onPointerUp=${(e) => {
-          if (e.currentTarget.value === dragStart.current) setDrag(null);
-        }}
-        onChange=${(e) => seek(Number(e.target.value) / 100)}
-        onPointerCancel=${() => setDrag(null)}
-      />` : null}
-      <button type="button" class="btn small reader-size" aria-label="Decrease text size"
-        disabled=${size <= 12} onClick=${() => changeSize(size - 2)}>A−</button>
-      <button type="button" class="btn small reader-size" aria-label="Increase text size"
-        disabled=${size >= 28} onClick=${() => changeSize(size + 2)}>A+</button>
-      <button type="button" class="btn small" aria-pressed=${String(wrap)} onClick=${() => {
-        rememberLine();
-        writeTextWrapPreference(storage, !wrap, prose);
-        setWrap(!wrap);
-      }}>Wrap lines</button>
-      ${start || hasMore ? html`<span class="reader-size-label" role="status">${seeking != null ? `Loading ${seeking}%…` : label}</span>` : null}
-    </div>
+    ${toolsOpen
+      ? html`
+          <div class="viewer-text-tools" role="group" aria-label="Text settings">
+            <button type="button" class="btn reader-size smaller" aria-label="Decrease text size"
+              disabled=${size <= 12} onClick=${() => changeSize(size - 2)}>A</button>
+            <button type="button" class="btn reader-size larger" aria-label="Increase text size"
+              disabled=${size >= 28} onClick=${() => changeSize(size + 2)}>A</button>
+            <button type="button" class="btn reader-wrap" aria-pressed=${String(wrap)} onClick=${() => {
+              rememberLine();
+              writeTextWrapPreference(storage, !wrap, prose);
+              setWrap(!wrap);
+            }}>Wrap lines</button>
+          </div>
+        `
+      : null}
     <div class="reader-scroll" ref=${scroller} tabindex="0" role="region" aria-label="File contents"
       onWheel=${(e) => { scrolling.current = e.deltaY > 0; }}
       onPointerDown=${(e) => { scrolling.current = e.pointerType === 'touch' || e.target === scroller.current; }}
@@ -303,9 +290,9 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
       ${start ? html`<div class="viewer-text-foot">
         <button type="button" class="btn" disabled=${busy} onClick=${() => load('before')}>Load previous</button>
       </div>` : null}
-      <pre class=${'viewer-text' + (wrap ? '' : ' nowrap') + (prose ? ' prose' : '')}
+      <pre class=${'viewer-text' + (wrap ? '' : ' nowrap') + (prose ? ' prose' : '') + (total ? '' : ' empty')}
         style=${{ fontSize: size + 'px' }}>${total ? pages.map((page) => html`<span
-          key=${page.offset} data-offset=${page.offset}>${page.content}</span>`) : '(Empty file)'}</pre>
+          key=${page.offset} data-offset=${page.offset}>${page.content}</span>`) : 'Empty file'}</pre>
       ${hasMore ? html`<div class="viewer-text-foot">
         <button type="button" class="btn" disabled=${busy} onClick=${() => load('after')}>
           ${busy ? 'Loading…' : 'Load more'}
@@ -313,5 +300,29 @@ export function TextReader({ first, positionKey, read, storage, prose }) {
       </div>` : null}
     </div>
     ${error ? html`<div class="reader-error" role="alert" tabindex="0">${error}</div>` : null}
+    ${scrollable
+      ? html`
+          <div class="viewer-text-bar">
+            <input
+              type="range" min="0" max="100" step="1" value=${shown}
+              aria-label="Reading position" aria-valuetext=${`${shown}%`}
+              tabindex="0"
+              ref=${(el) => el?.style.setProperty('--v', `${shown}%`)}
+              onPointerDown=${(e) => { dragStart.current = e.currentTarget.value; }}
+              onInput=${(e) => setDrag(e.currentTarget.valueAsNumber)}
+              onPointerUp=${(e) => {
+                if (e.currentTarget.value === dragStart.current) setDrag(null);
+              }}
+              onChange=${(e) => seek(Number(e.target.value) / 100)}
+              onPointerCancel=${() => setDrag(null)}
+            />
+            <span class=${start || hasMore ? 'reader-percent partial' : 'reader-percent'}>
+              ${seeking != null
+                ? html`<span role="status">Loading ${seeking}%…</span>`
+                : html`<span>${shown}%</span>${start || hasMore ? ` of ${formatBytes(total)}` : ''}`}
+            </span>
+          </div>
+        `
+      : null}
   `;
 }

@@ -291,28 +291,29 @@ browserTest(
       await page.keyboard.press('Escape');
       await page.locator('.sheet').waitFor({ state: 'detached' });
 
-      // 6. Viewer not_found card ("No longer at this path" with Find it, Open folder, Back,
-      //    and disabled viewer-bar actions) vs unreachable card ("Couldn't reach this file").
+      // 6. Viewer not_found card (the file's name, where it was, Find it and Open folder, and nothing
+      //    that needs the file) vs unreachable card ("Can't reach pi right now.").
       await page.goto(
         `${server.url}/?mock#/files/tower/%2Fhome%2Fme%2FDocuments?view=%2Fhome%2Fme%2FDocuments%2Fmissing-doc.md`,
         { waitUntil: 'domcontentloaded' },
       );
-      await page.locator('.said strong', { hasText: 'No longer at this path' }).waitFor();
-      await page.locator('.said', { hasText: 'missing-doc.md is not in' }).waitFor();
+      await page.locator('.said strong', { hasText: 'missing-doc.md' }).waitFor();
+      await page.locator('.said', { hasText: /No longer in .*Documents on tower\./ }).waitFor();
       await page.locator('.said .btn.primary', { hasText: 'Find it' }).waitFor();
       await page.locator('.said .btn', { hasText: 'Open folder' }).waitFor();
-      await page.locator('.said .btn', { hasText: 'Back' }).waitFor();
-      assert.equal(await page.locator('.said strong', { hasText: "Couldn't reach this file" }).count(), 0);
-      const viewerBarDisabled = await page.evaluate(() =>
-        [...document.querySelectorAll('.viewer-bar .bar4 button')].map((b) => ({
-          label: b.textContent.trim(),
-          disabled: b.disabled,
-        })),
+      assert.equal(await page.locator('.said', { hasText: "Can't reach" }).count(), 0);
+      assert.equal(await page.locator('.viewer-bar').count(), 0, 'a file that is gone has no action bar');
+      await page.locator('.viewer-top button[aria-label="More options"]').click();
+      await page.locator('.viewer-menu button', { hasText: 'Copy name' }).waitFor();
+      assert.equal(
+        await page
+          .locator('.viewer-menu button', { hasText: /^(Open in|Download|Send to|Star|Pin to|Rename|Delete)/ })
+          .count(),
+        0,
+        'the menu must not offer what needs the missing file',
       );
-      assert.ok(viewerBarDisabled.length > 0);
-      for (const b of viewerBarDisabled) {
-        assert.equal(b.disabled, true, `Viewer action ${b.label} must be disabled on not_found`);
-      }
+      await page.keyboard.press('Escape');
+      await page.locator('.viewer-menu').waitFor({ state: 'detached' });
 
       // Missing folder route card after browsing another folder (/home/me/Documents -> /home/me/Music/GoneAlbum):
       // must name GoneAlbum (never stale Documents), offer Go to Music, and stack heading above body (kills M20).
@@ -340,7 +341,7 @@ browserTest(
       );
 
       // 7. Machine off -> no missing state on favourites for that machine even when cached favourites
-      //    still carry `exists: false` (kills M16), and viewer shows "Couldn't reach this file".
+      //    still carry `exists: false` (kills M16), and viewer shows "Can't reach pi right now.".
       const vanishedPi = await page.evaluate(() =>
         window.__LEGION_MOCK__.vanishPath('pi', '/home/me/Films', { gone: 'missing' }),
       );
@@ -363,12 +364,12 @@ browserTest(
       await page.locator('.list a.row', { hasText: 'Films' }).waitFor();
       assert.equal(await page.locator('.list a.row.missing', { hasText: 'Films' }).count(), 0);
 
-      // Opening a media file on an unreachable machine (`pi`, which we just took offline) shows "Couldn't reach this file".
+      // Opening a media file on an unreachable machine (`pi`, which we just took offline) shows "Can't reach pi right now.".
       await page.goto(
         `${server.url}/?mock#/files/pi/%2Fhome%2Fme%2FFilms?view=%2Fhome%2Fme%2FFilms%2Fpic.jpg`,
         { waitUntil: 'domcontentloaded' },
       );
-      await page.locator('.said strong', { hasText: "Couldn't reach this file" }).waitFor();
+      await page.locator('.said', { hasText: "Can't reach pi right now." }).waitFor();
 
       assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('\n')}`);
       assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('\n')}`);

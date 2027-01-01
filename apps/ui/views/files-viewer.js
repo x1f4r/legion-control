@@ -2,6 +2,10 @@
 // machine-made previews for formats the WebView can't decode, video & audio via platform players
 // on content addresses, text (128 KiB + load more), extensionless text probing, and in-place
 // "Open in another app" staging with progress, cancel, and honest errors.
+//
+// One header carries everything: where you are, the actions, and the menu. The actions show in
+// exactly one place: on the bar for a picture or text, on the card for a file that cannot be
+// shown, and in the menu for whatever neither of them carries.
 
 import { html, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor/preact-htm.js';
 import { Icon } from '../icons.js';
@@ -25,15 +29,13 @@ import {
   parentFilePath,
   plainCategoryLabel,
   revealLabel,
-  viewerElsewhereSentence,
-  viewerFailedOpenSentence,
   viewerModeFromName,
 } from '../lib/files.js';
 import { buildFindItHref, isFileNotFoundError } from '../lib/path-change.js';
 import { TEXT_CHUNK_BYTES, textPage } from '../lib/text-reader.js';
 import { formatBytePair, formatBytes, formatRelativeTime } from '../lib/format.js';
 import { createFullscreenController, formatSpeed, PLAYBACK_SPEEDS, queueNeighbors } from '../lib/player.js';
-import { CopyButton, Notice, Sheet } from './common.js';
+import { Meter, Sheet } from './common.js';
 import { FileNameSingle } from './file-name.js';
 import { MusicPlayer, VideoPlayer } from './player.js';
 import { TextReader } from './text-reader.js';
@@ -41,6 +43,8 @@ import { TextReader } from './text-reader.js';
 const MEDIA_RECOVERY_WINDOW_MS = 10_000;
 const HTTP_RESTART_RETRY_DELAYS_MS = [250, 500, 1000];
 const PREVIEW_THUMB_SIZE = 512;
+const MAX_ZOOM = 6;
+const DOUBLE_TAP_ZOOM = 2.4;
 
 function waitAbortable(ms, signal) {
   if (signal?.aborted) {
@@ -175,6 +179,31 @@ function BusyLabel({ busy, idle, active }) {
   `;
 }
 
+function menuRow(label, onClick, className = 'row') {
+  return html`
+    <button type="button" class=${className} onClick=${onClick}>
+      <span class="body"><span class="title">${label}</span></span>
+    </button>
+  `;
+}
+
+function CopyRow({ text, label }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return undefined;
+    const timer = window.setTimeout(() => setCopied(false), 1400);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  return menuRow(copied ? 'Copied' : label, async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+    } catch {
+      // The clipboard needs a secure page. Nothing was copied, so the label stays.
+    }
+  });
+}
+
 export function FilesViewer({
   machine,
   path,
@@ -220,19 +249,10 @@ export function FilesViewer({
   // shown in its folder.
   const isLocalFile = link?.isLocalMachine?.(machine) === true;
   const canReveal = isLocalFile && Boolean(caps?.hasReveal);
-  // Cards suggest downloading only when the file can be downloaded.
-  const openElsewhereSentence = caps?.hasDownload
-    ? 'Open it in another app that can, or download it first.'
-    : 'Open it in another app that can.';
-  const getItSentence = viewerElsewhereSentence({
-    hasDownload: Boolean(caps?.hasDownload),
-    canReveal,
-    deviceNoun,
-    machine,
-  });
-
   const [chromeHidden, setChromeHidden] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [textToolsOpen, setTextToolsOpen] = useState(false);
+  const [shownImage, setShownImage] = useState(null);
   const [pipActive, setPipActive] = useState(false);
   const [videoZoomAction, setVideoZoomAction] = useState(null);
   const [fullscreenState, setFullscreenState] = useState({
@@ -391,6 +411,7 @@ export function FilesViewer({
     moved: false,
     pinchStartDist: 0,
     pinchStartScale: 1,
+    pinchMid: null,
     lastTapAt: 0,
     tapTimer: null,
   });
@@ -456,6 +477,41 @@ export function FilesViewer({
     } else {
       el.style.transform = `translate3d(${g.tx}px, ${g.ty}px, 0) scale(${g.scale})`;
     }
+  }
+
+  // Zooms so that the point under the fingers, the pointer or the double tap stays where it is,
+  // and never lets an edge of the picture come further in than the edge of the screen.
+  function zoomTo(scale, clientX, clientY) {
+    const el = imgRef.current;
+    const stage = el?.parentElement;
+    if (!stage) return;
+    const g = gestureRef.current;
+    const next = clamp(scale, 1, MAX_ZOOM);
+    const box = stage.getBoundingClientRect();
+    const px = (clientX ?? box.left + box.width / 2) - (box.left + box.width / 2);
+    const py = (clientY ?? box.top + box.height / 2) - (box.top + box.height / 2);
+    const k = next / g.scale;
+    g.tx = px - k * (px - g.tx);
+    g.ty = py - k * (py - g.ty);
+    g.scale = next;
+    holdInside();
+    applyImgTransform();
+  }
+
+  function holdInside() {
+    const el = imgRef.current;
+    const stage = el?.parentElement;
+    const g = gestureRef.current;
+    if (!stage || g.scale <= 1.02) {
+      g.scale = 1;
+      g.tx = 0;
+      g.ty = 0;
+      return;
+    }
+    const maxX = Math.max(0, (el.offsetWidth * g.scale - stage.clientWidth) / 2);
+    const maxY = Math.max(0, (el.offsetHeight * g.scale - stage.clientHeight) / 2);
+    g.tx = clamp(g.tx, -maxX, maxX);
+    g.ty = clamp(g.ty, -maxY, maxY);
   }
 
   function resetZoom() {
@@ -762,6 +818,7 @@ export function FilesViewer({
   useEffect(() => {
     setOpenState(makeIdleOpenState(fileKey));
     setViewerNotice(null);
+    setTextToolsOpen(false);
     if (!allowExternalOpen) return undefined;
 
     let alive = true;
@@ -948,7 +1005,7 @@ export function FilesViewer({
     if (!caps?.hasDownload || !onDownload) return;
     setOpenState((prev) => (prev.status === 'error' ? makeIdleOpenState(fileKey) : prev));
     const result = onDownload(effectiveEntry);
-    showViewerNotice(`Downloading ${name}. Watch progress in Activity.`);
+    showViewerNotice('Downloading. See Activity.');
     if (result && typeof result.catch === 'function') {
       result.catch((err) => {
         if (activeFileKeyRef.current === fileKey) {
@@ -1024,6 +1081,8 @@ export function FilesViewer({
   siblingsRef.current = siblings;
   const entryRef = useRef(effectiveEntry);
   entryRef.current = effectiveEntry;
+  // A song opened from a link plays before its folder is listed. Its neighbours join it then.
+  const songCount = managedAudio ? siblings.filter((s) => s && entryCategory(s) === 'audio').length : 0;
   const capsRef = useRef(caps);
   capsRef.current = caps;
   useLayoutEffect(() => {
@@ -1040,6 +1099,7 @@ export function FilesViewer({
     musicController,
     machine,
     path,
+    songCount,
     caps?.known,
     caps?.hasContentUrl,
     caps?.hasTags,
@@ -1354,7 +1414,15 @@ export function FilesViewer({
       ) {
         return;
       }
-      if (e.key === 'Escape') {
+      if (e.key === 'Tab' && chromeHidden) {
+        e.preventDefault();
+        setChromeHidden(false);
+        window.requestAnimationFrame(() => viewerRef.current?.querySelector('.viewer-top button')?.focus());
+      } else if (category === 'image' && ['+', '=', '-', '0'].includes(e.key)) {
+        e.preventDefault();
+        const { scale } = gestureRef.current;
+        zoomTo(e.key === '0' ? 1 : e.key === '-' ? scale / 1.4 : scale * 1.4);
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         if (isViewerFullscreen) {
           fullscreenController.leave();
@@ -1383,6 +1451,7 @@ export function FilesViewer({
   }, [
     usingCustomPlayer,
     moreOpen,
+    chromeHidden,
     isViewerFullscreen,
     fullscreenController,
     mediaQueue,
@@ -2008,6 +2077,7 @@ export function FilesViewer({
       const pts = Array.from(g.pointers.values());
       g.pinchStartDist = Math.max(1, pointerDist(pts[0], pts[1]));
       g.pinchStartScale = g.scale;
+      g.pinchMid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
       g.moved = true;
     }
   }
@@ -2021,14 +2091,13 @@ export function FilesViewer({
     if (g.pointers.size === 2) {
       const pts = Array.from(g.pointers.values());
       const dist = pointerDist(pts[0], pts[1]);
-      g.scale = clamp(g.pinchStartScale * (dist / g.pinchStartDist), 1, 4);
-      if (g.scale <= 1.02) {
-        g.scale = 1;
-        g.tx = 0;
-        g.ty = 0;
-      }
+      const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+      // Two fingers moving together drag the picture; moving apart zoom it.
+      g.tx += mid.x - g.pinchMid.x;
+      g.ty += mid.y - g.pinchMid.y;
+      g.pinchMid = mid;
       g.moved = true;
-      applyImgTransform();
+      zoomTo(g.pinchStartScale * (dist / g.pinchStartDist), mid.x, mid.y);
       return;
     }
 
@@ -2039,6 +2108,7 @@ export function FilesViewer({
       if (g.scale > 1.02) {
         g.tx = g.startTx + dx;
         g.ty = g.startTy + dy;
+        holdInside();
         applyImgTransform();
       } else if (g.moved && Math.abs(dy) > Math.abs(dx) && dy > 0) {
         g.ty = dy * 0.6;
@@ -2055,7 +2125,11 @@ export function FilesViewer({
     const g = gestureRef.current;
     const wasSingle = g.pointers.size === 1;
     g.pointers.delete(e.pointerId);
-    if (!wasSingle) return;
+    if (!wasSingle) {
+      const rest = g.pointers.values().next().value;
+      if (rest) Object.assign(g, { startX: rest.x, startY: rest.y, startTx: g.tx, startTy: g.ty });
+      return;
+    }
 
     const dx = e.clientX - g.startX;
     const dy = e.clientY - g.startY;
@@ -2073,10 +2147,7 @@ export function FilesViewer({
         if (g.scale > 1.05) {
           resetZoom();
         } else {
-          g.scale = 2.4;
-          g.tx = 0;
-          g.ty = 0;
-          applyImgTransform();
+          zoomTo(DOUBLE_TAP_ZOOM, e.clientX, e.clientY);
         }
       } else {
         g.lastTapAt = now;
@@ -2111,6 +2182,22 @@ export function FilesViewer({
     }
   }
 
+  // A trackpad pinch arrives as a wheel with Ctrl held. A plain wheel moves a zoomed picture.
+  function onStageWheel(e) {
+    if (category !== 'image' || !imgRef.current) return;
+    const g = gestureRef.current;
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      zoomTo(g.scale * Math.exp(-clamp(e.deltaY, -60, 60) / 100), e.clientX, e.clientY);
+    } else if (g.scale > 1.02) {
+      e.preventDefault();
+      g.tx -= e.deltaX;
+      g.ty -= e.deltaY;
+      holdInside();
+      applyImgTransform();
+    }
+  }
+
   function onStagePointerCancel(e) {
     gestureRef.current.pointers.delete(e.pointerId);
     if (gestureRef.current.scale <= 1.02) resetZoom();
@@ -2120,11 +2207,13 @@ export function FilesViewer({
     if (activeOpen.status === 'paused') {
       return activeOpen.pausedReason === 'wifi_only' ? 'Paused until Wi-Fi.' : 'Paused.';
     }
-    if (activeOpen.bytesTotal > 0 && activeOpen.bytesDone > 0) {
-      return `Getting it ready… ${formatBytePair(activeOpen.bytesDone, activeOpen.bytesTotal)}`;
-    }
     if (activeOpen.bytesTotal > 0) {
-      return `Getting it ready… 0 of ${formatBytes(activeOpen.bytesTotal)}`;
+      const done = activeOpen.bytesDone > 0;
+      return `Getting it ready… ${
+        done
+          ? formatBytePair(activeOpen.bytesDone, activeOpen.bytesTotal)
+          : `0 of ${formatBytes(activeOpen.bytesTotal)}`
+      }`;
     }
     return 'Getting it ready…';
   }
@@ -2136,218 +2225,209 @@ export function FilesViewer({
     return null;
   }
 
-  // Header subtitle matching `files.html`.
-  let topSub = '';
-  if (category === 'image' && siblingIndex >= 0 && pictureSiblings.length > 1) {
-    const parts = [
-      `${siblingIndex + 1} of ${pictureSiblings.length}`,
-      effectiveEntry.size != null ? formatBytes(effectiveEntry.size) : null,
-      effectiveEntry.mtime ? formatRelativeTime(effectiveEntry.mtime) : null,
-    ].filter(Boolean);
-    topSub = parts.join(' · ');
-  } else if ((category === 'video' || category === 'audio') && !mediaError && !skipMediaPlayer && caps?.hasContentUrl) {
-    const parts = [
-      effectiveEntry.size != null ? formatBytes(effectiveEntry.size) : null,
-      `playing from ${machine}`,
-    ].filter(Boolean);
-    topSub = parts.join(' · ');
-  } else {
-    const parts = [
-      plainCategoryLabel(effectiveEntry),
-      effectiveEntry.size != null ? formatBytes(effectiveEntry.size) : null,
-      effectiveEntry.mtime ? formatRelativeTime(effectiveEntry.mtime) : null,
-    ].filter(Boolean);
-    topSub = parts.join(' · ');
+  function renderOpenTrack() {
+    const pct = openProgressPct();
+    return html`<${Meter} value=${pct ?? 0} level="" ease className=${pct == null ? 'viewer-track waiting' : 'viewer-track'} />`;
   }
 
-  // Track whether the current stage is showing a fallback card (so open-externally progress/error
-  // renders right inside the card instead of duplicating into the bottom banner).
-  const isShowingText =
-    (category === 'text' || isExtensionlessProbe) && !activeText.error && !activeText.binary;
-  const isShowingInlineMedia =
-    !skipMediaPlayer &&
-    (category === 'image' || category === 'video' || category === 'audio') &&
-    !mediaError &&
-    (managedAudio ? Boolean(musicState?.loaded) : Boolean(mediaUrl));
-  const stageIsFallbackCard = !isShowingText && !isShowingInlineMedia;
+  const here = { technical, deviceNoun };
+  const facts = [
+    plainCategoryLabel(effectiveEntry),
+    effectiveEntry.size != null ? formatBytes(effectiveEntry.size) : null,
+  ].filter(Boolean);
 
-  function renderFallbackCard(heading, body, { showRetry = false, hideActions = false, hint = '' } = {}) {
-    if (activeOpen.status === 'starting' || activeOpen.status === 'downloading' || activeOpen.status === 'paused') {
-      const pct = openProgressPct();
-      return html`
-        <div class="said">
-          <div class="viewer-said-icon" aria-hidden="true">
-            <${Icon} name=${entryIconName(effectiveEntry)} />
-          </div>
-          <strong>${name}</strong>
-          <span>${openProgressLabel()}</span>
-          <div class="viewer-open-progress">
-            <span class=${pct == null ? 'viewer-open-track indeterminate' : 'viewer-open-track'}>
-              <i style=${pct == null ? '' : `--v:${pct}`}></i>
-            </span>
-            <div class="viewer-said-actions">
-              ${activeOpen.status === 'paused'
-                ? html`
-                    <button type="button" class="btn primary" onClick=${handleResumeOpen}>
-                      Resume now
-                    </button>
-                  `
-                : null}
-              <button type="button" class="btn" onClick=${handleCancelOpen}>Cancel</button>
-            </div>
-          </div>
-        </div>
-      `;
-    }
+  // What this file allows here. The overlay opened from the small player has no folder behind it,
+  // so it passes no handlers for some of these. A file that is gone can only be let go of.
+  const isGone = isFileNotFoundError(mediaError) || isFileNotFoundError(activeText.error);
+  const can = {
+    open: allowExternalOpen && !isGone,
+    download: Boolean(caps?.hasDownload && onDownload) && !isGone,
+    send: Boolean((caps?.hasTransfer || caps?.hasDownload) && onSendTo) && !isGone,
+    star: Boolean(caps?.hasFavWrite && onToggleStar) && (!isGone || isStarred),
+    pin: Boolean(caps?.hasFavWrite && onTogglePin) && (!isGone || isPinned),
+    reveal: canReveal && !isGone,
+    rename: Boolean(caps?.hasMove && onRename) && !isGone,
+    remove: Boolean(caps?.hasRemove && onDelete) && !isGone,
+  };
+  const openBusy = activeOpen.status === 'starting' || activeOpen.status === 'downloading';
+  const openingInPlace = activeOpen.status === 'opening';
+  const staging = openBusy || activeOpen.status === 'paused';
 
-    if (activeOpen.status === 'error') {
-      const err = activeOpen.error || {};
-      // A sealed-session refusal is `unsupported` too, but about the route, not this device's apps.
-      const sealCard = isSealRefusal(err)
-        ? sealRefusalFileCard(err, { machine, technical, deviceNoun })
-        : null;
-      const noHandler = !sealCard && isNoHandler(err);
-      const isDenied = err.code === 'denied';
-      // A file on this computer that is gone: say so and offer only Back.
-      const isGone = isLocalFile && err.code === 'not_found';
-      const errHeading = sealCard
-        ? sealCard.heading
-        : noHandler
-          ? `No app on this ${deviceNoun} can open this file`
-          : "Couldn't open in another app";
-      const defaultErrBody = noHandler
-        ? `No app on this ${deviceNoun} handles this file type.`
-        : viewerFailedOpenSentence({ hasDownload: Boolean(caps?.hasDownload), canReveal });
-      const showReveal = canReveal && !isGone;
-      // A file on this computer has nothing to download; its folder is the way forward.
-      const errBody = sealCard
-        ? sealCard.body
-        : noHandler && showReveal
-          ? `${revealLabel()} to choose an app yourself.`
-          : plainErrorMessage(err, defaultErrBody, { technical, deviceNoun });
-      const techMeta = technical
-        ? [
-            err.hint,
-            err.code ? `code: ${err.code}` : '',
-            err.reason ? `reason: ${err.reason}` : '',
-            err.details?.detail || '',
-          ]
-            .filter(Boolean)
-            .join(' · ')
-        : '';
-      const showDownload = Boolean(caps?.hasDownload);
-      const showTryAgain = allowExternalOpen && !noHandler && !isDenied && !isGone;
-      return html`
-        <div class="said">
-          <div class="viewer-said-icon" aria-hidden="true">
-            <${Icon} name=${entryIconName(effectiveEntry)} />
-          </div>
-          <strong>${errHeading}</strong>
-          <span>${errBody}</span>
-          ${techMeta ? html`<span class="viewer-open-hint">${techMeta}</span>` : null}
-          <div class="viewer-said-actions">
-            ${showTryAgain
-              ? html`
-                  <button type="button" class="btn primary" onClick=${handleOpenExternally}>
-                    Try again
-                  </button>
-                `
-              : null}
-            ${showDownload
-              ? html`
-                  <button
-                    type="button"
-                    class=${showTryAgain ? 'btn' : 'btn primary'}
-                    onClick=${handleDownloadClick}
-                  >
-                    Download to this ${deviceNoun}
-                  </button>
-                `
-              : null}
-            ${showReveal
-              ? html`
-                  <button
-                    type="button"
-                    class=${showTryAgain ? 'btn' : 'btn primary'}
-                    onClick=${handleReveal}
-                  >
-                    ${revealLabel()}
-                  </button>
-                `
-              : null}
-            <button
-              type="button"
-              class="btn"
-              onClick=${() => setOpenState(makeIdleOpenState(fileKey))}
-            >
-              Back
-            </button>
-          </div>
-        </div>
-      `;
-    }
+  const ACTIONS = {
+    open: {
+      key: 'open',
+      label: 'Open in another app',
+      busy: openingInPlace ? 'Opening…' : null,
+      run: handleOpenExternally,
+    },
+    download: { key: 'download', label: 'Download', run: handleDownloadClick },
+    reveal: { key: 'reveal', label: revealLabel(), run: handleReveal },
+    retry: { key: 'retry', label: 'Try again', run: handleRetryMedia },
+    resume: { key: 'resume', label: 'Resume now', run: handleResumeOpen },
+    cancel: { key: 'cancel', label: 'Cancel', run: handleCancelOpen },
+  };
 
-    const showExternal = !hideActions && !showRetry && allowExternalOpen;
-    const showDownload = !hideActions && Boolean(caps?.hasDownload);
-    const showReveal = !hideActions && canReveal;
-    const opening = activeOpen.status === 'opening';
+  // Only the first two ways forward are buttons; the menu holds the rest.
+  function waysToGetIt() {
+    return ['open', 'download', 'reveal'].filter((key) => can[key]).slice(0, 2).map((key) => ACTIONS[key]);
+  }
+
+  // Previous and next of the same kind, for stepping past a file that cannot be shown.
+  const steps =
+    category === 'image'
+      ? {
+          prev: siblingIndex > 0 ? pictureSiblings[siblingIndex - 1] : null,
+          next: siblingIndex >= 0 ? pictureSiblings[siblingIndex + 1] || null : null,
+        }
+      : { prev: mediaQueue?.prev || null, next: mediaQueue?.next || null };
+
+  function stepButton(way, label, className) {
+    const target = onNavigateSibling ? steps[way] : null;
+    if (!target) return null;
     return html`
-      <div class="said">
-        <div class="viewer-said-icon" aria-hidden="true">
-          <${Icon} name=${entryIconName(effectiveEntry)} />
+      <button
+        type="button"
+        class=${className}
+        aria-label=${label}
+        title=${label}
+        onPointerDown=${(e) => e.stopPropagation()}
+        onClick=${() => onNavigateSibling(target)}
+      >
+        <${Icon} name="back" />
+      </button>
+    `;
+  }
+
+  // Everything that is not the file itself: what it is, or why it cannot be shown, and what to do.
+  let cardActions = null;
+  function renderCard(said, { hint = '', actions = [], track = null, live = false } = {}) {
+    cardActions = new Set(actions.map((a) => a.key));
+    return html`
+      <div class="said viewer-card">
+        <div class="viewer-card-top">
+          ${stepButton('prev', 'Previous', 'btn icon viewer-card-prev')}
+          <span class="viewer-card-icon" aria-hidden="true"><${Icon} name=${entryIconName(effectiveEntry)} /></span>
+          ${stepButton('next', 'Next', 'btn icon viewer-card-next')}
         </div>
-        <strong>${heading}</strong>
-        <span>${body}</span>
-        ${hint ? html`<span class="viewer-open-hint">${hint}</span>` : null}
-        ${showRetry || showExternal || showDownload || showReveal
+        <strong class="name" role="heading" aria-level="2" aria-label=${name} title=${name}>
+          <${FileNameSingle} name=${name} lines=${3} titleOnHover=${false} />
+        </strong>
+        <p role=${live ? 'status' : null}>${said}</p>
+        ${hint ? html`<small>${hint}</small>` : null}
+        ${track}
+        ${actions.length
           ? html`
-              <div class="viewer-said-actions">
-                ${showRetry
-                  ? html`
-                      <button type="button" class="btn primary" onClick=${handleRetryMedia}>
-                        Try again
-                      </button>
-                    `
-                  : null}
-                ${showExternal
-                  ? html`
-                      <button
-                        type="button"
-                        class="btn primary"
-                        aria-busy=${opening ? 'true' : null}
-                        onClick=${handleOpenExternally}
-                      >
-                        <${BusyLabel} busy=${opening} idle="Open in another app" active="Opening…" />
-                      </button>
-                    `
-                  : null}
-                ${showDownload
-                  ? html`
-                      <button
-                        type="button"
-                        class=${showRetry || showExternal ? 'btn' : 'btn primary'}
-                        onClick=${handleDownloadClick}
-                      >
-                        Download to this ${deviceNoun}
-                      </button>
-                    `
-                  : null}
-                ${showReveal
-                  ? html`
-                      <button
-                        type="button"
-                        class=${showRetry || showExternal ? 'btn' : 'btn primary'}
-                        onClick=${handleReveal}
-                      >
-                        ${revealLabel()}
-                      </button>
-                    `
-                  : null}
+              <div class="viewer-card-actions">
+                ${actions.map((a, i) => {
+                  const cls = i === 0 && a.key !== 'cancel' ? 'btn primary' : 'btn';
+                  return a.href
+                    ? html`<a key=${a.key} class=${cls} href=${a.href} onClick=${a.run}>${a.label}</a>`
+                    : html`
+                        <button
+                          key=${a.key}
+                          type="button"
+                          class=${cls}
+                          aria-busy=${a.busy ? 'true' : null}
+                          onClick=${a.run}
+                        >
+                          ${a.key === 'open'
+                            ? html`<${BusyLabel} busy=${Boolean(a.busy)} idle=${a.label} active="Opening…" />`
+                            : a.label}
+                        </button>
+                      `;
+                })}
               </div>
             `
           : null}
       </div>
     `;
+  }
+
+  // Why opening in another app failed, in one sentence, with what is left to do about it.
+  function describeOpenError() {
+    const err = activeOpen.error || {};
+    // A sealed-session refusal is `unsupported` too, but about the route, not this device's apps.
+    const sealCard = isSealRefusal(err) ? sealRefusalFileCard(err, { machine, ...here }) : null;
+    const noHandler = !sealCard && isNoHandler(err);
+    // A file on this computer that is gone has no folder to show and nothing to try again.
+    const goneHere = isLocalFile && err.code === 'not_found';
+    const said = sealCard
+      ? sealCard.body
+      : noHandler
+        ? `No app on this ${deviceNoun} can open this file.`
+        : plainErrorMessage(err, "Couldn't open this file in another app.", here);
+    const hint = technical
+      ? [
+          String(err.hint || '').replace(/\.$/, ''),
+          err.code ? `code: ${err.code}` : '',
+          err.reason ? `reason: ${err.reason}` : '',
+          err.details?.detail || '',
+        ]
+          .filter(Boolean)
+          .join(', ')
+      : '';
+    const actions = [
+      allowExternalOpen && !noHandler && !goneHere && err.code !== 'denied'
+        ? { ...ACTIONS.retry, run: handleOpenExternally }
+        : null,
+      can.download ? ACTIONS.download : null,
+      can.reveal && !goneHere ? ACTIONS.reveal : null,
+    ].filter(Boolean);
+    return { said, hint, actions };
+  }
+
+  // A file that is not shown here. While it is being fetched for another app, or when that
+  // failed, the same card says so.
+  function renderFileCard(said, { hint = '', actions = waysToGetIt() } = {}) {
+    if (staging) {
+      return renderCard(openProgressLabel(), {
+        track: renderOpenTrack(),
+        live: true,
+        actions: activeOpen.status === 'paused' ? [ACTIONS.resume, ACTIONS.cancel] : [ACTIONS.cancel],
+      });
+    }
+    if (activeOpen.status === 'error') {
+      const failed = describeOpenError();
+      return renderCard(failed.said, { hint: failed.hint, live: true, actions: failed.actions.slice(0, 2) });
+    }
+    return renderCard(said, { hint, actions });
+  }
+
+  function renderNotFoundCard() {
+    const directParent = parentFilePath(path) || '~';
+    const probe = notFoundProbe.key === fileKey ? notFoundProbe : { parentExists: false, nearestParent: null };
+    const findHref = buildFindItHref(machine, path, { searchRoot: probe.nearestParent || '~' });
+    const where = directParent !== '~' ? `in ${formatPathForDisplay(directParent, { technical })} on` : 'on';
+    return renderCard(`No longer ${where} ${machine}.`, {
+      actions: [
+        {
+          key: 'find',
+          label: 'Find it',
+          href: findHref,
+          run: (e) => {
+            e.preventDefault();
+            if (typeof onNavigateHref === 'function') {
+              onNavigateHref(findHref);
+            } else {
+              window.location.hash = findHref;
+            }
+          },
+        },
+        probe.parentExists && directParent
+          ? {
+              key: 'folder',
+              label: 'Open folder',
+              run: () => {
+                if (typeof onNavigateFolder === 'function') {
+                  onNavigateFolder(machine, directParent);
+                } else if (typeof onClose === 'function') {
+                  onClose();
+                }
+              },
+            }
+          : null,
+      ].filter(Boolean),
+    });
   }
 
   function technicalErrorDetail(err) {
@@ -2358,302 +2438,89 @@ export function FilesViewer({
       err.hint || '',
     ]
       .filter(Boolean)
-      .join(' · ');
+      .join(', ');
   }
 
-  function renderNotFoundCard() {
-    const directParent = parentFilePath(path) || '~';
-    const parentDisplay = formatPathForDisplay(directParent, { technical });
-    const probe = notFoundProbe.key === fileKey ? notFoundProbe : { parentExists: false, nearestParent: null };
-    const findHref = buildFindItHref(machine, path, {
-      searchRoot: probe.nearestParent || '~',
-    });
-    const body =
-      directParent && directParent !== '~'
-        ? `${name} is not in ${parentDisplay} on ${machine} any more. It may have been moved, renamed or deleted.`
-        : `${name} is not on ${machine} any more. It may have been moved, renamed or deleted.`;
+  // One sentence for why this file is not on screen, and the way forward that fits it.
+  function renderErrorCard(err) {
+    const hint = technicalErrorDetail(err);
+    const words = (fallback) => plainErrorMessage(err.machine ? err : { ...err, machine }, fallback, here);
+    const again = { hint, actions: [ACTIONS.retry] };
+    const verb = category === 'image' ? 'show' : category === 'text' ? 'show' : 'play';
+    const thing =
+      category === 'image' ? 'picture' : category === 'video' ? 'video' : category === 'audio' ? 'audio' : 'file';
 
-    return html`
-      <div class="said">
-        <div class="viewer-said-icon" aria-hidden="true">
-          <${Icon} name=${entryIconName(effectiveEntry)} />
-        </div>
-        <strong>No longer at this path</strong>
-        <span class="path-wrap">${body}</span>
-        <div class="viewer-said-actions">
-          <a
-            class="btn primary"
-            href=${findHref}
-            onClick=${(e) => {
-              e.preventDefault();
-              if (typeof onNavigateHref === 'function') {
-                onNavigateHref(findHref);
-              } else {
-                window.location.hash = findHref;
-              }
-            }}
-          >
-            Find it
-          </a>
-          ${probe.parentExists && directParent
-            ? html`
-                <button
-                  type="button"
-                  class="btn"
-                  onClick=${() => {
-                    if (typeof onNavigateFolder === 'function') {
-                      onNavigateFolder(machine, directParent);
-                    } else if (typeof onClose === 'function') {
-                      onClose();
-                    }
-                  }}
-                >
-                  Open folder
-                </button>
-              `
-            : null}
-          <button type="button" class="btn" onClick=${handleClose}>Back</button>
-        </div>
-      </div>
-    `;
-  }
-
-  function renderCommonMediaError(err, kindLabel) {
-    const techHint = technicalErrorDetail(err);
-    const withMachine = err.machine ? err : { ...err, machine };
     if (err.details?.reason === 'relay_too_old') {
       // The error's own words say which machine needs the update; any machine on the path can
       // send this, so the card names nobody on its say-so.
-      return renderFallbackCard(
-        "Couldn't reach this file",
-        plainErrorMessage(
-          withMachine,
-          'A machine in between needs an update before it can pass this file along.',
-          { technical, deviceNoun },
-        ),
-        { showRetry: true, hint: techHint },
-      );
+      return renderFileCard(words('A machine in between needs an update before it can pass this file along.'), again);
     }
     if (err.details?.reason === 'unknown_machine') {
-      const target = err.details?.target || machine;
-      return renderFallbackCard(
-        "Couldn't reach this file",
-        plainErrorMessage(
-          withMachine,
-          `This device doesn't know a machine called ${target}.`,
-          { technical, deviceNoun },
-        ),
-        { hideActions: true, hint: techHint },
-      );
-    }
-    if (err.code === 'unreachable' || err.code === 'timeout') {
-      return renderFallbackCard(
-        "Couldn't reach this file",
-        plainErrorMessage(
-          withMachine,
-          `Can't reach ${machine} right now.`,
-          { technical, deviceNoun },
-        ),
-        { showRetry: true, hint: techHint },
-      );
-    }
-    if (isFileNotFoundError(err)) {
-      return renderNotFoundCard();
-    }
-    if (err.code === 'too_large') {
-      return renderFallbackCard(
-        'This file is too large to open inline',
-        allowExternalOpen
-          ? caps?.hasDownload
-            ? `Open it in another app, or download it to this ${deviceNoun}.`
-            : 'Open it in another app.'
-          : getItSentence,
-        { hint: techHint },
-      );
-    }
-    if (err.code === 'denied') {
-      return renderFallbackCard(
-        "Can't open this file",
-        plainErrorMessage(withMachine, "You're not allowed to open this file.", { technical, deviceNoun }),
-        { hideActions: true, hint: techHint },
-      );
-    }
-    const sealCard = sealRefusalFileCard(err, { machine, technical, deviceNoun });
-    if (sealCard) {
-      return renderFallbackCard(sealCard.heading, sealCard.body, {
-        showRetry: true,
-        hint: techHint,
+      return renderFileCard(words(`This device doesn't know a machine called ${err.details?.target || machine}.`), {
+        hint,
+        actions: [],
       });
     }
-    if (err.code === 'unsupported' || err.code === 'needs_newer_legion') {
-      const heading =
-        kindLabel === 'picture'
-          ? "Can't show this picture here"
-          : kindLabel === 'video'
-            ? `Video playback isn't available from ${machine} yet`
-            : `Audio playback isn't available from ${machine} yet`;
-      const body =
-        kindLabel === 'picture'
-          ? `This version of Legion on ${machine} doesn't serve picture previews yet.`
-          : allowExternalOpen
-            ? openElsewhereSentence
-            : caps?.hasDownload
-              ? `Download it to this ${deviceNoun} to play it.`
-              : `${machine} needs a newer Legion to stream ${kindLabel} here.`;
-      return renderFallbackCard(heading, body, { hint: techHint });
+    if (isFileNotFoundError(err)) return renderNotFoundCard();
+    if (err.code === 'too_large') return renderFileCard('Too large to show here.', { hint });
+    if (err.code === 'denied') {
+      return renderFileCard(words("You're not allowed to open this file."), { hint, actions: [] });
     }
-    return null;
+    const sealCard = sealRefusalFileCard(err, { machine, ...here });
+    if (sealCard) return renderFileCard(sealCard.body, again);
+    if (err.code === 'unsupported' || err.code === 'needs_newer_legion') {
+      return renderFileCard(
+        `Legion on ${machine} needs an update to ${verb} ${thing === 'picture' ? 'pictures' : thing} here.`,
+        { hint },
+      );
+    }
+    if (err.code === 'decode') {
+      return renderFileCard(`This ${deviceNoun} can't ${verb} this kind of ${thing}.`, { hint });
+    }
+    return renderFileCard(words(`Can't reach ${machine} right now.`), again);
+  }
+
+  function renderWaiting() {
+    return html`<span class="viewer-wait" role="status"><span class="viewer-hidden-label">Loading…</span></span>`;
   }
 
   function renderStage() {
     if (category === 'image') {
-      if (mediaError) {
-        const common = renderCommonMediaError(mediaError, 'picture');
-        if (common) return common;
-        if (mediaError.code !== 'decode') {
-          return renderFallbackCard(
-            "Couldn't reach this file",
-            plainErrorMessage(
-              mediaError.machine ? mediaError : { ...mediaError, machine },
-              `Can't reach ${machine} right now.`,
-              { technical, deviceNoun },
-            ),
-            { showRetry: true, hint: technicalErrorDetail(mediaError) },
-          );
-        }
-        const msg =
-          allowExternalOpen || caps?.hasDownload
-            ? allowExternalOpen
-              ? openElsewhereSentence
-              : `Download it to this ${deviceNoun} to view it.`
-            : `This ${deviceNoun} can't show this kind of picture.`;
-        return renderFallbackCard("Can't show this picture here", msg);
-      }
-      if (!mediaUrl) {
-        return html`<div class="said"><span>${mediaLoading ? 'Loading picture…' : 'Preparing picture…'}</span></div>`;
-      }
-      const expectedKey = fileKey;
-      const expectedUrl = mediaUrl;
+      if (mediaError) return renderErrorCard(mediaError);
+      if (!mediaUrl) return renderWaiting();
+      const shown = shownImage === mediaUrl;
       return html`
+        ${shown ? null : renderWaiting()}
         <img
-          key=${expectedKey}
+          key=${fileKey}
           ref=${imgRef}
-          class="viewer-img"
-          src=${expectedUrl}
+          class=${shown ? 'viewer-img shown' : 'viewer-img'}
+          src=${mediaUrl}
           alt=${name}
-          onError=${(e) => handleMediaElementError('image', expectedKey, expectedUrl, e.currentTarget)}
+          draggable="false"
+          onLoad=${() => setShownImage(mediaUrl)}
+          onError=${(e) => handleMediaElementError('image', fileKey, mediaUrl, e.currentTarget)}
         />
-        ${activeMedia.isMachinePreview
-          ? html`
-              <div class="viewer-preview-note">
-                ${allowExternalOpen ? 'Preview. Open in another app for the original.' : 'Preview.'}
-              </div>
-            `
-          : null}
+        ${stepButton('prev', 'Previous picture', 'btn icon viewer-step prev')}
+        ${stepButton('next', 'Next picture', 'btn icon viewer-step next')}
+        ${activeMedia.isMachinePreview ? html`<span class="viewer-preview-note">Preview</span>` : null}
       `;
     }
 
-    if (category === 'video') {
+    if (category === 'video' || category === 'audio') {
       if (skipMediaPlayer) {
-        const fmt = ext ? `${ext.toUpperCase()} ` : '';
-        return renderFallbackCard(
-          `This ${deviceNoun} can't play ${fmt}video directly`,
-          allowExternalOpen ? openElsewhereSentence : getItSentence,
-        );
+        const what = ext ? `${ext.toUpperCase()} ${category}` : `this kind of ${category}`;
+        return renderFileCard(`This ${deviceNoun} can't play ${what}.`);
       }
-      if (mediaError) {
-        const common = renderCommonMediaError(mediaError, 'video');
-        if (common) return common;
-        if (mediaError.code !== 'decode') {
-          return renderFallbackCard(
-            "Couldn't reach this file",
-            plainErrorMessage(
-              mediaError.machine ? mediaError : { ...mediaError, machine },
-              `Can't reach ${machine} right now.`,
-              { technical, deviceNoun },
-            ),
-            { showRetry: true, hint: technicalErrorDetail(mediaError) },
-          );
-        }
-        const body = allowExternalOpen
-          ? openElsewhereSentence
-          : caps?.hasDownload
-            ? `Download it to this ${deviceNoun} to play it.`
-            : `This ${deviceNoun} can't play this video format.`;
-        return renderFallbackCard(`This ${deviceNoun} can't play this kind of video`, body);
-      }
-      if (!mediaUrl) {
-        return html`<div class="said"><span>${mediaLoading ? 'Starting video…' : 'Preparing video…'}</span></div>`;
-      }
-      return null;
-    }
-
-    if (category === 'audio') {
-      if (skipMediaPlayer) {
-        const fmt = ext ? `${ext.toUpperCase()} ` : '';
-        return renderFallbackCard(
-          `This ${deviceNoun} can't play ${fmt}audio directly`,
-          allowExternalOpen ? openElsewhereSentence : getItSentence,
-        );
-      }
-      if (mediaError) {
-        const common = renderCommonMediaError(mediaError, 'audio');
-        if (common) return common;
-        if (mediaError.code !== 'decode') {
-          return renderFallbackCard(
-            "Couldn't reach this file",
-            plainErrorMessage(
-              mediaError.machine ? mediaError : { ...mediaError, machine },
-              `Can't reach ${machine} right now.`,
-              { technical, deviceNoun },
-            ),
-            { showRetry: true, hint: technicalErrorDetail(mediaError) },
-          );
-        }
-        const body = allowExternalOpen
-          ? openElsewhereSentence
-          : caps?.hasDownload
-            ? `Download it to this ${deviceNoun} to play it.`
-            : `This ${deviceNoun} can't play this audio format.`;
-        return renderFallbackCard(`This ${deviceNoun} can't play this audio file`, body);
-      }
-      if (!mediaUrl) {
-        return html`<div class="said"><span>${mediaLoading ? 'Starting audio…' : 'Preparing audio…'}</span></div>`;
-      }
-      return null;
+      return mediaError ? renderErrorCard(mediaError) : renderWaiting();
     }
 
     if (category === 'text' || isExtensionlessProbe) {
-      if (activeText.error) {
-        if (isFileNotFoundError(activeText.error)) {
-          return renderNotFoundCard();
-        }
-        return html`<div class="said"><${Notice} error=${activeText.error} technical=${technical} deviceNoun=${deviceNoun} /></div>`;
-      }
+      if (activeText.error) return renderErrorCard(activeText.error);
       if (activeText.binary) {
-        if (isExtensionlessProbe) {
-          const otherMeta = [
-            plainCategoryLabel(effectiveEntry),
-            effectiveEntry.size != null ? formatBytes(effectiveEntry.size) : null,
-          ]
-            .filter(Boolean)
-            .join(' · ');
-          return renderFallbackCard(name, otherMeta || `File on ${machine}`);
-        }
-        return renderFallbackCard(
-          "Can't show this file as text",
-          allowExternalOpen
-            ? caps?.hasDownload
-              ? 'Open it in another app or download it first.'
-              : 'Open it in another app.'
-            : caps?.hasDownload
-              ? `Download it to this ${deviceNoun} to inspect it.`
-              : 'This file is not plain text.',
-        );
+        return renderFileCard(isExtensionlessProbe ? facts.join(', ') : "This isn't plain text.");
       }
-      if (!activeText.first) {
-        return html`<div class="said"><span>Loading text…</span></div>`;
-      }
+      if (!activeText.first) return renderWaiting();
       const readerKey = JSON.stringify([fileKey, activeText.first.size, effectiveEntry.mtime || null]);
       return html`
         <${TextReader}
@@ -2663,164 +2530,96 @@ export function FilesViewer({
           read=${readMoreText}
           storage=${safeStorage()}
           prose=${['md', 'markdown', 'rst'].includes(ext)}
+          toolsOpen=${textToolsOpen}
         />
       `;
     }
 
-    const otherMeta = [
-      plainCategoryLabel(effectiveEntry),
-      effectiveEntry.size != null ? formatBytes(effectiveEntry.size) : null,
-    ]
-      .filter(Boolean)
-      .join(' · ');
-    return renderFallbackCard(name, otherMeta || `File on ${machine}`);
+    return renderFileCard(facts.join(', '));
   }
 
-  function renderOpenBanner() {
-    if (stageIsFallbackCard) {
-      if (viewerNotice && viewerNotice.key === fileKey) {
-        return html`
-          <div class=${viewerNotice.tone === 'error' ? 'viewer-open-banner error' : 'viewer-open-banner'} role="status">
-            <div class="viewer-open-banner-row">
-              <div class="viewer-open-banner-copy">${viewerNotice.text}</div>
-              <button
-                type="button"
-                class="btn small"
-                onClick=${() => setViewerNotice(null)}
-              >
-                Dismiss
+  // One line over the content: the fetch for another app, why it failed, or a short confirmation.
+  // A card tells the first two itself.
+  function renderNote() {
+    let note = null;
+    if (!cardActions && staging) {
+      note = {
+        text: openProgressLabel(),
+        track: renderOpenTrack(),
+        actions: activeOpen.status === 'paused' ? [ACTIONS.resume, ACTIONS.cancel] : [ACTIONS.cancel],
+      };
+    } else if (!cardActions && activeOpen.status === 'error') {
+      const failed = describeOpenError();
+      note = {
+        text: failed.said,
+        hint: failed.hint,
+        error: true,
+        actions: failed.actions.filter((a) => a.key !== 'retry'),
+        dismiss: () => setOpenState(makeIdleOpenState(fileKey)),
+      };
+    } else if (viewerNotice && viewerNotice.key === fileKey) {
+      note = {
+        text: viewerNotice.text,
+        error: viewerNotice.tone === 'error',
+        actions: [],
+        dismiss: () => setViewerNotice(null),
+      };
+    }
+    if (!note) return null;
+    return html`
+      <div class=${note.error ? 'viewer-open-banner error' : 'viewer-open-banner'} role=${note.error ? 'alert' : 'status'}>
+        <span class="viewer-open-banner-copy">
+          ${note.text}
+          ${note.hint ? html`<small>${note.hint}</small>` : null}
+        </span>
+        ${note.actions.map(
+          (a) => html`<button key=${a.key} type="button" class="btn small quiet" onClick=${a.run}>${a.label}</button>`,
+        )}
+        ${note.dismiss
+          ? html`
+              <button type="button" class="btn icon" aria-label="Dismiss" onClick=${note.dismiss}>
+                <${Icon} name="close" />
               </button>
-            </div>
-          </div>
-        `;
-      }
-      return null;
-    }
-
-    if (activeOpen.status === 'starting' || activeOpen.status === 'downloading' || activeOpen.status === 'paused') {
-      const pct = openProgressPct();
-      return html`
-        <div class="viewer-open-banner" role="status">
-          <div class="viewer-open-banner-row">
-            <div class="viewer-open-banner-copy">${openProgressLabel()}</div>
-            <div class="viewer-open-banner-actions">
-              ${activeOpen.status === 'paused'
-                ? html`
-                    <button type="button" class="btn small primary" onClick=${handleResumeOpen}>
-                      Resume now
-                    </button>
-                  `
-                : null}
-              <button type="button" class="btn small" onClick=${handleCancelOpen}>Cancel</button>
-            </div>
-          </div>
-          <span class=${pct == null ? 'viewer-open-track indeterminate' : 'viewer-open-track'}>
-            <i style=${pct == null ? '' : `--v:${pct}`}></i>
-          </span>
-        </div>
-      `;
-    }
-
-    if (activeOpen.status === 'error') {
-      const err = activeOpen.error || {};
-      // A sealed-session refusal is `unsupported` too, but about the route, not this device's apps.
-      const sealCard = isSealRefusal(err)
-        ? sealRefusalFileCard(err, { machine, technical, deviceNoun })
-        : null;
-      const noHandler = !sealCard && isNoHandler(err);
-      const showReveal = canReveal && err.code !== 'not_found';
-      const errMsg = sealCard
-        ? sealCard.body
-        : plainErrorMessage(
-            err,
-            noHandler
-              ? `No app on this ${deviceNoun} can open this file type.`
-              : "Couldn't open this file in another app.",
-            { technical, deviceNoun },
-          );
-      const techMeta = technical
-        ? [
-            err.hint,
-            err.code ? `code: ${err.code}` : '',
-            err.reason ? `reason: ${err.reason}` : '',
-            err.details?.detail || '',
-          ]
-            .filter(Boolean)
-            .join(' · ')
-        : '';
-      return html`
-        <div class="viewer-open-banner error" role="alert">
-          <div class="viewer-open-banner-row">
-            <div class="viewer-open-banner-copy">
-              ${errMsg}
-              ${techMeta ? html`<small>${techMeta}</small>` : null}
-            </div>
-            <div class="viewer-open-banner-actions">
-              ${caps?.hasDownload
-                ? html`
-                    <button
-                      type="button"
-                      class=${noHandler ? 'btn small primary' : 'btn small'}
-                      onClick=${handleDownloadClick}
-                    >
-                      Download
-                    </button>
-                  `
-                : null}
-              ${showReveal
-                ? html`
-                    <button
-                      type="button"
-                      class=${noHandler ? 'btn small primary' : 'btn small'}
-                      onClick=${handleReveal}
-                    >
-                      ${revealLabel()}
-                    </button>
-                  `
-                : null}
-              <button
-                type="button"
-                class="btn small"
-                onClick=${() => setOpenState(makeIdleOpenState(fileKey))}
-              >
-                Dismiss
-              </button>
-            </div>
-          </div>
-        </div>
-      `;
-    }
-
-    if (viewerNotice && viewerNotice.key === fileKey) {
-      return html`
-        <div class=${viewerNotice.tone === 'error' ? 'viewer-open-banner error' : 'viewer-open-banner'} role="status">
-          <div class="viewer-open-banner-row">
-            <div class="viewer-open-banner-copy">${viewerNotice.text}</div>
-            <button type="button" class="btn small" onClick=${() => setViewerNotice(null)}>
-              Dismiss
-            </button>
-          </div>
-        </div>
-      `;
-    }
-    return null;
+            `
+          : null}
+        ${note.track || null}
+      </div>
+    `;
   }
+
+  const isMedia = category === 'image' || category === 'video' || category === 'audio';
+  const stage = usingCustomPlayer ? null : renderStage();
+  const isReading = !isMedia && !cardActions && Boolean(activeText.first);
+  // The action bar belongs to a picture or a text. Cards carry their own actions, and a player
+  // keeps its edges for playing.
+  const hasBar =
+    !usingCustomPlayer &&
+    !cardActions &&
+    (isReading || (category === 'image' && Boolean(mediaUrl))) &&
+    (can.star || can.download || can.send || can.open);
+  const position =
+    category === 'image' && siblingIndex >= 0 && pictureSiblings.length > 1
+      ? `${siblingIndex + 1} of ${pictureSiblings.length}`
+      : '';
 
   const viewerCls = [
     'viewer',
     usingCustomPlayer ? 'player-viewer' : '',
-    isShowingText ? 'reader-viewer' : '',
+    isMedia ? '' : 'paper',
+    isReading ? 'reader-viewer' : '',
+    hasBar ? 'has-bar' : '',
     effectiveChromeHidden && !usingCustomPlayer ? 'chrome-hidden' : '',
     pipActive ? 'pip-active' : '',
   ]
     .filter(Boolean)
     .join(' ');
-  const stageCls = isShowingText && activeText.first ? 'viewer-stage text-reader' : 'viewer-stage';
-  const openBusy = activeOpen.status === 'starting' || activeOpen.status === 'downloading';
-  const openingInPlace = activeOpen.status === 'opening';
   const expectedKey = fileKey;
   const expectedUrl = mediaUrl;
-  const openBanner = renderOpenBanner();
+  const openBanner = renderNote();
+  const inFullscreenByButton = fullscreenState.active && fullscreenState.source === 'button';
+
+  // The menu lists what is not already on screen.
+  const offScreen = (key) => can[key] && !hasBar && !cardActions?.has(key);
 
   async function runOutsideFullscreen(fn) {
     setMoreOpen(false);
@@ -2868,7 +2667,7 @@ export function FilesViewer({
               onMediaError=${(el) =>
                 expectedUrl ? handleMediaElementError('video', expectedKey, expectedUrl, el) : false}
             />
-            ${openBanner ? html`<div class="player-open-banner-wrap">${openBanner}</div>` : null}
+            ${openBanner}
           `
         : useMusicPlayer
           ? html`
@@ -2882,28 +2681,93 @@ export function FilesViewer({
                 onOpenMore=${() => setMoreOpen(true)}
                 onClose=${handleClose}
               />
-              ${openBanner ? html`<div class="player-open-banner-wrap">${openBanner}</div>` : null}
+              ${openBanner}
             `
           : html`
               <div class="viewer-top">
                 <button
                   type="button"
                   class="btn icon"
-                  aria-label=${fullscreenState.active && fullscreenState.source === 'button' ? 'Back' : 'Close'}
-                  onClick=${() => {
-                    if (fullscreenState.active && fullscreenState.source === 'button') {
-                      fullscreenController.leave();
-                    } else {
-                      handleClose();
-                    }
-                  }}
+                  aria-label=${inFullscreenByButton ? 'Back' : 'Close'}
+                  onClick=${() => (inFullscreenByButton ? fullscreenController.leave() : handleClose())}
                 >
-                  <${Icon} name=${fullscreenState.active && fullscreenState.source === 'button' ? 'back' : 'down'} />
+                  <${Icon} name=${inFullscreenByButton ? 'back' : 'close'} />
                 </button>
-                <span class="name" role="heading" aria-level="2" aria-label=${name} title=${name}>
-                  <${FileNameSingle} name=${name} lines=${1} titleOnHover=${false} />
-                  ${topSub ? html`<small>${topSub}</small>` : null}
-                </span>
+                ${cardActions
+                  ? html`<span class="name">${position ? html`<small>${position}</small>` : null}</span>`
+                  : html`
+                      <span class="name" role="heading" aria-level="2" aria-label=${name} title=${name}>
+                        <${FileNameSingle} name=${name} lines=${1} titleOnHover=${false} />
+                        ${position ? html`<small>${position}</small>` : null}
+                      </span>
+                    `}
+                ${hasBar
+                  ? html`
+                      <div class="viewer-bar">
+                        <div class="bar4">
+                          ${can.star
+                            ? html`
+                                <button
+                                  type="button"
+                                  class=${isStarred ? 'active' : ''}
+                                  aria-pressed=${isStarred ? 'true' : 'false'}
+                                  title=${isStarred ? 'Starred' : 'Star'}
+                                  onClick=${() => onToggleStar(effectiveEntry)}
+                                >
+                                  <${Icon} name="star" /><span>${isStarred ? 'Starred' : 'Star'}</span>
+                                </button>
+                              `
+                            : null}
+                          ${can.download
+                            ? html`
+                                <button type="button" title="Download" onClick=${handleDownloadClick}>
+                                  <${Icon} name="download" /><span>Download</span>
+                                </button>
+                              `
+                            : null}
+                          ${can.send
+                            ? html`
+                                <button
+                                  type="button"
+                                  title="Send to"
+                                  onClick=${() => runOutsideFullscreen(() => onSendTo([effectiveEntry]))}
+                                >
+                                  <${Icon} name="send" /><span>Send to</span>
+                                </button>
+                              `
+                            : null}
+                          ${can.open
+                            ? html`
+                                <button
+                                  type="button"
+                                  title="Open in another app"
+                                  disabled=${openBusy}
+                                  aria-busy=${openingInPlace ? 'true' : null}
+                                  onClick=${handleOpenExternally}
+                                >
+                                  <${Icon} name="open-external" />
+                                  <${BusyLabel} busy=${openingInPlace} idle="Open in…" active="Opening…" />
+                                </button>
+                              `
+                            : null}
+                        </div>
+                      </div>
+                    `
+                  : null}
+                ${isReading
+                  ? html`
+                      <button
+                        type="button"
+                        class="btn icon viewer-aa"
+                        aria-label="Text settings"
+                        aria-expanded=${textToolsOpen ? 'true' : 'false'}
+                        title="Text settings"
+                        onClick=${() => setTextToolsOpen((v) => !v)}
+                      >
+                        Aa
+                      </button>
+                    `
+                  : null}
                 ${isViewerFullscreen
                   ? html`
                       <button
@@ -2927,250 +2791,121 @@ export function FilesViewer({
               </div>
 
               <div
-                class=${stageCls}
+                class=${isReading ? 'viewer-stage text-reader' : 'viewer-stage'}
                 onPointerDown=${onStagePointerDown}
                 onPointerMove=${onStagePointerMove}
                 onPointerUp=${onStagePointerUp}
                 onPointerCancel=${onStagePointerCancel}
+                onWheel=${onStageWheel}
               >
-                ${renderStage()}
+                ${stage}
               </div>
-
-              <div class="viewer-bar">
-                ${openBanner}
-                <div class="bar4">
-                  ${caps?.hasDownload
-                    ? html`
-                        <button type="button" disabled=${isViewerNotFound} onClick=${handleDownloadClick}>
-                          <${Icon} name="download" />Download
-                        </button>
-                      `
-                    : null}
-                  ${caps?.hasTransfer || caps?.hasDownload
-                    ? html`
-                        <button
-                          type="button"
-                          disabled=${isViewerNotFound}
-                          onClick=${() => runOutsideFullscreen(() => onSendTo && onSendTo([effectiveEntry]))}
-                        >
-                          <${Icon} name="send" />Send to
-                        </button>
-                      `
-                    : null}
-                  ${caps?.hasFavWrite
-                    ? html`
-                        <button
-                          type="button"
-                          disabled=${isViewerNotFound}
-                          class=${isStarred ? 'active' : ''}
-                          aria-pressed=${isStarred ? 'true' : 'false'}
-                          onClick=${() => onToggleStar && onToggleStar(effectiveEntry)}
-                        >
-                          <${Icon} name="star" />${isStarred ? 'Starred' : 'Star'}
-                        </button>
-                      `
-                    : null}
-                  ${allowExternalOpen
-                    ? html`
-                        <button
-                          type="button"
-                          disabled=${openBusy || isViewerNotFound}
-                          aria-busy=${openingInPlace ? 'true' : null}
-                          onClick=${handleOpenExternally}
-                        >
-                          <${Icon} name="open-external" />
-                          <${BusyLabel} busy=${openingInPlace} idle="Open in…" active="Opening…" />
-                        </button>
-                      `
-                    : null}
-                </div>
-              </div>
+              ${openBanner}
             `}
 
       ${moreOpen
         ? html`
-            <${Sheet} title=${name} onClose=${() => setMoreOpen(false)}>
-              <div class="sheet-name-actions">
-                <${CopyButton} text=${name} label="Copy name" />
-                ${technical ? html`<${CopyButton} text=${`${machine}:${path}`} label="Copy path" />` : null}
-              </div>
+            <${Sheet} title=${name} className="viewer-menu" onClose=${() => setMoreOpen(false)}>
+              ${technical
+                ? html`
+                    <dl class="kv">
+                      <dt>category</dt>
+                      <dd>${`${category} (${mime})`}</dd>
+                      ${effectiveEntry.size != null
+                        ? html`
+                            <dt>size</dt>
+                            <dd>${`${formatBytes(effectiveEntry.size)} (${effectiveEntry.size} bytes)`}</dd>
+                          `
+                        : null}
+                      ${effectiveEntry.mtime
+                        ? html`
+                            <dt>mtime</dt>
+                            <dd>${effectiveEntry.mtime}</dd>
+                          `
+                        : null}
+                      <dt>machine</dt>
+                      <dd>${machine}</dd>
+                      <dt>path</dt>
+                      <dd>${path}</dd>
+                      ${activeHash
+                        ? html`
+                            <dt>hash</dt>
+                            <dd>${activeHash}</dd>
+                          `
+                        : null}
+                    </dl>
+                  `
+                : html`
+                    <p class="sheet-sub">
+                      ${[
+                        ...facts,
+                        effectiveEntry.mtime ? `changed ${formatRelativeTime(effectiveEntry.mtime)}` : null,
+                        `on ${machine}`,
+                      ]
+                        .filter(Boolean)
+                        .join(', ')}
+                    </p>
+                  `}
               ${useMusicPlayer
                 ? html`
-                    <p class="label">Playback speed</p>
-                    <div class="music-speed-chips" role="group" aria-label="Playback speed">
-                      ${PLAYBACK_SPEEDS.map(
-                        (rate) => html`
-                          <button
-                            key=${rate}
-                            type="button"
-                            class="chip-btn"
-                            aria-pressed=${rate === (musicState?.playbackRate ?? 1) ? 'true' : 'false'}
-                            onClick=${() => musicController?.setPlaybackRate?.(rate)}
-                          >
-                            ${formatSpeed(rate)}
-                          </button>
-                        `,
-                      )}
+                    <div class="viewer-menu-speed">
+                      <span id="viewer-speed-label">Speed</span>
+                      <div class="seg music-speed-chips" role="group" aria-labelledby="viewer-speed-label">
+                        ${PLAYBACK_SPEEDS.map(
+                          (rate) => html`
+                            <button
+                              key=${rate}
+                              type="button"
+                              aria-pressed=${rate === (musicState?.playbackRate ?? 1) ? 'true' : 'false'}
+                              onClick=${() => musicController?.setPlaybackRate?.(rate)}
+                            >
+                              ${formatSpeed(rate)}
+                            </button>
+                          `,
+                        )}
+                      </div>
                     </div>
                   `
                 : null}
               <div class="list">
-                <dl class=${technical ? 'kv' : 'kv plain'}>
-                  <dt>${technical ? 'category' : 'Kind'}</dt>
-                  <dd>${technical ? `${category} (${mime})` : plainCategoryLabel(effectiveEntry)}</dd>
-                  ${effectiveEntry.size != null
-                    ? html`
-                        <dt>${technical ? 'size' : 'Size'}</dt>
-                        <dd>
-                          ${technical
-                            ? `${formatBytes(effectiveEntry.size)} (${effectiveEntry.size} bytes)`
-                            : formatBytes(effectiveEntry.size)}
-                        </dd>
-                      `
-                    : null}
-                  ${effectiveEntry.mtime
-                    ? html`
-                        <dt>${technical ? 'mtime' : 'Changed'}</dt>
-                        <dd>${technical ? effectiveEntry.mtime : formatRelativeTime(effectiveEntry.mtime)}</dd>
-                      `
-                    : null}
-                  <dt>${technical ? 'machine' : 'Machine'}</dt>
-                  <dd>${machine}</dd>
-                  ${technical
-                    ? html`
-                        <dt>path</dt>
-                        <dd>${path}</dd>
-                      `
-                    : null}
-                  ${technical && activeHash
-                    ? html`
-                        <dt>hash</dt>
-                        <dd>${activeHash}</dd>
-                      `
-                    : null}
-                </dl>
-              </div>
-
-              <div class="list spaced">
                 ${useVideoPlayer && isViewerFullscreen && videoZoomAction?.available
-                  ? html`
-                      <button
-                        type="button"
-                        class="row"
-                        onClick=${() => {
-                          setMoreOpen(false);
-                          videoZoomAction.toggle?.();
-                        }}
-                      >
-                        <span class="body">
-                          <span class="title">
-                            ${videoZoomAction.mode === 'fill' ? 'Fit to screen' : 'Zoom to fill'}
-                          </span>
-                        </span>
-                      </button>
-                    `
+                  ? menuRow(videoZoomAction.mode === 'fill' ? 'Fit to screen' : 'Zoom to fill', () => {
+                      setMoreOpen(false);
+                      videoZoomAction.toggle?.();
+                    })
                   : null}
-                ${usingCustomPlayer && caps?.hasDownload
-                  ? html`
-                      <button
-                        type="button"
-                        class="row"
-                        onClick=${() => {
-                          setMoreOpen(false);
-                          handleDownloadClick();
-                        }}
-                      >
-                        <span class="body"><span class="title">Download to this ${deviceNoun}</span></span>
-                      </button>
-                    `
+                ${offScreen('open') && !openBusy && !openingInPlace
+                  ? menuRow('Open in another app', () => runOutsideFullscreen(handleOpenExternally))
                   : null}
-                ${usingCustomPlayer && (caps?.hasTransfer || caps?.hasDownload)
-                  ? html`
-                      <button
-                        type="button"
-                        class="row"
-                        onClick=${() => runOutsideFullscreen(() => onSendTo && onSendTo([effectiveEntry]))}
-                      >
-                        <span class="body"><span class="title">Send to</span></span>
-                      </button>
-                    `
+                ${offScreen('download')
+                  ? menuRow('Download', () => {
+                      setMoreOpen(false);
+                      handleDownloadClick();
+                    })
                   : null}
-                ${usingCustomPlayer && caps?.hasFavWrite
-                  ? html`
-                      <button
-                        type="button"
-                        class="row"
-                        onClick=${() => {
-                          setMoreOpen(false);
-                          if (onToggleStar) onToggleStar(effectiveEntry);
-                        }}
-                      >
-                        <span class="body"><span class="title">${isStarred ? 'Remove from Favourites' : 'Star'}</span></span>
-                      </button>
-                    `
+                ${offScreen('send')
+                  ? menuRow('Send to', () => runOutsideFullscreen(() => onSendTo([effectiveEntry])))
                   : null}
-                ${usingCustomPlayer && allowExternalOpen && !openBusy && !openingInPlace
-                  ? html`
-                      <button
-                        type="button"
-                        class="row"
-                        onClick=${() => runOutsideFullscreen(() => handleOpenExternally())}
-                      >
-                        <span class="body"><span class="title">Open in another app</span></span>
-                      </button>
-                    `
+                ${offScreen('star')
+                  ? menuRow(isStarred ? 'Remove star' : 'Star', () => {
+                      setMoreOpen(false);
+                      onToggleStar(effectiveEntry);
+                    })
                   : null}
-                ${canReveal
-                  ? html`
-                      <button
-                        type="button"
-                        class="row"
-                        onClick=${() => runOutsideFullscreen(() => handleReveal())}
-                      >
-                        <span class="body"><span class="title">${revealLabel()}</span></span>
-                      </button>
-                    `
+                ${can.pin
+                  ? menuRow(isPinned ? 'Unpin from Files' : 'Pin to Files', () => {
+                      setMoreOpen(false);
+                      onTogglePin(effectiveEntry);
+                    })
                   : null}
-                ${caps?.hasFavWrite
-                  ? html`
-                      <button
-                        type="button"
-                        class="row"
-                        onClick=${() => {
-                          setMoreOpen(false);
-                          if (onTogglePin) onTogglePin(effectiveEntry);
-                        }}
-                      >
-                        <span class="body">
-                          <span class="title">${isPinned ? 'Unpin from Files' : 'Pin to Files'}</span>
-                          <span class="sub">
-                            ${isPinned ? 'Remove from the tiles at the top of Files' : 'Show as a tile at the top of Files'}
-                          </span>
-                        </span>
-                      </button>
-                    `
+                ${can.reveal && !cardActions?.has('reveal')
+                  ? menuRow(revealLabel(), () => runOutsideFullscreen(handleReveal))
                   : null}
-                ${caps?.hasMove && onRename
-                  ? html`
-                      <button
-                        type="button"
-                        class="row"
-                        onClick=${() => runOutsideFullscreen(() => onRename(effectiveEntry))}
-                      >
-                        <span class="body"><span class="title">Rename</span></span>
-                      </button>
-                    `
-                  : null}
-                ${caps?.hasRemove && onDelete
-                  ? html`
-                      <button
-                        type="button"
-                        class="row"
-                        onClick=${() => runOutsideFullscreen(() => onDelete([effectiveEntry]))}
-                      >
-                        <span class="body"><span class="title" style="color:var(--bad)">Delete</span></span>
-                      </button>
-                    `
+                <${CopyRow} text=${name} label="Copy name" />
+                ${technical ? html`<${CopyRow} text=${`${machine}:${path}`} label="Copy path" />` : null}
+                ${can.rename ? menuRow('Rename', () => runOutsideFullscreen(() => onRename(effectiveEntry))) : null}
+                ${can.remove
+                  ? menuRow('Delete', () => runOutsideFullscreen(() => onDelete([effectiveEntry])), 'row destroys')
                   : null}
               </div>
             </${Sheet}>

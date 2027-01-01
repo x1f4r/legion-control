@@ -16,6 +16,11 @@ the one in `apps/ui/views/files-viewer.js`.
 - **A control that cannot work is absent.** Never disabled, never greyed out.
 - **When the viewer's bars are hidden, the system's are too.** One state, for videos and
   pictures alike.
+- **One place for each control.** A picture or a text has one action bar: Star, Download, Send to
+  and "Open in…" (under the picture on a phone, in the top bar where it is wide). More holds only
+  what is not already on screen. A file that cannot be shown gets a card instead: its name, one
+  sentence, and at most two buttons, the best one first.
+- **Media stays dark** in both themes. Text and cards for documents follow the theme.
 - **The folder is the queue.** Previous and next are the neighbours of the same kind (songs for
   a song, videos for a video, pictures for a picture) in the order the folder is shown in.
 
@@ -24,14 +29,18 @@ the one in `apps/ui/views/files-viewer.js`.
 The video fills the viewer on black, whole picture visible. Over it lies one layer that appears
 and disappears as a whole:
 
-- The top bar shows the file, machine, queue position, playback settings and file actions.
-  Picture in picture appears when supported.
+- The top bar shows the file's name, its place in the folder ("2 of 6") and More, for what can be
+  done with the file.
 - The centre has back 10 seconds, play or pause and forward 10 seconds.
-- The bottom bar shows position, time, folder navigation, speed and full screen. Tap the time
+- The bottom bar shows position, time, folder navigation, playback settings and full screen. The
+  settings button carries the speed while it is not 1×. On a phone held upright the time has its
+  own line, so a long film never pushes a button out. Tap the time
   to switch between total and remaining time. Desktop and browser also get volume. Wide
   screens name the next video. Hover over the timeline to preview a time without seeking.
 
-Playback settings show the original video dimensions when known. Legion streams the original
+Playback settings are one list: speed, captions, sleep timer, double-tap, loop, autoplay, picture
+in picture, shortcuts and quality. They open as a sheet on a phone and above their button where
+there is room. Quality shows the original video dimensions when known. Legion streams the original
 file and offers captions when the player exposes caption or subtitle tracks. Set speed from
 0.25× to 2× in 0.05× steps or use a preset. Choose a double-tap interval of 5, 10, 15, 20, 30
 or 60 seconds. Speed, interval, time display and autoplay are remembered on this device.
@@ -52,13 +61,14 @@ Showing and hiding:
 
 The position bar: dragging shows the time under the finger and moves the picture only on
 release, so a slow connection gets one request, not fifty. It shows how much is buffered. A
-stall longer than 400 ms shows a spinner in the centre.
+stall longer than 400 ms shows a ring around the play button, and after 6 seconds the words
+"Waiting for tower…", naming the machine.
 
 By default, playback stops at the end. Enable autoplay to continue to the next video in
 folder order. Loop repeats just the current video and takes precedence over autoplay.
 
 **Resume.** A video or recording of ten minutes or more opens where it was left, unless that was
-in its last 5 percent. A chip "Resumed at 12:40 · Start over" shows for five seconds. Positions
+in its last 5 percent. A chip "Resumed at 12:40" with "Start over" shows for five seconds. Positions
 are kept on the device for the last 200 files, keyed by machine, path, size and modified time.
 
 ### Full screen
@@ -81,7 +91,10 @@ One operation, `immersive(on)`, that each platform implements. The viewer calls 
   at the end and on close.
 - In landscape nothing of the app remains around the video: no tab bar, no header.
 
-Pictures use the same operation: a tap hides the viewer's bars, and with them the system's.
+Pictures use the same operation: a tap hides the viewer's bars, and with them the system's. A
+picture zooms up to 6× where the fingers, the double tap or the pointer are: pinch, double-tap,
+Ctrl or Command with the wheel, or `+`, `-` and `0`. Swipe, arrow keys or the chevrons at the edges
+step to the next picture.
 
 ### Touch
 
@@ -148,9 +161,9 @@ previous. Escape closes settings, leaves full screen or closes the viewer in tha
 
 A song opens on a screen made for listening:
 
-- the cover, large and square; behind everything the same cover, blurred and dimmed. Without a
-  cover: the music tile as today and a plain background;
-- the title, then "artist · album". Without tags the title is the file name without its ending,
+- the cover, large and square; behind everything the same cover, blurred and dimmed until text on
+  it is readable whatever the cover. Without a cover: a quiet note tile and a plain background;
+- the title, then "artist, album". Without tags the title is the file name without its ending,
   and the second line is absent. Never "Unknown artist";
 - the position bar with times; previous, play or pause, next; speed in More;
 - in landscape and on wide windows: cover left, everything else right.
@@ -205,7 +218,7 @@ app:
   sits directly above the tab bar on a phone (or at the bottom of the main column on desktop): a
   40 px square cover with 8 px corners (or the music tile), a single-line title over a single-line
   artist (never "Unknown artist"), play or pause, next when another song follows, and a 2 px
-  position line along the top.
+  position line along the top. With a mouse it also has a close button.
 - Tapping the bar returns to the song's screen, growing the cover from the bar in 220 ms (a clean
   cut under reduced motion). Swiping the bar down dismisses it, stops playback and releases the
   stream. Ten continuous minutes paused dismisses it the same way.
@@ -273,10 +286,11 @@ nothing keeps playing behind a hidden window.
 A playing video stays visible in a small floating window when the person leaves without stopping
 it. Music never uses picture in picture.
 
+- **While it plays there,** the desktop and browser viewer says so and offers "Bring back".
 - **When it enters.** On Android, pressing Home or switching apps while a video is actively
   playing enters picture in picture automatically; leaving while paused, loading, ended or on an
-  error does not. Everywhere the platform supports it, a picture-in-picture button sits in the
-  video player's top bar next to More. Where the platform cannot do picture in picture, the button
+  error does not. Everywhere the platform supports it, "Picture in
+  picture" is in the playback settings. Where the platform cannot do picture in picture, the row
   is absent (never disabled).
 - **Back inside the app** leaves full screen or closes the video as before; it never enters
   picture in picture.
@@ -294,7 +308,7 @@ it. Music never uses picture in picture.
   `.playback` audio session when video plays, and wires WebKit's `picture-in-picture` presentation
   mode on `<video>` wherever the system allows it.
 - **Desktop and browser.** Uses the standard Picture-in-Picture API (`document.pictureInPictureEnabled`
-  and `requestPictureInPicture`), with the same top-bar button next to More (absent when
+  and `requestPictureInPicture`), with the same row in the playback settings (absent when
   unsupported) and `navigator.mediaSession` actions wired while the video plays.
 - **Screen-on hold and stream lifetime.** Both follow the same rules as in full size: the screen
   stays on only while actively playing, and the content address is revoked when playback ends or
@@ -314,7 +328,7 @@ it. Music never uses picture in picture.
   pinned stack with the video's aspect ratio and only the picture visible; Back 10 s, Play/Pause
   and Forward 10 s remote actions work; expanding returns to the player at the same position;
   closing the small window pauses playback, stops the node stream and releases wake locks; pressing
-  Home while paused does not enter picture in picture. In the browser, the button is present only
+  Home while paused does not enter picture in picture. In the browser, the row is present only
   when `document.pictureInPictureEnabled` is true, and entering and leaving preserve position and
   play state.
 - Quiet when hidden or suspended: on the Android emulator with screen off and nothing playing for

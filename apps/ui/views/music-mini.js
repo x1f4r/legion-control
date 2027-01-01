@@ -193,6 +193,18 @@ export function MiniPlayer({ musicState, musicController, onOpenScreen }) {
               </button>
             `
           : null}
+        <button
+          type="button"
+          class="btn icon mini-player-btn mini-player-close"
+          aria-label="Close player"
+          title="Close player"
+          onClick=${(e) => {
+            e.stopPropagation();
+            musicController.dismiss();
+          }}
+        >
+          <${Icon} name="close" />
+        </button>
       </div>
     </section>
   `;

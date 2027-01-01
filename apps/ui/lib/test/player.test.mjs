@@ -518,7 +518,7 @@ test('folder queue keeps same kind in folder sort order and music prev restarts 
 test('music display uses tags, omits missing artist/album parts, and never outputs Unknown artist', () => {
   assert.deepEqual(
     formatMusicDisplay({ title: 'Morning Light', artist: 'Klara', album: 'Early Hours' }, '01.flac'),
-    { title: 'Morning Light', subtitle: 'Klara · Early Hours' },
+    { title: 'Morning Light', subtitle: 'Klara, Early Hours' },
   );
   assert.deepEqual(
     formatMusicDisplay({ title: 'Sketch', artist: 'Klara' }, '03.ogg'),

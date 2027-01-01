@@ -18,6 +18,9 @@ browserTest('Text reader: scroll, resize, scrub, resume and wrap at phone and de
     const box = await slider.boundingBox();
     await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
     await page.getByText('50%', { exact: true }).waitFor();
+    // Size and wrapping sit behind one button, out of the way of the text.
+    assert.equal(await page.getByRole('button', { name: 'Increase text size' }).count(), 0);
+    await page.getByRole('button', { name: 'Text settings' }).tap();
     await page.getByRole('button', { name: 'Increase text size' }).tap();
     assert.equal(await text.evaluate((el) => getComputedStyle(el).fontSize), '18px');
     await page.getByRole('button', { name: 'Wrap lines' }).tap();
@@ -213,7 +216,7 @@ browserTest('Text reader: drag returns to starting percentage without freezing p
     await scroll.evaluate((el) => { el.scrollTop = el.scrollHeight / 3; });
     await waitForLayoutSettled(page);
     assert.ok(Number(await slider.inputValue()) > 10);
-    assert.equal(await page.locator('.reader-percent').innerText(), (await slider.inputValue()) + '%');
+    assert.equal(await page.locator('.reader-percent span').innerText(), (await slider.inputValue()) + '%');
   }));
 
 browserTest('Text reader: missing caret and empty caret rectangles fall back to reading progress', (_t, tracker) =>
@@ -227,6 +230,7 @@ browserTest('Text reader: missing caret and empty caret rectangles fall back to 
     await waitForLayoutSettled(page);
     const slider = page.getByLabel('Reading position');
     const initial = Number(await slider.inputValue());
+    await page.getByRole('button', { name: 'Text settings' }).click();
     await page.getByLabel('Increase text size').click();
     assert.deepEqual(errors, []);
     assert.equal(await page.locator('pre.viewer-text').evaluate((el) => getComputedStyle(el).fontSize), '18px');
@@ -263,7 +267,7 @@ browserTest('Text reader: closing during slow resume preserves the saved locatio
       }), mount);
       await new Promise(requestAnimationFrame);
       const duringSeek = mount.querySelector('input[type=range]').value;
-      const message = mount.querySelector('.reader-size-label').textContent;
+      const message = mount.querySelector('.reader-percent').textContent;
       render(null, mount);
       return [pending.aborted, readReaderSettings(localStorage).positions[0]?.progress, duringSeek, message];
     });

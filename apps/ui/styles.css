@@ -1795,7 +1795,8 @@ button.row:active {
 .btn:active:not([disabled]) {
   transform: scale(0.97);
   background-color: color-mix(in srgb, var(--text) 8%, var(--press-surface));
-  transition-duration: 0ms;
+  /* Also ends a hover that is still fading in. */
+  transition: none;
 }
 
 .btn[disabled] {
@@ -1944,7 +1945,7 @@ button.row:active {
   background-color: var(--press-surface);
   opacity: 1;
   transform: translate(-50%, -50%) scale(1);
-  transition-duration: 0ms;
+  transition: none;
 }
 
 .btn svg {
